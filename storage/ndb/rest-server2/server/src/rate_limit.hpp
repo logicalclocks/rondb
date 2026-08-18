@@ -50,6 +50,19 @@
  *   the key's user is no member of (shared stores, system dbs) yields an
  *   empty identity: unmetered.
  */
+/**
+ * Report that a database the API key can reach has no rate limit identity, so
+ * requests to it run unmetered. This is the one rate limit misconfiguration
+ * the server can see for itself: every other way of getting it wrong (an
+ * unprovisioned USER entity, a wrong-case project name) is indistinguishable
+ * from "no limit configured".
+ *
+ * Called from the api key cache load, NEVER from request handling - the
+ * detection is a set difference over data the cache already has, so it costs
+ * a request nothing. Logged once per database per process.
+ */
+void report_unmetered_database(const std::string &db);
+
 inline std::string get_rate_limit_identity(
   const std::string &api_key,
   const RateLimitIdentities &rlIdentities,
@@ -63,6 +76,9 @@ inline std::string get_rate_limit_identity(
                [](unsigned char c) { return std::tolower(c); });
     auto it = rlIdentities.per_db.find(lower_db);
     if (it == rlIdentities.per_db.end()) {
+      // Unmetered. Deliberately silent: this is the request hot path and the
+      // condition is reported once at cache load instead
+      // (report_unmetered_database).
       return {};
     }
     return it->second;
