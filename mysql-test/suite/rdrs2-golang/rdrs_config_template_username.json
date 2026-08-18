@@ -1,17 +1,26 @@
 {
   "PIDFile": "@pid-file",
+  "Internal": {
+    "FeatureStoreScanTableScanPolicy": "@FeatureStoreScanTableScanPolicy",
+    "FeatureStoreScanBatchSize": @FeatureStoreScanBatchSize
+  },
   "REST": {
     "ServerIP": "@bind-address",
     "ServerPort": @port,
-    "UserRateLimits": true,
-    "RateLimitIdentity": "username",
-    "RateLimitFullAPIKey": false
+    "ProbePort": @probeport,
+    "UploadPath": "@uploadpath"
+  },
+  "RateLimit": {
+    "Enable": @RateLimitEnable,
+    "Identity": "username",
+    "FullAPIKey": false
   },
   "RonDB": {
       "Mgmds": [ { "IP": "@cluster_config.ndb_mgmd.1.1.HostName",
                    "Port": @cluster_config.ndb_mgmd.1.1.PortNumber } ]
   },
   "Security": {
+    "InsecureAllowAll": @InsecureAllowAll,
     "TLS": {
       "EnableTLS": @EnableTLS,
       "RequireAndVerifyClientCert": false,
@@ -20,7 +29,7 @@
       "RootCACertFile": "@std-data/hopsworks_fake_certificates/hw_root.pem"
     },
     "APIKey": {
-      "UseHopsworksAPIKeys": true,
+      "UseHopsworksAPIKeys": @UseHopsworksAPIKeys,
       "CacheRefreshIntervalMS": 5000
     }
   },
