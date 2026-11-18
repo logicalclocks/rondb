@@ -186,6 +186,10 @@ class DumpStateOrd {
     LqhSetTransientPoolMaxSize = 2356,
     LqhResetTransientPoolMaxSize = 2357,
     LqhDumpOpRecLookup = 2358,
+    // 1 / 0: log node restart copy decisions on tables with character
+    // keys and key errors on backup replicas (debug and error insert
+    // builds only, used by testNodeRestart -n InplaceCharPkChange*)
+    LqhNrKeyDebug = 2368,
 
     TupDumpOneScanRec = 2380,
 
