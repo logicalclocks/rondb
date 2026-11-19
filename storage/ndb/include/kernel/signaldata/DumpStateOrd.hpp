@@ -192,6 +192,10 @@ class DumpStateOrd {
     LqhNrKeyDebug = 2368,
 
     TupDumpOneScanRec = 2380,
+    // <tableId>: crash when an insert or update leaves a row of this table
+    // that is not what Hugo writes for its id and update count. No table
+    // id: off. Debug and error insert builds only.
+    TupHugoRowCheck = 2384,
 
     AccDumpOneScanRec = 2400,
     AccDumpAllScanRec = 2401,
