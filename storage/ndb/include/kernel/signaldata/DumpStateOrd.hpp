@@ -187,7 +187,7 @@ class DumpStateOrd {
     LqhResetTransientPoolMaxSize = 2357,
     LqhDumpOpRecLookup = 2358,
     // 1 / 0: log node restart copy decisions on tables with character
-    // keys and key errors on backup replicas (debug and error insert
+    // keys and key errors 626/630 on any replica (debug and error insert
     // builds only, used by testNodeRestart -n InplaceCharPkChange*)
     LqhNrKeyDebug = 2368,
 
