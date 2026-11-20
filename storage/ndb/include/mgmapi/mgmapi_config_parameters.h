@@ -310,6 +310,7 @@
 /* 708-711 are used in 26.10, 712 is the same parameter there */
 #define CFG_DB_MAX_PARALLEL_OPS_PER_TRANSACTION 712
 #define CFG_DB_RATE_LIMIT_BUDGET_PERCENT 711
+#define CFG_DB_MAX_USER_OBJECTS 712
 
 /* End RonDB only configuration parameters */
 
