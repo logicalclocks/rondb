@@ -20,6 +20,7 @@
 #ifndef STORAGE_NDB_REST_SERVER2_SERVER_SRC_METADATA_HPP_
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_METADATA_HPP_
 
+#include "avro_json.hpp"
 #include "operations_feature_store.hpp"
 #include "constants.hpp"
 #include "feature_store_error_code.hpp"
@@ -111,22 +112,41 @@ struct FeatureGroupFeatures {
 class AvroDecoder {
  private:
   std::string schemaJson;
-  int64_t schemaID;
+  int64_t schemaID = -1;  // -1: not registered with the Go layer
+  /* Native transcoder for this schema (avro_json.hpp), or null when the
+   * schema is outside its subset. Immutable once built, shared by copies. */
+  std::shared_ptr<const avrojson::Node> nativeSchema;
 
  public:
   AvroDecoder();
   ~AvroDecoder();
 
   AvroDecoder(const AvroDecoder& other)
-      : schemaJson(other.schemaJson), schemaID(other.schemaID) {}
+      : schemaJson(other.schemaJson), schemaID(other.schemaID),
+        nativeSchema(other.nativeSchema) {}
 
   AvroDecoder& operator=(const AvroDecoder& other) {
     if (this != &other) {
       schemaID = other.schemaID;
       schemaJson = other.schemaJson;
+      nativeSchema = other.nativeSchema;
     }
     return *this;
   }
+
+  bool hasNativeDecoder() const { return nativeSchema != nullptr; }
+
+  /* FeatureStore.NativeAvroDecoder: when false, decoders registered after
+   * the call use only the Go layer. Set once at startup. */
+  static void setNativeDecoderEnabled(bool enabled);
+
+  /* Tests only: make the native decoder decline every value, as it would
+   * a value it cannot reproduce, to exercise the fallback in decode(). */
+  static void failNativeDecodeForTests(bool fail);
+
+  /* The Go layer alone: the reference decode, and the fallback of decode(). */
+  std::pair<RS_Status, std::optional<std::vector<char>>>
+    decodeWithGo(const std::vector<Uint8> &inData) const;
 
   RS_Status register_with_go_layer();
   void unregister_with_go_layer();

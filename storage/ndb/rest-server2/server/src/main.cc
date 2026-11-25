@@ -58,6 +58,7 @@ constexpr const char* const usageHelp =
 #include "buffer_manager.hpp"
 #include "buffer_sizes.hpp"
 #include "logger.hpp"
+#include "metadata.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -543,6 +544,10 @@ int main(int argc, char *argv[]) {
     apiKeyCachePtr->preload_all_keys();
     apiKeyCachePtr->start_background_threads();
   }
+
+  /* Before the preload below registers the first Avro schemas. */
+  metadata::AvroDecoder::setNativeDecoderEnabled(
+      globalConfigs.featureStore.nativeAvroDecoder);
 
   // Preload feature view metadata cache and start event watcher
   if (g_fs_metadata_cache != nullptr) {

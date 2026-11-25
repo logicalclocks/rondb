@@ -122,6 +122,9 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                  'json_parser_test',          # RONDB-1152 bodies rejected
                                               # before a document exists
                                               # (cluster-free)
+                 'avro_json_test',            # RONDB-1165 native Avro
+                                              # decoder vs Go and Apache Avro,
+                                              # fallback to Go (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)
                  'error_handling_test',       # pure error-classification tests
@@ -143,6 +146,12 @@ foreach my $dir ('runtime_output_directory', 'bin') {
         push(@bin_candidates, File::Spec->catdir($bindir, $dir, $cfg));
     }
 }
+
+# avro_json_test checks every Hopsworks Avro schema shape against values
+# encoded by the Apache Avro library, from a file in the source tree.
+$ENV{'AVRO_JSON_HOPSWORKS_CASES'} =
+  File::Spec->catfile($MYSQL_BASEDIR, 'storage', 'ndb', 'rest-server2',
+                      'server', 'test', 'avro_json_hopsworks_cases.jsonl');
 
 log_line("## C++ tests\n");
 foreach my $test (@cpp_tests) {

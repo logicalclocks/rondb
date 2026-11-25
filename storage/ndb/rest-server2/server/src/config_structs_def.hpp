@@ -534,6 +534,12 @@ CLASS
 CLASS
 (FeatureStore,
  CM(FeatureStoreMetadataCache, featureStoreMetadataCache, FeatureStoreMetadataCache, FeatureStoreMetadataCache(), "")
+ CM(bool, nativeAvroDecoder, NativeAvroDecoder, true,
+    "Decode the Avro values of complex features (array, map, struct) with"
+    " the native C++ decoder, falling back to the Go layer for a value it"
+    " declines. false uses only the Go layer, as before the native decoder"
+    " existed: Avro map features and decimals inside complex features are"
+    " then not supported.")
 )
 
 CLASS

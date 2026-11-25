@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <optional>
 #include <tuple>
+#include <atomic>
 #include <unordered_set>
 #include <util/require.h>
 #include <EventLogger.hpp>
@@ -60,6 +61,19 @@ bool FeatureMetadata::isComplex() const {
   return complexFeature.count(baseType) > 0 && complexFeature.at(baseType);
 }
 
+namespace {
+std::atomic<bool> g_nativeDecoderEnabled{true};
+std::atomic<bool> g_failNativeDecodeForTests{false};
+}  // namespace
+
+void AvroDecoder::setNativeDecoderEnabled(bool enabled) {
+  g_nativeDecoderEnabled.store(enabled);
+}
+
+void AvroDecoder::failNativeDecodeForTests(bool fail) {
+  g_failNativeDecodeForTests.store(fail);
+}
+
 AvroDecoder::AvroDecoder() = default;
 
 AvroDecoder::~AvroDecoder() {
@@ -76,12 +90,19 @@ void AvroDecoder::unregister_with_go_layer() {
 }
 
 RS_Status AvroDecoder::register_with_go_layer() {
+  nativeSchema = g_nativeDecoderEnabled.load()
+                     ? avrojson::compile(schemaJson)
+                     : nullptr;
   GoString goString;
   goString.p = schemaJson.c_str();
   goString.n = schemaJson.length();
   ErrorCode err = register_schema(goString, &this->schemaID);
   if (err != NO_ERROR) {
-   return CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status;
+    this->schemaID = -1;
+    /* The Go layer rejects some schemas Hopsworks generates (map<string,_>);
+     * the native transcoder alone serves those. */
+    if (nativeSchema != nullptr) return CRS_Status::SUCCESS.status;
+    return CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status;
   }
 
   return CRS_Status::SUCCESS.status;
@@ -90,8 +111,36 @@ RS_Status AvroDecoder::register_with_go_layer() {
 //typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 std::pair<RS_Status, std::optional<std::vector<char>>>
   AvroDecoder::decode(std::vector<Uint8> &inData) const {
+  if (nativeSchema != nullptr) {
+    std::vector<char> json;
+    json.reserve(inData.size() * 3 + 16);
+    if (likely(!g_failNativeDecodeForTests.load(std::memory_order_relaxed)) &&
+        likely(avrojson::transcode(*nativeSchema, inData.data(),
+                                   inData.size(), json))) {
+      return {CRS_Status::SUCCESS.status, std::move(json)};
+    }
+    /* Malformed data, or a value no JSON represents. The Go layer is a valid
+     * second opinion only where its output is defined to be the same. */
+    if (schemaID < 0 || !avrojson::sameAsGo(*nativeSchema)) {
+      return {CRS_Status(HTTP_CODE::SERVER_ERROR,
+                         "Failed to decode the Avro value of a complex feature")
+                  .status,
+              std::nullopt};
+    }
+  }
+  return decodeWithGo(inData);
+}
 
-  GoSlice goSlice ; 
+std::pair<RS_Status, std::optional<std::vector<char>>>
+  AvroDecoder::decodeWithGo(const std::vector<Uint8> &inData) const {
+  if (schemaID < 0) {
+    return {CRS_Status(HTTP_CODE::SERVER_ERROR,
+                       "The Go layer does not support this Avro schema")
+                .status,
+            std::nullopt};
+  }
+
+  GoSlice goSlice ;
   goSlice.data = (void*)inData.data();
   goSlice.len = inData.size();
   goSlice.cap = inData.size(); 
