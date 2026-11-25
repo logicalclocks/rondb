@@ -358,9 +358,50 @@ RS_Status PKRResponse::Append_i64(Int64 num) {
   }
 }
 
+/* True when every byte is printable ASCII that JSON does not escape
+ * (0x20..0x7f except '"' and '\\'). For an ASCII-based charset such a value
+ * is already well-formed utf8mb4 and escape_string leaves it unchanged, so
+ * the conversion and escaping can be skipped. Branch-free so it vectorizes. */
+static inline bool is_plain_json_ascii(const char *buff, Uint32 len) {
+  const unsigned char *p = reinterpret_cast<const unsigned char *>(buff);
+  unsigned bad = 0;
+  for (Uint32 i = 0; i < len; i++) {
+    const unsigned c = p[i];
+    bad |= (c < 0x20) | (c >= 0x80) | (c == '"') | (c == '\\');
+  }
+  return bad == 0;
+}
+
+/* Length after FormatChar's trailing-space trim: trailing ' ' removed, but an
+ * all-space (or empty) value is kept whole, as find_last_not_of does there. */
+static inline Uint32 trimmed_len(const char *buff, Uint32 len) {
+  Uint32 end = len;
+  while (end > 0 && buff[end - 1] == ' ') end--;
+  return end == 0 ? len : end;
+}
+
+/* The common case of FormatChar/Append_char: plain ASCII in an ASCII-based
+ * charset. Returns false when the general path is needed. */
+static inline bool plain_ascii_char(const char *fromBuff, Uint32 fromBuffLen,
+                                    const CHARSET_INFO *fromCS,
+                                    bool trimSpaces, Uint32 *outLen) {
+  if (!my_charset_is_ascii_based(fromCS) ||
+      !is_plain_json_ascii(fromBuff, fromBuffLen)) {
+    return false;
+  }
+  *outLen = trimSpaces ? trimmed_len(fromBuff, fromBuffLen) : fromBuffLen;
+  return true;
+}
+
 RS_Status PKRResponse::FormatChar(const char *fromBuff, Uint32 fromBuffLen,
                                   CHARSET_INFO *fromCS, bool trimSpaces,
                                   std::string &out) {
+  Uint32 plainLen;
+  if (likely(plain_ascii_char(fromBuff, fromBuffLen, fromCS, trimSpaces,
+                              &plainLen))) {
+    out.assign(fromBuff, plainLen);
+    return RS_OK;
+  }
   //  from_buffer -> printable string  -> escaped string
   // allocate a buffer large enough to hold the formatted string
   const CHARSET_INFO* toCS = &my_charset_utf8mb4_bin;
@@ -429,6 +470,15 @@ RS_Status PKRResponse::Append_char(const char *fromBuff,
                                    Uint32 fromBuffLen,
                                    CHARSET_INFO *fromCS,
                                    bool trimSpaces) {
+  Uint32 plainLen;
+  if (likely(plain_ascii_char(fromBuff, fromBuffLen, fromCS, trimSpaces,
+                              &plainLen))) {
+    // +1 for null terminator
+    if (unlikely((plainLen + 1) > GetRemainingCapacity())) {
+      return Overflow("character value", plainLen + 1);
+    }
+    return this->SetColumnData(fromBuff, RDRS_STRING_DATATYPE, plainLen);
+  }
   std::string escapedstr;
   RS_Status status = FormatChar(fromBuff, fromBuffLen, fromCS, trimSpaces,
                                 escapedstr);
