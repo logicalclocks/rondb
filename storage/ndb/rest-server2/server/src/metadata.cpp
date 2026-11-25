@@ -109,22 +109,28 @@ std::pair<RS_Status, std::optional<std::vector<char>>>
   return {CRS_Status::SUCCESS.status, jsonString};
 }
 
+/* The key helpers below run per row and per feature on the request path:
+ * build them by concatenation, not std::ostringstream, whose construction
+ * (locale and facet lookups) cost about a fifth of rdrs2's CPU there. */
 std::string getFeatureGroupServingKey(int joinIndex, int featureGroupId) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << featureGroupId;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += std::to_string(featureGroupId);
+  return key;
 }
 
 std::string GetServingKey(int joinIndex, const std::string &featureName) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << featureName;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += featureName;
+  return key;
 }
 
 std::string getFeatureGroupIndexKey(int joinIndex, int fgId) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << fgId;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += std::to_string(fgId);
+  return key;
 }
 
 std::string GetFeatureGroupKeyByFeature(const FeatureMetadata &feature) {
@@ -137,9 +143,12 @@ std::string GetFeatureGroupKeyByTDFeature(const FeatureGroupFeatures &feature) {
 
 std::string GetFeatureIndexKeyByFgIndexKey(const std::string &fgKey,
                                            const std::string &featureName) {
-  std::ostringstream ss;
-  ss << fgKey << "|" << featureName;
-  return ss.str();
+  std::string key;
+  key.reserve(fgKey.size() + 1 + featureName.size());
+  key += fgKey;
+  key += '|';
+  key += featureName;
+  return key;
 }
 
 std::string getFeatureIndexKey(int joinIndex, int fgId, const std::string &f) {
@@ -426,10 +435,14 @@ newFeatureViewMetadata(const std::string &featureStoreName,
 std::string getFeatureViewCacheKey(const std::string &featureStoreName,
                                    const std::string &featureViewName,
                                    int featureViewVersion) {
-  std::ostringstream ss;
-  ss << featureStoreName << "|"
-     << featureViewName << "|" << featureViewVersion;
-  return ss.str();
+  std::string key;
+  key.reserve(featureStoreName.size() + featureViewName.size() + 16);
+  key += featureStoreName;
+  key += '|';
+  key += featureViewName;
+  key += '|';
+  key += std::to_string(featureViewVersion);
+  return key;
 }
 
 std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>

@@ -347,12 +347,12 @@ std::tuple<std::vector<std::vector<char>>,
               std::get<0>(deserResult)->Error());
             } else {
               use_compressed = false;
-              (featureValues)[it->second] = std::get<1>(deserResult);
+              (featureValues)[it->second] =
+                std::move(std::get<1>(deserResult));
             }
           } else {
-            std::vector<char> value =
+            (featureValues)[it->second] =
               response.getBody().getValueArray(i);
-            (featureValues)[it->second] = value;
           }
         }
       }
@@ -412,7 +412,7 @@ std::tuple<std::vector<std::vector<char>>,
                      value);
     }
   }
-  return {featureValues, status, arrDetailedStatus, err};
+  return {std::move(featureValues), status, std::move(arrDetailedStatus), err};
 }
 
 void FillPrimaryKey(
