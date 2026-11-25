@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -38,13 +39,25 @@ import (
 
 var curSchemaID atomic.Int64
 
+// The default MaxSliceAllocSize is the whole heap, so a corrupt array block
+// count makes the decoder allocate whatever it says, up to 2^48 bytes: a
+// fatal out of memory error, which recover() cannot catch, or hundreds of MB
+// per value on every request thread at once. No feature value has a million
+// items in one array; the native decoder (src/avro_json.cpp) is the hot path
+// and this one only its fallback.
+var avroAPI = avro.Config{MaxSliceAllocSize: 1 << 20}.Freeze()
+
 type ComplexFeature struct {
 	schemaStr  string
 	AvroSchema *avro.Schema
 	AvroStruct *reflect.Type
 }
 
-var avroStructs = make(map[int64]*ComplexFeature)
+// Schemas are registered and unregistered by the metadata cache while
+// request threads decode with them, so the map must be safe for concurrent
+// use: a plain Go map aborts the whole process ("concurrent map read and map
+// write"). Reads dominate, which is what sync.Map is for.
+var avroStructs sync.Map // int64 -> *ComplexFeature
 
 //export register_schema
 func register_schema(schema string, outSchemaID *C.int64_t) C.ErrorCode {
@@ -60,7 +73,7 @@ func register_schema(schema string, outSchemaID *C.int64_t) C.ErrorCode {
 	}
 
 	id := curSchemaID.Add(1)
-	avroStructs[id] = &ComplexFeature{schemaStr: schema, AvroSchema: &avroSchema, AvroStruct: &avroStruct}
+	avroStructs.Store(id, &ComplexFeature{schemaStr: schema, AvroSchema: &avroSchema, AvroStruct: &avroStruct})
 	*outSchemaID = C.int64_t(id)
 
 	return C.NO_ERROR
@@ -68,19 +81,28 @@ func register_schema(schema string, outSchemaID *C.int64_t) C.ErrorCode {
 
 //export unregister_schema
 func unregister_schema(schema_id C.int64_t) {
-	delete(avroStructs, int64(schema_id))
+	avroStructs.Delete(int64(schema_id))
 }
 
 //export unmarshal_avro
-func unmarshal_avro(schema_id C.int64_t, data []byte, outStr **C.char, outLen *C.int32_t) C.ErrorCode {
+func unmarshal_avro(schema_id C.int64_t, data []byte, outStr **C.char, outLen *C.int32_t) (code C.ErrorCode) {
+	// Corrupt data can make the decoder panic (e.g. a huge array block
+	// count fails its slice allocation). An unrecovered panic in a cgo
+	// export kills rdrs2; fail this value instead.
+	defer func() {
+		if recover() != nil {
+			code = C.ERROR_AVRO_UNMARSHAL_FAILED
+		}
+	}()
 
-	cf, ok := avroStructs[int64(schema_id)]
+	v, ok := avroStructs.Load(int64(schema_id))
 	if !ok {
 		return C.ERROR_AVRO_SCHEMA_STRUCT_NOT_FOUND
 	}
+	cf := v.(*ComplexFeature)
 
 	avroDeserialized := reflect.New(*cf.AvroStruct).Interface()
-	err := avro.Unmarshal(*cf.AvroSchema, data, &avroDeserialized)
+	err := avroAPI.Unmarshal(*cf.AvroSchema, data, &avroDeserialized)
 	if err != nil {
 		return C.ERROR_AVRO_UNMARSHAL_FAILED
 	}
