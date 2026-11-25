@@ -22,6 +22,7 @@
 
 #include "rdrs_dal.h"
 #include "rdrs_const.h"
+#include "mystring.hpp"
 #include <ndb_types.h>
 #include <NdbScanFilter.hpp>
 
@@ -337,6 +338,27 @@ class PKReadResponseJSON : public PKReadResponse {
       copyValue(index, vec.data());
       return vec;
     }
+  }
+
+  Uint32 getDataType(Uint32 index) const {
+    return result_view[index].data_type;
+  }
+
+  /* A complex feature stored as JSON text in a CHAR/VARCHAR/TEXT column.
+   * The PK layer has already JSON-escaped the text (to embed it as a JSON
+   * string), so undo that to splice the value into the response as raw JSON.
+   * Text without a backslash had nothing escaped and is copied as-is. */
+  std::vector<char> getJsonTextValue(Uint32 index) const {
+    assert(result_view[index].data_type == RDRS_STRING_DATATYPE);
+    Uint32 len = result_view[index].value_len;
+    std::vector<char> vec(len);
+    copyValue(index, vec.data());
+    if (memchr(vec.data(), '\\', len) != nullptr) {
+      std::string unescaped =
+          unescape_string(std::string(vec.data(), len));
+      vec.assign(unescaped.begin(), unescaped.end());
+    }
+    return vec;
   }
 
   std::vector<Uint8> getComplexValue(Uint32 index) {
