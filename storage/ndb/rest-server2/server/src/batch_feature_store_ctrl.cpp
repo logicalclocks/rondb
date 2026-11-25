@@ -30,6 +30,7 @@
 #include "pk_data_structs.hpp"
 #include "rate_limit.hpp"
 #include "metrics.hpp"
+#include "parallel_for.hpp"
 
 #include <drogon/HttpTypes.h>
 #include <memory>
@@ -376,6 +377,10 @@ unsigned checkFeatureStatus(
   return status.size() - cnt.size();
 }
 
+/* Below this many entries a batch is decoded on the request thread: waking
+ * helpers costs more than it saves. */
+static constexpr std::size_t kParallelMinEntries = 4;
+
 std::tuple<std::vector<std::vector<std::vector<char>>>,
                        std::shared_ptr<RestErrorCode>>
 getFeatureValuesMultipleEntries(
@@ -419,22 +424,42 @@ getFeatureValuesMultipleEntries(
     rondbBatchResult[seqNum].push_back(response);
   }
 
-  for (unsigned i = 0; i < rondbBatchResult.size(); ++i) {
-    if (!rondbBatchResult[i].empty()) {
-      auto result =
-          GetFeatureValues(rondbBatchResult[i],
-                           entries[i],
-                           featureView,
-                           includeDetailedStatus,
-                           use_compressed);
-      batchResult[i] = std::get<0>(result);
+  /* The entries are independent: decode them in parallel to cut the
+   * latency of large batches (Avro decoding dominates). Each entry writes
+   * only its own slots; use_compressed is reduced afterwards. A feature
+   * view without complex features has too little work per entry to gain,
+   * and would only take CPU from other requests under load. */
+  const std::size_t numEntries = rondbBatchResult.size();
+  std::vector<char> entryCompressed(numEntries, 1);
+  auto decodeEntries = [&](std::size_t begin, std::size_t end) {
+    for (std::size_t i = begin; i < end; ++i) {
+      if (rondbBatchResult[i].empty()) continue;
+      bool compressed = true;
+      auto result = GetFeatureValues(rondbBatchResult[i], entries[i],
+                                     featureView, includeDetailedStatus,
+                                     compressed);
+      batchResult[i] = std::move(std::get<0>(result));
       batchStatus[i] = std::get<1>(result);
       if (includeDetailedStatus) {
-        detailedStatus[i] = std::get<2>(result);
+        detailedStatus[i] = std::move(std::get<2>(result));
       }
+      entryCompressed[i] = compressed;
     }
+  };
+  if (numEntries >= kParallelMinEntries &&
+      !featureView.complexFeatures.empty() && rdrs_parallel::helpers() > 0) {
+    /* About four chunks per participating thread, for balance when rows
+     * differ in size or a helper starts late. */
+    const std::size_t parts = 4 * (rdrs_parallel::helpers() + 1);
+    rdrs_parallel::parallel_for(numEntries, (numEntries + parts - 1) / parts,
+                                decodeEntries);
+  } else {
+    decodeEntries(0, numEntries);
   }
-  return {batchResult, nullptr};
+  for (std::size_t i = 0; i < numEntries; ++i) {
+    if (!entryCompressed[i]) use_compressed = false;
+  }
+  return {std::move(batchResult), nullptr};
 }
 
 std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
