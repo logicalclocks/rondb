@@ -772,6 +772,15 @@ DBTC query thread routing (RonDB)
       (ndb.ndb_query_thread_read_miss, RONDB-1178). Stays set until
       cleared with error 0. (8319-8323 are used in 26.10.)
 
+8321: Same-row serialization: a write or locked read of a row waits
+      while an earlier write or locked read of the same row in the same
+      transaction is in flight (not both reads), as if the path had
+      changed between them (stays set until cleared). The SAME_ROW_WAITS
+      counter of ndbinfo.counters counts it.
+8322: Limit the operations in flight of a transaction to 4 instead of
+      MaxParallelOperationsPerTransaction (stays set until cleared). The
+      PARALLEL_OP_WAITS counter of ndbinfo.counters counts the waits.
+
 
 TRPMAN
 -----
