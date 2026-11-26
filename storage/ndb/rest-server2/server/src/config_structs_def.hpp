@@ -222,8 +222,13 @@ CLASS
     " authenticates, so this setting is rejected at startup unless"
     " ProbeEnable is false; see ProbeEnable.")
  ALIAS(pingRequiresAuth, PingRequiresAuth, PingRequiresAPIKey)
- CM(bool, useSingleTransaction, UseSingleTransaction, true,
-    "Set to true to use single transaction for entire batch.")
+ CM(bool, useSingleTransaction, UseSingleTransaction, false,
+    "Set to true to read all operations of a batch in one transaction."
+    " false (the default) gives every operation its own transaction, so"
+    " the reads of a batch are coordinated by the data nodes that own"
+    " them instead of one transaction coordinator; that makes large"
+    " batches faster. A batch that reads BLOB or TEXT columns always uses"
+    " one transaction.")
  CM(unsigned, maxKeepaliveRequests, MaxKeepaliveRequests, 0,
     "Maximum number of requests served over one keep-alive connection on"
     " the main port before the server closes it; 0 (the default) disables"
