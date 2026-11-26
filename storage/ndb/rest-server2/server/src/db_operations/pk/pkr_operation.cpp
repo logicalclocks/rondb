@@ -607,6 +607,61 @@ RS_Status BatchKeyOperations::execute() {
   return RS_OK;
 }
 
+/**
+ * Read the operations of a batch, one transaction each, keeping up to
+ * MaxOperationsPerNdbExecute of them in flight: when half of those have
+ * completed, the next ones are sent. The data nodes and the network then
+ * stay busy, instead of idling while each round of reads completes before
+ * the next one is sent. All on this thread and its Ndb object.
+ */
+RS_Status BatchKeyOperations::read_windowed() {
+  const Uint32 window =
+    std::max<Uint32>(2, globalConfigs.internal.maxOperationsPerNdbExecute);
+  /* Start every transaction before any read is in flight:
+   * startTransaction() can wait for the data node (to seize a transaction
+   * record), and the Ndb object must not wait synchronously while
+   * asynchronous transactions are outstanding. */
+  m_first_key = 0;
+  m_last_key = m_numOperations;
+  RS_Status status = setup_transactions();
+  if (unlikely(status.http_code != SUCCESS)) return status;
+  m_last_key = 0;
+  Uint32 in_flight = 0;
+  while (m_last_key < m_numOperations || in_flight > 0) {
+    if (m_last_key < m_numOperations && in_flight <= window / 2) {
+      m_first_key = m_last_key;
+      m_last_key = std::min(m_numOperations,
+                            m_first_key + (window - in_flight));
+      m_num_sent_operations = 0;
+      status = setup_read_operations();
+      if (unlikely(status.http_code != SUCCESS)) return status;
+      in_flight += m_num_sent_operations;
+      if (in_flight == 0) continue;  // only invalid operations so far
+    }
+    /* Wait until at most half the window is in flight, or for the rest
+     * once everything is sent. sendPollNdb() first sends the prepared
+     * operations. One poll can return fewer than asked for: it only waits
+     * for transactions still in its sent list, not for those that already
+     * completed but were not collected yet. So poll until the target is
+     * reached; only a poll that times out with nothing done is an error. */
+    const Uint32 target = m_last_key < m_numOperations
+                            ? std::min(in_flight - 1, window / 2)
+                            : 0;
+    while (in_flight > target) {
+      const int completed = m_ndb_object->sendPollNdb(
+        WAITFOR_RESPONSE_TIMEOUT, (int)(in_flight - target));
+      if (unlikely(completed <= 0)) {
+        return RS_RONDB_SERVER_ERROR(
+          m_ndb_object->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
+      in_flight -= std::min<Uint32>(in_flight, (Uint32)completed);
+    }
+  }
+  m_num_sent_operations = 0;
+  return RS_OK;
+}
+
 RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
   bool found = true;
   /* A retried attempt (DATA_OP_RETRY_HANDLER) rebuilds every response from
@@ -1444,9 +1499,18 @@ RS_Status BatchKeyOperations::perform_operation(
   }
   m_first_key = 0;
   m_last_key = 0;
+  if (likely(!m_single_transaction)) {
+    DEB_NDB_BE("read_windowed");
+    status = read_windowed();
+    if (unlikely(status.http_code != SUCCESS)) {
+      handle_ndb_error(status);
+      return status;
+    }
+  }
   Uint32 last_key = 0;
   static const Uint32 min_keys_for_last_loop = 50;
-  while (m_last_key < m_numOperations) {
+  /* One transaction for the whole batch: execute it in rounds. */
+  while (m_single_transaction && m_last_key < m_numOperations) {
     /**
      * Handle loop of operations.
      * 1. Use MaxOperationsPerNdbExecute as a suggested maximum batch size

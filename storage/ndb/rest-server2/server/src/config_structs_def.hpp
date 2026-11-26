@@ -138,10 +138,12 @@ CLASS
     " and leave concurrent requests with HTTP 503: for workloads that read"
     " large batches, raise the memory limit beyond 2 GiB.")
  CM(Uint32, maxOperationsPerNdbExecute, MaxOperationsPerNdbExecute, 128,
-    "Number of a batch request's operations the data access layer prepares"
-    " and sends to NDB in one execute round (up to 50 more in the last"
-    " round). Not a cap on the batch request; see"
-    " MaxOperationsPerBatchRequest.")
+    "Most operations of a batch request in flight to NDB at a time. With"
+    " one transaction per operation (UseSingleTransaction false, the"
+    " default), more are sent each time half of them have completed. With"
+    " one transaction per batch, the operations sent in one execute round"
+    " (up to 50 more in the last round). Not a cap on the batch request;"
+    " see MaxOperationsPerBatchRequest.")
  CM(Uint32, operationIdMaxSize, OperationIDMaxSize, 256,
     "Maximum length of operation ID strings.")
  CM(Uint32, featureStoreScanDefaultLimit, FeatureStoreScanDefaultLimit, 1000,
