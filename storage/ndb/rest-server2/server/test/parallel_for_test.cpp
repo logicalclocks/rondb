@@ -55,6 +55,76 @@ TEST(ParallelFor, DisabledRunsOnCaller) {
   checkCoverage(7, 0);  // grain 0 is treated as 1
 }
 
+/* Runs before Pool, which stops the pool at its end. */
+TEST(ParallelFor, CapAndFairShare) {
+  rdrs_parallel::start(6);
+  ASSERT_EQ(rdrs_parallel::helpers(), 6u);
+  using Clock = std::chrono::steady_clock;
+  const auto sleepChunk = [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+
+  /* max_helpers caps the helpers working on a request at the same time;
+   * 0 runs it on the caller only. */
+  {
+    std::atomic<int> running{0}, peak{0};
+    rdrs_parallel::parallel_for(120, 1, [&](std::size_t, std::size_t) {
+      const int now = ++running;
+      int p = peak.load();
+      while (now > p && !peak.compare_exchange_weak(p, now)) {
+      }
+      sleepChunk();
+      running--;
+    }, 2);
+    EXPECT_LE(peak.load(), 3);  // the caller and 2 helpers
+    EXPECT_GE(peak.load(), 2);
+
+    const auto self = std::this_thread::get_id();
+    rdrs_parallel::parallel_for(50, 1, [&](std::size_t, std::size_t) {
+      EXPECT_EQ(std::this_thread::get_id(), self);
+    }, 0);
+  }
+
+  /* A request that arrives while a large one runs gets helpers right
+   * away, not only after the large one's chunks are all claimed. */
+  {
+    constexpr std::size_t kBig = 400, kSmall = 60;
+    std::atomic<std::size_t> bigStarted{0};
+    std::atomic<long long> bigLastClaimed{0};
+    std::thread::id bigOwner;
+    std::thread big([&] {
+      bigOwner = std::this_thread::get_id();
+      rdrs_parallel::parallel_for(kBig, 1, [&](std::size_t b, std::size_t) {
+        bigStarted++;
+        if (b == kBig - 1) {
+          bigLastClaimed = Clock::now().time_since_epoch().count();
+        }
+        sleepChunk();
+      });
+    });
+    while (bigStarted.load() < 20) std::this_thread::yield();
+
+    const auto self = std::this_thread::get_id();
+    std::mutex m;
+    std::vector<long long> helped;  // start times of helper-run chunks
+    rdrs_parallel::parallel_for(kSmall, 1, [&](std::size_t, std::size_t) {
+      if (std::this_thread::get_id() != self) {
+        std::lock_guard<std::mutex> lock(m);
+        helped.push_back(Clock::now().time_since_epoch().count());
+      }
+      sleepChunk();
+    });
+    const long long smallDone = Clock::now().time_since_epoch().count();
+    big.join();
+
+    ASSERT_GT(bigLastClaimed.load(), 0);
+    std::size_t whileBigRan = 0;
+    for (long long t : helped) whileBigRan += t < bigLastClaimed.load();
+    EXPECT_GE(whileBigRan, kSmall / 6) << "helpers: " << helped.size();
+    EXPECT_LT(smallDone, bigLastClaimed.load());
+  }
+}
+
 TEST(ParallelFor, Pool) {
   rdrs_parallel::start(6);
   ASSERT_EQ(rdrs_parallel::helpers(), 6u);

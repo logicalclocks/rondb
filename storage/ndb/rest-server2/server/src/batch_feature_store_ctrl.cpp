@@ -380,6 +380,10 @@ unsigned checkFeatureStatus(
 /* Below this many entries a batch is decoded on the request thread: waking
  * helpers costs more than it saves. */
 static constexpr std::size_t kParallelMinEntries = 4;
+/* At most one decode helper per this many entries (16 rows of 512-element
+ * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
+ * when it has enough work to pay for the wakeup. */
+static constexpr std::size_t kRowsPerHelper = 16;
 
 std::tuple<std::vector<std::vector<std::vector<char>>>,
                        std::shared_ptr<RestErrorCode>>
@@ -448,11 +452,16 @@ getFeatureValuesMultipleEntries(
   };
   if (numEntries >= kParallelMinEntries &&
       !featureView.complexFeatures.empty() && rdrs_parallel::helpers() > 0) {
-    /* About four chunks per participating thread, for balance when rows
-     * differ in size or a helper starts late. */
-    const std::size_t parts = 4 * (rdrs_parallel::helpers() + 1);
+    /* At most one helper per kRowsPerHelper entries, so a medium batch
+     * leaves helpers to other requests; about four chunks per participating
+     * thread, for balance when rows differ in size or a helper starts
+     * late. */
+    const std::size_t maxHelpers = std::min<std::size_t>(
+        rdrs_parallel::helpers(),
+        std::max<std::size_t>(1, numEntries / kRowsPerHelper));
+    const std::size_t parts = 4 * (maxHelpers + 1);
     rdrs_parallel::parallel_for(numEntries, (numEntries + parts - 1) / parts,
-                                decodeEntries);
+                                decodeEntries, maxHelpers);
   } else {
     decodeEntries(0, numEntries);
   }

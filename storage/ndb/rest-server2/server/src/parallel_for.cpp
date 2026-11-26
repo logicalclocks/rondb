@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -38,27 +37,35 @@ struct Job {
   std::size_t n = 0;
   std::size_t grain = 1;
   std::size_t chunks = 0;
+  std::size_t max_helpers = 0;
+  std::size_t active = 0;            // helpers in a chunk; under Pool::mutex
   std::atomic<std::size_t> next{0};  // next chunk to claim
   std::atomic<std::size_t> done{0};  // chunks finished
   std::atomic<bool> failed{false};
   std::exception_ptr error;          // written once, by whoever sets failed
+  std::mutex wait_mutex;             // the owner sleeps on wait_cv for the
+  std::condition_variable wait_cv;   // chunks helpers still run
 
-  /* Claim and run chunks until none are left. fn is only touched after a
-   * successful claim, and the owner waits for every claimed chunk, so fn
-   * (which lives on the owner's stack) outlives every use. */
-  void work() {
-    for (;;) {
-      const std::size_t c = next.fetch_add(1, std::memory_order_relaxed);
-      if (c >= chunks) return;
-      const std::size_t b = c * grain;
-      const std::size_t e = b + grain < n ? b + grain : n;
-      try {
-        (*fn)(b, e);
-      } catch (...) {
-        if (!failed.exchange(true)) error = std::current_exception();
-      }
-      done.fetch_add(1, std::memory_order_release);
+  /* Claim and run one chunk; false when none is left. fn is only touched
+   * after a successful claim, and the owner waits for every claimed chunk,
+   * so fn (which lives on the owner's stack) outlives every use. */
+  bool runOne() {
+    const std::size_t c = next.fetch_add(1, std::memory_order_relaxed);
+    if (c >= chunks) return false;
+    const std::size_t b = c * grain;
+    const std::size_t e = b + grain < n ? b + grain : n;
+    try {
+      (*fn)(b, e);
+    } catch (...) {
+      if (!failed.exchange(true)) error = std::current_exception();
     }
+    if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks) {
+      /* Taking the mutex orders this notify after the owner's check of
+       * `done` in wait_cv.wait(), so the wakeup cannot be lost. */
+      std::lock_guard<std::mutex> lock(wait_mutex);
+      wait_cv.notify_one();
+    }
+    return true;
   }
   bool exhausted() const {
     return next.load(std::memory_order_relaxed) >= chunks;
@@ -68,23 +75,47 @@ struct Job {
 struct Pool {
   std::mutex mutex;
   std::condition_variable cv;
-  std::deque<std::shared_ptr<Job>> queue;
+  std::vector<std::shared_ptr<Job>> jobs;  // jobs with unclaimed chunks
   std::vector<std::thread> threads;
   std::atomic<bool> stopping{false};
 
-  void run() {
-    for (;;) {
-      std::shared_ptr<Job> job;
-      {
-        std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [this] { return stopping || !queue.empty(); });
-        if (stopping) return;
-        /* Help the oldest job; drop jobs that are fully claimed. */
-        while (!queue.empty() && queue.front()->exhausted()) queue.pop_front();
-        if (queue.empty()) continue;
-        job = queue.front();
+  /* The job with unclaimed chunks that has the fewest helpers, below its
+   * cap; null if there is none. Drops fully claimed jobs. Under mutex. */
+  std::shared_ptr<Job> pick() {
+    std::shared_ptr<Job> best;
+    for (std::size_t i = 0; i < jobs.size();) {
+      Job *job = jobs[i].get();
+      if (job->exhausted()) {
+        jobs[i] = std::move(jobs.back());
+        jobs.pop_back();
+        continue;
       }
-      job->work();
+      if (job->active < job->max_helpers &&
+          (best == nullptr || job->active < best->active)) {
+        best = jobs[i];
+      }
+      i++;
+    }
+    return best;
+  }
+
+  /* A helper runs one chunk at a time and then picks again, so concurrent
+   * requests share the helpers evenly and a new request gets help within
+   * one chunk, however large the requests already running are. */
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex);
+    for (;;) {
+      if (stopping) return;
+      std::shared_ptr<Job> job = pick();
+      if (job == nullptr) {
+        cv.wait(lock);
+        continue;
+      }
+      job->active++;
+      lock.unlock();
+      job->runOne();
+      lock.lock();
+      job->active--;
     }
   }
 };
@@ -111,7 +142,7 @@ void stop() {
   g_pool->cv.notify_all();
   for (std::thread &t : g_pool->threads) t.join();
   /* The Pool itself stays: a request still finishing during shutdown then
-   * pushes to a queue nobody serves and does all its chunks itself. */
+   * adds to a job list nobody serves and does all its chunks itself. */
 }
 
 unsigned helpers() {
@@ -121,10 +152,11 @@ unsigned helpers() {
 }
 
 void parallel_for(std::size_t n, std::size_t grain,
-                  const std::function<void(std::size_t, std::size_t)> &fn) {
+                  const std::function<void(std::size_t, std::size_t)> &fn,
+                  std::size_t max_helpers) {
   if (grain == 0) grain = 1;
   if (n == 0) return;
-  if (g_pool == nullptr || n <= grain) {
+  if (g_pool == nullptr || n <= grain || max_helpers == 0) {
     fn(0, n);
     return;
   }
@@ -133,11 +165,12 @@ void parallel_for(std::size_t n, std::size_t grain,
   job->n = n;
   job->grain = grain;
   job->chunks = (n + grain - 1) / grain;
-  const std::size_t wake =
-      std::min<std::size_t>(job->chunks - 1, g_pool->threads.size());
+  job->max_helpers = max_helpers;
+  const std::size_t wake = std::min({job->chunks - 1, max_helpers,
+                                     g_pool->threads.size()});
   {
     std::lock_guard<std::mutex> lock(g_pool->mutex);
-    g_pool->queue.push_back(job);
+    g_pool->jobs.push_back(job);
   }
   if (wake == g_pool->threads.size()) {
     g_pool->cv.notify_all();
@@ -145,13 +178,19 @@ void parallel_for(std::size_t n, std::size_t grain,
     for (std::size_t i = 0; i < wake; i++) g_pool->cv.notify_one();
   }
 
-  job->work();
+  while (job->runOne()) {
+  }
 
-  /* Wait for the chunks helpers claimed; they are short, so spin, then
-   * yield if a helper was preempted. */
-  for (unsigned spins = 0;
-       job->done.load(std::memory_order_acquire) < job->chunks; spins++) {
-    if (spins > 2000) std::this_thread::yield();
+  /* Wait for the chunks helpers claimed. They are short: spin a little,
+   * then sleep instead of taking CPU from helpers and other requests. */
+  for (unsigned spins = 0; spins < 200; spins++) {
+    if (job->done.load(std::memory_order_acquire) == job->chunks) break;
+  }
+  if (job->done.load(std::memory_order_acquire) < job->chunks) {
+    std::unique_lock<std::mutex> lock(job->wait_mutex);
+    job->wait_cv.wait(lock, [&] {
+      return job->done.load(std::memory_order_acquire) == job->chunks;
+    });
   }
   if (job->failed.load()) std::rethrow_exception(job->error);
 }

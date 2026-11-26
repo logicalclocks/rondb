@@ -21,6 +21,7 @@
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_PARALLEL_FOR_HPP_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 /*
@@ -32,6 +33,11 @@
  * join it. So a request is never slower than running the work serially,
  * plus one wakeup, even when every helper is busy with other requests;
  * under full load the helpers simply find nothing left to claim.
+ *
+ * Helpers are shared fairly between concurrent requests: a helper runs one
+ * chunk at a time and then joins the request with the fewest helpers, and
+ * each request can cap its helpers. One large request therefore cannot
+ * hold all helpers while other requests run.
  */
 namespace rdrs_parallel {
 
@@ -43,11 +49,12 @@ void start(unsigned threads);
 void stop();
 
 /* Run fn(begin, end) over [0, n) in chunks of `grain` items, on the calling
- * thread and any idle helpers, and return when all chunks are done. fn must
- * be safe to run concurrently on disjoint ranges. An exception thrown by fn
- * is rethrown here (the first one). */
+ * thread and at most `max_helpers` helpers at a time, and return when all
+ * chunks are done. fn must be safe to run concurrently on disjoint ranges.
+ * An exception thrown by fn is rethrown here (the first one). */
 void parallel_for(std::size_t n, std::size_t grain,
-                  const std::function<void(std::size_t, std::size_t)> &fn);
+                  const std::function<void(std::size_t, std::size_t)> &fn,
+                  std::size_t max_helpers = SIZE_MAX);
 
 /* Number of helper threads (0 when disabled). */
 unsigned helpers();
