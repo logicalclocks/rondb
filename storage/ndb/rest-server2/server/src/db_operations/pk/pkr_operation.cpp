@@ -1399,7 +1399,10 @@ void BatchKeyOperations::close_transaction() {
       m_ndb_object->closeTransaction(m_key_ops[0].m_ndbTransaction);
     }
   } else {
-    for (Uint32 i = 0; i < m_numOperations; i++) {
+    /* Newest first: Ndb keeps its open transactions in a list with the
+     * newest at the head, and closeTransaction() searches that list from
+     * the head. Closing in start order made closing a batch O(n^2). */
+    for (Uint32 i = m_numOperations; i-- > 0;) {
       if (m_key_ops[i].m_ndbTransaction != nullptr) {
         m_ndb_object->closeTransaction(m_key_ops[i].m_ndbTransaction);
       }
