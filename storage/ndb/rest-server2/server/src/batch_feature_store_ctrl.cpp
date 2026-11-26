@@ -510,7 +510,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     // pk_batch_read
     const std::vector<RS_RowSizeHint *> rowSizeHints =
       GetRowSizeHints(readParams);
-    status = pk_batch_read((void*)&amalloc,
+    status = pk_batch_read_one_identity((void*)&amalloc,
                            noOps,
                            true,
                            req_chain.views(),
