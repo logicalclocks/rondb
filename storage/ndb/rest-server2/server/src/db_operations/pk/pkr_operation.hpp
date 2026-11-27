@@ -20,6 +20,7 @@
 #ifndef STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKR_OPERATION_HPP_
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKR_OPERATION_HPP_
 
+#include "src/batch_progress.hpp"
 #include "pkr_request.hpp"
 #include "pkr_response.hpp"
 #include "common.hpp"
@@ -45,6 +46,8 @@ struct KeyOperation {
   Uint8 *m_row;
   NdbTransaction *m_ndbTransaction;
   const NdbOperation *m_ndbOperation;
+  /* Its transaction completed (one transaction per operation). */
+  bool m_done;
   /* Outcome of the read once its transaction is closed early
    * (one transaction per operation); m_ndbOperation is then nullptr. */
   NdbError m_op_error;
@@ -79,6 +82,12 @@ class BatchKeyOperations {
   const char *m_rate_limit_identity;
   Uint32 m_rate_limit_identity_len;
   const std::shared_ptr<FilterNode> *m_op_filters;
+  /* Told as responses are written; nullptr writes them all at the end. */
+  RS_BatchProgress *m_progress;
+  RS_BufferChain *m_resp_chain;
+  /* Operations [0, m_written) have their response written. */
+  Uint32 m_written;
+  bool m_found;
 
  public:
    BatchKeyOperations();
@@ -91,7 +100,8 @@ class BatchKeyOperations {
                                Ndb *ndb_object,
                                const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len,
-                               const void *op_filters = nullptr);
+                               const void *op_filters = nullptr,
+                               RS_BatchProgress *progress = nullptr);
    RS_Status init_batch_operations(ArenaMalloc*,
                                    Uint32,
                                    bool is_batch,
@@ -106,6 +116,11 @@ class BatchKeyOperations {
    /* RONDB-1144: responses are written into the chain's buffers; a
     * response that overflows a shared buffer is rewritten in a fresh one. */
    RS_Status create_response(RS_BufferChain &resp_chain);
+   RS_Status create_responses(RS_BufferChain &resp_chain, Uint32 first,
+                              Uint32 last);
+   /* Write the responses of the operations whose reads completed, in
+    * order (all of them when `all`), and tell m_progress. */
+   RS_Status write_ready_responses(bool all);
    RS_Status write_response(Uint32 index, PKRResponse *resp, bool &found,
                             Uint32 &response_length);
    RS_Status append_op_recs(Uint32);

@@ -414,6 +414,10 @@ class PKReadResponseWithCodeJSON {
     return *this;
   }
 
+  PKReadResponseWithCodeJSON(PKReadResponseWithCodeJSON &&) = default;
+  PKReadResponseWithCodeJSON &operator=(PKReadResponseWithCodeJSON &&) =
+    default;
+
   void setMessage(std::string &msg) {
     message = msg;
   }
@@ -476,6 +480,16 @@ class BatchResponseJSON {
   static PKReadResponseWithCodeJSON CreateNewSubResponse() {
     PKReadResponseWithCodeJSON subResponse;
     return subResponse;
+  }
+
+  /* The sub-response of operation `index`, for a caller that consumes
+   * them in place. */
+  PKReadResponseWithCodeJSON &SubResponse(unsigned long index) {
+    return result[index];
+  }
+
+  size_t NumSubResponses() const {
+    return result.size();
   }
 
   void AddSubResponse(unsigned long index,

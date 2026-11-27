@@ -190,6 +190,8 @@ RS_Status shutdown_connection();
  * buffer_chain.hpp). Declared as an opaque struct so this header stays
  * valid C. */
 struct RS_BufferChain;
+/* Optional: told as the responses are written (batch_progress.hpp). */
+struct RS_BatchProgress;
 RS_Status pk_batch_read(void *amalloc,
                         unsigned int no_req,
                         bool is_batch,
@@ -198,7 +200,8 @@ RS_Status pk_batch_read(void *amalloc,
                         unsigned int threadIndex,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
-                        const void *op_filters = nullptr);
+                        const void *op_filters = nullptr,
+                        struct RS_BatchProgress *progress = nullptr);
 
 /**
  * RonSQL query

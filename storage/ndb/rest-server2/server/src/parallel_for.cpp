@@ -30,10 +30,11 @@
 
 namespace rdrs_parallel {
 
-namespace {
+namespace detail {
 
 struct Job {
   const std::function<void(std::size_t, std::size_t)> *fn = nullptr;
+  std::function<void(std::size_t, std::size_t)> owned_fn;  // submit()
   std::size_t n = 0;
   std::size_t grain = 1;
   std::size_t chunks = 0;
@@ -71,6 +72,12 @@ struct Job {
     return next.load(std::memory_order_relaxed) >= chunks;
   }
 };
+
+}  // namespace detail
+
+namespace {
+
+using detail::Job;
 
 struct Pool {
   std::mutex mutex;
@@ -151,22 +158,21 @@ unsigned helpers() {
              : static_cast<unsigned>(g_pool->threads.size());
 }
 
-void parallel_for(std::size_t n, std::size_t grain,
-                  const std::function<void(std::size_t, std::size_t)> &fn,
-                  std::size_t max_helpers) {
-  if (grain == 0) grain = 1;
-  if (n == 0) return;
-  if (g_pool == nullptr || n <= grain || max_helpers == 0) {
-    fn(0, n);
-    return;
-  }
+namespace {
+
+std::shared_ptr<Job> make_job(std::size_t n, std::size_t grain,
+                              std::size_t max_helpers) {
   auto job = std::make_shared<Job>();
-  job->fn = &fn;
   job->n = n;
   job->grain = grain;
   job->chunks = (n + grain - 1) / grain;
   job->max_helpers = max_helpers;
-  const std::size_t wake = std::min({job->chunks - 1, max_helpers,
+  return job;
+}
+
+/* Queue the job for the helpers and wake up to `wake_max` of them. */
+void publish(const std::shared_ptr<Job> &job, std::size_t wake_max) {
+  const std::size_t wake = std::min({wake_max, job->max_helpers,
                                      g_pool->threads.size()});
   {
     std::lock_guard<std::mutex> lock(g_pool->mutex);
@@ -177,7 +183,9 @@ void parallel_for(std::size_t n, std::size_t grain,
   } else {
     for (std::size_t i = 0; i < wake; i++) g_pool->cv.notify_one();
   }
+}
 
+void finish(Job *job) {
   while (job->runOne()) {
   }
 
@@ -193,6 +201,44 @@ void parallel_for(std::size_t n, std::size_t grain,
     });
   }
   if (job->failed.load()) std::rethrow_exception(job->error);
+}
+
+}  // namespace
+
+void parallel_for(std::size_t n, std::size_t grain,
+                  const std::function<void(std::size_t, std::size_t)> &fn,
+                  std::size_t max_helpers) {
+  if (grain == 0) grain = 1;
+  if (n == 0) return;
+  if (g_pool == nullptr || n <= grain || max_helpers == 0) {
+    fn(0, n);
+    return;
+  }
+  auto job = make_job(n, grain, max_helpers);
+  job->fn = &fn;
+  /* The caller works too, so one chunk fewer needs a helper. */
+  publish(job, job->chunks - 1);
+  finish(job.get());
+}
+
+Task submit(std::size_t n, std::size_t grain,
+            std::function<void(std::size_t, std::size_t)> fn,
+            std::size_t max_helpers) {
+  if (grain == 0) grain = 1;
+  if (n == 0) return nullptr;
+  if (g_pool == nullptr || g_pool->stopping || max_helpers == 0) {
+    fn(0, n);
+    return nullptr;
+  }
+  auto job = make_job(n, grain, max_helpers);
+  job->owned_fn = std::move(fn);
+  job->fn = &job->owned_fn;
+  publish(job, job->chunks);
+  return job;
+}
+
+void wait(const Task &task) {
+  if (task != nullptr) finish(task.get());
 }
 
 }  // namespace rdrs_parallel

@@ -134,6 +134,13 @@ RS_Status process_responses(
   RS_Buffer *req_views,
   Uint32 noOps,
   BatchResponseJSON &response);
+/* The same for operations [first, last) only. */
+RS_Status process_responses(ArenaMalloc *amalloc,
+                            const RS_BufferChain &resp_chain,
+                            RS_Buffer *req_views,
+                            Uint32 first,
+                            Uint32 last,
+                            BatchResponseJSON &response);
 
 void FillPrimaryKey(
   const metadata::FeatureViewMetadata &featureView,

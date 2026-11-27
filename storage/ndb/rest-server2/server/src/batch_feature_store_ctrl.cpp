@@ -32,6 +32,7 @@
 #include "metrics.hpp"
 #include "parallel_for.hpp"
 #include "parallel_gzip.hpp"
+#include "batch_progress.hpp"
 
 #include <drogon/HttpTypes.h>
 #include <algorithm>
@@ -56,6 +57,175 @@ extern EventLogger *g_eventLogger;
 #else
 #define DEB_BFS_CTRL(...) do { } while (0)
 #endif
+
+/* Below this many entries a batch is decoded on the request thread: waking
+ * helpers costs more than it saves. */
+static constexpr std::size_t kParallelMinEntries = 4;
+/* At most one decode helper per this many entries (16 rows of 512-element
+ * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
+ * when it has enough work to pay for the wakeup. */
+static constexpr std::size_t kRowsPerHelper = 16;
+
+/* Entries per chunk of decoding work handed to the helpers. */
+static constexpr std::size_t kDecodeGrain = 8;
+
+namespace {
+
+/*
+ * Decodes the entries of a batch feature request while NDB still reads the
+ * later ones. pk_batch_read writes the responses of the operations in order
+ * as their reads complete and calls ready(); their responses are parsed
+ * here, on the request thread, and every entry whose reads are all in is
+ * handed to the decode helpers, which work while the request thread goes
+ * back to waiting for NDB. The operations of entry i are
+ * [entryOpEnd[i-1], entryOpEnd[i]): GetPkReadParams builds them in entry
+ * order.
+ */
+class EntryDecoder : public RS_BatchProgress {
+ public:
+  EntryDecoder(ArenaMalloc *amalloc,
+               const RS_BufferChain &respChain,
+               RS_Buffer *reqViews,
+               BatchResponseJSON &responses,
+               const std::vector<Uint32> &entryOpEnd,
+               const std::vector<std::unordered_map<std::string,
+                 std::vector<char>>> &entries,
+               const metadata::FeatureViewMetadata &featureView,
+               std::vector<feature_store_data_structs::FeatureStatus>
+                 &batchStatus,
+               std::vector<std::vector<
+                 feature_store_data_structs::DetailedStatus>> &detailedStatus,
+               bool includeDetailedStatus)
+      : m_amalloc(amalloc), m_respChain(respChain), m_reqViews(reqViews),
+        m_responses(responses), m_entryOpEnd(entryOpEnd), m_entries(entries),
+        m_featureView(featureView), m_batchStatus(batchStatus),
+        m_detailedStatus(detailedStatus),
+        m_includeDetailedStatus(includeDetailedStatus),
+        m_features(entries.size()), m_compressed(entries.size(), 1) {
+    /* At most one helper per kRowsPerHelper entries, so a medium batch
+     * leaves helpers to other requests. A feature view without complex
+     * features has too little work per entry to gain, and would only take
+     * CPU from other requests under load: it is decoded on the request
+     * thread, between the polls of NDB. */
+    if (entries.size() >= kParallelMinEntries &&
+        !featureView.complexFeatures.empty()) {
+      m_maxHelpers = std::min<std::size_t>(
+          rdrs_parallel::helpers(),
+          std::max<std::size_t>(1, entries.size() / kRowsPerHelper));
+    }
+  }
+
+  ~EntryDecoder() override { waitAllNoThrow(); }
+
+  void restart() override {
+    waitAllNoThrow();
+    m_processed = 0;
+    m_nextEntry = 0;
+    m_failed = false;
+  }
+
+  void ready(Uint32 done) override {
+    if (m_failed) return;
+    RS_Status status = process_responses(m_amalloc, m_respChain, m_reqViews,
+                                         m_processed, done, m_responses);
+    if (unlikely(status.err_file_name[0] != '\0')) {
+      m_failed = true;
+      m_error = status;
+      return;
+    }
+    m_processed = done;
+    std::size_t end = m_nextEntry;
+    while (end < m_entryOpEnd.size() && m_entryOpEnd[end] <= done) end++;
+    if (end == m_nextEntry) return;
+    const std::size_t first = m_nextEntry;
+    m_nextEntry = end;
+    m_tasks.push_back(rdrs_parallel::submit(
+        end - first, kDecodeGrain,
+        [this, first](std::size_t b, std::size_t e) {
+          decode(first + b, first + e);
+        },
+        m_maxHelpers));
+  }
+
+  /* After pk_batch_read succeeded: wait for the decoding still running and
+   * hand over the feature values. */
+  RS_Status finish(std::vector<std::vector<std::vector<char>>> &features,
+                   bool &use_compressed) {
+    for (auto &task : m_tasks) rdrs_parallel::wait(task);
+    m_tasks.clear();
+    if (m_failed) return m_error;
+    for (char compressed : m_compressed) {
+      if (!compressed) use_compressed = false;
+    }
+    features = std::move(m_features);
+    return CRS_Status::SUCCESS.status;
+  }
+
+ private:
+  void waitAllNoThrow() {
+    for (auto &task : m_tasks) {
+      try {
+        rdrs_parallel::wait(task);
+      } catch (...) {
+      }
+    }
+    m_tasks.clear();
+  }
+
+  /* Each entry writes only its own slots. */
+  void decode(std::size_t begin, std::size_t end) {
+    for (std::size_t i = begin; i < end; ++i) {
+      const Uint32 opBegin = i == 0 ? 0 : m_entryOpEnd[i - 1];
+      const Uint32 opEnd = m_entryOpEnd[i];
+      std::vector<PKReadResponseWithCodeJSON> subResponses;
+      subResponses.reserve(opEnd - opBegin);
+      for (Uint32 op = opBegin; op < opEnd; op++) {
+        PKReadResponseWithCodeJSON &response = m_responses.SubResponse(op);
+        std::string_view operationId = response.getBody().getOperationID();
+        // Skip invalid/uninitialized responses (e.g., when spine FGs are
+        // skipped)
+        if (operationId.empty()) continue;
+        /* "<entry>|<feature group key>": keep the feature group key */
+        response.setOperationId(
+            operationId.substr(operationId.find(SEQUENCE_SEPARATOR) + 1));
+        subResponses.push_back(std::move(response));
+      }
+      if (subResponses.empty()) continue;
+      bool compressed = true;
+      auto result = GetFeatureValues(subResponses, m_entries[i], m_featureView,
+                                     m_includeDetailedStatus, compressed);
+      m_features[i] = std::move(std::get<0>(result));
+      m_batchStatus[i] = std::get<1>(result);
+      if (m_includeDetailedStatus) {
+        m_detailedStatus[i] = std::move(std::get<2>(result));
+      }
+      m_compressed[i] = compressed;
+    }
+  }
+
+  ArenaMalloc *m_amalloc;
+  const RS_BufferChain &m_respChain;
+  RS_Buffer *m_reqViews;
+  BatchResponseJSON &m_responses;
+  const std::vector<Uint32> &m_entryOpEnd;
+  const std::vector<std::unordered_map<std::string, std::vector<char>>>
+    &m_entries;
+  const metadata::FeatureViewMetadata &m_featureView;
+  std::vector<feature_store_data_structs::FeatureStatus> &m_batchStatus;
+  std::vector<std::vector<feature_store_data_structs::DetailedStatus>>
+    &m_detailedStatus;
+  const bool m_includeDetailedStatus;
+  std::vector<std::vector<std::vector<char>>> m_features;
+  std::vector<char> m_compressed;
+  std::size_t m_maxHelpers = 0;
+  Uint32 m_processed = 0;       // responses parsed: [0, m_processed)
+  std::size_t m_nextEntry = 0;  // entries handed to decoding
+  bool m_failed = false;
+  RS_Status m_error = CRS_Status::SUCCESS.status;
+  std::vector<rdrs_parallel::Task> m_tasks;
+};
+
+}  // namespace
 
 void BatchFeatureStoreCtrl::batch_featureStore(
     const drogon::HttpRequestPtr &req,
@@ -204,11 +374,13 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   }
   auto numPassed = checkFeatureStatus(reqStruct, *metadata, featureStatus);
   std::vector<Uint32> templateOfParam;
+  std::vector<Uint32> entryOpEnd;
   auto readParams =
     getBatchPkReadParamsMultipleEntries(*metadata,
                                         reqStruct.entries,
                                         featureStatus,
-                                        &templateOfParam);
+                                        &templateOfParam,
+                                        &entryOpEnd);
   auto fsResp = feature_store_data_structs::BatchFeatureStoreResponse();
 
   auto features = std::vector<std::vector<std::vector<char>>>();
@@ -300,6 +472,12 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       req_chain.advance(consumed);
     }
     metricsUpdater.set_key_requests(noOps);
+    /* Decodes the entries as their reads complete; declared after the
+     * chains, so that it waits for its decoding before they are freed. */
+    EntryDecoder decoder(&amalloc, resp_chain, req_chain.views(),
+                         dbResponseIntf, entryOpEnd, reqStruct.entries,
+                         *metadata, featureStatus, detailedStatus,
+                         reqStruct.GetOptions().includeDetailedStatus);
     // pk_batch_read
     status = pk_batch_read((void*)&amalloc,
                            noOps,
@@ -308,7 +486,9 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                            &resp_chain,
                            currentThreadIndex,
                            rl_identity.empty() ? nullptr : rl_identity.c_str(),
-                           (unsigned int)rl_identity.size());
+                           (unsigned int)rl_identity.size(),
+                           nullptr,
+                           &decoder);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
       DEB_BFS_CTRL("pk_batch_read failed: http_code: %u, message: %s",
@@ -320,30 +500,12 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       callback(resp);
       return;
     }
-    status = process_responses(&amalloc,
-                               resp_chain,
-                               req_chain.views(),
-                               noOps,
-                               dbResponseIntf);
+    status = decoder.finish(features, use_compressed);
     if (unlikely(status.err_file_name[0] != '\0')) {
       auto fsError = TranslateRonDbError(status.http_code, status.message);
       resp->setBody(fsError->Error());
       resp->setStatusCode(
         static_cast<drogon::HttpStatusCode>(fsError->GetStatus()));
-      callback(resp);
-      return;
-    }
-    std::tie(features, err) = getFeatureValuesMultipleEntries(
-        dbResponseIntf,
-        reqStruct.entries,
-        *metadata,
-        featureStatus,
-        detailedStatus,
-        reqStruct.GetOptions().includeDetailedStatus,
-        use_compressed);
-    if (unlikely(err != nullptr)) {
-      resp->setBody(err->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
       callback(resp);
       return;
     }
@@ -412,106 +574,13 @@ unsigned checkFeatureStatus(
   return status.size() - cnt.size();
 }
 
-/* Below this many entries a batch is decoded on the request thread: waking
- * helpers costs more than it saves. */
-static constexpr std::size_t kParallelMinEntries = 4;
-/* At most one decode helper per this many entries (16 rows of 512-element
- * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
- * when it has enough work to pay for the wakeup. */
-static constexpr std::size_t kRowsPerHelper = 16;
-
-std::tuple<std::vector<std::vector<std::vector<char>>>,
-                       std::shared_ptr<RestErrorCode>>
-getFeatureValuesMultipleEntries(
-  BatchResponseJSON &batchResponse,
-  const std::vector<std::unordered_map<std::string,
-  std::vector<char>>> &entries,
-  const metadata::FeatureViewMetadata &featureView,
-  std::vector<feature_store_data_structs::FeatureStatus> &batchStatus,
-  std::vector<std::vector<
-    feature_store_data_structs::DetailedStatus>> &detailedStatus,
-  bool includeDetailedStatus,
-  bool &use_compressed) {
-  auto rondbBatchResult =
-    std::vector<std::vector<PKReadResponseWithCodeJSON>>(batchStatus.size());
-  auto batchResult =
-    std::vector<std::vector<std::vector<char>>>(batchStatus.size());
-  for (auto &response : batchResponse.getResult()) {
-    std::string_view operationId = response.getBody().getOperationID();
-    // Skip invalid/uninitialized responses (e.g., when spine FGs are skipped)
-    if (operationId.empty()) {
-      continue;
-    }
-    Uint32 separatorPos = operationId.find(SEQUENCE_SEPARATOR);
-    std::string_view splitOperationIdFirst =
-      operationId.substr(0, separatorPos);
-    std::string_view splitOperationIdSecond =
-      operationId.substr(separatorPos + 1);
-    int seqNum = 0;
-    try {
-      std::string splitString =
-        std::string(splitOperationIdFirst.data(), splitOperationIdFirst.size());
-      seqNum = std::stoi(splitString);
-    } catch (...) {
-      return std::make_tuple(std::vector<std::vector<std::vector<char>>>(),
-                             std::make_shared<RestErrorCode>(
-                               "Failed to parse sequence number.",
-                               static_cast<int>(
-                                 drogon::k500InternalServerError)));
-    }
-    response.setOperationId(splitOperationIdSecond);
-    rondbBatchResult[seqNum].push_back(response);
-  }
-
-  /* The entries are independent: decode them in parallel to cut the
-   * latency of large batches (Avro decoding dominates). Each entry writes
-   * only its own slots; use_compressed is reduced afterwards. A feature
-   * view without complex features has too little work per entry to gain,
-   * and would only take CPU from other requests under load. */
-  const std::size_t numEntries = rondbBatchResult.size();
-  std::vector<char> entryCompressed(numEntries, 1);
-  auto decodeEntries = [&](std::size_t begin, std::size_t end) {
-    for (std::size_t i = begin; i < end; ++i) {
-      if (rondbBatchResult[i].empty()) continue;
-      bool compressed = true;
-      auto result = GetFeatureValues(rondbBatchResult[i], entries[i],
-                                     featureView, includeDetailedStatus,
-                                     compressed);
-      batchResult[i] = std::move(std::get<0>(result));
-      batchStatus[i] = std::get<1>(result);
-      if (includeDetailedStatus) {
-        detailedStatus[i] = std::move(std::get<2>(result));
-      }
-      entryCompressed[i] = compressed;
-    }
-  };
-  if (numEntries >= kParallelMinEntries &&
-      !featureView.complexFeatures.empty() && rdrs_parallel::helpers() > 0) {
-    /* At most one helper per kRowsPerHelper entries, so a medium batch
-     * leaves helpers to other requests; about four chunks per participating
-     * thread, for balance when rows differ in size or a helper starts
-     * late. */
-    const std::size_t maxHelpers = std::min<std::size_t>(
-        rdrs_parallel::helpers(),
-        std::max<std::size_t>(1, numEntries / kRowsPerHelper));
-    const std::size_t parts = 4 * (maxHelpers + 1);
-    rdrs_parallel::parallel_for(numEntries, (numEntries + parts - 1) / parts,
-                                decodeEntries, maxHelpers);
-  } else {
-    decodeEntries(0, numEntries);
-  }
-  for (std::size_t i = 0; i < numEntries; ++i) {
-    if (!entryCompressed[i]) use_compressed = false;
-  }
-  return {std::move(batchResult), nullptr};
-}
-
 std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
     const metadata::FeatureViewMetadata &metadata,
     const std::vector<std::unordered_map<std::string,
     std::vector<char>>> &entries,
     std::vector<feature_store_data_structs::FeatureStatus> &status,
-    std::vector<Uint32> *templateOfParam) {
+    std::vector<Uint32> *templateOfParam,
+    std::vector<Uint32> *entryOpEnd) {
   /* The feature-group parts of each read are the same for every entry:
    * build them once per request. */
   const std::vector<PKReadTemplate> templates = GetPkReadTemplates(metadata);
@@ -526,6 +595,9 @@ std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
         batchReadParams.push_back(std::move(param));
         if (templateOfParam != nullptr) templateOfParam->push_back(t);
       }
+    }
+    if (entryOpEnd != nullptr) {
+      entryOpEnd->push_back(static_cast<Uint32>(batchReadParams.size()));
     }
   }
   return batchReadParams;

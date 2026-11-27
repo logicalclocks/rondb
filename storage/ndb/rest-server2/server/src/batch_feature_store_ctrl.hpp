@@ -48,20 +48,12 @@ class BatchFeatureStoreCtrl : public drogon::HttpController<BatchFeatureStoreCtr
 unsigned checkFeatureStatus(const feature_store_data_structs::BatchFeatureStoreRequest &fsReq,
                             const metadata::FeatureViewMetadata &metadata,
                             std::vector<feature_store_data_structs::FeatureStatus> &status);
-std::tuple<std::vector<std::vector<std::vector<char>>>, std::shared_ptr<RestErrorCode>>
-getFeatureValuesMultipleEntries(
-    BatchResponseJSON &batchResponse,
-    const std::vector<std::unordered_map<std::string, std::vector<char>>> &entries,
-    const metadata::FeatureViewMetadata &featureView,
-    std::vector<feature_store_data_structs::FeatureStatus> &batchStatus,
-    std::vector<std::vector<feature_store_data_structs::DetailedStatus>> &detailedStatus,
-    bool includeDetailedStatus,
-    bool & use_compressed);
 std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
     const metadata::FeatureViewMetadata &metadata,
     const std::vector<std::unordered_map<std::string, std::vector<char>>> &entries,
     std::vector<feature_store_data_structs::FeatureStatus> &status,
-    std::vector<Uint32> *templateOfParam = nullptr);
+    std::vector<Uint32> *templateOfParam = nullptr,
+    std::vector<Uint32> *entryOpEnd = nullptr);
 BatchResponseJSON getPkReadResponseJson(int numEntries,
                                         const metadata::FeatureViewMetadata &metadata);
 void fillPassedFeaturesMultipleEntries(

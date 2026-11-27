@@ -78,7 +78,11 @@ BatchKeyOperations::BatchKeyOperations()
   : m_numOperations(0),
     m_key_ops(nullptr),
     m_isSuccess(false),
-    m_op_filters(nullptr) {
+    m_op_filters(nullptr),
+    m_progress(nullptr),
+    m_resp_chain(nullptr),
+    m_written(0),
+    m_found(true) {
 }
 
 BatchKeyOperations::~BatchKeyOperations() {
@@ -137,6 +141,7 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     KeyOperation *key_op = &m_key_ops[i];
     key_op->m_ndbTransaction = nullptr;
     key_op->m_ndbOperation = nullptr;
+    key_op->m_done = false;
     new (&key_op->m_op_error) NdbError();
     key_op->m_interpreted_code = nullptr;
     key_op->m_filter = (m_op_filters != nullptr && m_op_filters[i] != nullptr)
@@ -544,6 +549,12 @@ RS_Status BatchKeyOperations::setup_transactions() {
   return RS_OK;
 }
 
+/* Called from sendPollNdb on the request thread when the transaction of
+ * one operation has completed, successfully or not. */
+static void operation_completed(int, NdbTransaction *, void *key_op) {
+  static_cast<KeyOperation *>(key_op)->m_done = true;
+}
+
 /**
  * Set up read operation
  *
@@ -633,7 +644,7 @@ RS_Status BatchKeyOperations::setup_read_operations() {
     }
     if (likely(!m_single_transaction)) {
       trans->executeAsynchPrepare(NdbTransaction::Commit,
-                                  nullptr,
+                                  &operation_completed,
                                   (void*)key_op);
     }
     m_num_sent_operations++;
@@ -726,6 +737,12 @@ RS_Status BatchKeyOperations::read_windowed() {
         }
         in_flight -= std::min<Uint32>(in_flight, (Uint32)completed);
       }
+      /* While the reads still in flight arrive, write the responses of
+       * those that completed, so that the caller can start on them. */
+      if (m_progress != nullptr) {
+        status = write_ready_responses(false);
+        if (unlikely(status.http_code != SUCCESS)) return status;
+      }
     }
     /* Every read of the chunk has completed. Keep each outcome and close
      * the transactions, newest first (see close_transaction()). The rows
@@ -752,13 +769,28 @@ RS_Status BatchKeyOperations::read_windowed() {
 }
 
 RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
-  bool found = true;
+  RS_Status status = create_responses(chain, 0, m_numOperations);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  if (unlikely(!m_found && !m_isBatch)) {
+    return RS_CLIENT_404_ERROR();
+  }
+  return RS_OK;
+}
+
+/* Write the responses of operations [first, last) into the chain, in
+ * order: first is 0 or where the previous call stopped. */
+RS_Status BatchKeyOperations::create_responses(RS_BufferChain &chain,
+                                               Uint32 first, Uint32 last) {
   /* A retried attempt (DATA_OP_RETRY_HANDLER) rebuilds every response from
    * scratch: give back the buffers the previous attempt grew the chain by
    * and start again at the first one. */
-  chain.reset_to_first_buffer();
+  if (first == 0) {
+    chain.reset_to_first_buffer();
+  }
   Uint32 response_length = 0;
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+  for (Uint32 i = first; i < last; i++) {
     if (i > 0) {
       RS_Status status = chain.next_op_view(i);
       if (unlikely(status.http_code != SUCCESS)) {
@@ -773,7 +805,7 @@ RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
     for (Uint32 attempt = 0;; attempt++) {
       PKRResponse *resp =
         new (&key_op->m_resp) PKRResponse(chain.view(i), &chain, i);
-      RS_Status status = write_response(i, resp, found, response_length);
+      RS_Status status = write_response(i, resp, m_found, response_length);
       if (likely(!resp->Overflowed())) {
         if (unlikely(status.http_code != SUCCESS)) {
           return status;
@@ -794,9 +826,25 @@ RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
       }
     }
   }
-  if (unlikely(!found && !m_isBatch)) {
-    return RS_CLIENT_404_ERROR();
+  return RS_OK;
+}
+
+RS_Status BatchKeyOperations::write_ready_responses(bool all) {
+  Uint32 ready = m_written;
+  while (ready < m_numOperations &&
+         (all || m_key_ops[ready].m_done ||
+          m_key_ops[ready].m_req.IsInvalidOp())) {
+    ready++;
   }
+  if (ready == m_written) {
+    return RS_OK;
+  }
+  RS_Status status = create_responses(*m_resp_chain, m_written, ready);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  m_written = ready;
+  m_progress->ready(ready);
   return RS_OK;
 }
 
@@ -842,9 +890,17 @@ RS_Status BatchKeyOperations::write_response(Uint32 i, PKRResponse *resp,
     }
   }
   /* With one transaction per operation the transaction is closed once
-   * the read completes, and its outcome is kept in m_op_error. */
-  const NdbError &op_error =
+   * its chunk of reads completed, and its outcome is kept in m_op_error.
+   * A response written before that (as reads complete) takes the same
+   * outcome from the open transaction: an abort reported on the
+   * transaction only (a rate limited read, among others) fails the read. */
+  NdbError op_error =
     op != nullptr ? op->getNdbError() : key_op->m_op_error;
+  if (op != nullptr && !m_single_transaction && op_error.code == 0 &&
+      key_op->m_ndbTransaction != nullptr &&
+      key_op->m_ndbTransaction->getNdbError().code != 0) {
+    op_error = key_op->m_ndbTransaction->getNdbError();
+  }
   found = true;
   if (likely(op_error.classification == NdbError::NoError)) {
     /* A BLOB or TEXT value above MaxBlobTextValueBytes fails this
@@ -1567,8 +1623,16 @@ RS_Status BatchKeyOperations::perform_operation(
   Ndb *ndb_object,
   const char *rate_limit_identity,
   Uint32 rate_limit_identity_len,
-  const void *op_filters) {
+  const void *op_filters,
+  RS_BatchProgress *progress) {
 
+  m_progress = progress;
+  m_resp_chain = &resp_chain;
+  m_written = 0;
+  m_found = true;
+  if (progress != nullptr) {
+    progress->restart();
+  }
   m_rate_limit_identity = rate_limit_identity;
   m_rate_limit_identity_len = rate_limit_identity_len;
   m_op_filters =
@@ -1655,7 +1719,15 @@ RS_Status BatchKeyOperations::perform_operation(
     m_num_sent_operations = 0;
   }
   DEB_NDB_BE("create_response");
-  status = create_response(resp_chain);
+  if (m_progress != nullptr) {
+    status = write_ready_responses(true);
+    if (likely(status.http_code == SUCCESS) &&
+        unlikely(!m_found && !m_isBatch)) {
+      status = RS_CLIENT_404_ERROR();
+    }
+  } else {
+    status = create_response(resp_chain);
+  }
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;

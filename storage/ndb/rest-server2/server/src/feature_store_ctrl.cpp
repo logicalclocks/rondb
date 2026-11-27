@@ -562,7 +562,17 @@ RS_Status process_responses(ArenaMalloc *amalloc,
                             RS_Buffer *req_views,
                             Uint32 noOps,
                             BatchResponseJSON &response) {
-  for (unsigned int i = 0; i < noOps; i++) {
+  return process_responses(amalloc, resp_chain, req_views, 0, noOps,
+                           response);
+}
+
+RS_Status process_responses(ArenaMalloc *amalloc,
+                            const RS_BufferChain &resp_chain,
+                            RS_Buffer *req_views,
+                            Uint32 first,
+                            Uint32 last,
+                            BatchResponseJSON &response) {
+  for (unsigned int i = first; i < last; i++) {
     auto pkReadResponseWithCode = BatchResponseJSON::CreateNewSubResponse();
     auto pkReadResponse = pkReadResponseWithCode.getBody();
 

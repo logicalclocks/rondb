@@ -125,6 +125,68 @@ TEST(ParallelFor, CapAndFairShare) {
   }
 }
 
+/* Runs before Pool, which stops the pool at its end. */
+TEST(ParallelFor, SubmitAndWait) {
+  rdrs_parallel::start(6);
+
+  /* Helpers do the work while the caller is busy elsewhere. */
+  {
+    std::vector<std::atomic<int>> hits(200);
+    std::atomic<int> offCaller{0};
+    const auto self = std::this_thread::get_id();
+    rdrs_parallel::Task task = rdrs_parallel::submit(
+        200, 5,
+        [&](std::size_t b, std::size_t e) {
+          if (std::this_thread::get_id() != self) offCaller++;
+          for (std::size_t i = b; i < e; i++) hits[i]++;
+        },
+        4);
+    ASSERT_NE(task, nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(offCaller.load(), 40) << "helpers did not finish while the "
+                                       "caller was busy";
+    rdrs_parallel::wait(task);
+    for (auto &h : hits) ASSERT_EQ(h.load(), 1);
+  }
+
+  /* wait() runs what no helper claimed: several tasks, collected later. */
+  {
+    std::vector<std::atomic<int>> hits(3000);
+    std::vector<rdrs_parallel::Task> tasks;
+    for (std::size_t t = 0; t < 30; t++) {
+      tasks.push_back(rdrs_parallel::submit(
+          100, 7,
+          [&hits, t](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; i++) hits[t * 100 + i]++;
+          },
+          1));
+    }
+    for (auto &task : tasks) rdrs_parallel::wait(task);
+    for (auto &h : hits) ASSERT_EQ(h.load(), 1);
+  }
+
+  /* max_helpers 0 runs on the caller at submit; an empty task is done. */
+  {
+    int ran = 0;
+    rdrs_parallel::Task task = rdrs_parallel::submit(
+        10, 1, [&](std::size_t b, std::size_t e) { ran += int(e - b); }, 0);
+    EXPECT_EQ(task, nullptr);
+    EXPECT_EQ(ran, 10);
+    rdrs_parallel::wait(task);
+    rdrs_parallel::wait(rdrs_parallel::submit(
+        0, 1, [](std::size_t, std::size_t) {}));
+  }
+
+  /* An exception in a chunk reaches wait(). */
+  {
+    rdrs_parallel::Task task = rdrs_parallel::submit(
+        50, 1, [](std::size_t b, std::size_t) {
+          if (b == 17) throw std::runtime_error("x");
+        });
+    EXPECT_THROW(rdrs_parallel::wait(task), std::runtime_error);
+  }
+}
+
 TEST(ParallelFor, Pool) {
   rdrs_parallel::start(6);
   ASSERT_EQ(rdrs_parallel::helpers(), 6u);
