@@ -30,6 +30,7 @@ pushed down to data nodes so intermediate results don't round-trip to the API.
 - `chained_outer_join_plan.md` — Chained outer join aggregation fix plan (Phases 1-6)
 - `star_schema_plan.md` — Star schema fan-out aggregation design (RONDB-1044)
 - `star_schema_implementation.md` — Star schema implementation plan (Steps 1-12)
+- `star_schema_chain_plan.md` — Star and snowflake aggregation in RonSQL (TPC-H Q9): for an aggregating join, chain the INNER PK / unique-key lookups of a star in FROM order so the last table, the aggregation leaf, has them as tree ancestors (`QueryPlanner::chainForAggregation`).  Phase 1a committed 2026-11-27, pending build and the first record of `ronsql_cte_dd_star_agg` ×5; Q9 un-skipped in `rdrs2-ronsqltpch`.  DBSPJ's execution order does not change: scan queries already run their INNER lookups in sequence (§4.1); a parallel dimension group was considered and not pursued.  Open: Phase 1b (probes + guard G1 for index scans off the leaf's path), Phases 2-5 (scans in the chain, CTE_LOOKUP in mixed chains, CTE bodies, optional reordering)
 - `cte_filter_plan.md` — CTE filter + 3rd interpreter (jump-table) overview + phase index
 - `cte_filter_phase_a.md` — Phase A: CTE_LOOKUP_REQ filter support
 - `cte_filter_phase_b.md` — Phase B: CTE_SCAN_REQ (root) filter support

@@ -650,13 +650,15 @@ Optional, performance only:
 
 ### 4.4 Open after 2026-11-27
 
-- **Next phase: F-fanout and TPC-H Q9** (`cte_fix_plan.md`, "Deferred
-  feature work"). An aggregation that reads columns of sibling branches
-  that are not ancestors of its leaf is refused at prepare
-  (`linked_source_is_leaf_ancestor`). Chain INNER-join PK / unique-key
-  lookup siblings into a line when the query aggregates, as the planner
-  does for sibling CTE_LOOKUPs, then clear Q9's skip in
-  `ronsqltpch/handler_test.go`.
+- **Star and snowflake aggregation, TPC-H Q9:** planned in
+  `star_schema_chain_plan.md` (replaces F-fanout in `cte_fix_plan.md`).
+  Phase 1a is committed (2026-11-27), pending build and the first record:
+  for an aggregating join, `QueryPlanner::chainForAggregation` chains the
+  INNER PK / unique-key lookups in FROM order so the last table has them
+  as tree ancestors; Q9's skip in `ronsqltpch/handler_test.go` is cleared;
+  MTR `ronsql_cte_dd_star_agg` ×5. DBSPJ's execution of stars does not
+  change (plan §4.1). Open: Phase 1b (probes for index scans off the last
+  table's path, guard G1) and Phases 2-5.
 - **Untested paths of the 2026-11-26 fixes:**
   - the CTE_LOOKUP probe and CTE ORDER BY paths of `e226cead16a` are
     tested now (`87e22a67135`, `78a8c325332`): testCteNdbApiFilter
