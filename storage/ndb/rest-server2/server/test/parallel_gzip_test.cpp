@@ -76,7 +76,9 @@ void roundTrips() {
     ASSERT_TRUE(rdrs_gzip::compress(in, Z_BEST_SPEED, gz)) << n;
     ASSERT_EQ(gunzip(gz), in) << n;
     // random digits compress about 2x
-    if (n >= 100000) EXPECT_LT(gz.size(), in.size() * 6 / 10) << n;
+    if (n >= 100000) {
+      EXPECT_LT(gz.size(), in.size() * 6 / 10) << n;
+    }
   }
 }
 
