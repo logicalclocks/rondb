@@ -236,8 +236,24 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     Uint32 row_len = NdbDictionary::getRecordRowLength(ndb_record);
     Uint32 row_len_aligned = ((row_len + 7) / 8) * 8;
     Uint8* row = (Uint8*)amalloc->alloc_bytes(row_len_aligned, 8);
-    /* Ensure no halfwritten words distort the rows for pk and reading */
-    memset(row, 0, row_len_aligned);
+    /* Zero what is read before NDB writes it: the key columns (set below
+     * and sent as the key) and the null bits. Not the whole row: its
+     * length is the maximum of every column (a varbinary(20000) feature
+     * makes it 20 KB) while a read fills only the actual values, and
+     * zeroing it was most of the time spent setting up a large batch. */
+    if (likely(row != nullptr)) {
+      for (Uint32 c = 0; c < numColumns; c++) {
+        const NdbDictionary::Column *col = tableDict->getColumn((int)c);
+        if (col->getNullable()) {
+          Uint32 null_byte;
+          Uint32 null_bit;
+          if (NdbDictionary::getNullBitOffset(ndb_record, c, null_byte,
+                                              null_bit)) {
+            row[null_byte] = 0;
+          }
+        }
+      }
+    }
     key_op->m_row = row;
     const NdbDictionary::Column **pkCols = (const NdbDictionary::Column**)
       amalloc->alloc_bytes(numPrimaryKeys * sizeof(NdbDictionary::Column*), 8);
@@ -287,6 +303,10 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       word |= bit_value;
       pk_bitmap_words[col_word] = word;
       key_op->m_pkColumns[j] = pk_col;
+      Uint32 pk_offset;
+      if (likely(NdbDictionary::getOffset(ndb_record, col_id, pk_offset))) {
+        memset(row + pk_offset, 0, pk_col->getSizeInBytesForRecord());
+      }
     }
     if (unlikely(failed != 0)) {
       RS_Status err;
