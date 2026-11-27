@@ -31,6 +31,7 @@
 #include "rate_limit.hpp"
 #include "metrics.hpp"
 #include "parallel_for.hpp"
+#include "parallel_gzip.hpp"
 
 #include <drogon/HttpTypes.h>
 #include <memory>
@@ -339,13 +340,16 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     fsResp.detailedStatus =  detailedStatus;
   }
 
-  if (use_compressed) {
+  std::string fsRespStr = std::move(fsResp).to_string();
+  DEB_BFS_CTRL("JSON response: %s", fsRespStr.c_str());
+  /* drogon gzips JSON responses itself, single-threaded at the default
+   * level; responses with complex features are sent as octet-stream to
+   * skip that (RONDB-813). The parallel gzip is fast enough for them. */
+  if (rdrs_gzip::maybe_compress(req, resp, fsRespStr) || use_compressed) {
     resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
   } else {
     resp->setContentTypeCode(drogon::CT_APPLICATION_OCTET_STREAM);
   }
-  std::string fsRespStr = std::move(fsResp).to_string();
-  DEB_BFS_CTRL("JSON response: %s", fsRespStr.c_str());
   resp->setBody(std::move(fsRespStr));
   resp->setStatusCode(drogon::HttpStatusCode::k200OK);
   callback(resp);

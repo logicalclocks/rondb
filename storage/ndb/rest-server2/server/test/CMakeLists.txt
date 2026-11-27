@@ -213,3 +213,15 @@ TARGET_LINK_LIBRARIES(
   ${GTEST_LIBRARIES}
 )
 add_test(NAME parallel_for_test COMMAND parallel_for_test)
+
+# Parallel gzip of large responses on the decode helpers.
+NDB_ADD_EXECUTABLE(parallel_gzip_test parallel_gzip_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  parallel_gzip_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME parallel_gzip_test COMMAND parallel_gzip_test)

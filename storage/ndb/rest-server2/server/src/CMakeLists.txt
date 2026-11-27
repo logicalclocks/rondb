@@ -25,6 +25,7 @@ file(GLOB_RECURSE SRC
         api_key.cpp
         avro_json.cpp
         parallel_for.cpp
+        parallel_gzip.cpp
         batch_feature_store_ctrl.cpp
         batch_pk_read_ctrl.cpp
         buffer_chain.cpp
@@ -119,7 +120,10 @@ TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME} PRIVATE
   ${CMAKE_SOURCE_DIR}/include
   )
 
+find_package(ZLIB REQUIRED)
+
 TARGET_LINK_LIBRARIES(${PROJECT_NAME}
+                      ZLIB::ZLIB
                       base64
                       drogon
                       trantor
@@ -162,6 +166,7 @@ target_include_directories(rdrs2_lib PUBLIC
 
 # todo-ronsql is ronsql needed for rdrs2_lib? It's used in ../test/api_key_test
 TARGET_LINK_LIBRARIES(rdrs2_lib
+                      ZLIB::ZLIB
                       base64
                       drogon
                       trantor
