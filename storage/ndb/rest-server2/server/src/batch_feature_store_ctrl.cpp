@@ -217,7 +217,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   RS_BufferChain resp_chain(RS_BufferChain::RESP, noOps);
   if (unlikely(noOps != 0)) {
     // Validate batch pkread
-    for (auto readParam : readParams) {
+    for (auto &readParam : readParams) {
       // The request is always a POST, but not set in request parameters
       status = readParam.validate();
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
@@ -485,9 +485,9 @@ std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
   for (unsigned i = 0; i < entries.size(); ++i) {
     if (status[i] != feature_store_data_structs::FeatureStatus::Error) {
       for (auto &param : GetBatchPkReadParams(metadata, entries[i])) {
-        auto oid = std::to_string(i) + SEQUENCE_SEPARATOR + param.operationId;
-        param.operationId = oid;
-        batchReadParams.push_back(param);
+        param.operationId = std::to_string(i) + SEQUENCE_SEPARATOR +
+                            param.operationId;
+        batchReadParams.push_back(std::move(param));
       }
     }
   }

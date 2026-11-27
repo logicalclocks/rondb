@@ -730,7 +730,7 @@ void FeatureStoreCtrl::featureStore(
     }
     // Validate
     DEB_FS_CTRL("Validate Batch PK Read Params for Feature Store request");
-    for (auto readParam : readParams) {
+    for (auto &readParam : readParams) {
 
       RS_Status status = readParam.validate();
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=

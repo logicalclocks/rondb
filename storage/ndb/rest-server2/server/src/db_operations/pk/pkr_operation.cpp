@@ -119,6 +119,20 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
   }
   DEB_NDB_BE("m_key_ops: %p, sizeof(KeyOperation): %u",
              m_key_ops, (Uint32)sizeof(KeyOperation));
+  /* The operations of a batch read few distinct tables (a batch feature
+   * request: one per feature group). Look each up in the dictionary once,
+   * and set the catalog only when the database changes. The names point
+   * into the request buffers, which outlive this batch. */
+  struct TableLookup {
+    std::string_view db;
+    std::string_view table;
+    const NdbDictionary::Table *dict;
+  };
+  static constexpr Uint32 kTableLookups = 8;
+  TableLookup table_lookups[kTableLookups];
+  Uint32 num_table_lookups = 0;
+  std::string_view catalog;
+  bool catalog_set = false;
   for (Uint32 i = 0; i < numOps; i++) {
     KeyOperation *key_op = &m_key_ops[i];
     key_op->m_ndbTransaction = nullptr;
@@ -129,42 +143,61 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       ? &m_op_filters[i] : nullptr;
     PKRRequest *req = new (&key_op->m_req) PKRRequest(&reqBuffer[i]);
     m_numOperations = i + 1;
-    if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
-      RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
-        std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
-        std::string(" Database: ") +
-        std::string(req->DB()) + " Table: " + req->Table());
-      if (m_isBatch) {
-        req->MarkInvalidOp(err);
-        continue;
+    const std::string_view req_db(req->DB());
+    const std::string_view req_table(req->Table());
+    const NdbDictionary::Table *tableDict = nullptr;
+    for (Uint32 k = 0; k < num_table_lookups; k++) {
+      if (table_lookups[k].db == req_db && table_lookups[k].table == req_table) {
+        tableDict = table_lookups[k].dict;
+        break;
       }
-      return err;
     }
-    const NdbDictionary::Dictionary *dict = ndb_object->getDictionary();
-    ndb_dict_clear_error(dict);
-    const NdbDictionary::Table *tableDict = dict->getTable(req->Table());
-    DEB_NDB_BE("Request on DB: %s, Table: %s, op: %u, reqBuffer: %p",
-      req->DB(), req->Table(), i, reqBuffer[i].buffer);
-    if (unlikely(tableDict == nullptr)) {
-      if (unlikely(!ndb_dict_object_missing(dict->getNdbError().code))) {
-        /* The dictionary lookup itself failed (e.g. no data node was
-         * available to answer). Reporting 404 here would make a cluster
-         * outage indistinguishable from a missing row, so fail the whole
-         * batch with the real NDB error. */
-        return RS_RONDB_SERVER_ERROR(dict->getNdbError(),
-          std::string(rdrsErrorMessage(ERROR_TABLE_METADATA_READ_FAILED)) +
+    if (tableDict == nullptr) {
+      if (!catalog_set || catalog != req_db) {
+        catalog_set = false;
+        if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
+          RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
+            std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
+            std::string(" Database: ") +
+            std::string(req->DB()) + " Table: " + req->Table());
+          if (m_isBatch) {
+            req->MarkInvalidOp(err);
+            continue;
+          }
+          return err;
+        }
+        catalog = req_db;
+        catalog_set = true;
+      }
+      const NdbDictionary::Dictionary *dict = ndb_object->getDictionary();
+      ndb_dict_clear_error(dict);
+      tableDict = dict->getTable(req->Table());
+      DEB_NDB_BE("Request on DB: %s, Table: %s, op: %u, reqBuffer: %p",
+        req->DB(), req->Table(), i, reqBuffer[i].buffer);
+      if (unlikely(tableDict == nullptr)) {
+        if (unlikely(!ndb_dict_object_missing(dict->getNdbError().code))) {
+          /* The dictionary lookup itself failed (e.g. no data node was
+           * available to answer). Reporting 404 here would make a cluster
+           * outage indistinguishable from a missing row, so fail the whole
+           * batch with the real NDB error. */
+          return RS_RONDB_SERVER_ERROR(dict->getNdbError(),
+            std::string(rdrsErrorMessage(ERROR_TABLE_METADATA_READ_FAILED)) +
+            std::string(" Database: ") + std::string(req->DB()) +
+            std::string(" Table: ") + req->Table());
+        }
+        RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
+          std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
           std::string(" Database: ") + std::string(req->DB()) +
           std::string(" Table: ") + req->Table());
+        if (m_isBatch) {
+          req->MarkInvalidOp(err);
+          continue;
+        }
+        return err;
       }
-      RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
-        std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
-        std::string(" Database: ") + std::string(req->DB()) +
-        std::string(" Table: ") + req->Table());
-      if (m_isBatch) {
-        req->MarkInvalidOp(err);
-        continue;
+      if (num_table_lookups < kTableLookups) {
+        table_lookups[num_table_lookups++] = {req_db, req_table, tableDict};
       }
-      return err;
     }
     key_op->m_tableDict = tableDict;
     Uint32 numPrimaryKeys = (Uint32)tableDict->getNoOfPrimaryKeys();
