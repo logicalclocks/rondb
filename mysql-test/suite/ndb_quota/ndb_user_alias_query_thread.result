@@ -1,0 +1,20 @@
+CREATE DATABASE qtadb;
+CREATE TABLE qtadb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO qtadb.t1 VALUES
+(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+CREATE USER 'qa_key'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'qa_scan'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON qtadb.* TO 'qa_key'@'%';
+GRANT ALL PRIVILEGES ON qtadb.* TO 'qa_scan'@'%';
+#
+# 1. Alias PK reads forced into query threads charge the target.
+#
+qa_key: throttled through qa_key_group
+#
+# 2. Alias scans forced into query threads charge the target.
+#
+qa_scan: throttled through qa_scan_group
+DROP USER 'qa_key'@'%';
+DROP USER 'qa_scan'@'%';
+DROP DATABASE qtadb;
+USER ALIAS rate limiting in query threads completed
