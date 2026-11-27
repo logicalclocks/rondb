@@ -209,7 +209,8 @@ RS_Status pk_batch_read(void *amalloc,
                         RS_Buffer *req_buffs,
                         struct RS_BufferChain *resp_chain,
                         unsigned int threadIndex,
-                        const RS_RateLimitIdentities *identities);
+                        const RS_RateLimitIdentities *identities,
+                        const void *op_filters = nullptr);
 
 /**
  * RonSQL query
@@ -250,12 +251,24 @@ void return_rdrs_ndb_object(void *ndb_object, int thread_index);
 
 class ScanReadParams;
 struct ScanPhaseTiming;
+class ScanRowSink;
 RS_Status scan_read(ScanReadParams& scan_params, unsigned int threadIndex,
                     void* json_string_buf,
                     const char *rate_limit_identity,
                     unsigned int rate_limit_identity_len,
                     uint64_t* rows_fetched_out = nullptr,
                     ScanPhaseTiming* timing = nullptr);
+
+/*
+ * Same scan as scan_read(), but every fetched row is handed to `sink`
+ * instead of being serialized to JSON.
+ */
+RS_Status scan_read_rows(ScanReadParams& scan_params, unsigned int threadIndex,
+                         ScanRowSink* sink,
+                         const char *rate_limit_identity,
+                         unsigned int rate_limit_identity_len,
+                         uint64_t* rows_fetched_out = nullptr,
+                         ScanPhaseTiming* timing = nullptr);
 
 #endif
 
@@ -275,7 +288,8 @@ inline RS_Status pk_batch_read_one_identity(
   struct RS_BufferChain *resp_chain,
   unsigned int threadIndex,
   const char *rate_limit_identity,
-  unsigned int rate_limit_identity_len) {
+  unsigned int rate_limit_identity_len,
+  const void *op_filters = nullptr) {
   RS_RateLimitIdentities identities{};
   if (rate_limit_identity != nullptr) {
     identities.names = &rate_limit_identity;
@@ -283,7 +297,7 @@ inline RS_Status pk_batch_read_one_identity(
     identities.num = 1;
   }
   return pk_batch_read(amalloc, no_req, is_batch, req_buffs, resp_chain,
-                       threadIndex, &identities);
+                       threadIndex, &identities, op_filters);
 }
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_RDRS_DAL_H_ONE_IDENTITY_
 #endif  // __cplusplus
