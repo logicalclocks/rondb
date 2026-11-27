@@ -40544,7 +40544,7 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40605,7 +40605,7 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40623,7 +40623,9 @@ Dblqh::update_rate_usage(Uint32 tableId,
    * instance's records concurrently with each other, with the owning LDM
    * thread's charges and with its CREATE/DROP mutations of the hash and
    * pool. Every charge therefore takes the instance's database hash mutex,
-   * the convention the transaction hash follows. The user is resolved by
+   * the convention the transaction hash follows, and records its jam in
+   * the executing thread's buffer (jamNoBlock), never in this block's,
+   * which belongs to the owning thread. The user is resolved by
    * its raw id here, under the same mutex, instead of trusting a pool
    * index cached at operation setup: a cached index could outlive a
    * concurrent USER DROP and charge a released or reused record (the
@@ -40669,7 +40671,7 @@ Dblqh::update_rate_usage(Uint32 tableId,
         ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
         (milli_secs >= 50))) {
     /* Send report about changes to DBTC */
-    jam();
+    jamNoBlock();
     send_database_quota_rep(dbPtr, now);
   }
   unlock_database_hash();
