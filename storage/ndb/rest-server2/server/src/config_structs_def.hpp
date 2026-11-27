@@ -137,7 +137,7 @@ CLASS
     " pool does. A batch of wide rows can take most of the pool on its own"
     " and leave concurrent requests with HTTP 503: for workloads that read"
     " large batches, raise the memory limit beyond 2 GiB.")
- CM(Uint32, maxOperationsPerNdbExecute, MaxOperationsPerNdbExecute, 128,
+ CM(Uint32, maxOperationsPerNdbExecute, MaxOperationsPerNdbExecute, 256,
     "Most operations of a batch request in flight to NDB at a time. With"
     " one transaction per operation (UseSingleTransaction false, the"
     " default), more are sent each time half of them have completed. With"
