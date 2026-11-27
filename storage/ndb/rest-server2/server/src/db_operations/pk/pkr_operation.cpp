@@ -122,6 +122,8 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
   for (Uint32 i = 0; i < numOps; i++) {
     KeyOperation *key_op = &m_key_ops[i];
     key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
+    new (&key_op->m_op_error) NdbError();
     key_op->m_interpreted_code = nullptr;
     key_op->m_filter = (m_op_filters != nullptr && m_op_filters[i] != nullptr)
       ? &m_op_filters[i] : nullptr;
@@ -613,49 +615,83 @@ RS_Status BatchKeyOperations::execute() {
  * completed, the next ones are sent. The data nodes and the network then
  * stay busy, instead of idling while each round of reads completes before
  * the next one is sent. All on this thread and its Ndb object.
+ *
+ * An Ndb object has at most 1024 transactions, fewer than a batch can
+ * have operations. So the batch is read in chunks of at most
+ * kMaxOpenTransactions: once a chunk's reads have completed, each keeps
+ * its outcome and the chunk's transactions are closed.
  */
 RS_Status BatchKeyOperations::read_windowed() {
-  const Uint32 window =
-    std::max<Uint32>(2, globalConfigs.internal.maxOperationsPerNdbExecute);
-  /* Start every transaction before any read is in flight:
-   * startTransaction() can wait for the data node (to seize a transaction
-   * record), and the Ndb object must not wait synchronously while
-   * asynchronous transactions are outstanding. */
-  m_first_key = 0;
-  m_last_key = m_numOperations;
-  RS_Status status = setup_transactions();
-  if (unlikely(status.http_code != SUCCESS)) return status;
-  m_last_key = 0;
-  Uint32 in_flight = 0;
-  while (m_last_key < m_numOperations || in_flight > 0) {
-    if (m_last_key < m_numOperations && in_flight <= window / 2) {
-      m_first_key = m_last_key;
-      m_last_key = std::min(m_numOperations,
-                            m_first_key + (window - in_flight));
-      m_num_sent_operations = 0;
-      status = setup_read_operations();
-      if (unlikely(status.http_code != SUCCESS)) return status;
-      in_flight += m_num_sent_operations;
-      if (in_flight == 0) continue;  // only invalid operations so far
-    }
-    /* Wait until at most half the window is in flight, or for the rest
-     * once everything is sent. sendPollNdb() first sends the prepared
-     * operations. One poll can return fewer than asked for: it only waits
-     * for transactions still in its sent list, not for those that already
-     * completed but were not collected yet. So poll until the target is
-     * reached; only a poll that times out with nothing done is an error. */
-    const Uint32 target = m_last_key < m_numOperations
-                            ? std::min(in_flight - 1, window / 2)
-                            : 0;
-    while (in_flight > target) {
-      const int completed = m_ndb_object->sendPollNdb(
-        WAITFOR_RESPONSE_TIMEOUT, (int)(in_flight - target));
-      if (unlikely(completed <= 0)) {
-        return RS_RONDB_SERVER_ERROR(
-          m_ndb_object->getNdbError(),
-          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  /* Half of the 1024 transactions an Ndb object is initialised with
+   * (RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS), and no less than the
+   * largest MaxOperationsPerNdbExecute. */
+  static constexpr Uint32 kMaxOpenTransactions = 512;
+  const Uint32 window = std::min<Uint32>(
+    kMaxOpenTransactions,
+    std::max<Uint32>(2, globalConfigs.internal.maxOperationsPerNdbExecute));
+  for (Uint32 chunk_first = 0; chunk_first < m_numOperations;
+       chunk_first += kMaxOpenTransactions) {
+    const Uint32 chunk_last =
+      std::min(m_numOperations, chunk_first + kMaxOpenTransactions);
+    /* Start the chunk's transactions before any read is in flight:
+     * startTransaction() can wait for the data node (to seize a
+     * transaction record), and the Ndb object must not wait synchronously
+     * while asynchronous transactions are outstanding. */
+    m_first_key = chunk_first;
+    m_last_key = chunk_last;
+    RS_Status status = setup_transactions();
+    if (unlikely(status.http_code != SUCCESS)) return status;
+    m_last_key = chunk_first;
+    Uint32 in_flight = 0;
+    while (m_last_key < chunk_last || in_flight > 0) {
+      if (m_last_key < chunk_last && in_flight <= window / 2) {
+        m_first_key = m_last_key;
+        m_last_key = std::min(chunk_last, m_first_key + (window - in_flight));
+        m_num_sent_operations = 0;
+        status = setup_read_operations();
+        if (unlikely(status.http_code != SUCCESS)) return status;
+        in_flight += m_num_sent_operations;
+        if (in_flight == 0) continue;  // only invalid operations so far
       }
-      in_flight -= std::min<Uint32>(in_flight, (Uint32)completed);
+      /* Wait until at most half the window is in flight, or for the rest
+       * once the chunk is sent. sendPollNdb() first sends the prepared
+       * operations. One poll can return fewer than asked for: it only
+       * waits for transactions still in its sent list, not for those that
+       * already completed but were not collected yet. So poll until the
+       * target is reached; only a poll that times out with nothing done
+       * is an error. */
+      const Uint32 target = m_last_key < chunk_last
+                              ? std::min(in_flight - 1, window / 2)
+                              : 0;
+      while (in_flight > target) {
+        const int completed = m_ndb_object->sendPollNdb(
+          WAITFOR_RESPONSE_TIMEOUT, (int)(in_flight - target));
+        if (unlikely(completed <= 0)) {
+          return RS_RONDB_SERVER_ERROR(
+            m_ndb_object->getNdbError(),
+            std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+        }
+        in_flight -= std::min<Uint32>(in_flight, (Uint32)completed);
+      }
+    }
+    /* Every read of the chunk has completed. Keep each outcome and close
+     * the transactions, newest first (see close_transaction()). The rows
+     * are in m_row, which the transaction does not own. A transaction
+     * that failed without an error on its operation (an abort reported
+     * for the transaction only) fails the read. */
+    for (Uint32 i = chunk_last; i-- > chunk_first;) {
+      KeyOperation *key_op = &m_key_ops[i];
+      if (key_op->m_ndbTransaction == nullptr) continue;
+      if (likely(key_op->m_ndbOperation != nullptr)) {
+        key_op->m_op_error = key_op->m_ndbOperation->getNdbError();
+      }
+      if (unlikely(key_op->m_op_error.code == 0 &&
+                   key_op->m_ndbTransaction->getNdbError().code != 0)) {
+        key_op->m_op_error = key_op->m_ndbTransaction->getNdbError();
+      }
+      m_ndb_object->closeTransaction(key_op->m_ndbTransaction);
+      key_op->m_ndbTransaction = nullptr;
+      key_op->m_ndbOperation = nullptr;
     }
   }
   m_num_sent_operations = 0;
@@ -752,8 +788,12 @@ RS_Status BatchKeyOperations::write_response(Uint32 i, PKRResponse *resp,
       }
     }
   }
+  /* With one transaction per operation the transaction is closed once
+   * the read completes, and its outcome is kept in m_op_error. */
+  const NdbError &op_error =
+    op != nullptr ? op->getNdbError() : key_op->m_op_error;
   found = true;
-  if (likely(op->getNdbError().classification == NdbError::NoError)) {
+  if (likely(op_error.classification == NdbError::NoError)) {
     /* A BLOB or TEXT value above MaxBlobTextValueBytes fails this
      * operation alone, before any of its columns is written. */
     RS_Status size_status = key_op->check_value_sizes();
@@ -766,15 +806,15 @@ RS_Status BatchKeyOperations::write_response(Uint32 i, PKRResponse *resp,
       return m_isBatch ? RS_OK : size_status;
     }
     status = resp->SetStatus(SUCCESS, "OK");
-  } else if (op->getNdbError().classification == NdbError::NoDataFound) {
+  } else if (op_error.classification == NdbError::NoDataFound) {
     found = false;
     status = resp->SetStatus(NOT_FOUND, "NOT Found");
   } else {
     //  immediately fail the entire batch
-    resp->SetStatus(SERVER_ERROR, op->getNdbError().message);
+    resp->SetStatus(SERVER_ERROR, op_error.message);
     resp->Close(response_length);
     return RS_RONDB_SERVER_ERROR(
-      op->getNdbError(), std::string("SubOperation ") +
+      op_error, std::string("SubOperation ") +
       std::string(req->OperationId()
                   ? req->OperationId()
                   : "(Unidentified Operation)") +

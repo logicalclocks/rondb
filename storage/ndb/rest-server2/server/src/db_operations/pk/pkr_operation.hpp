@@ -45,6 +45,9 @@ struct KeyOperation {
   Uint8 *m_row;
   NdbTransaction *m_ndbTransaction;
   const NdbOperation *m_ndbOperation;
+  /* Outcome of the read once its transaction is closed early
+   * (one transaction per operation); m_ndbOperation is then nullptr. */
+  NdbError m_op_error;
   const NdbDictionary::Table *m_tableDict;
   const NdbDictionary::Column **m_pkColumns;
   const NdbDictionary::Column **m_readColumns;
