@@ -444,79 +444,82 @@ void FillPrimaryKey(
   }
 }
 
-std::vector<PKReadParams>
-GetBatchPkReadParams(
-  const metadata::FeatureViewMetadata &metadata,
-  const std::unordered_map<std::string, std::vector<char>> &entries) {
-  auto batchReadParams = std::vector<PKReadParams>();
+std::vector<PKReadTemplate>
+GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata) {
+  std::vector<PKReadTemplate> templates;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    std::string_view testDb = fgFeature.featureStoreName;
-    std::string testTable =
-        fgFeature.featureGroupName + "_" +
-        std::to_string(fgFeature.featureGroupVersion);
-
     if (fgFeature.isSpine()) {
       continue;
     }
-
-    std::vector<PKReadFilter> filters;
-    std::vector<PKReadReadColumn> columns;
-
+    PKReadTemplate t;
+    t.fgFeature = &fgFeature;
+    t.db = fgFeature.featureStoreName;
+    t.table = fgFeature.featureGroupName + "_" +
+              std::to_string(fgFeature.featureGroupVersion);
     for (const auto &feature : fgFeature.features) {
       if (metadata.primaryKeyMap.find(
             metadata::GetServingKey(feature.joinIndex, feature.name)) ==
           metadata.primaryKeyMap.end()) {
         PKReadReadColumn readCol;
         readCol.column = feature.name;
-        columns.push_back(readCol);
+        t.columns.push_back(readCol);
       }
     }
-    for (const auto &servingKey : fgFeature.primaryKeyMap) {
-      // Fill in value of required entry as original entry may not be required.
-      std::string_view pkCol = servingKey.featureName;
-      DEB_FS_CTRL("servingKey.featureName: %s, servingKey.requiredEntry: %s"
-                  ", servingKey.prefix: %s",
-                  servingKey.featureName.c_str(),
-                  servingKey.requiredEntry.c_str(),
-                  servingKey.prefix.c_str());
-      if (entries.find(servingKey.requiredEntry) != entries.end()) {
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.requiredEntry);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else if (entries.find(servingKey.prefix + servingKey.featureName) !=
-                 entries.end()) {
-        // Also Fallback and use feature name with prefix.
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.prefix + servingKey.featureName);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else if (entries.find(servingKey.featureName) != entries.end()) {
-        // Fallback and use the raw feature name so as to be consistent
-        // with python client. Also add feature name with prefix.
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.featureName);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else {
-        DEB_FS_CTRL("No filter added");
-      }
+    t.operationId = metadata::GetFeatureGroupKeyByTDFeature(fgFeature);
+    templates.push_back(std::move(t));
+  }
+  return templates;
+}
+
+PKReadParams
+GetPkReadParams(
+  const PKReadTemplate &t,
+  const std::unordered_map<std::string, std::vector<char>> &entries) {
+  const auto &fgFeature = *t.fgFeature;
+  std::vector<PKReadFilter> filters;
+  filters.reserve(fgFeature.primaryKeyMap.size());
+  for (const auto &servingKey : fgFeature.primaryKeyMap) {
+    DEB_FS_CTRL("servingKey.featureName: %s, servingKey.requiredEntry: %s"
+                ", servingKey.prefix: %s",
+                servingKey.featureName.c_str(),
+                servingKey.requiredEntry.c_str(),
+                servingKey.prefix.c_str());
+    // Fill in value of required entry as original entry may not be required.
+    // Then fall back to the feature name with prefix, and then to the raw
+    // feature name so as to be consistent with the python client.
+    auto it = entries.find(servingKey.requiredEntry);
+    if (it == entries.end()) {
+      it = entries.find(servingKey.prefix + servingKey.featureName);
     }
-    std::string opId = metadata::GetFeatureGroupKeyByTDFeature(fgFeature);
-    auto param = PKReadParams();
-    param.path.db = testDb;
-    param.path.table = testTable;
-    param.filters = filters;
-    param.readColumns = columns;
-    param.operationId = opId;
-    batchReadParams.push_back(param);
-    DEB_FS_CTRL("Add PKReadParams: %s", param.to_string().c_str());
+    if (it == entries.end()) {
+      it = entries.find(servingKey.featureName);
+    }
+    if (it == entries.end()) {
+      DEB_FS_CTRL("No filter added");
+      continue;
+    }
+    PKReadFilter &filter = filters.emplace_back();
+    filter.column = servingKey.featureName;
+    filter.value = it->second;
+    DEB_FS_CTRL("Add filter on column %s", std::string(filter.column).c_str());
+  }
+  auto param = PKReadParams();
+  param.path.db = t.db;
+  param.path.table = t.table;
+  param.filters = std::move(filters);
+  param.readColumns = t.columns;
+  param.operationId = t.operationId;
+  DEB_FS_CTRL("Add PKReadParams: %s", param.to_string().c_str());
+  return param;
+}
+
+std::vector<PKReadParams>
+GetBatchPkReadParams(
+  const metadata::FeatureViewMetadata &metadata,
+  const std::unordered_map<std::string, std::vector<char>> &entries) {
+  auto batchReadParams = std::vector<PKReadParams>();
+  for (const auto &t : GetPkReadTemplates(metadata)) {
+    batchReadParams.push_back(GetPkReadParams(t, entries));
   }
   return batchReadParams;
 }

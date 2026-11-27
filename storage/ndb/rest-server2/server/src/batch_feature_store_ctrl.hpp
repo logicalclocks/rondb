@@ -60,7 +60,8 @@ getFeatureValuesMultipleEntries(
 std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
     const metadata::FeatureViewMetadata &metadata,
     const std::vector<std::unordered_map<std::string, std::vector<char>>> &entries,
-    std::vector<feature_store_data_structs::FeatureStatus> &status);
+    std::vector<feature_store_data_structs::FeatureStatus> &status,
+    std::vector<Uint32> *templateOfParam = nullptr);
 BatchResponseJSON getPkReadResponseJson(int numEntries,
                                         const metadata::FeatureViewMetadata &metadata);
 void fillPassedFeaturesMultipleEntries(

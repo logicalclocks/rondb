@@ -100,6 +100,25 @@ GetBatchPkReadParams(
   const std::unordered_map<std::string,
   std::vector<char>> &entries);
 
+/* The parts of a feature group's PK read that do not depend on the entry:
+ * built once per request, then GetPkReadParams adds an entry's key
+ * filters. GetBatchPkReadParams is the two together. */
+struct PKReadTemplate {
+  const metadata::FeatureGroupFeatures *fgFeature;
+  std::string_view db;
+  std::string table;
+  std::vector<PKReadReadColumn> columns;
+  std::string operationId;
+};
+
+std::vector<PKReadTemplate>
+GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata);
+
+PKReadParams
+GetPkReadParams(
+  const PKReadTemplate &t,
+  const std::unordered_map<std::string, std::vector<char>> &entries);
+
 void FillPassedFeatures(
   std::vector<std::vector<char>> &features,
   const std::unordered_map<std::string,

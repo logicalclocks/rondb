@@ -34,6 +34,7 @@
 #include "parallel_gzip.hpp"
 
 #include <drogon/HttpTypes.h>
+#include <algorithm>
 #include <memory>
 #include <simdjson.h>
 #include <string>
@@ -202,10 +203,12 @@ void BatchFeatureStoreCtrl::batch_featureStore(
         reqStruct.entries.size());
   }
   auto numPassed = checkFeatureStatus(reqStruct, *metadata, featureStatus);
+  std::vector<Uint32> templateOfParam;
   auto readParams =
     getBatchPkReadParamsMultipleEntries(*metadata,
                                         reqStruct.entries,
-                                        featureStatus);
+                                        featureStatus,
+                                        &templateOfParam);
   auto fsResp = feature_store_data_structs::BatchFeatureStoreResponse();
 
   auto features = std::vector<std::vector<std::vector<char>>>();
@@ -216,10 +219,38 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   RS_BufferChain req_chain(RS_BufferChain::REQ, noOps);
   RS_BufferChain resp_chain(RS_BufferChain::RESP, noOps);
   if (unlikely(noOps != 0)) {
-    // Validate batch pkread
-    for (auto &readParam : readParams) {
-      // The request is always a POST, but not set in request parameters
-      status = readParam.validate();
+    /* Validate batch pkread. validate() depends only on the database,
+     * table, read columns, filter columns and operation id. The reads of
+     * one feature group share all but the filter columns (which keys an
+     * entry gave) and the operation id, so a read whose filter columns
+     * match an already validated read of its feature group needs only its
+     * operation id checked. */
+    std::vector<std::vector<std::string_view>> validatedFilters(
+        readParams.empty() ? 0 : 1 + *std::max_element(
+            templateOfParam.begin(), templateOfParam.end()));
+    std::vector<bool> templateValidated(validatedFilters.size(), false);
+    for (size_t p = 0; p < readParams.size(); p++) {
+      auto &readParam = readParams[p];
+      const Uint32 t = templateOfParam[p];
+      bool sameFilters = templateValidated[t] &&
+          validatedFilters[t].size() == readParam.filters.size();
+      for (size_t f = 0; sameFilters && f < readParam.filters.size(); f++) {
+        sameFilters = validatedFilters[t][f] == readParam.filters[f].column;
+      }
+      if (sameFilters) {
+        status = validate_operation_id(readParam.operationId);
+      }
+      if (!sameFilters || status.http_code != SUCCESS) {
+        // The request is always a POST, but not set in request parameters
+        status = readParam.validate();
+        if (status.http_code == SUCCESS) {
+          templateValidated[t] = true;
+          validatedFilters[t].clear();
+          for (const auto &filter : readParam.filters) {
+            validatedFilters[t].push_back(filter.column);
+          }
+        }
+      }
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                      drogon::HttpStatusCode::k200OK)) {
         resp->setBody(
@@ -479,15 +510,21 @@ std::vector<PKReadParams> getBatchPkReadParamsMultipleEntries(
     const metadata::FeatureViewMetadata &metadata,
     const std::vector<std::unordered_map<std::string,
     std::vector<char>>> &entries,
-    std::vector<feature_store_data_structs::FeatureStatus> &status) {
+    std::vector<feature_store_data_structs::FeatureStatus> &status,
+    std::vector<Uint32> *templateOfParam) {
+  /* The feature-group parts of each read are the same for every entry:
+   * build them once per request. */
+  const std::vector<PKReadTemplate> templates = GetPkReadTemplates(metadata);
   auto batchReadParams = std::vector<PKReadParams>();
-  batchReadParams.reserve(metadata.numOfFeatures * entries.size());
+  batchReadParams.reserve(templates.size() * entries.size());
   for (unsigned i = 0; i < entries.size(); ++i) {
     if (status[i] != feature_store_data_structs::FeatureStatus::Error) {
-      for (auto &param : GetBatchPkReadParams(metadata, entries[i])) {
-        param.operationId = std::to_string(i) + SEQUENCE_SEPARATOR +
-                            param.operationId;
+      const std::string prefix = std::to_string(i) + SEQUENCE_SEPARATOR;
+      for (Uint32 t = 0; t < templates.size(); t++) {
+        PKReadParams param = GetPkReadParams(templates[t], entries[i]);
+        param.operationId.insert(0, prefix);
         batchReadParams.push_back(std::move(param));
+        if (templateOfParam != nullptr) templateOfParam->push_back(t);
       }
     }
   }
