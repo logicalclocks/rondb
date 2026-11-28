@@ -2165,6 +2165,8 @@ class Dbspj : public SimulatedBlock {
                                   Ptr<ScanFragHandle>);
   void scanFrag_parent_row(Signal *, Ptr<Request>, Ptr<TreeNode>,
                            const RowPtr &);
+  Uint32 scanFrag_nullKeyParentRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                                   const RowPtr &);
   void scanFrag_fixupBound(Uint32 ptrI, Uint32);
   void scanFrag_send(Signal *, Ptr<Request>, Ptr<TreeNode>);
   Uint32 scanFrag_send(Signal *signal, Ptr<Request> requestPtr,

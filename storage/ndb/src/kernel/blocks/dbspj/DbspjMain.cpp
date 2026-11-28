@@ -13232,6 +13232,39 @@ Uint32 Dbspj::scanFrag_findFrag(Local_ScanFragHandle_list &list,
   return DbspjErr::IndexFragNotFound;
 }
 
+/**
+ * scanFrag_nullKeyParentRow
+ *
+ * The key, or the prune key, built from a parent row has a NULL:
+ * 'NULL = <column>' never matches, so the parent row adds no range to
+ * the scan. An outer-joined aggregate leaf still has to count the parent
+ * row once, with a NULL-extended row, and an outer-joined ancestor of an
+ * aggregate leaf has to pass the NULL row down to it.
+ */
+Uint32 Dbspj::scanFrag_nullKeyParentRow(Signal *signal,
+                                        Ptr<Request> requestPtr,
+                                        Ptr<TreeNode> treeNodePtr,
+                                        const RowPtr &rowRef) {
+  // Outer join aggregation needs null row for unmatched parent
+  if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
+      !(treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN)) {
+    jam();
+    const Uint32 err =
+        sendJoinAggNullRow(signal, requestPtr, treeNodePtr, rowRef);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+  // Intermediate outer join ancestor: propagate null down to leaf
+  if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) &&
+      !(treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN)) {
+    jam();
+    return propagateNullToAggLeaf(signal, requestPtr, treeNodePtr, rowRef);
+  }
+  return 0;
+}
+
 void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
                                 Ptr<TreeNode> treeNodePtr,
                                 const RowPtr &rowRef) {
@@ -13299,6 +13332,17 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
 
         // Ignore this request as 'NULL == <column>' will never give a match
         releaseSection(pruneKeyPtrI);
+        /**
+         * The prune key columns are key columns too, so the key has the
+         * NULL as well: handle it as the NULL key below does, or an outer
+         * joined aggregate leaf loses this parent row.
+         */
+        err = scanFrag_nullKeyParentRow(signal, requestPtr, treeNodePtr,
+                                        rowRef);
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
         return;  // Bailout, SCANREQ would have returned 0 rows anyway
       }
 
@@ -13411,20 +13455,11 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
         ndbassert((treeNodePtr.p->m_bits & TreeNode::T_ONE_SHOT) == 0);
         // Ignore this request as 'NULL == <column>' will never give a match
         releaseSection(keyPtrI);
-        // Outer join aggregation needs null row for unmatched parent
-        if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
-            !(treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN)) {
+        err = scanFrag_nullKeyParentRow(signal, requestPtr, treeNodePtr,
+                                        rowRef);
+        if (unlikely(err != 0)) {
           jam();
-          err = sendJoinAggNullRow(signal, requestPtr, treeNodePtr, rowRef);
-          if (unlikely(err != 0)) break;
-        }
-        // Intermediate outer join ancestor: propagate null down to leaf
-        if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) &&
-            !(treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN)) {
-          jam();
-          err = propagateNullToAggLeaf(signal, requestPtr, treeNodePtr,
-                                       rowRef);
-          if (unlikely(err != 0)) break;
+          break;
         }
         return;  // Bailout, SCANREQ would have returned 0 rows anyway
       }
