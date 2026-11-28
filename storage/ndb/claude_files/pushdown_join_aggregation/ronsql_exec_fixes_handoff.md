@@ -659,6 +659,10 @@ Optional, performance only:
   MTR `ronsql_cte_dd_star_agg` ×5. DBSPJ's execution of stars does not
   change (plan §4.1). Open: Phase 1b (probes for index scans off the last
   table's path, guard G1) and Phases 2-5.
+- **Fanout tables in pushed joins** (RONDB-1074 Phase 5, extended to the
+  NDB API and RonSQL): `storage/ndb/docs/partition_hash_fanout_join_plan.md`,
+  approved 2026-11-28 with decisions D1-D4; phase F0 (verifications and
+  failing-first tests) is next.
 - **Untested paths of the 2026-11-26 fixes:**
   - the CTE_LOOKUP probe and CTE ORDER BY paths of `e226cead16a` are
     tested now (`87e22a67135`, `78a8c325332`): testCteNdbApiFilter

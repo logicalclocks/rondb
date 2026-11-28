@@ -572,6 +572,8 @@ Exit criteria:
 Status: DEFERRED to a future RonDB version (decision 2026-07-02). Pushed-join
 pruning stays disabled for fanout tables (correct, unoptimized). Design notes
 and machinery study are preserved in `partition_hash_fanout_spj_worklog.md`.
+Resumed for 26.10 (2026-11-28) in `partition_hash_fanout_join_plan.md`,
+which extends it to the NDB API and RonSQL.
 
 The disable is enforced on both sides (July 2026):
 
