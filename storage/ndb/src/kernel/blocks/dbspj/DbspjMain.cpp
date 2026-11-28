@@ -12076,6 +12076,42 @@ const Dbspj::OpInfo Dbspj::g_ScanFragOpInfo = {
     &Dbspj::scanFrag_checkNode,
     &Dbspj::scanFrag_dumpNode};
 
+/**
+ * cteRootFragInstance
+ *
+ * A CTE root scan scans, on this node, the fragments of the CTE source
+ * table that have the fragment ids of the main query root's fragments
+ * in this request (m_rootFragId, or the MultiFrag list). That covers the
+ * CTE source table exactly once only if it has as many fragments as the
+ * main root table (and the same node groups, else DBLQH refuses the scan
+ * of a fragment it has no replica of, error 1231).
+ *
+ * Check the fragment count, which can be done here without a signal:
+ * fragment 'fragId' exists in the CTE table, and if it is the last
+ * fragment of the main root table, it is the last of the CTE table too.
+ * DBTC gives each fragment of the main root table to a request, so the
+ * request that has the last one finds a CTE table with more fragments.
+ * Without this, a missing fragment fails an ndbrequire in DBDIH, and an
+ * extra fragment is never scanned (wrong results).
+ *
+ * Returns the DBLQH instance of the fragment in 'instanceNo'.
+ */
+Uint32 Dbspj::cteRootFragInstance(Uint32 cteTableId, Uint32 rootTableId,
+                                  Uint32 fragId, Uint32 &instanceNo) {
+  const Uint32 instanceKey = getInstanceKeyCanFail(cteTableId, fragId);
+  if (unlikely(instanceKey == RNIL)) {
+    jam();
+    return DbspjErr::CteFragmentationMismatch;
+  }
+  if (getInstanceKeyCanFail(rootTableId, fragId + 1) == RNIL &&
+      getInstanceKeyCanFail(cteTableId, fragId + 1) != RNIL) {
+    jam();
+    return DbspjErr::CteFragmentationMismatch;
+  }
+  instanceNo = getInstanceFromKey(instanceKey);
+  return 0;
+}
+
 Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
                              const QueryNode *qn,
                              const QueryNodeParameters *qp) {
@@ -12384,9 +12420,16 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
             Ptr<ScanFragHandle> fragPtr;
             const Uint32 fragId =
                 ctx.m_start_signal->theData[variableLen++];
-            const Uint32 ref = numberToRef(
-                get_query_block_no(getOwnNodeId()),
-                getInstance(node->tableId, fragId), getOwnNodeId());
+            Uint32 instanceNo = 0;
+            err = cteRootFragInstance(node->tableId, rootReq->tableId, fragId,
+                                      instanceNo);
+            if (unlikely(err != 0)) {
+              jam();
+              return err;
+            }
+            const Uint32 ref =
+                numberToRef(get_query_block_no(getOwnNodeId()), instanceNo,
+                            getOwnNodeId());
 
             if (!ERROR_INSERTED_CLEAR(17004) &&
                 likely(m_scanfraghandle_pool.seize(requestPtr.p->m_arena,
@@ -12408,9 +12451,16 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
           Ptr<ScanFragHandle> fragPtr;
           data.m_fragCount = 1;
 
-          const Uint32 ref = numberToRef(
-              get_query_block_no(getOwnNodeId()),
-              getInstance(node->tableId, rootFragId), getOwnNodeId());
+          Uint32 instanceNo = 0;
+          err = cteRootFragInstance(node->tableId, rootReq->tableId,
+                                    rootFragId, instanceNo);
+          if (unlikely(err != 0)) {
+            jam();
+            return err;
+          }
+          const Uint32 ref =
+              numberToRef(get_query_block_no(getOwnNodeId()), instanceNo,
+                          getOwnNodeId());
 
           if (!ERROR_INSERTED_CLEAR(17004) &&
               likely(m_scanfraghandle_pool.seize(requestPtr.p->m_arena,
