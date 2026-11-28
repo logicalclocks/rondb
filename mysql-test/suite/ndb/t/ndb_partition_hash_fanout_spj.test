@@ -1,0 +1,236 @@
+--source include/have_ndb.inc
+
+# RONDB-1074 Phase 5 (storage/ndb/docs/partition_hash_fanout_join_plan.md):
+# pushed joins (DBSPJ) on a fanout table, PARTITION_HASH=1:2:4.
+#
+# Phase F0 pins the behaviour before pruning: the results, and how many
+# fragments the pushed scans visit.  The phases that add pruning re-record
+# the counter lines (range_scans_sent, pruned_received,
+# ndb_pruned_scan_count); every other line must stay the same.
+#
+#   ev    fanout table: the rows of one entity_id sit in 4 of 8 fragments
+#   evk   twin with PARTITION BY KEY(entity_id): the rows of one entity_id
+#         sit in one fragment, and DBSPJ prunes its scans today
+#   ent   parent table with one partition: a pushed join rooted on it is
+#         one DBSPJ request, so the DBSPJ counter deltas are exact
+#   segs  small lookup table for joins rooted on ev / evk
+
+set @save_ndb_join_pushdown = @@session.ndb_join_pushdown;
+set @save_ndb_join_pushdown_aggregate = @@session.ndb_join_pushdown_aggregate;
+set ndb_join_pushdown_aggregate = off;
+
+CREATE TABLE nums (n INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+--disable_query_log
+let $i=0;
+while ($i < 50)
+{
+  eval INSERT INTO nums VALUES ($i);
+  inc $i;
+}
+--enable_query_log
+
+CREATE TABLE ent (
+  entity_id INT NOT NULL,
+  region CHAR(2) NOT NULL,
+  seg INT NOT NULL,
+  PRIMARY KEY (entity_id)
+) ENGINE=NDB
+PARTITION BY KEY () PARTITIONS 1;
+
+CREATE TABLE ev (
+  entity_id INT NOT NULL,
+  ts INT NOT NULL,
+  id INT NOT NULL,
+  seg INT NOT NULL,
+  val INT NOT NULL,
+  PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+PARTITION BY KEY () PARTITIONS 8;
+
+CREATE TABLE evk (
+  entity_id INT NOT NULL,
+  ts INT NOT NULL,
+  id INT NOT NULL,
+  seg INT NOT NULL,
+  val INT NOT NULL,
+  PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB
+PARTITION BY KEY (entity_id) PARTITIONS 8;
+
+CREATE TABLE segs (
+  seg_id INT NOT NULL,
+  name CHAR(8) NOT NULL,
+  PRIMARY KEY (seg_id)
+) ENGINE=NDB;
+
+# Entities 1..20 with 25 events each, and entity 99 without events.
+# Regions: 7 and 99 'EU'; 3, 11 and 15 'US'; the others 'AS'.
+INSERT INTO ent
+  SELECT n,
+         CASE WHEN n = 7 THEN 'EU'
+              WHEN n IN (3, 11, 15) THEN 'US'
+              ELSE 'AS' END,
+         n % 3
+  FROM nums WHERE n BETWEEN 1 AND 20;
+INSERT INTO ent VALUES (99, 'EU', 0);
+INSERT INTO ev
+  SELECT e.n, t.n, e.n * 1000 + t.n, t.n % 5, (e.n * 7 + t.n) % 50
+  FROM nums e, nums t
+  WHERE e.n BETWEEN 1 AND 20 AND t.n < 25;
+INSERT INTO evk SELECT * FROM ev;
+INSERT INTO segs SELECT n, CONCAT('seg', n) FROM nums WHERE n < 5;
+
+SELECT COUNT(*) FROM ent;
+SELECT COUNT(*) FROM ev;
+SELECT COUNT(*) FROM evk;
+
+set ndb_join_pushdown = on;
+
+--echo #
+--echo # 1. Child range scan by the base key, ent -> ev.
+--echo #    Today ev is not pruned: its scan goes to all 8 fragments.  evk is
+--echo #    pruned to the fragments of entities 7 and 99.
+--echo #
+
+--replace_column 10 # 11 #
+EXPLAIN SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ev.ts < 5;
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ev.ts < 5;
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND evk.ts < 5;
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--echo #
+--echo # 2. Three parent rows (entities 3, 11, 15), each with its own
+--echo #    interval on ev.
+--echo #
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'US';
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(evk.val) AS total
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+WHERE ent.region = 'US';
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--echo #
+--echo # 3. LEFT JOIN: entity 99 has no events and is NULL-extended.
+--echo #
+
+FLUSH STATUS;
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.entity_id AND ev.ts < 3
+WHERE ent.region = 'EU';
+SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed';
+
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
+FROM ent LEFT JOIN evk ON evk.entity_id = ent.entity_id AND evk.ts < 3
+WHERE ent.region = 'EU';
+
+--echo #
+--echo # 4. Root range scan with equality on the base key, ev -> segs.
+--echo #    Today the pushed root on ev is not pruned (ndb_pruned_scan_count
+--echo #    0), while the same scan without pushdown is.  evk is pruned
+--echo #    both ways.
+--echo #
+
+--replace_column 10 # 11 #
+EXPLAIN SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+
+--source suite/ndb/include/ndb_init_scan_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+--source suite/ndb/include/ndb_scan_counts.inc
+
+--source suite/ndb/include/ndb_init_scan_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN evk.ts, evk.id, segs.name
+FROM evk JOIN segs ON segs.seg_id = evk.seg
+WHERE evk.entity_id = 7 AND evk.ts < 5;
+--source suite/ndb/include/ndb_scan_counts.inc
+
+set ndb_join_pushdown = off;
+--source suite/ndb/include/ndb_init_scan_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+--source suite/ndb/include/ndb_scan_counts.inc
+set ndb_join_pushdown = on;
+
+--echo #
+--echo # 5. Many batches: 200 parent rows and 10000 child rows on a fanout
+--echo #    table, so the child scan returns several batches per parent
+--echo #    batch and the parent rows are repeated.  Pushed and not pushed
+--echo #    must give the same result.
+--echo #
+
+CREATE TABLE entb (
+  entity_id INT NOT NULL,
+  grp INT NOT NULL,
+  PRIMARY KEY (entity_id)
+) ENGINE=NDB;
+
+CREATE TABLE evb (
+  entity_id INT NOT NULL,
+  ts INT NOT NULL,
+  id INT NOT NULL,
+  val INT NOT NULL,
+  PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+PARTITION BY KEY () PARTITIONS 8;
+
+INSERT INTO entb
+  SELECT a.n * 50 + b.n + 1, (a.n * 50 + b.n) % 7
+  FROM nums a, nums b WHERE a.n < 4;
+INSERT INTO evb
+  SELECT e.entity_id, t.n, e.entity_id * 1000 + t.n,
+         (e.entity_id * 7 + t.n) % 50
+  FROM entb e, nums t;
+SELECT COUNT(*) FROM entb;
+SELECT COUNT(*) FROM evb;
+
+FLUSH STATUS;
+--sorted_result
+SELECT STRAIGHT_JOIN entb.grp, COUNT(*) AS cnt, SUM(evb.val) AS total,
+       SUM(evb.ts) AS ts_sum
+FROM entb JOIN evb ON evb.entity_id = entb.entity_id
+GROUP BY entb.grp;
+SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed';
+
+let $pushed_sum = query_get_value(SELECT STRAIGHT_JOIN SUM(evb.val * 13 + evb.ts * 7 + entb.grp) AS s FROM entb JOIN evb ON evb.entity_id = entb.entity_id, s, 1);
+set ndb_join_pushdown = off;
+let $plain_sum = query_get_value(SELECT STRAIGHT_JOIN SUM(evb.val * 13 + evb.ts * 7 + entb.grp) AS s FROM entb JOIN evb ON evb.entity_id = entb.entity_id, s, 1);
+set ndb_join_pushdown = on;
+if ($pushed_sum != $plain_sum)
+{
+  --echo pushed: $pushed_sum, not pushed: $plain_sum
+  --die The pushed join on the fanout table gave a different result
+}
+--echo The pushed join gives the same checksum as the join without pushdown
+
+DROP TABLE entb, evb;
+DROP TABLE ent, ev, evk, segs, nums;
+set ndb_join_pushdown = @save_ndb_join_pushdown;
+set ndb_join_pushdown_aggregate = @save_ndb_join_pushdown_aggregate;

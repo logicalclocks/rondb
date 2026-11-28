@@ -63,7 +63,7 @@ After this plan it visits the 8 fragments of that entity.
   (`Dbspj::computeHash` → `handle_partition_hash`, DbspjMain.cpp:11674).
   Only scans are affected.
 - **DBSPJ prune machinery:** `T_CONST_PRUNE` (one fragment, resolved in
-  `scanFrag_prepare` :12888) and `T_PRUNE_PATTERN` (per parent row,
+  `execDIH_SCAN_TAB_CONF` :12888-12978) and `T_PRUNE_PATTERN` (per parent row,
   `scanFrag_parent_row` :13235, `computePartitionHash` :11853, `getNodes`
   :11956, `scanFrag_findFrag` :13222). Both assume one prune key → one
   fragment.
@@ -100,7 +100,7 @@ After this plan it visits the 8 fragments of that entity.
    `computePartitionHash`. It hashes the base-key columns of the prune key
    (xfrm for charset and varlen as today) and returns the grouped hash
    `(h / z) * z`.
-3. **`T_CONST_PRUNE` + interval** (`scanFrag_prepare`): `fragCount = z`
+3. **`T_CONST_PRUNE` + interval** (`execDIH_SCAN_TAB_CONF`): `fragCount = z`
    instead of 1. Handle `i` is resolved through `getNodes` with raw hash
    `H + i` (`distr_key_indicator = 0`; the worklog confirmed that
    `getNodes` reads `hashInfo[1]`). The ranges stay shared from the first
@@ -121,7 +121,7 @@ After this plan it visits the 8 fragments of that entity.
    from different parent rows add ranges to the same handle, as two
    parent rows on one fragment do today.
 5. **Completion:** `scanFrag_parent_batch_complete` counts pruned handles
-   without ranges as complete (worklog: to confirm). Fanout handles with
+   without ranges as complete (confirmed in F0, §8). Fanout handles with
    ranges start like any pruned handle.
 6. **Cleanup:** per-handle `m_rangePtrI` / `m_paramPtrI` release in
    `scanFrag_release_rangekeys` / `scanFrag_parent_batch_cleanup` /
@@ -195,8 +195,10 @@ moves from its worktree into the branch.
 
 ## 5. Tests
 
-How to count fragments: the DBSPJ counters in `ndbinfo.counters` (range
-scans received/sent, pruned range scans; names to confirm in F0) and
+How to count fragments: the DBSPJ counters in `ndbinfo.counters`
+(`RANGE_SCANS_RECEIVED`, `PRUNED_RANGE_SCANS_RECEIVED`,
+`CONST_PRUNED_RANGE_SCANS_RECEIVED`, and `LOCAL_RANGE_SCANS_SENT` +
+`REMOTE_RANGE_SCANS_SENT` for the fragment scans sent; §8) and
 `Ndb_pruned_scan_count` for mysqld roots. A pruned child scan visits `z`
 fragments per distinct base key; an unpruned one visits all of them.
 
@@ -254,3 +256,106 @@ fragments per distinct base key; an unpruned one visits all of them.
 | Outer-join agg bitmask with ranges spread over handles | §3.4 verification, LEFT-leaf tests on fanout and on PARTITION BY KEY tables |
 | Old DBSPJ, new API | Version gate; old DBSPJ drops prune info on fanout tables anyway |
 | `getNodes` cost: `z` calls per parent row | One per distinct `H` per batch (memoize the last `H`); F7 measures it |
+
+## 8. F0 findings (2026-11-28)
+
+Read on `RONDB-1124-ronsql-fixes` at `fc76d6f812c`. Line numbers are in
+`DbspjMain.cpp` unless a file is named.
+
+### 8.1 The design holds
+
+- **Const prune is resolved in `execDIH_SCAN_TAB_CONF`** (:12888 sets
+  `fragCount = 1`, :12951-12978 hashes the key, calls `getNodes` and fills
+  the one handle), not in `scanFrag_prepare`. F1's interval expansion goes
+  there: `fragCount = z`, then `getNodes(H + i)` for each of the `z`
+  handles. `data.m_frags_complete = data.m_fragCount` (:13002) already
+  follows `fragCount`.
+- **`getNodes` takes the raw hash from `hashInfo[1]`** with
+  `distr_key_indicator = 0` (:11963), so `H + i` needs no new variant.
+- **Completion:** `scanFrag_parent_batch_complete` (:13680) treats every
+  scan without `T_PRUNE_PATTERN` as "ranges on the first handle, start all
+  handles", const prune included, and for `T_PRUNE_PATTERN` marks the
+  handles without ranges complete. Both modes work for intervals
+  unchanged.
+- **Cleanup:** `scanFrag_release_rangekeys` (:15764) and
+  `scanFrag_cleanup` (:15858) already tell the modes apart by
+  `T_PRUNE_PATTERN` alone, so a const interval's shared ranges are freed
+  once from the first handle, and pattern copies once per handle. No
+  double free as long as every copy is its own section.
+- **Repeat:** only `T_REDUCE_KEYS` scans save and restore ranges
+  (`removeMatchedKeys` :14873, `scanFrag_parent_batch_repeat` :14733), and
+  `T_REDUCE_KEYS` is set only for unpruned firstMatch leaves (:3548).
+  Pruned repeatable scans keep their per-handle ranges
+  (`releaseAtSend = !repeatable`, :14270). Interval copies behave the
+  same. Keep the :3548 check on both prune bits, so an interval scan never
+  gets `T_REDUCE_KEYS`.
+- **Outer-join aggregate leaf (plan §3.4): verified.** DBLQH takes the
+  range number from the range header (`DblqhMain.cpp:27052`,
+  `(firstWord & 0xFFF0) >> 4`), which `scanFrag_fixupBound` filled with
+  the request-global `m_agg_range_cnt` index (:13439). DBSPJ sends the
+  global count as the bitmask size (:14446, :14483), and DBLQH sizes its
+  bitmask by it (`DblqhMain.cpp:28629`). So `z` copies of one range carry
+  the same number on every fragment, and the OR in `mergeAggMatchBitmask`
+  (:10849) means "matched on some fragment".
+- **DBSPJ counter names** (`ha_ndbinfo_sql.cc:198-238`):
+  `RANGE_SCANS_RECEIVED`, `PRUNED_RANGE_SCANS_RECEIVED`,
+  `CONST_PRUNED_RANGE_SCANS_RECEIVED`, `LOCAL_RANGE_SCANS_SENT`,
+  `REMOTE_RANGE_SCANS_SENT`. `join_pushdown.inc:4010-4106` reads them the
+  same way.
+
+### 8.2 Sites F1 has to change
+
+| Site | Today | With intervals |
+|------|-------|----------------|
+| `scanFrag_send` `keysToSend` (:13933) | per-handle sum when either prune bit is set | per-handle only for `T_PRUNE_PATTERN`; a const interval counts like an unpruned scan (`rangeCnt * frags_not_started`) |
+| `scanFrag_send` range source (:14045, :14267) | each handle sends its own ranges when either prune bit is set | for a const interval the other `z - 1` handles have no ranges of their own: they would send no bounds, that is, scan the whole fragment. The discriminator must become `T_PRUNE_PATTERN` alone. For `z = 1` this is the same behaviour (one handle, `releaseAtSend = !repeatable && frags_not_started == 1`) |
+| `estmMaxKeys` (:13890) | an unpruned scan multiplies the fanout estimate by `fragCount` | an interval scan reaches `z` fragments per key: multiply by `z` (an estimate only) |
+| `T_SCAN_PARALLEL` (:12739) | never set on a const-pruned scan (one fragment) | a const interval has `z` fragments; allow `T_SCAN_PARALLEL` when the API asked for it |
+
+### 8.3 New: a suspected wrong result, not specific to fanout tables (N1)
+
+In `scanFrag_parent_row`, a NULL in the `T_PRUNE_PATTERN` key returns at
+:13289-13303, before the key-pattern NULL branch (:13400-13429) that sends
+the NULL-extended row of an outer-joined aggregate leaf
+(`sendJoinAggNullRow`) or of an outer-joined aggregate ancestor
+(`propagateNullToAggLeaf`). The prune key holds the distribution key
+columns of the bound, so a NULL there is a NULL in the key too. The parent
+row then gets no range number either, so the completion pass
+(`handleAggLeafScanComplete`) does not inject it.
+
+Shape: `t LEFT JOIN c ON c.k = t.nullable_col` with aggregation, where
+`c` is a child index scan pruned on its distribution key (`PARTITION BY
+KEY(k)`, ordered index on `k`). Each parent row with a NULL key should
+count once, NULL-extended, and probably does not. Not fanout-specific:
+any pruned outer-joined aggregate scan leaf can hit it today. F2 would
+send fanout children down the same path. Probe:
+`ronsql_cte_dd_pruned_left_null` (§8.4); if it fails, the fix is to run
+the NULL handling of the key branch in the prune branch too, before F2.
+
+### 8.4 Tests written in F0
+
+These tests pin today's behaviour. The phases that change it re-record
+them, so each change shows in the result diff.
+
+- **mysqld, `ndb.ndb_partition_hash_fanout_spj`:** pushed joins on a
+  fanout table `ev` and on its `PARTITION BY KEY(entity_id)` twin `evk`:
+  results against the twin, EXPLAIN (pushed), the DBSPJ counter deltas of
+  a child scan by base key (today: `ev` not pruned, a range scan to all 8
+  fragments; `evk` pruned), the root-scan `ndb_pruned_scan_count` (today
+  0 on `ev`, 1 on `evk`), a LEFT JOIN with a parent without rows, and a
+  multi-batch join (10 000 child rows) compared pushed against not pushed.
+  The root table `ent` has one partition, so each query is one DBSPJ
+  request and the counters are deterministic.
+- **RonSQL, `ronsql_cte_dd_fanout_join` ×5 topologies**
+  (`body_fanout_join.inc`): aggregate and pass-through joins into a fanout
+  table and into its `PARTITION BY KEY` twin, a root with base-key
+  equality, a LEFT JOIN aggregate leaf with parents without rows, a fanout
+  table in a CTE body; value compares against mysqld. EXPLAIN pruning pins
+  come with F5.
+- **RonSQL, `ronsql_cte_dd_pruned_left_null`** (base suite): the N1 probe
+  on the `PARTITION BY KEY` twin, plus the same query on the fanout
+  table, which is unpruned today.
+- **NDB API (`testPartitioning` `fanout_spj_*`)** come with F3, since they
+  need the API change. The existing `fanout_*` cases create their tables
+  through the NDB API and are registered in no `run-test/*.txt` file; the
+  new cases follow the project rule and use tables created through mysqld.
