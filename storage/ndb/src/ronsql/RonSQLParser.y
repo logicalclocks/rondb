@@ -213,6 +213,12 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_KW_LEFT T_KW_OUTER
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
+%token T_DATE
+/* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
+ * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
+ * As T_AND it could end the upper bound as well as continue it with a
+ * condition: a reduce/reduce conflict that precedence does not resolve. */
+%token T_BETWEEN T_BETWEEN_AND
 
 // RonSQLPreparer.cpp needs some values that are inequal to all tokens. They
 // need to be declared here but aren't used in the lexer or parser.
@@ -245,8 +251,11 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %left T_OR
 %left T_XOR
 %left T_AND
-%precedence T_NOT
-%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN
+/* Right associative for NOT a NOT BETWEEN b AND c, where the second NOT is
+ * shifted: NOT (a NOT BETWEEN b AND c). */
+%right T_NOT
+/* BETWEEN binds as the comparisons do, like LIKE and IN. */
+%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN T_BETWEEN
 %left T_BITWISE_OR
 %left T_BITWISE_AND
 %left T_BITSHIFT_LEFT T_BITSHIFT_RIGHT
@@ -654,6 +663,9 @@ where_opt:
 cond_expr:
   column_ref                            { initptr($$); $$->op = T_IDENTIFIER; $$->col_idx = $1.column_idx(context); }
 | T_STRING                              { initptr($$); $$->op = T_STRING; $$->string = $1; }
+/* DATE 'YYYY-MM-DD', the standard date literal: the string, checked to be a
+ * date. */
+| T_DATE T_STRING                       { $$ = context->date_literal($2); }
 | T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
 | T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
 | T_MINUS cond_expr %prec T_UNARY_MINUS
@@ -674,6 +686,21 @@ cond_expr:
 | cond_expr T_LT cond_expr              { init_cond($$, $1, T_LT, $3); }
 | cond_expr T_NOT_EQUALS cond_expr      { init_cond($$, $1, T_NOT_EQUALS, $3); }
 | cond_expr T_LIKE cond_expr            { init_cond($$, $1, T_LIKE, $3); }
+/* a BETWEEN b AND c is a >= b AND a <= c, and a NOT BETWEEN b AND c is
+ * a < b OR a > c (Context::between), so the rest of the pipeline never
+ * sees a BETWEEN. */
+| cond_expr T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $3, $5, /*negated*/false,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
+| cond_expr T_NOT T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $4, $6, /*negated*/true,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
 | cond_expr T_IN T_LEFT in_list T_RIGHT {
     /* Expand col IN (a, b, c) to col = a OR col = b OR col = c */
     ConditionalExpression* item = $4;
@@ -707,8 +734,20 @@ cond_expr:
 | cond_expr T_BITWISE_AND cond_expr     { init_cond($$, $1, T_BITWISE_AND, $3); }
 | cond_expr T_BITSHIFT_LEFT cond_expr   { init_cond($$, $1, T_BITSHIFT_LEFT, $3); }
 | cond_expr T_BITSHIFT_RIGHT cond_expr  { init_cond($$, $1, T_BITSHIFT_RIGHT, $3); }
-| cond_expr T_PLUS cond_expr            { init_cond($$, $1, T_PLUS, $3); }
-| cond_expr T_MINUS cond_expr           { init_cond($$, $1, T_MINUS, $3); }
+/* date + INTERVAL n unit and INTERVAL n unit + date are DATE_ADD(date,
+ * INTERVAL n unit), and date - INTERVAL n unit is DATE_SUB(date, INTERVAL n
+ * unit), as in MySQL. */
+| cond_expr T_PLUS cond_expr            {
+    if ($3->op == T_INTERVAL)
+      init_cond($$, $1, T_DATE_ADD, $3);
+    else if ($1->op == T_INTERVAL)
+      init_cond($$, $3, T_DATE_ADD, $1);
+    else
+      init_cond($$, $1, T_PLUS, $3);
+  }
+| cond_expr T_MINUS cond_expr           {
+    init_cond($$, $1, $3->op == T_INTERVAL ? T_DATE_SUB : T_MINUS, $3);
+  }
 | cond_expr T_MULTIPLY cond_expr        { init_cond($$, $1, T_MULTIPLY, $3); }
 | cond_expr T_SLASH cond_expr           { init_cond($$, $1, T_SLASH, $3); }
 | cond_expr T_DIV cond_expr             { init_cond($$, $1, T_DIV, $3); }

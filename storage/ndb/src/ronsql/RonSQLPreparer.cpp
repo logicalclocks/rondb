@@ -6987,9 +6987,17 @@ append_non_correlation_where(ArenaSqlBuilder& sql,
                              Uint32 count)
 {
   for (Uint32 i = 0; i < count; i++)
+  {
+    const LexString& span = conditions[i]->conjunct_sql;
+    // The two comparisons a BETWEEN was parsed into (Context::between) are
+    // consecutive conjuncts with the span of the BETWEEN: write it once.
+    if (i > 0 && conditions[i - 1]->conjunct_sql.str == span.str &&
+        conditions[i - 1]->conjunct_sql.len == span.len)
+      continue;
     sql << (i == 0 ? " WHERE (" : " AND (")
-        << original_subquery_span(inner_stmt, conditions[i]->conjunct_sql)
+        << original_subquery_span(inner_stmt, span)
         << ")";
+  }
 }
 }  // namespace
 
@@ -20207,7 +20215,8 @@ RonSQLPreparer::inexact_comparison_constant(NdbDictionary::Column::Type type,
     } else {
       return false;
     }
-    // A DATE literal is refused by encode_constant.
+    // A date is its midnight (encode_constant), which the type holds at
+    // any precision.
     if (mt.time_type != MYSQL_TIMESTAMP_DATETIME) return false;
     if (precision < 0 || precision > DATETIME_MAX_DECIMALS) return false;
     const unsigned int dec = static_cast<unsigned int>(precision);
@@ -20818,11 +20827,22 @@ RonSQLPreparer::encode_constant(struct ConditionalExpression *ce,
       retlen = 4 + static_cast<Uint32>(precision + 1) / 2;
     require_run(retlen <= binlen, "Temporal precision out of range.");
     int warnings = 0;
+    if (mt.time_type == MYSQL_TIMESTAMP_DATE &&
+        timetype == MYSQL_TIMESTAMP_DATETIME) {
+      // A date compared with a DATETIME or TIMESTAMP column is the midnight
+      // that starts it, as in MySQL: dt >= DATE '1995-01-01' and
+      // dt >= '1995-01-01' are dt >= '1995-01-01 00:00:00'.  A MYSQL_TIME
+      // of a date has no time part, and midnight has no fraction, so the
+      // column holds it at any precision.  The other way round stays
+      // refused: a constant with a time part lies between two values of a
+      // DATE column.
+      mt.time_type = MYSQL_TIMESTAMP_DATETIME;
+    }
     if (unlikely(mt.time_type != timetype)) {
       throw RonSQLPermanentError("DATE/DATETIME/TIMESTAMP column compared to"
                                  " a valid date/time constant of the wrong"
-                                 " type. Note that presence/absence of the"
-                                 " time part must match.");
+                                 " type. Note that a DATE column takes only"
+                                 " a constant without a time part.");
     }
     switch (type) {
     case NdbDictionary::Column::Type::Date: {
@@ -25013,6 +25033,125 @@ RonSQLPreparer::Context::case_condition(struct ConditionalExpression* ce)
         RonSQLErrorClass::UNSUPPORTED,
         "A subquery is not supported in a CASE condition.");
   return ce;
+}
+
+/*
+ * The AND of a BETWEEN ... AND.  In `a BETWEEN b AND c` the grammar cannot
+ * tell this AND from the AND of two conditions: with one token for both,
+ * `c` could end the BETWEEN or be the left side of a longer condition, a
+ * reduce/reduce conflict.  So the lexer returns it as T_BETWEEN_AND.  It is
+ * the first AND after the BETWEEN at the parenthesis depth of the BETWEEN:
+ * an AND inside a parenthesis opened after it belongs to a bound, as in
+ * a BETWEEN (SELECT MIN(x) FROM t WHERE p AND q) AND 5.  A BETWEEN in the
+ * lower bound of another one is read before the outer one's AND, hence
+ * the stack.
+ */
+void
+RonSQLPreparer::Context::lex_left_paren()
+{
+  m_lex_paren_depth++;
+}
+
+void
+RonSQLPreparer::Context::lex_right_paren()
+{
+  if (m_lex_paren_depth > 0) m_lex_paren_depth--;
+  // A BETWEEN whose parenthesis ends before its AND is a syntax error, which
+  // the parser reports at this parenthesis.
+  while (m_lex_pending_between != NULL &&
+         m_lex_pending_between->paren_depth > m_lex_paren_depth)
+  {
+    m_lex_pending_between = m_lex_pending_between->outer;
+  }
+}
+
+void
+RonSQLPreparer::Context::lex_between()
+{
+  PendingBetween* pending = get_allocator()->alloc_exc<PendingBetween>(1);
+  pending->paren_depth = m_lex_paren_depth;
+  pending->outer = m_lex_pending_between;
+  m_lex_pending_between = pending;
+}
+
+bool
+RonSQLPreparer::Context::lex_and_ends_between()
+{
+  if (m_lex_pending_between == NULL ||
+      m_lex_pending_between->paren_depth != m_lex_paren_depth)
+    return false;
+  m_lex_pending_between = m_lex_pending_between->outer;
+  return true;
+}
+
+/*
+ * DATE 'YYYY-MM-DD', the date literal of standard SQL, as TPC-H writes its
+ * dates.  It becomes the string constant it holds: a constant is compared
+ * in the type of the column it is compared with (encode_constant), so the
+ * string is a date wherever it meets a DATE column, and date arithmetic
+ * (DATE '1998-12-01' - INTERVAL '90' DAY) takes a string as its date.  The
+ * text is checked here, with the rules of rondb_str_to_mysql_time(), so
+ * that DATE 'x' fails as a statement and not only where it is used.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::date_literal(LexString text)
+{
+  MYSQL_TIME date;
+  MYSQL_TIME_STATUS status;
+  if (str_to_datetime(text.str, text.len, &date, 0, &status) ||
+      status.warnings != 0 ||
+      status.m_deprecation.m_kind !=
+          MYSQL_TIME_STATUS::DEPRECATION::DEPR_KIND::DP_NONE ||
+      date.time_type != MYSQL_TIMESTAMP_DATE)
+  {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::SEMANTIC,
+        "A DATE literal must be a date without a time part, as in "
+        "DATE '1998-12-01'.");
+  }
+  ConditionalExpression* ce =
+      get_allocator()->alloc_exc<ConditionalExpression>(1);
+  ce->conjunct_sql = LexString{NULL, 0};
+  ce->op = T_STRING;
+  ce->string = text;
+  return ce;
+}
+
+/*
+ * value BETWEEN low AND high is value >= low AND value <= high, and
+ * value NOT BETWEEN low AND high is value < low OR value > high.  Both hold
+ * for NULL operands too: each side is the definition of the other in SQL's
+ * three-valued logic.  The comparisons are ordinary ones, so index bounds,
+ * pushed filters and keys are made of them as of comparisons written out.
+ *
+ * `value` is the left operand of both comparisons, one node as the left
+ * operand of an IN list is.  A subquery there would be met twice by the
+ * passes that run and replace subqueries, so it is refused; a bound can be
+ * a subquery.
+ *
+ * The two comparisons of a BETWEEN are conjuncts of the WHERE clause they
+ * are in, and decorrelation copies the source text of a conjunct
+ * (conjunct_sql): each has the text of the whole BETWEEN, which
+ * append_non_correlation_where() writes once.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::between(struct ConditionalExpression* value,
+                                 struct ConditionalExpression* low,
+                                 struct ConditionalExpression* high,
+                                 bool negated, LexString sql)
+{
+  if (RonSQLPreparer::ce_has_subquery(value))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "A subquery is not supported as the value that BETWEEN tests.");
+  ArenaMalloc* amalloc = get_allocator();
+  ConditionalExpression* lower =
+      new_condition_node(amalloc, negated ? T_LT : T_GE, value, low);
+  ConditionalExpression* upper =
+      new_condition_node(amalloc, negated ? T_GT : T_LE, value, high);
+  lower->conjunct_sql = sql;
+  upper->conjunct_sql = sql;
+  return new_condition_node(amalloc, negated ? T_OR : T_AND, lower, upper);
 }
 
 /*

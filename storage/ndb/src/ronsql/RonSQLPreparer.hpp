@@ -179,6 +179,16 @@ public:
     size_t m_err_len = 0;
     int m_subquery_depth = 0;
     AggregationAPICompiler* m_inner_agg = NULL;
+    // Lexer state for the AND of BETWEEN ... AND (lex_and_ends_between()):
+    // the parenthesis depth, and for each BETWEEN whose AND is not yet read
+    // the depth it was read at, the innermost first.
+    struct PendingBetween
+    {
+      Uint32 paren_depth;
+      PendingBetween* outer;
+    };
+    Uint32 m_lex_paren_depth = 0;
+    PendingBetween* m_lex_pending_between = NULL;
     // Authorization inventory (see m_access_scopes): recording is on only
     // while bison runs, so post-parse AST rewrites add nothing to it.
     bool m_collect_access = false;
@@ -221,6 +231,26 @@ public:
     // there.
     struct ConditionalExpression* case_condition(
         struct ConditionalExpression* ce);
+    // The lexer calls these for ( and ), for BETWEEN, and for AND.
+    // lex_and_ends_between() returns true for the AND of a BETWEEN ... AND,
+    // which the lexer then returns as T_BETWEEN_AND: the first AND after
+    // the BETWEEN that is not inside a parenthesis opened after it.
+    void lex_left_paren();
+    void lex_right_paren();
+    void lex_between();
+    bool lex_and_ends_between();
+    // DATE 'text': returns the string constant 'text'.  Throws (SEMANTIC)
+    // unless the text is a date without a time part.
+    struct ConditionalExpression* date_literal(LexString text);
+    // value BETWEEN low AND high: returns value >= low AND value <= high,
+    // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
+    // is the source text of the whole condition.  Throws (UNSUPPORTED) when
+    // `value` has a subquery.
+    struct ConditionalExpression* between(
+        struct ConditionalExpression* value,
+        struct ConditionalExpression* low,
+        struct ConditionalExpression* high,
+        bool negated, LexString sql);
     // Throws (UNSUPPORTED) unless the left-hand side of every ON equality
     // in `conditions` is qualified with the alias of the joined `table`.
     void check_join_conditions(const struct TableRef& table,

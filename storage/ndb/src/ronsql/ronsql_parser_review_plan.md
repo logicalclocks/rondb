@@ -1,7 +1,7 @@
 # RonSQL parser review and cleanup plan
 
 Review started: 2026-10-27
-Updated: 2026-11-03
+Updated: 2026-11-28 (RONDB-1167 feature status, under "Feature candidates")
 Original baseline: 7128c75dca405f5e0fff6be19ae2b584beb1566d
 Cleanup review baseline: 45a7568faed6fe58aca99170be3a50c03a4495c9
 Follow-up review baseline: 6b0b7da91c5dacf5d6401b2ec65135fa7d254ecb
@@ -1029,7 +1029,8 @@ ordinary SQL comments and broader floating-literal spellings.
 ORDER BY ordinals can reuse OUTPUT_REF with range validation.
 Ordinary aggregate aliases in HAVING need explicit register and AVG handling.
 
-NOT LIKE and BETWEEN need lowering, precedence and NULL-semantics review.
+NOT LIKE needs lowering, precedence and NULL-semantics review.
+BETWEEN is written, see "RONDB-1167: TPC-H syntax" below.
 Do not classify general NOT IN subqueries as a syntax-only addition.
 
 Explicit unary-minus precedence in both expression grammars, using
@@ -1041,6 +1042,111 @@ General SELECT expressions, richer CASE, nested subqueries, DISTINCT, UNION,
 window functions and OFFSET require broader semantic/execution design.
 Long-term direction: syntax AST, scoped resolution, validation, explicit
 lowering, compilation. Avoid undertaking that redesign as one cleanup patch.
+
+### RONDB-1167: TPC-H syntax (status 2026-11-28)
+
+Goal: run TPC-H queries as the benchmark writes them.
+
+**Comma joins: done, tested by the user and pushed (48a684bb8bd).**
+`FROM a, b WHERE a.x = b.y` in aggregate queries and CTE bodies. A statement
+is planned as written; only when QueryPlanner::plan refuses a comma table
+does RonSQLPreparer::plan_joins() take the join keys from the WHERE
+equalities (class CommaJoinLinker) and plan once more. Tests:
+ronsql.ronsql_comma_join, six `*-comma` cases in rdrs2-ronsqltpch.
+
+**DATE literals, date arithmetic and BETWEEN: done 2026-11-28, tested by
+the user.** All three are rewritten by the parser into forms the preparer
+already ran:
+- `DATE 'x'` is the string `'x'`, checked to be a date without a time part
+  (Context::date_literal()).
+- `d + INTERVAL n unit` and `INTERVAL n unit + d` are
+  `DATE_ADD(d, INTERVAL n unit)`, and `d - INTERVAL n unit` is
+  `DATE_SUB(d, INTERVAL n unit)` (grammar actions).
+- `a BETWEEN b AND c` is `a >= b AND a <= c`, and `a NOT BETWEEN b AND c` is
+  `a < b OR a > c` (Context::between()). The AND of a BETWEEN is the token
+  T_BETWEEN_AND, which the lexer makes of the first AND after the BETWEEN at
+  its parenthesis depth (Context::lex_and_ends_between()): as T_AND it gave
+  a reduce/reduce conflict. T_NOT is now %right, for
+  `NOT a NOT BETWEEN b AND c`.
+Tests: ronsql.ronsql_between_date, five cases in rdrs2-ronsqltpch
+(datescan-between, Q12-interval, Q3-dates, Q5-dates, Q10-between).
+ronsql_null_logic_paths lost its "BETWEEN is not implemented" case, and its
+`NOT LIKE` / `NOT IN` syntax errors are now reported at LIKE / IN, not at
+NOT.
+
+**A date on a DATETIME or TIMESTAMP column: done 2026-11-28, tested by the
+user.** encode_constant() refused a constant without a time part
+on these columns ("presence/absence of the time part must match"), so
+`dt >= DATE '1995-01-01'` and `dt >= '1995-01-01'` failed on a stored
+column, while a CTE output (cte_temporal_constant()) and a MIN / MAX in
+HAVING (having_string_to_datetime()) took the date as its midnight, as
+MySQL does. encode_constant() now does the same, for a string and for a
+DATE_ADD / DATE_SUB result; a TIMESTAMP reads the midnight as UTC, as every
+TIMESTAMP constant. A constant with a time part on a DATE column is still
+refused there. Tests: bd-20 to bd-27 and bd-e7 in
+ronsql.ronsql_between_date, EncodeConstantUnitTest (test_temporals).
+
+#### Comma joins: work left
+
+Functional gaps:
+- **FROM orders that fork.** The root is always the first table in FROM and
+  the join tree is never turned into a chain. TPC-H Q10 as written
+  (`customer, orders, lineitem, nation`: nation joins customer while
+  lineitem joins orders) should be refused by the aggregation-leaf rule
+  (by reading the code, not run); it runs with lineitem first (Q10-comma).
+  Needs a choice of root, or chaining of the lookup
+  branches (compare F-fanout in
+  `claude_files/pushdown_join_aggregation/cte_fix_plan.md`).
+- **Equalities under OR.** A join key is a top-level AND conjunct. TPC-H
+  Q19 repeats `p_partkey = l_partkey` in each OR branch; the common
+  equality would have to be factored out.
+- **Queries without aggregates.** `SELECT a.x, b.y FROM a, b WHERE ...` is
+  refused by the projection-only gate in parse(), before the rewrite runs.
+- **CTEs.** A grouped CTE joined with a comma is refused, and an equality
+  between a table and a CTE is not taken as a join key.
+- **Keys from two parents.** A comma table takes all its key columns from
+  one placed table.
+
+Paths without a test:
+- a table read through a unique hash index (KEY_UNIQUE_INDEX);
+- a key of several columns (two equalities to one parent);
+- a comma join together with a SELECT-list subquery (num_injected_joins);
+- a self-join of one table under two aliases.
+
+Housekeeping:
+- The refusal still says that only a CTE without GROUP BY can be joined
+  with a comma. Changing it re-records ronsql_cte_scalar (ronsql and
+  ronsql_jit) and ronsql_comma_join.
+- No user documentation and no claude_files notes yet.
+
+#### Dates and BETWEEN: limits
+
+- `DATE 'x'` is a string constant: it is compared in the type of the column
+  it meets, as every RonSQL constant is. With a DATE column that is a date
+  comparison, and with a DATETIME / TIMESTAMP column the date is its
+  midnight (TIMESTAMP: in UTC, where MySQL uses the session time zone).
+  With a CHAR / VARCHAR column it is a text comparison, where MySQL
+  compares as dates.
+- A constant with a time part on a stored DATE column is refused
+  (encode_constant()), where MySQL compares as datetimes; on a DATE CTE
+  output it is rewritten to a comparison with the date
+  (emit_cte_temporal_filter_atom()).
+- Date arithmetic is done on constants only (`o_date + INTERVAL 1 DAY` is
+  refused), and gives the constant DATE_ADD gave before (I_MYSQL_TIME).
+  That constant is taken where a DATE_ADD was taken, which is not
+  everywhere a string is: is_having_string_operand(), the is_const of the
+  CTE-column filter, the GREATEST / LEAST comparand and the OR-atom routing
+  in classify_where_by_table() name T_STRING only. Not checked one by one.
+  Folding to the text of the date would make it a string everywhere.
+- A subquery as the value that BETWEEN tests is refused: the value is one
+  node under both comparisons, and the subquery passes would meet it
+  twice. A bound can be a subquery. (The left operand of an IN list is
+  shared the same way and is not refused.)
+- BETWEEN compares the value with each bound in the column's type. MySQL
+  converts all three operands to one type; the two agree when the types do.
+- `&&` is not the AND of a BETWEEN, as in MySQL.
+- No `TIME '...'` or `TIMESTAMP '...'` literal, and `x NOT LIKE p` and
+  `x NOT IN (...)` are still syntax errors.
 
 ## Training module deliverable
 

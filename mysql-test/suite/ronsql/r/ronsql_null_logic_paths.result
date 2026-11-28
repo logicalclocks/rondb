@@ -6643,14 +6643,14 @@ ronsql_cli caught exception: CASE condition atom: only =, !=, <, <=, >, >= suppo
 === parse-e1: NOT LIKE is a syntax error (b02 writes NOT (s LIKE 'a%')) ===
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) AS n FROM nl_t WHERE s NOT LIKE 'a%';
-!                                        ^^^
+!                                            ^^^^
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 
 === parse-e2: NOT IN is a syntax error (b12 writes NOT (flt IN (11, 66))) ===
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) AS n FROM nl_t WHERE flt NOT IN (11, 66);
-!                                          ^^^
+!                                              ^^
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 
@@ -6661,14 +6661,7 @@ Syntax error in SQL statement: Unexpected at this point
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 
-=== parse-e4: BETWEEN is not implemented (b17 writes flt >= 11 AND flt <= 60) ===
-Syntax error in SQL statement: Unimplemented keyword. If this was intended as an identifier, use backtick quotation.
-> SELECT COUNT(*) AS n FROM nl_t WHERE flt BETWEEN 11 AND 60;
-!                                          ^^^^^^^
-Error handling: RPE
-ronsql_cli caught exception: Syntax error.
-
-=== parse-e5: <=> is not implemented ===
+=== parse-e4: <=> is not implemented ===
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) AS n FROM nl_t WHERE flt <=> 11;
 !                                            ^
