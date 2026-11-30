@@ -32,6 +32,13 @@
 #include <signaldata/TransIdAI.hpp>
 #include "NdbInfo.hpp"
 #include "SignalSender.hpp"
+#include <EventLogger.hpp>
+#include <NdbTick.h>
+
+/* How long receive() waits for the scanned node's next DBINFO signal.
+ * A batch is a handful of rows which DBINFO answers at once, so a wait
+ * this long means the request or its reply was lost. */
+static constexpr Uint32 DBINFO_SCAN_WAIT_MILLIS = 30000;
 
 NdbInfoScanNodes::NdbInfoScanNodes(Ndb_cluster_connection *connection,
                                    const NdbInfo::Table *table, Uint32 max_rows,
@@ -201,14 +208,35 @@ int NdbInfoScanNodes::sendDBINFO_SCANREQ(void) {
 
 int NdbInfoScanNodes::receive(void) {
   DBUG_ENTER("NdbInfoScanNodes::receive");
+  /* Other signals (node events) also end a waitFor(), so the time is
+   * counted here, from the request or the last DBINFO signal. */
+  NDB_TICKS wait_start = NdbTick_getCurrentTicks();
   while (true) {
-    const SimpleSignal *sig = m_signal_sender->waitFor();
-    if (!sig) DBUG_RETURN(-1);
+    const Uint64 waited =
+        NdbTick_Elapsed(wait_start, NdbTick_getCurrentTicks()).milliSec();
+    const SimpleSignal *sig =
+        (waited < DBINFO_SCAN_WAIT_MILLIS)
+            ? m_signal_sender->waitFor(DBINFO_SCAN_WAIT_MILLIS -
+                                       (Uint32)waited)
+            : nullptr;
+    if (!sig) {
+      /* Without this the caller waits for ever: a node that stays up
+       * sends no NODE_FAILREP.  Seen at mysqld start, in the ndbinfo
+       * schema install, when the data nodes connect at that moment. */
+      g_eventLogger->warning(
+          "NdbInfo: no answer from node %u in %u ms to the scan of "
+          "table %u (%u of %u rows received), giving up",
+          m_node_id, DBINFO_SCAN_WAIT_MILLIS, m_table->getTableId(),
+          m_rows_received, m_rows_confirmed);
+      m_state = Error;
+      DBUG_RETURN(NdbInfo::ERR_ClusterFailure);
+    }
     // sig->print();
 
     int sig_number = sig->readSignalNumber();
     switch (sig_number) {
       case GSN_DBINFO_TRANSID_AI: {
+        wait_start = NdbTick_getCurrentTicks();
         if (execDBINFO_TRANSID_AI(sig)) continue;  // Wait for next signal
 
         if (m_rows_received < m_rows_confirmed)
@@ -238,6 +266,7 @@ int NdbInfoScanNodes::receive(void) {
       }
 
       case GSN_DBINFO_SCANCONF: {
+        wait_start = NdbTick_getCurrentTicks();
         if (execDBINFO_SCANCONF(sig)) continue;  // Wait for next signal
 
         if (m_rows_received < m_rows_confirmed)

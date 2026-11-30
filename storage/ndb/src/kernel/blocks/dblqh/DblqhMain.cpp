@@ -27210,6 +27210,19 @@ void Dblqh::check_send_scan_hb_rep(Signal *signal, ScanRecord *scanPtrP,
   const Uint32 now = cLqhTimeOutCount;  // measure in 10ms
   const Uint32 last =
       scanPtrP->scanTcWaiting;  // last time we reported to TC (10ms)
+  if (unlikely(last == 0)) {
+    /**
+     * No request from DBTC is outstanding, the scan has sent SCAN_FRAGCONF
+     * and waits for SCAN_NEXTREQ. We come here when such a scan is closed
+     * without a request from DBTC, which is what the take over of a failed
+     * TC node does (lqhTransNextLab -> closeScanRequestLab ->
+     * scanReleaseLocksLab). Nobody waits for a heartbeat, and time_waiting
+     * below would be the time since this block started, which sent a
+     * SCAN_HBREP to the failed node.
+     */
+    jam();
+    return;
+  }
   const Uint32 timeout = cTransactionDeadlockDetectionTimeout;  // (ms)
   const Uint32 limit = timeout / 16;
   const Uint32 time_waiting = (now - last) * 10;  // Convert to ms
@@ -49523,7 +49536,10 @@ Dblqh::update_rate_usage(Uint32 tableId,
         ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
         (milli_secs >= 50))) {
     /* Send report about changes to DBTC */
-    jam();
+    /* A query thread calls this on the LDM instance it executes for
+     * (m_ldm_instance_used), so the jam buffer of this block is another
+     * thread's: jam in the executing thread's own buffer. */
+    thrjam(getThrJamBuf());
     send_database_quota_rep(dbPtr, now);
   }
   if (unlikely(m_is_query_block)) {

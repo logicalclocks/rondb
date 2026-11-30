@@ -4029,7 +4029,11 @@ int main(int argc, char **argv) {
       std::cerr << "Cannot connect to cluster management server" << std::endl;
       return EXIT_FAILURE;
     }
-    if (cluster_connection.wait_until_ready(30, 0)) {
+    /* The second timeout is for the data nodes still missing once the
+     * first one is alive.  With 0 the call returns 1 at once when it runs
+     * between the connects of two data nodes, which this check takes for
+     * a failure. */
+    if (cluster_connection.wait_until_ready(30, 30)) {
       std::cerr << "Cluster was not ready within 30 secs" << std::endl;
       return EXIT_FAILURE;
     }
