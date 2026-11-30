@@ -1317,6 +1317,17 @@ class Dbspj : public SimulatedBlock {
        */
       T_CTE_INDIRECT_FEED = 0x20000000,
 
+      /**
+       * The first scan of a CTE body (no parent). It scans this
+       * worker's share of the fragments of its table: fragment f is
+       * scanned by the worker holding fragment (f % R) of the query's
+       * routing table, R being the routing table's fragment count
+       * (cteRootShareHolds). It is prepared like a child scan: DIH
+       * gives the fragments and their nodes, and execDIH_SCAN_TAB_CONF
+       * keeps the share, which can be empty.
+       */
+      T_CTE_ROOT_SHARE = 0x40000000,
+
       // End marker...
       T_END = 0
     };
@@ -1528,6 +1539,18 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_rootResultData;
     Uint32 m_rootFragId;
     Uint32 m_rootFragCnt;
+    /**
+     * The fragments of the routing table this worker holds, which give
+     * its share of the fragments of each CTE body's first scan
+     * (T_CTE_ROOT_SHARE), set by cteRootShareInit at the first one:
+     * the routing table's fragment count, 0 before, and the fragment
+     * ids of a MultiFrag request modulo that count (m_cteRootFragCnt of
+     * them; nullptr when the request has the single fragment
+     * m_rootFragId).
+     */
+    Uint32 m_cteRootPartitionCount;
+    Uint32 m_cteRootFragCnt;
+    Uint32 *m_cteRootFragIds;
     Uint32 m_transId[2];
     Uint32 m_user_id;
     TreeNode_list::Head m_nodes;
@@ -2167,8 +2190,9 @@ class Dbspj : public SimulatedBlock {
                            const RowPtr &);
   Uint32 scanFrag_nullKeyParentRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
                                    const RowPtr &);
-  Uint32 cteRootFragInstance(Uint32 cteTableId, Uint32 rootTableId,
-                             Uint32 fragId, Uint32 &instanceNo);
+  Uint32 cteRootShareInit(Ptr<Request>, const Signal *startSignal);
+  bool cteRootShareHolds(const Request *, Uint32 fragId) const;
+  void scanFrag_dropPruneKey(Ptr<Request>, Ptr<TreeNode>);
   void scanFrag_fixupBound(Uint32 ptrI, Uint32);
   void scanFrag_send(Signal *, Ptr<Request>, Ptr<TreeNode>);
   Uint32 scanFrag_send(Signal *signal, Ptr<Request> requestPtr,

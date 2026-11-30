@@ -17,6 +17,15 @@
 #           fv_ent 1..25, so parents 26..30 have no rows
 #   fj_evk  twin of fj_ev with PARTITION BY KEY(fv_ent): one base key in
 #           one fragment, so DBSPJ prunes its child scans today
+#   fj_evk48, fj_evk4
+#           twins of fj_evk with 48 and 4 partitions: more and fewer
+#           fragments than fj_ent has in every suite (8 to 32)
+#
+# A CTE body's first scan reads a share of the fragments of its table in
+# each DBSPJ worker, given by the worker's fragments of the main query's
+# table (Dbspj::cteRootShareHolds).  fj-9 has 8 fragments of fj_ev under
+# 8 to 32 of fj_ent; fj-11 and fj-12 have more and fewer in every suite;
+# fj-13 has a main scan that the NDB API would prune to one fragment.
 #
 # Case map (fj-N):
 #   1  aggregate, INNER child scan by the base key into fj_ev
@@ -30,6 +39,9 @@
 #   8  the same on fj_evk
 #   9  fj_ev in a CTE body, the CTE joined by the base key
 #  10  fj_ev in a CTE body with base-key equality
+#  11  fj-9 over fj_evk48: the CTE body's table has more fragments
+#  12  fj-9 over fj_evk4: the CTE body's table has fewer fragments
+#  13  CTE over fj_ent, main scan of fj_evk with a partition key equality
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -67,6 +79,22 @@ CREATE TABLE fj_evk (
   PRIMARY KEY (fv_ent, fv_ts, fv_id)
 ) ENGINE=NDB
 PARTITION BY KEY (fv_ent) PARTITIONS 8;
+CREATE TABLE fj_evk48 (
+  fv_ent INT NOT NULL,
+  fv_ts  INT NOT NULL,
+  fv_id  INT NOT NULL,
+  fv_val INT NOT NULL,
+  PRIMARY KEY (fv_ent, fv_ts, fv_id)
+) ENGINE=NDB
+PARTITION BY KEY (fv_ent) PARTITIONS 48;
+CREATE TABLE fj_evk4 (
+  fv_ent INT NOT NULL,
+  fv_ts  INT NOT NULL,
+  fv_id  INT NOT NULL,
+  fv_val INT NOT NULL,
+  PRIMARY KEY (fv_ent, fv_ts, fv_id)
+) ENGINE=NDB
+PARTITION BY KEY (fv_ent) PARTITIONS 4;
 INSERT INTO fj_nums VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
 INSERT INTO fj_ent
   SELECT a.n * 10 + b.n + 1,
@@ -80,6 +108,8 @@ INSERT INTO fj_ev
   SELECT e.fe_id, t.n, e.fe_id * 100 + t.n, MOD(e.fe_id * 7 + t.n, 50)
   FROM fj_ent e, fj_nums t WHERE e.fe_id <= 25;
 INSERT INTO fj_evk SELECT * FROM fj_ev;
+INSERT INTO fj_evk48 SELECT * FROM fj_ev;
+INSERT INTO fj_evk4 SELECT * FROM fj_ev;
 --enable_warnings
 --enable_query_log
 
@@ -260,10 +290,89 @@ WITH c AS (
 SELECT COUNT(*) AS cnt, SUM(c.s) AS total
 FROM c|
 
+--echo
+--echo === fj-11: CTE body table with more fragments than the main table ===
+let $QUERY=
+WITH c AS (
+  SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+  FROM fj_evk48 AS v
+  GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH c AS (
+  SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+  FROM fj_evk48 AS v
+  GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg|
+
+--echo
+--echo === fj-12: CTE body table with fewer fragments than the main table ===
+let $QUERY=
+WITH c AS (
+  SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+  FROM fj_evk4 AS v
+  GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH c AS (
+  SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+  FROM fj_evk4 AS v
+  GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg|
+
+--echo
+--echo === fj-13: CTE query whose main scan has a partition key equality ===
+let $QUERY=
+WITH c AS (
+  SELECT e.fe_seg AS seg, COUNT(*) AS n
+  FROM fj_ent AS e
+  GROUP BY e.fe_seg
+)
+SELECT v.fv_ts, SUM(c.n) AS total
+FROM fj_evk AS v
+JOIN c ON c.seg = v.fv_ts
+WHERE v.fv_ent = 3
+GROUP BY v.fv_ts;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH c AS (
+  SELECT e.fe_seg AS seg, COUNT(*) AS n
+  FROM fj_ent AS e
+  GROUP BY e.fe_seg
+)
+SELECT v.fv_ts, SUM(c.n) AS total
+FROM fj_evk AS v
+JOIN c ON c.seg = v.fv_ts
+WHERE v.fv_ent = 3
+GROUP BY v.fv_ts|
+
 DELIMITER ;|
 
 --disable_query_log
 --disable_warnings
+DROP TABLE fj_evk4;
+DROP TABLE fj_evk48;
 DROP TABLE fj_evk;
 DROP TABLE fj_ev;
 DROP TABLE fj_ent;

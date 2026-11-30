@@ -56,11 +56,7 @@ struct DbspjErr {
     InvalidAggregateFlags = 20022,
     // A CTE group key or CTE_LOOKUP key over MAX_KEY_SIZE_IN_WORDS words
     // (E-23); also sent by DBLQH's CTE redistribution.
-    CteKeyTooLong = 20023,
-    // A CTE root scan scans the fragments of the CTE source table with the
-    // fragment ids of the main query root's fragments: the CTE source table
-    // has a fragment count different from the main root table's.
-    CteFragmentationMismatch = 20024
+    CteKeyTooLong = 20023
   };
 };
 

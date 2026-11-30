@@ -30376,6 +30376,33 @@ Uint32 Dbdih::dihGetInstanceKeyCanFail(Uint32 tabId, Uint32 fragId) {
 }
 
 /**
+ * The number of fragments a scan of all fragments of the table scans:
+ * the fragment count that DIH_SCAN_TAB_CONF reports (partitionCount,
+ * which leaves out the copy fragments of a fully replicated table).
+ * RNIL if there is no such table. Updates of partitionCount hold the
+ * RCU write lock (make_new_table_read_and_writeable), so it is read
+ * under the read lock, as dihGetInstanceKeyCanFail does.
+ */
+Uint32 Dbdih::dihGetPartitionCountCanFail(Uint32 tabId) {
+  TabRecordPtr tTabPtr;
+  tTabPtr.i = tabId;
+  if (tabId >= ctabFileSize) {
+    return Uint32(RNIL);
+  }
+  ptrAss(tTabPtr, tabRecord);
+  Uint32 partitionCount;
+  Uint32 tab_val;
+  do {
+    tab_val = tTabPtr.p->m_lock.read_lock();
+    partitionCount = tTabPtr.p->partitionCount;
+  } while ((unlikely(!tTabPtr.p->m_lock.read_unlock(tab_val))));
+  if (partitionCount == 0 || partitionCount == Uint32(-1)) {
+    return Uint32(RNIL);
+  }
+  return partitionCount;
+}
+
+/**
  *
  */
 void Dbdih::execCREATE_NODEGROUP_IMPL_REQ(Signal *signal) {

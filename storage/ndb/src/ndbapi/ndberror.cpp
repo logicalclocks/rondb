@@ -186,7 +186,6 @@ ErrorBundle ErrorCodes[] = {
   { 20021, HA_ERR_TABLE_DEF_CHANGED, SE, "Query table definition has changed" },
   { 20022, DMEC, IE, "Invalid aggregate flags in pushed query tree" },
   { 20023, DMEC, AE, "Query aborted due to a CTE group or lookup key longer than 4092 bytes" },
-  { 20024, DMEC, NI, "Query aborted: a CTE source table with a fragment count different from the query's root table is not supported" },
 
   /**
    * DICT FK kernel and ndbapi error codes

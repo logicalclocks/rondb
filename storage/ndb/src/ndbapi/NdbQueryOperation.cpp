@@ -5394,6 +5394,18 @@ int NdbQueryImpl::sendClose(int nodeId) {
 
 int NdbQueryImpl::isPrunable(bool &prunable) {
   if (m_prunability == Prune_Unknown) {
+    /**
+     * A query with CTEs is never pruned: each DBSPJ worker scans a share
+     * of the fragments of every CTE body's table, given by the fragments
+     * of the routing table it holds, so DBTC must start a worker for
+     * every fragment (and refuses a pruned CTE query). The bound of the
+     * root still selects its rows on each fragment.
+     */
+    if (getQueryDef().getNumCtes() > 0) {
+      m_prunability = Prune_No;
+      prunable = false;
+      return 0;
+    }
     const int error = getRoot().getQueryOperationDef().checkPrunable(
         m_keyInfo, m_shortestBound, prunable, m_pruneHashVal);
     if (unlikely(error != 0)) {

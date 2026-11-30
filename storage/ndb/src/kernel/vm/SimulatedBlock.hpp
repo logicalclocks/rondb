@@ -649,6 +649,8 @@ class alignas(NDB_CL) SimulatedBlock
   static Uint32 getInstance(Uint32 tableId, Uint32 fragId);
   static Uint32 getInstanceKey(Uint32 tabId, Uint32 fragId);
   static Uint32 getInstanceKeyCanFail(Uint32 tabId, Uint32 fragId);
+  // DIH's fragment count of a scan of all fragments, RNIL if no table
+  static Uint32 getPartitionCountCanFail(Uint32 tabId);
   static Uint32 getInstanceFromKey(Uint32 instanceKey);  // local use only
   static Uint32 getInstanceNoCanFail(Uint32 tableId, Uint32 fragId);
   Uint32 getInstanceNo(Uint32 nodeId, Uint32 instanceKey);

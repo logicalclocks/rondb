@@ -18303,10 +18303,16 @@ void Dbtc::execDIH_SCAN_TAB_CONF(Signal *signal, ScanRecordPtr scanptr,
    * DBSPJ worker: one instance per fragment, or — with fragsPerWorker
    * bundling — one instance per chunk of m_fragsPerWorker fragments.
    * Check the original scanParallel (worker count from the API)
-   * against the actual fragment count before overriding. */
+   * against the actual fragment count before overriding.  A pruned
+   * scan has workers for some fragments only: each worker scans a
+   * share of the fragments of every CTE body's table, given by the
+   * fragments it holds (Dbspj::cteRootShareHolds), so the shares of
+   * the missing workers would not be scanned.  The NDB API does not
+   * prune a query with CTEs. */
   if (unlikely(scanptr.p->m_numCtes > 0 &&
-               scanptr.p->scanParallel * scanptr.p->m_fragsPerWorker <
-                   tfragCount)) {
+               (scanptr.p->m_scan_dist_key_flag ||
+                scanptr.p->scanParallel * scanptr.p->m_fragsPerWorker <
+                    tfragCount))) {
     jam();
     abortScanLab(signal, scanptr, ZINVALID_KEY, true,
                  apiConnectptr);

@@ -1440,6 +1440,9 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_transId[1] = req->transId2;
   requestP->m_rootFragId = LqhKeyReq::getFragmentId(req->fragmentData);
   requestP->m_rootFragCnt = 1;
+  requestP->m_cteRootPartitionCount = 0;
+  requestP->m_cteRootFragCnt = 0;
+  requestP->m_cteRootFragIds = nullptr;
   /* Request objects come from a TransientPool (no constructor runs) and
    * the lookup protocol carries no aggStateKeys section, so without this
    * clear a recycled Request keeps the previous occupant's m_aggNodes
@@ -1910,6 +1913,9 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_rootResultData = req->resultData;
   requestP->m_rootFragId = req->fragmentNoKeyLen;
   requestP->m_rootFragCnt = 0;  // Filled in later
+  requestP->m_cteRootPartitionCount = 0;
+  requestP->m_cteRootFragCnt = 0;
+  requestP->m_cteRootFragIds = nullptr;
   requestP->m_aggNodes.clear();
   requestP->m_lastHbrepTicks = getHighResTimer();
 #ifdef SPJ_TRACE_TIME
@@ -4945,6 +4951,11 @@ void Dbspj::cleanup(Ptr<Request> requestPtr, bool in_hash) {
     requestPtr.p->m_cteOwnerNodes = nullptr;
     requestPtr.p->m_cteOwnerCount = nullptr;
     requestPtr.p->m_numCteKeyBlocks = 0;
+  }
+  if (requestPtr.p->m_cteRootFragIds != nullptr) {
+    lc_ndbd_pool_free(requestPtr.p->m_cteRootFragIds);
+    requestPtr.p->m_cteRootFragIds = nullptr;
+    requestPtr.p->m_cteRootFragCnt = 0;
   }
   if (requestPtr.p->m_cteContexts != nullptr) {
     /* Release any cached CTE probe-cache sections */
@@ -12077,39 +12088,114 @@ const Dbspj::OpInfo Dbspj::g_ScanFragOpInfo = {
     &Dbspj::scanFrag_dumpNode};
 
 /**
- * cteRootFragInstance
+ * cteRootShareInit, cteRootShareHolds
  *
- * A CTE root scan scans, on this node, the fragments of the CTE source
- * table that have the fragment ids of the main query root's fragments
- * in this request (m_rootFragId, or the MultiFrag list). That covers the
- * CTE source table exactly once only if it has as many fragments as the
- * main root table (and the same node groups, else DBLQH refuses the scan
- * of a fragment it has no replica of, error 1231).
+ * Over all the workers of a query, the first scan of a CTE body
+ * (T_CTE_ROOT_SHARE) must scan each fragment of its table exactly once.
+ * DBTC starts a worker for each fragment of the query's routing table, or
+ * for each bundle of fragsPerWorker of them, and refuses a CTE query that
+ * would leave a fragment without a worker or that is pruned. The CTE
+ * body's table can have another fragment count and other node groups.
+ * Fragment f of it is scanned by the worker holding fragment (f % R) of
+ * the routing table, R being the routing table's fragment count. A worker
+ * scans none, one or several of them, on any node; when the fragment
+ * counts are the same, each worker scans the fragment with its own
+ * fragment id.
  *
- * Check the fragment count, which can be done here without a signal:
- * fragment 'fragId' exists in the CTE table, and if it is the last
- * fragment of the main root table, it is the last of the CTE table too.
- * DBTC gives each fragment of the main root table to a request, so the
- * request that has the last one finds a CTE table with more fragments.
- * Without this, a missing fragment fails an ndbrequire in DBDIH, and an
- * extra fragment is never scanned (wrong results).
- *
- * Returns the DBLQH instance of the fragment in 'instanceNo'.
+ * cteRootShareInit records R and this request's fragments of the routing
+ * table, from the start signal, when the first CTE body scan is built.
+ * A fully replicated routing table is scanned on copy fragments, whose
+ * partition is their fragment id modulo R (DBDIH), so the fragment ids
+ * are compared modulo R. R is read from DBDIH here, while DBTC read it
+ * when the scan started: an online reorganization of the routing table
+ * that commits in between makes them differ, which is not handled.
  */
-Uint32 Dbspj::cteRootFragInstance(Uint32 cteTableId, Uint32 rootTableId,
-                                  Uint32 fragId, Uint32 &instanceNo) {
-  const Uint32 instanceKey = getInstanceKeyCanFail(cteTableId, fragId);
-  if (unlikely(instanceKey == RNIL)) {
+Uint32 Dbspj::cteRootShareInit(Ptr<Request> requestPtr,
+                               const Signal *startSignal) {
+  if (requestPtr.p->m_cteRootPartitionCount != 0) {
     jam();
-    return DbspjErr::CteFragmentationMismatch;
+    return 0;
   }
-  if (getInstanceKeyCanFail(rootTableId, fragId + 1) == RNIL &&
-      getInstanceKeyCanFail(cteTableId, fragId + 1) != RNIL) {
+  const ScanFragReq *const rootReq =
+      reinterpret_cast<const ScanFragReq *>(startSignal->getDataPtr());
+  const Uint32 partitionCount = getPartitionCountCanFail(rootReq->tableId);
+  if (unlikely(partitionCount == RNIL)) {
     jam();
-    return DbspjErr::CteFragmentationMismatch;
+    return DbspjErr::NoSuchTable;
   }
-  instanceNo = getInstanceFromKey(instanceKey);
+  if (ScanFragReq::getMultiFragFlag(rootReq->requestInfo)) {
+    jam();
+    // Unpacked into extended signal memory by execSCAN_FRAGREQ
+    const Uint32 fragCnt = startSignal->theData[25];
+    if (unlikely(fragCnt == 0)) {
+      jam();
+      return DbspjErr::InvalidRequest;
+    }
+    Uint32 *const fragIds = static_cast<Uint32 *>(lc_ndbd_pool_malloc(
+        fragCnt * sizeof(Uint32), RG_QUERY_MEMORY, getThreadId(), false));
+    if (unlikely(fragIds == nullptr)) {
+      jam();
+      return DbspjErr::OutOfQueryMemory;
+    }
+    for (Uint32 i = 0; i < fragCnt; i++) {
+      fragIds[i] = startSignal->theData[26 + i] % partitionCount;
+    }
+    requestPtr.p->m_cteRootFragIds = fragIds;
+    requestPtr.p->m_cteRootFragCnt = fragCnt;
+  }
+  requestPtr.p->m_cteRootPartitionCount = partitionCount;
   return 0;
+}
+
+/**
+ * scanFrag_dropPruneKey
+ *
+ * Drop the prune key of a first scan, which does not prune in DBSPJ:
+ * - the first scan of the main query, whose fragments DBTC gave. The NDB
+ *   API sends a prune key for it when it is not operation 0, which is the
+ *   case in a query with CTEs, and does not prune such a query, so a
+ *   MultiFrag worker can scan several fragments with it.
+ * - the first scan of a CTE body, which scans this worker's share of the
+ *   fragments (T_CTE_ROOT_SHARE).
+ * With the prune bits, scanFrag_send would take the key info of each
+ * fragment from its own handle, have none, and send and release the
+ * node's key info with the first fragment of several. Without them the
+ * key info, the bound, is kept for all the fragments.
+ */
+void Dbspj::scanFrag_dropPruneKey(Ptr<Request> requestPtr,
+                                  Ptr<TreeNode> treeNodePtr) {
+  ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+  if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) {
+    jam();
+    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
+                                               m_dependency_map_pool);
+    Local_pattern_store pattern(pool, data.m_prunePattern);
+    pattern.release();
+  } else if (treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) {
+    jam();
+    if (data.m_constPrunePtrI != RNIL) {
+      jam();
+      releaseSection(data.m_constPrunePtrI);
+      data.m_constPrunePtrI = RNIL;
+    }
+  }
+  treeNodePtr.p->m_bits &=
+      ~Uint32(TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE);
+}
+
+bool Dbspj::cteRootShareHolds(const Request *requestP, Uint32 fragId) const {
+  ndbrequire(requestP->m_cteRootPartitionCount != 0);
+  const Uint32 partitionCount = requestP->m_cteRootPartitionCount;
+  const Uint32 rootFragId = fragId % partitionCount;
+  if (requestP->m_cteRootFragIds == nullptr) {
+    return rootFragId == requestP->m_rootFragId % partitionCount;
+  }
+  for (Uint32 i = 0; i < requestP->m_cteRootFragCnt; i++) {
+    if (requestP->m_cteRootFragIds[i] == rootFragId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
@@ -12247,6 +12333,8 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
     {
       jam();
       ndbassert(treeNodePtr.p->m_parentPtrI == RNIL);
+      // DBTC gave the fragments: a prune key has no use here
+      scanFrag_dropPruneKey(requestPtr, treeNodePtr);
 
       /**
        * The REQuest in 'start_signal' contains most of the m_scanFragReq
@@ -12368,32 +12456,32 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
     } else if (ctx.m_cteSubtreeRemaining > 0 &&
                !(treeBits & DABits::NI_HAS_PARENT)) {
       /**
-       * CTE root scan — scan exactly the same fragment set as the main
-       * query root scan.  Without this, each DBSPJ instance would ask DIH
-       * for ALL fragments of the CTE source table, producing duplicate
-       * aggregation into the same DBLQH hash table and wrong results.
+       * The first scan of a CTE body (no parent): over all the workers of
+       * the query it must scan each fragment of its table exactly once,
+       * else the workers feed duplicates into the same DBLQH hash tables,
+       * or miss rows. DBTC gave each worker its fragments of the query's
+       * routing table, and the CTE body's table can have another fragment
+       * count and other node groups, so each worker scans its share of
+       * the fragments (cteRootShareHolds), wherever they are. The scan is
+       * prepared like a child scan: DIH gives the fragments and their
+       * nodes, and execDIH_SCAN_TAB_CONF keeps the share, which can be
+       * empty. Child scans within the CTE subtree (NI_HAS_PARENT set)
+       * scan all fragments.
        *
-       * A CTE executes the same way as a normal aggregate query: DBTC
-       * distributes fragments across DBSPJ instances via SCAN_FRAGREQ.
-       * Without fragsPerWorker bundling each instance scans one fragment
-       * (m_rootFragId); with MultiFrag (fragsPerWorker > 1) the request
-       * carries a list of node-local fragIds and the CTE body must scan
-       * all of them, mirroring the main-root MultiFrag branch above.
-       *
-       * Only the CTE root scan (no parent) is affected.  Child scans
-       * within the CTE subtree (NI_HAS_PARENT set) still need the
-       * normal DIH all-fragments path to find matching rows.
+       * A prune key would make every worker scan the same fragment, so it
+       * is dropped: the bound selects the rows on each fragment of the
+       * share, as before. The whole share is started at once
+       * (T_SCAN_PARALLEL).
        */
       jam();
       treeNodePtr.p->m_bits |= TreeNode::T_ONE_SHOT;
-
-      const Uint32 rootFragId = requestPtr.p->m_rootFragId;
-
-      TableRecordPtr tablePtr;
-      tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
-      ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
-      const bool readBackup =
-          (tablePtr.p->m_flags & TableRecord::TR_READ_BACKUP) != 0;
+      treeNodePtr.p->m_bits |= TreeNode::T_CTE_ROOT_SHARE;
+      treeNodePtr.p->m_bits |= TreeNode::T_SCAN_PARALLEL;
+      treeNodePtr.p->m_bits |= TreeNode::T_NEED_PREPARE;
+      treeNodePtr.p->m_bits |= TreeNode::T_NEED_COMPLETE;
+      requestPtr.p->m_bits |= Request::RT_NEED_PREPARE;
+      requestPtr.p->m_bits |= Request::RT_NEED_COMPLETE;
+      scanFrag_dropPruneKey(requestPtr, treeNodePtr);
 
       data.m_fragCount = 0;
       data.m_null_row_outstanding = 0;
@@ -12404,94 +12492,27 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
        * unpacked into extended signal memory by execSCAN_FRAGREQ) is
        * still available here. */
       ndbassert(ctx.m_start_signal != NULL);
-      const ScanFragReq *const rootReq =
-          reinterpret_cast<const ScanFragReq *>(
-              ctx.m_start_signal->getDataPtr());
-
-      {
-        Local_ScanFragHandle_list list(m_scanfraghandle_pool, data.m_fragments);
-
-        if (ScanFragReq::getMultiFragFlag(rootReq->requestInfo)) {
-          jam();
-          Uint32 variableLen = 25;
-          data.m_fragCount = ctx.m_start_signal->theData[variableLen++];
-          for (Uint32 i = 0; i < data.m_fragCount; i++) {
-            jam();
-            Ptr<ScanFragHandle> fragPtr;
-            const Uint32 fragId =
-                ctx.m_start_signal->theData[variableLen++];
-            Uint32 instanceNo = 0;
-            err = cteRootFragInstance(node->tableId, rootReq->tableId, fragId,
-                                      instanceNo);
-            if (unlikely(err != 0)) {
-              jam();
-              return err;
-            }
-            const Uint32 ref =
-                numberToRef(get_query_block_no(getOwnNodeId()), instanceNo,
-                            getOwnNodeId());
-
-            if (!ERROR_INSERTED_CLEAR(17004) &&
-                likely(m_scanfraghandle_pool.seize(requestPtr.p->m_arena,
-                                                   fragPtr))) {
-              fragPtr.p->init(fragId, readBackup);
-              fragPtr.p->m_treeNodePtrI = treeNodePtr.i;
-              fragPtr.p->m_ref = ref;
-              fragPtr.p->m_next_ref = ref;
-              list.addLast(fragPtr);
-              insertGuardedPtr(requestPtr, fragPtr);
-            } else {
-              jam();
-              err = DbspjErr::OutOfQueryMemory;
-              return err;
-            }
-          }
-        } else  // 'not getMultiFragFlag(rootReq->requestInfo)'
-        {
-          Ptr<ScanFragHandle> fragPtr;
-          data.m_fragCount = 1;
-
-          Uint32 instanceNo = 0;
-          err = cteRootFragInstance(node->tableId, rootReq->tableId,
-                                    rootFragId, instanceNo);
-          if (unlikely(err != 0)) {
-            jam();
-            return err;
-          }
-          const Uint32 ref =
-              numberToRef(get_query_block_no(getOwnNodeId()), instanceNo,
-                          getOwnNodeId());
-
-          if (!ERROR_INSERTED_CLEAR(17004) &&
-              likely(m_scanfraghandle_pool.seize(requestPtr.p->m_arena,
-                                                 fragPtr))) {
-            jam();
-            fragPtr.p->init(rootFragId, readBackup);
-            fragPtr.p->m_treeNodePtrI = treeNodePtr.i;
-            fragPtr.p->m_ref = ref;
-            fragPtr.p->m_next_ref = ref;
-            list.addLast(fragPtr);
-            insertGuardedPtr(requestPtr, fragPtr);
-          } else {
-            jam();
-            err = DbspjErr::OutOfQueryMemory;
-            return err;
-          }
-        }
+      err = cteRootShareInit(requestPtr, ctx.m_start_signal);
+      if (unlikely(err != 0)) {
+        jam();
+        return err;
       }
 
       /* Set m_rootFragCnt for CTE compound queries. Only set once
-       * (first CTE root scan). Matches this request's fragment count:
-       * 1 unless fragsPerWorker bundling is in effect (the main query
-       * root, built after the CTE subtrees, sets the same count from
-       * the same MultiFrag list). */
+       * (first CTE root scan). This request's count of routing table
+       * fragments: 1 unless fragsPerWorker bundling is in effect (the
+       * main query root, built after the CTE subtrees, sets the same
+       * count from the same MultiFrag list). */
       if (requestPtr.p->m_rootFragCnt == 0) {
-        requestPtr.p->m_rootFragCnt = data.m_fragCount;
+        requestPtr.p->m_rootFragCnt =
+            (requestPtr.p->m_cteRootFragIds == nullptr)
+                ? 1
+                : requestPtr.p->m_cteRootFragCnt;
       }
 
       dst->tableId = node->tableId;
       dst->schemaVersion = node->tableVersion;
-      dst->fragmentNoKeyLen = rootFragId;
+      dst->fragmentNoKeyLen = 0xff;  // Set per fragment by scanFrag_send
       dst->savePointId = ctx.m_savepointId;
       dst->transId1 = requestPtr.p->m_transId[0];
       dst->transId2 = requestPtr.p->m_transId[1];
@@ -12935,9 +12956,31 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
     ScanFragReq *dst = reinterpret_cast<ScanFragReq *>(data.m_scanFragReq);
     ScanFragReq::setReorgFlag(dst->requestInfo, ScanFragReq::REORG_NOT_MOVED);
   }
+
+  Ptr<Request> requestPtr;
+  ndbrequire(m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
+  ndbassert(requestPtr.p->m_outstanding > 0);
+  requestPtr.p->m_outstanding--;
+
+  /**
+   * The first scan of a CTE body scans this worker's share of the
+   * fragments of its table (cteRootShareHolds), which can be none. It
+   * has no prune key (scanFrag_build).
+   */
+  const bool cteRootShare =
+      (treeNodePtr.p->m_bits & TreeNode::T_CTE_ROOT_SHARE) != 0;
+  const Uint32 tableFragCount = fragCount;
   if (treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) {
     jam();
     fragCount = 1;
+  } else if (cteRootShare) {
+    jam();
+    fragCount = 0;
+    for (Uint32 fragNo = 0; fragNo < tableFragCount; fragNo++) {
+      if (cteRootShareHolds(requestPtr.p, fragNo)) {
+        fragCount++;
+      }
+    }
   }
   data.m_fragCount = fragCount;
   data.m_scanCookie = cookie;
@@ -12953,16 +12996,14 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
   const bool readBackup =
       (tablePtr.p->m_flags & TableRecord::TR_READ_BACKUP) != 0;
 
-  Ptr<Request> requestPtr;
-  ndbrequire(m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
-  ndbassert(requestPtr.p->m_outstanding > 0);
-  requestPtr.p->m_outstanding--;
-
   // Add a skew in the fragment lists such that we don't scan
   // the same subset of frags from all SPJ requests in case of
   // the scan not being 'T_SCAN_PARALLEL'
   const Uint16 fragNoOffs =
-      (requestPtr.p->m_rootFragId * requestPtr.p->m_rootFragCnt) % fragCount;
+      (fragCount == 0)
+          ? 0
+          : (requestPtr.p->m_rootFragId * requestPtr.p->m_rootFragCnt) %
+                fragCount;
   Uint32 err = 0;
 
   do {
@@ -12977,9 +13018,20 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
         jam();
         break;
       }
+      Uint32 shareFragNo = 0;  // The next fragment to test for the share
       for (Uint32 i = 0; i < fragCount; i++) {
         Ptr<ScanFragHandle> fragPtr;
-        Uint16 fragNo = (fragNoOffs + i) % fragCount;
+        Uint16 fragNo;
+        if (cteRootShare) {
+          // fragCount counted the fragments of the share: one is left
+          while (!cteRootShareHolds(requestPtr.p, shareFragNo)) {
+            shareFragNo++;
+          }
+          fragNo = static_cast<Uint16>(shareFragNo);
+          shareFragNo++;
+        } else {
+          fragNo = (fragNoOffs + i) % fragCount;
+        }
 
         if (!ERROR_INSERTED_CLEAR(17012) &&
             likely(
@@ -13026,7 +13078,7 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
       fragPtr.p->m_ref = tmp.receiverRef;
       fragPtr.p->m_next_ref = tmp.receiverRef;
       ndbassert(data.m_fragCount == 1);
-    } else if (fragCount == 1) {
+    } else if (fragCount == 1 && !cteRootShare) {
       jam();
       /**
        * This is roughly equivalent to T_CONST_PRUNE
@@ -13056,7 +13108,12 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
     DEB_CTE(("(%u) frags_complete: %u in node: %u",
       instance(), data.m_frags_complete, treeNodePtr.p->m_node_no));
 
-    if (!pruned) {
+    if (data.m_fragCount == 0) {
+      jam();
+      // An empty share of a CTE body's first scan: no nodes to ask for
+      ndbassert(cteRootShare);
+      treeNodePtr.p->m_state = TreeNode::TN_INACTIVE;
+    } else if (!pruned) {
       /** Start requesting node info from DIH */
       jam();
       ndbassert(data.m_frags_outstanding == 0);
@@ -13256,12 +13313,29 @@ void Dbspj::scanFrag_start(Signal *signal, Ptr<Request> requestPtr,
            data.m_fragCount,
            data.m_frags_complete));
 
-  ndbassert(data.m_fragCount > 0);
+  if (treeNodePtr.p->m_bits & TreeNode::T_CTE_ROOT_SHARE) {
+    jam();
+    /**
+     * The first scan of a CTE body was prepared like a child scan, and
+     * its fragments are this worker's share (execDIH_SCAN_TAB_CONF).
+     * With an empty share there is nothing to scan: the scan never
+     * becomes active, and batchComplete() reports the CTE done on this
+     * worker once the request is idle.
+     */
+    ndbassert(treeNodePtr.p->m_state == TreeNode::TN_INACTIVE);
+    ndbassert(data.m_frags_complete == data.m_fragCount);
+    if (data.m_fragCount == 0) {
+      jam();
+      return;
+    }
+    data.m_frags_complete = 0;
+  } else {
+    ndbassert(data.m_fragCount > 0);
+    ndbassert(data.m_frags_complete == 0);
+    ndbassert(treeNodePtr.p->m_state == TreeNode::TN_BUILDING);
+  }
   ndbassert(data.m_frags_outstanding == 0);
-  ndbassert(data.m_frags_complete == 0);
   data.m_frags_not_started = data.m_fragCount;
-
-  ndbassert(treeNodePtr.p->m_state == TreeNode::TN_BUILDING);
   treeNodePtr.p->m_state = TreeNode::TN_INACTIVE;
 
   scanFrag_send(signal, requestPtr, treeNodePtr);

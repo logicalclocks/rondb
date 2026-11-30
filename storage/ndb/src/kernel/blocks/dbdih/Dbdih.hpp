@@ -2934,6 +2934,7 @@ class Dbdih : public SimulatedBlock {
   }
   Uint32 dihGetInstanceKey(Uint32 tabId, Uint32 fragId);
   Uint32 dihGetInstanceKeyCanFail(Uint32 tabId, Uint32 fragId);
+  Uint32 dihGetPartitionCountCanFail(Uint32 tabId);
 
   void log_setNoSend();
   /**
