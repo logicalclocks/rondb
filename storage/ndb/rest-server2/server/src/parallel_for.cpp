@@ -39,7 +39,9 @@ struct Job {
   std::size_t grain = 1;
   std::size_t chunks = 0;
   std::size_t max_helpers = 0;
-  std::size_t active = 0;            // helpers in a chunk; under Pool::mutex
+  /* Helpers in a chunk of this job, or of every job of a request that
+   * submitted several with share_with (shared): under Pool::mutex. */
+  std::shared_ptr<std::size_t> active = std::make_shared<std::size_t>(0);
   std::atomic<std::size_t> next{0};  // next chunk to claim
   std::atomic<std::size_t> done{0};  // chunks finished
   std::atomic<bool> failed{false};
@@ -88,23 +90,27 @@ struct Pool {
   std::atomic<bool> stopping{false};
 
   /* The job with unclaimed chunks that has the fewest helpers, below its
-   * cap; null if there is none. Drops fully claimed jobs. Under mutex. */
+   * cap; null if there is none. Drops fully claimed jobs. The pick moves
+   * to the back of the list, so jobs with equally few helpers take turns
+   * instead of the oldest winning every tie. Under mutex. */
   std::shared_ptr<Job> pick() {
-    std::shared_ptr<Job> best;
+    constexpr std::size_t kNone = SIZE_MAX;
+    std::size_t best = kNone;
     for (std::size_t i = 0; i < jobs.size();) {
       Job *job = jobs[i].get();
       if (job->exhausted()) {
-        jobs[i] = std::move(jobs.back());
-        jobs.pop_back();
+        jobs.erase(jobs.begin() + i);
         continue;
       }
-      if (job->active < job->max_helpers &&
-          (best == nullptr || job->active < best->active)) {
-        best = jobs[i];
+      if (*job->active < job->max_helpers &&
+          (best == kNone || *job->active < *jobs[best]->active)) {
+        best = i;
       }
       i++;
     }
-    return best;
+    if (best == kNone) return nullptr;
+    std::rotate(jobs.begin() + best, jobs.begin() + best + 1, jobs.end());
+    return jobs.back();
   }
 
   /* A helper runs one chunk at a time and then picks again, so concurrent
@@ -119,11 +125,11 @@ struct Pool {
         cv.wait(lock);
         continue;
       }
-      job->active++;
+      (*job->active)++;
       lock.unlock();
       job->runOne();
       lock.lock();
-      job->active--;
+      (*job->active)--;
     }
   }
 };
@@ -224,7 +230,7 @@ void parallel_for(std::size_t n, std::size_t grain,
 
 Task submit(std::size_t n, std::size_t grain,
             std::function<void(std::size_t, std::size_t)> fn,
-            std::size_t max_helpers) {
+            std::size_t max_helpers, const Task &share_with) {
   if (grain == 0) grain = 1;
   if (n == 0) return nullptr;
   if (g_pool == nullptr || g_pool->stopping || max_helpers == 0) {
@@ -234,6 +240,7 @@ Task submit(std::size_t n, std::size_t grain,
   auto job = make_job(n, grain, max_helpers);
   job->owned_fn = std::move(fn);
   job->fn = &job->owned_fn;
+  if (share_with != nullptr) job->active = share_with->active;
   publish(job, job->chunks);
   return job;
 }

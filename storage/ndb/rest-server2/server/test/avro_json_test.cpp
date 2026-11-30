@@ -479,6 +479,32 @@ TEST(AvroJson, Map) {
   EXPECT_FALSE(ok);
 }
 
+/* Corrupt values at the int64 limits are declined by the native decoder
+ * without signed overflow. Checked on the native decoder alone: for the
+ * array of nulls below the Go layer's JSON encoder crashes the process, a
+ * schema Hopsworks never generates (its items are ["null", X] unions). */
+TEST(AvroJson, Int64Limits) {
+  const auto declines = [](const std::string &fieldType,
+                           const std::vector<std::uint8_t> &data) {
+    auto native = avrojson::compile(wrap(fieldType));
+    EXPECT_NE(native, nullptr) << fieldType;
+    if (native == nullptr) return false;
+    std::vector<char> out;
+    return !avrojson::transcode(*native, data.data(), data.size(), out) &&
+           out.empty();
+  };
+  // Zero-byte items: a block of 1, then a block of INT64_MAX. The item
+  // limit must hold although 1 + INT64_MAX overflows; before the fix the
+  // sum wrapped and the decoder wrote nulls until memory ran out.
+  EXPECT_TRUE(declines(R"(["null",{"type":"array","items":"null"}])",
+                       {0x02, 0x02, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                        0xff, 0xff, 0x01}));
+  // INT64_MIN microseconds: out of range, without overflowing on the way.
+  EXPECT_TRUE(declines(
+      R"(["null",{"type":"long","logicalType":"timestamp-micros"}])",
+      {0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}));
+}
+
 TEST(AvroJson, Decimal) {
   auto dec = [](int precision, int scale) {
     return R"(["null",{"type":"bytes","logicalType":"decimal","precision":)" +

@@ -126,10 +126,16 @@ class EntryDecoder : public RS_BatchProgress {
     };
     /* This runs inside pk_batch_read: an exception (out of memory) must
      * not unwind through it. finish() rethrows it, after pk_batch_read
-     * returned, where decoding used to throw. */
+     * returned, where decoding used to throw. The task's slot is allocated
+     * before the task is submitted: a submitted task that is not in
+     * m_tasks would run on after this decoder is gone. Every task shares
+     * the first one's helpers, so m_maxHelpers caps the request. */
     try {
-      m_tasks.push_back(rdrs_parallel::submit(end - first, kFeatureDecodeGrain,
-                                              decodeRange, m_maxHelpers));
+      m_tasks.emplace_back();
+      m_tasks.back() = rdrs_parallel::submit(end - first, kFeatureDecodeGrain,
+                                             decodeRange, m_maxHelpers,
+                                             m_firstTask);
+      if (m_firstTask == nullptr) m_firstTask = m_tasks.back();
     } catch (...) {
       if (m_exception == nullptr) m_exception = std::current_exception();
     }
@@ -141,6 +147,7 @@ class EntryDecoder : public RS_BatchProgress {
                    bool &use_compressed) {
     for (auto &task : m_tasks) rdrs_parallel::wait(task);
     m_tasks.clear();
+    m_firstTask = nullptr;
     if (m_exception != nullptr) std::rethrow_exception(m_exception);
     if (m_failed) return m_error;
     for (char compressed : m_compressed) {
@@ -159,6 +166,7 @@ class EntryDecoder : public RS_BatchProgress {
       }
     }
     m_tasks.clear();
+    m_firstTask = nullptr;
   }
 
   /* Each entry writes only its own slots. */
@@ -213,6 +221,7 @@ class EntryDecoder : public RS_BatchProgress {
   RS_Status m_error = CRS_Status::SUCCESS.status;
   std::exception_ptr m_exception;
   std::vector<rdrs_parallel::Task> m_tasks;
+  rdrs_parallel::Task m_firstTask;  // the first task given to the helpers
 };
 
 }  // namespace

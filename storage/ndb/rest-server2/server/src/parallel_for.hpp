@@ -69,10 +69,17 @@ using Task = std::shared_ptr<detail::Job>;
 
 /* Like parallel_for, but return at once: up to `max_helpers` helpers start
  * on the chunks while the caller does something else (waits for NDB). fn is
- * kept in the task. With no helpers (or max_helpers 0) fn runs here, now. */
+ * kept in the task. With no helpers (or max_helpers 0) fn runs here, now,
+ * and the result is null.
+ *
+ * A request that submits several tasks passes an earlier one (non-null) as
+ * `share_with`: max_helpers then caps the helpers of all those tasks
+ * together, not of each, and the pool shares helpers fairly between
+ * requests, not tasks. */
 Task submit(std::size_t n, std::size_t grain,
             std::function<void(std::size_t, std::size_t)> fn,
-            std::size_t max_helpers = SIZE_MAX);
+            std::size_t max_helpers = SIZE_MAX,
+            const Task &share_with = nullptr);
 
 /* Run the chunks of `task` no helper has claimed, then wait for the rest.
  * Rethrows the first exception of fn. A null task is done. */

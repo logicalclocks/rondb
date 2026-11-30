@@ -165,6 +165,55 @@ TEST(ParallelFor, SubmitAndWait) {
     for (auto &h : hits) ASSERT_EQ(h.load(), 1);
   }
 
+  /* Tasks submitted with share_with share one max_helpers: at most 2
+   * helpers on all three tasks together, not 2 each. The caller only
+   * sleeps until it waits, so before that only helpers run chunks. */
+  {
+    std::atomic<int> running{0}, peak{0}, ran{0};
+    const auto chunk = [&](std::size_t, std::size_t) {
+      const int now = ++running;
+      int p = peak.load();
+      while (now > p && !peak.compare_exchange_weak(p, now)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      running--;
+      ran++;
+    };
+    rdrs_parallel::Task first = rdrs_parallel::submit(40, 1, chunk, 2);
+    rdrs_parallel::Task second = rdrs_parallel::submit(40, 1, chunk, 2, first);
+    rdrs_parallel::Task third = rdrs_parallel::submit(40, 1, chunk, 2, first);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_LE(peak.load(), 2);
+    EXPECT_GE(ran.load(), 1);
+    rdrs_parallel::wait(first);
+    rdrs_parallel::wait(second);
+    rdrs_parallel::wait(third);
+    EXPECT_EQ(ran.load(), 120);
+  }
+
+  /* Jobs with equally few helpers take turns: 6 helpers, 7 jobs capped at
+   * one helper each. The 7th gets help before any of the others is fully
+   * claimed, instead of losing every tie to the older jobs. */
+  {
+    constexpr int kJobs = 7, kChunks = 60;
+    std::vector<std::atomic<int>> helped(kJobs);
+    std::vector<rdrs_parallel::Task> tasks;
+    const auto self = std::this_thread::get_id();
+    for (int j = 0; j < kJobs; j++) {
+      tasks.push_back(rdrs_parallel::submit(
+          kChunks, 1,
+          [&helped, j, self](std::size_t, std::size_t) {
+            if (std::this_thread::get_id() != self) helped[j]++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          },
+          1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const int lastHelped = helped[kJobs - 1].load();
+    for (auto &task : tasks) rdrs_parallel::wait(task);
+    EXPECT_GE(lastHelped, 3) << "the newest job got no turn";
+  }
+
   /* max_helpers 0 runs on the caller at submit; an empty task is done. */
   {
     int ran = 0;

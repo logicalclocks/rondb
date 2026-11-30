@@ -399,11 +399,16 @@ inline bool putTime(std::vector<char> &out, std::int64_t sec,
 }
 
 /* A timestamp of `units` per second: hamba's time.Unix(v/u, v%u*scale)
- * normalizes to floor division. */
+ * normalizes to floor division. No sec * unitsPerSec: near INT64_MIN that
+ * overflows before putTime rejects the year. */
 inline bool putTimestamp(std::vector<char> &out, std::int64_t v,
                          std::int64_t unitsPerSec) {
-  const std::int64_t sec = floorDiv(v, unitsPerSec);
-  const std::int64_t rem = v - sec * unitsPerSec;
+  std::int64_t sec = v / unitsPerSec;
+  std::int64_t rem = v % unitsPerSec;
+  if (rem < 0) {
+    rem += unitsPerSec;
+    sec--;
+  }
   return putTime(out, sec, rem * (1000000000 / unitsPerSec));
 }
 
@@ -514,8 +519,11 @@ inline bool readBlockCount(Cursor &c, std::int64_t &count,
     std::int64_t blockBytes;
     if (!readLong(c, blockBytes)) return false;
   }
+  /* total stays within [0, kMaxArrayItems]: compare before adding, so a
+   * huge count cannot overflow the sum past the limit. */
+  if (count > kMaxArrayItems - total) return false;
   total += count;
-  return total <= kMaxArrayItems;
+  return true;
 }
 
 bool emit(const Node &n, Cursor &c, std::vector<char> &out) {
