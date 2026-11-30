@@ -1,8 +1,9 @@
 # Star and snowflake schemas in RonSQL aggregation (TPC-H Q9)
 
-Status: PLAN, 2026-11-27. Phase 1a is committed (2026-11-27), pending
-build and the first record. The phases after it wait for approval. Decided
-2026-11-27:
+Status: PLAN, 2026-11-27. Phase 1a is committed (2026-11-27) and its
+tests are recorded (`23fbf1853b1`, 2026-11-30). The phases after it are on
+hold: the maintainer decided not to change the handling of star schemas
+for now. Decided 2026-11-27:
 DBSPJ keeps executing stars as it does today; no parallel dimension group
 (§4.1).
 
@@ -213,7 +214,7 @@ difference is the most it could gain), and consider the hybrid form:
 filtering dimensions in sequence, then the others in parallel, then the
 leaf.
 
-## 5. Phase 1a: chain lookups for aggregation (committed, pending build and first record)
+## 5. Phase 1a: chain lookups for aggregation (committed, recorded)
 
 New `QueryPlanner::chainForAggregation(JoinPlan&)`, called from
 `RonSQLPreparer::load_join` after `promote_left_to_inner_for_where` (so

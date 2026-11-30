@@ -1017,7 +1017,7 @@ or <code>0x0722</code> (multi-leaf wrapper, walk per-leaf entries for total leng
 <tr>
   <td>2. Validate</td>
   <td><code>execDIH_SCAN_TAB_CONF()</code></td>
-  <td>Enforce <code>scanParallelism &ge; fragCount</code> for CTE queries (one DBSPJ instance per fragment)</td>
+  <td>Refuse a CTE query (error 290) that leaves a fragment of the main table without a worker (<code>scanParallel &times; m_fragsPerWorker &lt; fragCount</code>) or whose main scan is pruned (<code>m_scan_dist_key_flag</code>): a worker's fragments decide its share of each CTE body's table (13.4)</td>
 </tr>
 <tr>
   <td>3. Setup</td>
@@ -1089,23 +1089,63 @@ or <code>0x0722</code> (multi-leaf wrapper, walk per-leaf entries for total leng
 <tr>
   <td><code>parseScanFrag()</code></td>
   <td><code>ctx.m_start_signal &amp;&amp; cteSubtreeRemaining == 0</code> for root scan detection</td>
-  <td>CTE embedded scans use CTE root path (single fragment), not the SCAN_FRAGREQ root path</td>
+  <td>The first scan of a CTE body does not take the fragments of the SCAN_FRAGREQ; it scans a share of its own table (13.4)</td>
 </tr>
 <tr>
-  <td>CTE root scan build</td>
-  <td>Sets <code>m_rootFragCnt = 1</code></td>
-  <td>Parallelism calculation needs non-zero <code>m_rootFragCnt</code></td>
+  <td>CTE body first scan build (<code>scanFrag_build()</code>)</td>
+  <td>Sets <code>T_CTE_ROOT_SHARE</code>, <code>T_SCAN_PARALLEL</code>, <code>T_NEED_PREPARE</code> and <code>T_NEED_COMPLETE</code>; <code>cteRootShareInit()</code> records the worker's main-table fragments; <code>scanFrag_dropPruneKey()</code> drops a prune key; sets <code>m_rootFragCnt</code> if 0</td>
+  <td>Prepared like a child scan (DIH_SCAN_TAB_REQ, DIGETNODESREQ, which also registers the scan with DIH); <code>execDIH_SCAN_TAB_CONF()</code> keeps the worker's share (<code>cteRootShareHolds()</code>). Parallelism calculation needs non-zero <code>m_rootFragCnt</code></td>
+</tr>
+<tr>
+  <td><code>scanFrag_start()</code></td>
+  <td><code>T_CTE_ROOT_SHARE</code> with an empty share: returns without starting</td>
+  <td><code>batchComplete()</code> reports a MATERIALIZING CTE with no active node as done, so DBTC still gets a CTE_PHASE_COMPLETE_REP for the CTE from every worker</td>
 </tr>
 </table>
 
 <h3>13.4 Key Design Decisions</h3>
 
 <div class="note">
-<strong>One DBSPJ instance per fragment:</strong> CTE queries require
-<code>scanParallelism = fragCount</code> so each fragment gets its own DBSPJ
-instance. Each CTE root scan processes exactly one fragment
-(<code>m_rootFragId</code>). DBTC enforces this and rejects requests with
-insufficient parallelism.
+<strong>One DBSPJ worker per fragment, or per bundle:</strong> DBTC gives
+each worker one fragment of the main query's first table, or a bundle of
+<code>FRAGS_PER_WORKER</code> of them (the MultiFrag list), and refuses a CTE
+query that leaves a fragment without a worker or whose main scan is pruned.
+The NDB API does not prune a query with CTEs
+(<code>NdbQueryImpl::isPrunable</code>).
+</div>
+
+<div class="note">
+<strong>The first scan of a CTE body reads a share of its table:</strong>
+over all the workers it must scan each fragment of its table exactly once,
+or the workers feed the same rows twice into the CTE's aggregation, or miss
+rows. The table can have another fragment count than the main table, and
+other node groups. Fragment <em>f</em> of it is scanned by the worker that
+holds main-table fragment <code>f % R</code>, where <em>R</em> is the main
+table's partition count (<code>Dbdih::dihGetPartitionCountCanFail</code>,
+the count DIH_SCAN_TAB_CONF reports). A worker's share can be empty, one
+fragment or several, on any node; with equal counts each worker scans the
+fragment with its own number. The worker's fragment ids are taken modulo
+<em>R</em> because DBTC scans a fully replicated main table on copy
+fragments, whose ids are <em>R</em> or higher. <code>scanFrag_send()</code>
+sends the aggregation key of the fragment's node, so a remote fragment
+feeds that node's CTE state.
+<br><br>
+<code>scanFrag_dropPruneKey()</code> drops the prune key of two scans. On
+a CTE body's first scan it would make every worker scan the same fragment.
+On the main query's first scan, which the NDB API gives a prune key when it
+is not operation 0 (always the case with CTEs), a worker with several
+fragments would release the key info after the first of them. The bound
+still selects the rows on each fragment.
+<br><br>
+Not handled: an online reorganization of the main table that commits
+between DBTC's and DBSPJ's reads of <em>R</em>. Before
+<code>57d5ae5a34f</code> (2026-11-30) each worker scanned the fragment with
+its own fragment id, on its own node: the extra fragments of a table with
+more fragments were never scanned, a table with fewer stopped every data
+node (<code>ndbrequire</code> in <code>Dbdih::getFragstore</code>), and DBLQH
+refused one with other node groups (1231). The cases fj-9 and fj-11 to
+fj-13 of <code>ronsql_cte_dd_fanout_join</code> test this in the five
+topology suites.
 </div>
 
 <div class="note">

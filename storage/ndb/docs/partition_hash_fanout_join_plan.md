@@ -1,7 +1,8 @@
 # Fanout tables in pushed joins: fragment pruning
 
-Status: APPROVED 2026-11-28 (decisions in §6). Phase F0 is next; nothing
-is implemented yet.
+Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
+(`a30d4c37cfe`, findings in §8) and its tests are recorded
+(`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -159,7 +160,11 @@ After this plan it visits the 8 fragments of that entity.
   leaves, so the test covers both.
 - **CTE roots:** they stay unpruned (`cte_scan_start` maps virtual
   fragments by `m_rootFragId`). Fanout pruning applies to real-table scans
-  inside CTE bodies like everywhere else.
+  inside CTE bodies like everywhere else, except the first scan of a CTE
+  body: since `57d5ae5a34f` each worker scans its share of that table
+  (`cte_architecture.html` §13.4), and `scanFrag_dropPruneKey` drops its
+  prune key, so a constant base key there does not prune. F1's
+  interval bit must be dropped with the other prune bits.
 
 ### 3.5 RonSQL
 
@@ -312,7 +317,11 @@ Read on `RONDB-1124-ronsql-fixes` at `fc76d6f812c`. Line numbers are in
 | `estmMaxKeys` (:13890) | an unpruned scan multiplies the fanout estimate by `fragCount` | an interval scan reaches `z` fragments per key: multiply by `z` (an estimate only) |
 | `T_SCAN_PARALLEL` (:12739) | never set on a const-pruned scan (one fragment) | a const interval has `z` fragments; allow `T_SCAN_PARALLEL` when the API asked for it |
 
-### 8.3 New: a suspected wrong result, not specific to fanout tables (N1)
+### 8.3 New: a wrong result, not specific to fanout tables (N1, fixed)
+
+Confirmed by `ronsql_cte_dd_pruned_left_null` pl-2 (COUNT(*) 15/15/15
+instead of 16/17/17) and fixed in `415e660f4b5`: both NULL branches now
+share `scanFrag_nullKeyParentRow()`. The finding as written in F0:
 
 In `scanFrag_parent_row`, a NULL in the `T_PRUNE_PATTERN` key returns at
 :13289-13303, before the key-pattern NULL branch (:13400-13429) that sends
@@ -351,7 +360,10 @@ them, so each change shows in the result diff.
   table and into its `PARTITION BY KEY` twin, a root with base-key
   equality, a LEFT JOIN aggregate leaf with parents without rows, a fanout
   table in a CTE body; value compares against mysqld. EXPLAIN pruning pins
-  come with F5.
+  come with F5. fj-11 to fj-13 came with `57d5ae5a34f`: CTE body tables
+  with more and with fewer fragments than the main table (fj-9 has that
+  in four of the five suites, which stopped the data nodes), and a CTE
+  query with a partition-key equality on its main scan.
 - **RonSQL, `ronsql_cte_dd_pruned_left_null`** (base suite): the N1 probe
   on the `PARTITION BY KEY` twin, plus the same query on the fanout
   table, which is unpruned today.

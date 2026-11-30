@@ -1,7 +1,7 @@
 # RONDB-1124 exec fixes: status and outstanding work
 
-Date: 2026-11-27. Branch `RONDB-1124-ronsql-fixes` on `origin`
-(https://github.com/mronstro/rondb), pushed at `5a833c08c77`; it has no PR
+Date: 2026-11-30. Branch `RONDB-1124-ronsql-fixes` on `origin`
+(https://github.com/mronstro/rondb), pushed at `23fbf1853b1`; it has no PR
 yet. It starts at `9ccc3cd1c7c`, the merge of PR #1241 (logicalclocks/rondb,
 base 26.10-main, branch `RONDB-1124-exec-fixes`) on 2026-11-27; PR #1231
 was merged on 2026-11-18. Do not commit to `RONDB-1124-exec-fixes` any
@@ -16,8 +16,10 @@ remaining raw-API gaps of §3.4, §4.1, §4.2 and §4.3, the other two
 candidates of §3.7, a race in the eviction of a join aggregation group, and
 four test bugs (§3.8). After the merge of #1241, the new branch got tests
 for the untested paths of those fixes, T1 of testSpjMalformed created
-through mysqld, and three fixes for failures in test runs (§3.8); §4.4
-lists what is still open.
+through mysqld, and three fixes for failures in test runs (§3.8). From
+2026-11-27 to 2026-11-30 it got star aggregation Phase 1a, the fanout plan
+and its phase F0, and two DBSPJ fixes for failures that F0's tests found
+(§3.9); §4.4 lists what is still open.
 
 This file is the starting point for whoever continues the work. It records:
 - what the analysis in `dblqh_ronsql_analysis.md` found;
@@ -467,6 +469,49 @@ Found by test runs:
   stats thread clears it when it starts over, keeps the allow flag false
   while the flag is set, and `is_setup_complete()` waits for it.
 
+### 3.9 Features and fixes of 2026-11-27 to 2026-11-30
+
+Features (§4.4 has their open phases):
+- `7edfdbcb1f2`: star aggregation Phase 1a, TPC-H Q9
+  (`star_schema_chain_plan.md`).
+- `fc76d6f812c`, `a30d4c37cfe`: the fanout plan
+  (`storage/ndb/docs/partition_hash_fanout_join_plan.md`) and phase F0,
+  its findings (plan §8) and tests: `ndb.ndb_partition_hash_fanout_spj`,
+  `ronsql_cte_dd_fanout_join` ×5 and
+  `ronsql_cte.ronsql_cte_dd_pruned_left_null`.
+- `23fbf1853b1`: the first recordings of those tests and of
+  `ronsql_cte_dd_star_agg` ×5.
+
+Found by F0's tests:
+- `415e660f4b5` (DBSPJ, N1 of plan §8.3): `scanFrag_parent_row`
+  returned on a NULL in the key built from a prune pattern before the
+  code that sends the NULL-extended row of an outer-joined aggregate
+  leaf, so a LEFT JOIN aggregation whose leaf is a child scan pruned per
+  parent row lost every parent row with a NULL join key (COUNT(*) too
+  low). Both NULL branches now share `scanFrag_nullKeyParentRow()`.
+  Exists on ordinary tables, not only fanout ones. Found by
+  `ronsql_cte_dd_pruned_left_null` pl-2.
+- `57d5ae5a34f` (DBSPJ, DBTC, DBDIH, NDB API), replacing the refusal of
+  `a1f49d313a5`: the first scan of a CTE body scanned, in each worker,
+  the fragment with the worker's fragment id of the main query's table,
+  on its own node. A CTE body table with fewer fragments stopped every
+  data node (`ndbrequire` in `Dbdih::getFragstore`), one with more was
+  partly not scanned, one with other node groups was refused by DBLQH
+  (1231). Now each worker scans a share: fragment f goes to the worker
+  holding main-table fragment f % R (R from the new
+  `Dbdih::dihGetPartitionCountCanFail`); the scan is prepared through
+  DIH like a child scan and can be empty. The NDB API no longer prunes
+  a query with CTEs, DBTC refuses a pruned one (290), and
+  `scanFrag_dropPruneKey` drops the prune key of the main query's first
+  scan and of a CTE body's first scan (with several fragments per
+  worker the main scan's key info was released after the first). The
+  design is in `cte_architecture.html` §13.4. Found by
+  `ronsql_cte_ng{1r3,2r2,2r3,4r2}.ronsql_cte_dd_fanout_join` fj-9;
+  fj-11 to fj-13 were added with the fix.
+- `a5a05d8c496`: the vm unit tests (CountingPool-t, Rope-t and others)
+  link `SimulatedBlock` without DBDIH and need a stub of the new DBDIH
+  function in `vm/test_context.cpp`.
+
 ## 4. Gaps left by the fixes
 
 ### 4.1 RonSQL (the next session's area)
@@ -648,21 +693,32 @@ Optional, performance only:
   refused filter is retranslated and counted on every scan. Caching refusals
   would change every fallback pin in the `_jit` suites.
 
-### 4.4 Open after 2026-11-27
+### 4.4 Open after 2026-11-30
 
 - **Star and snowflake aggregation, TPC-H Q9:** planned in
   `star_schema_chain_plan.md` (replaces F-fanout in `cte_fix_plan.md`).
-  Phase 1a is committed (2026-11-27), pending build and the first record:
-  for an aggregating join, `QueryPlanner::chainForAggregation` chains the
-  INNER PK / unique-key lookups in FROM order so the last table has them
-  as tree ancestors; Q9's skip in `ronsqltpch/handler_test.go` is cleared;
-  MTR `ronsql_cte_dd_star_agg` ×5. DBSPJ's execution of stars does not
-  change (plan §4.1). Open: Phase 1b (probes for index scans off the last
-  table's path, guard G1) and Phases 2-5.
+  Phase 1a is committed (2026-11-27) and `ronsql_cte_dd_star_agg` ×5 is
+  recorded (`23fbf1853b1`): for an aggregating join,
+  `QueryPlanner::chainForAggregation` chains the INNER PK / unique-key
+  lookups in FROM order so the last table has them as tree ancestors;
+  Q9's skip in `ronsqltpch/handler_test.go` is cleared. DBSPJ's
+  execution of stars does not change (plan §4.1). On hold by the
+  maintainer's decision (no further change to the handling of star
+  schemas for now): Phase 1b (probes for index scans off the
+  last table's path, guard G1) and Phases 2-5.
 - **Fanout tables in pushed joins** (RONDB-1074 Phase 5, extended to the
   NDB API and RonSQL): `storage/ndb/docs/partition_hash_fanout_join_plan.md`,
-  approved 2026-11-28 with decisions D1-D4; phase F0 (verifications and
-  failing-first tests) is next.
+  approved 2026-11-28 with decisions D1-D4. F0 is committed
+  (`a30d4c37cfe`) and its N1 is fixed (`415e660f4b5`, §3.9). F1 (DBSPJ,
+  a constant base key covers the z fragments of the base hash) is
+  written in the `starfan` worktree, branch `RONDB-1124-wt-starfan`, not
+  committed; next: review, build, the F1 regression runs, then F2-F7.
+- **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
+  of the main query's table that commits between DBTC's and DBSPJ's
+  reads of its partition count makes the shares overlap or leave gaps;
+  not handled. A constant partition-key bound on a CTE body's first
+  scan is applied on every fragment of the share, not used to prune
+  (as before the fix).
 - **Untested paths of the 2026-11-26 fixes:**
   - the CTE_LOOKUP probe and CTE ORDER BY paths of `e226cead16a` are
     tested now (`87e22a67135`, `78a8c325332`): testCteNdbApiFilter
