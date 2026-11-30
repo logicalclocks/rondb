@@ -389,6 +389,14 @@ struct ConditionalExpression
       TokenKind interval_type;
       struct ConditionalExpression* arg;
     } extract;
+    // op == T_SUBSTRING: SUBSTRING(arg, pos, len), built by
+    // RonSQLPreparer::Context::substring().
+    struct
+    {
+      struct ConditionalExpression* arg;  // The column, a T_IDENTIFIER
+      Uint32 pos;                         // First character, from 1
+      Uint32 len;                         // Characters; 0: up to the end
+    } substring;
     LexString string;
     MYSQL_TIME mysql_time;
     struct

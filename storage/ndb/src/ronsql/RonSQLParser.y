@@ -219,6 +219,9 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
  * As T_AND it could end the upper bound as well as continue it with a
  * condition: a reduce/reduce conflict that precedence does not resolve. */
 %token T_BETWEEN T_BETWEEN_AND
+/* SUBSTRING(col, pos [, len]) and SUBSTRING(col FROM pos [FOR len]).  SUBSTR
+ * is the same token (Keywords.hpp). */
+%token T_SUBSTRING T_FOR
 
 // RonSQLPreparer.cpp needs some values that are inequal to all tokens. They
 // need to be declared here but aren't used in the lexer or parser.
@@ -758,6 +761,18 @@ cond_expr:
 | T_DATE_ADD T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_ADD, $5); }
 | T_DATE_SUB T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_SUB, $5); }
 | T_EXTRACT T_LEFT interval_type T_FROM cond_expr T_RIGHT   { initptr($$); $$->op = T_EXTRACT; $$->extract.interval_type = $3; $$->extract.arg = $5; }
+/* SUBSTRING of a column, with the position and the optional length as
+ * integer constants (RonSQLPreparer::Context::substring()).  The arguments
+ * are parsed as conditions so that anything else is refused with a message
+ * that says what is supported, not as a syntax error. */
+| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_FOR cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
 | aggfun T_LEFT arith_expr T_RIGHT    {
                                           initptr($$);
                                           $$->op = $1;

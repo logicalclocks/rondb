@@ -1156,6 +1156,60 @@ Housekeeping:
 - No `TIME '...'` or `TIMESTAMP '...'` literal, and `x NOT LIKE p` and
   `x NOT IN (...)` are still syntax errors.
 
+#### SUBSTRING pushdown (plan approved 2026-11-30)
+
+Goal: `SUBSTRING(col, pos [, len])` / `SUBSTRING(col FROM pos [FOR len])` /
+`SUBSTR` as a WHERE operand and as a GROUP BY key and SELECT output of
+aggregate queries, single table and pushed joins (TPC-H Q22 uses all
+three). `pos >= 1` and `len >= 1` are integer constants and `col` is a
+stored CHAR / VARCHAR / LONGVARCHAR column. The substring is the one
+MySQL returns (characters, not bytes; a CHAR loses its pad first) and is a
+VARCHAR in the column's collation. Q22 as written also needs a derived
+table, `SELECT *` in EXISTS and a NOT EXISTS over more than 1000 keys:
+not part of this work.
+
+Steps:
+1. **Shared helper and the filter instruction: done, the user's test run
+   passed 2026-11-30.** `NdbSqlUtil::substr_result_type()` / `substr_slice()`;
+   interpreter instruction `READ_ATTR_SUBSTR_TO_MEM` (slot 112), which
+   writes the substring to cheapMemory[0] for the existing
+   `BRANCH_MEM_OP_ARG_INLINE_TYPE`; `NdbInterpretedCode::branch_col_substr_*`,
+   `NdbScanFilter::cmp_substr()`; `ndbd_support_substr_pushdown()`
+   (26.10.1) and error 4576, checked when a program is attached to a scan
+   or a pushed join. Tests: `testsubstr()` in NdbSqlUtil-t,
+   ndb_push_agg.testSubstrPushdown (block_unit_test/testSubstrPushdown.cpp,
+   each filter compared with the same WHERE in mysqld).
+2. **RonSQL WHERE: done, the user's test run passed 2026-11-30.** SUBSTR,
+   SUBSTRING and FOR are implemented keywords; `cond_expr` has the four
+   forms and builds a `T_SUBSTRING` node (Context::substring(): a column
+   name, and integer constants of at least 1, larger than 65535 taken as
+   65535); a constant on the left is moved to the right (simplify_ce);
+   `apply_filter_cmp` hands a SUBSTRING on the left to
+   `apply_filter_substring_cmp`, which checks the column type, the
+   string constant and the data node version, and calls `cmp_substr`.
+   This serves every filter built by apply_filter: single table, join
+   root and children, CTE bodies, the residual filter of key lookups.
+   Refused: SUBSTRING compared with a column or a number, under LIKE, in
+   a CASE condition, in HAVING, on a CTE output. Test:
+   ronsql.ronsql_substring (ss-1 to ss-18, ss-e1 to ss-e9), recorded by
+   the user 2026-11-30 with every comparison against mysqld empty. Its
+   ronsql_jit mirror has a recorded fallback delta of 32
+   (ronsql_mirrors.cfg): the filter of a scan without an aggregation
+   program of its own is offered to the JIT, which rejects the new
+   instruction once for each fragment; that is the join root of ss-16
+   and the CTE body of ss-17, run by RDRS and by ronsql_cli, on 8
+   fragments.
+3. Aggregation key transform, standalone: declarative `kOpGroupKeySubstr`
+   words after the GROUP BY words, applied in the group prologue; the key
+   is typed VARCHAR in `publishGBTypes`; JIT bridge skips the words; no
+   program version bump (a 26.10.0 node crashes on one) - the API gates.
+4. RonSQL GROUP BY / SELECT / ORDER BY alias, single table.
+5. Join aggregation (JoinAggInterpreter prologue, linked keys).
+
+Limits known so far: the filter instruction is not JIT-compiled (a plain
+scan with it runs interpreted); an IN list reads the column once per
+value; CTE filters and CASE conditions do not take the instruction.
+
 ## Training module deliverable
 
 Target: /Users/mikael/github/hops_slideware/2026-10/ronsql_parser_training/index.html

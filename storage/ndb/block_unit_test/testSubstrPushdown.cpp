@@ -1,0 +1,805 @@
+/*
+   Copyright (c) 2026, 2026, Hopsworks and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+*/
+
+/*
+ * testSubstrPushdown — SUBSTRING(col, pos, len) evaluated in the data
+ * nodes (RONDB-1167).
+ *
+ * Scan filters: NdbScanFilter::cmp_substr() emits READ_ATTR_SUBSTR_TO_MEM,
+ * which writes the substring of the column to the interpreter memory, and
+ * a BRANCH_MEM_OP_ARG_INLINE_TYPE, which compares it with the constant.
+ * Each case scans substr_t with one filter and compares the ids of the
+ * rows it returns with those of the same WHERE clause in mysqld, which
+ * is the reference for what SUBSTRING and the comparison mean:
+ *   - positions count characters (utf8mb4 columns with 2-byte characters);
+ *   - a CHAR value loses its trailing pad before it is cut;
+ *   - a position past the value gives the empty string;
+ *   - the substring compares in the collation of the column: without
+ *     regard to case (latin1_swedish_ci), to accents
+ *     (utf8mb4_0900_ai_ci), and to trailing spaces under a PAD SPACE
+ *     collation but not under a NO PAD one;
+ *   - a NULL column is neither equal nor unequal to anything;
+ *   - a substring or a constant of more than 255 bytes is compared as a
+ *     LONGVARCHAR.
+ *
+ * Schema (created by this test through mysqld):
+ *   substr_t (
+ *     id    INT NOT NULL PRIMARY KEY,
+ *     phone CHAR(15) CHARACTER SET latin1 NOT NULL,
+ *     vname VARCHAR(20) CHARACTER SET latin1 NULL,
+ *     uname VARCHAR(20) CHARACTER SET utf8mb4
+ *           COLLATE utf8mb4_0900_ai_ci NULL,
+ *     uchr  CHAR(6) CHARACTER SET utf8mb4
+ *           COLLATE utf8mb4_0900_ai_ci NOT NULL,
+ *     lname VARCHAR(300) CHARACTER SET latin1 NOT NULL,
+ *     acct  INT NOT NULL
+ *   ) ENGINE=NDB
+ */
+
+#include <ndb_global.h>
+#include <ndb_opts.h>
+#include <NdbApi.hpp>
+
+#include <mysql.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static bool verbose = false;
+#define V(...) do { if (verbose) printf(__VA_ARGS__); } while(0)
+
+/* UTF-8 bytes of the characters the utf8mb4 columns use */
+#define U_AA "\xC3\xA5"   /* a with ring above */
+#define U_AE "\xC3\xA4"   /* a with diaeresis */
+#define U_OE "\xC3\xB6"   /* o with diaeresis */
+#define U_CAA "\xC3\x85"  /* A with ring above */
+#define U_CAE "\xC3\x84"  /* A with diaeresis */
+#define U_COE "\xC3\x96"  /* O with diaeresis */
+
+static MYSQL *connectMysql(int mysqlPort) {
+  MYSQL *conn = mysql_init(nullptr);
+  if (conn == nullptr) {
+    fprintf(stderr, "mysql_init failed\n");
+    return nullptr;
+  }
+  if (mysql_real_connect(conn, "127.0.0.1", "root", "",
+                         "test", mysqlPort, nullptr, 0) == nullptr) {
+    fprintf(stderr, "mysql_real_connect failed: %s\n", mysql_error(conn));
+    mysql_close(conn);
+    return nullptr;
+  }
+  return conn;
+}
+
+static int runQuery(MYSQL *conn, const char *sql) {
+  if (mysql_query(conn, sql) != 0) {
+    fprintf(stderr, "SQL failed (%s): %s\n", sql, mysql_error(conn));
+    return -1;
+  }
+  return 0;
+}
+
+/* The ids a query returns, in the order it returns them */
+static int runIdQuery(MYSQL *conn, const std::string &sql,
+                      std::vector<int> &ids) {
+  ids.clear();
+  if (mysql_query(conn, sql.c_str()) != 0) {
+    fprintf(stderr, "SQL failed (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_RES *res = mysql_store_result(conn);
+  if (res == nullptr) {
+    fprintf(stderr, "No result (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_ROW row;
+  while ((row = mysql_fetch_row(res)) != nullptr) {
+    ids.push_back(atoi(row[0]));
+  }
+  mysql_free_result(res);
+  return 0;
+}
+
+static std::string hexOf(const std::string &bytes) {
+  static const char digits[] = "0123456789ABCDEF";
+  std::string hex;
+  for (size_t i = 0; i < bytes.size(); i++) {
+    const unsigned char c = static_cast<unsigned char>(bytes[i]);
+    hex.push_back(digits[c >> 4]);
+    hex.push_back(digits[c & 15]);
+  }
+  return hex;
+}
+
+/* A string of the character set as an SQL literal.  It is written in
+ * hex, so that the bytes mysqld compares are the bytes the scan filter
+ * gets, whatever the character set of the connection is. */
+static std::string sqlString(const char *charset, const std::string &bytes) {
+  if (bytes.empty()) {
+    return "''";
+  }
+  return std::string("_") + charset + " X'" + hexOf(bytes) + "'";
+}
+
+static std::string sqlStringOrNull(const char *charset, const char *bytes) {
+  if (bytes == nullptr) {
+    return "NULL";
+  }
+  return sqlString(charset, bytes);
+}
+
+struct Row {
+  int id;
+  const char *phone;
+  const char *vname;      /* nullptr is NULL */
+  const char *uname;      /* nullptr is NULL */
+  const char *uchr;
+  const char *lnameExpr;  /* an SQL expression */
+  int acct;
+};
+
+static const Row rows[] = {
+    {1, "13-555-1234", "Alice", U_AA U_AE U_OE, U_AA U_AE,
+     "REPEAT('x',260)", 100},
+    {2, "31-555-0000", "Bob", U_CAA "sa", "xyz",
+     "CONCAT(REPEAT('x',258),'ab')", 200},
+    {3, "13-000-9999", nullptr, "asa", "a b",
+     "CONCAT(REPEAT('x',259),'c')", 300},
+    {4, "23-111-2222", "", nullptr, "ab", "REPEAT('y',300)", 400},
+    {5, "29-333-4444", "alice", "a b", "", "'short'", 500},
+    {6, "30-444-5555", "ALICE", "a", "a", "''", 600},
+    {7, "18-666-7777", "Al", "ab", U_AA U_AE U_OE,
+     "CONCAT(REPEAT('x',260),'tail')", 700},
+    {8, "17-888-9999", "Bo b", "", "abcdef", "REPEAT('x',261)", 800},
+    {9, "1", "Carol", U_OE U_AE U_AA, U_OE U_AE, "'x'", 900},
+    {10, "", "Dave", "zz", "zz", "'xx'", 1000},
+    {11, "13", "Eve", "Zz", "ZZ", "REPEAT('x',255)", 1100},
+    {12, "ab cd", "ab cd", "ab cd", "ab c", "REPEAT('x',256)", 1200},
+    {13, "AB-777", "AB", "AB", "AB", "REPEAT('X',260)", 1300},
+    {14, "ab", "ab", "ab", "ab", "'ab'", 1400},
+};
+static const int numRows = sizeof(rows) / sizeof(rows[0]);
+
+/* Rows 20 to 59 are generated, so that every fragment has several */
+static const int firstGeneratedId = 20;
+static const int lastGeneratedId = 59;
+
+static int insertRow(MYSQL *conn, int id, const char *phone,
+                     const char *vname, const char *uname, const char *uchr,
+                     const char *lnameExpr, int acct) {
+  char num[32];
+  std::string sql = "INSERT INTO substr_t VALUES (";
+  snprintf(num, sizeof(num), "%d", id);
+  sql += num;
+  sql += ", " + sqlString("latin1", phone);
+  sql += ", " + sqlStringOrNull("latin1", vname);
+  sql += ", " + sqlStringOrNull("utf8mb4", uname);
+  sql += ", " + sqlString("utf8mb4", uchr);
+  sql += ", ";
+  sql += lnameExpr;
+  snprintf(num, sizeof(num), ", %d)", acct);
+  sql += num;
+  return runQuery(conn, sql.c_str());
+}
+
+static int setupSchema(MYSQL *conn) {
+  if (runQuery(conn, "DROP TABLE IF EXISTS substr_t") != 0) return -1;
+  if (runQuery(conn,
+        "CREATE TABLE substr_t ("
+        "  id INT NOT NULL PRIMARY KEY,"
+        "  phone CHAR(15) CHARACTER SET latin1 NOT NULL,"
+        "  vname VARCHAR(20) CHARACTER SET latin1 NULL,"
+        "  uname VARCHAR(20) CHARACTER SET utf8mb4"
+        "        COLLATE utf8mb4_0900_ai_ci NULL,"
+        "  uchr CHAR(6) CHARACTER SET utf8mb4"
+        "        COLLATE utf8mb4_0900_ai_ci NOT NULL,"
+        "  lname VARCHAR(300) CHARACTER SET latin1 NOT NULL,"
+        "  acct INT NOT NULL"
+        ") ENGINE=NDB") != 0) return -1;
+  for (int i = 0; i < numRows; i++) {
+    const Row &r = rows[i];
+    if (insertRow(conn, r.id, r.phone, r.vname, r.uname, r.uchr,
+                  r.lnameExpr, r.acct) != 0) return -1;
+  }
+  for (int n = firstGeneratedId; n <= lastGeneratedId; n++) {
+    char phone[32];
+    char vname[32];
+    char uname[32];
+    char uchr[32];
+    char lname[32];
+    snprintf(phone, sizeof(phone), "%02d-%03d-%04d", 10 + n % 25, n, n * 7);
+    snprintf(vname, sizeof(vname), "name%d", n);
+    snprintf(uname, sizeof(uname), "u%d", n);
+    snprintf(uchr, sizeof(uchr), "c%d", n);
+    snprintf(lname, sizeof(lname), "'l%d'", n);
+    if (insertRow(conn, n, phone, vname, uname, uchr, lname, n) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void dropSchema(MYSQL *conn) {
+  runQuery(conn, "DROP TABLE IF EXISTS substr_t");
+}
+
+/* Puts the conditions of one test into the filter */
+typedef int (*BuildFilter)(NdbScanFilter &filter,
+                           const NdbDictionary::Table *tab, void *arg);
+
+/* Scan substr_t with the filter and return the ids, sorted */
+static int scanIds(Ndb *ndb, const NdbDictionary::Table *tab,
+                   BuildFilter build, void *arg, std::vector<int> &ids) {
+  ids.clear();
+  NdbInterpretedCode code(tab);
+  {
+    NdbScanFilter filter(&code);
+    filter.setSqlCmpSemantics();
+    if (build(filter, tab, arg) != 0) {
+      fprintf(stderr, "Filter build failed: %d %s\n",
+              filter.getNdbError().code, filter.getNdbError().message);
+      return -1;
+    }
+  }
+  if (!code.uses_substr()) {
+    fprintf(stderr, "The filter program is not marked as using SUBSTRING\n");
+    return -1;
+  }
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    fprintf(stderr, "startTransaction failed: %s\n",
+            ndb->getNdbError().message);
+    return -1;
+  }
+  int result = -1;
+  do {
+    NdbScanOperation *scan = trans->getNdbScanOperation(tab);
+    if (scan == nullptr) {
+      fprintf(stderr, "getNdbScanOperation failed: %s\n",
+              trans->getNdbError().message);
+      break;
+    }
+    if (scan->readTuples(NdbOperation::LM_CommittedRead) != 0) {
+      fprintf(stderr, "readTuples failed: %s\n",
+              scan->getNdbError().message);
+      break;
+    }
+    if (scan->setInterpretedCode(&code) != 0) {
+      fprintf(stderr, "setInterpretedCode failed: %d %s\n",
+              scan->getNdbError().code, scan->getNdbError().message);
+      break;
+    }
+    NdbRecAttr *idAttr = scan->getValue("id");
+    if (idAttr == nullptr) {
+      fprintf(stderr, "getValue failed: %s\n", scan->getNdbError().message);
+      break;
+    }
+    if (trans->execute(NdbTransaction::NoCommit) != 0) {
+      fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
+              trans->getNdbError().message);
+      break;
+    }
+    int rc;
+    while ((rc = scan->nextResult(true)) == 0) {
+      ids.push_back(idAttr->int32_value());
+    }
+    if (rc != 1) {
+      fprintf(stderr, "nextResult failed: %d %s\n",
+              scan->getNdbError().code, scan->getNdbError().message);
+      break;
+    }
+    result = 0;
+  } while (false);
+  ndb->closeTransaction(trans);
+  std::sort(ids.begin(), ids.end());
+  return result;
+}
+
+static void printIds(const char *what, const std::vector<int> &ids) {
+  fprintf(stderr, "  %s (%u):", what, (unsigned)ids.size());
+  for (size_t i = 0; i < ids.size(); i++) {
+    fprintf(stderr, " %d", ids[i]);
+  }
+  fprintf(stderr, "\n");
+}
+
+/* Run the WHERE clause in mysqld and the filter in the data nodes, and
+ * compare the ids.  expectSome: the case is only a test when some rows,
+ * but not all of them, match. */
+static int checkFilter(Ndb *ndb, MYSQL *conn,
+                       const NdbDictionary::Table *tab, const char *label,
+                       const std::string &where, BuildFilter build,
+                       void *arg, bool expectSome) {
+  std::vector<int> expected;
+  std::vector<int> actual;
+  const std::string sql =
+      "SELECT id FROM substr_t WHERE " + where + " ORDER BY id";
+  if (runIdQuery(conn, sql, expected) != 0) return -1;
+  if (scanIds(ndb, tab, build, arg, actual) != 0) {
+    fprintf(stderr, "FAIL %s: scan failed (WHERE %s)\n", label,
+            where.c_str());
+    return -1;
+  }
+  if (expected != actual) {
+    fprintf(stderr, "FAIL %s: WHERE %s\n", label, where.c_str());
+    printIds("mysqld", expected);
+    printIds("filter", actual);
+    return -1;
+  }
+  const int allRows = numRows + (lastGeneratedId - firstGeneratedId + 1);
+  if (expectSome && (expected.empty() || (int)expected.size() == allRows)) {
+    fprintf(stderr, "FAIL %s: WHERE %s matches %u of %d rows, so the case "
+            "tests nothing\n", label, where.c_str(),
+            (unsigned)expected.size(), allRows);
+    return -1;
+  }
+  V("  OK  %-12s %3u rows  WHERE %s\n", label, (unsigned)expected.size(),
+    where.c_str());
+  return 0;
+}
+
+/* One comparison of a substring with a constant */
+struct Case {
+  const char *label;
+  const char *col;
+  const char *charset;
+  Uint32 pos;
+  Uint32 len;  /* 0: no length, up to the end of the value */
+  NdbScanFilter::BinaryCondition cond;
+  const char *sqlOp;
+  std::string lit;
+  bool expectSome;
+};
+
+static std::string substrSql(const char *col, Uint32 pos, Uint32 len) {
+  char buf[128];
+  if (len == 0) {
+    snprintf(buf, sizeof(buf), "SUBSTRING(%s, %u)", col, pos);
+  } else {
+    snprintf(buf, sizeof(buf), "SUBSTRING(%s, %u, %u)", col, pos, len);
+  }
+  return buf;
+}
+
+static std::string caseSql(const Case &c) {
+  return substrSql(c.col, c.pos, c.len) + " " + c.sqlOp + " " +
+         sqlString(c.charset, c.lit);
+}
+
+static int addSubstrCmp(NdbScanFilter &filter,
+                        const NdbDictionary::Table *tab, const Case &c) {
+  const NdbDictionary::Column *col = tab->getColumn(c.col);
+  if (col == nullptr) {
+    fprintf(stderr, "No column %s\n", c.col);
+    return -1;
+  }
+  return filter.cmp_substr(c.cond, col->getAttrId(), c.pos, c.len,
+                           c.lit.data(), (Uint32)c.lit.size());
+}
+
+static int buildOneCase(NdbScanFilter &filter,
+                        const NdbDictionary::Table *tab, void *arg) {
+  const Case *c = static_cast<const Case *>(arg);
+  if (filter.begin(NdbScanFilter::AND) != 0) return -1;
+  if (addSubstrCmp(filter, tab, *c) != 0) return -1;
+  return filter.end();
+}
+
+static void addCase(std::vector<Case> &cases, const char *label,
+                    const char *col, const char *charset, Uint32 pos,
+                    Uint32 len, NdbScanFilter::BinaryCondition cond,
+                    const char *sqlOp, const std::string &lit,
+                    bool expectSome) {
+  Case c;
+  c.label = label;
+  c.col = col;
+  c.charset = charset;
+  c.pos = pos;
+  c.len = len;
+  c.cond = cond;
+  c.sqlOp = sqlOp;
+  c.lit = lit;
+  c.expectSome = expectSome;
+  cases.push_back(c);
+}
+
+static int runSingleComparisons(Ndb *ndb, MYSQL *conn,
+                                const NdbDictionary::Table *tab) {
+  V("\n=== Test: one SUBSTRING comparison per scan ===\n");
+  const char *const L = "latin1";
+  const char *const U = "utf8mb4";
+  const NdbScanFilter::BinaryCondition EQ = NdbScanFilter::COND_EQ;
+  const NdbScanFilter::BinaryCondition NE = NdbScanFilter::COND_NE;
+  const NdbScanFilter::BinaryCondition LT = NdbScanFilter::COND_LT;
+  const NdbScanFilter::BinaryCondition LE = NdbScanFilter::COND_LE;
+  const NdbScanFilter::BinaryCondition GT = NdbScanFilter::COND_GT;
+  const NdbScanFilter::BinaryCondition GE = NdbScanFilter::COND_GE;
+
+  std::vector<Case> cases;
+  /* CHAR(15) latin1: the six conditions on the country code */
+  addCase(cases, "phone-eq", "phone", L, 1, 2, EQ, "=", "13", true);
+  addCase(cases, "phone-ne", "phone", L, 1, 2, NE, "<>", "13", true);
+  addCase(cases, "phone-lt", "phone", L, 1, 2, LT, "<", "20", true);
+  addCase(cases, "phone-le", "phone", L, 1, 2, LE, "<=", "17", true);
+  addCase(cases, "phone-gt", "phone", L, 1, 2, GT, ">", "30", true);
+  addCase(cases, "phone-ge", "phone", L, 1, 2, GE, ">=", "29", true);
+  /* A substring inside the value, and up to its end */
+  addCase(cases, "phone-mid", "phone", L, 4, 3, EQ, "=", "555", true);
+  addCase(cases, "phone-tail", "phone", L, 2, 0, EQ, "=", "3", true);
+  addCase(cases, "phone-tail2", "phone", L, 8, 0, GE, ">=", "5", true);
+  /* latin1_swedish_ci: no regard to case, and PAD SPACE, so 'ab ' of
+   * 'ab cd' equals 'ab', and the '1' of the value '1' equals '1 ' */
+  addCase(cases, "phone-ci", "phone", L, 1, 2, EQ, "=", "AB", true);
+  addCase(cases, "phone-pad", "phone", L, 1, 3, EQ, "=", "ab", true);
+  addCase(cases, "phone-pad2", "phone", L, 1, 2, EQ, "=", "1 ", true);
+  /* The empty string: an empty value, and a position past the value.
+   * The pad of the CHAR is not part of the value. */
+  addCase(cases, "phone-empty", "phone", L, 1, 1, EQ, "=", "", true);
+  addCase(cases, "phone-past", "phone", L, 11, 2, EQ, "=", "", true);
+  addCase(cases, "phone-past2", "phone", L, 3, 0, NE, "<>", "", true);
+  addCase(cases, "phone-far", "phone", L, 16, 4, EQ, "=", "", false);
+
+  /* VARCHAR(20) latin1 with NULLs */
+  addCase(cases, "vname-eq", "vname", L, 1, 2, EQ, "=", "Al", true);
+  addCase(cases, "vname-ne", "vname", L, 1, 2, NE, "<>", "Al", true);
+  addCase(cases, "vname-ci", "vname", L, 1, 5, EQ, "=", "alice", true);
+  addCase(cases, "vname-mid", "vname", L, 3, 2, EQ, "=", " b", true);
+  addCase(cases, "vname-gt", "vname", L, 1, 1, GT, ">", "B", true);
+  addCase(cases, "vname-past", "vname", L, 10, 3, EQ, "=", "", true);
+  addCase(cases, "vname-tail", "vname", L, 5, 0, EQ, "=", "20", true);
+
+  /* VARCHAR(20) utf8mb4_0900_ai_ci with NULLs: characters of two bytes,
+   * no regard to accents or case, and NO PAD, so 'a ' is not 'a' */
+  addCase(cases, "uname-ai", "uname", U, 1, 1, EQ, "=", "a", true);
+  addCase(cases, "uname-nopad", "uname", U, 1, 2, EQ, "=", "a", true);
+  addCase(cases, "uname-space", "uname", U, 1, 2, EQ, "=", "a ", true);
+  addCase(cases, "uname-2nd", "uname", U, 2, 1, EQ, "=", U_AE, true);
+  addCase(cases, "uname-3", "uname", U, 1, 3, EQ, "=", U_COE U_CAE U_CAA,
+          true);
+  addCase(cases, "uname-3rd", "uname", U, 3, 1, NE, "<>", U_OE, true);
+  addCase(cases, "uname-tail", "uname", U, 2, 0, EQ, "=", U_AE U_OE, true);
+  addCase(cases, "uname-lt", "uname", U, 1, 2, LT, "<", "b", true);
+
+  /* CHAR(6) utf8mb4_0900_ai_ci: 24 bytes, padded */
+  addCase(cases, "uchr-eq", "uchr", U, 1, 2, EQ, "=", U_AA U_AE, true);
+  addCase(cases, "uchr-nopad", "uchr", U, 1, 2, EQ, "=", "a", true);
+  addCase(cases, "uchr-space", "uchr", U, 1, 2, EQ, "=", "a ", true);
+  addCase(cases, "uchr-full", "uchr", U, 1, 6, EQ, "=", "abcdef", true);
+  addCase(cases, "uchr-tail", "uchr", U, 3, 0, EQ, "=", U_OE, true);
+  addCase(cases, "uchr-ge", "uchr", U, 1, 1, GE, ">=", "x", true);
+  addCase(cases, "uchr-empty", "uchr", U, 1, 3, EQ, "=", "", true);
+
+  /* VARCHAR(300) latin1, a LONGVARCHAR: substrings and constants on
+   * both sides of 255 bytes */
+  addCase(cases, "lname-255", "lname", L, 1, 255, EQ, "=",
+          std::string(255, 'x'), true);
+  addCase(cases, "lname-256", "lname", L, 1, 256, EQ, "=",
+          std::string(256, 'x'), true);
+  addCase(cases, "lname-260", "lname", L, 1, 260, EQ, "=",
+          std::string(260, 'x'), true);
+  addCase(cases, "lname-longlit", "lname", L, 1, 10, LT, "<",
+          std::string(260, 'x'), true);
+  addCase(cases, "lname-end", "lname", L, 259, 2, EQ, "=", "ab", true);
+  addCase(cases, "lname-end2", "lname", L, 260, 0, EQ, "=", "c", true);
+  addCase(cases, "lname-tail", "lname", L, 2, 0, EQ, "=",
+          std::string(259, 'x'), true);
+  addCase(cases, "lname-short", "lname", L, 1, 5, EQ, "=", "short", true);
+  addCase(cases, "lname-261", "lname", L, 261, 4, EQ, "=", "tail", true);
+
+  int failed = 0;
+  for (size_t i = 0; i < cases.size(); i++) {
+    Case &c = cases[i];
+    if (checkFilter(ndb, conn, tab, c.label, caseSql(c), buildOneCase, &c,
+                    c.expectSome) != 0) {
+      failed++;
+    }
+  }
+  if (failed != 0) {
+    fprintf(stderr, "FAIL: %d of %u single comparisons\n", failed,
+            (unsigned)cases.size());
+    return -1;
+  }
+  V("  %u single comparisons agree with mysqld\n", (unsigned)cases.size());
+  return 0;
+}
+
+/* SUBSTRING(phone, 1, 2) IN (...): an OR of equalities, as RonSQL sends
+ * the IN list of TPC-H Q22 */
+static const char *const countryCodes[] = {"13", "31", "23", "29",
+                                           "30", "18", "17"};
+static const int numCountryCodes =
+    sizeof(countryCodes) / sizeof(countryCodes[0]);
+
+static int buildInList(NdbScanFilter &filter,
+                       const NdbDictionary::Table *tab, void *) {
+  const NdbDictionary::Column *col = tab->getColumn("phone");
+  if (col == nullptr) return -1;
+  if (filter.begin(NdbScanFilter::OR) != 0) return -1;
+  for (int i = 0; i < numCountryCodes; i++) {
+    if (filter.cmp_substr(NdbScanFilter::COND_EQ, col->getAttrId(), 1, 2,
+                          countryCodes[i], 2) != 0) {
+      return -1;
+    }
+  }
+  return filter.end();
+}
+
+/* NOT (SUBSTRING(vname, 1, 2) = 'Al'): a NULL vname stays unknown */
+static int buildNot(NdbScanFilter &filter, const NdbDictionary::Table *tab,
+                    void *) {
+  const NdbDictionary::Column *col = tab->getColumn("vname");
+  if (col == nullptr) return -1;
+  if (filter.begin(NdbScanFilter::NAND) != 0) return -1;
+  if (filter.cmp_substr(NdbScanFilter::COND_EQ, col->getAttrId(), 1, 2, "Al",
+                        2) != 0) {
+    return -1;
+  }
+  return filter.end();
+}
+
+/* SUBSTRING(phone, 1, 2) = '13' AND acct >= 200: a substring comparison
+ * beside a comparison of a whole column */
+static int buildAndColumn(NdbScanFilter &filter,
+                          const NdbDictionary::Table *tab, void *) {
+  const NdbDictionary::Column *phone = tab->getColumn("phone");
+  const NdbDictionary::Column *acct = tab->getColumn("acct");
+  if (phone == nullptr || acct == nullptr) return -1;
+  const Int32 limit = 200;
+  if (filter.begin(NdbScanFilter::AND) != 0) return -1;
+  if (filter.cmp_substr(NdbScanFilter::COND_EQ, phone->getAttrId(), 1, 2,
+                        "13", 2) != 0) {
+    return -1;
+  }
+  if (filter.cmp(NdbScanFilter::COND_GE, acct->getAttrId(), &limit,
+                 sizeof(limit)) != 0) {
+    return -1;
+  }
+  return filter.end();
+}
+
+/* SUBSTRING(vname, 1, 1) = 'A' OR SUBSTRING(uname, 1, 1) = 'z': two
+ * columns that can be NULL, and (a AND b) nested in the OR */
+static int buildOrNullable(NdbScanFilter &filter,
+                           const NdbDictionary::Table *tab, void *) {
+  const NdbDictionary::Column *vname = tab->getColumn("vname");
+  const NdbDictionary::Column *uname = tab->getColumn("uname");
+  const NdbDictionary::Column *phone = tab->getColumn("phone");
+  if (vname == nullptr || uname == nullptr || phone == nullptr) return -1;
+  if (filter.begin(NdbScanFilter::OR) != 0) return -1;
+  if (filter.cmp_substr(NdbScanFilter::COND_EQ, vname->getAttrId(), 1, 1,
+                        "A", 1) != 0) {
+    return -1;
+  }
+  if (filter.cmp_substr(NdbScanFilter::COND_EQ, uname->getAttrId(), 1, 1,
+                        "z", 1) != 0) {
+    return -1;
+  }
+  if (filter.begin(NdbScanFilter::AND) != 0) return -1;
+  if (filter.cmp_substr(NdbScanFilter::COND_GE, phone->getAttrId(), 1, 2,
+                        "30", 2) != 0) {
+    return -1;
+  }
+  if (filter.cmp_substr(NdbScanFilter::COND_LT, phone->getAttrId(), 4, 3,
+                        "030", 3) != 0) {
+    return -1;
+  }
+  if (filter.end() != 0) return -1;
+  return filter.end();
+}
+
+static int runCombinedFilters(Ndb *ndb, MYSQL *conn,
+                              const NdbDictionary::Table *tab) {
+  V("\n=== Test: SUBSTRING comparisons under OR, NOT and AND ===\n");
+  int failed = 0;
+  if (checkFilter(ndb, conn, tab, "in-list",
+                  "SUBSTRING(phone, 1, 2) IN "
+                  "('13','31','23','29','30','18','17')",
+                  buildInList, nullptr, true) != 0) {
+    failed++;
+  }
+  if (checkFilter(ndb, conn, tab, "not",
+                  "NOT (SUBSTRING(vname, 1, 2) = 'Al')", buildNot, nullptr,
+                  true) != 0) {
+    failed++;
+  }
+  if (checkFilter(ndb, conn, tab, "and-column",
+                  "SUBSTRING(phone, 1, 2) = '13' AND acct >= 200",
+                  buildAndColumn, nullptr, true) != 0) {
+    failed++;
+  }
+  if (checkFilter(ndb, conn, tab, "or-nullable",
+                  "SUBSTRING(vname, 1, 1) = 'A' OR "
+                  "SUBSTRING(uname, 1, 1) = 'z' OR "
+                  "(SUBSTRING(phone, 1, 2) >= '30' AND "
+                  "SUBSTRING(phone, 4, 3) < '030')",
+                  buildOrNullable, nullptr, true) != 0) {
+    failed++;
+  }
+  return failed == 0 ? 0 : -1;
+}
+
+/* What cmp_substr must refuse.  Returns 0 when it refused. */
+static int expectRefusal(const NdbDictionary::Table *tab, const char *label,
+                         NdbScanFilter::BinaryCondition cond,
+                         const char *colName, Uint32 pos, Uint32 len,
+                         int expectedError) {
+  const NdbDictionary::Column *col = tab->getColumn(colName);
+  if (col == nullptr) {
+    fprintf(stderr, "No column %s\n", colName);
+    return -1;
+  }
+  NdbInterpretedCode code(tab);
+  NdbScanFilter filter(&code);
+  if (filter.begin(NdbScanFilter::AND) != 0) {
+    fprintf(stderr, "FAIL %s: begin failed\n", label);
+    return -1;
+  }
+  if (filter.cmp_substr(cond, col->getAttrId(), pos, len, "13", 2) == 0) {
+    fprintf(stderr, "FAIL %s: cmp_substr was accepted\n", label);
+    return -1;
+  }
+  if (filter.getNdbError().code != expectedError) {
+    fprintf(stderr, "FAIL %s: error %d, expected %d\n", label,
+            filter.getNdbError().code, expectedError);
+    return -1;
+  }
+  V("  OK  %s refused with %d\n", label, expectedError);
+  return 0;
+}
+
+static int runRefusals(const NdbDictionary::Table *tab) {
+  V("\n=== Test: what cmp_substr refuses ===\n");
+  int failed = 0;
+  /* 4803: an operand of the wrong type; 4262: a condition out of bounds */
+  if (expectRefusal(tab, "int column", NdbScanFilter::COND_EQ, "acct", 1, 2,
+                    4803) != 0) {
+    failed++;
+  }
+  if (expectRefusal(tab, "position 0", NdbScanFilter::COND_EQ, "phone", 0, 2,
+                    4803) != 0) {
+    failed++;
+  }
+  if (expectRefusal(tab, "position 65536", NdbScanFilter::COND_EQ, "phone",
+                    65536, 2, 4803) != 0) {
+    failed++;
+  }
+  if (expectRefusal(tab, "length 65536", NdbScanFilter::COND_EQ, "phone", 1,
+                    65536, 4803) != 0) {
+    failed++;
+  }
+  if (expectRefusal(tab, "LIKE", NdbScanFilter::COND_LIKE, "phone", 1, 2,
+                    4262) != 0) {
+    failed++;
+  }
+  return failed == 0 ? 0 : -1;
+}
+
+static void usage(const char *prog) {
+  fprintf(stderr,
+          "Usage: %s [options]\n"
+          "  -c <connectstring>   NDB connect string (default: "
+          "localhost:1186)\n"
+          "  -m <port>            MySQL port (default: 3306)\n"
+          "  -v, --verbose        Verbose output\n"
+          "  -h, --help           Show help\n",
+          prog);
+}
+
+int main(int argc, char **argv) {
+  const char *connectString = "localhost:1186";
+  int mysqlPort = 3306;
+
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+      usage(argv[0]);
+      return 0;
+    } else if (strcmp(argv[i], "-v") == 0 ||
+               strcmp(argv[i], "--verbose") == 0) {
+      verbose = true;
+    } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+      connectString = argv[++i];
+    } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+      mysqlPort = atoi(argv[++i]);
+    } else {
+      fprintf(stderr, "Unknown option: %s\n", argv[i]);
+      usage(argv[0]);
+      return 1;
+    }
+  }
+
+  /* Redirect stdout to stderr; only PASSED/FAILED goes to real stdout. */
+  int mtr_fd = dup(fileno(stdout));
+  dup2(fileno(stderr), fileno(stdout));
+
+  printf("testSubstrPushdown: SUBSTRING evaluated in the data nodes\n");
+  printf("  Connect: %s  MySQL port: %d\n", connectString, mysqlPort);
+
+  ndb_init();
+  int result = 0;
+
+  {
+    Ndb_cluster_connection clusterConn(connectString);
+    if (clusterConn.connect(30, 5, 1) != 0) {
+      fprintf(stderr, "Cannot connect to cluster mgm %s: %s\n",
+              connectString, clusterConn.get_latest_error_msg());
+      ndb_end(0);
+      return 1;
+    }
+    if (clusterConn.wait_until_ready(30, 0) < 0) {
+      fprintf(stderr, "Cluster not ready within 30s\n");
+      ndb_end(0);
+      return 1;
+    }
+
+    MYSQL *mysqlConn = connectMysql(mysqlPort);
+    if (mysqlConn == nullptr) {
+      fprintf(stderr, "Cannot connect to MySQL on port %d\n", mysqlPort);
+      ndb_end(0);
+      return 1;
+    }
+
+    if (setupSchema(mysqlConn) != 0) {
+      mysql_close(mysqlConn);
+      ndb_end(0);
+      return 1;
+    }
+
+    {
+      Ndb ndb(&clusterConn, "test");
+      if (ndb.init() != 0) {
+        fprintf(stderr, "Ndb::init failed: %s\n", ndb.getNdbError().message);
+        dropSchema(mysqlConn);
+        mysql_close(mysqlConn);
+        ndb_end(0);
+        return 1;
+      }
+      NdbDictionary::Dictionary *dict = ndb.getDictionary();
+      dict->invalidateTable("substr_t");
+      const NdbDictionary::Table *tab = dict->getTable("substr_t");
+      if (tab == nullptr) {
+        fprintf(stderr, "Cannot find substr_t: %s\n",
+                dict->getNdbError().message);
+        result = 1;
+      } else {
+        if (runSingleComparisons(&ndb, mysqlConn, tab) != 0) result = 1;
+        if (runCombinedFilters(&ndb, mysqlConn, tab) != 0) result = 1;
+        if (runRefusals(tab) != 0) result = 1;
+      }
+    }
+
+    dropSchema(mysqlConn);
+    mysql_close(mysqlConn);
+  }
+
+  ndb_end(0);
+
+  if (result == 0) {
+    ssize_t written = write(mtr_fd, "PASSED\n", 7);
+    if (written != 7) result = 1;
+  } else {
+    ssize_t written = write(mtr_fd, "FAILED\n", 7);
+    if (written != 7) result = 1;
+  }
+  close(mtr_fd);
+
+  return result;
+}

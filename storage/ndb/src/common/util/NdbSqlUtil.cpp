@@ -905,6 +905,88 @@ bool NdbSqlUtil::get_var_length(Uint32 typeId, const void *p, unsigned attrlen,
   return false;
 }
 
+bool NdbSqlUtil::substr_result_type(Uint32 srcTypeId, Uint32 srcMaxBytes,
+                                    const CHARSET_INFO *cs, Uint32 len,
+                                    SubstrType *res) {
+  Uint32 srcLb = 0;
+  switch (srcTypeId) {
+    case Type::Char:
+      srcLb = 0;
+      break;
+    case Type::Varchar:
+      srcLb = 1;
+      break;
+    case Type::Longvarchar:
+      srcLb = 2;
+      break;
+    default:
+      return false;
+  }
+  if (cs == nullptr || srcMaxBytes < srcLb) {
+    return false;
+  }
+  /* No more than the column holds, and no more than len characters take */
+  Uint64 maxPayload = srcMaxBytes - srcLb;
+  if (len != 0 && Uint64(len) * cs->mbmaxlen < maxPayload) {
+    maxPayload = Uint64(len) * cs->mbmaxlen;
+  }
+  res->maxPayload = Uint32(maxPayload);
+  if (maxPayload <= 255) {
+    res->typeId = Type::Varchar;
+    res->lb = 1;
+  } else {
+    res->typeId = Type::Longvarchar;
+    res->lb = 2;
+  }
+  return true;
+}
+
+int NdbSqlUtil::substr_slice(Uint32 srcTypeId, const CHARSET_INFO *cs,
+                             const void *src, Uint32 srcLen, Uint32 pos,
+                             Uint32 len, Uint32 lb, void *dst,
+                             Uint32 dstSize) {
+  if (cs == nullptr || pos == 0 || (lb != 1 && lb != 2) ||
+      (srcTypeId != Type::Char && srcTypeId != Type::Varchar &&
+       srcTypeId != Type::Longvarchar)) {
+    return -1;
+  }
+  Uint32 srcLb = 0;
+  Uint32 valueLen = 0;
+  if (!get_var_length(srcTypeId, src, srcLen, srcLb, valueLen)) {
+    return -1;
+  }
+  const char *const value = (const char *)src + srcLb;
+  if (srcTypeId == Type::Char) {
+    valueLen = Uint32(cs->cset->lengthsp(cs, value, valueLen));
+  }
+  /* charpos gives a position past the value when the value has fewer
+   * characters, and my_charpos_8bit does not look at the value at all. */
+  size_t n = 0;
+  const size_t start =
+      cs->cset->charpos(cs, value, value + valueLen, pos - 1);
+  if (start < valueLen) {
+    n = valueLen - start;
+    if (len != 0) {
+      const size_t wanted = cs->cset->charpos(cs, value + start,
+                                               value + valueLen, len);
+      if (wanted < n) {
+        n = wanted;
+      }
+    }
+  }
+  if (n > (lb == 1 ? 255u : 0xFFFFu) || lb + n > dstSize) {
+    return -1;
+  }
+  uchar *const out = (uchar *)dst;
+  /* dst may be src: move the bytes before the prefix overwrites them */
+  memmove(out + lb, value + start, n);
+  out[0] = uchar(n & 0xFF);
+  if (lb == 2) {
+    out[1] = uchar(n >> 8);
+  }
+  return int(lb + n);
+}
+
 /**
  * Normalize string for **hashing**.
  * To compare strings, use the NdbSqlUtil::cmp*() methods.
@@ -2040,6 +2122,139 @@ static void testcomparevalues() {
   chk1((*cmp)(latin1, abce, 12, abcd, 8) > 0);
 }
 
+/*
+ * substr_result_type and substr_slice: SUBSTRING(col, pos, len) of a
+ * CHAR, VARCHAR or LONGVARCHAR value as MySQL evaluates it, written as a
+ * VARCHAR or LONGVARCHAR value (RONDB-1167).
+ */
+static void testsubstr() {
+  ll0("testsubstr");
+  typedef NdbSqlUtil::Type T;
+  const CHARSET_INFO *latin1 = NdbSqlUtil::get_collation(8);
+  const CHARSET_INFO *utf8mb4 = NdbSqlUtil::get_collation(255);
+  chk1(latin1 != nullptr && utf8mb4 != nullptr);
+
+  /* The type: no longer than the column, nor than len characters */
+  NdbSqlUtil::SubstrType st;
+  chk1(NdbSqlUtil::substr_result_type(T::Char, 15, latin1, 2, &st));
+  chk1(st.typeId == T::Varchar && st.lb == 1 && st.maxPayload == 2);
+  chk1(NdbSqlUtil::substr_result_type(T::Varchar, 41, latin1, 0, &st));
+  chk1(st.typeId == T::Varchar && st.lb == 1 && st.maxPayload == 40);
+  chk1(NdbSqlUtil::substr_result_type(T::Longvarchar, 302, latin1, 0, &st));
+  chk1(st.typeId == T::Longvarchar && st.lb == 2 && st.maxPayload == 300);
+  chk1(NdbSqlUtil::substr_result_type(T::Longvarchar, 302, latin1, 10, &st));
+  chk1(st.typeId == T::Varchar && st.lb == 1 && st.maxPayload == 10);
+  chk1(NdbSqlUtil::substr_result_type(T::Char, 60, utf8mb4, 2, &st));
+  chk1(st.typeId == T::Varchar && st.lb == 1 && st.maxPayload == 8);
+  chk1(NdbSqlUtil::substr_result_type(T::Char, 60, utf8mb4, 100, &st));
+  chk1(st.typeId == T::Varchar && st.lb == 1 && st.maxPayload == 60);
+  chk1(NdbSqlUtil::substr_result_type(T::Longvarchar, 1026, utf8mb4, 64, &st));
+  chk1(st.typeId == T::Longvarchar && st.lb == 2 && st.maxPayload == 256);
+  chk1(!NdbSqlUtil::substr_result_type(T::Char, 15, nullptr, 2, &st));
+  chk1(!NdbSqlUtil::substr_result_type(T::Binary, 15, latin1, 2, &st));
+  chk1(!NdbSqlUtil::substr_result_type(T::Int, 4, nullptr, 2, &st));
+  chk1(!NdbSqlUtil::substr_result_type(T::Longvarchar, 1, latin1, 2, &st));
+
+  /* CHAR(15): the trailing pad is not part of the value */
+  const char phone[] = "13-555-1234    ";
+  uchar out[32];
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 1, 2, 1, out,
+                                sizeof(out)) == 3);
+  chk1(out[0] == 2 && memcmp(out + 1, "13", 2) == 0);
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 4, 3, 1, out,
+                                sizeof(out)) == 4);
+  chk1(out[0] == 3 && memcmp(out + 1, "555", 3) == 0);
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 10, 0, 1, out,
+                                sizeof(out)) == 3);
+  chk1(out[0] == 2 && memcmp(out + 1, "34", 2) == 0);
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 11, 5, 1, out,
+                                sizeof(out)) == 2);
+  chk1(out[0] == 1 && out[1] == '4');
+  /* A position past the value is the empty string */
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 12, 2, 1, out,
+                                sizeof(out)) == 1);
+  chk1(out[0] == 0);
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, phone, 15, 100, 0, 1, out,
+                                sizeof(out)) == 1);
+  chk1(out[0] == 0);
+
+  /* VARCHAR, and a 2-byte prefix on the result */
+  const uchar hello[] = {5, 'h', 'e', 'l', 'l', 'o'};
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 2, 3, 1, out,
+                                sizeof(out)) == 4);
+  chk1(out[0] == 3 && memcmp(out + 1, "ell", 3) == 0);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 2, 3, 2, out,
+                                sizeof(out)) == 5);
+  chk1(out[0] == 3 && out[1] == 0 && memcmp(out + 2, "ell", 3) == 0);
+  const uchar lhello[] = {5, 0, 'h', 'e', 'l', 'l', 'o'};
+  chk1(NdbSqlUtil::substr_slice(T::Longvarchar, latin1, lhello, 7, 5, 9, 1,
+                                out, sizeof(out)) == 2);
+  chk1(out[0] == 1 && out[1] == 'o');
+
+  /* In place: the result is written over the value it is taken from */
+  uchar buf[16];
+  memcpy(buf, hello, 6);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, buf, 6, 2, 0, 1, buf,
+                                sizeof(buf)) == 5);
+  chk1(buf[0] == 4 && memcmp(buf + 1, "ello", 4) == 0);
+  memcpy(buf, "abcd  ", 6);
+  chk1(NdbSqlUtil::substr_slice(T::Char, latin1, buf, 6, 1, 0, 1, buf,
+                                sizeof(buf)) == 5);
+  chk1(buf[0] == 4 && memcmp(buf + 1, "abcd", 4) == 0);
+  memcpy(buf, hello, 6);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, buf, 6, 1, 0, 2, buf,
+                                sizeof(buf)) == 7);
+  chk1(buf[0] == 5 && buf[1] == 0 && memcmp(buf + 2, "hello", 5) == 0);
+
+  /* Positions count characters: three characters of two bytes each */
+  const uchar aao[] = {6, 0xC3, 0xA5, 0xC3, 0xA4, 0xC3, 0xB6};
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, utf8mb4, aao, 7, 2, 1, 1, out,
+                                sizeof(out)) == 3);
+  chk1(out[0] == 2 && out[1] == 0xC3 && out[2] == 0xA4);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, utf8mb4, aao, 7, 3, 5, 1, out,
+                                sizeof(out)) == 3);
+  chk1(out[0] == 2 && out[1] == 0xC3 && out[2] == 0xB6);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, utf8mb4, aao, 7, 1, 2, 1, out,
+                                sizeof(out)) == 5);
+  chk1(out[0] == 4 && out[1] == 0xC3 && out[4] == 0xA4);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, utf8mb4, aao, 7, 4, 1, 1, out,
+                                sizeof(out)) == 1);
+  chk1(out[0] == 0);
+
+  /* Refused: position 0, a value shorter than its length prefix, a
+   * result that fits neither the room nor a 1-byte prefix, a column
+   * that is not a string with a collation */
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 0, 3, 1, out,
+                                sizeof(out)) == -1);
+  const uchar v9[] = {9, 'a', 'b'};
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, v9, 3, 1, 1, 1, out,
+                                sizeof(out)) == -1);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 1, 0, 1, out,
+                                5) == -1);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 1, 0, 1, out,
+                                6) == 6);
+  uchar longval[302];
+  uchar longout[304];
+  longval[0] = 300 & 0xFF;
+  longval[1] = 300 >> 8;
+  memset(longval + 2, 'x', 300);
+  chk1(NdbSqlUtil::substr_slice(T::Longvarchar, latin1, longval, 302, 1, 0,
+                                1, longout, sizeof(longout)) == -1);
+  chk1(NdbSqlUtil::substr_slice(T::Longvarchar, latin1, longval, 302, 1, 0,
+                                2, longout, sizeof(longout)) == 302);
+  chk1(longout[0] == (300 & 0xFF) && longout[1] == (300 >> 8) &&
+       longout[301] == 'x');
+  chk1(NdbSqlUtil::substr_slice(T::Longvarchar, latin1, longval, 302, 46,
+                                255, 1, longout, sizeof(longout)) == 256);
+  chk1(longout[0] == 255);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, nullptr, hello, 6, 1, 0, 1, out,
+                                sizeof(out)) == -1);
+  chk1(NdbSqlUtil::substr_slice(T::Varbinary, latin1, hello, 6, 1, 0, 1,
+                                out, sizeof(out)) == -1);
+  chk1(NdbSqlUtil::substr_slice(T::Varchar, latin1, hello, 6, 1, 0, 3, out,
+                                sizeof(out)) == -1);
+}
+
 static int testmain() {
   ndb_init();
 #ifdef NDB_USE_GET_ENV
@@ -2060,6 +2275,7 @@ static int testmain() {
 #endif
   testcollation();  // once: it checks first-time initialisation
   testcomparevalues();
+  testsubstr();
   if (seed == 0)
     ll0("random seed: loop number");
   else {

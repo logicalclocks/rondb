@@ -30,6 +30,8 @@
 #include "NdbDictionaryImpl.hpp"
 #include "NdbQueryBuilderImpl.hpp"  /* QRY_OPERAND_HAS_WRONG_TYPE */
 #include "NdbRecord.hpp"
+#include <NdbSqlUtil.hpp>
+#include "mysql/strings/m_ctype.h"  /* CHARSET_INFO::number */
 
 /*
    ToDo: We should add placeholders to this, so that one can use a single
@@ -1992,6 +1994,145 @@ int NdbInterpretedCode::branch_linked_inline_ge(
   return branch_linked_inline_val(Interpreter::GE, position, typeId,
                                   columnSizeBytes, csNumber,
                                   val, len, label);
+}
+
+/* Shared implementation of the branch_col_substr_* family
+ * (RONDB-1167).  Emits
+ *   [READ_ATTR_SUBSTR_TO_MEM | longPrefix | (attrId << 16)]
+ *   [(pos << 16) | len]
+ *   [BranchMemInlineType(cond, nulls) | <label placeholder>]
+ *   [(typeId << 16) | argLen]
+ *   [(columnSizeBytes << 16) | csNumber]
+ *   [length prefix and bytes of the constant, in whole words]
+ *
+ * The substring and the constant are VARCHAR values, or LONGVARCHAR
+ * values when either can be longer than 255 bytes: the instruction
+ * tells the data node which prefix to write, so the two always agree.
+ *
+ * Server-side handlers: handleReadAttrSubstrToMem and
+ * handleBranchMemOpArgInlineType (DBTUP). */
+int NdbInterpretedCode::branch_col_substr_val(Uint32 branch_type,
+                                              Uint32 attrId, Uint32 pos,
+                                              Uint32 len, const void *val,
+                                              Uint32 valLen, Uint32 label) {
+  DBUG_ENTER("NdbInterpretedCode::branch_col_substr_val");
+
+  const Interpreter::BinaryCondition cond =
+      static_cast<Interpreter::BinaryCondition>(branch_type);
+
+  if (unlikely(m_table_impl == nullptr))
+    /* NdbInterpretedCode instruction requires that table is set */
+    DBUG_RETURN(error(4538));
+
+  const NdbColumnImpl *col = m_table_impl->getColumn(attrId);
+  if (col == nullptr) {
+    DBUG_RETURN(error(BadAttributeId));
+  }
+
+  NdbSqlUtil::SubstrType st;
+  if (unlikely(pos == 0 || pos > 0xFFFF || len > 0xFFFF ||
+               (val == nullptr && valLen != 0) ||
+               !NdbSqlUtil::substr_result_type(
+                   col->m_type, col->m_attrSize * col->m_arraySize, col->m_cs,
+                   len, &st))) {
+    DBUG_RETURN(error(QRY_OPERAND_HAS_WRONG_TYPE));
+  }
+  const Uint32 lb = (st.lb == 2 || valLen > 255) ? 2 : 1;
+  const Uint32 typeId = (lb == 2) ? Uint32(NdbDictionary::Column::Longvarchar)
+                                  : Uint32(NdbDictionary::Column::Varchar);
+  const Uint32 columnSizeBytes = lb + st.maxPayload;
+  const Uint32 argLen = lb + valLen;
+  const Uint32 csNumber = col->m_cs->number;
+  if (unlikely(columnSizeBytes > 0xFFFF || argLen > 0xFFFF ||
+               csNumber > 0xFFFF)) {
+    DBUG_RETURN(error(QRY_OPERAND_HAS_WRONG_TYPE));
+  }
+
+  if (col->m_storageType == NDB_STORAGETYPE_DISK) m_flags |= UsesDisk;
+  m_flags |= UsesSubstr;
+
+  /* 1. READ_ATTR_SUBSTR_TO_MEM — before add_branch, so the label offset
+   *    in the branch instruction resolves correctly. */
+  if (add1(Interpreter::ReadSubstr(attrId, lb == 2)) != 0) DBUG_RETURN(-1);
+  if (add1(Interpreter::ReadSubstr_2(pos, len)) != 0) DBUG_RETURN(-1);
+
+  /* 2. BRANCH_MEM_OP_ARG_INLINE_TYPE header, as branch_linked_inline_val */
+  Interpreter::NullSemantics nulls = Interpreter::NULL_CMP_EQUAL;
+  if (m_unknown_action == BranchIfUnknown)
+    nulls = Interpreter::IF_NULL_BREAK_OUT;
+  else if (m_unknown_action == ContinueIfUnknown)
+    nulls = Interpreter::IF_NULL_CONTINUE;
+
+  const Uint32 branchHdr =
+      Interpreter::BRANCH_MEM_OP_ARG_INLINE_TYPE +
+      (nulls << 6) + (cond << 12);
+  if (add_branch(branchHdr, label) != 0) DBUG_RETURN(-1);
+
+  /* 3. (typeId << 16) | argLen */
+  if (add1(Interpreter::BranchMem_2(typeId, argLen)) != 0) DBUG_RETURN(-1);
+
+  /* 4. (columnSizeBytes << 16) | csNumber */
+  if (add1((columnSizeBytes << 16) | csNumber) != 0) DBUG_RETURN(-1);
+
+  /* 5. The constant: its length prefix and bytes, in whole words with
+   *    the last one zero-padded. */
+  Uint32 word = 0;
+  Uint32 used = 0;
+  char *const wordBytes = reinterpret_cast<char *>(&word);
+  wordBytes[used++] = static_cast<char>(valLen & 0xFF);
+  if (lb == 2) {
+    wordBytes[used++] = static_cast<char>(valLen >> 8);
+  }
+  const char *const bytes = static_cast<const char *>(val);
+  for (Uint32 i = 0; i < valLen; i++) {
+    wordBytes[used++] = bytes[i];
+    if (used == 4) {
+      if (add1(word) != 0) DBUG_RETURN(-1);
+      word = 0;
+      used = 0;
+    }
+  }
+  if (used != 0) {
+    if (add1(word) != 0) DBUG_RETURN(-1);
+  }
+  DBUG_RETURN(0);
+}
+
+int NdbInterpretedCode::branch_col_substr_eq(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::EQ, attrId, pos, len, val, valLen,
+                               label);
+}
+int NdbInterpretedCode::branch_col_substr_ne(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::NE, attrId, pos, len, val, valLen,
+                               label);
+}
+int NdbInterpretedCode::branch_col_substr_lt(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::LT, attrId, pos, len, val, valLen,
+                               label);
+}
+int NdbInterpretedCode::branch_col_substr_le(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::LE, attrId, pos, len, val, valLen,
+                               label);
+}
+int NdbInterpretedCode::branch_col_substr_gt(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::GT, attrId, pos, len, val, valLen,
+                               label);
+}
+int NdbInterpretedCode::branch_col_substr_ge(Uint32 attrId, Uint32 pos,
+                                             Uint32 len, const void *val,
+                                             Uint32 valLen, Uint32 label) {
+  return branch_col_substr_val(Interpreter::GE, attrId, pos, len, val, valLen,
+                               label);
 }
 
 /* BRANCH_LINKED_OP_LINKED — compare two linked-buffer entries by

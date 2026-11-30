@@ -168,6 +168,49 @@ class NdbSqlUtil {
   static bool get_var_length(Uint32 typeId, const void *p, unsigned attrlen,
                              Uint32 &lb, Uint32 &len);
 
+  /**
+   * The type of SUBSTRING(col, pos, len) pushed to the data nodes
+   * (RONDB-1167): a VARCHAR in the collation of the column, or a
+   * LONGVARCHAR when it can be longer than 255 bytes.  The API and the
+   * data nodes take the type from here, since both hash and compare a
+   * GROUP BY key of it.
+   */
+  struct SubstrType {
+    Uint32 typeId;      // Type::Varchar or Type::Longvarchar
+    Uint32 lb;          // Bytes of its length prefix, 1 or 2
+    Uint32 maxPayload;  // Most bytes of a value, without the prefix
+  };
+
+  /**
+   * Set *res to the type of SUBSTRING(col, pos, len) for a column of type
+   * srcTypeId, srcMaxBytes bytes (the attribute size, with the length
+   * prefix of a VARCHAR) and collation cs.  len is in characters, and 0
+   * is the form without a length, which reads to the end of the value.
+   * Returns false when the column is not a CHAR, VARCHAR or LONGVARCHAR
+   * with a collation.
+   */
+  static bool substr_result_type(Uint32 srcTypeId, Uint32 srcMaxBytes,
+                                 const CHARSET_INFO *cs, Uint32 len,
+                                 SubstrType *res);
+
+  /**
+   * SUBSTRING(value, pos, len) as MySQL evaluates it
+   * (Item_func_substr::val_str).  src is the stored value of a column of
+   * type srcTypeId, srcLen bytes with its length prefix; a CHAR value
+   * loses its trailing pad first, as when MySQL reads one.  pos is the
+   * position of the first character, from 1, and len the number of
+   * characters, 0 for all up to the end.  Writes a length prefix of lb
+   * bytes (1 or 2) and the bytes of the substring to dst, which has room
+   * for dstSize bytes and may be src: the value is moved before the
+   * prefix is written.  A position past the value gives the empty
+   * string.  Returns the number of bytes written, or -1: the column is
+   * not a string with a collation, pos is 0, the length prefix of src
+   * does not fit srcLen, or the substring fits neither lb nor dstSize.
+   */
+  static int substr_slice(Uint32 srcTypeId, const CHARSET_INFO *cs,
+                          const void *src, Uint32 srcLen, Uint32 pos,
+                          Uint32 len, Uint32 lb, void *dst, Uint32 dstSize);
+
   static int strnxfrm_hash(const CHARSET_INFO *cs, Uint32 typeId, uchar *dst,
                            unsigned dstLen, const uchar *src, unsigned srcLen,
                            unsigned maxLen);

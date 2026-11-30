@@ -765,6 +765,8 @@ condition_children(Expression& ce)
     return {ce.interval.arg, NULL};
   case T_EXTRACT:
     return {ce.extract.arg, NULL};
+  case T_SUBSTRING:
+    return {ce.substring.arg, NULL};
   case I_IN_SUBQUERY:
     return {ce.in_subquery.expr, NULL};
   case I_CORR_SCALAR:
@@ -4512,6 +4514,8 @@ is_null_for_null_columns(const ColumnTable& table_of, Uint32 t,
     return is_null_for_null_columns(table_of, t, ce->interval.arg);
   case T_EXTRACT:
     return is_null_for_null_columns(table_of, t, ce->extract.arg);
+  case T_SUBSTRING:
+    return is_null_for_null_columns(table_of, t, ce->substring.arg);
   case T_AND:
   case T_OR:
     return is_null_for_null_columns(table_of, t, ce->args.left) &&
@@ -11533,6 +11537,9 @@ RonSQLPreparer::substitute_subquery_results_ce(ConditionalExpression** ce_ptr,
   case T_EXTRACT:
     substitute_subquery_results_ce(&ce->extract.arg, 0);
     return;
+  case T_SUBSTRING:
+    // The argument is a column name (Context::substring()).
+    return;
   case T_NOT:
   case T_EXCLAMATION:
     substitute_subquery_results_ce(&ce->args.left, -polarity, is_condition);
@@ -11701,6 +11708,8 @@ is_null_constant(const ConditionalExpression* ce)
     return is_null_constant(ce->interval.arg);
   case T_EXTRACT:
     return is_null_constant(ce->extract.arg);
+  case T_SUBSTRING:
+    return is_null_constant(ce->substring.arg);
   case T_PLUS:
   case T_MINUS:
   case T_MULTIPLY:
@@ -19847,6 +19856,12 @@ RonSQLPreparer::unload_schema() {
 }
 
 constexpr const char* filter_fail = "Failed to apply filter.";
+// SUBSTRING compared with anything but a string literal
+constexpr const char* SUBSTRING_OPERAND_UNSUPPORTED =
+    "SUBSTRING can only be compared with a string constant.";
+// The string goes into the filter program with a length prefix, in a
+// field of 16 bits (NdbInterpretedCode::branch_col_substr_*).
+constexpr Uint32 SUBSTRING_LITERAL_MAX_BYTES = 0xFFFF - 2;
 
 void
 RonSQLPreparer::apply_filter_top_level(NdbScanFilter* filter)
@@ -20006,9 +20021,17 @@ RonSQLPreparer::apply_filter_cmp(NdbScanFilter* filter,
                                  struct ConditionalExpression* left,
                                  struct ConditionalExpression* right)
 {
+  if (left->op == T_SUBSTRING) {
+    apply_filter_substring_cmp(filter, scope, cond, left, right);
+    return;
+  }
   if (left->op != T_IDENTIFIER) {
     throw RonSQLPermanentError("For comparison operators, at least one of the"
                                " operands must be a column name");
+  }
+  if (right->op == T_SUBSTRING) {
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               SUBSTRING_OPERAND_UNSUPPORTED);
   }
   require_run(scope.resolved_columns != NULL,
               "WHERE filter comparison: missing resolved columns.");
@@ -20057,6 +20080,73 @@ RonSQLPreparer::apply_filter_cmp(NdbScanFilter* filter,
                               DBG(left_ref.attr_id),
                               DBG(rv).val,
                               rv.len)) >= 0,
+              filter_fail);
+}
+
+/*
+ * SUBSTRING(col, pos, len) <cond> 'string' (RONDB-1167).  The data node
+ * cuts the substring out of the column as MySQL does (characters, not
+ * bytes; a CHAR without its trailing pad) and compares it as a VARCHAR in
+ * the collation of the column: NdbScanFilter::cmp_substr().  The string is
+ * sent in the character set of the column, without a length prefix.
+ *
+ * Everything cmp_substr() could refuse is checked here: its failure is
+ * taken as a schema that changed, and retried.
+ */
+void
+RonSQLPreparer::apply_filter_substring_cmp(
+    NdbScanFilter* filter, QueryScope& scope,
+    NdbScanFilter::BinaryCondition cond,
+    struct ConditionalExpression* left,
+    struct ConditionalExpression* right)
+{
+  const ConditionalExpression* column = left->substring.arg;
+  ronsql_require_bug(column != NULL && column->op == T_IDENTIFIER,
+                     "A SUBSTRING has no column.");
+  require_run(scope.resolved_columns != NULL,
+              "WHERE SUBSTRING filter: missing resolved columns.");
+  const QueryScope::ResolvedColumnRef& ref =
+      scope.resolved_columns[column->col_idx];
+  if (ref.kind != QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
+      ref.dict_column == NULL) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING in WHERE is supported on a column of a table only, not "
+        "on an output of a CTE.");
+  }
+  const NdbDictionary::Column::Type type = ref.dict_column->getType();
+  if ((type != NdbDictionary::Column::Char &&
+       type != NdbDictionary::Column::Varchar &&
+       type != NdbDictionary::Column::Longvarchar) ||
+      ref.dict_column->getCharset() == NULL) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING is supported on CHAR and VARCHAR columns only.");
+  }
+  if (right->op != T_STRING) {
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               SUBSTRING_OPERAND_UNSUPPORTED);
+  }
+  if (!ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion())) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING is not supported until every data node runs RonDB "
+        "26.10.1 or later.");
+  }
+  // The data node compares in the character set of the column.
+  LexString literal = literal_in_column_charset(right->string,
+                                                ref.dict_column);
+  if (literal.len > SUBSTRING_LITERAL_MAX_BYTES) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The string compared with a SUBSTRING is too long.");
+  }
+  require_sch(DBG(filter->cmp_substr(cond,
+                                      ref.attr_id,
+                                      left->substring.pos,
+                                      left->substring.len,
+                                      literal.str,
+                                      (Uint32)literal.len)) >= 0,
               filter_fail);
 }
 
@@ -21012,7 +21102,8 @@ RonSQLPreparer::simplify_ce(struct ConditionalExpression* ce, int maxdepth)
         simplify_ce(ce->args.left, maxdepth - 1);
       struct ConditionalExpression* right =
         simplify_ce(ce->args.right, maxdepth - 1);
-      if (left->op != T_IDENTIFIER && right->op == T_IDENTIFIER ) {
+      if (left->op != T_IDENTIFIER && left->op != T_SUBSTRING &&
+          (right->op == T_IDENTIFIER || right->op == T_SUBSTRING)) {
         if      (op == T_GE) op = T_LE;
         else if (op == T_GT) op = T_LT;
         else if (op == T_LE) op = T_GE;
@@ -24714,6 +24805,17 @@ RonSQLPreparer::print(struct ConditionalExpression* ce,
       print(ce->extract.arg, prefix_arg);
       return;
     }
+  case T_SUBSTRING:
+    {
+      out << "SUBSTRING from " << ce->substring.pos;
+      if (ce->substring.len != 0) {
+        out << " for " << ce->substring.len;
+      }
+      out << '\n' << prefix << "╰─ ";
+      LexString prefix_arg = prefix.concat(LexString{"   ", 3}, m_amalloc);
+      print(ce->substring.arg, prefix_arg);
+      return;
+    }
   case I_MYSQL_TIME:
     {
       char to[MAX_DATE_STRING_REP_LENGTH];
@@ -25114,6 +25216,48 @@ RonSQLPreparer::Context::date_literal(LexString text)
   ce->conjunct_sql = LexString{NULL, 0};
   ce->op = T_STRING;
   ce->string = text;
+  return ce;
+}
+
+/*
+ * SUBSTRING(value, pos [, len]) and SUBSTRING(value FROM pos [FOR len]),
+ * also spelled SUBSTR (RONDB-1167): a T_SUBSTRING node.
+ *
+ * The data nodes evaluate it, on the column of the row (a scan filter:
+ * RonSQLPreparer::apply_filter_substring_cmp()), so `value` must be a
+ * column name, and `pos` and `len` integer constants.  MySQL counts a
+ * negative position from the end of the value and gives the empty string
+ * for position 0 and for a length below 1; these are refused.  No column
+ * has 65535 characters, so a larger position is past every value and a
+ * larger length reaches the end of every value, as 65535 does.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::substring(struct ConditionalExpression* value,
+                                   struct ConditionalExpression* pos,
+                                   struct ConditionalExpression* len)
+{
+  static const Int64 MAX_ARG = 0xFFFF;
+  if (value->op != T_IDENTIFIER)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The first argument of SUBSTRING must be a column name.");
+  if (pos->op != T_INT || pos->constant_integer < 1 ||
+      (len != NULL && (len->op != T_INT || len->constant_integer < 1)))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The position and the length of SUBSTRING must be integer constants "
+        "of at least 1.");
+  ConditionalExpression* ce =
+      get_allocator()->alloc_exc<ConditionalExpression>(1);
+  ce->conjunct_sql = LexString{NULL, 0};
+  ce->op = T_SUBSTRING;
+  ce->substring.arg = value;
+  ce->substring.pos = (Uint32)(pos->constant_integer > MAX_ARG
+                                   ? MAX_ARG : pos->constant_integer);
+  ce->substring.len = 0;
+  if (len != NULL)
+    ce->substring.len = (Uint32)(len->constant_integer > MAX_ARG
+                                     ? MAX_ARG : len->constant_integer);
   return ce;
 }
 

@@ -99,6 +99,10 @@ class NdbScanFilterImpl {
   int cond_col_const(Interpreter::BinaryCondition, Uint32 attrId,
                      const void *value, Uint32 len);
 
+  int cond_col_substr_const(Interpreter::BinaryCondition, Uint32 attrId,
+                            Uint32 pos, Uint32 len, const void *value,
+                            Uint32 valueLen);
+
   int cond_col_col(Interpreter::BinaryCondition, Uint32 attrId1,
                    Uint32 attrId2);
 
@@ -450,6 +454,9 @@ typedef int (NdbInterpretedCode::*Branch1)(Uint32 a1, Uint32 label);
  */
 typedef int (NdbInterpretedCode::*StrBranch2)(const void *val, Uint32 len,
                                               Uint32 a1, Uint32 label);
+typedef int (NdbInterpretedCode::*SubstrBranch)(Uint32 a1, Uint32 pos,
+                                                Uint32 len, const void *val,
+                                                Uint32 valLen, Uint32 label);
 typedef int (NdbInterpretedCode::*Branch2Col)(Uint32 a1, Uint32 a2,
                                               Uint32 label);
 typedef int (NdbInterpretedCode::*ParamBranch2)(Uint32 paramNo, Uint32 a1,
@@ -631,6 +638,67 @@ int NdbScanFilterImpl::cond_col_const(Interpreter::BinaryCondition op,
 
   const StrBranch2 branch = table3[branchOp];
   if ((m_code->*branch)(value, len, AttrId, m_current.m_ownLabel) == -1)
+    return propagateErrorFromCode();
+
+  return 0;
+}
+
+/**
+ * Branch table for comparing a substring of a column with a literal
+ * value.
+ *
+ * See comment for table3[] wrt. the confusing usage of branch
+ * methods for LT, LE, GT and GE
+ */
+static constexpr SubstrBranch table3s[] = {
+    &NdbInterpretedCode::branch_col_substr_eq,  // EQ
+    &NdbInterpretedCode::branch_col_substr_ne,  // NE
+    &NdbInterpretedCode::branch_col_substr_gt,  // LT
+    &NdbInterpretedCode::branch_col_substr_ge,  // LE
+    &NdbInterpretedCode::branch_col_substr_lt,  // GT
+    &NdbInterpretedCode::branch_col_substr_le,  // GE
+};
+
+static constexpr int tab3s_sz = sizeof(table3s) / sizeof(table3s[0]);
+
+int NdbScanFilterImpl::cond_col_substr_const(Interpreter::BinaryCondition op,
+                                             Uint32 AttrId, Uint32 pos,
+                                             Uint32 len, const void *value,
+                                             Uint32 valueLen) {
+  if (m_error.code != 0) return -1;
+
+  if (op < 0 || op >= tab3s_sz) {
+    /* Condition is out of bounds */
+    m_error.code = 4262;
+    return -1;
+  }
+
+  /**
+   * Only AND/OR is possible, as NAND/NOR is converted to
+   * negated OR/AND in begin().
+   */
+  if (m_current.m_group != NdbScanFilter::AND &&
+      m_current.m_group != NdbScanFilter::OR) {
+    /* Operator is not defined in NdbScanFilter::Group */
+    m_error.code = 4260;
+    return -1;
+  }
+
+  /**
+   * Find the operation to branch to a conclusive true/false outcome.
+   * Note that both AND and negate implies an inverted condition, having
+   * both of them is a double negation, canceling out each other.
+   */
+  Interpreter::BinaryCondition branchOp;
+  if ((m_current.m_group == NdbScanFilter::AND) != (m_negate))
+    branchOp = negateBinary[op];
+  else
+    branchOp = op;
+
+  /* The table, the column and its type are checked by the branch method */
+  const SubstrBranch branch = table3s[branchOp];
+  if ((m_code->*branch)(AttrId, pos, len, value, valueLen,
+                        m_current.m_ownLabel) == -1)
     return propagateErrorFromCode();
 
   return 0;
@@ -943,6 +1011,34 @@ int NdbScanFilter::cmp(BinaryCondition cond, int ColId, const void *val,
       return m_impl.cond_col_const(Interpreter::AND_NE_ZERO, ColId, val, len);
   }
   return -1;
+}
+
+int NdbScanFilter::cmp_substr(BinaryCondition cond, int ColId, Uint32 pos,
+                              Uint32 len, const void *val, Uint32 valLen) {
+  switch (cond) {
+    case COND_LE:
+      return m_impl.cond_col_substr_const(Interpreter::LE, ColId, pos, len,
+                                          val, valLen);
+    case COND_LT:
+      return m_impl.cond_col_substr_const(Interpreter::LT, ColId, pos, len,
+                                          val, valLen);
+    case COND_GE:
+      return m_impl.cond_col_substr_const(Interpreter::GE, ColId, pos, len,
+                                          val, valLen);
+    case COND_GT:
+      return m_impl.cond_col_substr_const(Interpreter::GT, ColId, pos, len,
+                                          val, valLen);
+    case COND_EQ:
+      return m_impl.cond_col_substr_const(Interpreter::EQ, ColId, pos, len,
+                                          val, valLen);
+    case COND_NE:
+      return m_impl.cond_col_substr_const(Interpreter::NE, ColId, pos, len,
+                                          val, valLen);
+    default:
+      /* Condition is out of bounds */
+      m_impl.m_error.code = 4262;
+      return -1;
+  }
 }
 
 int NdbScanFilter::cmp_param(BinaryCondition cond, int ColId, int ParamId) {

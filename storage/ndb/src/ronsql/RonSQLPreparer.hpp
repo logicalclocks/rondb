@@ -242,6 +242,14 @@ public:
     // DATE 'text': returns the string constant 'text'.  Throws (SEMANTIC)
     // unless the text is a date without a time part.
     struct ConditionalExpression* date_literal(LexString text);
+    // SUBSTRING(value, pos) and SUBSTRING(value, pos, len), len NULL for
+    // the form without a length: returns a T_SUBSTRING node.  Throws
+    // (UNSUPPORTED) unless `value` is a column name and `pos` and `len` are
+    // integer constants of at least 1.
+    struct ConditionalExpression* substring(
+        struct ConditionalExpression* value,
+        struct ConditionalExpression* pos,
+        struct ConditionalExpression* len);
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -1537,6 +1545,11 @@ private:
                         NdbScanFilter::BinaryCondition cond,
                         struct ConditionalExpression* left,
                         struct ConditionalExpression* right);
+  // SUBSTRING(col, pos, len) <cond> 'string': `left` is the T_SUBSTRING.
+  void apply_filter_substring_cmp(NdbScanFilter* filter, QueryScope& scope,
+                                  NdbScanFilter::BinaryCondition cond,
+                                  struct ConditionalExpression* left,
+                                  struct ConditionalExpression* right);
   void apply_filter_like(NdbScanFilter* filter, QueryScope& scope,
                          NdbScanFilter::BinaryCondition cond,
                          struct ConditionalExpression* left,
