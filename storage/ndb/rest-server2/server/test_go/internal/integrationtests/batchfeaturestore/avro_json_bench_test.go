@@ -35,6 +35,8 @@ package batchfeaturestore
 // All three tests are skipped unless their env var is set:
 //
 //   FSBENCH_SETUP=1  TestAvroJsonBenchSetup   build tables/metadata (idempotent)
+//       FSBENCH_SETUP=avro: only expand the avro table (the MTR load test;
+//       the two JSON tables do not fit the DataMemory of the MTR cluster)
 //   FSBENCH_VERIFY=1 TestAvroJsonBenchVerify  check the 3 views agree
 //   FSBENCH_FV=<fv>  TestAvroJsonBenchLoad    closed-loop load, one config
 //       FSBENCH_BATCH (rows per request, default 1)
@@ -205,6 +207,9 @@ func TestAvroJsonBenchSetup(t *testing.T) {
 			avroTbl, k, avroTbl))
 	}
 	t.Logf("%s: %d rows", avroTbl, countRows(t, db, avroTbl))
+	if os.Getenv("FSBENCH_SETUP") == "avro" {
+		return
+	}
 
 	// 2. Get the exact JSON rdrs2 produces for each base row (Avro path).
 	baseKeys := []string{}
