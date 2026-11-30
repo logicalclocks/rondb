@@ -713,8 +713,8 @@ Optional, performance only:
   a constant base key covers the z fragments of the base hash) is
   committed and tested (plan §9, `testSpjMalformed` P-62 for its
   refusals). F2 (a prune pattern with the interval flag: each parent
-  row's range goes to the fragments of its interval) is committed, not
-  tested yet; next: F3-F7.
+  row's range goes to the fragments of its interval) is committed and
+  tested (P-62d for its per-row path); next: F3-F7.
 - **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
   of the main query's table that commits between DBTC's and DBSPJ's
   reads of its partition count makes the shares overlap or leave gaps;

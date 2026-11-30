@@ -3,7 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested; F2 is committed and not tested yet (§9).
+and tested, F2 too (§9); F3 is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -398,7 +398,7 @@ them, so each change shows in the result diff.
   refused requests with raw signals, each after a control that must be
   accepted; the controls of the key checks scan the interval of a
   correct base key.
-- **F2 (2026-11-30, committed, not tested yet):** `parseScanFrag` keeps a prune pattern
+- **F2 (2026-11-30, committed and tested):** `parseScanFrag` keeps a prune pattern
   with `SF_PRUNE_INTERVAL` on a fanout table and sets
   `T_PRUNE_INTERVAL` (the drop until F2 is gone). `scanFrag_parent_row`
   hashes the parent row's base key once (`computeBasePartitionHash`),
