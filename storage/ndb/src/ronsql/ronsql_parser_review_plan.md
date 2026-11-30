@@ -1072,7 +1072,10 @@ Tests: ronsql.ronsql_between_date, five cases in rdrs2-ronsqltpch
 (datescan-between, Q12-interval, Q3-dates, Q5-dates, Q10-between).
 ronsql_null_logic_paths lost its "BETWEEN is not implemented" case, and its
 `NOT LIKE` / `NOT IN` syntax errors are now reported at LIKE / IN, not at
-NOT.
+NOT. ronsql_cte_dd_filter (ronsql_cte and its five mirrors) had a probe,
+filter-between, that asserted the refusal of BETWEEN in a CTE body; it was
+missed in 54f067851ce, failed, and is now a comparison with mysqld (result
+written from the data of cte_data.inc, not recorded).
 
 **A date on a DATETIME or TIMESTAMP column: done 2026-11-28, tested by the
 user.** encode_constant() refused a constant without a time part
