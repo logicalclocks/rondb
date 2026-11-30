@@ -12889,12 +12889,13 @@ Uint32 Dbspj::parseScanFrag(Build_context &ctx, Ptr<Request> requestPtr,
      * maps to the fanout fragments of the raw hash interval
      * [H, H + fanout), H being the grouped base hash, not to a single
      * fragment. A prune key from a fanout-aware API (SF_PRUNE_INTERVAL)
-     * holds the base-key columns and sets T_PRUNE_INTERVAL. A prune key
-     * without SF_PRUNE_INTERVAL comes from a client that only sees the
-     * distribution key flags: drop it and scan all fragments (correct,
-     * unoptimized), as for a prune pattern with SF_PRUNE_INTERVAL until
-     * scanFrag_parent_row expands patterns into intervals (phase F2 of
-     * storage/ndb/docs/partition_hash_fanout_join_plan.md).
+     * holds the base-key columns and sets T_PRUNE_INTERVAL: a constant
+     * one gives the scan the fragments of its interval
+     * (execDIH_SCAN_TAB_CONF), a pattern gives each parent row's range
+     * the fragments of the parent row's interval (scanFrag_parent_row).
+     * A prune key without SF_PRUNE_INTERVAL comes from a client that only
+     * sees the distribution key flags: drop it and scan all fragments
+     * (correct, unoptimized).
      */
     const bool pruneInterval = (treeBits & Node::SF_PRUNE_INTERVAL) != 0;
     if (unlikely(pruneInterval &&
@@ -12922,8 +12923,7 @@ Uint32 Dbspj::parseScanFrag(Build_context &ctx, Ptr<Request> requestPtr,
                                       DbspjErr::InvalidRequest);
           break;
         }
-      } else if (pruneInterval &&
-                 (treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) != 0) {
+      } else if (pruneInterval) {
         jam();
         treeNodePtr.p->m_bits |= TreeNode::T_PRUNE_INTERVAL;
       } else {
@@ -13289,7 +13289,9 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
         pattern.release();
       }
       data.m_constPrunePtrI = RNIL;
-      Uint32 clear = TreeNode::T_PRUNE_PATTERN | TreeNode::T_SCAN_PARALLEL;
+      // One fragment: no interval either (fanout tables have more)
+      Uint32 clear = TreeNode::T_PRUNE_PATTERN | TreeNode::T_SCAN_PARALLEL |
+                     TreeNode::T_PRUNE_INTERVAL;
       treeNodePtr.p->m_bits &= ~clear;
       treeNodePtr.p->m_bits |= TreeNode::T_CONST_PRUNE;
 
@@ -13622,6 +13624,20 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
       break;
     }
 
+    /**
+     * A prune pattern with T_PRUNE_INTERVAL builds the parent row's base
+     * key, and tmp.hashInfo[1] gets its grouped base hash H: the range
+     * goes to the fragments of the raw hashes [H, H + fanout), found
+     * below once the range is built. (A constant interval keeps its
+     * ranges on the first handle, as any scan without a prune pattern.)
+     */
+    const Uint32 intervalBits =
+        TreeNode::T_PRUNE_PATTERN | TreeNode::T_PRUNE_INTERVAL;
+    const bool interval =
+        (treeNodePtr.p->m_bits & intervalBits) == intervalBits;
+    const Uint32 tableId = treeNodePtr.p->m_primaryTableId;
+    BuildKeyReq tmp;
+
     if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) {
       jam();
 
@@ -13667,38 +13683,48 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
         return;  // Bailout, SCANREQ would have returned 0 rows anyway
       }
 
-      BuildKeyReq tmp;
-      Uint32 tableId = treeNodePtr.p->m_primaryTableId;
-      err = computePartitionHash(signal, tmp, tableId, pruneKeyPtrI);
-      releaseSection(pruneKeyPtrI);
-      if (unlikely(err != 0)) {
+      if (interval) {
         jam();
-        break;
-      }
-
-      err = getNodes(signal, tmp, tableId);
-      if (unlikely(err != 0)) {
+        err = computeBasePartitionHash(signal, tmp, tableId, pruneKeyPtrI);
+        releaseSection(pruneKeyPtrI);
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
+        fragPtr.setNull();  // The fragments of the interval, below
+      } else {
         jam();
-        break;
-      }
+        err = computePartitionHash(signal, tmp, tableId, pruneKeyPtrI);
+        releaseSection(pruneKeyPtrI);
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
 
-      err = scanFrag_findFrag(list, fragPtr, tmp.fragId);
-      if (unlikely(err != 0)) {
-        DEBUG_CRASH();
-        break;
-      }
+        err = getNodes(signal, tmp, tableId);
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
 
-      /**
-       * NOTE: We can get different receiverRef's here
-       *       for different keys. E.g during node-recovery where
-       *       primary-fragment is switched.
-       *
-       *       Use latest that we receive
-       *
-       * TODO: Also double check table-reorg
-       */
-      fragPtr.p->m_ref = tmp.receiverRef;
-      fragPtr.p->m_next_ref = tmp.receiverRef;
+        err = scanFrag_findFrag(list, fragPtr, tmp.fragId);
+        if (unlikely(err != 0)) {
+          DEBUG_CRASH();
+          break;
+        }
+
+        /**
+         * NOTE: We can get different receiverRef's here
+         *       for different keys. E.g during node-recovery where
+         *       primary-fragment is switched.
+         *
+         *       Use latest that we receive
+         *
+         * TODO: Also double check table-reorg
+         */
+        fragPtr.p->m_ref = tmp.receiverRef;
+        fragPtr.p->m_next_ref = tmp.receiverRef;
+      }
     } else {
       jam();
       /**
@@ -13813,39 +13839,61 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
         data.m_agg_range_corrs[range_idx] = rowRef.m_src_correlation;
       }
       DEB_MATCH(("(%u)DBSPJ scanFrag_parent_row: reqPtrI: %u, node=%u"
-                 " corrVal=0x%x fixupCorr=0x%x rangeCnt=%u",
+                 " corrVal=0x%x fixupCorr=0x%x interval=%u",
                  instance(),
                  requestPtr.i,
                  treeNodePtr.p->m_node_no,
                  rowRef.m_src_correlation,
                  fixupCorr,
-                 fragPtr.p->m_rangeCnt));
+                 interval ? 1 : 0));
       scanFrag_fixupBound(keyPtrI, fixupCorr);
 
-      SectionReader key(keyPtrI, getSectionSegmentPool());
-      DEB_CTE_INDEX((
-          "(%u)DBSPJ cte-index parent_row fixed reqPtrI=%u node=%u "
-          "corr=0x%x fixupCorr=0x%x keyWords=%u rangeCntBefore=%u "
-          "frag=%u",
-          instance(),
-          requestPtr.i,
-          treeNodePtr.p->m_node_no,
-          rowRef.m_src_correlation,
-          fixupCorr,
-          key.getSize(),
-          fragPtr.p->m_rangeCnt,
-          fragPtr.p->m_fragId));
-      err = appendReaderToSection(fragPtr.p->m_rangePtrI, key, key.getSize());
-      fragPtr.p->m_rangeCnt++;
-      DEB_CTE_INDEX((
-          "(%u)DBSPJ cte-index parent_row stored reqPtrI=%u node=%u "
-          "rangeCntAfter=%u rangePtrI=%u err=%u",
-          instance(),
-          requestPtr.i,
-          treeNodePtr.p->m_node_no,
-          fragPtr.p->m_rangeCnt,
-          fragPtr.p->m_rangePtrI,
-          err));
+      if (!interval) {
+        jam();
+        err = scanFrag_appendRange(requestPtr, treeNodePtr, fragPtr, keyPtrI,
+                                   rowRef);
+      } else {
+        jam();
+        /**
+         * The rows of the parent row's base key are in the fragments of
+         * the raw hashes [H, H + fanout): each gets a copy of the range,
+         * with the same correlation (or aggregation range number), and
+         * of the parameters. As for a constant interval
+         * (execDIH_SCAN_TAB_CONF) and for the interval of a root scan
+         * (DBTC), the hash map bucket count is a multiple of the fanout,
+         * so these are 'fanout' distinct fragments. Parent rows whose
+         * intervals overlap add ranges to the same handles, as two
+         * parent rows of one fragment do without fanout.
+         */
+        TableRecordPtr tablePtr;
+        tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
+        ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
+        const Uint32 fanout = tablePtr.p->m_partition_hash_fanout;
+        const Uint32 firstHash = tmp.hashInfo[1];
+        for (Uint32 i = 0; i < fanout; i++) {
+          jam();
+          tmp.hashInfo[1] = firstHash + i;  // May wrap, fine for hashes
+          err = getNodes(signal, tmp, tableId);
+          if (unlikely(err != 0)) {
+            jam();
+            break;
+          }
+          err = scanFrag_findFrag(list, fragPtr, tmp.fragId);
+          if (unlikely(err != 0)) {
+            DEBUG_CRASH();
+            break;
+          }
+          // Latest receiverRef, as for a prune key without the interval
+          fragPtr.p->m_ref = tmp.receiverRef;
+          fragPtr.p->m_next_ref = tmp.receiverRef;
+          err = scanFrag_appendRange(requestPtr, treeNodePtr, fragPtr,
+                                     keyPtrI, rowRef);
+          if (unlikely(err != 0)) {
+            jam();
+            break;
+          }
+        }
+      }
       releaseSection(keyPtrI);
       if (unlikely(err != 0)) {
         jam();
@@ -13855,46 +13903,6 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
       jam();
       // Fixed key...fix later...
       ndbabort();
-    }
-
-    if (treeNodePtr.p->m_bits & TreeNode::T_ATTRINFO_CONSTRUCTED) {
-      jam();
-      // Append to fragPtr's parameter set
-      // Build with the 'attrParamPattern' applied to the parent rowRef
-      DEBUG("parent_row w/ T_ATTRINFO_CONSTRUCTED");
-      Uint32 paramPtrI = fragPtr.p->m_paramPtrI;
-      Uint32 org_size = 0;
-      if (paramPtrI != RNIL) {
-        // Get current end of parameter section
-        SegmentedSectionPtr ptr;
-        getSection(ptr, paramPtrI);
-        org_size = ptr.sz;
-      }
-      Uint32 paramLen = 0;  // Set paramLen after it has been expanded
-      if (unlikely(!appendToSection(paramPtrI, &paramLen, 1))) {
-        jam();
-        err = DbspjErr::OutOfSectionMemory;
-        break;
-      }
-      bool hasNull = false;
-      Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
-      err = expand(paramPtrI, pattern, rowRef, hasNull,
-                   true /* addTableMeta for linked attr params */);
-      if (unlikely(err != 0)) {
-        jam();
-        break;
-      }
-
-      /**
-       * Set size of this parameter. Note that parameter 'isNull' is OK.
-       */
-      {
-        SegmentedSectionPtr ptr;
-        getSection(ptr, paramPtrI);
-        paramLen = ptr.sz - org_size;
-      }
-      writeToSection(paramPtrI, org_size, &paramLen, 1);
-      fragPtr.p->m_paramPtrI = paramPtrI;
     }
 
     if (treeNodePtr.p->m_bits & TreeNode::T_ONE_SHOT) {
@@ -13912,6 +13920,94 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
   ndbrequire(err);
   jam();
   abort(signal, requestPtr, err);
+}
+
+/**
+ * scanFrag_appendRange
+ *
+ * Append a copy of the range 'keyPtrI', built from the parent row
+ * 'rowRef', to the ranges of 'fragPtr', and the parameters built from
+ * 'rowRef' to its parameters (T_ATTRINFO_CONSTRUCTED). The range of a
+ * prune interval goes to the handle of each fragment of the interval
+ * (scanFrag_parent_row), so every handle owns its own copies, which
+ * scanFrag_release_rangekeys / scanFrag_cleanup release. 'keyPtrI' stays
+ * with the caller.
+ */
+Uint32 Dbspj::scanFrag_appendRange(Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr,
+                                   Ptr<ScanFragHandle> fragPtr,
+                                   Uint32 keyPtrI, const RowPtr &rowRef) {
+  SectionReader key(keyPtrI, getSectionSegmentPool());
+  DEB_CTE_INDEX((
+      "(%u)DBSPJ cte-index parent_row fixed reqPtrI=%u node=%u "
+      "corr=0x%x keyWords=%u rangeCntBefore=%u frag=%u",
+      instance(),
+      requestPtr.i,
+      treeNodePtr.p->m_node_no,
+      rowRef.m_src_correlation,
+      key.getSize(),
+      fragPtr.p->m_rangeCnt,
+      fragPtr.p->m_fragId));
+  Uint32 err =
+      appendReaderToSection(fragPtr.p->m_rangePtrI, key, key.getSize());
+  fragPtr.p->m_rangeCnt++;
+  DEB_CTE_INDEX((
+      "(%u)DBSPJ cte-index parent_row stored reqPtrI=%u node=%u "
+      "rangeCntAfter=%u rangePtrI=%u err=%u",
+      instance(),
+      requestPtr.i,
+      treeNodePtr.p->m_node_no,
+      fragPtr.p->m_rangeCnt,
+      fragPtr.p->m_rangePtrI,
+      err));
+  if (unlikely(err != 0)) {
+    jam();
+    return err;
+  }
+
+  if (treeNodePtr.p->m_bits & TreeNode::T_ATTRINFO_CONSTRUCTED) {
+    jam();
+    // Append to fragPtr's parameter set
+    // Build with the 'attrParamPattern' applied to the parent rowRef
+    DEBUG("parent_row w/ T_ATTRINFO_CONSTRUCTED");
+    Uint32 paramPtrI = fragPtr.p->m_paramPtrI;
+    Uint32 org_size = 0;
+    if (paramPtrI != RNIL) {
+      // Get current end of parameter section
+      SegmentedSectionPtr ptr;
+      getSection(ptr, paramPtrI);
+      org_size = ptr.sz;
+    }
+    Uint32 paramLen = 0;  // Set paramLen after it has been expanded
+    if (unlikely(!appendToSection(paramPtrI, &paramLen, 1))) {
+      jam();
+      return DbspjErr::OutOfSectionMemory;
+    }
+    // The handle owns the section from here, also if expand() fails
+    fragPtr.p->m_paramPtrI = paramPtrI;
+    bool hasNull = false;
+    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
+                                               m_dependency_map_pool);
+    Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
+    err = expand(paramPtrI, pattern, rowRef, hasNull,
+                 true /* addTableMeta for linked attr params */);
+    fragPtr.p->m_paramPtrI = paramPtrI;
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+
+    /**
+     * Set size of this parameter. Note that parameter 'isNull' is OK.
+     */
+    {
+      SegmentedSectionPtr ptr;
+      getSection(ptr, paramPtrI);
+      paramLen = ptr.sz - org_size;
+    }
+    writeToSection(paramPtrI, org_size, &paramLen, 1);
+  }
+  return 0;
 }
 
 void Dbspj::scanFrag_fixupBound(Uint32 ptrI, Uint32 corrVal) {
@@ -14245,10 +14341,16 @@ double Dbspj::estmMaxKeys(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
     /**
      * Fanout statistics is pr. fragment we scan. Without a prune pattern
      * every key goes to all m_fragCount fragments: 1 for a const prune,
-     * the fanout for a const interval.
+     * the fanout for a const interval. With a prune pattern a key goes
+     * to one fragment, or to the fanout fragments of its interval.
      */
     if ((treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) == 0) {
       fanout *= data.m_fragCount;
+    } else if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_INTERVAL) {
+      TableRecordPtr tablePtr;
+      tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
+      ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
+      fanout *= tablePtr.p->m_partition_hash_fanout;
     }
 
     Uint32 availableBatchRows, availableBatchBytes;  // Unused

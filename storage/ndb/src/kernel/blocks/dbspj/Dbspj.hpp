@@ -1283,16 +1283,20 @@ class Dbspj : public SimulatedBlock {
       T_AGGREGATE_LEAF = 0x1000000,
 
       /**
-       * Set together with T_CONST_PRUNE (or T_PRUNE_PATTERN, phase F2) on
-       * a scan of a table with partition hash fanout (SF_PRUNE_INTERVAL):
-       * the prune key holds the base-key columns, and it maps to the
-       * fanout fragments of the raw hashes [H, H + fanout), where H is the
+       * Set together with T_CONST_PRUNE or T_PRUNE_PATTERN on a scan of
+       * a table with partition hash fanout (SF_PRUNE_INTERVAL): the prune
+       * key holds the base-key columns, and it maps to the fanout
+       * fragments of the raw hashes [H, H + fanout), where H is the
        * grouped base hash (computeBasePartitionHash).
        * A const-pruned interval scan has one ScanFragHandle per fragment
        * of the interval and keeps its ranges on the first handle, shared
        * by all of them, as a scan without pruning does. Code that has to
        * know whether each handle holds its own ranges tests
        * T_PRUNE_PATTERN only.
+       * A pattern-pruned interval scan has a handle for every fragment,
+       * as any pattern-pruned scan, and scanFrag_parent_row appends the
+       * range of a parent row to the handle of each fragment of its
+       * interval, a copy each (scanFrag_appendRange).
        */
       T_PRUNE_INTERVAL = 0x2000000,
 
@@ -2204,6 +2208,9 @@ class Dbspj : public SimulatedBlock {
                                   Ptr<ScanFragHandle>);
   void scanFrag_parent_row(Signal *, Ptr<Request>, Ptr<TreeNode>,
                            const RowPtr &);
+  Uint32 scanFrag_appendRange(Ptr<Request>, Ptr<TreeNode>,
+                              Ptr<ScanFragHandle>, Uint32 keyPtrI,
+                              const RowPtr &);
   Uint32 scanFrag_nullKeyParentRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
                                    const RowPtr &);
   Uint32 cteRootShareInit(Ptr<Request>, const Signal *startSignal);

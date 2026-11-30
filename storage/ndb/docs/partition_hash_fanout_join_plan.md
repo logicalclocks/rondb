@@ -3,7 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested (§9); F2 is next.
+and tested; F2 is committed and not tested yet (§9).
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -398,3 +398,20 @@ them, so each change shows in the result diff.
   refused requests with raw signals, each after a control that must be
   accepted; the controls of the key checks scan the interval of a
   correct base key.
+- **F2 (2026-11-30, committed, not tested yet):** `parseScanFrag` keeps a prune pattern
+  with `SF_PRUNE_INTERVAL` on a fanout table and sets
+  `T_PRUNE_INTERVAL` (the drop until F2 is gone). `scanFrag_parent_row`
+  hashes the parent row's base key once (`computeBasePartitionHash`),
+  builds and fixes up the range once (one correlation, or one
+  aggregation range number for an outer-joined aggregate leaf, §3.4),
+  and appends a copy to the handle of each fragment of `getNodes(H +
+  i)`, `i < fanout`, setting each handle's `m_ref` as a one-fragment
+  prune does. The append moved to `scanFrag_appendRange`, which also
+  appends the parameters (`T_ATTRINFO_CONSTRUCTED`), so every handle
+  owns its own copies; it now gives a new parameter section to the
+  handle before `expand()`, so the section is released if `expand()`
+  fails. Cleanup needs no change: `scanFrag_release_rangekeys` and
+  `scanFrag_cleanup` release per handle when `T_PRUNE_PATTERN` is set
+  (§8.1). `estmMaxKeys` multiplies by the fanout for a pattern
+  interval. No API sends the flag before F3, so for today's clients F2
+  only moves the append into the helper.
