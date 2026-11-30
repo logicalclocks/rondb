@@ -332,6 +332,27 @@ fe_seg	total	cnt
 2	1310	60
 3	1280	60
 
+=== fj-11b: fj-11 with 4 fragments of the main table per worker ===
+== Query ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_evk48 AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;
+RonSQL-side prefix: FRAGS_PER_WORKER = 4
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+
 === fj-12: CTE body table with fewer fragments than the main table ===
 == Query ==
 WITH c AS (
