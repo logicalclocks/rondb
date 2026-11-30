@@ -1075,7 +1075,12 @@ ronsql_null_logic_paths lost its "BETWEEN is not implemented" case, and its
 NOT. ronsql_cte_dd_filter (ronsql_cte and its five mirrors) had a probe,
 filter-between, that asserted the refusal of BETWEEN in a CTE body; it was
 missed in 54f067851ce, failed, and is now a comparison with mysqld (result
-written from the data of cte_data.inc, not recorded).
+written from the data of cte_data.inc, not recorded; passed 2026-11-30).
+ronsql_cte_dd_index had a disabled probe, BETWEEN as an index bound in a
+CTE body; it is now index-18, which compares with mysqld and requires the
+plan of index-2 (`Body root: INDEX_SCAN using idx_l_partkey`, a fatal grep,
+the only one in that file). Its result is the recorded one of index-2 with
+the query text changed; passed 2026-11-30.
 
 **A date on a DATETIME or TIMESTAMP column: done 2026-11-28, tested by the
 user.** encode_constant() refused a constant without a time part

@@ -19,7 +19,7 @@
 # Every grep uses a robust substring (the index name and, where stable,
 # the I.10 tag).  The EXPLAIN greps are kept NON-FATAL with `|| true` for
 # now; the orchestrator will tighten the exact EXPLAIN strings after
-# recording.
+# recording.  The grep of index-18 is the exception: it is fatal.
 #
 # String / DATE literals (single-quoted SQL) go through the QUERY_FILE
 # path for BOTH compare and explain.  Note: both ronsql_compare.inc and
@@ -473,6 +473,41 @@ WITH x AS (SELECT c_mktsegment AS s, COUNT(*) AS n
 SELECT MIN(s) AS mns, MAX(s) AS mxs, SUM(n) AS sn, COUNT(*) AS g FROM x|
 
 # ============================================================
+# MAIN case: BETWEEN as an index bound in a CTE body.
+# ============================================================
+
+# index-18 was a NEXT-PHASE probe: it was uncertain whether BETWEEN becomes the
+# low and high bound that col >= x AND col <= y gives.  The grammar rewrites
+# a BETWEEN b AND c to a >= b AND a <= c at parse time
+# (RonSQLPreparer::Context::between(), RONDB-1167), so the planner gets the two
+# conditions of index-2, and both the rows and the plan are those of index-2.
+# Unlike the greps above, this one is fatal: the plan is what the probe asks
+# about, and a table scan returns the same rows.
+--echo
+--echo === index-18: CTE body BETWEEN bound on idx_l_partkey ===
+let $QUERY=
+WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q
+            FROM lineitem WHERE l_partkey BETWEEN 40 AND 60
+            GROUP BY l_partkey)
+SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_index_18.out
+let $QUERY=
+WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q
+            FROM lineitem WHERE l_partkey BETWEEN 40 AND 60
+            GROUP BY l_partkey)
+SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Body root: INDEX_SCAN using idx_l_partkey' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--echo == Expected result ==
+--sorted_result
+WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q
+            FROM lineitem WHERE l_partkey BETWEEN 40 AND 60
+            GROUP BY l_partkey)
+SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp|
+
+# ============================================================
 # PROBES (form 1): clean permanent rejection via ronsql_cli --error 1.
 # Rejection happens at prepare time, before any NDB execution.
 # ============================================================
@@ -512,13 +547,7 @@ DELIMITER ;|
 #     -- want: INDEX_SCAN using idx_p_size [I.10 MAX_DESC maxRows=1] (or a
 #     --       documented INDEX_SCAN+bounds plan); VALUES must still match MySQL.
 
-# NEXT-PHASE: BETWEEN as an index bound in a CTE body — uncertain whether the
-#   parser/planner lowers BETWEEN into the same low+high NdbQueryIndexBound the
-#   `col >= x AND col <= y` form produces (capability matrix marks BETWEEN
-#   UNCERTAIN).  Probe:
-#   WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q FROM lineitem
-#               WHERE l_partkey BETWEEN 40 AND 60 GROUP BY l_partkey)
-#   SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp;
-#     -- want: Body root: INDEX_SCAN using idx_l_partkey (matching index-2's plan)
+# BETWEEN as an index bound in a CTE body was a NEXT-PHASE probe here.  It is
+# executed since RONDB-1167 — see index-18 above.
 
 --source suite/ronsql_cte/include/cte_drop.inc

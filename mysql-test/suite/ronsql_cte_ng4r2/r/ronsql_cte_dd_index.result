@@ -371,6 +371,29 @@ SELECT MIN(s) AS mns, MAX(s) AS mxs, SUM(n) AS sn, COUNT(*) AS g FROM x|
 mns	mxs	sn	g
 NULL	NULL	NULL	0
 
+=== index-18: CTE body BETWEEN bound on idx_l_partkey ===
+== Query ==
+WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q
+FROM lineitem WHERE l_partkey BETWEEN 40 AND 60
+GROUP BY l_partkey)
+SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q
+FROM lineitem WHERE l_partkey BETWEEN 40 AND 60
+GROUP BY l_partkey)
+SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp|
+mnk	mxk	sq	g
+40	60	14850	21
+
 === index-P1 (rejection): index hint on a JOINED (non-root) table ===
 Error handling: RPE
 ronsql_cli caught exception: Index hints (FORCE/USE/IGNORE INDEX) are only supported on the root table of a query or CTE body, not on a joined table.
