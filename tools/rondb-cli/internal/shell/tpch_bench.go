@@ -861,11 +861,74 @@ func (s *Shell) tpchWarnNulFilledChars() {
 	fmt.Println()
 }
 
-// tpchPreflight warns, before a run, about what will make it fail: data
-// that needs a reload, indexes that are missing.  It never fails the run.
+// tpchTablesNotPartitioned returns the tables of tpchPartitionKeys that
+// exist with another partitioning than .load_tpch gives them.  A row is
+// TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION of
+// information_schema.PARTITIONS: KEY and `l_orderkey` for lineitem as
+// .load_tpch creates it, AUTO and NULL for a table created without a
+// PARTITION BY clause.
+func tpchTablesNotPartitioned(rows [][]interface{}) []string {
+	var tables []string
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if len(row) < 3 {
+			continue
+		}
+		table := strings.ToLower(tpchCellString(row[0]))
+		column, partitioned := tpchPartitionKeys[table]
+		if !partitioned || seen[table] {
+			continue
+		}
+		seen[table] = true
+		method := strings.ToUpper(tpchCellString(row[1]))
+		expression := strings.ToLower(strings.Trim(strings.TrimSpace(tpchCellString(row[2])), "`"))
+		if method != "KEY" || expression != column {
+			tables = append(tables, table)
+		}
+	}
+	sort.Strings(tables)
+	return tables
+}
+
+// tpchNotePartitioning tells when lineitem or partsupp has the partitioning
+// of an older .load_tpch (by the whole primary key).  The forms run and
+// return the same rows on such tables; the joins into them read every
+// partition per key, so the timings are not those of a present load.
+func (s *Shell) tpchNotePartitioning() {
+	if s.mysqlClient == nil {
+		return
+	}
+	_, rows, _, err := s.mysqlClient.Query(
+		"SELECT DISTINCT TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION " +
+			"FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = '" + tpchDatabase + "'")
+	if err != nil {
+		return
+	}
+	tables := tpchTablesNotPartitioned(rows)
+	if len(tables) == 0 {
+		return
+	}
+	var want []string
+	for _, table := range tables {
+		want = append(want, fmt.Sprintf("%s by %s", table, tpchPartitionKeys[table]))
+	}
+	fmt.Println(ui.Info(fmt.Sprintf(
+		"Tables with the partitioning of an older .load_tpch: %s. .load_tpch now partitions %s, so that a join "+
+			"into the table reads one partition per key. The forms run on the old tables and return the same rows, "+
+			"but the joins from orders to lineitem take longer (Q3, Q10, Q18 and Q21 took 12 to 24%% less time on "+
+			"the new layout at scale factor 0.2). "+
+			"For the new layout: .drop_tpch, then .load_tpch and .bench_tpch indexes",
+		strings.Join(tables, ", "), strings.Join(want, " and "))))
+	fmt.Println()
+}
+
+// tpchPreflight warns, before a run, about what will make it fail or
+// change its timings: data that needs a reload, indexes that are missing,
+// tables with an older partitioning.  It never fails the run.
 func (s *Shell) tpchPreflight() {
 	s.tpchWarnNulFilledChars()
 	s.tpchWarnMissingIndexes()
+	s.tpchNotePartitioning()
 }
 
 // tpchCreateIndexes creates the extra indexes that are missing.
@@ -886,6 +949,9 @@ func (s *Shell) tpchCreateIndexes() error {
 	for _, idx := range missing {
 		ddl := fmt.Sprintf("CREATE INDEX %s ON %s.%s (%s)", idx.Name, tpchDatabase, idx.Table, idx.Columns)
 		fmt.Printf("%s\n   for %s\n", ddl, idx.Why)
+		if idx.Outside != "" {
+			fmt.Printf("   outside the TPC-H rules: %s\n", idx.Outside)
+		}
 		_, duration, err := s.mysqlClient.Execute(ddl)
 		if err != nil {
 			return fmt.Errorf("%s failed: %w", ddl, err)

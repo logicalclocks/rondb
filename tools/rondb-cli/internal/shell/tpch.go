@@ -586,7 +586,7 @@ var tpchTableDDL = map[string]string{
 		ps_supplycost DECIMAL(15,2) NOT NULL,
 		ps_comment VARCHAR(199),
 		PRIMARY KEY (ps_partkey, ps_suppkey)
-	) ENGINE=NDB`,
+	) ENGINE=NDB PARTITION BY KEY (ps_partkey)`,
 
 	"orders": `CREATE TABLE IF NOT EXISTS tpch.orders (
 		o_orderkey BIGINT NOT NULL,
@@ -623,7 +623,19 @@ var tpchTableDDL = map[string]string{
 		PRIMARY KEY (l_orderkey, l_linenumber),
 		KEY idx_lineitem_suppkey (l_suppkey),
 		KEY idx_lineitem_shipdate (l_shipdate)
-	) ENGINE=NDB`,
+	) ENGINE=NDB PARTITION BY KEY (l_orderkey)`,
+}
+
+// tpchPartitionKeys names the column each table of tpchTableDDL is
+// partitioned by, where that is not its whole primary key.  The rows of an
+// order, and of a part, are then in one partition, so a join from orders
+// to lineitem, or from part to partsupp, reads one partition per key and
+// not all of them (NdbQueryBuilder prunes a child index scan whose bound
+// covers the partition key).  Both columns are foreign keys of TPC-H
+// clause 1.4.2.3, which clause 1.5.4 allows as a partitioning field.
+var tpchPartitionKeys = map[string]string{
+	"lineitem": "l_orderkey",
+	"partsupp": "ps_partkey",
 }
 
 // Row generators for each TPC-H table.  A generator returns the rows of

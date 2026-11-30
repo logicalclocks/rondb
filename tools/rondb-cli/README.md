@@ -387,7 +387,10 @@ version, run `.drop_tpch` and reload: `.load_tpch` now fills the tables by the
 TPC-H data generation rules (specification clause 4.2.3), and older data has
 other order keys and none of the dependencies between the tables. Data loaded
 before 2026-11-28 also has its `CHAR` values filled with NUL bytes instead of
-spaces, which the MySQL server and RonSQL return differently.
+spaces, which the MySQL server and RonSQL return differently. Since 2026-11-30
+`.load_tpch` partitions `lineitem` by `l_orderkey` and `partsupp` by
+`ps_partkey`, so that a join into them reads one partition per key; the
+queries run on an older load too, and `.bench_tpch` says when it finds one.
 
 `.bench_tpch` runs all 22 TPC-H queries. Each has up to three forms: the
 official one (MySQL only), the original one (the official query in RonSQL

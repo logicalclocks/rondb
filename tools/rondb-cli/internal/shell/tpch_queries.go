@@ -126,12 +126,19 @@ func tpchFeatureText(key string) string {
 // tpchIndex is a secondary index beyond the .load_tpch DDL.  A required
 // index is one a RonSQL form joins through (without it RonSQL refuses the
 // statement); the others only let a filter bound the join's index scan.
+//
+// TPC-H clause 1.5.7 allows an index on one primary key, one foreign key
+// (clauses 1.4.2.2 and 1.4.2.3) or one date column, and no index that
+// combines two of them.  Outside says why an index is not one of these; a
+// run that is to follow the specification leaves such an index out, so it
+// is never a required one.
 type tpchIndex struct {
 	Name     string
 	Table    string
 	Columns  string // as in CREATE INDEX
 	Why      string
 	Required bool
+	Outside  string
 }
 
 func (x tpchIndex) columnList() []string {
@@ -152,7 +159,8 @@ var tpchExtraIndexes = []tpchIndex{
 	{Name: "idx_nation_regionkey", Table: "nation", Columns: "n_regionkey", Required: true,
 		Why: "joining nation from region (Q5 rewritten, Q8)"},
 	{Name: "idx_orders_custkey_orderdate", Table: "orders", Columns: "o_custkey, o_orderdate",
-		Why: "the order-date range as an index bound when orders is joined from customer (Q3, Q5, Q8, Q10)"},
+		Why:     "the order-date range as an index bound when orders is joined from customer (Q3, Q5, Q8, Q10)",
+		Outside: "a foreign key and a date column in one index, which TPC-H clause 1.5.7 does not allow"},
 	{Name: "idx_lineitem_receiptdate", Table: "lineitem", Columns: "l_receiptdate",
 		Why: "the receipt-date range of Q12 as an index range instead of a scan of lineitem"},
 }

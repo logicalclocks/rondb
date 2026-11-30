@@ -186,6 +186,9 @@ func TestTPCHRegistry(t *testing.T) {
 		if indexes[idx.Name] || idx.Table == "" || len(idx.columnList()) == 0 || idx.Why == "" {
 			t.Errorf("index %q: incomplete or registered twice", idx.Name)
 		}
+		if idx.Required && idx.Outside != "" {
+			t.Errorf("index %q is required and outside the TPC-H rules: no form could run by the rules", idx.Name)
+		}
 		indexes[idx.Name] = true
 	}
 	implemented, mysql, _ := tpchKeywordLists(t)
@@ -418,6 +421,54 @@ func TestTPCHIndexPresent(t *testing.T) {
 	} {
 		if tpchIndexPresent(existing, absent) {
 			t.Errorf("%s(%s) is not there", absent.Table, absent.Columns)
+		}
+	}
+}
+
+// The DDL partitions the tables of tpchPartitionKeys, and only them, by
+// their column; a table of an older load is told from a present one.
+func TestTPCHPartitioning(t *testing.T) {
+	for table, ddl := range tpchTableDDL {
+		column, partitioned := tpchPartitionKeys[table]
+		switch {
+		case partitioned && !strings.HasSuffix(ddl, "ENGINE=NDB PARTITION BY KEY ("+column+")"):
+			t.Errorf("the DDL of %s does not partition it by %s", table, column)
+		case !partitioned && strings.Contains(ddl, "PARTITION BY"):
+			t.Errorf("the DDL of %s partitions it, tpchPartitionKeys does not name it", table)
+		}
+	}
+	for table := range tpchPartitionKeys {
+		if _, ok := tpchTableDDL[table]; !ok {
+			t.Errorf("tpchPartitionKeys names %s, which has no DDL", table)
+		}
+	}
+	for _, c := range []struct {
+		rows [][]interface{}
+		want string
+	}{
+		// as information_schema.PARTITIONS returns them: a row per
+		// partition, the values as bytes, the column quoted
+		{[][]interface{}{
+			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`")},
+			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`")},
+			{[]byte("partsupp"), []byte("KEY"), []byte("`ps_partkey`")},
+			{[]byte("orders"), []byte("AUTO"), nil},
+		}, ""},
+		{[][]interface{}{
+			{"partsupp", "AUTO", nil},
+			{"lineitem", "AUTO", nil},
+			{"orders", "AUTO", nil},
+		}, "lineitem,partsupp"},
+		{[][]interface{}{
+			{"LINEITEM", "KEY", "l_orderkey"},
+			{"partsupp", "KEY", "`ps_suppkey`"}, // by another column
+		}, "partsupp"},
+		{[][]interface{}{{"lineitem", "KEY", "`l_orderkey`,`l_linenumber`"}}, "lineitem"},
+		{[][]interface{}{{"orders", "AUTO", nil}, {"short"}}, ""}, // the tables are not there
+		{nil, ""},
+	} {
+		if got := strings.Join(tpchTablesNotPartitioned(c.rows), ","); got != c.want {
+			t.Errorf("tables not partitioned as .load_tpch does, of %v: %q, want %q", c.rows, got, c.want)
 		}
 	}
 }
