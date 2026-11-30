@@ -1,0 +1,405 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== fj-1: aggregate, child scan by the base key into the fanout table ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	cnt	total
+0	60	1650
+1	70	1785
+2	60	1310
+3	60	1280
+
+=== fj-2: the same into the PARTITION BY KEY twin ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evk AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evk AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	cnt	total
+0	60	1650
+1	70	1785
+2	60	1310
+3	60	1280
+
+=== fj-3: aggregate, a few parents ===
+== Query ==
+SELECT e.fe_id, COUNT(*) AS cnt, SUM(v.fv_val) AS total, MAX(v.fv_ts) AS last_ts
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+WHERE e.fe_region = 1 AND e.fe_id < 12
+GROUP BY e.fe_id;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_id, COUNT(*) AS cnt, SUM(v.fv_val) AS total, MAX(v.fv_ts) AS last_ts
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+WHERE e.fe_region = 1 AND e.fe_id < 12
+GROUP BY e.fe_id|
+fe_id	cnt	total	last_ts
+1	10	115	9
+10	10	245	9
+4	10	325	9
+7	10	85	9
+
+=== fj-4: pass-through join into the fanout table ===
+== Query ==
+SELECT e.fe_id, v.fv_ts, v.fv_val
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+WHERE e.fe_id < 4;
+
+Number of output lines, including header: 31
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_id, v.fv_ts, v.fv_val
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+WHERE e.fe_id < 4|
+fe_id	fv_ts	fv_val
+1	0	7
+1	1	8
+1	2	9
+1	3	10
+1	4	11
+1	5	12
+1	6	13
+1	7	14
+1	8	15
+1	9	16
+2	0	14
+2	1	15
+2	2	16
+2	3	17
+2	4	18
+2	5	19
+2	6	20
+2	7	21
+2	8	22
+2	9	23
+3	0	21
+3	1	22
+3	2	23
+3	3	24
+3	4	25
+3	5	26
+3	6	27
+3	7	28
+3	8	29
+3	9	30
+
+=== fj-5: aggregate, root scan with base-key equality ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+JOIN fj_ent AS e ON e.fe_id = v.fv_ent
+WHERE v.fv_ent = 7
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+JOIN fj_ent AS e ON e.fe_id = v.fv_ent
+WHERE v.fv_ent = 7
+GROUP BY e.fe_seg|
+fe_seg	cnt	total
+3	10	85
+
+=== fj-6: pass-through, root base-key equality and a detail-key range ===
+== Query ==
+SELECT v.fv_ts, v.fv_val, e.fe_seg
+FROM fj_ev AS v
+JOIN fj_ent AS e ON e.fe_id = v.fv_ent
+WHERE v.fv_ent = 7 AND v.fv_ts < 4;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT v.fv_ts, v.fv_val, e.fe_seg
+FROM fj_ev AS v
+JOIN fj_ent AS e ON e.fe_id = v.fv_ent
+WHERE v.fv_ent = 7 AND v.fv_ts < 4|
+fv_ts	fv_val	fe_seg
+0	49	3
+1	0	3
+2	1	3
+3	2	3
+
+=== fj-7: LEFT JOIN aggregate leaf on the fanout table ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
+SUM(v.fv_val) AS total
+FROM fj_ent AS e
+LEFT JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
+SUM(v.fv_val) AS total
+FROM fj_ent AS e
+LEFT JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	cnt	matched	total
+0	61	60	1650
+1	71	70	1785
+2	62	60	1310
+3	61	60	1280
+
+=== fj-8: the same on the PARTITION BY KEY twin ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
+SUM(v.fv_val) AS total
+FROM fj_ent AS e
+LEFT JOIN fj_evk AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
+SUM(v.fv_val) AS total
+FROM fj_ent AS e
+LEFT JOIN fj_evk AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	cnt	matched	total
+0	61	60	1650
+1	71	70	1785
+2	62	60	1310
+3	61	60	1280
+
+=== fj-9: fanout table in a CTE body, joined by the base key ===
+== Query ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_ev AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_ev AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	total	cnt
+0	1650	60
+1	1785	70
+2	1310	60
+3	1280	60
+
+=== fj-10: fanout table in a CTE body with base-key equality ===
+== Query ==
+WITH c AS (
+SELECT v.fv_ts AS t, SUM(v.fv_val) AS s
+FROM fj_ev AS v
+WHERE v.fv_ent = 7
+GROUP BY v.fv_ts
+)
+SELECT COUNT(*) AS cnt, SUM(c.s) AS total
+FROM c;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c AS (
+SELECT v.fv_ts AS t, SUM(v.fv_val) AS s
+FROM fj_ev AS v
+WHERE v.fv_ent = 7
+GROUP BY v.fv_ts
+)
+SELECT COUNT(*) AS cnt, SUM(c.s) AS total
+FROM c|
+cnt	total
+10	85
+
+=== fj-11: CTE body table with more fragments than the main table ===
+== Query ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_evk48 AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_evk48 AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	total	cnt
+0	1650	60
+1	1785	70
+2	1310	60
+3	1280	60
+
+=== fj-12: CTE body table with fewer fragments than the main table ===
+== Query ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_evk4 AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c AS (
+SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+FROM fj_evk4 AS v
+GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg|
+fe_seg	total	cnt
+0	1650	60
+1	1785	70
+2	1310	60
+3	1280	60
+
+=== fj-13: CTE query whose main scan has a partition key equality ===
+== Query ==
+WITH c AS (
+SELECT e.fe_seg AS seg, COUNT(*) AS n
+FROM fj_ent AS e
+GROUP BY e.fe_seg
+)
+SELECT v.fv_ts, SUM(c.n) AS total
+FROM fj_evk AS v
+JOIN c ON c.seg = v.fv_ts
+WHERE v.fv_ent = 3
+GROUP BY v.fv_ts;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c AS (
+SELECT e.fe_seg AS seg, COUNT(*) AS n
+FROM fj_ent AS e
+GROUP BY e.fe_seg
+)
+SELECT v.fv_ts, SUM(c.n) AS total
+FROM fj_evk AS v
+JOIN c ON c.seg = v.fv_ts
+WHERE v.fv_ent = 3
+GROUP BY v.fv_ts|
+fv_ts	total
+0	7
+1	8
+2	8
+3	7
