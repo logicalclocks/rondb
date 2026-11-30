@@ -111,4 +111,9 @@ Uint32 Dbdih::dihGetInstanceKeyCanFail(Uint32 tabId, Uint32 fragId) {
   return 0;
 }
 
+Uint32 Dbdih::dihGetPartitionCountCanFail(Uint32 tabId) {
+  abort();
+  return 0;
+}
+
 Dbdih::~Dbdih() {}
