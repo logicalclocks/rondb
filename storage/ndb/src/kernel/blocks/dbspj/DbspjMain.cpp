@@ -11918,6 +11918,114 @@ Dbspj::computePartitionHash(Signal* signal,
 }
 
 /**
+ * computeBasePartitionHash
+ *
+ * For a prune key on a table with partition hash fanout
+ * (T_PRUNE_INTERVAL): 'ptrI' holds the base-key columns, that is the
+ * first partitionHashBaseKeyCount attributes of the primary key, packed
+ * as in a key. Hash them the way handle_partition_hash() (and
+ * Dbtc::handle_partition_hash()) hashes the base part of a full primary
+ * key, and return the grouped base hash (h / fanout) * fanout in
+ * dst.hashInfo[1]. The rows of the base key are in the fragments of the
+ * raw hashes [H, H + fanout); getNodes() maps each of them.
+ */
+Uint32 Dbspj::computeBasePartitionHash(Signal *signal, BuildKeyReq &dst,
+                                       Uint32 tableId, Uint32 ptrI) {
+  TableRecordPtr tablePtr;
+  tablePtr.i = tableId;
+  ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
+  SegmentedSectionPtr ptr;
+  getSection(ptr, ptrI);
+  if (unlikely(ptr.sz > MAX_KEY_SIZE_IN_WORDS)) {
+    jam();  // Would overflow _space (P-3)
+    return DbspjErr::InvalidRequest;
+  }
+  Uint32 _space[MAX_KEY_SIZE_IN_WORDS];
+  copy(_space, ptr);
+
+  const KeyDescriptor *desc = g_key_descriptor_pool.getPtr(tableId);
+  ndbrequire(desc != NULL);
+  const Uint32 baseCount = desc->partitionHashBaseKeyCount;
+  const Uint32 fanout = desc->partitionHashFanout;
+  if (unlikely(fanout <= 1 || baseCount == 0 ||
+               baseCount > desc->noOfKeyAttr)) {
+    jam();  // parseScanFrag accepts T_PRUNE_INTERVAL only with fanout > 1
+    return DbspjErr::InternalError;
+  }
+
+  const Uint32 *hashInput = _space;
+  Uint32 hashLen = 0;
+  Uint32 srcPos = 0;
+  if (desc->hasCharAttr || desc->noOfVarKeys) {
+    jam();
+    /**
+     * xfrm the base-key columns, as xfrm_key_hash() does for the full
+     * key in handle_special_hash()
+     */
+    Uint32 *xfrmDst = signal->theData + 24;
+    Uint32 dstPos = 0;
+    for (Uint32 i = 0; i < baseCount; i++) {
+      const KeyDescriptor::KeyAttr &keyAttr = desc->keyAttr[i];
+      /**
+       * The column, with its length bytes, must be inside the prune key,
+       * which comes from the API: xfrm_attr_hash() reads as many bytes as
+       * the length bytes say (P-3).
+       */
+      if (unlikely(srcPos >= ptr.sz)) {
+        jam();
+        return DbspjErr::InvalidPattern;
+      }
+      const uchar *attrPtr = (const uchar *)&_space[srcPos];
+      Uint32 attrBytes = 0;
+      switch (AttributeDescriptor::getArrayType(keyAttr.attributeDescriptor)) {
+        case NDB_ARRAYTYPE_SHORT_VAR:
+          attrBytes = 1 + attrPtr[0];
+          break;
+        case NDB_ARRAYTYPE_MEDIUM_VAR:
+          attrBytes = 2 + attrPtr[0] + (attrPtr[1] << 8);
+          break;
+        default:
+          attrBytes =
+              AttributeDescriptor::getSizeInBytes(keyAttr.attributeDescriptor);
+          break;
+      }
+      if (unlikely(((attrBytes + 3) >> 2) > ptr.sz - srcPos)) {
+        jam();
+        return DbspjErr::InvalidPattern;
+      }
+      const Uint32 attrLen = xfrm_attr_hash(
+          keyAttr.attributeDescriptor, keyAttr.charsetInfo, _space, srcPos,
+          xfrmDst, dstPos, NDB_ARRAY_SIZE(signal->theData) - 24);
+      if (unlikely(attrLen == 0 || srcPos > ptr.sz)) {
+        jam();
+        return DbspjErr::InvalidPattern;
+      }
+    }
+    hashInput = xfrmDst;
+    hashLen = dstPos;
+  } else {
+    jam();
+    /* Only fixed size keys: hashed as they are */
+    for (Uint32 i = 0; i < baseCount; i++) {
+      srcPos += AttributeDescriptor::getSizeInWords(
+          desc->keyAttr[i].attributeDescriptor);
+    }
+    hashLen = srcPos;
+  }
+  if (unlikely(srcPos != ptr.sz || hashLen == 0)) {
+    jam();  // The prune key is not exactly the base-key columns
+    return DbspjErr::InvalidPattern;
+  }
+
+  const bool use_new_hash_function =
+      ((tablePtr.p->m_flags & TableRecord::TR_HASH_FUNCTION) != 0);
+  rondb_calc_hash(dst.hashInfo, (const char *)hashInput, hashLen,
+                  use_new_hash_function);
+  dst.hashInfo[1] = (dst.hashInfo[1] / fanout) * fanout;
+  return 0;
+}
+
+/**
  * This method comes in with a list of nodes.
  * We have already verified that our own node
  * isn't in this list. If we have a node in this
@@ -12157,10 +12265,13 @@ Uint32 Dbspj::cteRootShareInit(Ptr<Request> requestPtr,
  *   MultiFrag worker can scan several fragments with it.
  * - the first scan of a CTE body, which scans this worker's share of the
  *   fragments (T_CTE_ROOT_SHARE).
- * With the prune bits, scanFrag_send would take the key info of each
- * fragment from its own handle, have none, and send and release the
- * node's key info with the first fragment of several. Without them the
- * key info, the bound, is kept for all the fragments.
+ * A constant prune key would give a CTE body's first scan one fragment,
+ * or the fanout interval (T_PRUNE_INTERVAL), in every worker
+ * (execDIH_SCAN_TAB_CONF). With a prune pattern, scanFrag_send would take
+ * the key info of each fragment from its own handle, find none there, and
+ * send and release the node's key info with the first fragment of
+ * several. Without the bits the key info, the bound, is kept on the first
+ * handle for all the fragments.
  */
 void Dbspj::scanFrag_dropPruneKey(Ptr<Request> requestPtr,
                                   Ptr<TreeNode> treeNodePtr) {
@@ -12180,7 +12291,8 @@ void Dbspj::scanFrag_dropPruneKey(Ptr<Request> requestPtr,
     }
   }
   treeNodePtr.p->m_bits &=
-      ~Uint32(TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE);
+      ~Uint32(TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE |
+              TreeNode::T_PRUNE_INTERVAL);
 }
 
 bool Dbspj::cteRootShareHolds(const Request *requestP, Uint32 fragId) const {
@@ -12773,23 +12885,48 @@ Uint32 Dbspj::parseScanFrag(Build_context &ctx, Ptr<Request> requestPtr,
     }  // SF_PRUNE_PATTERN
 
     /**
-     * Scan pruning is not supported on partition hash fanout tables:
-     * one prune key maps to a raw hash interval of fanout fragments,
-     * not to a single fragment, and the prune key contains only the
-     * distribution key while the fanout routing hash needs the full
-     * primary key. The fanout-aware NDB API does not push prune info
-     * for such tables, but pre-fanout clients only see the
-     * distribution key flags and still can. Drop the prune info and
-     * scan all fragments (correct, unoptimized). Pruning support can
-     * be added in a later version.
+     * Pruning on partition hash fanout tables (RONDB-1074): one base key
+     * maps to the fanout fragments of the raw hash interval
+     * [H, H + fanout), H being the grouped base hash, not to a single
+     * fragment. A prune key from a fanout-aware API (SF_PRUNE_INTERVAL)
+     * holds the base-key columns and sets T_PRUNE_INTERVAL. A prune key
+     * without SF_PRUNE_INTERVAL comes from a client that only sees the
+     * distribution key flags: drop it and scan all fragments (correct,
+     * unoptimized), as for a prune pattern with SF_PRUNE_INTERVAL until
+     * scanFrag_parent_row expands patterns into intervals (phase F2 of
+     * storage/ndb/docs/partition_hash_fanout_join_plan.md).
      */
+    const bool pruneInterval = (treeBits & Node::SF_PRUNE_INTERVAL) != 0;
+    if (unlikely(pruneInterval &&
+                 (treeBits & Node::SF_PRUNE_PATTERN) == 0)) {
+      jam();
+      err = flagMaliciousTreeNode(ctx, VT_SPJ_SCAN_FRAG_FLAG_INCONSISTENCY,
+                                  DbspjErr::InvalidRequest);
+      break;
+    }
     if ((treeNodePtr.p->m_bits &
          (TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE)) != 0) {
       /* Index table records carry the base table's fanout metadata */
       TableRecordPtr tablePtr;
       tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
       ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
-      if (tablePtr.p->m_partition_hash_fanout > 1) {
+      if (tablePtr.p->m_partition_hash_fanout <= 1) {
+        if (unlikely(pruneInterval)) {
+          /**
+           * An interval on a table without fanout: the API and the data
+           * node disagree on the table (Tier B, a version-skewed or
+           * buggy client can send it).
+           */
+          jam();
+          err = flagMaliciousTreeNode(ctx, VT_SPJ_SCAN_FRAG_FLAG_INCONSISTENCY,
+                                      DbspjErr::InvalidRequest);
+          break;
+        }
+      } else if (pruneInterval &&
+                 (treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) != 0) {
+        jam();
+        treeNodePtr.p->m_bits |= TreeNode::T_PRUNE_INTERVAL;
+      } else {
         jam();
         if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) {
           jam();
@@ -12807,7 +12944,9 @@ Uint32 Dbspj::parseScanFrag(Build_context &ctx, Ptr<Request> requestPtr,
       }
     }
 
-    if ((treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) == 0 &&
+    /* A const-pruned scan has one fragment, an interval has 'fanout' */
+    if (((treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) == 0 ||
+         (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_INTERVAL) != 0) &&
         ((treeBits & Node::SF_PARALLEL) ||
          (paramBits & Params::SFP_PARALLEL))) {
       jam();
@@ -12962,6 +13101,10 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
   ndbassert(requestPtr.p->m_outstanding > 0);
   requestPtr.p->m_outstanding--;
 
+  TableRecordPtr tablePtr;
+  tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
+  ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
+
   /**
    * The first scan of a CTE body scans this worker's share of the
    * fragments of its table (cteRootShareHolds), which can be none. It
@@ -12969,14 +13112,19 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
    */
   const bool cteRootShare =
       (treeNodePtr.p->m_bits & TreeNode::T_CTE_ROOT_SHARE) != 0;
-  const Uint32 tableFragCount = fragCount;
+  const Uint32 dihFragCount = fragCount;
   if (treeNodePtr.p->m_bits & TreeNode::T_CONST_PRUNE) {
     jam();
     fragCount = 1;
+    if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_INTERVAL) {
+      jam();
+      /* One fragment for each raw hash of the fanout interval */
+      fragCount = tablePtr.p->m_partition_hash_fanout;
+    }
   } else if (cteRootShare) {
     jam();
     fragCount = 0;
-    for (Uint32 fragNo = 0; fragNo < tableFragCount; fragNo++) {
+    for (Uint32 fragNo = 0; fragNo < dihFragCount; fragNo++) {
       if (cteRootShareHolds(requestPtr.p, fragNo)) {
         fragCount++;
       }
@@ -12990,9 +13138,6 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
   const Uint32 prunemask = TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE;
   bool pruned = (treeNodePtr.p->m_bits & prunemask) != 0;
 
-  TableRecordPtr tablePtr;
-  tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
-  ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
   const bool readBackup =
       (tablePtr.p->m_flags & TableRecord::TR_READ_BACKUP) != 0;
 
@@ -13016,6 +13161,15 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
       err = checkTableError(treeNodePtr);
       if (unlikely(err != 0)) {
         jam();
+        break;
+      }
+      if (unlikely(fragCount > dihFragCount)) {
+        /**
+         * Only an interval can get here: DBDICT keeps the fanout of a
+         * table at most its fragment count, and DIH disagrees.
+         */
+        jam();
+        err = DbspjErr::InternalError;
         break;
       }
       Uint32 shareFragNo = 0;  // The next fragment to test for the share
@@ -13059,7 +13213,16 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
 
       BuildKeyReq tmp;
       Uint32 tableId = treeNodePtr.p->m_primaryTableId;
-      err = computePartitionHash(signal, tmp, tableId, data.m_constPrunePtrI);
+      const bool interval =
+          (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_INTERVAL) != 0;
+      if (interval) {
+        jam();
+        err = computeBasePartitionHash(signal, tmp, tableId,
+                                       data.m_constPrunePtrI);
+      } else {
+        jam();
+        err = computePartitionHash(signal, tmp, tableId, data.m_constPrunePtrI);
+      }
       if (unlikely(err != 0)) {
         jam();
         break;
@@ -13068,16 +13231,50 @@ void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
       releaseSection(data.m_constPrunePtrI);
       data.m_constPrunePtrI = RNIL;
 
-      err = getNodes(signal, tmp, tableId);
-      if (unlikely(err != 0)) {
+      if (!interval) {
         jam();
-        break;
-      }
+        err = getNodes(signal, tmp, tableId);
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
 
-      fragPtr.p->m_fragId = tmp.fragId;
-      fragPtr.p->m_ref = tmp.receiverRef;
-      fragPtr.p->m_next_ref = tmp.receiverRef;
-      ndbassert(data.m_fragCount == 1);
+        fragPtr.p->m_fragId = tmp.fragId;
+        fragPtr.p->m_ref = tmp.receiverRef;
+        fragPtr.p->m_next_ref = tmp.receiverRef;
+        ndbassert(data.m_fragCount == 1);
+      } else {
+        /**
+         * Map the raw hashes H, H + 1, ..., H + fanout - 1 to the
+         * fragments of the interval, one handle each, as DBTC does for a
+         * root scan with the interval flag (Uint32 addition may wrap,
+         * which is fine for hashes). The hash map bucket count is a
+         * multiple of the fanout, so they are 'fanout' distinct
+         * fragments. The ranges stay on the first handle, shared by all
+         * of them (T_PRUNE_INTERVAL in Dbspj.hpp).
+         */
+        jam();
+        const Uint32 firstHash = tmp.hashInfo[1];
+        Local_ScanFragHandle_list list(m_scanfraghandle_pool, data.m_fragments);
+        Uint32 i = 0;
+        for (list.first(fragPtr); !fragPtr.isNull(); list.next(fragPtr)) {
+          tmp.hashInfo[1] = firstHash + i;
+          err = getNodes(signal, tmp, tableId);
+          if (unlikely(err != 0)) {
+            jam();
+            break;
+          }
+          fragPtr.p->m_fragId = tmp.fragId;
+          fragPtr.p->m_ref = tmp.receiverRef;
+          fragPtr.p->m_next_ref = tmp.receiverRef;
+          i++;
+        }
+        if (unlikely(err != 0)) {
+          jam();
+          break;
+        }
+        ndbassert(i == data.m_fragCount);
+      }
     } else if (fragCount == 1 && !cteRootShare) {
       jam();
       /**
@@ -14045,10 +14242,12 @@ double Dbspj::estmMaxKeys(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
       else
         fanout *= data.m_recsPrKeyStat.getMean();
     }
-    const bool pruned = treeNodePtr.p->m_bits &
-                        (TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE);
-    if (!pruned) {
-      // Fanout statistics is pr. fragment we scan
+    /**
+     * Fanout statistics is pr. fragment we scan. Without a prune pattern
+     * every key goes to all m_fragCount fragments: 1 for a const prune,
+     * the fanout for a const interval.
+     */
+    if ((treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) == 0) {
       fanout *= data.m_fragCount;
     }
 
@@ -14089,8 +14288,12 @@ void Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
    * of rows to be returned.
    */
   {
-    const bool pruned = treeNodePtr.p->m_bits &
-                        (TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE);
+    /**
+     * Only a prune pattern gives each fragment its own ranges. A const
+     * prune (one fragment) or a const interval keeps them on the first.
+     */
+    const bool pruned =
+        (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) != 0;
 
     Local_ScanFragHandle_list list(m_scanfraghandle_pool, data.m_fragments);
     Ptr<ScanFragHandle> fragPtr;
@@ -14196,12 +14399,13 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
   ndbassert(bs_rows > 0);
   ndbassert(bs_rows <= bs_bytes);
   /**
-   * if (m_bits & prunemask):
+   * if (m_bits & T_PRUNE_PATTERN):
    * - Range keys sliced out to each ScanFragHandle
-   * - Else, range keys kept on first (and only) ScanFragHandle
+   * - Else, range keys kept on the first ScanFragHandle, the only one of
+   *   a const prune, shared by all of a const interval or of a scan
+   *   without pruning
    */
-  const bool prune = treeNodePtr.p->m_bits &
-                     (TreeNode::T_PRUNE_PATTERN | TreeNode::T_CONST_PRUNE);
+  const bool prune = (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_PATTERN) != 0;
 
   /**
    * If scan is repeatable, we must make sure not to release range keys so

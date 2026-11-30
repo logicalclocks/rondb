@@ -2,7 +2,8 @@
 
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
-(`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is next.
+(`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
+(§9) and not tested yet.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -371,3 +372,25 @@ them, so each change shows in the result diff.
   need the API change. The existing `fanout_*` cases create their tables
   through the NDB API and are registered in no `run-test/*.txt` file; the
   new cases follow the project rule and use tables created through mysqld.
+
+## 9. Progress
+
+- **F1 (2026-11-28, rebased and committed 2026-11-30, not tested yet):** `SF_PRUNE_INTERVAL` (`QueryTree.hpp`)
+  and `T_PRUNE_INTERVAL` (`Dbspj.hpp`). `parseScanFrag` sets the bit for
+  a constant base key on a fanout table, rejects the flag without
+  `SF_PRUNE_PATTERN` or on a table without fanout (Tier B,
+  `VT_SPJ_SCAN_FRAG_FLAG_INCONSISTENCY`, error 20002), and still drops a
+  prune pattern with the flag until F2. `computeBasePartitionHash`
+  hashes the base-key columns as `handle_partition_hash` does and
+  returns the grouped hash; it refuses a prune key that is not exactly
+  the base-key columns (20007). `execDIH_SCAN_TAB_CONF` gives a const
+  interval `fanout` handles, resolved through `getNodes(H + i)`, with
+  the ranges shared on the first handle; a fanout above the DIH fragment
+  count fails the request (20014). `estmMaxKeys`, `keysToSend` and the
+  range source in `scanFrag_send` test `T_PRUNE_PATTERN` alone, which
+  leaves a one-fragment const prune as it was. `T_SCAN_PARALLEL` is
+  allowed on a const interval. No API sends the flag before F3, so F1
+  changes no behaviour except through the shared-range check. Rebased
+  on `57d5ae5a34f`: `scanFrag_dropPruneKey` also clears
+  `T_PRUNE_INTERVAL`, so the first scan of a CTE body and the main
+  query's first scan never take the interval path.

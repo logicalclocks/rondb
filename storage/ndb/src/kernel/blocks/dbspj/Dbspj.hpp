@@ -1283,6 +1283,20 @@ class Dbspj : public SimulatedBlock {
       T_AGGREGATE_LEAF = 0x1000000,
 
       /**
+       * Set together with T_CONST_PRUNE (or T_PRUNE_PATTERN, phase F2) on
+       * a scan of a table with partition hash fanout (SF_PRUNE_INTERVAL):
+       * the prune key holds the base-key columns, and it maps to the
+       * fanout fragments of the raw hashes [H, H + fanout), where H is the
+       * grouped base hash (computeBasePartitionHash).
+       * A const-pruned interval scan has one ScanFragHandle per fragment
+       * of the interval and keeps its ranges on the first handle, shared
+       * by all of them, as a scan without pruning does. Code that has to
+       * know whether each handle holds its own ranges tests
+       * T_PRUNE_PATTERN only.
+       */
+      T_PRUNE_INTERVAL = 0x2000000,
+
+      /**
        * Set on every TreeNode that is a proper ancestor of the
        * T_AGGREGATE_LEAF node. Used to detect intermediate outer join
        * nodes that need null row propagation for chained outer joins.
@@ -2053,6 +2067,8 @@ class Dbspj : public SimulatedBlock {
 
   Uint32 computeHash(Signal*, BuildKeyReq&, Uint32 table, Uint32 keyInfoPtrI);
   Uint32 computePartitionHash(Signal*, BuildKeyReq&, Uint32 table, Uint32 keyInfoPtrI);
+  Uint32 computeBasePartitionHash(Signal *, BuildKeyReq &, Uint32 table,
+                                  Uint32 keyInfoPtrI);
   bool lookup_checkNode(const Ptr<Request> requestPtr, 
                         const Ptr<TreeNode> treeNodePtr);
   void lookup_dumpNode(const Ptr<Request> requestPtr,
