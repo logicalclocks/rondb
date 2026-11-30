@@ -1,0 +1,168 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== cw-1: CHAR(15) of utf8mb4, 60 bytes (control) ===
+== Query ==
+SELECT t.g,
+       SUM(CASE WHEN t.c15 = 'alpha' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c15 <> 'alpha' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c15 = 'fifteen-letters' THEN t.v ELSE 0 END) AS s_full
+FROM cw AS t GROUP BY t.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== cw-2: CHAR(16) of utf8mb4, 64 bytes ===
+== Query ==
+SELECT t.g,
+       SUM(CASE WHEN t.c16 = 'alpha' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c16 <> 'alpha' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c16 = 'sixteen-letters9' THEN t.v ELSE 0 END) AS s_full
+FROM cw AS t GROUP BY t.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== cw-3: CHAR(25) of utf8mb4, 100 bytes, no GROUP BY (TPC-H n_name) ===
+== Query ==
+SELECT SUM(CASE WHEN t.c25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c25 = 'TWENTY-FIVE-CHARACTERS-25' THEN t.v ELSE 0 END) AS s_full,
+       SUM(CASE WHEN t.c25 >= 'C' THEN t.v ELSE 0 END) AS s_ge
+FROM cw AS t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== cw-4: a nullable CHAR(25): a NULL takes the ELSE arm ===
+== Query ==
+SELECT t.g,
+       SUM(CASE WHEN t.n25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.n25 <> 'BRAZIL' THEN t.v ELSE 1 END) AS s_ne
+FROM cw AS t GROUP BY t.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== cw-5: CHAR(61) of latin1 ===
+== Query ==
+SELECT SUM(CASE WHEN t.l61 = 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq' THEN t.v ELSE 0 END) AS s_full,
+       SUM(CASE WHEN t.l61 = 'left' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.l61 > 'left' THEN 1 ELSE 0 END) AS n_gt
+FROM cw AS t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== cw-6: VARCHAR values of 59, 60 and 200 bytes ===
+== Query ==
+SELECT SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN t.v ELSE 0 END) AS s_60,
+       SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN t.v ELSE 0 END) AS s_59,
+       SUM(CASE WHEN t.vc >= 'y' THEN t.v ELSE 0 END) AS s_200,
+       SUM(CASE WHEN t.vc <> 'short' THEN 1 ELSE 0 END) AS n_ne
+FROM cw AS t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== cw-7: two wide columns in one condition, OR and AND ===
+== Query ==
+SELECT t.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' OR t.c16 = 'gamma' THEN t.v ELSE 0 END) AS s_or,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' AND t.l61 = 'left' AND t.c16 <> 'beta' THEN t.v ELSE 0 END) AS s_and
+FROM cw AS t GROUP BY t.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== cw-8: over a join, the wide column on the last table ===
+== Query ==
+SELECT x.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN x.w ELSE 0 END) AS w_ne,
+       SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN x.w ELSE 0 END) AS w_60
+FROM cw_drv AS x
+JOIN cw AS t ON t.id = x.id
+GROUP BY x.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== cw-9: the condition of TPC-H Q8: the wide column of the last table AND a DATE of the table above ===
+== Query ==
+SELECT SUM(CASE WHEN t.c25 = 'BRAZIL' AND x.d <= '1995-12-31' THEN t.v ELSE 0 END) AS brazil_1995,
+       SUM(CASE WHEN x.d <= '1995-12-31' THEN t.v ELSE 0 END) AS total_1995,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' AND x.d >= '1996-01-01' THEN t.v ELSE 0 END) AS brazil_1996,
+       SUM(CASE WHEN x.d >= '1996-01-01' THEN t.v ELSE 0 END) AS total_1996
+FROM cw_drv AS x
+JOIN cw AS t ON t.id = x.id;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== cw-10: the wide column on the table above the last one (control) ===
+== Query ==
+SELECT t.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' THEN x.w ELSE 0 END) AS w_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN x.w ELSE 0 END) AS w_ne
+FROM cw AS t
+JOIN cw_drv AS x ON x.pk = t.id
+GROUP BY t.g;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_case_wide_column_jit_fallback_delta;
+ronsql_case_wide_column_jit_fallback_delta
+0

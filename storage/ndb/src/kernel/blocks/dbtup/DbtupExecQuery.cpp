@@ -11973,31 +11973,36 @@ int Dbtup::interpreterFilterCte(Signal* signal,
  * the user's embedded program via s_agg_interp_handlers with
  * IFLAG_DISALLOW_BACKWARD_JUMPS — terminating by construction, so
  * the 16000-instruction fuse is off in this mode.
+ *
+ * The temporary area is coutBuffer.  Until RONDB-1166 the two callers
+ * passed 16 words of their stack, which hold the attribute header and
+ * 60 bytes: handleBranchAttrOp reads its column there, so a CASE
+ * condition on a wider value (a CHAR(16) of utf8mb4, a VARCHAR value
+ * of 60 bytes) failed the read with ZTRY_TO_READ_TOO_MUCH_ERROR and
+ * the query with ZAGG_EMBEDDED_INTERP_ERROR.  evalBranchColForJit,
+ * the same comparison for a compiled program, reads into coutBuffer
+ * from the same place.
  */
 int Dbtup::interpreterAggEmbedded(Signal* signal,
                                   KeyReqStruct* req_struct,
                                   Uint32* mainProgram,
-                                  Uint32 TmainProgLen,
-                                  Uint32* tmpArea,
-                                  Uint32 tmpAreaSz)
+                                  Uint32 TmainProgLen)
 {
   return interpreterAggEmbedded(signal, req_struct, mainProgram, TmainProgLen,
-                                tmpArea, tmpAreaSz, nullptr, 0);
+                                nullptr, 0);
 }
 
 int Dbtup::interpreterAggEmbedded(Signal* signal,
                                   KeyReqStruct* req_struct,
                                   Uint32* mainProgram,
                                   Uint32 TmainProgLen,
-                                  Uint32* tmpArea,
-                                  Uint32 tmpAreaSz,
                                   const Register *aggRegisters,
                                   Uint32 aggRegistersLoaded)
 {
   return interpreterJumpTable(signal, req_struct,
                               mainProgram, TmainProgLen,
                               nullptr, 0,
-                              tmpArea, tmpAreaSz,
+                              &coutBuffer[0], sizeof(coutBuffer) / 4,
                               s_agg_interp_handlers,
                               IFLAG_DISALLOW_BACKWARD_JUMPS,
                               aggRegisters, aggRegistersLoaded);

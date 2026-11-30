@@ -1,0 +1,218 @@
+# A CASE condition on a column of the last table whose value is more than
+# 60 bytes.
+#
+# RONDB-1166, found by TPC-H Q8 (.bench_tpch in rondb-cli), whose rewritten
+# form has SUM(CASE WHEN n2.n_name = 'BRAZIL' AND ... END) with n2 the last
+# table: n_name is CHAR(25), 100 bytes in utf8mb4, and the query failed with
+# NDB error 1872, "Embedded interpreter error".
+#
+# A CASE condition on a column of the table whose rows are aggregated runs
+# as a program of the scan-filter interpreter inside the aggregation
+# program (kOpEmbeddedInterp).  AggInterpreter::ProcessRec and
+# JoinAggInterpreter::ProcessRec gave that interpreter 16 words of their
+# stack as its temporary area.  BRANCH_ATTR_OP_ARG, the column against a
+# constant, reads the column there (handleBranchAttrOp), and readAttributes
+# refuses a value that does not fit: the area held the attribute header and
+# 60 bytes.  Dbtup::interpreterAggEmbedded now gives it coutBuffer, as a
+# scan filter has.
+#
+# The mysqld of this suite does not push its aggregation
+# (ndb_pushdown_aggregate is OFF by default), so its results are the
+# reference.  With the variable ON, mysqld sends the same programs and got
+# the same error (cw-2 and cw-4).
+#
+#   cw-1   CHAR(15) of utf8mb4, 60 bytes: fitted before, a control
+#   cw-2   CHAR(16) of utf8mb4, 64 bytes: the first size that did not fit
+#   cw-3   CHAR(25) of utf8mb4, 100 bytes, =, <>, >= and a constant of the
+#          full length, no GROUP BY
+#   cw-4   a nullable CHAR(25): a NULL takes the ELSE arm
+#   cw-5   CHAR(61) of latin1
+#   cw-6   VARCHAR(200) with values of 59, 60 and 200 bytes: a VARCHAR
+#          failed only on a row with a value of 60 bytes or more
+#   cw-7   two wide columns in one condition (OR, AND): each read replaces
+#          the other in the area
+#   cw-8   over a join, the wide column on the last table (join aggregation
+#          in DBLQH, JoinAggInterpreter)
+#   cw-9   Q8's condition: the wide column of the last table AND a DATE of
+#          the table above
+#   cw-10  the wide column on the table above the last one: its value comes
+#          with the linked data and never used the area, a control
+#
+# Expected results come from mysqld (the strict diff of ronsql_compare.inc).
+#
+# Run:    ./mtr --suite=ronsql ronsql_case_wide_column
+# Record: ./mtr --suite=ronsql --record ronsql_case_wide_column
+
+--source include/have_ndb.inc
+
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--let $strict_diff=yes
+
+--disable_query_log
+--disable_warnings
+# v and w are powers of two times a constant, so every set of rows has its
+# own sum.
+CREATE TABLE cw (
+  id  INT NOT NULL,
+  g   INT NOT NULL,
+  v   INT NOT NULL,
+  c15 CHAR(15) CHARACTER SET utf8mb4 NOT NULL,
+  c16 CHAR(16) CHARACTER SET utf8mb4 NOT NULL,
+  c25 CHAR(25) CHARACTER SET utf8mb4 NOT NULL,
+  l61 CHAR(61) CHARACTER SET latin1 NOT NULL,
+  vc  VARCHAR(200) CHARACTER SET latin1 NOT NULL,
+  n25 CHAR(25) CHARACTER SET utf8mb4,
+  PRIMARY KEY (id)
+) ENGINE=NDB;
+INSERT INTO cw VALUES
+  (1, 1,  10, 'alpha', 'alpha', 'BRAZIL', 'left', REPEAT('x', 59), 'BRAZIL'),
+  (2, 1,  20, 'beta',  'beta',  'CANADA', REPEAT('q', 61), REPEAT('x', 60), NULL),
+  (3, 2,  40, 'alpha', 'beta',  'BRAZIL', 'left', REPEAT('z', 200), 'CANADA'),
+  (4, 2,  80, 'gamma', 'alpha', 'UNITED STATES', REPEAT('q', 61), REPEAT('x', 60), NULL),
+  (5, 3, 160, 'beta',  'gamma', 'TWENTY-FIVE-CHARACTERS-25', 'right', 'short', 'TWENTY-FIVE-CHARACTERS-25'),
+  (6, 3, 320, 'fifteen-letters', 'sixteen-letters9', 'BRAZIL', 'left', REPEAT('x', 59), 'BRAZIL');
+CREATE TABLE cw_drv (
+  pk INT NOT NULL,
+  id INT NOT NULL,
+  g  INT NOT NULL,
+  d  DATE NOT NULL,
+  w  INT NOT NULL,
+  PRIMARY KEY (pk)
+) ENGINE=NDB;
+INSERT INTO cw_drv VALUES
+  (1,  1, 1, '1995-03-01', 1),
+  (2,  2, 1, '1995-06-01', 2),
+  (3,  3, 1, '1996-02-01', 4),
+  (4,  4, 2, '1996-07-01', 8),
+  (5,  5, 2, '1995-11-30', 16),
+  (6,  6, 2, '1996-01-01', 32),
+  (11, 1, 3, '1996-05-05', 64),
+  (12, 3, 3, '1995-12-31', 128),
+  (13, 6, 3, '1995-01-01', 256);
+--enable_warnings
+--enable_query_log
+
+--let $QUERY=
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql-case-wide-column.sql
+
+--echo
+--echo === cw-1: CHAR(15) of utf8mb4, 60 bytes (control) ===
+--write_file $QUERY_FILE
+SELECT t.g,
+       SUM(CASE WHEN t.c15 = 'alpha' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c15 <> 'alpha' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c15 = 'fifteen-letters' THEN t.v ELSE 0 END) AS s_full
+FROM cw AS t GROUP BY t.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-2: CHAR(16) of utf8mb4, 64 bytes ===
+--write_file $QUERY_FILE
+SELECT t.g,
+       SUM(CASE WHEN t.c16 = 'alpha' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c16 <> 'alpha' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c16 = 'sixteen-letters9' THEN t.v ELSE 0 END) AS s_full
+FROM cw AS t GROUP BY t.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-3: CHAR(25) of utf8mb4, 100 bytes, no GROUP BY (TPC-H n_name) ===
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN t.c25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN 1 ELSE 0 END) AS n_ne,
+       SUM(CASE WHEN t.c25 = 'TWENTY-FIVE-CHARACTERS-25' THEN t.v ELSE 0 END) AS s_full,
+       SUM(CASE WHEN t.c25 >= 'C' THEN t.v ELSE 0 END) AS s_ge
+FROM cw AS t;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-4: a nullable CHAR(25): a NULL takes the ELSE arm ===
+--write_file $QUERY_FILE
+SELECT t.g,
+       SUM(CASE WHEN t.n25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.n25 <> 'BRAZIL' THEN t.v ELSE 1 END) AS s_ne
+FROM cw AS t GROUP BY t.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-5: CHAR(61) of latin1 ===
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN t.l61 = 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq' THEN t.v ELSE 0 END) AS s_full,
+       SUM(CASE WHEN t.l61 = 'left' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.l61 > 'left' THEN 1 ELSE 0 END) AS n_gt
+FROM cw AS t;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-6: VARCHAR values of 59, 60 and 200 bytes ===
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN t.v ELSE 0 END) AS s_60,
+       SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN t.v ELSE 0 END) AS s_59,
+       SUM(CASE WHEN t.vc >= 'y' THEN t.v ELSE 0 END) AS s_200,
+       SUM(CASE WHEN t.vc <> 'short' THEN 1 ELSE 0 END) AS n_ne
+FROM cw AS t;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-7: two wide columns in one condition, OR and AND ===
+--write_file $QUERY_FILE
+SELECT t.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' OR t.c16 = 'gamma' THEN t.v ELSE 0 END) AS s_or,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' AND t.l61 = 'left' AND t.c16 <> 'beta' THEN t.v ELSE 0 END) AS s_and
+FROM cw AS t GROUP BY t.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-8: over a join, the wide column on the last table ===
+--write_file $QUERY_FILE
+SELECT x.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' THEN t.v ELSE 0 END) AS s_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN x.w ELSE 0 END) AS w_ne,
+       SUM(CASE WHEN t.vc = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' THEN x.w ELSE 0 END) AS w_60
+FROM cw_drv AS x
+JOIN cw AS t ON t.id = x.id
+GROUP BY x.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-9: the condition of TPC-H Q8: the wide column of the last table AND a DATE of the table above ===
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN t.c25 = 'BRAZIL' AND x.d <= '1995-12-31' THEN t.v ELSE 0 END) AS brazil_1995,
+       SUM(CASE WHEN x.d <= '1995-12-31' THEN t.v ELSE 0 END) AS total_1995,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' AND x.d >= '1996-01-01' THEN t.v ELSE 0 END) AS brazil_1996,
+       SUM(CASE WHEN x.d >= '1996-01-01' THEN t.v ELSE 0 END) AS total_1996
+FROM cw_drv AS x
+JOIN cw AS t ON t.id = x.id;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === cw-10: the wide column on the table above the last one (control) ===
+--write_file $QUERY_FILE
+SELECT t.g,
+       SUM(CASE WHEN t.c25 = 'BRAZIL' THEN x.w ELSE 0 END) AS w_eq,
+       SUM(CASE WHEN t.c25 <> 'BRAZIL' THEN x.w ELSE 0 END) AS w_ne
+FROM cw AS t
+JOIN cw_drv AS x ON x.pk = t.id
+GROUP BY t.g;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+
+--let $QUERY_FILE=
+
+--disable_query_log
+DROP TABLE cw_drv;
+DROP TABLE cw;
+--enable_query_log
