@@ -126,7 +126,6 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                                               # decoder vs Go and Apache Avro,
                                               # fallback to Go (cluster-free)
                  'parallel_for_test',         # RONDB-1165 parallel decode
-                 'parallel_gzip_test',        # RONDB-1165 parallel gzip
                                               # pool (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)

@@ -41,7 +41,6 @@ package batchfeaturestore
 //       FSBENCH_CLIENTS (concurrent connections, default 20)
 //       FSBENCH_DURATION / FSBENCH_WARMUP (seconds, default 20 / 5)
 //       FSBENCH_LABEL (free text copied into the result line)
-//       FSBENCH_GZIP=1 (send Accept-Encoding: gzip; Go decompresses)
 //   prints one line "FSBENCH_RESULT {json}".
 
 import (
@@ -412,62 +411,6 @@ type benchResult struct {
 	P99Us      int64   `json:"p99_us"`
 	P999Us     int64   `json:"p999_us"`
 	MaxUs      int64   `json:"max_us"`
-	Gzipped    int64   `json:"gzipped"`
-}
-
-// FSBENCH_GZIPCHECK=<fv>: each request is sent once without and once with
-// Accept-Encoding: gzip; the server must compress the second and the
-// decompressed body must equal the first, byte for byte.
-func TestAvroJsonBenchGzipCheck(t *testing.T) {
-	fv := os.Getenv("FSBENCH_GZIPCHECK")
-	if fv == "" {
-		t.Skip("FSBENCH_GZIPCHECK not set")
-	}
-	tlsConfig, err := testutils.GetClientTLSConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, DisableCompression: true}}
-	gz := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig}}
-	url := testutils.NewBatchFeatureStoreURL()
-	useKey := config.GetAll().Security.APIKey.UseHopsworksAPIKeys
-	get := func(c *http.Client, body []byte) ([]byte, bool) {
-		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if useKey {
-			req.Header.Set(config.API_KEY_NAME, testutils.HOPSWORKS_TEST_API_KEY)
-		}
-		resp, err := c.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		out, err := io.ReadAll(resp.Body)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("HTTP %d, %v: %.300s", resp.StatusCode, err, out)
-		}
-		return out, resp.Uncompressed
-	}
-	keys := benchKeys(t)
-	rng := rand.New(rand.NewSource(7))
-	compressed := 0
-	for _, batch := range []int{1, 16, 64, 128, 256, 512, 1000} {
-		for rep := 0; rep < 3; rep++ {
-			body := buildBatchBody(t, fv, sampleKeys(rng, keys, batch))
-			want, _ := get(plain, body)
-			got, wasGz := get(gz, body)
-			if !bytes.Equal(want, got) {
-				t.Fatalf("batch %d: gzip body differs (%d vs %d bytes)", batch, len(got), len(want))
-			}
-			if wasGz {
-				compressed++
-			}
-			t.Logf("batch %d: %d bytes, gzip %v", batch, len(want), wasGz)
-		}
-	}
-	if compressed == 0 {
-		t.Fatalf("no response was gzip compressed")
-	}
 }
 
 func TestAvroJsonBenchLoad(t *testing.T) {
@@ -496,7 +439,7 @@ func TestAvroJsonBenchLoad(t *testing.T) {
 	}
 	transport := &http.Transport{
 		TLSClientConfig:     tlsConfig,
-		DisableCompression:  os.Getenv("FSBENCH_GZIP") == "",
+		DisableCompression:  true,
 		MaxIdleConns:        clients * 2,
 		MaxIdleConnsPerHost: clients * 2,
 	}
@@ -505,7 +448,7 @@ func TestAvroJsonBenchLoad(t *testing.T) {
 	useKey := config.GetAll().Security.APIKey.UseHopsworksAPIKeys
 
 	var measuring, stop atomic.Bool
-	var errs, gzipped atomic.Int64
+	var errs atomic.Int64
 	var firstErr atomic.Value
 	lat := make([][]time.Duration, clients)
 	byteCnt := make([]int64, clients)
@@ -545,9 +488,6 @@ func TestAvroJsonBenchLoad(t *testing.T) {
 				if measuring.Load() {
 					lat[c] = append(lat[c], d)
 					byteCnt[c] += int64(buf.Len())
-					if resp.Uncompressed {
-						gzipped.Add(1)
-					}
 					// Cheap sanity check: every row must be COMPLETE.
 					if len(lat[c])%200 == 1 &&
 						(bytes.Contains(buf.Bytes(), []byte(`"MISSING"`)) ||
@@ -587,7 +527,7 @@ func TestAvroJsonBenchLoad(t *testing.T) {
 	n := len(all)
 	res := benchResult{
 		Label: os.Getenv("FSBENCH_LABEL"), FV: fv, Batch: batch, Clients: clients,
-		DurationS: elapsed.Seconds(), Requests: n, Errors: errs.Load(), Gzipped: gzipped.Load(),
+		DurationS: elapsed.Seconds(), Requests: n, Errors: errs.Load(),
 		ReqPerSec:  float64(n) / elapsed.Seconds(),
 		RowsPerSec: float64(n*batch) / elapsed.Seconds(),
 		MBPerSec:   float64(totalBytes) / elapsed.Seconds() / 1e6,

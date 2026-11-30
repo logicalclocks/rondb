@@ -208,12 +208,6 @@ CLASS
 (REST,
  CM(bool, enable, Enable, true, "Whether to enable the REST server.")
  CM(bool, useCompression, UseCompression, true, "Whether to send response gzip compressed")
- CM(Uint32, parallelGzipMinBytes, ParallelGzipMinBytes, 0,
-    "Compress batch feature store responses of at least this many bytes"
-    " with gzip (level 1) in parallel on the decode helpers, when the"
-    " client sends Accept-Encoding: gzip. Clients decompress"
-    " transparently. Pays off when the network, not rdrs CPU, is the"
-    " limit. 0 disables it.")
  CM(std::string, serverIP, ServerIP, "0.0.0.0", "The IP address to listen on.")
  CM(Uint16, serverPort, ServerPort, 4406, "TCP port to listen on.")
  CM(unsigned, numThreads, NumThreads, 64,
