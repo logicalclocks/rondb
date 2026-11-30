@@ -1,8 +1,8 @@
 #
 # A short closed-loop load of /batch_feature_store: a feature view with a
 # 512-element Avro array feature (fsdb002.sample_complex_type_512, 10240
-# keys) at batch sizes 1, 128 and 512, about 15 s each, with the load test
-# of the batchfeaturestore Go package (avro_json_bench_test.go).
+# keys) at batch sizes 1, 128 and 512, about 15 s each: the Go test
+# TestBatchFeatureStoreLoad (batchfeaturestore/batch_load_test.go).
 #
 # Mainly for the PGO training build of a release (run_training.sh runs this
 # suite there): the other tests send few, small requests, so without this
@@ -11,9 +11,9 @@
 # batch, the hot paths of production. It also fails on any request error
 # or row that is not COMPLETE under concurrent load.
 #
-# Throughput and latency are printed to the Go log
-# (var/log/rdrs2-golang_feature_store_batch_load.output.log, lines
-# FSBENCH_RESULT) but are not checked: they depend on the machine.
+# Throughput and latency are logged to
+# var/log/rdrs2-golang_feature_store_batch_load.output.log but not
+# checked: they depend on the machine.
 #
 
 --source include/have_ndb.inc
@@ -59,21 +59,9 @@ sub go_test {
     }
 }
 
-# Seeds the test databases (first Go test of this MTR test) and expands the
-# Avro table to 10240 rows (only that one: the JSON variants of the
-# benchmark do not fit the DataMemory of this cluster).
-go_test('TestAvroJsonBenchSetup', FSBENCH_SETUP => 'avro');
-
-# Clients per batch size: the larger the batch, the more work per request.
-foreach my $run ([1, 16], [128, 8], [512, 4]) {
-    my ($batch, $clients) = @$run;
-    go_test('TestAvroJsonBenchLoad',
-            FSBENCH_FV       => 'sample_complex_type_512',
-            FSBENCH_BATCH    => $batch,
-            FSBENCH_CLIENTS  => $clients,
-            FSBENCH_WARMUP   => 2,
-            FSBENCH_DURATION => 15);
-}
+# Seeds the test databases (the first Go test of this MTR test does), copies
+# the fixture rows to 10240 keys and runs the load.
+go_test('TestBatchFeatureStoreLoad', FS_LOAD => 1);
 
 print "PASS\n";
 exit 0;

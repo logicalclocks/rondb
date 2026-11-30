@@ -360,14 +360,8 @@ std::tuple<std::vector<std::vector<char>>,
           operationId, featureName);
         if (auto it = featureView.featureIndexLookup.find(featureIndexKey);
           it != featureView.featureIndexLookup.end()) {
-          auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
-          if (decoderIt != featureView.complexFeatures.end() &&
-              response.getBody().getDataType(i) == RDRS_STRING_DATATYPE) {
-            // Complex feature stored as JSON text rather than Avro: splice
-            // it in as raw JSON, no Avro decoding.
-            (featureValues)[it->second] =
-              response.getBody().getJsonTextValue(i);
-          } else if (decoderIt != featureView.complexFeatures.end()) {
+          if (auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
+            decoderIt != featureView.complexFeatures.end()) {
             std::vector<Uint8> value = response.getBody().getComplexValue(i);
             auto deserResult =
               DeserialiseComplexFeature(value, decoderIt->second);
