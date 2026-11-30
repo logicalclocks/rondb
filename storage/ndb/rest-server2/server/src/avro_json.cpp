@@ -62,12 +62,28 @@ struct Node {
   std::vector<std::string> keys;
 };
 
+/* Go's float formatting needs std::to_chars for floating point, which
+ * libstdc++ has from GCC 11; GCC 10 builds leave float and double to the
+ * Go layer (compile() declines schemas with them). */
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define AVRO_JSON_NATIVE_FLOAT 1
+#else
+#define AVRO_JSON_NATIVE_FLOAT 0
+#endif
+
 namespace {
 
 constexpr int kMaxDepth = 32;
 /* Above this many array or map items in one value, decline (the Go layer,
  * where it is the fallback, has its own MaxSliceAllocSize check). */
 constexpr std::int64_t kMaxArrayItems = 1 << 24;
+/* The JSON of one value may be at most this many bytes plus
+ * kOutputBytesPerInputByte per byte of Avro. Every legitimate encoding
+ * expands far less (a null union branch: 1 byte to "null,"), but items that
+ * encode to zero bytes (null, a record of nulls) do not: a few bytes of
+ * block counts would otherwise expand to gigabytes. */
+constexpr std::size_t kMinOutputBytes = 1 << 20;
+constexpr std::size_t kOutputBytesPerInputByte = 64;
 /* Hive decimals have at most 38 digits (16 bytes); this only bounds the
  * quadratic digit conversion of a malformed or non-Hive value. */
 constexpr std::int64_t kMaxDecimalBytes = 256;
@@ -77,8 +93,8 @@ bool primitive(std::string_view name, Node &out) {
   else if (name == "boolean") out.kind = Kind::Boolean;
   else if (name == "int") out.kind = Kind::Int;
   else if (name == "long") out.kind = Kind::Long;
-  else if (name == "float") out.kind = Kind::Float;
-  else if (name == "double") out.kind = Kind::Double;
+  else if (AVRO_JSON_NATIVE_FLOAT && name == "float") out.kind = Kind::Float;
+  else if (AVRO_JSON_NATIVE_FLOAT && name == "double") out.kind = Kind::Double;
   else if (name == "string") out.kind = Kind::String;
   else if (name == "bytes") out.kind = Kind::Bytes;
   else return false;  // named-type references, "enum", "fixed", ...
@@ -219,7 +235,17 @@ bool build(const simdjson::dom::element &e, Node &out, int depth) {
 struct Cursor {
   const std::uint8_t *p;
   const std::uint8_t *end;
+  std::size_t outLimit;    // most bytes out may hold
+  bool tooLarge = false;   // declined for exceeding outLimit
 };
+
+/* After each array or map item: the containers are the only way a value's
+ * JSON grows beyond a bound set by its schema and its bytes. */
+inline bool withinOutputLimit(Cursor &c, const std::vector<char> &out) {
+  if (out.size() <= c.outLimit) return true;
+  c.tooLarge = true;
+  return false;
+}
 
 /* Zigzag varint as hamba's ReadLong, declining the over-long encodings whose
  * high bits it silently drops. */
@@ -273,6 +299,11 @@ inline void putInt(std::vector<char> &out, I v) {
  * pads the shortest digits with zeros (13831148930805606000). */
 template <typename F>
 inline bool putFloat(std::vector<char> &out, F f) {
+#if !AVRO_JSON_NATIVE_FLOAT
+  (void)out;
+  (void)f;
+  return false;  // not reached: compile() declines float schemas
+#else
   if (!std::isfinite(f)) return false;  // Go/sonic reject NaN and Inf
   F a = std::fabs(f);
   bool sci = a != 0 && (a < F(1e-6) || a >= F(1e21));
@@ -315,6 +346,7 @@ inline bool putFloat(std::vector<char> &out, F f) {
     put(out, digits + dp, nd - dp);
   }
   return true;
+#endif
 }
 
 /* A JSON string the way sonic's default config writes it (native/parsing.h
@@ -639,6 +671,7 @@ bool emit(const Node &n, Cursor &c, std::vector<char> &out) {
           if (!first) out.push_back(',');
           first = false;
           if (!emit(n.children[0], c, out)) return false;
+          if (!withinOutputLimit(c, out)) return false;
         }
       }
       out.push_back(']');
@@ -661,6 +694,7 @@ bool emit(const Node &n, Cursor &c, std::vector<char> &out) {
           c.p += len;
           out.push_back(':');
           if (!emit(n.children[0], c, out)) return false;
+          if (!withinOutputLimit(c, out)) return false;
         }
       }
       out.push_back('}');
@@ -708,6 +742,8 @@ std::shared_ptr<const Node> compile(std::string_view recordSchemaJson) {
   return node;
 }
 
+bool nativeFloats() { return AVRO_JSON_NATIVE_FLOAT != 0; }
+
 bool sameAsGo(const Node &n) {
   if (n.kind == Kind::Map || n.kind == Kind::Decimal) return false;
   for (const Node &child : n.children) {
@@ -717,11 +753,14 @@ bool sameAsGo(const Node &n) {
 }
 
 bool transcode(const Node &schema, const std::uint8_t *data, std::size_t len,
-               std::vector<char> &out) {
+               std::vector<char> &out, bool *tooLarge) {
   const std::size_t mark = out.size();
-  Cursor c{data, data + len};
+  Cursor c{data, data + len,
+           mark + kMinOutputBytes + kOutputBytesPerInputByte * len};
+  if (tooLarge != nullptr) *tooLarge = false;
   if (!emit(schema, c, out)) {
     out.resize(mark);
+    if (tooLarge != nullptr) *tooLarge = c.tooLarge;
     return false;
   }
   return true;

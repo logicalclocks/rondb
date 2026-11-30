@@ -54,12 +54,15 @@
  *
  * Anything else is declined, at two levels:
  *   - compile() returns nullptr for a schema with an unsupported construct
- *     (named-type references, enum, fixed, other unions and logical types);
- *     the caller uses the Go layer, so behaviour is unchanged.
+ *     (named-type references, enum, fixed, other unions and logical types,
+ *     and float or double where the standard library lacks floating-point
+ *     std::to_chars, as GCC 10's does); the caller uses the Go layer, so
+ *     behaviour is unchanged.
  *   - transcode() returns false for a value it does not reproduce exactly:
  *     malformed or truncated data (Go has its own partial-decode semantics),
  *     over-long varints, non-finite floats and times outside years 0..9999
- *     (Go fails to marshal both), implausibly large arrays or decimals. The
+ *     (Go fails to marshal both), implausibly large arrays or decimals, and
+ *     JSON that would grow past an output limit (see transcode()). The
  *     caller then uses the Go layer when sameAsGo(), and fails otherwise.
  */
 namespace avrojson {
@@ -72,15 +75,22 @@ struct Node;
  * wrapper". */
 std::shared_ptr<const Node> compile(std::string_view recordSchemaJson);
 
+/* False when this build's standard library lacks floating-point
+ * std::to_chars (GCC 10): compile() then declines float and double. */
+bool nativeFloats();
+
 /* True when the schema's output is defined to match the Go layer, so the Go
  * layer is a valid fallback for a value transcode() declines. */
 bool sameAsGo(const Node &schema);
 
 /* Append the JSON for one value to out. On false, out is restored to its
  * size at entry; the caller then uses the Go layer when sameAsGo(), and
- * fails otherwise. */
+ * fails otherwise. *tooLarge (if given) is set when the value was declined
+ * because its JSON would exceed 1 MiB plus 64 bytes per byte of Avro (only
+ * corrupt data does that, with items that encode to zero bytes): the
+ * caller must fail it, not hand it to the Go layer. */
 bool transcode(const Node &schema, const std::uint8_t *data, std::size_t len,
-               std::vector<char> &out);
+               std::vector<char> &out, bool *tooLarge = nullptr);
 
 }  // namespace avrojson
 

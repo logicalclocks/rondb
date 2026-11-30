@@ -368,6 +368,9 @@ TEST(AvroJson, Primitives) {
 }
 
 TEST(AvroJson, Floats) {
+  if (!avrojson::nativeFloats()) {
+    GTEST_SKIP() << "no native float and double on this toolchain";
+  }
   for (const char *t : {R"("double")", R"("float")", R"(["null","double"])",
                         R"({"type":"array","items":"float"})",
                         R"({"type":"array","items":["null","double"]})"}) {
@@ -409,6 +412,9 @@ TEST(AvroJson, LogicalTypes) {
 }
 
 TEST(AvroJson, NestedRecordsAndArrays) {
+  if (!avrojson::nativeFloats()) {
+    GTEST_SKIP() << "no native float and double on this toolchain";
+  }
   runSchema(R"({"type":"record","name":"r1","fields":[
       {"name":"a","type":"int"},
       {"name":"b","type":["null","string"]},
@@ -505,6 +511,35 @@ TEST(AvroJson, Int64Limits) {
       {0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}));
 }
 
+/* Items that encode to zero bytes: 4 bytes of block count must not expand
+ * to gigabytes of JSON. The value is declined as too large, and the decoder
+ * fails it rather than handing it to the Go layer. */
+TEST(AvroJson, OutputLimit) {
+  const std::string schema = R"(["null",{"type":"array","items":
+      {"type":"record","name":"R","fields":[
+        {"name":"a","type":"null"},{"name":"b","type":"null"},
+        {"name":"c","type":"null"},{"name":"d","type":"null"}]}}])";
+  // union 1, a block of 2^23 records (zigzag 2^24), end
+  const std::vector<std::uint8_t> data = {0x02, 0x80, 0x80, 0x80, 0x08, 0x00};
+  auto native = avrojson::compile(wrap(schema));
+  ASSERT_NE(native, nullptr);
+  std::vector<char> out;
+  bool tooLarge = false;
+  EXPECT_FALSE(avrojson::transcode(*native, data.data(), data.size(), out,
+                                   &tooLarge));
+  EXPECT_TRUE(tooLarge);
+  EXPECT_TRUE(out.empty());
+  EXPECT_LT(out.capacity(), std::size_t{8} << 20);
+
+  bool ok = true;
+  EXPECT_EQ(transcodeHex(schema, "02" "80808008" "00", &ok), "<error>");
+  EXPECT_FALSE(ok);
+
+  // A small block of the same records is fine.
+  EXPECT_EQ(transcodeHex(schema, "02" "02" "00"),
+            R"([{"a":null,"b":null,"c":null,"d":null}])");
+}
+
 TEST(AvroJson, Decimal) {
   auto dec = [](int precision, int scale) {
     return R"(["null",{"type":"bytes","logicalType":"decimal","precision":)" +
@@ -555,6 +590,9 @@ TEST(AvroJson, Decimal) {
  *   - otherwise decode() must fail cleanly when the native decoder fails;
  *   - every strict prefix (malformed) must be rejected by the native path. */
 TEST(AvroJson, HopsworksSchemasAgainstApacheAvro) {
+  if (!avrojson::nativeFloats()) {
+    GTEST_SKIP() << "no native float and double on this toolchain";
+  }
   const char *fn = std::getenv("AVRO_JSON_HOPSWORKS_CASES");
   const std::string path =
       fn != nullptr ? fn
@@ -643,6 +681,9 @@ TEST(AvroJson, HopsworksSchemasAgainstApacheAvro) {
  * decodes it, to the same bytes. */
 
 TEST(AvroJson, FallbackToGoWhenNativeFails) {
+  if (!avrojson::nativeFloats()) {
+    GTEST_SKIP() << "no native float and double on this toolchain";
+  }
   for (const char *t : {
            R"(["null",{"type":"array","items":["null","long"]}])",
            R"(["null",{"type":"record","name":"S_f","fields":[

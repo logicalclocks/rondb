@@ -114,14 +114,17 @@ std::pair<RS_Status, std::optional<std::vector<char>>>
   if (nativeSchema != nullptr) {
     std::vector<char> json;
     json.reserve(inData.size() * 3 + 16);
+    bool tooLarge = false;
     if (likely(!g_failNativeDecodeForTests.load(std::memory_order_relaxed)) &&
         likely(avrojson::transcode(*nativeSchema, inData.data(),
-                                   inData.size(), json))) {
+                                   inData.size(), json, &tooLarge))) {
       return {CRS_Status::SUCCESS.status, std::move(json)};
     }
     /* Malformed data, or a value no JSON represents. The Go layer is a valid
-     * second opinion only where its output is defined to be the same. */
-    if (schemaID < 0 || !avrojson::sameAsGo(*nativeSchema)) {
+     * second opinion only where its output is defined to be the same, and
+     * never for a value whose JSON would exceed the output limit: that
+     * would only move the memory blow-up into Go. */
+    if (tooLarge || schemaID < 0 || !avrojson::sameAsGo(*nativeSchema)) {
       return {CRS_Status(HTTP_CODE::SERVER_ERROR,
                          "Failed to decode the Avro value of a complex feature")
                   .status,
