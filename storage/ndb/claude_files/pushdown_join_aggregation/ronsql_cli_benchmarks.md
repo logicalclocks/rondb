@@ -200,6 +200,13 @@ NUL. `.bench_tpch` warns when it finds such data. Note this
 is a different physical schema from `block_unit_test/load_tpch.cpp` (which
 uses `test.tpch_*` tables).
 
+Since 2026-11-30 `lineitem` is created with `PARTITION BY KEY (l_orderkey)`
+and `partsupp` with `PARTITION BY KEY (ps_partkey)`; the other six tables
+keep the default, their whole primary key. See "Partitioning of lineitem
+and partsupp" below for why and what it gives. The forms run on a load
+with the old partitioning and return the same rows; `.bench_tpch` tells
+when it finds one (`tpchNotePartitioning`), since the timings differ.
+
 ## Query set
 
 A fifth family, `fs_hw_*` (RONDB-1121 E5), is not TPC-H based: the
@@ -371,6 +378,35 @@ request reads several nodes' groups in one batch and each node numbers
 from 0; and the scan loop itself, which walks every rejected group in one
 signal execution (all 750000 for a filter that keeps few).
 
+Official Q2 on the MySQL server, 2026-11-28, release build, scale factor
+0.2: `ERROR 1296 (HY000): Got error 4117 'Could not start transporter,
+configuration error' from NDBCLUSTER`, on each of three runs. 4117 is here
+`Err_OutstandingResultsMismatch` of `NdbQueryOperation.cpp`, which shares
+the number with that unrelated message; mysqld's log has `ERROR:
+outstanding results mismatch: -1 after delta=0, confReceived=true`, a
+SCAN_TABCONF that counts one row fewer than the API received. mysqld runs
+Q2's correlated subquery once per outer row as a pushed join with "Using
+pushed join aggregation". Smallest case found:
+
+```sql
+SELECT p.p_partkey,
+       (SELECT MIN(ps2.ps_supplycost)
+        FROM partsupp AS ps2, supplier AS s2
+        WHERE ps2.ps_partkey = p.p_partkey
+          AND s2.s_suppkey = ps2.ps_suppkey) AS m
+FROM part AS p WHERE p.p_partkey IN (38849, 1305);
+```
+
+Tried with Q2's own four-table subquery in that statement: it returns for
+one outer row, alone with a constant key, and for the two outer rows with
+`SET ndb_join_pushdown_aggregate = OFF`; with that setting the official Q2
+returns its 99 rows. That points at the second execution of the pushed
+aggregation. Not analysed further and not fixed; a debug build has an
+`assert(false)` at that check. The server had `ON` from the `my.cnf` of
+the `ronsqlcrunch` suite; `.bench_tpch` now runs MySQL with `OFF` unless
+`--join-pushdown-aggregate` is given, so the official Q2 fails there only
+with the flag.
+
 ### Commands
 
 ```
@@ -388,6 +424,7 @@ signal execution (all 750000 for a filter that keeps few).
 .bench_tpch all q5 1 3 --show # ... printing the SQL of each statement
 .bench_tpch all q5 1 3 --straight  # ... MySQL joins in the statement's order
 .bench_tpch explain q5 rewritten mysql --straight
+.bench_tpch all q5 1 3 --join-pushdown-aggregate  # ... MySQL aggregates in the data nodes
 .bench_tpch all 1 3           # both phases
 .bench_tpch all 1 3 ronsql    # ... on one engine (ronsql | mysql | both)
 .bench_tpch official 1 1      # the official formulations on MySQL
@@ -427,6 +464,21 @@ by mysqld for 1,054 joined rows in 2 groups; grouping in mysqld under 1 ms.
 RonSQL took 0.27 to 0.5 s for the same statement in single requests on a
 machine whose timings varied by a factor of three between runs.
 
+The MySQL sessions of `.bench_tpch` (a run, `verify`, `explain ... mysql`)
+set `ndb_join_pushdown_aggregate`: `OFF` by default, `ON` with
+`--join-pushdown-aggregate` (also `=on` / `=off`, and the variable's own
+spelling). With `OFF` the MySQL server gets the rows of a pushed join and
+aggregates them itself, as it always has; with `ON` the data nodes
+aggregate. The setting is part of every connection the command opens, so a
+run does not depend on the server's configuration: the server's own
+default is `OFF`, and the `my.cnf` of the `ronsqlcrunch` MTR suite, which
+the release-build cluster of 2026-11-28 ran with, sets `ON`. The summary of
+a run and the head of `verify` say which one MySQL had. A server without
+the variable gets no setting, and the flag is an error there. Not touched:
+`ndb_pushdown_aggregate` (aggregation of a single-table query) and
+`ndb_join_pushdown_aggregate_outer_join`, which stay as the server has
+them. Q7's MySQL run above was taken on that cluster, so with `ON`.
+
 Each phase ends with one table: average and p95 latency per engine, result
 rows per engine, and how much faster or slower RonSQL is on the same
 statement. The runs themselves are the `.bench_ronsql` / `.bench_sql`
@@ -446,13 +498,13 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Query | Original | Rewritten | Result of the rewrite |
 |-------|----------|-----------|-----------------------|
 | Q1 pricing summary | yes | yes (table scan asked for with `USE INDEX ()`) | same |
-| Q2 minimum cost supplier | no | yes, two CTEs and a projection | same |
+| Q2 minimum cost supplier | no | yes, three CTEs and a projection, part read once | same |
 | Q3 shipping priority | yes | | |
 | Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
 | Q5 local supplier volume | yes | yes, region first | same |
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain | pivot: a revenue column per year |
-| Q8 market share | no | yes, one chain of nine tables | four sums, the client divides |
+| Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
 | Q9 product type profit | no | yes, one chain | pivot: a profit column per year |
 | Q10 returned items | yes (nation first) | | |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first | same |
@@ -523,6 +575,251 @@ Rules that shaped the rewrites, each found in the preparer:
 - RonSQL has no selectivity estimate: any index bound beats a table scan
   (Q1).
 
+### Q2: one scan of part, and a note for an optimiser
+
+Q2's rewritten form changed on 2026-11-28. The first one (two CTEs,
+`min_cost` and `cand`) scanned `part` in both. The present one scans it
+once: `eu` has a row per part and European supplier, `min_cost` and `cand`
+read `eu`, and the main query does not join `region` again. On a
+scale-factor-0.2 load (release build, single requests, the server's
+execute time from `x-ronsql-phases`, medians of 25) the statement took
+12.2 ms before and 8.2 ms after. Both return the same 99 rows in the same
+order, on RonSQL and on the MySQL server, and they are the rows of the
+official query there (run with `ndb_join_pushdown_aggregate = OFF`, see
+the failure recorded above).
+
+Where the 8.2 ms go, from statements that add one step at a time:
+
+| Step | ms |
+|------|----|
+| scan of `part` with the filter (164 of 40,000 rows) | 2.2 |
+| `partsupp` by key prefix (656 rows) | 0.8 |
+| `supplier` lookups (656) | 1.1 |
+| `nation` lookups (656) | 0.7 |
+| `region` lookups with the `r_name` filter (656 → 121) | 1.3 |
+| `min_cost` over `eu` | about 0 |
+| `cand` | 1.1 |
+| main query: `supplier` and `nation` for 99 rows, the sort | 1.0 |
+
+**To consider when RonSQL has an optimiser (decided 2026-11-28: not
+before, and that is far ahead).** The `nation` and `region` lookups per
+partsupp row, 2.0 of the 8.2 ms, only test whether the supplier's nation is
+one of five. With
+
+```sql
+AND s1.s_nationkey IN (SELECT n1.n_nationkey FROM nation AS n1
+                       JOIN region AS r1 ON r1.r_regionkey = n1.n_regionkey
+                       WHERE r1.r_name = 'EUROPE')
+```
+
+in place of the two joins, the subquery runs once and its values become a
+filter on `supplier`. Measured with the five keys typed in as constants:
+the chain part → partsupp → supplier takes 4.0 ms instead of 6.1 ms with
+the two lookups, and the subquery alone 0.3 ms, so about 1.8 ms of the
+8.2. RonSQL refuses the statement today ("A WHERE condition with a
+subquery ... on a column of a joined table is not supported; only
+conditions on the first table in FROM can use a subquery"), the "subquery
+condition on a column of a joined table" row of the table above. The
+optimiser's part is to make the choice without being told: replace a chain
+of lookups into small tables that ends in a filter by the list of keys
+that pass, when the list is short. That needs the row counts RonSQL does
+not have (see "no selectivity estimate" above).
+
+### Partitioning of lineitem and partsupp
+
+Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
+`partsupp` by `ps_partkey` (`tpchPartitionKeys` in `tpch.go`). The lines of
+an order are then in one partition, and `NdbQueryBuilder` prunes a child
+index scan whose equality bound covers the partition key
+(`appendPrunePattern` in `NdbQueryBuilder.cpp`), so the join from orders to
+lineitem sends each order key to one partition instead of all. RonSQL
+needed no change.
+
+It started from Q3, which has no rewritten form. Q3 is bound by index
+probes, not by rows: 6,030 customer keys into orders and 29,355 order keys
+into lineitem, each sent to all 4 partitions, 141,540 probes at about
+1.6 µs of data node CPU each (a row read is about 0.4 µs), about 230 of the
+312 ms of CPU the statement uses. With lineitem partitioned by
+`l_orderkey` Q3 went from 69 ms and 312 ms of data node CPU to 53 ms and
+159 ms.
+
+All 25 RonSQL forms, 2026-11-30, release build, scale factor 0.2, 2 data
+nodes with 4 partitions per table: a copy of the database with the new
+partitioning against a copy with the old one, both filled the same way.
+Every form returned the same result on both. Wall time is the median of
+10 requests as the client sees them, CPU the mean per request of the data
+node threads (`ndbinfo.threadstat`).
+
+| Form | Old | New | Wall | Data node CPU |
+|------|-----|-----|------|---------------|
+| Q18 rewritten | 208.9 ms | 159.4 ms | −24% | −19% |
+| Q3 | 67.7 ms | 51.9 ms | −23% | −50% |
+| Q21 rewritten | 571.1 ms | 480.2 ms | −16% | −16% |
+| Q10 | 148.2 ms | 131.0 ms | −12% | −14% |
+| Q6 | 22.3 ms | 20.0 ms | −10% | −12% |
+| Q5 rewritten | 181.4 ms | 166.7 ms | −8% | −15% |
+| Q1 original | 215.2 ms | 203.1 ms | −6% | −7% |
+| Q12 | 33.4 ms | 32.0 ms | −4% | −7% |
+
+The other forms were within 3% or within their own spread between sweeps
+(Q1 rewritten, Q2, Q4, Q5 original, Q7, Q9, Q11, Q13 to Q17, Q19, Q20,
+Q22); none lost. Q8 was not measured (it fails, next section). Both tables
+were changed in one step, so what partsupp gives is read from the forms
+that go from part to partsupp (Q2, Q16, Q20): nothing in wall time at this
+scale, 15% less CPU for Q16. Q6 and Q1 original are scans of lineitem
+through `idx_lineitem_shipdate` with no join; their gain repeated in three
+sweeps and is not explained.
+
+The MySQL server on the same forms (`ndb_join_pushdown_aggregate = OFF`,
+3 runs each) was within −14% to +5%, with one exception: Q8 went from 0.64 s
+to 4.70 s. Its optimiser chooses another join order on the new layout
+(orders first, a range of 90,868 rows on `idx_orders_orderdate`, where it
+went through the supplier's nation, supplier, partsupp and part to
+lineitem before), also after `ANALYZE TABLE`. With the written order
+forced (`--straight`) Q8 takes 326 ms on the old layout and 299 ms on the
+new.
+
+By the TPC-H rules (specification revision 3.0.1, clause 1.5.4) a table
+may be partitioned by a column of a primary key of clause 1.4.2.2, of a
+foreign key of clause 1.4.2.3, or of a date type. `L_ORDERKEY` and
+`PS_PARTKEY` are both foreign keys listed there.
+
+Not done, candidates for RonSQL or DBSPJ: with the pruned scans the data
+node threads were about 3 of 8 busy during Q3, so more of DBSPJ's rounds
+could overlap; orders is still probed in all 4 partitions per customer key
+(about 29 ms of the remaining 159 ms of CPU), which takes an ordered index
+partitioned by its own key (`o_custkey`), something NDB does not have.
+
+### Q8: a CASE on a column value above 60 bytes
+
+Found 2026-11-30 (release build, scale factor 0.2, database character set
+utf8mb4): Q8's rewritten form fails with `Join query failed: Embedded
+interpreter error (code 1872)`. It has not run on that cluster; the "yes"
+this document had for it came from reading the source. Smallest case:
+
+```sql
+SELECT SUM(CASE WHEN n.n_name = 'BRAZIL' THEN 1 ELSE 0 END) AS b FROM nation AS n;
+```
+
+Cause. A CASE condition on a column of the last table (the one whose rows
+are aggregated) runs as a program of the scan-filter interpreter embedded
+in the aggregation program. `AggInterpreter::ProcessRec` and
+`JoinAggInterpreter::ProcessRec` (the `kOpEmbeddedInterp` case) call
+`Dbtup::interpreterAggEmbedded` with a buffer of 16 words on the stack as
+the interpreter's temporary area (`Uint32 local_tmpArea[16]`; the comment
+there says the accepted instructions do not use it). They do:
+`handleBranchAttrOp`, the column against a constant, reads the column into
+that area with `readAttributes`, which refuses a value that does not fit
+(`ZTRY_TO_READ_TOO_MUCH_ERROR`, 880). The area holds the attribute header
+and 60 bytes. The interpreter returns −1 and `ProcessRec` reports every
+negative return as 1872, so the 880 is not seen.
+
+`n_name` is `CHAR(25)`, 100 bytes in utf8mb4. Measured on a scratch table:
+
+| Column | Result |
+|--------|--------|
+| `CHAR(15)` utf8mb4, 60 bytes | runs |
+| `CHAR(16)` utf8mb4, 64 bytes | 1872 |
+| `CHAR(60)` latin1 | runs |
+| `CHAR(61)` latin1 | 1872 |
+| `VARCHAR(100)` latin1, a value of 59 bytes | runs |
+| `VARCHAR(100)` latin1, a value of 60 bytes (61 with its length byte) | 1872 |
+
+So a CASE on a VARCHAR column runs until a row with a long value is read.
+In the TPC-H schema with utf8mb4 the `CHAR(25)` columns are over the limit
+(`n_name`, `r_name`, `p_mfgr`, `s_name`, `l_shipinstruct`); in latin1 they
+are 25 bytes and fit. Q8's is the only one of the 25 forms that fails. The
+CASE column of Q12 (`o_orderpriority` of the last table, `CHAR(15)`) is
+60 bytes, the most that fits.
+
+Not affected: the same comparison in WHERE (the scan filter's temporary
+area is `coutBuffer`, `ZATTR_BUFFER_SIZE` words); a CASE atom on a table
+above the last one (`n1.n_name` in Q8's chain ran: the value comes with the
+linked data and is compared in `cheapMemory`); by reading, not by a run,
+the compiled interpreter, whose `evalBranchColForJit` reads the column into
+`coutBuffer` "rather than a small stack buffer". `CompiledInterpreter` is
+OFF by default and was OFF on that cluster (`ndbinfo.jit` all zero).
+`BRANCH_ATTR_EQ_NULL` and `BRANCH_ATTR_NE_NULL` read the column the same
+way; RonSQL does not send them in a CASE today.
+
+The limit is the only thing that stops Q8: with `n2.n_nationkey = 2` in
+place of `n2.n_name = 'BRAZIL'` the form ran in about 330 ms and returned
+the four sums the MySQL server returns for both spellings.
+
+The MySQL server gets the same error when it pushes the aggregation
+(`ndb_pushdown_aggregate = ON`, off by default, on in the `ronsqlcrunch`
+suite): the two single-table GROUP BY statements of the test below with a
+wide column (cw-2 on a `CHAR(16)` of utf8mb4, cw-4 on a nullable
+`CHAR(25)`) returned `ERROR 1296: Got error 1872 'Embedded interpreter
+error' from NDBCLUSTER`. It sends the same kind of program to the same
+interpreter.
+
+Fix (2026-11-30):
+`Dbtup::interpreterAggEmbedded` gives the interpreter `coutBuffer` and its
+size, and its two callers lose their stack buffer. `coutBuffer` is free
+there: it is the temporary area of the scan filter, which has returned
+before the aggregation runs on the row; the aggregation reads its own
+columns into `m_agg_attr_read_buf` and the row's linked data is in
+`cinBuffer`; the compiled path already uses `coutBuffer` from the same
+place. Test: `ronsql.ronsql_case_wide_column` (cw-1 to cw-10: the sizes of
+the table above, a nullable column, two wide columns in one condition, the
+join aggregation, Q8's own condition) and its `ronsql_jit` mirror. Of
+the ten statements, RonSQL on the data nodes without the fix returned
+mysqld's rows for the two controls (cw-1, cw-10) and 1872 for the other
+eight. The tests asked for after the fix were that test and its mirror,
+`ronsql_mirror_check`, `cte_scan_row_ids` in its three suites and the
+`ndb_push_agg` and `ndb_push_agg_jit` suites; the maintainer reported on
+2026-11-30 that all tests passed. Q8's form itself (`.bench_tpch verify
+q8`) is not recorded as run.
+
+Found on the way and fixed the same day: mysqld stopped with SIGSEGV in
+`emit_case_aggregation`
+(`ha_ndbcluster_push_agg.cc`) on cw-10 when
+`ndb_join_pushdown_aggregate` is ON:
+
+```sql
+SELECT t.g, SUM(CASE WHEN t.c25 = 'BRAZIL' THEN x.w ELSE 0 END) AS w_eq
+FROM cw AS t JOIN cw_drv AS x ON x.pk = t.id GROUP BY t.g;
+```
+
+For a pushed join, `is_pushable_case_expr(arg, nullptr)` accepts a CASE
+condition on a column of any table of the join, and
+`emit_case_aggregation` then looks the column up by its field index in the
+last table (`leaf_ndb_tab->getColumn(...)` in `searched_comparison_words`
+and `emit_searched_comparison_branch`). `c25` is field 5 of `cw`, the last
+table `cw_drv` has five columns, so the lookup returns no column and its
+length is read through a null pointer. With a last table that has a column
+at that index the program compares that column instead: another result
+with no error. That is read from the code; it was not run before the fix.
+The `ronsql` suite leaves the variable OFF, so the test above does not
+reach it.
+
+The conditions of a CASE run in the embedded interpreter on the row of the
+last table, so a condition on a column of a table above cannot be emitted
+as it is (RonSQL compares the linked value for that:
+`READ_LINKED_TO_MEM` and `BRANCH_MEM_OP_ARG`). The fix refuses it:
+`emit_case_aggregation` checks first that every condition column is one of
+the last table (`case_conditions_on_leaf_table`) and otherwise gives up
+the program, and the MySQL server evaluates the aggregates. Nothing that
+gave a right result is lost by that. Pushing such a CASE with a linked
+comparison is the feature this leaves open.
+
+The same lookup counted the words of a THEN or ELSE arm that loads a
+column of a table above (`count_expr_words`): by the type of the last
+table's column with that field index, one word off when only one of the
+two is a DECIMAL, and with it the skip offsets of the arms after it. The
+arm is now counted by the column of the field's own table
+(`agg_field_column`). Also read from the code, not run before the fix.
+
+Test: `ndb_push_agg.ndb_push_agg_case_parent_cond` (P1 to P11) with its
+`ndb_push_agg_jit` twin. Each statement runs with the variable OFF and ON
+and must return the same rows (`include/push_join_agg_compare.inc`, the
+twin for a pushed join of the suite's `push_agg_compare.inc`); the result
+records whether EXPLAIN shows the aggregation as pushed: 1 for the control
+and for the arm-count case (P8), 0 for the nine CASEs that are now
+refused. The maintainer reported on 2026-11-30, after building with the
+fix, that all tests passed.
+
 ### Indexes
 
 `.bench_tpch indexes` creates what the RonSQL forms use beyond the
@@ -530,6 +827,21 @@ Rules that shaped the rewrites, each found in the preparer:
 unique key or an ordered-index prefix, so the first three are needed
 ("No suitable index for join columns" without them); the last two only
 turn a filter into an index bound.
+
+`orders(o_custkey, o_orderdate)` is outside the TPC-H rules and stays as an
+optional index (decided 2026-11-30). Clause 1.5.7 of the specification
+(revision 3.0.1) lets an index reference "one and only one" of: a primary
+key of clause 1.4.2.2, a foreign key of clause 1.4.2.3, a column of a date
+type; this one has a foreign key and a date column. That is a reading of
+the text, an auditor decides for a published result. The other four, and
+the indexes of the `.load_tpch` DDL, are each one listed key
+(`(l_partkey, l_suppkey)` is the compound foreign key to partsupp) or one
+date column. `.bench_tpch indexes` creates all five and says which one is
+outside the rules (`Outside` in `tpchExtraIndexes`); a run by the rules
+drops `idx_orders_custkey_orderdate` afterwards, and Q3, Q5, Q8 and Q10
+then filter the order date on the rows `idx_orders_custkey` returns. An
+index `lineitem(l_orderkey, l_shipdate)` was tried for Q3 (69 ms to 66 ms)
+and is outside the rules the same way; it was not added.
 
 | Index | For |
 |-------|-----|
@@ -553,8 +865,9 @@ as a difference from MySQL, not as an error:
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
-- MIN over a looked-up CTE output, and DOUBLE = DOUBLE between two outputs
-  of a CTE (Q2);
+- a CTE scan joined to a CTE lookup inside a CTE body (none found by a
+  text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
+  output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);
 - GROUP BY on an aggregate output of a LEFT-joined CTE (Q13);
 - a CASE over the NULL rows of a CTE anti-join, and a string range in a
   CASE (Q22; its 14 CASE aggregates are an estimated 650 to 800 of the 1024
