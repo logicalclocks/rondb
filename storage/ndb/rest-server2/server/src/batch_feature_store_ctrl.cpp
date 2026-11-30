@@ -67,8 +67,8 @@ namespace {
  * here, on the request thread, and every entry whose reads are all in is
  * handed to the decode helpers, which work while the request thread goes
  * back to waiting for NDB. The operations of entry i are
- * [entryOpEnd[i-1], entryOpEnd[i]): GetPkReadParams builds them in entry
- * order.
+ * [entryOpEnd[i-1], entryOpEnd[i]): getBatchPkReadParamsMultipleEntries
+ * builds them in entry order.
  */
 class EntryDecoder : public RS_BatchProgress {
  public:
@@ -91,8 +91,8 @@ class EntryDecoder : public RS_BatchProgress {
         m_detailedStatus(detailedStatus),
         m_includeDetailedStatus(includeDetailedStatus),
         m_features(entries.size()), m_compressed(entries.size(), 1) {
-    /* A feature view without complex features is decoded on the request
-     * thread, between the polls of NDB. */
+    /* 0 (a small batch, or a feature view without complex features):
+     * submit() decodes on the request thread, between the polls of NDB. */
     m_maxHelpers = FeatureDecodeHelpers(entries.size(), featureView);
   }
 

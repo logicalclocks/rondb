@@ -543,8 +543,8 @@ CLASS
  CM(FeatureStoreMetadataCache, featureStoreMetadataCache, FeatureStoreMetadataCache, FeatureStoreMetadataCache(), "")
  CM(unsigned, decodeThreads, DecodeThreads, 8,
     "Helper threads that decode the rows of one batch feature-vector"
-    " request in parallel, to cut its latency (Avro decoding of complex"
-    " features dominates large batches). The request thread always works"
+    " or feature store scan request in parallel, to cut its latency (Avro"
+    " decoding of complex features dominates large batches). The request thread always works"
     " too and helpers only join it, so a request is never slower than"
     " decoding serially. 8 gives most of the latency gain on 8 to 32"
     " cores; more helpers add little latency gain and, on a saturated"
@@ -552,10 +552,12 @@ CLASS
     " 0 decodes every request on its own thread.")
  CM(bool, nativeAvroDecoder, NativeAvroDecoder, true,
     "Decode the Avro values of complex features (array, map, struct) with"
-    " the native C++ decoder, falling back to the Go layer for a value it"
-    " declines. false uses only the Go layer, as before the native decoder"
-    " existed: Avro map features and decimals inside complex features are"
-    " then not supported.")
+    " the native C++ decoder. A value it declines (malformed data, among"
+    " others) is decoded by the Go layer when that gives the same JSON for"
+    " the schema, and fails otherwise. false uses only the Go layer, as"
+    " before the native decoder existed: Avro map features are then not"
+    " supported, and a decimal inside a complex feature is returned as the"
+    " base64 of its unscaled bytes.")
  PROBLEM(decodeThreads > 256, "Number of feature store decode threads too high")
 )
 

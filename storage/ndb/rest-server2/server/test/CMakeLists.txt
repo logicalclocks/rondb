@@ -202,7 +202,8 @@ target_compile_definitions(avro_json_test PRIVATE
   AVRO_JSON_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME avro_json_test COMMAND avro_json_test)
 
-# Helper pool that decodes the rows of a batch feature request in parallel.
+# Helper pool that decodes the rows of a batch feature or feature store
+# scan request in parallel.
 NDB_ADD_EXECUTABLE(parallel_for_test parallel_for_test.cpp
                    STATIC_NDBCLIENT)
 

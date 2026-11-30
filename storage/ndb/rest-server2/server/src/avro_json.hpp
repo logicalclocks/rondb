@@ -77,7 +77,8 @@ std::shared_ptr<const Node> compile(std::string_view recordSchemaJson);
 bool sameAsGo(const Node &schema);
 
 /* Append the JSON for one value to out. On false, out is restored to its
- * size at entry and the caller must use the Go layer. */
+ * size at entry; the caller then uses the Go layer when sameAsGo(), and
+ * fails otherwise. */
 bool transcode(const Node &schema, const std::uint8_t *data, std::size_t len,
                std::vector<char> &out);
 

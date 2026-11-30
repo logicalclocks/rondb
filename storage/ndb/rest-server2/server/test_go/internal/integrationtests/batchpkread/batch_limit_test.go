@@ -30,7 +30,7 @@ import (
 // RONDB-1144: Internal.MaxOperationsPerBatchRequest bounds the number of
 // operations in one batch request. It is checked while parsing, before any
 // buffer is taken, and answered with 413. MaxOperationsPerNdbExecute is not
-// a cap: it is the number of operations sent to NDB per execute round.
+// a cap: it is the most operations in flight to NDB at a time.
 
 // intTableOps builds n identical reads of db004.int_table, each expected to
 // succeed. Each reads one column, so an operation is 215 bytes of JSON and a

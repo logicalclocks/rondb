@@ -49,7 +49,8 @@ struct Job {
 
   /* Claim and run one chunk; false when none is left. fn is only touched
    * after a successful claim, and the owner waits for every claimed chunk,
-   * so fn (which lives on the owner's stack) outlives every use. */
+   * so fn (on the owner's stack for parallel_for, in owned_fn for submit)
+   * outlives every use. */
   bool runOne() {
     const std::size_t c = next.fetch_add(1, std::memory_order_relaxed);
     if (c >= chunks) return false;

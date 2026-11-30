@@ -112,7 +112,7 @@ class BatchKeyOperations {
    RS_Status setup_transactions();
    RS_Status setup_read_operations();
    RS_Status execute();
-  RS_Status read_windowed();
+   RS_Status read_windowed();
    /* RONDB-1144: responses are written into the chain's buffers; a
     * response that overflows a shared buffer is rewritten in a fresh one. */
    RS_Status create_response(RS_BufferChain &resp_chain);
