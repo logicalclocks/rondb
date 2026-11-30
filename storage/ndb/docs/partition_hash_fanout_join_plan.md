@@ -393,4 +393,8 @@ them, so each change shows in the result diff.
   changes no behaviour except through the shared-range check. Rebased
   on `57d5ae5a34f`: `scanFrag_dropPruneKey` also clears
   `T_PRUNE_INTERVAL`, so the first scan of a CTE body and the main
-  query's first scan never take the interval path.
+  query's first scan never take the interval path. P-62 in
+  `testSpjMalformed` (`ndb_spj.test_spj_malformed_p62`) sends the
+  refused requests with raw signals, each after a control that must be
+  accepted; the controls of the key checks scan the interval of a
+  correct base key.

@@ -114,6 +114,12 @@
  * which it must fail with 1869 (RONDB-1124,
  * AggInterpreterBase::initGBTypes and publishGBTypes,
  * Dbtup::readSingleAttribute).
+ * P-62 sends child scans with SF_PRUNE_INTERVAL (RONDB-1074 phase F1, a
+ * constant base key on a table with partition hash fanout): the flag
+ * without a prune pattern or on a table without fanout, which DBSPJ
+ * must refuse with 20002 (parseScanFrag), and prune keys that are not
+ * the base-key columns of the table, which it must refuse before it
+ * reads them (computeBasePartitionHash).
  * Q-1 .. Q-5 send DBTC requests that carry the mark of a rate queue
  * re-send (passQueue), which only DBTC itself may set (RONDB-1124).
  * S-1 and S-2 send join aggregation signals that only data nodes send
@@ -149,6 +155,7 @@
 #include <UtilTransactions.hpp>
 #include <AttributeHeader.hpp>
 #include <CteLinkedAttr.hpp>
+#include <ndb_limits.h>
 /* ndb_opts.h, included through NDBT.hpp, defines NONE as an empty
  * macro; Interpreter.hpp has an enumerator of that name. */
 #ifdef NONE
@@ -3572,6 +3579,200 @@ class SpjMalformedChecker {
     return result;
   }
 
+  /* ---- P-62: SF_PRUNE_INTERVAL on a child scan ------------------------ *
+   * RONDB-1074 phase F1 (storage/ndb/docs/partition_hash_fanout_join_plan.md):
+   * a scan with SF_PRUNE_INTERVAL and a constant prune key on a table
+   * with partition hash fanout reads the fanout fragments of the key's
+   * grouped base hash.  No NDB API sends the flag before phase F3, so
+   * only raw signals reach what DBSPJ refuses:
+   *   a   the flag without SF_PRUNE_PATTERN (parseScanFrag, Tier B, 20002)
+   *   b   the flag with a prune key on T1, a table without fanout
+   *       (parseScanFrag, Tier B, 20002)
+   *   c1  to c4: a prune key that is not the base-key columns of the
+   *       table, which computeBasePartitionHash reads with the key
+   *       descriptor of the table: a fixed-size base key one word short
+   *       or one word long, a VARCHAR length byte past the key, a VARCHAR
+   *       key with a word more (20007)
+   *   c5  a key longer than MAX_KEY_SIZE_IN_WORDS, the stack copy it is
+   *       read into (20002)
+   * The keys are checked when the child is prepared
+   * (execDIH_SCAN_TAB_CONF), before any row is read.  Each refused
+   * request has a control that differs from it only in the flag or in
+   * the key, which must get SCAN_TABCONF: without them a request refused
+   * for another reason, or a check that refuses every key, would pass.
+   * The controls of c scan the interval of a correct base key.  The
+   * controls run first. */
+
+  /* An ordered index that a P-62 child scan reads */
+  struct ScanIndex {
+    Uint32 id;
+    Uint32 version;
+  };
+
+  /* test_spj_malformed_p62 creates the tables p62_fixed and p62_var with
+   * this fanout and an ordered index of this name on their INT UNSIGNED
+   * column N. */
+  static constexpr Uint32 kP62Fanout = 4;
+  static constexpr const char *kP62IndexName = "n_idx";
+
+  /* The root scan of T1 of makeWellFormedScanLookup, which projects KOL2
+   * to its child, and a child QN_SCAN_FRAG on 'index', whose first column
+   * is INT UNSIGNED, bound EQ to KOL2, as NdbQueryBuilder serializes a
+   * scanIndex child (appendBoundPattern, appendPrunePattern).  With
+   * SF_PRUNE_PATTERN in pruneBits, the prune pattern is pruneKey as one
+   * P_DATA: a constant prune key. */
+  void makeScanChildScan(SpjReq &r, const ScanIndex &index, Uint32 pruneBits,
+                         const std::vector<Uint32> &pruneKey) {
+    makeWellFormedScanLookup(r);
+    /* Keep node 0 and its parameters, drop the child lookup */
+    r.tree.resize(m_childNodeTreeOffset);
+    r.params.resize(QueryNodeParameters::getLength(
+        ((const QueryNodeParameters *)&r.params[0])->len));
+
+    std::vector<Uint32> &t = r.tree;
+    const size_t at = t.size();
+    t.resize(at + QN_ScanFragNode::NodeSize);
+    QueryNode *n = (QueryNode *)&t[at];
+    n->requestInfo = DABits::NI_HAS_PARENT | DABits::NI_KEY_LINKED |
+                     DABits::NI_INNER_JOIN | DABits::NI_REPEAT_SCAN_RESULT |
+                     pruneBits;
+    n->tableId = index.id;
+    n->tableVersion = index.version;
+    t.push_back(1u | (0u << 16)); /* parent list: cnt=1, item0=node 0 */
+    /* Bound pattern, 0 params, length 3: BoundEQ on index column 0 with
+     * the parent's linked column 0 (KOL2) and its AttributeHeader */
+    t.push_back(3);
+    t.push_back(QueryPattern::data(1));
+    t.push_back(Uint32(NdbIndexScanOperation::BoundEQ));
+    t.push_back(QueryPattern::attrInfo(0));
+    if (pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) {
+      /* Prune pattern, 0 params: the key as one P_DATA */
+      t.push_back(Uint32(1 + pruneKey.size()));
+      t.push_back(QueryPattern::data(Uint32(pruneKey.size())));
+      t.insert(t.end(), pruneKey.begin(), pruneKey.end());
+    }
+    /* n may dangle after the push_backs reallocated; re-fetch. */
+    QueryNode::setOpLen(((QueryNode *)&t[at])->len, QueryNode::QN_SCAN_FRAG,
+                        Uint32(t.size() - at));
+    QueryTree::setCntLen(t[0], 2, (Uint32)t.size());
+
+    /* params node 1: scan params + projection {col0, CORR64} */
+    std::vector<Uint32> &p = r.params;
+    const size_t pat = p.size();
+    p.resize(pat + QN_ScanFragParameters::NodeSize);
+    QN_ScanFragParameters *pp = (QN_ScanFragParameters *)&p[pat];
+    pp->requestInfo = DABits::PI_ATTR_LIST;
+    pp->requestInfo |= QN_ScanFragParameters::SFP_PARALLEL;
+    pp->resultData = kReceiverId + 1;
+    pp->batch_size_rows = kBatchRows;
+    pp->batch_size_bytes = kBatchBytes;
+    pp->unused0 = 0;
+    pp->unused1 = 0;
+    pp->maxRows = 0;
+    p.push_back(2);
+    p.push_back(0 << 16);
+    p.push_back(AttributeHeader::CORR_FACTOR64 << 16);
+    QueryNodeParameters::setOpLen(((QueryNodeParameters *)&p[pat])->len,
+                                  QueryNodeParameters::QN_SCAN_FRAG,
+                                  (Uint32)(p.size() - pat));
+  }
+
+  /* t1Primary is T1's ordered index PRIMARY (KOL1).  fixedIndex and
+   * varIndex are the indexes n_idx of p62_fixed, whose base key (A, B) is
+   * two INT UNSIGNED, hashed as they are, and of p62_var, whose base key
+   * S is a latin1 VARCHAR(8) with a 1-byte length prefix, hashed as
+   * xfrm'ed characters. */
+  int runP62(const ScanIndex &t1Primary, const ScanIndex &fixedIndex,
+             const ScanIndex &varIndex) {
+    const Uint32 pattern = QN_ScanFragNode::SF_PRUNE_PATTERN;
+    const Uint32 interval = QN_ScanFragNode::SF_PRUNE_INTERVAL;
+    const Uint32 invalidRequest = Uint32(DbspjErr::InvalidRequest);
+    const Uint32 invalidPattern = Uint32(DbspjErr::InvalidPattern);
+    const std::vector<Uint32> noKey;
+    const std::vector<Uint32> t1Key = {1u};          /* KOL1 = 1 */
+    const std::vector<Uint32> fixedKey = {1u, 2u};   /* A = 1, B = 2 */
+    const std::vector<Uint32> varKey = {0x63626103u}; /* [3]'abc' */
+    struct Case {
+      const char *id;
+      ScanIndex index;
+      Uint32 pruneBits;
+      std::vector<Uint32> key;
+      Uint32 error; /* the SCAN_TABREF error, 0 for a control */
+    };
+    const Case controls[4] = {
+        {"CONTROL (P-62a child scan of p62_fixed without a prune key)",
+         fixedIndex, 0, noKey, 0},
+        {"CONTROL (P-62b child scan of T1 with the prune key KOL1 = 1)",
+         t1Primary, pattern, t1Key, 0},
+        {("CONTROL (P-62c child scan of p62_fixed over the interval of A = "
+          "1, B = 2)"),
+         fixedIndex, pattern | interval, fixedKey, 0},
+        {("CONTROL (P-62c child scan of p62_var over the interval of S = "
+          "'abc')"),
+         varIndex, pattern | interval, varKey, 0}};
+    const Case cases[7] = {
+        {"P-62a SF_PRUNE_INTERVAL without SF_PRUNE_PATTERN", fixedIndex,
+         interval, noKey, invalidRequest},
+        {"P-62b SF_PRUNE_INTERVAL on T1, a table without fanout", t1Primary,
+         pattern | interval, t1Key, invalidRequest},
+        {"P-62c1 base key of p62_fixed one word short", fixedIndex,
+         pattern | interval, {1u}, invalidPattern},
+        {"P-62c2 base key of p62_fixed with a word more", fixedIndex,
+         pattern | interval, {1u, 2u, 3u}, invalidPattern},
+        /* [7]'abc': the length byte asks for 7 bytes, the key has 3 */
+        {"P-62c3 base key of p62_var whose length byte runs past it",
+         varIndex, pattern | interval, {0x63626107u}, invalidPattern},
+        {"P-62c4 base key of p62_var with a word more", varIndex,
+         pattern | interval, {0x63626103u, 0u}, invalidPattern},
+        {"P-62c5 base key longer than MAX_KEY_SIZE_IN_WORDS", fixedIndex,
+         pattern | interval,
+         std::vector<Uint32>(MAX_KEY_SIZE_IN_WORDS + 1, 1u), invalidRequest}};
+
+    for (const Case &c : controls) {
+      SpjReq r;
+      makeScanChildScan(r, c.index, c.pruneBits, c.key);
+      const Reply control = sendScanTabReq(r);
+      printReply(c.id, control);
+      if (control.gsn != GSN_SCAN_TABCONF) {
+        g_err << c.id << " did not get SCAN_TABCONF (got "
+              << gsnName(control.gsn) << ", err " << control.errorCode
+              << ").  The raw child scan is wrong; fix this before "
+                 "trusting the result of P-62." << endl;
+        return clusterHealthy() ? NDBT_FAILED : failNodeDown(c.id);
+      }
+    }
+
+    Reply reps[7];
+    for (int i = 0; i < 7; i++) {
+      SpjReq r;
+      makeScanChildScan(r, cases[i].index, cases[i].pruneBits, cases[i].key);
+      reps[i] = sendScanTabReq(r);
+      printReply(cases[i].id, reps[i]);
+    }
+
+    /* Give a crash time to surface, then check status. */
+    NdbSleep_MilliSleep(SettleMillis);
+
+    if (!clusterHealthy()) {
+      return failNodeDown("P-62");
+    }
+    int result = NDBT_OK;
+    for (int i = 0; i < 7; i++) {
+      if (reps[i].gsn != GSN_SCAN_TABREF ||
+          reps[i].errorCode != cases[i].error) {
+        g_err << cases[i].id << ": FAIL -- expected SCAN_TABREF "
+              << cases[i].error << ", got " << gsnName(reps[i].gsn) << " "
+              << reps[i].errorCode << ": the request was not refused"
+              << endl;
+        result = NDBT_FAILED;
+      } else {
+        g_info << cases[i].id << ": PASS (all data nodes started; "
+               << "SCAN_TABREF " << reps[i].errorCode << ")" << endl;
+      }
+    }
+    return result;
+  }
+
   /* ---- Q cases: DBTC's rate queue re-send mark sent by the API -------- *
    * DBTC's rate queue handler re-sends a queued request to its own DBTC
    * instance with a mark: the passQueue flag of TCKEYREQ, TCINDXREQ and
@@ -4511,6 +4712,76 @@ int lookupP61Table(Ndb *pNdb, const NdbDictionary::Table *&tab) {
   return 0;
 }
 
+/* A P-62 table, test.p62_fixed or test.p62_var, which the MTR test
+ * test_spj_malformed_p62 creates before the case and drops after: its
+ * partition hash fanout has baseKeyCount base-key columns, the first
+ * primary-key columns, of type baseType, and fanout
+ * SpjMalformedChecker::kP62Fanout, and it has the ordered index n_idx on
+ * one INT UNSIGNED column.  Sets scanIndex to n_idx. */
+int lookupP62Table(Ndb *pNdb, const char *tabName, Uint32 baseKeyCount,
+                   NdbDictionary::Column::Type baseType,
+                   SpjMalformedChecker::ScanIndex &scanIndex) {
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *index = nullptr;
+  if (lookupMysqlTable(pNdb, tabName, SpjMalformedChecker::kP62IndexName,
+                       "The MTR test test_spj_malformed_p62", tab,
+                       index) != 0) {
+    return -1;
+  }
+  bool ok = tab->getPartitionHashBaseKeyCount() == baseKeyCount &&
+            tab->getPartitionHashFanout() == SpjMalformedChecker::kP62Fanout &&
+            index->getNoOfColumns() == 1 &&
+            index->getColumn(0)->getType() ==
+                NdbDictionary::Column::Unsigned;
+  for (Uint32 i = 0; ok && i < baseKeyCount; i++) {
+    const NdbDictionary::Column *col = tab->getColumn(int(i));
+    ok = col->getPrimaryKey() && col->getType() == baseType;
+  }
+  if (!ok) {
+    g_err << "P-62: table " << MysqlDbName << "." << tabName
+          << " does not have what test_spj_malformed_p62 creates: "
+             "PARTITION_HASH with " << baseKeyCount
+          << " base-key columns and fanout "
+          << SpjMalformedChecker::kP62Fanout << ", and the ordered index "
+          << SpjMalformedChecker::kP62IndexName
+          << " on one INT UNSIGNED column." << endl;
+    return -1;
+  }
+  scanIndex.id = Uint32(index->getObjectId());
+  scanIndex.version = Uint32(index->getObjectVersion());
+  return 0;
+}
+
+/* P-62 scans T1's ordered index PRIMARY and the indexes n_idx of
+ * test.p62_fixed and test.p62_var, tables with partition hash fanout,
+ * which the MTR test creates through MySQL. */
+int runP62(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = nullptr;
+  SignalSender *ss = nullptr;
+  NdbRestarter *restarter = nullptr;
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
+  if (c == nullptr) return NDBT_FAILED;
+  const NdbDictionary::Table *t1 = nullptr;
+  const NdbDictionary::Index *t1Primary = nullptr;
+  SpjMalformedChecker::ScanIndex t1Index{0, 0};
+  SpjMalformedChecker::ScanIndex fixedIndex{0, 0};
+  SpjMalformedChecker::ScanIndex varIndex{0, 0};
+  int res = NDBT_FAILED;
+  if (lookupT1(pNdb, T1OrderedIndexName, t1, t1Primary) == 0 &&
+      lookupP62Table(pNdb, "p62_fixed", 2, NdbDictionary::Column::Unsigned,
+                     fixedIndex) == 0 &&
+      lookupP62Table(pNdb, "p62_var", 1, NdbDictionary::Column::Varchar,
+                     varIndex) == 0) {
+    t1Index.id = Uint32(t1Primary->getObjectId());
+    t1Index.version = Uint32(t1Primary->getObjectVersion());
+    res = c->runP62(t1Index, fixedIndex, varIndex);
+  }
+  delete c;
+  delete ss;
+  delete restarter;
+  return res;
+}
+
 /* P-61 scans a table with TEXT and BLOB columns, which T1 does not have:
  * test.p61_agg, which the MTR test creates through MySQL. */
 int runP61(NDBT_Context *ctx, NDBT_Step *step) {
@@ -4731,6 +5002,13 @@ TESTCASE("P61",
          "column (reads test.p61_agg, which the MTR test "
          "test_spj_malformed_p61 creates through MySQL)") {
   STEP(runP61);
+}
+TESTCASE("P62",
+         "child scan with SF_PRUNE_INTERVAL: without a prune pattern, on a "
+         "table without fanout, with a prune key that is not the base key "
+         "(reads test.p62_fixed and test.p62_var, which the MTR test "
+         "test_spj_malformed_p62 creates through MySQL)") {
+  STEP(runP62);
 }
 TESTCASE("Q1", "TCKEYREQ with the rate queue flag from the API") {
   STEP(runQ1);
