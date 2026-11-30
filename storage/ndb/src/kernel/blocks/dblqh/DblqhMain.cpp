@@ -49536,7 +49536,10 @@ Dblqh::update_rate_usage(Uint32 tableId,
         ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
         (milli_secs >= 50))) {
     /* Send report about changes to DBTC */
-    jam();
+    /* A query thread calls this on the LDM instance it executes for
+     * (m_ldm_instance_used), so the jam buffer of this block is another
+     * thread's: jam in the executing thread's own buffer. */
+    thrjam(getThrJamBuf());
     send_database_quota_rep(dbPtr, now);
   }
   if (unlikely(m_is_query_block)) {
