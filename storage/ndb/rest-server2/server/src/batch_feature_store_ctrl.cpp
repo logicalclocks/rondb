@@ -36,6 +36,7 @@
 
 #include <drogon/HttpTypes.h>
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <simdjson.h>
 #include <string>
@@ -122,6 +123,7 @@ class EntryDecoder : public RS_BatchProgress {
     m_processed = 0;
     m_nextEntry = 0;
     m_failed = false;
+    m_exception = nullptr;
   }
 
   void ready(Uint32 done) override {
@@ -139,12 +141,26 @@ class EntryDecoder : public RS_BatchProgress {
     if (end == m_nextEntry) return;
     const std::size_t first = m_nextEntry;
     m_nextEntry = end;
-    m_tasks.push_back(rdrs_parallel::submit(
-        end - first, kDecodeGrain,
-        [this, first](std::size_t b, std::size_t e) {
-          decode(first + b, first + e);
-        },
-        m_maxHelpers));
+    auto decodeRange = [this, first](std::size_t b, std::size_t e) {
+      decode(first + b, first + e);
+    };
+    /* This runs inside pk_batch_read: an exception (out of memory) must
+     * not unwind through it. finish() rethrows it, after pk_batch_read
+     * returned, where decoding used to throw. */
+    try {
+      if (done == m_entryOpEnd.back()) {
+        /* The last responses: nothing is left to overlap, so the request
+         * thread decodes too, now (a batch that fits in one window of
+         * reads gets all its responses here at once). */
+        rdrs_parallel::parallel_for(end - first, kDecodeGrain, decodeRange,
+                                    m_maxHelpers);
+      } else {
+        m_tasks.push_back(rdrs_parallel::submit(end - first, kDecodeGrain,
+                                                decodeRange, m_maxHelpers));
+      }
+    } catch (...) {
+      if (m_exception == nullptr) m_exception = std::current_exception();
+    }
   }
 
   /* After pk_batch_read succeeded: wait for the decoding still running and
@@ -153,6 +169,7 @@ class EntryDecoder : public RS_BatchProgress {
                    bool &use_compressed) {
     for (auto &task : m_tasks) rdrs_parallel::wait(task);
     m_tasks.clear();
+    if (m_exception != nullptr) std::rethrow_exception(m_exception);
     if (m_failed) return m_error;
     for (char compressed : m_compressed) {
       if (!compressed) use_compressed = false;
@@ -222,6 +239,7 @@ class EntryDecoder : public RS_BatchProgress {
   std::size_t m_nextEntry = 0;  // entries handed to decoding
   bool m_failed = false;
   RS_Status m_error = CRS_Status::SUCCESS.status;
+  std::exception_ptr m_exception;
   std::vector<rdrs_parallel::Task> m_tasks;
 };
 
