@@ -148,16 +148,8 @@ class EntryDecoder : public RS_BatchProgress {
      * not unwind through it. finish() rethrows it, after pk_batch_read
      * returned, where decoding used to throw. */
     try {
-      if (done == m_entryOpEnd.back()) {
-        /* The last responses: nothing is left to overlap, so the request
-         * thread decodes too, now (a batch that fits in one window of
-         * reads gets all its responses here at once). */
-        rdrs_parallel::parallel_for(end - first, kDecodeGrain, decodeRange,
-                                    m_maxHelpers);
-      } else {
-        m_tasks.push_back(rdrs_parallel::submit(end - first, kDecodeGrain,
-                                                decodeRange, m_maxHelpers));
-      }
+      m_tasks.push_back(rdrs_parallel::submit(end - first, kDecodeGrain,
+                                              decodeRange, m_maxHelpers));
     } catch (...) {
       if (m_exception == nullptr) m_exception = std::current_exception();
     }
