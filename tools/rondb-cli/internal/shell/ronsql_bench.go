@@ -112,6 +112,9 @@ type RonSQLBenchQuery struct {
 	// QuietSQL keeps the statement out of the header of a benchmark run:
 	// the caller prints it itself, or not at all (.bench_tpch --show).
 	QuietSQL bool
+	// MySQLSession is system variables the MySQL connections of a run or an
+	// EXPLAIN set, name to value (.bench_tpch: tpchJoinAggVar).
+	MySQLSession map[string]string
 }
 
 // sqlBenchName is the query's name in the .bench_sql namespace.
@@ -1696,6 +1699,7 @@ func (s *Shell) benchSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*ben
 			Password: s.mysqlPass,
 			TLS:      s.config.TLS,
 			Database: q.Database,
+			Session:  q.MySQLSession,
 		})
 		if err != nil {
 			for j := 0; j < i; j++ {

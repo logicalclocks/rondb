@@ -530,6 +530,9 @@ type MySQLConfig struct {
 	TLS                  bool
 	Database             string
 	Charset, SQLMode     string
+	// Session is further system variables to set, name to value as SET
+	// takes it; like the others they are set on every connection.
+	Session map[string]string
 }
 
 // NewMySQL preserves the existing constructor and its connection defaults.
@@ -565,6 +568,9 @@ func mysqlDSN(cfg MySQLConfig) string {
 	}
 	if cfg.SQLMode != "" {
 		params.Set("sql_mode", "'"+strings.ReplaceAll(cfg.SQLMode, "'", "''")+"'")
+	}
+	for name, value := range cfg.Session {
+		params.Set(name, value)
 	}
 	if cfg.TLS {
 		tlsOnce.Do(func() {

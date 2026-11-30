@@ -456,9 +456,81 @@ func TestTPCHRunOpts(t *testing.T) {
 	}
 	for _, flag := range []string{"--straight", "--straight-join", "--STRAIGHT_JOIN"} {
 		o, _, err = parseTPCHRunArgs([]string{flag, "q5", "mysql"})
-		if err != nil || !o.straight || o.showSQL || o.ronsql || !o.mysql || o.queries.labels() != "q5" {
+		if err != nil || !o.straight || o.showSQL || o.joinAgg || o.ronsql || !o.mysql || o.queries.labels() != "q5" {
 			t.Errorf("%s among the arguments: %+v, error %v", flag, o, err)
 		}
+	}
+	// The MySQL side aggregates a pushed join itself unless the flag asks
+	// the data nodes to.
+	for flag, want := range map[string]bool{
+		tpchJoinAggFlag:          true,
+		tpchJoinAggFlag + "=on":  true,
+		tpchJoinAggFlag + "=off": false,
+	} {
+		o, _, err = parseTPCHRunArgs([]string{"q2", flag, "1", "3"})
+		if err != nil || o.joinAgg != want || o.straight || o.showSQL || o.threads != 1 || o.requests != 3 ||
+			o.queries.labels() != "q2" {
+			t.Errorf("%s among the arguments: %+v, error %v", flag, o, err)
+		}
+	}
+	if _, _, err = parseTPCHRunArgs([]string{"q2", tpchJoinAggFlag + "=maybe"}); err == nil ||
+		!strings.Contains(err.Error(), "=maybe") {
+		t.Errorf("a value that is neither on nor off: error %v", err)
+	}
+}
+
+// --join-pushdown-aggregate: the spellings of the flag, and what a run says
+// its MySQL side had the variable at.
+func TestTPCHJoinAggFlag(t *testing.T) {
+	for _, c := range []struct {
+		arg         string
+		on, isFlag  bool
+		wantInError string
+	}{
+		{"--join-pushdown-aggregate", true, true, ""},
+		{"--JOIN_PUSHDOWN_AGGREGATE", true, true, ""},
+		{"--ndb_join_pushdown_aggregate", true, true, ""},
+		{"--ndb-join-pushdown-aggregate=ON", true, true, ""},
+		{"--join-pushdown-aggregate=1", true, true, ""},
+		{"--join-pushdown-aggregate=off", false, true, ""},
+		{"--join-pushdown-aggregate=0", false, true, ""},
+		{"--join-pushdown-aggregate=", false, true, "--join-pushdown-aggregate="},
+		{"--join-pushdown-aggregate=maybe", false, true, "=maybe"},
+		// other arguments are left to the caller
+		{"--join-pushdown", false, false, ""},
+		{"--pushdown-aggregate", false, false, ""},
+		{"--join-pushdown-aggregate-outer-join", false, false, ""},
+		{"join-pushdown-aggregate", false, false, ""},
+		{"--straight", false, false, ""},
+		{"q5", false, false, ""},
+		{"", false, false, ""},
+	} {
+		on, isFlag, err := tpchJoinAggArg(c.arg)
+		switch {
+		case on != c.on || isFlag != c.isFlag:
+			t.Errorf("%q: on %v, flag %v, want %v, %v", c.arg, on, isFlag, c.on, c.isFlag)
+		case c.wantInError == "" && err != nil:
+			t.Errorf("%q: error %v", c.arg, err)
+		case c.wantInError != "" && (err == nil || !strings.Contains(err.Error(), c.wantInError)):
+			t.Errorf("%q: error %v, want one with %q", c.arg, err, c.wantInError)
+		}
+	}
+
+	if tpchJoinAggValue(true) != "ON" || tpchJoinAggValue(false) != "OFF" {
+		t.Error("the variable is set to ON or OFF")
+	}
+	on := tpchJoinAggNote(map[string]string{tpchJoinAggVar: "ON"})
+	off := tpchJoinAggNote(map[string]string{tpchJoinAggVar: "OFF"})
+	none := tpchJoinAggNote(nil)
+	if !strings.Contains(on, tpchJoinAggVar+" = ON") || strings.Contains(on, tpchJoinAggFlag) {
+		t.Errorf("note of a run with the pushdown: %s", on)
+	}
+	// the default says how to get the other
+	if !strings.Contains(off, tpchJoinAggVar+" = OFF") || !strings.Contains(off, tpchJoinAggFlag) {
+		t.Errorf("note of a run without the pushdown: %s", off)
+	}
+	if !strings.Contains(none, "has no "+tpchJoinAggVar) || strings.Contains(none, " = O") {
+		t.Errorf("note of a run on a server without the variable: %s", none)
 	}
 }
 
@@ -576,6 +648,13 @@ func TestTPCHCommandArguments(t *testing.T) {
 		{[]string{"check", "q5", "--straight"}, "usage: .bench_tpch check"},
 		{[]string{"explain", "q5", "rewritten", "--straight"}, "forces the join order on the MySQL server"},
 		{[]string{"explain", "q5", "rewritten", "mysql", "--straight"}, "MySQL not connected"},
+		{[]string{"verify", "q5", "--join-pushdown-aggregate"}, "not connected"},
+		{[]string{"verify", "q5", "--join-pushdown-aggregate=maybe"}, "invalid argument: --join-pushdown-aggregate=maybe"},
+		{[]string{"check", "q5", "--join-pushdown-aggregate"}, "usage: .bench_tpch check"},
+		{[]string{"explain", "q5", "rewritten", "--join-pushdown-aggregate"}, "sets a variable of the MySQL server"},
+		{[]string{"explain", "q5", "rewritten", "mysql", "--join-pushdown-aggregate"}, "MySQL not connected"},
+		{[]string{"explain", "q5", "--join-pushdown-aggregate=maybe"}, "invalid argument: --join-pushdown-aggregate=maybe"},
+		{[]string{"all", "q5", "--join-pushdown-aggregate=maybe"}, "invalid argument: --join-pushdown-aggregate=maybe"},
 		{[]string{"verify", "q23"}, "no such TPC-H query: q23"},
 		{[]string{"verify", "official"}, "usage: .bench_tpch verify"},
 		{[]string{"check", "q4", "18"}, "not connected"},

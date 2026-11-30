@@ -4326,6 +4326,9 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     --show prints the SQL of each statement that check, verify or a run executes
     --straight makes the MySQL server join in the order of the statement (SELECT STRAIGHT_JOIN),
                as RonSQL does: with verify, a run, or explain <qN> [form] mysql
+    --join-pushdown-aggregate runs the MySQL sessions with ndb_join_pushdown_aggregate = ON
+               (the data nodes aggregate a pushed join); without it they run with OFF,
+               whatever the server is configured with
 
   Query inspection (same named queries as the analytics benchmarks):
     .list_query_ronsql / .list_query_sql List query names with short descriptions
@@ -4476,6 +4479,7 @@ Common parameters:
      .bench_tpch rewritten q4 q18 1 3  Phase 2 for Q4 and Q18 only
      .bench_tpch all q5 1 3 --show   Both forms of Q5, printing the SQL of each
      .bench_tpch all q5 1 3 --straight  ... with MySQL joining in the statement's order
+     .bench_tpch all q5 1 3 --join-pushdown-aggregate  ... with MySQL aggregating in the data nodes
      .bench_tpch all 1 3 ronsql      Both phases on RonSQL only
      .bench_tpch official 1 1        Official formulations on MySQL
      .bench_tpch q5 4 10             Every form of Q5, 4 threads x 10

@@ -370,6 +370,10 @@ of each statement; without it only the query and form are named.
 `--straight` on `verify`, a run or `explain <qN> [form] mysql` makes the MySQL
 server join in the order of the statement (`SELECT STRAIGHT_JOIN` in every
 SELECT), as RonSQL does, instead of the order its optimizer picks.
+The MySQL sessions of `.bench_tpch` run with `ndb_join_pushdown_aggregate = OFF`:
+the MySQL server aggregates the rows of a pushed join itself, as it always
+has, whatever the server is configured with. `--join-pushdown-aggregate` (same
+commands as `--straight`) runs them with `ON`, so that the data nodes aggregate.
 
 The RonSQL benchmarks include Feature-Store-style queries (`fs_*`: CTE feature
 groups over one table or a simple join, joined to an entity table via scans and

@@ -223,6 +223,7 @@ func (s *Shell) explainSQLQuery(q *RonSQLBenchQuery) error {
 		Password: s.mysqlPass,
 		TLS:      s.config.TLS,
 		Database: q.Database,
+		Session:  q.MySQLSession,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to connect to MySQL: %w", err)

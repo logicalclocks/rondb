@@ -196,6 +196,80 @@ func tpchStraightJoin(sql string) string {
 	})
 }
 
+// tpchJoinAggVar is the MySQL session variable that lets the data nodes
+// aggregate the rows of a pushed join, instead of sending them to the MySQL
+// server to aggregate.  .bench_tpch sets it on every MySQL connection it
+// opens: OFF, the MySQL server as it has always run a join, unless
+// tpchJoinAggFlag asks for ON.  So the run does not depend on what the
+// server is configured with (the server's own default is OFF, the my.cnf
+// of the ronsqlcrunch MTR suite sets ON).
+const tpchJoinAggVar = "ndb_join_pushdown_aggregate"
+
+// tpchJoinAggFlag is the argument that turns tpchJoinAggVar on.
+const tpchJoinAggFlag = "--join-pushdown-aggregate"
+
+// tpchJoinAggArg reads tpchJoinAggFlag: alone or with =on it asks for ON,
+// with =off for the default.  The variable's own spelling is taken too
+// (--ndb_join_pushdown_aggregate).  isFlag is false for an argument that is
+// something else.
+func tpchJoinAggArg(arg string) (on, isFlag bool, err error) {
+	name, value, hasValue := strings.Cut(strings.ToLower(arg), "=")
+	name = strings.ReplaceAll(name, "_", "-")
+	if name != tpchJoinAggFlag && name != "--ndb-join-pushdown-aggregate" {
+		return false, false, nil
+	}
+	if !hasValue {
+		return true, true, nil
+	}
+	switch value {
+	case "on", "1", "true":
+		return true, true, nil
+	case "off", "0", "false":
+		return false, true, nil
+	}
+	return false, true, fmt.Errorf("invalid argument: %s (%s, %s=on or %s=off)",
+		arg, tpchJoinAggFlag, tpchJoinAggFlag, tpchJoinAggFlag)
+}
+
+// tpchJoinAggValue is the value the variable gets.
+func tpchJoinAggValue(on bool) string {
+	if on {
+		return "ON"
+	}
+	return "OFF"
+}
+
+// tpchMySQLSession returns the system variables .bench_tpch sets on its
+// MySQL connections: tpchJoinAggVar, ON or OFF.  A MySQL server without the
+// variable cannot aggregate a pushed join in the data nodes: it gets no
+// setting, and asking it for ON is an error.
+func (s *Shell) tpchMySQLSession(joinAgg bool) (map[string]string, error) {
+	_, rows, _, err := s.mysqlClient.Query("SHOW VARIABLES LIKE '" + tpchJoinAggVar + "'")
+	if err != nil {
+		return nil, fmt.Errorf("reading %s of the MySQL server: %w", tpchJoinAggVar, err)
+	}
+	if len(rows) == 0 {
+		if joinAgg {
+			return nil, fmt.Errorf("the MySQL server has no %s: it cannot aggregate a pushed join in the data nodes",
+				tpchJoinAggVar)
+		}
+		return nil, nil
+	}
+	return map[string]string{tpchJoinAggVar: tpchJoinAggValue(joinAgg)}, nil
+}
+
+// tpchJoinAggNote says in one line what the MySQL side runs with.
+func tpchJoinAggNote(session map[string]string) string {
+	switch session[tpchJoinAggVar] {
+	case "ON":
+		return fmt.Sprintf("MySQL: %s = ON, the data nodes aggregate the rows of a pushed join", tpchJoinAggVar)
+	case "OFF":
+		return fmt.Sprintf("MySQL: %s = OFF, the MySQL server aggregates the rows of a pushed join (%s turns it on)",
+			tpchJoinAggVar, tpchJoinAggFlag)
+	}
+	return fmt.Sprintf("MySQL: the server has no %s, it aggregates the rows of a pushed join itself", tpchJoinAggVar)
+}
+
 // tpchPrintSQL prints the statement of a form under a heading.
 func tpchPrintSQL(q *tpchQuery, f tpchForm) {
 	fmt.Println()
@@ -292,9 +366,10 @@ func tpchBenchCompletions() []readline.PrefixCompleterInterface {
 	for i := range tpchQueries {
 		queries = append(queries, readline.PcItem(tpchQueries[i].label()))
 	}
-	// what check, verify and the runs take: queries and the flag
+	// what check, verify and the runs take: queries and the flags
 	run := append([]readline.PrefixCompleterInterface{
-		readline.PcItem(tpchShowFlag), readline.PcItem(tpchStraightFlag)}, queries...)
+		readline.PcItem(tpchShowFlag), readline.PcItem(tpchStraightFlag),
+		readline.PcItem(tpchJoinAggFlag)}, queries...)
 	items := []readline.PrefixCompleterInterface{
 		readline.PcItem("list"),
 		readline.PcItem("missing"),
@@ -332,6 +407,9 @@ func tpchUsage() string {
   --show: with check, verify or a run, print the SQL of each statement.
   --straight: with verify, a run or explain ... mysql, the MySQL server joins in the order
               of the statement (SELECT STRAIGHT_JOIN in every SELECT), as RonSQL does.
+  --join-pushdown-aggregate: with verify, a run or explain ... mysql, the MySQL sessions run
+              with ndb_join_pushdown_aggregate = ON (the data nodes aggregate a pushed join).
+              Without it they run with OFF, whatever the server is configured with.
   engine: both (default) | ronsql | mysql.  T threads x N requests, default 1 x 3.`
 }
 
@@ -569,10 +647,17 @@ func (s *Shell) explainTPCH(args []string) error {
 	}
 	formGiven := false
 	onMySQL := false
-	straight := false
+	straight, joinAgg := false, false
 	for _, a := range args[1:] {
 		if tpchIsStraightFlag(a) {
 			straight = true
+			continue
+		}
+		if on, isFlag, err := tpchJoinAggArg(a); isFlag {
+			if err != nil {
+				return err
+			}
+			joinAgg = on
 			continue
 		}
 		switch strings.ToLower(a) {
@@ -583,7 +668,8 @@ func (s *Shell) explainTPCH(args []string) error {
 		default:
 			f, ok := parseTPCHForm(a)
 			if !ok {
-				return fmt.Errorf("unknown argument: %s (a form, ronsql | mysql, or %s)", a, tpchStraightFlag)
+				return fmt.Errorf("unknown argument: %s (a form, ronsql | mysql, %s or %s)",
+					a, tpchStraightFlag, tpchJoinAggFlag)
 			}
 			form, formGiven = f, true
 		}
@@ -594,6 +680,10 @@ func (s *Shell) explainTPCH(args []string) error {
 	if straight && !onMySQL {
 		return fmt.Errorf("%s forces the join order on the MySQL server: .bench_tpch explain %s %s mysql %s",
 			tpchStraightFlag, q.label(), form, tpchStraightFlag)
+	}
+	if joinAgg && !onMySQL {
+		return fmt.Errorf("%s sets a variable of the MySQL server: .bench_tpch explain %s %s mysql %s",
+			tpchJoinAggFlag, q.label(), form, tpchJoinAggFlag)
 	}
 	if q.sqlOf(form) == "" {
 		if formGiven {
@@ -607,9 +697,17 @@ func (s *Shell) explainTPCH(args []string) error {
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot explain on the MySQL server.")
 		}
+		session, err := s.tpchMySQLSession(joinAgg)
+		if err != nil {
+			return err
+		}
+		entry.MySQLSession = session
 		if straight {
 			entry.SQL = tpchStraightJoin(entry.SQL)
 			entry.Description += ", join order forced with STRAIGHT_JOIN"
+		}
+		if value := session[tpchJoinAggVar]; value != "" {
+			entry.Description += fmt.Sprintf(", %s = %s", tpchJoinAggVar, value)
 		}
 		return s.explainSQLQuery(entry)
 	}
@@ -815,12 +913,17 @@ func (s *Shell) tpchRDRS() *exec.RDRS {
 		tpchDatabase, APIVersion, "SELECT COUNT(*) FROM region;", ronsqlBenchTimeout())
 }
 
-func (s *Shell) tpchMySQL() (*exec.MySQL, error) {
+// tpchMySQL connects to the MySQL server for verify; session is the system
+// variables the connection sets (tpchMySQLSession).
+func (s *Shell) tpchMySQL(session map[string]string) (*exec.MySQL, error) {
 	host := s.config.MySQLHost
 	if host == "" {
 		host = s.config.Host
 	}
-	return exec.NewMySQL(host, s.config.MySQLPort, s.mysqlUser, s.mysqlPass, s.config.TLS, tpchDatabase)
+	return exec.OpenMySQL(context.Background(), exec.MySQLConfig{
+		Host: host, Port: s.config.MySQLPort, User: s.mysqlUser, Password: s.mysqlPass,
+		TLS: s.config.TLS, Database: tpchDatabase, Session: session,
+	})
 }
 
 // tpchRonSQLForms lists the forms of a query that run on RonSQL.
@@ -1157,7 +1260,7 @@ func tpchCompare(ref, got *exec.Result, ordered bool) (equal bool, verdict strin
 func (s *Shell) tpchVerify(args []string) error {
 	sel := tpchSelection{}
 	forms := map[tpchForm]bool{}
-	show, straight := false, false
+	show, straight, joinAgg := false, false, false
 	for _, a := range args {
 		if strings.EqualFold(a, "all") {
 			continue
@@ -1170,6 +1273,13 @@ func (s *Shell) tpchVerify(args []string) error {
 			straight = true
 			continue
 		}
+		if on, isFlag, err := tpchJoinAggArg(a); isFlag {
+			if err != nil {
+				return err
+			}
+			joinAgg = on
+			continue
+		}
 		if f, ok := parseTPCHForm(a); ok && f != tpchFormOfficial {
 			forms[f] = true
 			continue
@@ -1179,8 +1289,8 @@ func (s *Shell) tpchVerify(args []string) error {
 			return err
 		}
 		if !isQuery {
-			return fmt.Errorf("usage: .bench_tpch verify [qN ...] [original | rewritten] [%s] [%s]",
-				tpchShowFlag, tpchStraightFlag)
+			return fmt.Errorf("usage: .bench_tpch verify [qN ...] [original | rewritten] [%s] [%s] [%s]",
+				tpchShowFlag, tpchStraightFlag, tpchJoinAggFlag)
 		}
 	}
 	// wanted names the forms asked for, in a message about a query that
@@ -1199,7 +1309,11 @@ func (s *Shell) tpchVerify(args []string) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Verification compares RonSQL with the MySQL server.")
 	}
-	my, err := s.tpchMySQL()
+	session, err := s.tpchMySQLSession(joinAgg)
+	if err != nil {
+		return err
+	}
+	my, err := s.tpchMySQL(session)
 	if err != nil {
 		return fmt.Errorf("mysql: %w", err)
 	}
@@ -1214,6 +1328,7 @@ func (s *Shell) tpchVerify(args []string) error {
 	if straight {
 		fmt.Println(ui.Info("The MySQL server runs every SELECT as SELECT STRAIGHT_JOIN: the join order of the statement"))
 	}
+	fmt.Println(ui.Info(tpchJoinAggNote(session)))
 	fmt.Println()
 	s.tpchPreflight()
 	matched, failed := 0, 0
@@ -1294,10 +1409,14 @@ type tpchRunOpts struct {
 	// straight makes the MySQL server join in the order of the statement
 	// (tpchStraightJoin).
 	straight bool
+	// joinAgg asks for tpchJoinAggVar = ON on the MySQL side; mysqlSession
+	// is what its connections set for that (tpchMySQLSession).
+	joinAgg      bool
+	mysqlSession map[string]string
 }
 
 // parseTPCHRunArgs reads "[qN ...] [T] [N] [ronsql|mysql|both] [--show]
-// [--straight]".
+// [--straight] [--join-pushdown-aggregate]".
 // The queries, the engine and the flags may stand anywhere; of the numbers
 // the first is the threads.  A query takes its q here: a bare number is a
 // count.  engineGiven says that the arguments name an engine.
@@ -1308,6 +1427,13 @@ func parseTPCHRunArgs(args []string) (o tpchRunOpts, engineGiven bool, err error
 	for _, a := range args {
 		if tpchIsStraightFlag(a) {
 			o.straight = true
+			continue
+		}
+		if on, isFlag, err := tpchJoinAggArg(a); isFlag {
+			if err != nil {
+				return o, engineGiven, err
+			}
+			o.joinAgg = on
 			continue
 		}
 		switch strings.ToLower(a) {
@@ -1334,8 +1460,8 @@ func parseTPCHRunArgs(args []string) (o tpchRunOpts, engineGiven bool, err error
 		n, err := strconv.Atoi(a)
 		if err != nil || n <= 0 {
 			return o, engineGiven, fmt.Errorf(
-				"invalid argument: %s (a query qN, threads, requests, ronsql | mysql | both, %s or %s)",
-				a, tpchShowFlag, tpchStraightFlag)
+				"invalid argument: %s (a query qN, threads, requests, ronsql | mysql | both, %s, %s or %s)",
+				a, tpchShowFlag, tpchStraightFlag, tpchJoinAggFlag)
 		}
 		switch numbers {
 		case 0:
@@ -1381,6 +1507,14 @@ func (s *Shell) parseTPCHRunOpts(args []string, mysqlOnly bool) (tpchRunOpts, er
 	if o.straight && !o.mysql {
 		return o, fmt.Errorf("%s forces the join order on the MySQL server, which this run does not use", tpchStraightFlag)
 	}
+	if o.joinAgg && !o.mysql {
+		return o, fmt.Errorf("%s sets a variable of the MySQL server, which this run does not use", tpchJoinAggFlag)
+	}
+	if o.mysql {
+		if o.mysqlSession, err = s.tpchMySQLSession(o.joinAgg); err != nil {
+			return o, err
+		}
+	}
 	return o, nil
 }
 
@@ -1409,13 +1543,16 @@ func (s *Shell) tpchRunForm(q *tpchQuery, f tpchForm, o tpchRunOpts) tpchResult 
 		}
 	}
 	if o.mysql {
+		onMySQL := *entry
+		onMySQL.MySQLSession = o.mysqlSession
 		if o.straight {
-			forced := *entry
-			forced.SQL = tpchStraightJoin(entry.SQL)
-			forced.Description += ", join order forced with STRAIGHT_JOIN"
-			entry = &forced
+			onMySQL.SQL = tpchStraightJoin(entry.SQL)
+			onMySQL.Description += ", join order forced with STRAIGHT_JOIN"
 		}
-		res.mysql, res.mysqlErr = s.benchSQLQuery(entry, o.threads, o.requests)
+		if o.joinAgg {
+			onMySQL.Description += fmt.Sprintf(", %s = ON", tpchJoinAggVar)
+		}
+		res.mysql, res.mysqlErr = s.benchSQLQuery(&onMySQL, o.threads, o.requests)
 		if res.mysqlErr != nil {
 			fmt.Println(ui.Error(fmt.Sprintf("MySQL %s failed: %v", entry.Name, res.mysqlErr)))
 		}
@@ -1450,6 +1587,9 @@ func tpchPrintSummary(title string, results []tpchResult, o tpchRunOpts) {
 		title, o.threads, o.requests)))
 	if o.straight && o.mysql {
 		fmt.Println(ui.Info("MySQL ran every SELECT as SELECT STRAIGHT_JOIN: the join order of the statement, as on RonSQL"))
+	}
+	if o.mysql {
+		fmt.Println(ui.Info(tpchJoinAggNote(o.mysqlSession)))
 	}
 	fmt.Println()
 	fmt.Printf("  %-5s %-10s %12s %12s %12s %12s  %-11s %s\n",
