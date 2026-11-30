@@ -711,8 +711,8 @@ Optional, performance only:
   approved 2026-11-28 with decisions D1-D4. F0 is committed
   (`a30d4c37cfe`) and its N1 is fixed (`415e660f4b5`, §3.9). F1 (DBSPJ,
   a constant base key covers the z fragments of the base hash) is
-  committed (plan §9) but not built or tested yet; next: the F1
-  regression runs, then F2-F7.
+  committed and tested (plan §9, `testSpjMalformed` P-62 for its
+  refusals); next: F2-F7.
 - **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
   of the main query's table that commits between DBTC's and DBSPJ's
   reads of its partition count makes the shares overlap or leave gaps;

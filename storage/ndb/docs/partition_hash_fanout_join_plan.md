@@ -3,7 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-(§9) and not tested yet.
+and tested (§9); F2 is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -375,7 +375,7 @@ them, so each change shows in the result diff.
 
 ## 9. Progress
 
-- **F1 (2026-11-28, rebased and committed 2026-11-30, not tested yet):** `SF_PRUNE_INTERVAL` (`QueryTree.hpp`)
+- **F1 (2026-11-28, rebased, committed and tested 2026-11-30):** `SF_PRUNE_INTERVAL` (`QueryTree.hpp`)
   and `T_PRUNE_INTERVAL` (`Dbspj.hpp`). `parseScanFrag` sets the bit for
   a constant base key on a fanout table, rejects the flag without
   `SF_PRUNE_PATTERN` or on a table without fanout (Tier B,
