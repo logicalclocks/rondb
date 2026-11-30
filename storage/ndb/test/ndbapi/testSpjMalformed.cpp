@@ -118,8 +118,9 @@
  * constant base key on a table with partition hash fanout): the flag
  * without a prune pattern or on a table without fanout, which DBSPJ
  * must refuse with 20002 (parseScanFrag), and prune keys that are not
- * the base-key columns of the table, which it must refuse before it
- * reads them (computeBasePartitionHash).
+ * the base-key columns of the table, constant or built from each parent
+ * row (phase F2), which it must refuse before it reads them
+ * (computeBasePartitionHash).
  * Q-1 .. Q-5 send DBTC requests that carry the mark of a rate queue
  * re-send (passQueue), which only DBTC itself may set (RONDB-1124).
  * S-1 and S-2 send join aggregation signals that only data nodes send
@@ -3595,12 +3596,17 @@ class SpjMalformedChecker {
    *       key with a word more (20007)
    *   c5  a key longer than MAX_KEY_SIZE_IN_WORDS, the stack copy it is
    *       read into (20002)
-   * The keys are checked when the child is prepared
-   * (execDIH_SCAN_TAB_CONF), before any row is read.  Each refused
+   *   d   phase F2: a prune pattern that builds the base key of each
+   *       parent row from its linked columns, with one column of the two
+   *       of p62_fixed's base key (20007, at the first parent row)
+   * The constant keys are checked when the child is prepared
+   * (execDIH_SCAN_TAB_CONF), before any row is read; the pattern of d is
+   * checked for each parent row (scanFrag_parent_row).  Each refused
    * request has a control that differs from it only in the flag or in
    * the key, which must get SCAN_TABCONF: without them a request refused
    * for another reason, or a check that refuses every key, would pass.
-   * The controls of c scan the interval of a correct base key.  The
+   * The controls of c scan the interval of a correct base key, the
+   * control of d the interval of each parent row's base key.  The
    * controls run first. */
 
   /* An ordered index that a P-62 child scan reads */
@@ -3620,7 +3626,10 @@ class SpjMalformedChecker {
    * is INT UNSIGNED, bound EQ to KOL2, as NdbQueryBuilder serializes a
    * scanIndex child (appendBoundPattern, appendPrunePattern).  With
    * SF_PRUNE_PATTERN in pruneBits, the prune pattern is pruneKey as one
-   * P_DATA: a constant prune key. */
+   * P_DATA: a constant prune key.  With SF_PRUNE_LINKED as well, the
+   * root also projects KOL3 (its linked columns are 0 KOL2 and 1 KOL3),
+   * and the prune pattern is a P_COL of each linked column in pruneKey:
+   * a prune key built from each parent row. */
   void makeScanChildScan(SpjReq &r, const ScanIndex &index, Uint32 pruneBits,
                          const std::vector<Uint32> &pruneKey) {
     makeWellFormedScanLookup(r);
@@ -3628,6 +3637,18 @@ class SpjMalformedChecker {
     r.tree.resize(m_childNodeTreeOffset);
     r.params.resize(QueryNodeParameters::getLength(
         ((const QueryNodeParameters *)&r.params[0])->len));
+    const bool linkedPrune =
+        (pruneBits & QN_ScanFragNode::SF_PRUNE_LINKED) != 0;
+    if (linkedPrune) {
+      /* Node 0's linked list {cnt=2, item0=attr 1 (KOL2)}, then item1 =
+       * attr 2 (KOL3) in the next word (unpackList) */
+      const Uint32 listAt = 1 + QN_ScanFragNode::NodeSize;
+      r.tree[listAt] = 2u | (1u << 16);
+      r.tree.push_back(2u);
+      QueryNode::setOpLen(((QueryNode *)&r.tree[1])->len,
+                          QueryNode::QN_SCAN_FRAG,
+                          QN_ScanFragNode::NodeSize + 2);
+    }
 
     std::vector<Uint32> &t = r.tree;
     const size_t at = t.size();
@@ -3645,7 +3666,13 @@ class SpjMalformedChecker {
     t.push_back(QueryPattern::data(1));
     t.push_back(Uint32(NdbIndexScanOperation::BoundEQ));
     t.push_back(QueryPattern::attrInfo(0));
-    if (pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) {
+    if ((pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) && linkedPrune) {
+      /* Prune pattern, 0 params: a P_COL of each linked column */
+      t.push_back(Uint32(pruneKey.size()));
+      for (const Uint32 col : pruneKey) {
+        t.push_back(QueryPattern::col(col));
+      }
+    } else if (pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) {
       /* Prune pattern, 0 params: the key as one P_DATA */
       t.push_back(Uint32(1 + pruneKey.size()));
       t.push_back(QueryPattern::data(Uint32(pruneKey.size())));
@@ -3686,12 +3713,15 @@ class SpjMalformedChecker {
              const ScanIndex &varIndex) {
     const Uint32 pattern = QN_ScanFragNode::SF_PRUNE_PATTERN;
     const Uint32 interval = QN_ScanFragNode::SF_PRUNE_INTERVAL;
+    const Uint32 linked = QN_ScanFragNode::SF_PRUNE_LINKED;
     const Uint32 invalidRequest = Uint32(DbspjErr::InvalidRequest);
     const Uint32 invalidPattern = Uint32(DbspjErr::InvalidPattern);
     const std::vector<Uint32> noKey;
     const std::vector<Uint32> t1Key = {1u};          /* KOL1 = 1 */
     const std::vector<Uint32> fixedKey = {1u, 2u};   /* A = 1, B = 2 */
     const std::vector<Uint32> varKey = {0x63626103u}; /* [3]'abc' */
+    /* Linked columns of the parent row: A = KOL2, B = KOL3 */
+    const std::vector<Uint32> parentKey = {0u, 1u};
     struct Case {
       const char *id;
       ScanIndex index;
@@ -3699,7 +3729,7 @@ class SpjMalformedChecker {
       std::vector<Uint32> key;
       Uint32 error; /* the SCAN_TABREF error, 0 for a control */
     };
-    const Case controls[4] = {
+    const Case controls[] = {
         {"CONTROL (P-62a child scan of p62_fixed without a prune key)",
          fixedIndex, 0, noKey, 0},
         {"CONTROL (P-62b child scan of T1 with the prune key KOL1 = 1)",
@@ -3709,8 +3739,11 @@ class SpjMalformedChecker {
          fixedIndex, pattern | interval, fixedKey, 0},
         {("CONTROL (P-62c child scan of p62_var over the interval of S = "
           "'abc')"),
-         varIndex, pattern | interval, varKey, 0}};
-    const Case cases[7] = {
+         varIndex, pattern | interval, varKey, 0},
+        {("CONTROL (P-62d child scan of p62_fixed over the interval of each "
+          "parent row's A = KOL2, B = KOL3)"),
+         fixedIndex, pattern | linked | interval, parentKey, 0}};
+    const Case cases[] = {
         {"P-62a SF_PRUNE_INTERVAL without SF_PRUNE_PATTERN", fixedIndex,
          interval, noKey, invalidRequest},
         {"P-62b SF_PRUNE_INTERVAL on T1, a table without fanout", t1Primary,
@@ -3726,7 +3759,10 @@ class SpjMalformedChecker {
          pattern | interval, {0x63626103u, 0u}, invalidPattern},
         {"P-62c5 base key longer than MAX_KEY_SIZE_IN_WORDS", fixedIndex,
          pattern | interval,
-         std::vector<Uint32>(MAX_KEY_SIZE_IN_WORDS + 1, 1u), invalidRequest}};
+         std::vector<Uint32>(MAX_KEY_SIZE_IN_WORDS + 1, 1u), invalidRequest},
+        {("P-62d prune pattern of p62_fixed with one base-key column of "
+          "two"),
+         fixedIndex, pattern | linked | interval, {0u}, invalidPattern}};
 
     for (const Case &c : controls) {
       SpjReq r;
@@ -3742,12 +3778,12 @@ class SpjMalformedChecker {
       }
     }
 
-    Reply reps[7];
-    for (int i = 0; i < 7; i++) {
+    std::vector<Reply> reps;
+    for (const Case &c : cases) {
       SpjReq r;
-      makeScanChildScan(r, cases[i].index, cases[i].pruneBits, cases[i].key);
-      reps[i] = sendScanTabReq(r);
-      printReply(cases[i].id, reps[i]);
+      makeScanChildScan(r, c.index, c.pruneBits, c.key);
+      reps.push_back(sendScanTabReq(r));
+      printReply(c.id, reps.back());
     }
 
     /* Give a crash time to surface, then check status. */
@@ -3757,17 +3793,17 @@ class SpjMalformedChecker {
       return failNodeDown("P-62");
     }
     int result = NDBT_OK;
-    for (int i = 0; i < 7; i++) {
-      if (reps[i].gsn != GSN_SCAN_TABREF ||
-          reps[i].errorCode != cases[i].error) {
-        g_err << cases[i].id << ": FAIL -- expected SCAN_TABREF "
-              << cases[i].error << ", got " << gsnName(reps[i].gsn) << " "
-              << reps[i].errorCode << ": the request was not refused"
-              << endl;
+    Uint32 i = 0;
+    for (const Case &c : cases) {
+      const Reply &rep = reps[i++];
+      if (rep.gsn != GSN_SCAN_TABREF || rep.errorCode != c.error) {
+        g_err << c.id << ": FAIL -- expected SCAN_TABREF " << c.error
+              << ", got " << gsnName(rep.gsn) << " " << rep.errorCode
+              << ": the request was not refused" << endl;
         result = NDBT_FAILED;
       } else {
-        g_info << cases[i].id << ": PASS (all data nodes started; "
-               << "SCAN_TABREF " << reps[i].errorCode << ")" << endl;
+        g_info << c.id << ": PASS (all data nodes started; "
+               << "SCAN_TABREF " << rep.errorCode << ")" << endl;
       }
     }
     return result;

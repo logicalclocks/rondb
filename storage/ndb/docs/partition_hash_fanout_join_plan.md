@@ -414,4 +414,7 @@ them, so each change shows in the result diff.
   `scanFrag_cleanup` release per handle when `T_PRUNE_PATTERN` is set
   (§8.1). `estmMaxKeys` multiplies by the fanout for a pattern
   interval. No API sends the flag before F3, so for today's clients F2
-  only moves the append into the helper.
+  only moves the append into the helper. P-62d in `testSpjMalformed`
+  sends a prune pattern built from two parent columns with the flag
+  (a control that must be accepted) and one with a column missing
+  (20007 at the first parent row).

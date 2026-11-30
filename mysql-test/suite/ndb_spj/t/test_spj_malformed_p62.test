@@ -12,8 +12,12 @@
 # (c3) (c4) a base key of p62_var whose length byte runs past it, or
 # with a word more: computeBasePartitionHash, 20007. (c5) a key longer
 # than MAX_KEY_SIZE_IN_WORDS, the stack copy it is read into: 20002.
+# (d) phase F2: a prune pattern that builds the base key of each parent
+# row from T1's KOL2 and KOL3, with KOL2 only: 20007 at the first parent
+# row (scanFrag_parent_row).
 # Each has a control that must get SCAN_TABCONF; those of (c) scan the
-# interval of a correct base key. Every data node must still be started.
+# interval of a correct base key, that of (d) the interval of each
+# parent row's (KOL2, KOL3). Every data node must still be started.
 # Tables are created through MySQL, never through the NDB API: this test
 # creates p62_fixed and p62_var, and testSpjMalformed only looks them up
 # in the NDB database test. The names are lowercase, so that they are the
