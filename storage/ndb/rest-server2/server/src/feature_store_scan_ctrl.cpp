@@ -32,6 +32,7 @@
 #include "json_parser.hpp"
 #include "metadata.hpp"
 #include "metrics.hpp"
+#include "parallel_for.hpp"
 #include "rate_limit.hpp"
 #include "rdrs_dal.h"
 #include "scan_metrics.hpp"
@@ -758,46 +759,60 @@ static RS_Status assembleScanBatch(
       return status;
     }
   }
-  for (size_t i = 0; i < numEntries; i++) {
-    RootRow &rootRow = rootRows[beginIndex + i];
-    std::tuple<
-      std::vector<std::vector<char>>,
-      fsds::FeatureStatus,
-      std::vector<fsds::DetailedStatus>,
-      std::shared_ptr<RestErrorCode>
-    > result = GetFeatureValues(grouped[i], rootRow.entries, md,
-                                includeDetailedStatus, use_compressed);
-    RowResult row;
-    row.features = std::move(std::get<0>(result));
-    row.status = std::get<1>(result);
-    row.detailedStatus = std::move(std::get<2>(result));
-    if (row.features.size() != static_cast<size_t>(md.numOfFeatures)) {
-      row.features.resize(md.numOfFeatures);
-    }
-    for (std::pair<int, std::vector<char>> &value : rootRow.values) {
-      if (value.first >= 0 &&
-          static_cast<size_t>(value.first) < row.features.size()) {
-        row.features[value.first] = std::move(value.second);
+  /* Each row writes only its own slots, so the rows are decoded on the
+   * request thread and the rdrs_parallel helpers together. */
+  std::vector<RowResult> chunkRows(numEntries);
+  std::vector<char> compressed(numEntries, 1);
+  auto decodeRows = [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++) {
+      RootRow &rootRow = rootRows[beginIndex + i];
+      bool rowCompressed = true;
+      std::tuple<
+        std::vector<std::vector<char>>,
+        fsds::FeatureStatus,
+        std::vector<fsds::DetailedStatus>,
+        std::shared_ptr<RestErrorCode>
+      > result = GetFeatureValues(grouped[i], rootRow.entries, md,
+                                  includeDetailedStatus, rowCompressed);
+      compressed[i] = rowCompressed;
+      RowResult &row = chunkRows[i];
+      row.features = std::move(std::get<0>(result));
+      row.status = std::get<1>(result);
+      row.detailedStatus = std::move(std::get<2>(result));
+      if (row.features.size() != static_cast<size_t>(md.numOfFeatures)) {
+        row.features.resize(md.numOfFeatures);
       }
-    }
-    if (rootRow.decodeError) {
-      row.status = fsds::FeatureStatus::Error;
-    }
-    if (includeDetailedStatus) {
-      size_t pos = 0;
-      for (int k = 0; k < md.rootFgIndex; k++) {
-        if (!md.featureGroupFeatures[k].isSpine()) {
-          pos++;
+      for (std::pair<int, std::vector<char>> &value : rootRow.values) {
+        if (value.first >= 0 &&
+            static_cast<size_t>(value.first) < row.features.size()) {
+          row.features[value.first] = std::move(value.second);
         }
       }
-      fsds::DetailedStatus rootStatus{};
-      rootStatus.featureGroupId =
-        md.featureGroupFeatures[md.rootFgIndex].featureGroupId;
-      rootStatus.httpStatus = static_cast<Int32>(drogon::k200OK);
-      pos = std::min(pos, row.detailedStatus.size());
-      row.detailedStatus.insert(row.detailedStatus.begin() + pos, rootStatus);
+      if (rootRow.decodeError) {
+        row.status = fsds::FeatureStatus::Error;
+      }
+      if (includeDetailedStatus) {
+        size_t pos = 0;
+        for (int k = 0; k < md.rootFgIndex; k++) {
+          if (!md.featureGroupFeatures[k].isSpine()) {
+            pos++;
+          }
+        }
+        fsds::DetailedStatus rootStatus{};
+        rootStatus.featureGroupId =
+          md.featureGroupFeatures[md.rootFgIndex].featureGroupId;
+        rootStatus.httpStatus = static_cast<Int32>(drogon::k200OK);
+        pos = std::min(pos, row.detailedStatus.size());
+        row.detailedStatus.insert(row.detailedStatus.begin() + pos,
+                                  rootStatus);
+      }
     }
-    out.push_back(std::move(row));
+  };
+  rdrs_parallel::parallel_for(numEntries, kFeatureDecodeGrain, decodeRows,
+                              FeatureDecodeHelpers(numEntries, md));
+  for (size_t i = 0; i < numEntries; i++) {
+    if (!compressed[i]) use_compressed = false;
+    out.push_back(std::move(chunkRows[i]));
   }
   return RS_OK;
 }
@@ -848,7 +863,12 @@ static RS_Status assemblePkBatch(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  for (size_t i = 0; i < numEntries && out.size() < limit; i++) {
+  /* Rows whose root row is absent produce no output row; the limit counts
+   * output rows. Pick them first, then decode them on the request thread
+   * and the rdrs_parallel helpers together. */
+  std::vector<size_t> picked;
+  for (size_t i = 0; i < numEntries && out.size() + picked.size() < limit;
+       i++) {
     bool rootAbsent = true;
     for (const PKReadResponseWithCodeJSON &response : grouped[i]) {
       if (response.getBody().getOperationIdString() == rootFgKey) {
@@ -857,19 +877,34 @@ static RS_Status assemblePkBatch(
         break;
       }
     }
-    if (rootAbsent) {
-      continue;
+    if (!rootAbsent) {
+      picked.push_back(i);
     }
-    std::tuple<std::vector<std::vector<char>>, fsds::FeatureStatus,
-               std::vector<fsds::DetailedStatus>,
-               std::shared_ptr<RestErrorCode>>
-      result = GetFeatureValues(grouped[i], branches[beginIndex + i].entries,
-                                md, includeDetailedStatus, use_compressed);
-    RowResult row;
-    row.features = std::move(std::get<0>(result));
-    row.status = std::get<1>(result);
-    row.detailedStatus = std::move(std::get<2>(result));
-    out.push_back(std::move(row));
+  }
+  std::vector<RowResult> chunkRows(picked.size());
+  std::vector<char> compressed(picked.size(), 1);
+  auto decodeRows = [&](size_t begin, size_t end) {
+    for (size_t p = begin; p < end; p++) {
+      const size_t i = picked[p];
+      bool rowCompressed = true;
+      std::tuple<std::vector<std::vector<char>>, fsds::FeatureStatus,
+                 std::vector<fsds::DetailedStatus>,
+                 std::shared_ptr<RestErrorCode>>
+        result = GetFeatureValues(grouped[i],
+                                  branches[beginIndex + i].entries, md,
+                                  includeDetailedStatus, rowCompressed);
+      compressed[p] = rowCompressed;
+      RowResult &row = chunkRows[p];
+      row.features = std::move(std::get<0>(result));
+      row.status = std::get<1>(result);
+      row.detailedStatus = std::move(std::get<2>(result));
+    }
+  };
+  rdrs_parallel::parallel_for(picked.size(), kFeatureDecodeGrain, decodeRows,
+                              FeatureDecodeHelpers(picked.size(), md));
+  for (size_t p = 0; p < picked.size(); p++) {
+    if (!compressed[p]) use_compressed = false;
+    out.push_back(std::move(chunkRows[p]));
   }
   return RS_OK;
 }

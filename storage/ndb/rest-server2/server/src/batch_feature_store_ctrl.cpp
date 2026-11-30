@@ -59,17 +59,6 @@ extern EventLogger *g_eventLogger;
 #define DEB_BFS_CTRL(...) do { } while (0)
 #endif
 
-/* Below this many entries a batch is decoded on the request thread: waking
- * helpers costs more than it saves. */
-static constexpr std::size_t kParallelMinEntries = 4;
-/* At most one decode helper per this many entries (16 rows of 512-element
- * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
- * when it has enough work to pay for the wakeup. */
-static constexpr std::size_t kRowsPerHelper = 16;
-
-/* Entries per chunk of decoding work handed to the helpers. */
-static constexpr std::size_t kDecodeGrain = 8;
-
 namespace {
 
 /*
@@ -103,17 +92,9 @@ class EntryDecoder : public RS_BatchProgress {
         m_detailedStatus(detailedStatus),
         m_includeDetailedStatus(includeDetailedStatus),
         m_features(entries.size()), m_compressed(entries.size(), 1) {
-    /* At most one helper per kRowsPerHelper entries, so a medium batch
-     * leaves helpers to other requests. A feature view without complex
-     * features has too little work per entry to gain, and would only take
-     * CPU from other requests under load: it is decoded on the request
+    /* A feature view without complex features is decoded on the request
      * thread, between the polls of NDB. */
-    if (entries.size() >= kParallelMinEntries &&
-        !featureView.complexFeatures.empty()) {
-      m_maxHelpers = std::min<std::size_t>(
-          rdrs_parallel::helpers(),
-          std::max<std::size_t>(1, entries.size() / kRowsPerHelper));
-    }
+    m_maxHelpers = FeatureDecodeHelpers(entries.size(), featureView);
   }
 
   ~EntryDecoder() override { waitAllNoThrow(); }
@@ -148,7 +129,7 @@ class EntryDecoder : public RS_BatchProgress {
      * not unwind through it. finish() rethrows it, after pk_batch_read
      * returned, where decoding used to throw. */
     try {
-      m_tasks.push_back(rdrs_parallel::submit(end - first, kDecodeGrain,
+      m_tasks.push_back(rdrs_parallel::submit(end - first, kFeatureDecodeGrain,
                                               decodeRange, m_maxHelpers));
     } catch (...) {
       if (m_exception == nullptr) m_exception = std::current_exception();

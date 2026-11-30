@@ -33,6 +33,7 @@
 #include "metadata.hpp"
 #include "error_strings.h"
 #include "metrics.hpp"
+#include "parallel_for.hpp"
 
 #include <cstddef>
 #include <cstring>
@@ -45,6 +46,7 @@
 #include <unordered_map>
 #include <vector>
 #include <EventLogger.hpp>
+#include <algorithm>
 #include <ArenaMalloc.hpp>
 #include <util/require.h>
 
@@ -275,6 +277,29 @@ std::shared_ptr<RestErrorCode>
     }
   }
   return fsError;
+}
+
+/* Below this many entries feature values are decoded on the request
+ * thread: waking helpers costs more than it saves. */
+static constexpr std::size_t kParallelMinEntries = 4;
+/* At most one decode helper per this many entries (16 rows of 512-element
+ * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
+ * when it has enough work to pay for the wakeup. */
+static constexpr std::size_t kRowsPerHelper = 16;
+
+std::size_t FeatureDecodeHelpers(
+  std::size_t entries,
+  const metadata::FeatureViewMetadata &featureView) {
+  /* At most one helper per kRowsPerHelper entries, so a medium batch
+   * leaves helpers to other requests. A feature view without complex
+   * features has too little work per entry to gain, and would only take
+   * CPU from other requests under load. */
+  if (entries < kParallelMinEntries || featureView.complexFeatures.empty()) {
+    return 0;
+  }
+  return std::min<std::size_t>(
+    rdrs_parallel::helpers(),
+    std::max<std::size_t>(1, entries / kRowsPerHelper));
 }
 
 std::tuple<std::vector<std::vector<char>>,

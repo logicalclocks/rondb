@@ -94,6 +94,17 @@ GetFeatureValues(
   bool includeDetailedStatus,
   bool & use_compressed);
 
+/* Entries per chunk when the feature values of many entries are decoded
+ * on the rdrs_parallel helpers. */
+constexpr std::size_t kFeatureDecodeGrain = 8;
+
+/* How many rdrs_parallel helpers may decode (GetFeatureValues) the feature
+ * values of `entries` entries of `featureView` at once; 0 = decode them on
+ * the request thread. */
+std::size_t FeatureDecodeHelpers(
+  std::size_t entries,
+  const metadata::FeatureViewMetadata &featureView);
+
 std::vector<PKReadParams>
 GetBatchPkReadParams(
   const metadata::FeatureViewMetadata &metadata,
