@@ -25,7 +25,9 @@
 # each DBSPJ worker, given by the worker's fragments of the main query's
 # table (Dbspj::cteRootShareHolds).  fj-9 has 8 fragments of fj_ev under
 # 8 to 32 of fj_ent; fj-11 and fj-12 have more and fewer in every suite;
-# fj-13 has a main scan that the NDB API would prune to one fragment.
+# fj-11b gives each worker 4 fragments of fj_ent (FRAGS_PER_WORKER = 4;
+# fj_ent has 4 on each data node in every suite); fj-13 has a main scan
+# that the NDB API would prune to one fragment.
 #
 # Case map (fj-N):
 #   1  aggregate, INNER child scan by the base key into fj_ev
@@ -40,6 +42,8 @@
 #   9  fj_ev in a CTE body, the CTE joined by the base key
 #  10  fj_ev in a CTE body with base-key equality
 #  11  fj-9 over fj_evk48: the CTE body's table has more fragments
+# 11b  fj-11 with FRAGS_PER_WORKER = 4: a worker's share is given by a
+#      list of 4 fragments of fj_ent (MultiFrag SCAN_FRAGREQ)
 #  12  fj-9 over fj_evk4: the CTE body's table has fewer fragments
 #  13  CTE over fj_ent, main scan of fj_evk with a partition key equality
 
@@ -314,6 +318,27 @@ SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
 FROM fj_ent AS e
 JOIN c ON c.k = e.fe_id
 GROUP BY e.fe_seg|
+
+--echo
+--echo === fj-11b: fj-11 with 4 fragments of the main table per worker ===
+# One DBSPJ worker per data node scans its 4 fragments of fj_ent, so the
+# worker's share of fj_evk48 is the fragments whose number modulo the
+# fragment count of fj_ent is one of those 4.  The values are fj-11's.
+# The prefix goes to RDRS only, so the ronsql_cli arm is off.
+--let $suppress_ronsql_cli=yes
+--let $RONSQL_PREFIX=FRAGS_PER_WORKER = 4
+let $QUERY=
+WITH c AS (
+  SELECT v.fv_ent AS k, SUM(v.fv_val) AS s, COUNT(*) AS rows_n
+  FROM fj_evk48 AS v
+  GROUP BY v.fv_ent
+)
+SELECT e.fe_seg, SUM(c.s) AS total, SUM(c.rows_n) AS cnt
+FROM fj_ent AS e
+JOIN c ON c.k = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $suppress_ronsql_cli=
 
 --echo
 --echo === fj-12: CTE body table with fewer fragments than the main table ===
