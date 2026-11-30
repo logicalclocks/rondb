@@ -431,11 +431,6 @@ Int32 AggInterpreter::ProcessRec(Dbtup* block_tup,
         Uint32 saved_instr_count = req_struct->no_exec_instructions;
         req_struct->no_exec_instructions = 0;
 
-        /* Local tmp buffer — unused by the accepted agg-interp opcodes
-         * (handleBranchAttrOp reads via readAttributes into tmpArea),
-         * but sized for safety in case handlers use it. */
-        Uint32 local_tmpArea[16];
-
         /* Output slot 0 must be written by this embedded program, not
          * by an earlier one on the same row. */
         req_struct->m_interpreter_output_defined &= ~1U;
@@ -451,7 +446,6 @@ Int32 AggInterpreter::ProcessRec(Dbtup* block_tup,
         int rc = block_tup->interpreterAggEmbedded(
             req_struct->signal, req_struct,
             &m_prog[exec_pos], emb_len,   /* main program = embedded portion */
-            local_tmpArea, 16,
             m_registers, m_loaded_regs);
 
         req_struct->no_exec_instructions = saved_instr_count;

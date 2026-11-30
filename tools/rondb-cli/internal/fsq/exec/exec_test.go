@@ -252,6 +252,14 @@ func TestMySQLConnectionSettings(t *testing.T) {
 			t.Fatal("legacy connection defaults changed")
 		}
 	}
+
+	// Further session variables go into the DSN beside the fixed ones.
+	cfg.Session = map[string]string{"ndb_join_pushdown_aggregate": "OFF"}
+	params, err := url.ParseQuery(strings.SplitN(mysqlDSN(cfg), "?", 2)[1])
+	if err != nil || params.Get("ndb_join_pushdown_aggregate") != "OFF" ||
+		params.Get("time_zone") != "'+00:00'" || params.Get("charset") != "utf8mb4" {
+		t.Fatalf("session variables of the configuration lost: %v (%v)", params, err)
+	}
 }
 
 func TestOpenMySQLAlreadyCancelled(t *testing.T) {
