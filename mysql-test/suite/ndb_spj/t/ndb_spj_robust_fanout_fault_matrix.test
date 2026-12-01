@@ -41,7 +41,9 @@
 #
 # Then the shapes are run with LIMIT 1, so mysqld closes the scan after
 # the first row while child fragments of intervals still have rows to
-# send, with the same checks.  At the end DUMP 2650 / 2560 / 2361-2364
+# send, with the same checks.  Shape 4 has no LIMIT 1 form: mysqld does
+# not push it with LIMIT 1 (its EXPLAIN is printed), and shape 3 closes
+# a constant interval already.  At the end DUMP 2650 / 2560 / 2361-2364
 # (mem_leak_dumps.inc) check that nothing was leaked by any of the runs.
 #
 --source include/have_ndb.inc
@@ -108,7 +110,7 @@ INSERT INTO spj_shapes (s, q, lim) VALUES
   (3, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = 7 AND y.t = x.c',
       'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = 7 AND y.t = x.c LIMIT 1'),
   (4, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(o.k * 100000 + x.c * 1000 + y.v) AS chk FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c',
-      'SELECT STRAIGHT_JOIN o.k, y.id FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c LIMIT 1'),
+      ''),
   (5, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 10000 + y.v * 100 + z.c) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b JOIN fl AS z ON z.a = y.v',
       'SELECT STRAIGHT_JOIN x.a, y.id, z.c FROM fp AS x JOIN fe AS y ON y.e = x.b JOIN fl AS z ON z.a = y.v LIMIT 1');
 --enable_query_log
@@ -338,48 +340,54 @@ SELECT shape FROM spj_fired WHERE code = 17542 ORDER BY shape;
 while (`SELECT $spj_s < $spj_nshapes`)
 {
   --let $spj_q = `SELECT lim FROM spj_shapes WHERE s = $spj_s`
-  --let $spj_pq0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
-  --disable_query_log
-  --disable_result_log
-  --eval $spj_q
-  --enable_result_log
-  --let $spj_pq1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
-  if (`SELECT $spj_pq1 <= $spj_pq0`)
+  if (`SELECT '$spj_q' <> ''`)
   {
-    --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: not executed as a pushed join')
-  }
+    --let $spj_pq0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+    --disable_query_log
+    --disable_result_log
+    --eval $spj_q
+    --enable_result_log
+    --let $spj_pq1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+    if (`SELECT $spj_pq1 <= $spj_pq0`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: not executed as a pushed join')
+    }
 
-  --let $spj_i = 0
-  --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
-  while (`SELECT $spj_now > $spj_dih_base AND $spj_i <= 25`)
-  {
-    --sleep 0.2
-    --inc $spj_i
+    --let $spj_i = 0
     --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
-  }
-  if (`SELECT $spj_now > $spj_dih_base`)
-  {
-    --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: DIH scans leaked: $spj_dih_base -> $spj_now registered')
-    --let $spj_dih_base = $spj_now
-  }
+    while (`SELECT $spj_now > $spj_dih_base AND $spj_i <= 25`)
+    {
+      --sleep 0.2
+      --inc $spj_i
+      --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+    }
+    if (`SELECT $spj_now > $spj_dih_base`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: DIH scans leaked: $spj_dih_base -> $spj_now registered')
+      --let $spj_dih_base = $spj_now
+    }
 
-  --let $spj_i = 0
-  --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
-  while (`SELECT $spj_now > $spj_frag_base AND $spj_i <= 75`)
-  {
-    --sleep 0.2
-    --inc $spj_i
+    --let $spj_i = 0
     --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+    while (`SELECT $spj_now > $spj_frag_base AND $spj_i <= 75`)
+    {
+      --sleep 0.2
+      --inc $spj_i
+      --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+    }
+    if (`SELECT $spj_now > $spj_frag_base`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: fragment scans left open: $spj_frag_base -> $spj_now')
+      --let $spj_frag_base = $spj_now
+    }
+    --enable_query_log
   }
-  if (`SELECT $spj_now > $spj_frag_base`)
-  {
-    --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: fragment scans left open: $spj_frag_base -> $spj_now')
-    --let $spj_frag_base = $spj_now
-  }
-  --enable_query_log
   --inc $spj_s
 }
---echo Every shape was closed after its first row
+--echo Every shape with a LIMIT 1 form was closed after its first row
+--echo # Shape 4 with LIMIT 1
+--replace_column 10 # 11 #
+EXPLAIN SELECT STRAIGHT_JOIN o.k, y.id FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c LIMIT 1;
 
 --let $spj_nfail = `SELECT COUNT(*) FROM spj_fail`
 if ($spj_nfail)
