@@ -1,0 +1,84 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== pl-1: fanout child, not pruned today ===
+== Query ==
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chf AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chf AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp|
+p_grp	cnt	matched	total
+0	16	15	474
+1	17	15	465
+2	17	15	456
+
+=== pl-2 (probe N1): child pruned by a prune pattern, NULL keys ===
+== Query ==
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp|
+p_grp	cnt	matched	total
+0	16	15	474
+1	17	15	465
+2	17	15	456
+
+=== pl-3 (probe N1): the same through mysqld's pushed aggregation ===
+SET ndb_join_pushdown_aggregate = ON;
+SET ndb_join_pushdown_aggregate_outer_join = ON;
+EXPLAIN SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	p	#	ALL	NULL	#	#	#	#	#	Parent of 2 pushed join@1; Using pushed join aggregation; Using temporary
+1	SIMPLE	c	#	ref	PRIMARY	#	#	#	#	#	Child of 'p' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select `test`.`p`.`p_grp` AS `p_grp`,count(0) AS `cnt`,count(`test`.`c`.`c_seq`) AS `matched` from `test`.`pl_par` `p` left join `test`.`pl_chk` `c` on((`test`.`c`.`c_key` = `test`.`p`.`p_ref`)) where true group by `test`.`p`.`p_grp`
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+p_grp	cnt	matched
+0	16	15
+1	17	15
+2	17	15
+SET ndb_join_pushdown_aggregate = OFF;
+SET ndb_join_pushdown_aggregate_outer_join = OFF;
+without aggregation pushdown: COUNT(*) 50, COUNT(c.c_seq) 45
+with aggregation pushdown: the same counts
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_cte_dd_pruned_left_null_jit_fallback_delta;
+ronsql_cte_dd_pruned_left_null_jit_fallback_delta
+0
