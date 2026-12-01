@@ -1,0 +1,175 @@
+set @save_ndb_join_pushdown = @@session.ndb_join_pushdown;
+set @save_ndb_join_pushdown_aggregate = @@session.ndb_join_pushdown_aggregate;
+set ndb_join_pushdown = on;
+set ndb_join_pushdown_aggregate = off;
+-- All data nodes run the old version
+CREATE TABLE nums (n INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+INSERT INTO nums
+WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 24)
+SELECT n FROM s;
+CREATE TABLE ent (
+entity_id INT NOT NULL,
+region CHAR(2) NOT NULL,
+PRIMARY KEY (entity_id)
+) ENGINE=NDB
+PARTITION BY KEY () PARTITIONS 1;
+CREATE TABLE ev (
+entity_id INT NOT NULL,
+ts INT NOT NULL,
+id INT NOT NULL,
+seg INT NOT NULL,
+val INT NOT NULL,
+PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE segs (
+seg_id INT NOT NULL,
+name CHAR(8) NOT NULL,
+PRIMARY KEY (seg_id)
+) ENGINE=NDB;
+INSERT INTO ent
+SELECT n, IF(n = 7, 'EU', 'AS') FROM nums WHERE n BETWEEN 1 AND 20;
+INSERT INTO ev
+SELECT e.n, t.n, e.n * 1000 + t.n, t.n % 5, (e.n * 7 + t.n) % 50
+FROM nums e, nums t
+WHERE e.n BETWEEN 1 AND 20;
+INSERT INTO segs SELECT n, CONCAT('seg', n) FROM nums WHERE n < 5;
+SELECT COUNT(*) FROM ev;
+COUNT(*)
+500
+-- Data nodes that prune a child scan to a fanout interval
+SELECT node_id,
+IF(maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 1))),
+'yes', 'no') AS spj_fanout_prune
+FROM (SELECT node_id,
+SUBSTRING_INDEX(v, '.', 1) + 0 AS maj,
+SUBSTRING_INDEX(SUBSTRING_INDEX(v, '.', 2), '.', -1) + 0 AS mnr,
+SUBSTRING_INDEX(v, '.', -1) + 0 AS bld
+FROM (SELECT DISTINCT node_id,
+SUBSTRING_INDEX(node_version, '-', -1) AS v
+FROM ndbinfo.processes WHERE node_type = 'NDB') AS p) AS q
+ORDER BY node_id;
+node_id	spj_fanout_prune
+1	no
+2	no
+-- Child scan of ev by the base key, one parent row (entity 7)
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ev.ts < 5;
+entity_id	ts	val
+7	0	49
+7	1	0
+7	2	1
+7	3	2
+7	4	3
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	0	0	8
+-- Pushed root scan of ev with base-key equality (the DBTC interval)
+SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+ts	id	name
+0	7000	seg0
+1	7001	seg1
+2	7002	seg2
+3	7003	seg3
+4	7004	seg4
+ndb_scan_count
+1
+ndb_pruned_scan_count
+1
+-- Rolling upgrade of node 1 to the current version
+--- Wait for node to stop
+--- Start node again
+--- Wait for node to recover
+-- Mixed version cluster
+-- Data nodes that prune a child scan to a fanout interval
+SELECT node_id,
+IF(maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 1))),
+'yes', 'no') AS spj_fanout_prune
+FROM (SELECT node_id,
+SUBSTRING_INDEX(v, '.', 1) + 0 AS maj,
+SUBSTRING_INDEX(SUBSTRING_INDEX(v, '.', 2), '.', -1) + 0 AS mnr,
+SUBSTRING_INDEX(v, '.', -1) + 0 AS bld
+FROM (SELECT DISTINCT node_id,
+SUBSTRING_INDEX(node_version, '-', -1) AS v
+FROM ndbinfo.processes WHERE node_type = 'NDB') AS p) AS q
+ORDER BY node_id;
+node_id	spj_fanout_prune
+1	yes
+2	no
+-- Child scan of ev by the base key, one parent row (entity 7)
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ev.ts < 5;
+entity_id	ts	val
+7	0	49
+7	1	0
+7	2	1
+7	3	2
+7	4	3
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	0	0	8
+-- Pushed root scan of ev with base-key equality (the DBTC interval)
+SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+ts	id	name
+0	7000	seg0
+1	7001	seg1
+2	7002	seg2
+3	7003	seg3
+4	7004	seg4
+ndb_scan_count
+1
+ndb_pruned_scan_count
+1
+-- Rolling upgrade of node 2 to the current version
+--- Wait for node to stop
+--- Start node again
+--- Wait for node to recover
+-- All data nodes upgraded
+-- Data nodes that prune a child scan to a fanout interval
+SELECT node_id,
+IF(maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 1))),
+'yes', 'no') AS spj_fanout_prune
+FROM (SELECT node_id,
+SUBSTRING_INDEX(v, '.', 1) + 0 AS maj,
+SUBSTRING_INDEX(SUBSTRING_INDEX(v, '.', 2), '.', -1) + 0 AS mnr,
+SUBSTRING_INDEX(v, '.', -1) + 0 AS bld
+FROM (SELECT DISTINCT node_id,
+SUBSTRING_INDEX(node_version, '-', -1) AS v
+FROM ndbinfo.processes WHERE node_type = 'NDB') AS p) AS q
+ORDER BY node_id;
+node_id	spj_fanout_prune
+1	yes
+2	yes
+-- Child scan of ev by the base key, one parent row (entity 7)
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ev.ts < 5;
+entity_id	ts	val
+7	0	49
+7	1	0
+7	2	1
+7	3	2
+7	4	3
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	4
+-- Pushed root scan of ev with base-key equality (the DBTC interval)
+SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7 AND ev.ts < 5;
+ts	id	name
+0	7000	seg0
+1	7001	seg1
+2	7002	seg2
+3	7003	seg3
+4	7004	seg4
+ndb_scan_count
+1
+ndb_pruned_scan_count
+1
+DROP TABLE ent, ev, segs, nums;
+set ndb_join_pushdown = @save_ndb_join_pushdown;
+set ndb_join_pushdown_aggregate = @save_ndb_join_pushdown_aggregate;

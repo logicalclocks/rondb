@@ -486,8 +486,11 @@ them, so each change shows in the result diff.
     once both are upgraded, the pushed root is pruned in every phase,
     and the results do not change. It is skipped with another
     `ndbmtd_v2` (`ndb_partition_hash_fanout_upgrade` needs one from
-    before fanout tables). It has not run yet: no such
-    `ndbmtd_v2` was at hand when the others passed (2026-12-01).
+    before fanout tables). It passed with a 26.02.15
+    `ndbmtd_v2` (2026-12-01) once a 26.10 mysqld could create its
+    events on 26.02 data nodes again (`aaeaa15a6ad`: the NDB API sent
+    the whole 4096-bit attribute mask in CREATE_EVNT_REQ, which a
+    25.10 / 26.02 DBDICT refuses beyond 16 words).
   - Multi-batch repeat with several active handles is case 5 of
     `ndb.ndb_partition_hash_fanout_spj`; `z = 1` is every table without
     fanout, unchanged.
