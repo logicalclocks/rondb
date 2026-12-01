@@ -15,6 +15,7 @@ Number of output lines, including header: 5
 
 
 
+== Explain Query ==
 == Expected result ==
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
 FROM fj_ent AS e
@@ -40,6 +41,7 @@ Number of output lines, including header: 5
 
 
 
+== Explain Query ==
 == Expected result ==
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
 FROM fj_ent AS e
@@ -144,6 +146,7 @@ Number of output lines, including header: 2
 
 
 
+== Explain Query ==
 == Expected result ==
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
 FROM fj_ev AS v
@@ -193,6 +196,7 @@ Number of output lines, including header: 5
 
 
 
+== Explain Query ==
 == Expected result ==
 SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
 SUM(v.fv_val) AS total
@@ -285,6 +289,7 @@ Number of output lines, including header: 2
 
 
 
+== Explain Query ==
 == Expected result ==
 WITH c AS (
 SELECT v.fv_ts AS t, SUM(v.fv_val) AS s
@@ -424,3 +429,75 @@ fv_ts	total
 1	8
 2	8
 3	7
+
+=== fj-14: single-table aggregate with base-key equality ===
+== Query ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+WHERE v.fv_ent = 7;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+WHERE v.fv_ent = 7|
+cnt	total
+10	85
+
+=== fj-15: D4, the base-key index over one binding more columns ===
+== Query ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ent = e.fe_id AND v.fv_ts = e.fe_seg
+WHERE v.fv_val >= 20
+GROUP BY e.fe_seg;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ent = e.fe_id AND v.fv_ts = e.fe_seg
+WHERE v.fv_val >= 20
+GROUP BY e.fe_seg|
+fe_seg	cnt	total
+0	3	102
+1	5	172
+2	3	94
+3	3	90
+
+=== fj-16: an index that does not start with the base key ===
+== Query ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ts = e.fe_seg
+WHERE e.fe_id <= 3;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ts = e.fe_seg
+WHERE e.fe_id <= 3|
+cnt	total
+75	1725
