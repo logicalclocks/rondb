@@ -360,8 +360,11 @@ std::tuple<std::vector<std::vector<char>>,
           operationId, featureName);
         if (auto it = featureView.featureIndexLookup.find(featureIndexKey);
           it != featureView.featureIndexLookup.end()) {
-          if (auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
-            decoderIt != featureView.complexFeatures.end()) {
+          auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
+          /* A NULL complex feature is null, not an Avro value: decoding the
+           * text null failed the whole entry. */
+          if (decoderIt != featureView.complexFeatures.end() &&
+              !response.getBody().isNullValue(i)) {
             std::vector<Uint8> value = response.getBody().getComplexValue(i);
             auto deserResult =
               DeserialiseComplexFeature(value, decoderIt->second);

@@ -339,6 +339,14 @@ class PKReadResponseJSON : public PKReadResponse {
     }
   }
 
+  /* A NULL column is stored as the unquoted text null (see encoding.cpp),
+   * every value of a binary or string column is quoted. */
+  bool isNullValue(Uint32 index) const {
+    return !result_view[index].quoted_flag &&
+           result_view[index].data_type == RDRS_STRING_DATATYPE &&
+           result_view[index].value_len == 4;
+  }
+
   std::vector<Uint8> getComplexValue(Uint32 index) {
     assert(result_view[index].quoted_flag);
     Uint32 len = result_view[index].value_len;
