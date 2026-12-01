@@ -6451,8 +6451,20 @@ int NdbDictInterface::createEvent(NdbEventImpl &evnt, int getFlag) {
     } else {
       req->clearReportDDL();
     }
+    /**
+     * Send the words of the mask up to the last one with a bit set:
+     * DBDICT clears the words it does not get. A 25.10 or 26.02 data
+     * node (MAX_ATTRIBUTES_IN_TABLE 512) refuses a mask of more than 16
+     * words with error 1, so the full 4096-bit mask would keep a mysqld
+     * from creating its events on a cluster that still runs them.
+     */
+    Uint32 maskWords = evnt.m_attrListBitmask.getSizeInWords();
+    while (maskWords > 1 &&
+           evnt.m_attrListBitmask.rep.data[maskWords - 1] == 0) {
+      maskWords--;
+    }
     ptr[1].p = evnt.m_attrListBitmask.rep.data;
-    ptr[1].sz = evnt.m_attrListBitmask.getSizeInWords();
+    ptr[1].sz = maskWords;
     seccnt++;
   }
 
