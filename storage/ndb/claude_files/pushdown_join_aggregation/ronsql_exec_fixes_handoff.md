@@ -147,7 +147,8 @@ New error codes and inserts added by these fixes:
   with a path that ends without output 0 runs on the interpreter;
 - a missing interpreter parameter fails with 876
   (`ZOUTSIDE_OF_PROGRAM_ERROR`, `75b7d80d4ba`), where it gave 99;
-- error insert DBTC 8321: hold the end of the next main join
+- error insert DBTC 8323 (8321 until the merge of 26.10-main, which
+  took 8321 and 8322): hold the end of the next main join
   aggregation until the API's close of it, end the scan then, and hold
   DBTC's "Confirming scan close" answer until the API's next SCAN_TABREQ
   or TCRELEASEREQ on that ApiConnectRecord (testJoinAggNdbApi Test 27);
@@ -439,7 +440,7 @@ untested paths of the fixes above (details in §4.4):
   ORDER BY paths of `e226cead16a`.
 - `78a8c325332`: testCteProtocol CK-1, a raw CTE_LOOKUP_REQ key entry
   past the key.
-- `25a0544e76b`: DBTC error insert 8321 and testJoinAggNdbApi Test 27
+- `25a0544e76b`: DBTC error insert 8321 (now 8323) and testJoinAggNdbApi Test 27
   (`2ce87f392be`). `completeJoinAggMainScan` is split out of the main
   scan's end so that the insert can hold it.
 - `3790251ea75`: DBUG keyword `ndb_query_close_nodefail_at_end` in
@@ -753,7 +754,7 @@ Optional, performance only:
   - `2ce87f392be` and the reused-connection case (c) of `81e0f764713`
     are tested now (`25a0544e76b`, `3790251ea75`): testJoinAggNdbApi
     Test 27
-    (`ndb_push_agg.testJoinAggNdbApiCrossedClose`, error insert 8321) and
+    (`ndb_push_agg.testJoinAggNdbApiCrossedClose`, error insert 8323) and
     Test 28 (`ndb_push_agg.testJoinAggNdbApiCloseNodeFail`, DBUG keyword
     `ndb_query_close_nodefail_at_end`), both debug only. Case (c) is
     reachable only through a buddy transaction from `Ndb::hupp()`: the

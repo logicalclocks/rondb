@@ -6339,11 +6339,11 @@ readAndCheckT14Groups(NdbQuery *query, const char *label)
 /* ------------------------------------------------------------------ */
 /* Test 27: an API close that crosses the end of a join aggregation    */
 /*          after a receive timeout, and the next scan with the same   */
-/*          transaction id (ERROR_INSERT 8321).  Not part of the       */
+/*          transaction id (ERROR_INSERT 8323).  Not part of the       */
 /*          default run: --only 27, from the debug-only MTR wrapper    */
 /*          testJoinAggNdbApiCrossedClose.                             */
 /*                                                                     */
-/* 8321 makes DBTC hold the end of the t14 SUM/COUNT query, with every */
+/* 8323 makes DBTC hold the end of the t14 SUM/COUNT query, with every */
 /* COMPLETE_CONF in, until the API's close of the scan arrives.  The   */
 /* API waits for the end until its receive timeout, which              */
 /* ndb_reduced_api_protocol_timeout cuts to 3 x 2 s: nextResult()      */
@@ -6386,18 +6386,18 @@ runCrossedCloseQueries(Ndb *testNdb, const NdbQueryDef *queryDef)
 {
   NdbTransaction *trans = testNdb->startTransaction();
   if (trans == nullptr) {
-    printf("FAILED (8321: startTransaction: %s)\n",
+    printf("FAILED (8323: startTransaction: %s)\n",
            testNdb->getNdbError().message);
     return -1;
   }
   NdbQuery *query = trans->createQuery(queryDef);
   if (query == nullptr) {
-    printf("FAILED (8321: createQuery: %s)\n", trans->getNdbError().message);
+    printf("FAILED (8323: createQuery: %s)\n", trans->getNdbError().message);
     trans->close();
     return -1;
   }
   if (trans->execute(NdbTransaction::NoCommit) != 0) {
-    printf("FAILED (8321: execute: %s)\n", trans->getNdbError().message);
+    printf("FAILED (8323: execute: %s)\n", trans->getNdbError().message);
     query->close();
     trans->close();
     return -1;
@@ -6420,7 +6420,7 @@ runCrossedCloseQueries(Ndb *testNdb, const NdbQueryDef *queryDef)
   query->close();
 
   if (outcome != NdbQuery::NextResult_error || queryError != 4008) {
-    printf("FAILED (8321: expected nextResult() to fail with 4008, got "
+    printf("FAILED (8323: expected nextResult() to fail with 4008, got "
            "outcome %d error %d)\n",
            static_cast<int>(outcome), queryError);
     if (buddy != nullptr) testNdb->closeTransaction(buddy);
@@ -6428,7 +6428,7 @@ runCrossedCloseQueries(Ndb *testNdb, const NdbQueryDef *queryDef)
     return -1;
   }
   if (buddy == nullptr) {
-    printf("FAILED (8321: hupp: %s)\n", testNdb->getNdbError().message);
+    printf("FAILED (8323: hupp: %s)\n", testNdb->getNdbError().message);
     trans->close();
     return -1;
   }
@@ -6437,15 +6437,15 @@ runCrossedCloseQueries(Ndb *testNdb, const NdbQueryDef *queryDef)
   int result = 0;
   NdbQuery *buddyQuery = buddy->createQuery(queryDef);
   if (buddyQuery == nullptr) {
-    printf("FAILED (8321: buddy createQuery: %s)\n",
+    printf("FAILED (8323: buddy createQuery: %s)\n",
            buddy->getNdbError().message);
     result = -1;
   } else {
     if (buddy->execute(NdbTransaction::NoCommit) != 0) {
-      printf("FAILED (8321: buddy execute: %s)\n",
+      printf("FAILED (8323: buddy execute: %s)\n",
              buddy->getNdbError().message);
       result = -1;
-    } else if (readAndCheckT14Groups(buddyQuery, "8321 buddy query") != 0) {
+    } else if (readAndCheckT14Groups(buddyQuery, "8323 buddy query") != 0) {
       result = -1;
     }
     buddyQuery->close();
@@ -6463,7 +6463,7 @@ testCrossedCloseAfterTimeout(Ndb *ndb, MYSQL *conn, NdbRestarter &restarter)
    * receive-timeout traces to stdout while the query waits. */
   static const char *const head =
       "Test 27: close crossing the end after a receive timeout "
-      "(ERROR_INSERT 8321) ... ";
+      "(ERROR_INSERT 8323) ... ";
 
 #ifdef NDEBUG
   /* ndb_reduced_api_protocol_timeout is a DBUG keyword: without it the
@@ -6499,12 +6499,12 @@ testCrossedCloseAfterTimeout(Ndb *ndb, MYSQL *conn, NdbRestarter &restarter)
       return -1;
     }
 
-    if (restarter.insertErrorInAllNodes(8321) != 0) {
-      printf("%sFAILED (insertErrorInAllNodes(8321))\n", head);
+    if (restarter.insertErrorInAllNodes(8323) != 0) {
+      printf("%sFAILED (insertErrorInAllNodes(8323))\n", head);
       queryDef->destroy();
       return -1;
     }
-    V("\n  ERROR_INSERT 8321 set (join aggregation end held until the "
+    V("\n  ERROR_INSERT 8323 set (join aggregation end held until the "
       "close)\n");
 
     /* The wait for the held end gives up after 3 x 2 s. */
@@ -6512,7 +6512,7 @@ testCrossedCloseAfterTimeout(Ndb *ndb, MYSQL *conn, NdbRestarter &restarter)
     result = runCrossedCloseQueries(&testNdb, queryDef);
     DBUG_POP();
 
-    /* DBTC cleared 8321 when it held the end; this clears it where no
+    /* DBTC cleared 8323 when it held the end; this clears it where no
      * scan used it. */
     restarter.insertErrorInAllNodes(0);
     V("  ERROR_INSERT cleared\n");
@@ -6531,7 +6531,7 @@ testCrossedCloseAfterTimeout(Ndb *ndb, MYSQL *conn, NdbRestarter &restarter)
   }
 
   V("  Re-running query to verify cluster health...\n");
-  if (runAndVerifyT14Query(ndb, conn, "post-8321") != 0) {
+  if (runAndVerifyT14Query(ndb, conn, "post-8323") != 0) {
     printf("%sFAILED (the next query failed, see the FAILED line above)\n",
            head);
     return -1;

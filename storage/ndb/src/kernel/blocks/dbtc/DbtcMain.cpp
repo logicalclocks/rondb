@@ -2533,7 +2533,7 @@ void Dbtc::execTCRELEASEREQ(Signal *signal) {
 #ifdef ERROR_INSERT
   if (unlikely(c_heldCloseConf.apiConnectPtrI == apiConnectptr.i)) {
     jam();
-    /* 8321: the answer to a crossed close goes out before this release */
+    /* 8323: the answer to a crossed close goes out before this release */
     sendHeldCloseConf(signal, apiConnectptr, signal->getSendersBlockRef());
   }
 #endif
@@ -17167,7 +17167,7 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
 #ifdef ERROR_INSERT
   if (unlikely(c_heldCloseConf.apiConnectPtrI == apiConnectptr.i)) {
     jam();
-    /* 8321: the answer to a crossed close goes out before this scan */
+    /* 8323: the answer to a crossed close goes out before this scan */
     sendHeldCloseConf(signal, apiConnectptr, sendersBlockRef);
   }
 #endif
@@ -32916,7 +32916,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
       return;
     }
 #ifdef ERROR_INSERT
-    if (ERROR_INSERTED(8321)) {
+    if (ERROR_INSERTED(8323)) {
       jam();
       /* Hold the end of this scan, with every COMPLETE_CONF in, until
        * the API's close of it arrives (crossHeldJoinAggEnd), so that the
@@ -32925,7 +32925,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
        * and only then sends the close.  One scan per insert. */
       CLEAR_ERROR_INSERT_VALUE;
       c_crossedCloseScanPtrI = scanptr.i;
-      g_eventLogger->info("DBTC %u: ERROR 8321: the end of join aggregation"
+      g_eventLogger->info("DBTC %u: ERROR 8323: the end of join aggregation"
                           " scan %u waits for the API's close",
                           instance(), scanptr.i);
       return;
@@ -32960,7 +32960,7 @@ void Dbtc::completeJoinAggMainScan(Signal *signal, ScanRecordPtr scanptr,
 
 #ifdef ERROR_INSERT
 /**
- * ERROR_INSERT 8321: the API's close of the join aggregation scan whose
+ * ERROR_INSERT 8323: the API's close of the join aggregation scan whose
  * end execJOIN_AGG_COMPLETE_CONF holds.  This is the order of events of a
  * close that crosses the end of the scan: DBTC ends the scan first, as if
  * it had ended just before the close arrived, so that the aggregate
@@ -33000,7 +33000,7 @@ bool Dbtc::crossHeldJoinAggEnd(Signal *signal, ScanRecordPtr scanptr,
   c_heldCloseConf.ndbapiConnect = apiConnectptr.p->ndbapiConnect;
   c_heldCloseConf.transid[0] = apiConnectptr.p->transid[0];
   c_heldCloseConf.transid[1] = apiConnectptr.p->transid[1];
-  g_eventLogger->info("DBTC %u: ERROR 8321: the close of scan %u crossed its"
+  g_eventLogger->info("DBTC %u: ERROR 8323: the close of scan %u crossed its"
                       " end, the answer waits for the next request on ACR"
                       " %u",
                       instance(), scanptr.i, apiConnectptr.i);
@@ -33008,7 +33008,7 @@ bool Dbtc::crossHeldJoinAggEnd(Signal *signal, ScanRecordPtr scanptr,
 }
 
 /**
- * ERROR_INSERT 8321: the API's next request on the ApiConnectRecord whose
+ * ERROR_INSERT 8323: the API's next request on the ApiConnectRecord whose
  * answer to a crossed close is held (crossHeldJoinAggEnd) has arrived.
  * Send the answer first, as DBTC sent it before it received this request.
  * The caller goes on with the request in signal, so its data words and

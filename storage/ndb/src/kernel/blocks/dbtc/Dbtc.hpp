@@ -2819,9 +2819,9 @@ class Dbtc : public SimulatedBlock {
    * aggregate SCAN_TABCONF and the pure EndOfData, release the scan. */
   void completeJoinAggMainScan(Signal *, ScanRecordPtr, ApiConnectRecordPtr);
 #ifdef ERROR_INSERT
-  /* ERROR_INSERT 8321: the API's close of a scan whose end is held. */
+  /* ERROR_INSERT 8323: the API's close of a scan whose end is held. */
   bool crossHeldJoinAggEnd(Signal *, ScanRecordPtr, ApiConnectRecordPtr);
-  /* ERROR_INSERT 8321: send the held answer to a crossed close. */
+  /* ERROR_INSERT 8323: send the held answer to a crossed close. */
   void sendHeldCloseConf(Signal *, ApiConnectRecordPtr, BlockReference);
 #endif
   void sendJoinAggReleaseReqs(Signal *, ScanRecordPtr);
@@ -3953,7 +3953,7 @@ class Dbtc : public SimulatedBlock {
   Uint32 c_lastFailedApi;
 
   /**
-   * ERROR_INSERT 8321 (testJoinAggNdbApi --only 27): an API scan close
+   * ERROR_INSERT 8323 (testJoinAggNdbApi --only 27): an API scan close
    * that crosses the end of a join aggregation.
    *
    * c_crossedCloseScanPtrI is the join aggregation scan whose end

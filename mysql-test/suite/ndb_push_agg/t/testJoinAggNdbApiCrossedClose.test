@@ -1,6 +1,6 @@
 # RONDB-1124: an API close that crosses the end of a join aggregation
 # after a receive timeout, and the next scan with the same transaction
-# id (testJoinAggNdbApi Test 27).  DBTC error insert 8321 holds the end
+# id (testJoinAggNdbApi Test 27).  DBTC error insert 8323 holds the end
 # of the query until the API's close of it arrives, then ends the scan
 # before it answers the close, and holds that answer (the second pure
 # EndOfData of "Confirming scan close") until the API's next request on
@@ -29,7 +29,7 @@
 --exec grep -E "^(Test 27|FAILED|All tests|Some tests)" $crossed_close_out
 --remove_file $crossed_close_out
 
-# DBTC clears 8321 in the TC instance that holds the end, and the
+# DBTC clears 8323 in the TC instance that holds the end, and the
 # program clears it everywhere, but not if it died: clear it here too.
 # The mgm output goes to a test-local file that is removed again, so
 # that check-testcase sees the same vardir before and after.
