@@ -347,6 +347,7 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 
 # RonSQL benchmarks (pushdown aggregation / CTE queries over TPC-H data)
 .load_tpch [SF] [T] [B]          Load TPC-H data (SF=scale factor)
+.load_tpch ... --fanout Z        ... with lineitem and partsupp as fanout tables (Z partitions per key)
 .bench_ronsql                    List available RonSQL benchmark queries
 .bench_ronsql <name> [T] [N]     Run a named query benchmark (default 1 thread x 10 requests)
 .bench_ronsql all [T] [N]        Run all RonSQL benchmark queries sequentially
@@ -391,6 +392,28 @@ spaces, which the MySQL server and RonSQL return differently. Since 2026-11-30
 `.load_tpch` partitions `lineitem` by `l_orderkey` and `partsupp` by
 `ps_partkey`, so that a join into them reads one partition per key; the
 queries run on an older load too, and `.bench_tpch` says when it finds one.
+
+`.load_tpch --fanout Z` makes `lineitem` and `partsupp` fanout tables
+instead (`PARTITION_HASH=1:1:Z`, RONDB-1074): the rows of an order, or of a
+part, are spread over `Z` partitions, and a join into the table reads those
+`Z` partitions per key. `--fanout 1`, the default, is the partitioning by the
+key column. When either table exists in another layout, `.load_tpch` drops
+it and creates it again before the load (run `.bench_tpch indexes` after
+it). The summary of a `.bench_tpch` run names the layout of the two tables,
+and its `frags` columns give the fragment scans the pushed joins started per
+request (the DBSPJ counters `LOCAL_RANGE_SCANS_SENT`,
+`REMOTE_RANGE_SCANS_SENT` and `LOCAL_TABLE_SCANS_SENT` of
+`ndbinfo.counters`, read through the MySQL connection before and after the
+timed requests; they count the whole cluster). A run on each layout compares
+the cost of the fanout with the partitioning by key:
+
+```
+.load_tpch 0.2
+.bench_tpch all 1 3
+.load_tpch 0.2 --fanout 4
+.bench_tpch indexes
+.bench_tpch all 1 3
+```
 
 `.bench_tpch` runs all 22 TPC-H queries. Each has up to three forms: the
 official one (MySQL only), the original one (the official query in RonSQL

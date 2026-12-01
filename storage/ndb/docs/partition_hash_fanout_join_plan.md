@@ -195,7 +195,7 @@ Three small additions make it visible and more likely:
 | F4 | Join-aggregation checks: pruned root with SETUP on all nodes, outer-join agg leaf bitmask over interval ranges | F3 |
 | F5 | RonSQL: EXPLAIN pruning line, base-key index preference | F3 |
 | F6 | Tests (below) | each phase adds its own |
-| F7 | Benchmark: entity star, `z` = 1/2/4/8/16, fragments scanned and latency per query | F5 |
+| F7 | Benchmark: TPC-H with `lineitem` and `partsupp` as fanout tables (`.load_tpch --fanout z`) against their partitioning by key, fragments scanned and latency per query (`.bench_tpch`) | F5 |
 
 Each phase is one commit or a few, and each needs your approval before it
 moves from its worktree into the branch.

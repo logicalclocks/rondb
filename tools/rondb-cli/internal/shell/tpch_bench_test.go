@@ -26,8 +26,10 @@
 package shell
 
 import (
+	"errors"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -426,15 +428,28 @@ func TestTPCHIndexPresent(t *testing.T) {
 }
 
 // The DDL partitions the tables of tpchPartitionKeys, and only them, by
-// their column; a table of an older load is told from a present one.
+// their column, or makes them fanout tables on it; the layout of an
+// existing table is read back from information_schema.
 func TestTPCHPartitioning(t *testing.T) {
-	for table, ddl := range tpchTableDDL {
+	primaryKey := regexp.MustCompile(`PRIMARY KEY \(([a-z_]+), ([a-z_]+)\)`)
+	for table := range tpchTableDDL {
 		column, partitioned := tpchPartitionKeys[table]
+		byKey, _ := tpchCreateTableSQL(table, 1)
+		fanout4, _ := tpchCreateTableSQL(table, 4)
 		switch {
-		case partitioned && !strings.HasSuffix(ddl, "ENGINE=NDB PARTITION BY KEY ("+column+")"):
+		case partitioned && !strings.HasSuffix(byKey, "ENGINE=NDB PARTITION BY KEY ("+column+")"):
 			t.Errorf("the DDL of %s does not partition it by %s", table, column)
-		case !partitioned && strings.Contains(ddl, "PARTITION BY"):
+		case partitioned && !strings.HasSuffix(fanout4, `ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:4"`):
+			t.Errorf("the DDL of %s with fanout 4 does not make it a fanout table: %s", table, fanout4)
+		case partitioned && strings.Contains(fanout4, "PARTITION BY"):
+			t.Errorf("the DDL of %s with fanout 4 has a PARTITION BY clause, which a fanout table cannot have", table)
+		case !partitioned && (strings.Contains(byKey, "PARTITION") || fanout4 != byKey):
 			t.Errorf("the DDL of %s partitions it, tpchPartitionKeys does not name it", table)
+		}
+		// PARTITION_HASH=1:1:Z: a base key of one column, the column,
+		// and one detail column
+		if m := primaryKey.FindStringSubmatch(fanout4); partitioned && (m == nil || m[1] != column) {
+			t.Errorf("the primary key of %s is not (%s, a second column)", table, column)
 		}
 	}
 	for table := range tpchPartitionKeys {
@@ -442,36 +457,161 @@ func TestTPCHPartitioning(t *testing.T) {
 			t.Errorf("tpchPartitionKeys names %s, which has no DDL", table)
 		}
 	}
+	if _, ok := tpchCreateTableSQL("nosuch", 1); ok {
+		t.Error("a table without DDL has a CREATE TABLE")
+	}
+	layoutText := func(layouts map[string]int) string {
+		var parts []string
+		for _, table := range []string{"lineitem", "orders", "partsupp"} {
+			if fanout, ok := layouts[table]; ok {
+				parts = append(parts, table+"="+strconv.Itoa(fanout))
+			}
+		}
+		return strings.Join(parts, ",")
+	}
 	for _, c := range []struct {
 		rows [][]interface{}
 		want string
 	}{
-		// as information_schema.PARTITIONS returns them: a row per
-		// partition, the values as bytes, the column quoted
+		// as information_schema returns them: a row per partition, the
+		// values as bytes, the column quoted
 		{[][]interface{}{
-			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`")},
-			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`")},
-			{[]byte("partsupp"), []byte("KEY"), []byte("`ps_partkey`")},
-			{[]byte("orders"), []byte("AUTO"), nil},
-		}, ""},
+			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`"), []byte("")},
+			{[]byte("lineitem"), []byte("KEY"), []byte("`l_orderkey`"), []byte("")},
+			{[]byte("partsupp"), []byte("KEY"), []byte("`ps_partkey`"), []byte("")},
+			{[]byte("orders"), []byte("AUTO"), nil, []byte("")},
+		}, "lineitem=1,partsupp=1"},
 		{[][]interface{}{
-			{"partsupp", "AUTO", nil},
-			{"lineitem", "AUTO", nil},
-			{"orders", "AUTO", nil},
-		}, "lineitem,partsupp"},
+			{"partsupp", "AUTO", nil, ""},
+			{"lineitem", "AUTO", nil, ""},
+			{"orders", "AUTO", nil, ""},
+		}, "lineitem=0,partsupp=0"},
 		{[][]interface{}{
-			{"LINEITEM", "KEY", "l_orderkey"},
-			{"partsupp", "KEY", "`ps_suppkey`"}, // by another column
-		}, "partsupp"},
-		{[][]interface{}{{"lineitem", "KEY", "`l_orderkey`,`l_linenumber`"}}, "lineitem"},
-		{[][]interface{}{{"orders", "AUTO", nil}, {"short"}}, ""}, // the tables are not there
+			{"LINEITEM", "KEY", "l_orderkey", ""},
+			{"partsupp", "KEY", "`ps_suppkey`", ""}, // by another column
+		}, "lineitem=1,partsupp=0"},
+		{[][]interface{}{{"lineitem", "KEY", "`l_orderkey`,`l_linenumber`", ""}}, "lineitem=0"},
+		// fanout tables: no PARTITION BY, the fanout in the comment
+		{[][]interface{}{
+			{"lineitem", "AUTO", nil, "NDB_TABLE=PARTITION_HASH=1:1:4"},
+			{"partsupp", "AUTO", nil, "NDB_TABLE=READ_BACKUP=1,PARTITION_HASH=1:1:16"},
+		}, "lineitem=4,partsupp=16"},
+		// PARTITION_HASH with fanout 1, or on a base key of two columns,
+		// is not a layout of .load_tpch
+		{[][]interface{}{
+			{"lineitem", "AUTO", nil, "NDB_TABLE=PARTITION_HASH=1:1:1"},
+			{"partsupp", "AUTO", nil, "NDB_TABLE=PARTITION_HASH=2:0:4"},
+		}, "lineitem=0,partsupp=0"},
+		{[][]interface{}{{"orders", "AUTO", nil, ""}, {"short", "AUTO", nil}}, ""}, // the tables are not there
 		{nil, ""},
 	} {
-		if got := strings.Join(tpchTablesNotPartitioned(c.rows), ","); got != c.want {
-			t.Errorf("tables not partitioned as .load_tpch does, of %v: %q, want %q", c.rows, got, c.want)
+		if got := layoutText(tpchLayoutsOf(c.rows)); got != c.want {
+			t.Errorf("layouts of %v: %q, want %q", c.rows, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		layouts map[string]int
+		want    string
+	}{
+		{tpchLayoutsFor(1), "lineitem partitioned by l_orderkey; partsupp partitioned by ps_partkey"},
+		{tpchLayoutsFor(4), "lineitem a fanout table on l_orderkey, 4 partitions per key (PARTITION_HASH=1:1:4); " +
+			"partsupp a fanout table on ps_partkey, 4 partitions per key (PARTITION_HASH=1:1:4)"},
+		{map[string]int{"partsupp": 0}, "partsupp partitioned by its whole primary key (an older .load_tpch)"},
+		{map[string]int{}, "the tpch tables are not loaded"},
+	} {
+		if got := tpchLayoutText(c.layouts); got != c.want {
+			t.Errorf("layout text of %v: %q, want %q", c.layouts, got, c.want)
 		}
 	}
 }
+
+// .load_tpch takes --fanout Z anywhere among its arguments.
+func TestTPCHLoadArgs(t *testing.T) {
+	for _, c := range []struct {
+		args       []string
+		positional string
+		fanout     int
+		err        bool
+	}{
+		{nil, "", 1, false},
+		{[]string{"0.2", "8", "200"}, "0.2 8 200", 1, false},
+		{[]string{"0.2", "--fanout", "4"}, "0.2", 4, false},
+		{[]string{"--fanout=8", "1", "8"}, "1 8", 8, false},
+		{[]string{"0.2", "--FANOUT", "2", "4"}, "0.2 4", 2, false},
+		{[]string{"0.2", "--fanout", "1"}, "0.2", 1, false},
+		{[]string{"0.2", "--fanout"}, "", 0, true},
+		{[]string{"0.2", "--fanout", "0"}, "", 0, true},
+		{[]string{"--fanout=x"}, "", 0, true},
+	} {
+		positional, fanout, err := tpchLoadArgs(c.args)
+		if (err != nil) != c.err {
+			t.Errorf("%v: error %v, want an error: %v", c.args, err, c.err)
+			continue
+		}
+		if c.err {
+			continue
+		}
+		if got := strings.Join(positional, " "); got != c.positional || fanout != c.fanout {
+			t.Errorf("%v: %q and fanout %d, want %q and %d", c.args, got, fanout, c.positional, c.fanout)
+		}
+	}
+}
+
+// The DBSPJ counters of a run, per request, and the fragment scans the
+// summary shows.
+func TestTPCHSPJRun(t *testing.T) {
+	// as ndbinfo returns SUM(val): a DECIMAL, in bytes
+	before := tpchSPJCounts([][]interface{}{
+		{[]byte("LOCAL_RANGE_SCANS_SENT"), []byte("100")},
+		{[]byte("REMOTE_RANGE_SCANS_SENT"), []byte("50")},
+		{[]byte("PRUNED_RANGE_SCANS_RECEIVED"), []byte("7")},
+		{[]byte("SCAN_ROWS_RETURNED"), []byte("1000")},
+		{[]byte("bad"), []byte("x")},
+		{[]byte("short")},
+	})
+	after := tpchSPJCounts([][]interface{}{
+		{"local_range_scans_sent", int64(124)},
+		{"REMOTE_RANGE_SCANS_SENT", "62"},
+		{"LOCAL_TABLE_SCANS_SENT", "4"},
+		{"PRUNED_RANGE_SCANS_RECEIVED", "7"},
+		{"SCAN_ROWS_RETURNED", "1400"},
+	})
+	var run tpchSPJRun
+	run.set(before, after, 4)
+	scans, ok := run.fragScans()
+	if !ok || scans != 10 {
+		t.Errorf("fragment scans per request: %v %v, want 10 (24 + 12 + 4 over 4 requests)", scans, ok)
+	}
+	want := "DBSPJ per request: 10.0 fragment scans started, LOCAL_RANGE_SCANS_SENT 6.0, " +
+		"LOCAL_TABLE_SCANS_SENT 1.0, REMOTE_RANGE_SCANS_SENT 3.0, SCAN_ROWS_RETURNED 100.0"
+	if got := run.text(); got != want {
+		t.Errorf("counters line:\n got %q\nwant %q", got, want)
+	}
+	var none *tpchSPJRun
+	if _, ok := none.fragScans(); ok {
+		t.Error("a run without counters has fragment scans")
+	}
+	if got := tpchFragColumn(none, &benchRunStats{Requests: 3}, nil, true); got != "-" {
+		t.Errorf("frags of a run without counters: %q, want -", got)
+	}
+	if got := tpchFragColumn(&run, &benchRunStats{Requests: 3}, nil, true); got != "10.0" {
+		t.Errorf("frags of a run: %q, want 10.0", got)
+	}
+	if got := tpchFragColumn(&run, &benchRunStats{Requests: 3}, nil, false); got != "-" {
+		t.Errorf("frags of a run that did not run: %q, want -", got)
+	}
+	failed := tpchSPJRun{err: errTestCounters}
+	if _, ok := failed.fragScans(); ok || !strings.HasPrefix(failed.text(), "DBSPJ counters not read: ") {
+		t.Errorf("a run whose counters were not read: %q", failed.text())
+	}
+	var zero tpchSPJRun
+	zero.set(before, after, 0)
+	if scans, ok := zero.fragScans(); !ok || scans != 0 {
+		t.Errorf("no requests: %v %v, want 0 true", scans, ok)
+	}
+}
+
+var errTestCounters = errors.New("ndbinfo is not there")
 
 func TestTPCHRunOpts(t *testing.T) {
 	// No connections: the default (both engines) has nothing to run on.

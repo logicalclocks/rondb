@@ -638,32 +638,40 @@ func (s *Shell) executeInternal(line string) error {
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run load_tpch (needed to create tables).")
 		}
-		// Parse scale factor, thread count, and batch size
+		// Parse scale factor, thread count, and batch size; --fanout Z
+		// may stand anywhere (tpchLoadArgs)
+		loadArgs, fanout, err := tpchLoadArgs(parts[1:])
+		if err != nil {
+			return err
+		}
 		scaleFactor := 1.0 // default: 1 dataset (fractions allowed, e.g. 0.1)
 		numThreads := 4    // default: 4 threads
 		batchSize := 100   // default: 100 rows per batch
-		if len(parts) > 1 {
-			sf, err := strconv.ParseFloat(parts[1], 64)
+		if len(loadArgs) > 0 {
+			sf, err := strconv.ParseFloat(loadArgs[0], 64)
 			if err != nil || sf <= 0 || math.IsInf(sf, 0) || math.IsNaN(sf) {
-				return fmt.Errorf("invalid scale factor: %s (use a positive number, e.g., 0.1, 1, 10)", parts[1])
+				return fmt.Errorf("invalid scale factor: %s (use a positive number, e.g., 0.1, 1, 10)", loadArgs[0])
 			}
 			scaleFactor = sf
 		}
-		if len(parts) > 2 {
-			t, err := strconv.Atoi(parts[2])
+		if len(loadArgs) > 1 {
+			t, err := strconv.Atoi(loadArgs[1])
 			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid thread count: %s (use a positive integer)", parts[2])
+				return fmt.Errorf("invalid thread count: %s (use a positive integer)", loadArgs[1])
 			}
 			numThreads = t
 		}
-		if len(parts) > 3 {
-			b, err := strconv.Atoi(parts[3])
+		if len(loadArgs) > 2 {
+			b, err := strconv.Atoi(loadArgs[2])
 			if err != nil || b <= 0 {
-				return fmt.Errorf("invalid batch size: %s (use a positive integer)", parts[3])
+				return fmt.Errorf("invalid batch size: %s (use a positive integer)", loadArgs[2])
 			}
 			batchSize = b
 		}
-		return s.runLoadTPCH(scaleFactor, numThreads, batchSize)
+		if len(loadArgs) > 3 {
+			return fmt.Errorf("too many arguments: %s (.load_tpch [SF] [T] [B] [%s Z])", loadArgs[3], tpchFanoutFlag)
+		}
+		return s.runLoadTPCH(scaleFactor, numThreads, batchSize, fanout)
 	case "drop_tpch":
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run drop_tpch.")
@@ -4270,6 +4278,8 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
 
   TPC-H data loading:
     .load_tpch [SF] [T] [B]              Load TPC-H data (SF=scale factor, fractions ok e.g. 0.1; T=threads, B=batch size)
+    .load_tpch ... --fanout Z            lineitem and partsupp as fanout tables: the rows of an order (a part) in Z
+                                         partitions (PARTITION_HASH=1:1:Z); 1 (default) = partitioned by the key
     .drop_tpch                           Drop all TPC-H tables and database
 
   Feature-store test framework (RONDB-1121, Hopsworks-shaped tables):
@@ -4483,6 +4493,20 @@ Common parameters:
      .bench_tpch all 1 3 ronsql      Both phases on RonSQL only
      .bench_tpch official 1 1        Official formulations on MySQL
      .bench_tpch q5 4 10             Every form of Q5, 4 threads x 10
+
+   Fanout tables (RONDB-1074, phase F7 of partition_hash_fanout_join_plan.md):
+   .load_tpch --fanout Z makes lineitem and partsupp fanout tables, the
+   rows of an order (a part) in Z partitions, instead of partitioning them
+   by l_orderkey (ps_partkey).  A join from orders into lineitem then
+   reads Z partitions per order.  The summary names the layout and gives
+   the fragment scans the pushed joins started per request (frags), so a
+   run on each layout compares them; .load_tpch drops and creates again
+   the two tables when their layout changes.
+     .load_tpch 0.2                  Partitioned by the key column (fanout 1)
+     .bench_tpch all 1 3
+     .load_tpch 0.2 --fanout 4       The same data, lineitem and partsupp with fanout 4
+     .bench_tpch indexes
+     .bench_tpch all 1 3
 
    RonSQL joins in the order the statement gives, so each form names its
    tables in the order that reads the fewest rows.  MySQL chooses its own

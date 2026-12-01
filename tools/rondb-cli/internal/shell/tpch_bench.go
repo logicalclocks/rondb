@@ -861,33 +861,95 @@ func (s *Shell) tpchWarnNulFilledChars() {
 	fmt.Println()
 }
 
-// tpchTablesNotPartitioned returns the tables of tpchPartitionKeys that
-// exist with another partitioning than .load_tpch gives them.  A row is
-// TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION of
-// information_schema.PARTITIONS: KEY and `l_orderkey` for lineitem as
-// .load_tpch creates it, AUTO and NULL for a table created without a
-// PARTITION BY clause.
-func tpchTablesNotPartitioned(rows [][]interface{}) []string {
-	var tables []string
-	seen := map[string]bool{}
+// tpchPartitionHashComment finds PARTITION_HASH=base:detail:fanout in a
+// table comment (NDB_TABLE=..., RONDB-1074).
+var tpchPartitionHashComment = regexp.MustCompile(`PARTITION_HASH=([0-9]+):([0-9]+):([0-9]+)`)
+
+// tpchLayoutSQL reads the partitioning of the tpch tables: a row per
+// partition of TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION and the
+// table's comment.
+const tpchLayoutSQL = "SELECT DISTINCT p.TABLE_NAME, p.PARTITION_METHOD, p.PARTITION_EXPRESSION, t.TABLE_COMMENT " +
+	"FROM information_schema.PARTITIONS AS p JOIN information_schema.TABLES AS t " +
+	"ON t.TABLE_SCHEMA = p.TABLE_SCHEMA AND t.TABLE_NAME = p.TABLE_NAME " +
+	"WHERE p.TABLE_SCHEMA = '" + tpchDatabase + "'"
+
+// tpchLayoutsOf returns the layout of each table of tpchPartitionKeys that
+// exists, as tpchLayoutDescription takes it: the fanout of a fanout table
+// with a base key of one column (PARTITION_HASH=1:d:fanout, fanout > 1),
+// 1 for a table partitioned by its column, 0 for any other layout.  rows
+// are those of tpchLayoutSQL: KEY and `l_orderkey` for lineitem when
+// .load_tpch partitions it by its column, AUTO and NULL for a table
+// created without a PARTITION BY clause, which a fanout table is.
+func tpchLayoutsOf(rows [][]interface{}) map[string]int {
+	layouts := map[string]int{}
 	for _, row := range rows {
-		if len(row) < 3 {
+		if len(row) < 4 {
 			continue
 		}
 		table := strings.ToLower(tpchCellString(row[0]))
 		column, partitioned := tpchPartitionKeys[table]
-		if !partitioned || seen[table] {
+		if !partitioned {
 			continue
 		}
-		seen[table] = true
+		if _, seen := layouts[table]; seen {
+			continue
+		}
+		if m := tpchPartitionHashComment.FindStringSubmatch(tpchCellString(row[3])); m != nil {
+			fanout, err := strconv.Atoi(m[3])
+			if m[1] == "1" && err == nil && fanout > 1 {
+				layouts[table] = fanout
+				continue
+			}
+		}
 		method := strings.ToUpper(tpchCellString(row[1]))
 		expression := strings.ToLower(strings.Trim(strings.TrimSpace(tpchCellString(row[2])), "`"))
-		if method != "KEY" || expression != column {
-			tables = append(tables, table)
+		if method == "KEY" && expression == column {
+			layouts[table] = 1
+		} else {
+			layouts[table] = 0
 		}
 	}
+	return layouts
+}
+
+// tpchLayouts reads the layout of the tables of tpchPartitionKeys that
+// exist (tpchLayoutsOf).
+func (s *Shell) tpchLayouts() (map[string]int, error) {
+	_, rows, _, err := s.mysqlClient.Query(tpchLayoutSQL)
+	if err != nil {
+		return nil, err
+	}
+	return tpchLayoutsOf(rows), nil
+}
+
+// tpchLayoutsFor is the layout a .load_tpch with this fanout gives.
+func tpchLayoutsFor(fanout int) map[string]int {
+	layouts := map[string]int{}
+	for table := range tpchPartitionKeys {
+		layouts[table] = fanout
+	}
+	return layouts
+}
+
+// tpchLayoutText describes the layout of the tables of tpchPartitionKeys,
+// for the heading of a load or of a summary, so that runs on loads of
+// other layouts are told apart.  A table missing from layouts is left out.
+func tpchLayoutText(layouts map[string]int) string {
+	tables := make([]string, 0, len(tpchPartitionKeys))
+	for table := range tpchPartitionKeys {
+		tables = append(tables, table)
+	}
 	sort.Strings(tables)
-	return tables
+	var parts []string
+	for _, table := range tables {
+		if fanout, ok := layouts[table]; ok {
+			parts = append(parts, tpchLayoutDescription(table, fanout))
+		}
+	}
+	if len(parts) == 0 {
+		return "the tpch tables are not loaded"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // tpchNotePartitioning tells when lineitem or partsupp has the partitioning
@@ -898,17 +960,20 @@ func (s *Shell) tpchNotePartitioning() {
 	if s.mysqlClient == nil {
 		return
 	}
-	_, rows, _, err := s.mysqlClient.Query(
-		"SELECT DISTINCT TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION " +
-			"FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = '" + tpchDatabase + "'")
+	layouts, err := s.tpchLayouts()
 	if err != nil {
 		return
 	}
-	tables := tpchTablesNotPartitioned(rows)
+	var tables, want []string
+	for table, fanout := range layouts {
+		if fanout == 0 {
+			tables = append(tables, table)
+		}
+	}
 	if len(tables) == 0 {
 		return
 	}
-	var want []string
+	sort.Strings(tables)
 	for _, table := range tables {
 		want = append(want, fmt.Sprintf("%s by %s", table, tpchPartitionKeys[table]))
 	}
@@ -917,9 +982,22 @@ func (s *Shell) tpchNotePartitioning() {
 			"into the table reads one partition per key. The forms run on the old tables and return the same rows, "+
 			"but the joins from orders to lineitem take longer (Q3, Q10, Q18 and Q21 took 12 to 24%% less time on "+
 			"the new layout at scale factor 0.2). "+
-			"For the new layout: .drop_tpch, then .load_tpch and .bench_tpch indexes",
+			"For the new layout: .load_tpch (it creates these tables again), then .bench_tpch indexes",
 		strings.Join(tables, ", "), strings.Join(want, " and "))))
 	fmt.Println()
+}
+
+// tpchLayoutNote is the layout line of a summary heading, empty when the
+// layout cannot be read.
+func (s *Shell) tpchLayoutNote() string {
+	if s.mysqlClient == nil {
+		return ""
+	}
+	layouts, err := s.tpchLayouts()
+	if err != nil {
+		return ""
+	}
+	return "Layout: " + tpchLayoutText(layouts)
 }
 
 // tpchPreflight warns, before a run, about what will make it fail or
@@ -1479,6 +1557,9 @@ type tpchRunOpts struct {
 	// is what its connections set for that (tpchMySQLSession).
 	joinAgg      bool
 	mysqlSession map[string]string
+	// layout is the layout line of the summary heading (tpchLayoutNote),
+	// read when the run starts.
+	layout string
 }
 
 // parseTPCHRunArgs reads "[qN ...] [T] [N] [ronsql|mysql|both] [--show]
@@ -1591,11 +1672,129 @@ type tpchResult struct {
 	form      tpchForm
 	ronsql    *benchRunStats
 	ronsqlErr error
+	ronsqlSPJ *tpchSPJRun
 	mysql     *benchRunStats
 	mysqlErr  error
+	mysqlSPJ  *tpchSPJRun
 }
 
-// tpchRunForm benchmarks one form on the selected engines.
+// tpchSPJSentCounters are the DBSPJ counters of ndbinfo.counters that
+// count the fragment scans the pushed joins start: a scan of one fragment
+// for each SCAN_FRAGREQ that DBSPJ sends to a DBLQH (scanFrag_send).  For
+// a batch of parent rows a child scan starts one on each fragment its
+// keys reach: into a table partitioned by the join key the fragment of
+// each key, into a fanout table the fanout fragments of each key, into a
+// table partitioned by its whole primary key every fragment.
+var tpchSPJSentCounters = []string{"LOCAL_RANGE_SCANS_SENT", "REMOTE_RANGE_SCANS_SENT", "LOCAL_TABLE_SCANS_SENT"}
+
+// tpchSPJCounterSQL reads the DBSPJ counters, summed over the data nodes
+// and the block instances.
+const tpchSPJCounterSQL = "SELECT counter_name, SUM(val) FROM ndbinfo.counters " +
+	"WHERE block_name = 'DBSPJ' GROUP BY counter_name"
+
+// tpchSPJRun is what the DBSPJ blocks counted during the timed requests of
+// one run, per request.  The counters are those of the whole cluster: a
+// run alone on the cluster has only its own in them.
+type tpchSPJRun struct {
+	perRequest map[string]float64
+	err        error
+}
+
+// tpchSPJCounts reads tpchSPJCounterSQL into counter name to value.
+func tpchSPJCounts(rows [][]interface{}) map[string]int64 {
+	counts := map[string]int64{}
+	for _, row := range rows {
+		if len(row) < 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(tpchCellString(row[1]), 10, 64)
+		if err != nil {
+			continue
+		}
+		counts[strings.ToUpper(tpchCellString(row[0]))] = v
+	}
+	return counts
+}
+
+// set fills the run from the counters before and after it and the requests
+// it sent.
+func (r *tpchSPJRun) set(before, after map[string]int64, requests int64) {
+	r.perRequest = map[string]float64{}
+	if requests <= 0 {
+		return
+	}
+	for name, v := range after {
+		if delta := v - before[name]; delta > 0 {
+			r.perRequest[name] = float64(delta) / float64(requests)
+		}
+	}
+}
+
+// fragScans returns the fragment scans DBSPJ started per request
+// (tpchSPJSentCounters); false when the counters were not read.
+func (r *tpchSPJRun) fragScans() (float64, bool) {
+	if r == nil || r.err != nil || r.perRequest == nil {
+		return 0, false
+	}
+	sum := 0.0
+	for _, name := range tpchSPJSentCounters {
+		sum += r.perRequest[name]
+	}
+	return sum, true
+}
+
+// text is the counters line of a run: the fragment scans started, then
+// every DBSPJ counter that moved, per request.
+func (r *tpchSPJRun) text() string {
+	if r == nil {
+		return ""
+	}
+	if r.err != nil {
+		return "DBSPJ counters not read: " + firstLine(r.err.Error())
+	}
+	scans, _ := r.fragScans()
+	names := make([]string, 0, len(r.perRequest))
+	for name := range r.perRequest {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := []string{fmt.Sprintf("%.1f fragment scans started", scans)}
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s %.1f", name, r.perRequest[name]))
+	}
+	return "DBSPJ per request: " + strings.Join(parts, ", ")
+}
+
+// tpchSPJProbe returns a TimedRunProbe that puts into run the DBSPJ
+// counters of the timed requests (ndbinfo.counters through the MySQL
+// connection).
+func (s *Shell) tpchSPJProbe(run *tpchSPJRun) func() func(int64) {
+	read := func() (map[string]int64, error) {
+		_, rows, _, err := s.mysqlClient.Query(tpchSPJCounterSQL)
+		if err != nil {
+			return nil, err
+		}
+		return tpchSPJCounts(rows), nil
+	}
+	return func() func(int64) {
+		before, err := read()
+		if err != nil {
+			run.err = err
+			return func(int64) {}
+		}
+		return func(requests int64) {
+			after, err := read()
+			if err != nil {
+				run.err = err
+				return
+			}
+			run.set(before, after, requests)
+		}
+	}
+}
+
+// tpchRunForm benchmarks one form on the selected engines.  With the
+// MySQL connection it also reads the DBSPJ counters of each run.
 func (s *Shell) tpchRunForm(q *tpchQuery, f tpchForm, o tpchRunOpts) tpchResult {
 	res := tpchResult{query: q, form: f}
 	entry := q.benchEntry(f)
@@ -1603,9 +1802,17 @@ func (s *Shell) tpchRunForm(q *tpchQuery, f tpchForm, o tpchRunOpts) tpchResult 
 		tpchPrintSQL(q, f)
 	}
 	if o.ronsql && f != tpchFormOfficial {
-		res.ronsql, res.ronsqlErr = s.benchRonSQLQuery(entry, o.threads, o.requests)
+		onRonSQL := *entry
+		if s.mysqlClient != nil {
+			res.ronsqlSPJ = &tpchSPJRun{}
+			onRonSQL.TimedRunProbe = s.tpchSPJProbe(res.ronsqlSPJ)
+		}
+		res.ronsql, res.ronsqlErr = s.benchRonSQLQuery(&onRonSQL, o.threads, o.requests)
 		if res.ronsqlErr != nil {
 			fmt.Println(ui.Error(fmt.Sprintf("RonSQL %s failed: %v", entry.Name, res.ronsqlErr)))
+		} else if res.ronsqlSPJ != nil {
+			fmt.Println(ui.Info(res.ronsqlSPJ.text()))
+			fmt.Println()
 		}
 	}
 	if o.mysql {
@@ -1618,12 +1825,30 @@ func (s *Shell) tpchRunForm(q *tpchQuery, f tpchForm, o tpchRunOpts) tpchResult 
 		if o.joinAgg {
 			onMySQL.Description += fmt.Sprintf(", %s = ON", tpchJoinAggVar)
 		}
+		res.mysqlSPJ = &tpchSPJRun{}
+		onMySQL.TimedRunProbe = s.tpchSPJProbe(res.mysqlSPJ)
 		res.mysql, res.mysqlErr = s.benchSQLQuery(&onMySQL, o.threads, o.requests)
 		if res.mysqlErr != nil {
 			fmt.Println(ui.Error(fmt.Sprintf("MySQL %s failed: %v", entry.Name, res.mysqlErr)))
+		} else {
+			fmt.Println(ui.Info(res.mysqlSPJ.text()))
+			fmt.Println()
 		}
 	}
 	return res
+}
+
+// tpchFragColumn renders the fragment scans per request of one engine's
+// run: "-" when it did not run or the counters were not read.
+func tpchFragColumn(spj *tpchSPJRun, stats *benchRunStats, err error, ran bool) string {
+	if !ran || !tpchSideOK(stats, err) {
+		return "-"
+	}
+	scans, ok := spj.fragScans()
+	if !ok {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f", scans)
 }
 
 // tpchSideColumns renders the average and p95 of one engine's run.
@@ -1657,13 +1882,21 @@ func tpchPrintSummary(title string, results []tpchResult, o tpchRunOpts) {
 	if o.mysql {
 		fmt.Println(ui.Info(tpchJoinAggNote(o.mysqlSession)))
 	}
+	if o.layout != "" {
+		fmt.Println(ui.Info(o.layout))
+	}
+	fmt.Println(ui.Info("frags: the fragment scans the pushed joins started per request " +
+		"(DBSPJ LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT + LOCAL_TABLE_SCANS_SENT in ndbinfo.counters, " +
+		"the whole cluster during the timed requests)"))
 	fmt.Println()
-	fmt.Printf("  %-5s %-10s %12s %12s %12s %12s  %-11s %s\n",
-		"query", "form", "RonSQL avg", "RonSQL p95", "MySQL avg", "MySQL p95", "rows R/M", "RonSQL vs MySQL")
+	fmt.Printf("  %-5s %-10s %12s %12s %8s %12s %12s %8s  %-11s %s\n",
+		"query", "form", "RonSQL avg", "RonSQL p95", "frags", "MySQL avg", "MySQL p95", "frags", "rows R/M", "RonSQL vs MySQL")
 	for _, r := range results {
 		ronRan := o.ronsql && r.form != tpchFormOfficial
 		ronAvg, ronP95 := tpchSideColumns(r.ronsql, r.ronsqlErr, ronRan)
 		myAvg, myP95 := tpchSideColumns(r.mysql, r.mysqlErr, o.mysql)
+		ronFrags := tpchFragColumn(r.ronsqlSPJ, r.ronsql, r.ronsqlErr, ronRan)
+		myFrags := tpchFragColumn(r.mysqlSPJ, r.mysql, r.mysqlErr, o.mysql)
 		rows, verdict := "-", ""
 		ronOK := ronRan && tpchSideOK(r.ronsql, r.ronsqlErr)
 		myOK := o.mysql && tpchSideOK(r.mysql, r.mysqlErr)
@@ -1692,8 +1925,8 @@ func tpchPrintSummary(title string, results []tpchResult, o tpchRunOpts) {
 		if o.mysql && r.mysql != nil && r.mysql.Errors > 0 {
 			verdict += fmt.Sprintf("  (%d MySQL errors)", r.mysql.Errors)
 		}
-		fmt.Printf("  %-5s %-10s %12s %12s %12s %12s  %-11s %s\n",
-			r.query.label(), r.form, ronAvg, ronP95, myAvg, myP95, rows, strings.TrimSpace(verdict))
+		fmt.Printf("  %-5s %-10s %12s %12s %8s %12s %12s %8s  %-11s %s\n",
+			r.query.label(), r.form, ronAvg, ronP95, ronFrags, myAvg, myP95, myFrags, rows, strings.TrimSpace(verdict))
 	}
 	for _, r := range results {
 		if r.ronsqlErr != nil {
@@ -1742,6 +1975,7 @@ func (s *Shell) tpchBenchPhases(phase string, o tpchRunOpts) error {
 	if o.ronsql && phase != "official" {
 		s.tpchPreflight()
 	}
+	o.layout = s.tpchLayoutNote()
 	failures := 0
 	run := func(f tpchForm, title string) {
 		results := s.tpchRunPhase(f, o)
@@ -1777,6 +2011,7 @@ func (s *Shell) tpchBenchQueries(o tpchRunOpts) error {
 	if o.ronsql {
 		s.tpchPreflight()
 	}
+	o.layout = s.tpchLayoutNote()
 	queries := o.queries.list()
 	var results []tpchResult
 	for _, q := range queries {

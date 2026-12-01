@@ -586,7 +586,7 @@ var tpchTableDDL = map[string]string{
 		ps_supplycost DECIMAL(15,2) NOT NULL,
 		ps_comment VARCHAR(199),
 		PRIMARY KEY (ps_partkey, ps_suppkey)
-	) ENGINE=NDB PARTITION BY KEY (ps_partkey)`,
+	) ENGINE=NDB`,
 
 	"orders": `CREATE TABLE IF NOT EXISTS tpch.orders (
 		o_orderkey BIGINT NOT NULL,
@@ -623,7 +623,7 @@ var tpchTableDDL = map[string]string{
 		PRIMARY KEY (l_orderkey, l_linenumber),
 		KEY idx_lineitem_suppkey (l_suppkey),
 		KEY idx_lineitem_shipdate (l_shipdate)
-	) ENGINE=NDB PARTITION BY KEY (l_orderkey)`,
+	) ENGINE=NDB`,
 }
 
 // tpchPartitionKeys names the column each table of tpchTableDDL is
@@ -633,9 +633,85 @@ var tpchTableDDL = map[string]string{
 // not all of them (NdbQueryBuilder prunes a child index scan whose bound
 // covers the partition key).  Both columns are foreign keys of TPC-H
 // clause 1.4.2.3, which clause 1.5.4 allows as a partitioning field.
+// Each is the first column of a primary key of two columns, so the table
+// can also be a fanout table on it (tpchCreateTableSQL).
 var tpchPartitionKeys = map[string]string{
 	"lineitem": "l_orderkey",
 	"partsupp": "ps_partkey",
+}
+
+// tpchCreateTableSQL returns the CREATE TABLE of a table of tpchTableDDL
+// in the layout of a load.  A table of tpchPartitionKeys is partitioned by
+// its column when fanout is 1.  When fanout is larger it is a fanout table
+// (PARTITION_HASH=1:1:fanout, RONDB-1074): the rows of one key are spread
+// over fanout partitions by the second primary key column, and a scan
+// bound on the key reads those fanout partitions (the pruning of
+// storage/ndb/docs/partition_hash_fanout_join_plan.md; this layout is its
+// benchmark, phase F7).  The table keeps the default partition count.
+// Other tables take no fanout.
+func tpchCreateTableSQL(table string, fanout int) (string, bool) {
+	ddl, ok := tpchTableDDL[table]
+	if !ok {
+		return "", false
+	}
+	column, partitioned := tpchPartitionKeys[table]
+	switch {
+	case !partitioned:
+		return ddl, true
+	case fanout > 1:
+		return ddl + fmt.Sprintf(` COMMENT="NDB_TABLE=PARTITION_HASH=1:1:%d"`, fanout), true
+	}
+	return ddl + " PARTITION BY KEY (" + column + ")", true
+}
+
+// tpchLayoutDescription says how the tables of tpchPartitionKeys are laid
+// out with a fanout: 1 is the partitioning by their column, 0 any other
+// layout (.load_tpch before 2026-11-30 partitioned them by the whole
+// primary key).
+func tpchLayoutDescription(table string, fanout int) string {
+	column := tpchPartitionKeys[table]
+	switch {
+	case fanout == 1:
+		return fmt.Sprintf("%s partitioned by %s", table, column)
+	case fanout > 1:
+		return fmt.Sprintf("%s a fanout table on %s, %d partitions per key (PARTITION_HASH=1:1:%d)",
+			table, column, fanout, fanout)
+	}
+	return fmt.Sprintf("%s partitioned by its whole primary key (an older .load_tpch)", table)
+}
+
+// tpchFanoutFlag gives the fanout of a .load_tpch: --fanout Z or
+// --fanout=Z.
+const tpchFanoutFlag = "--fanout"
+
+// tpchLoadArgs takes the --fanout flag out of the arguments of .load_tpch
+// and returns the others, the scale factor, threads and batch size, in
+// their order.  The fanout is 1 without the flag.
+func tpchLoadArgs(args []string) (positional []string, fanout int, err error) {
+	fanout = 1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var value string
+		switch {
+		case strings.EqualFold(a, tpchFanoutFlag):
+			if i+1 >= len(args) {
+				return nil, 0, fmt.Errorf("%s needs a value: the partitions per key of lineitem and partsupp (1 = partitioned by their key column)", tpchFanoutFlag)
+			}
+			i++
+			value = args[i]
+		case strings.HasPrefix(strings.ToLower(a), tpchFanoutFlag+"="):
+			value = a[len(tpchFanoutFlag)+1:]
+		default:
+			positional = append(positional, a)
+			continue
+		}
+		n, convErr := strconv.Atoi(value)
+		if convErr != nil || n < 1 {
+			return nil, 0, fmt.Errorf("invalid %s: %s (use a positive integer: the partitions per key, 1 = partitioned by the key column)", tpchFanoutFlag, value)
+		}
+		fanout = n
+	}
+	return positional, fanout, nil
 }
 
 // Row generators for each TPC-H table.  A generator returns the rows of
@@ -1006,8 +1082,51 @@ func (s *Shell) tpchCharWidths() (map[string]map[string]int, error) {
 	return widths, nil
 }
 
-// runLoadTPCH loads TPC-H data using the batchwrite endpoint
-func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int) error {
+// tpchPartitionCount returns the number of partitions of a table of the
+// tpch database (ndbinfo.table_fragments).
+func (s *Shell) tpchPartitionCount(table string) (int, error) {
+	_, rows, _, err := s.mysqlClient.Query(
+		"SELECT COUNT(DISTINCT f.partition_id) FROM ndbinfo.table_fragments AS f " +
+			"JOIN ndbinfo.dict_obj_info AS o ON o.id = f.table_id " +
+			"WHERE o.fq_name = '" + tpchDatabase + "/def/" + table + "'")
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 || len(rows[0]) == 0 {
+		return 0, fmt.Errorf("no partitions found")
+	}
+	n, err := strconv.Atoi(tpchCellString(rows[0][0]))
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("no partitions found")
+	}
+	return n, nil
+}
+
+// tpchCheckFanout refuses a fanout larger than the partition count of a
+// table created with the default partitioning (tpch.region, the first
+// table a load creates), which the fanout tables get too.  When the count
+// cannot be read it warns and lets CREATE TABLE decide.
+func (s *Shell) tpchCheckFanout(fanout int) error {
+	partitions, err := s.tpchPartitionCount("region")
+	if err != nil {
+		fmt.Println(ui.Warning(fmt.Sprintf(
+			"Could not read the partition count of tpch.region (%v): a fanout larger than it cannot work", err)))
+		return nil
+	}
+	if fanout > partitions {
+		return fmt.Errorf("%s %d is larger than the %d partitions a table of this cluster has (tpch.region): "+
+			"the rows of a key cannot spread over more partitions than there are", tpchFanoutFlag, fanout, partitions)
+	}
+	fmt.Println(ui.Info(fmt.Sprintf("   Fanout %d: the rows of a key spread over %d of the %d partitions of a table",
+		fanout, fanout, partitions)))
+	return nil
+}
+
+// runLoadTPCH loads TPC-H data using the batchwrite endpoint.  fanout is
+// the layout of lineitem and partsupp (tpchCreateTableSQL); either table
+// that exists with another layout is dropped and created again, empty,
+// before the load.
+func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, fanout int) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Cannot create TPC-H tables.")
 	}
@@ -1027,6 +1146,7 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int) 
 	fmt.Println(ui.Info(fmt.Sprintf("Loading TPC-H data with scale factor %g", scaleFactor)))
 	fmt.Println(ui.Info(fmt.Sprintf("Rows to load: about %d (an order has 1 to 7 lineitems)", totalRows)))
 	fmt.Println(ui.Info(fmt.Sprintf("Using %d threads, batch size %d", numThreads, batchSize)))
+	fmt.Println(ui.Info("Layout: " + tpchLayoutText(tpchLayoutsFor(fanout))))
 	fmt.Println()
 
 	// Create database and tables
@@ -1036,16 +1156,42 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int) 
 		return fmt.Errorf("failed to create database: %w", err)
 	}
 
+	existing, err := s.tpchLayouts()
+	if err != nil {
+		return fmt.Errorf("failed to read the layout of the tpch tables: %w", err)
+	}
+	fanoutChecked := false
+	var recreated []string
 	for _, table := range tables {
-		ddl, ok := tpchTableDDL[table.Name]
+		ddl, ok := tpchCreateTableSQL(table.Name, fanout)
 		if !ok {
 			return fmt.Errorf("no DDL for table %s", table.Name)
+		}
+		if _, keyed := tpchPartitionKeys[table.Name]; keyed {
+			if fanout > 1 && !fanoutChecked {
+				if err := s.tpchCheckFanout(fanout); err != nil {
+					return err
+				}
+				fanoutChecked = true
+			}
+			if old, exists := existing[table.Name]; exists && old != fanout {
+				fmt.Printf("   Dropping tpch.%s to change its layout (now: %s)\n", table.Name,
+					tpchLayoutDescription(table.Name, old))
+				if _, _, err := s.mysqlClient.Execute("DROP TABLE tpch." + table.Name); err != nil {
+					return fmt.Errorf("failed to drop table %s: %w", table.Name, err)
+				}
+				recreated = append(recreated, table.Name)
+			}
 		}
 		_, _, err = s.mysqlClient.Execute(ddl)
 		if err != nil {
 			return fmt.Errorf("failed to create table %s: %w", table.Name, err)
 		}
 		fmt.Printf("   Created table tpch.%s\n", table.Name)
+	}
+	if len(recreated) > 0 {
+		fmt.Println(ui.Info(fmt.Sprintf("Created again in the new layout: %s. They have the indexes of their DDL "+
+			"only: run .bench_tpch indexes after the load", strings.Join(recreated, ", "))))
 	}
 	fmt.Println()
 

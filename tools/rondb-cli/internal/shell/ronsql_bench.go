@@ -115,6 +115,20 @@ type RonSQLBenchQuery struct {
 	// MySQLSession is system variables the MySQL connections of a run or an
 	// EXPLAIN set, name to value (.bench_tpch: tpchJoinAggVar).
 	MySQLSession map[string]string
+	// TimedRunProbe, when set, is called right before the timed requests
+	// of a run start, after the warmup; the function it returns is called
+	// right after they end, with the number of requests sent (.bench_tpch:
+	// the DBSPJ counters of the timed requests, tpchSPJProbe).
+	TimedRunProbe func() func(requests int64)
+}
+
+// startTimedRunProbe calls the query's TimedRunProbe and returns the
+// function to call when the timed requests end.
+func (q *RonSQLBenchQuery) startTimedRunProbe() func(requests int64) {
+	if q.TimedRunProbe == nil {
+		return func(int64) {}
+	}
+	return q.TimedRunProbe()
 }
 
 // sqlBenchName is the query's name in the .bench_sql namespace.
@@ -1572,6 +1586,7 @@ func (s *Shell) benchRonSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*
 	for t := range phaseParts {
 		phaseParts[t] = newPhaseSamples(numOps)
 	}
+	probeDone := q.startTimedRunProbe()
 	benchStart := time.Now()
 	stopProgress := benchProgressReporter(totalOps, &doneOps, errorCollector, benchStart)
 
@@ -1607,6 +1622,7 @@ func (s *Shell) benchRonSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*
 	wg.Wait()
 	stopProgress()
 	benchDuration := time.Since(benchStart)
+	probeDone(doneOps + errorCollector.Count())
 
 	printBenchResults("RonSQL", q.Name, doneOps, benchDuration, latencyCollector, errorCollector)
 	mergePhaseSamples(phaseParts).Print(doneOps)
@@ -1731,6 +1747,7 @@ func (s *Shell) benchSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*ben
 	var wg sync.WaitGroup
 	latencyCollector := NewLatencyCollector()
 	errorCollector := NewErrorCollector()
+	probeDone := q.startTimedRunProbe()
 	benchStart := time.Now()
 	stopProgress := benchProgressReporter(totalOps, &doneOps, errorCollector, benchStart)
 
@@ -1758,6 +1775,7 @@ func (s *Shell) benchSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*ben
 	wg.Wait()
 	stopProgress()
 	benchDuration := time.Since(benchStart)
+	probeDone(doneOps + errorCollector.Count())
 
 	printBenchResults("SQL", name, doneOps, benchDuration, latencyCollector, errorCollector)
 	return newBenchRunStats(doneOps, len(warmupRows), warmupDur, latencyCollector, errorCollector), nil
