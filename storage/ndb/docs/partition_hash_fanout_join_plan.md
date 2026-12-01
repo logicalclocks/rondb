@@ -455,9 +455,11 @@ them, so each change shows in the result diff.
   mysqld, as the project rule requires.
   - `ndb_spj.ndb_spj_robust_fanout_fault_matrix`: the DBSPJ error
     inserts of `ndb_spj_robust_fault_matrix` plus 17535, 17538, 17539
-    and the new 17542 against six fanout shapes (lookup root and scan
-    root with a prune pattern, the latter with a pushed condition on a
-    parent column so the parameters are copied to each handle; the root
+    and the new 17542 against six fanout shapes (a prune pattern from
+    parent rows of one base key and of many, the latter with a pushed
+    condition on a parent column so the parameters are copied to each
+    handle; mysqld pushes no scan child under a lookup root, so every
+    shape has a scan root; the root
     interval; a constant interval; a parameter interval; a grandchild
     under an interval child), each failing with an allowed error or
     returning the reference result, with the DIH scan and fragment scan
