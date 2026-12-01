@@ -271,7 +271,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17542 (17530-17541 RonDB)
+Next DBSPJ 17543 (17530-17542 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1350,3 +1350,7 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
 17541: scanFrag_prepare: DIH_SCAN_TAB_REQ is refused as by DBDIH for a
        table not in TS_ACTIVE (senderData = 1, ErroneousTableState), no
        scan registered in DBDIH (cleared when it fires)
+17542: scanFrag_parent_row: OutOfSectionMemory in the loop over the
+       fragments of a parent row's prune interval (partition hash fanout),
+       after the range went to the first fragment of the interval
+       (cleared when it fires)

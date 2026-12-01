@@ -13872,6 +13872,20 @@ void Dbspj::scanFrag_parent_row(Signal *signal, Ptr<Request> requestPtr,
         const Uint32 firstHash = tmp.hashInfo[1];
         for (Uint32 i = 0; i < fanout; i++) {
           jam();
+          /**
+           * 17542: OutOfSectionMemory after the range went to the first
+           * fragment of the interval, so one handle holds a copy of it
+           * when the request is aborted.
+           */
+          if (i == 1 && ERROR_INSERTED(17542)) {
+            jam();
+            CLEAR_ERROR_INSERT_VALUE;
+            g_eventLogger->info(
+                "Injecting OutOfSectionMemory error at line %d file %s",
+                __LINE__, __FILE__);
+            err = DbspjErr::OutOfSectionMemory;
+            break;
+          }
           tmp.hashInfo[1] = firstHash + i;  // May wrap, fine for hashes
           err = getNodes(signal, tmp, tableId);
           if (unlikely(err != 0)) {
