@@ -3,7 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2 too (§9); F3 is next.
+and tested, F2 too; F3 is committed and not tested yet (§9).
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -418,3 +418,28 @@ them, so each change shows in the result diff.
   sends a prune pattern built from two parent columns with the flag
   (a control that must be accepted) and one with a column missing
   (20007 at the first parent row).
+- **F3 (2026-12-01, committed, not tested yet):** the NDB API side.
+  `ndbd_support_spj_fanout_prune()` (`ndb_version.h.in`, 26.10.1) gates
+  `SF_PRUNE_INTERVAL` (decision D1). Root: on a fanout table,
+  `NdbQueryIndexScanOperationDefImpl::checkPrunable` takes the base-key
+  prefix of an index whose first columns are the base-key columns (the
+  rule of `NdbIndexScanOperation::setBound` for plain scans), requires
+  equal bounds on it in every range, and returns the grouped base hash
+  of `compute_base_hash_from_key_parts` (now shared from
+  `NdbScanOperation.cpp`, with `index_has_base_partition_prefix`,
+  declared in `NdbDictionaryImpl.hpp`); all ranges must give the same
+  interval. `NdbQueryImpl` keeps it as `Prune_Interval`, which sets the
+  interval flag (`storedProcId` bit 31) with the distribution key flag
+  in SCAN_TABREQ and gives the root `fanout` workers. Only
+  `ndbd_support_partition_hash_fanout()` is needed there, since DBTC
+  maps the interval. `isPrunable` reports an interval as pruned, so
+  mysqld counts it in `Ndb_pruned_scan_count`, as for plain scans.
+  Child: `appendPrunePattern` builds the pattern from the base-key
+  columns of such an index, bound equal on them, and sets
+  `SF_PRUNE_PATTERN | SF_PRUNE_INTERVAL`; the item of each key value
+  moved to `appendPruneValue`. Both fanout bail-outs are gone. A query
+  with CTEs is still never pruned at the root (`NdbQueryImpl::
+  isPrunable`). `ndb.ndb_partition_hash_fanout_spj`: the texts of
+  cases 1 and 4 describe the pruning, and case 1b, one parent row,
+  pins 4 fragment scans on `ev` (8 without pruning); the counter lines
+  are re-recorded.

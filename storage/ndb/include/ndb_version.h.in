@@ -1450,6 +1450,34 @@ ndbd_support_joinagg_frags_per_worker(Uint32 x) {
   }
   return false;
 }
+
+/*
+ * DBSPJ prunes a scan of a table with partition hash fanout to the
+ * fanout fragments of its base key: SF_PRUNE_INTERVAL in QN_ScanFragNode
+ * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).
+ * Older data nodes with fanout tables drop the prune key of a fanout
+ * table and scan every fragment, which is correct; the API sends the flag
+ * only when every data node supports it.  First in 26.10.1.
+ */
+#define NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610 NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_spj_fanout_prune(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+
+  if (major > 26) {
+    return true;
+  }
+  if ((major == 26) && (minor > 10)) {
+    return true;
+  }
+  if ((major == 26) && (minor == 10)) {
+    return x >= NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610;
+  }
+  return false;
+}
 /*
  * With bug#39029290 heartbeats are sent twice per configured heartbeat
  * interval.

@@ -3937,9 +3937,16 @@ int NdbQueryImpl::prepareSend() {
 
     /**
      * A 'pruned scan' will only be sent to the single fragment identified
-     * by the partition key.
+     * by the partition key, or on a table with partition hash fanout to
+     * the fanout fragments of the base key's interval, which DBTC maps
+     * from the grouped base hash (one worker each).
      */
-    if (pruned) {
+    if (pruned && m_prunability == Prune_Interval) {
+      const Uint32 fanout =
+          NdbTableImpl::getImpl(rootTable).m_base_partition_fanout;
+      rootFragments = MIN(rootFragments, fanout);
+      m_fragsPerWorker = 1;
+    } else if (pruned) {
       // Scan pruned to single fragment
       rootFragments = 1;
       m_fragsPerWorker = 1;
@@ -4891,10 +4898,15 @@ int NdbQueryImpl::doSend(int nodeId, bool lastFlag) {
 
     //  m_keyInfo = (scan_flags & NdbScanOperation::SF_KeyInfo) ? 1 : 0;
 
-    // If scan is pruned, use optional 'distributionKey' to hold hashvalue
-    if (m_prunability == Prune_Yes) {
+    // If scan is pruned, use optional 'distributionKey' to hold hashvalue,
+    // for an interval the grouped base hash (storedProcId bit 31)
+    if (m_prunability == Prune_Yes || m_prunability == Prune_Interval) {
       //    printf("Build pruned SCANREQ, w/ hashValue:%d\n", hashValue);
       ScanTabReq::setDistributionKeyFlag(reqInfo, 1);
+      if (m_prunability == Prune_Interval) {
+        ScanTabReq::setDistributionKeyIntervalFlag(scanTabReq->storedProcId,
+                                                   1);
+      }
       scanTabReq->distributionKey = m_pruneHashVal;
       tSignal.setLength(ScanTabReq::StaticLength + 1);
     } else {
@@ -5406,16 +5418,26 @@ int NdbQueryImpl::isPrunable(bool &prunable) {
       prunable = false;
       return 0;
     }
+    /**
+     * DBTC reads the interval flag of SCAN_TABREQ since fanout tables
+     * exist; without it a pushed root on a fanout table scans every
+     * fragment.
+     */
+    const bool intervalAllowed = ndbd_support_partition_hash_fanout(
+        m_transaction.getNdb()->getMinDbNodeVersion());
+    bool interval = false;
     const int error = getRoot().getQueryOperationDef().checkPrunable(
-        m_keyInfo, m_shortestBound, prunable, m_pruneHashVal);
+        m_keyInfo, m_shortestBound, intervalAllowed, prunable, interval,
+        m_pruneHashVal);
     if (unlikely(error != 0)) {
       prunable = false;
       setErrorCode(error);
       return -1;
     }
-    m_prunability = prunable ? Prune_Yes : Prune_No;
+    m_prunability =
+        !prunable ? Prune_No : (interval ? Prune_Interval : Prune_Yes);
   }
-  prunable = (m_prunability == Prune_Yes);
+  prunable = (m_prunability == Prune_Yes || m_prunability == Prune_Interval);
   return 0;
 }
 
