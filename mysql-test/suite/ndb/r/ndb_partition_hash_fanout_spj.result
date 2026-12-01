@@ -58,8 +58,8 @@ COUNT(*)
 set ndb_join_pushdown = on;
 #
 # 1. Child range scan by the base key, ent -> ev.
-#    Today ev is not pruned: its scan goes to all 8 fragments.  evk is
-#    pruned to the fragments of entities 7 and 99.
+#    ev is pruned to the intervals of entities 7 and 99, 4 of its 8
+#    fragments each; evk to the fragments of entities 7 and 99.
 #
 EXPLAIN SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
 FROM ent JOIN ev ON ev.entity_id = ent.entity_id
@@ -79,7 +79,7 @@ entity_id	ts	val
 7	3	2
 7	4	3
 range_scans_received	pruned_received	const_pruned_received	range_scans_sent
-0	0	0	8
+0	1	0	8
 SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
 FROM ent JOIN evk ON evk.entity_id = ent.entity_id
 WHERE ent.region = 'EU' AND evk.ts < 5;
@@ -92,6 +92,32 @@ entity_id	ts	val
 range_scans_received	pruned_received	const_pruned_received	range_scans_sent
 0	1	0	2
 #
+# 1b. One parent row (entity 7): the child scan of ev goes to the 4
+#     fragments of its interval (8 without pruning), that of evk to 1.
+#
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1 AND ev.ts < 5;
+entity_id	ts	val
+7	0	49
+7	1	0
+7	2	1
+7	3	2
+7	4	3
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	4
+SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1 AND evk.ts < 5;
+entity_id	ts	val
+7	0	49
+7	1	0
+7	2	1
+7	3	2
+7	4	3
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	1
+#
 # 2. Three parent rows (entities 3, 11, 15), each with its own
 #    interval on ev.
 #
@@ -101,7 +127,7 @@ WHERE ent.region = 'US';
 cnt	total
 75	2125
 range_scans_received	pruned_received	const_pruned_received	range_scans_sent
-0	0	0	8
+0	1	0	8
 SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(evk.val) AS total
 FROM ent JOIN evk ON evk.entity_id = ent.entity_id
 WHERE ent.region = 'US';
@@ -123,7 +149,7 @@ entity_id	ts	val
 99	NULL	NULL
 SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed';
 Variable_name	Value
-Ndb_pushed_queries_executed	5
+Ndb_pushed_queries_executed	7
 SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
 FROM ent LEFT JOIN evk ON evk.entity_id = ent.entity_id AND evk.ts < 3
 WHERE ent.region = 'EU';
@@ -134,9 +160,9 @@ entity_id	ts	val
 99	NULL	NULL
 #
 # 4. Root range scan with equality on the base key, ev -> segs.
-#    Today the pushed root on ev is not pruned (ndb_pruned_scan_count
-#    0), while the same scan without pushdown is.  evk is pruned
-#    both ways.
+#    The pushed root on ev is pruned to the interval of entity 7
+#    (ndb_pruned_scan_count 1), as the same scan without pushdown is.
+#    evk is pruned both ways.
 #
 EXPLAIN SELECT STRAIGHT_JOIN ev.ts, ev.id, segs.name
 FROM ev JOIN segs ON segs.seg_id = ev.seg
@@ -158,7 +184,7 @@ ts	id	name
 ndb_scan_count
 1
 ndb_pruned_scan_count
-0
+1
 SELECT STRAIGHT_JOIN evk.ts, evk.id, segs.name
 FROM evk JOIN segs ON segs.seg_id = evk.seg
 WHERE evk.entity_id = 7 AND evk.ts < 5;
@@ -234,7 +260,7 @@ grp	cnt	total	ts_sum
 6	1400	34300	34300
 SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed';
 Variable_name	Value
-Ndb_pushed_queries_executed	9
+Ndb_pushed_queries_executed	11
 set ndb_join_pushdown = off;
 set ndb_join_pushdown = on;
 The pushed join gives the same checksum as the join without pushdown
