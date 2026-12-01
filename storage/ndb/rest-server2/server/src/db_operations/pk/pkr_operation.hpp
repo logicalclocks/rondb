@@ -88,10 +88,16 @@ class BatchKeyOperations {
   /* Operations [0, m_written) have their response written. */
   Uint32 m_written;
   bool m_found;
+  /* rdrs_test_fail_batch_while_decoding() (batch_progress.hpp): fail
+   * this attempt once entries handed to m_progress are still pending. */
+  bool m_fail_while_decoding = false;
 
  public:
    BatchKeyOperations();
    ~BatchKeyOperations();
+   /* Test-only fault injection, set on the first attempt of a batch read:
+    * see rdrs_test_fail_batch_while_decoding() in batch_progress.hpp. */
+   void fail_while_decoding() { m_fail_while_decoding = true; }
    RS_Status perform_operation(ArenaMalloc*,
                                Uint32 numOps,
                                bool is_batch,

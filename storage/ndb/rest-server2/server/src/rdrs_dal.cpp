@@ -206,6 +206,10 @@ RS_Status pk_batch_read(void *amalloc_void,
      * buffer mutations (addReadColumns) between attempts. Hoisting this
      * out of the macro would corrupt retried batches. */
     BatchKeyOperations pkread;
+    if (unlikely(progress != nullptr && orc == 0 &&
+                 rdrs_test_fail_batch_while_decoding())) {
+      pkread.fail_while_decoding();
+    }
     status = pkread.perform_operation(amalloc,
                                       no_req,
                                       is_batch,

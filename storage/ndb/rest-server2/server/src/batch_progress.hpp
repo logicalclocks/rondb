@@ -36,6 +36,18 @@ struct RS_BatchProgress {
   virtual void restart() = 0;
   /* The responses of operations [0, done) are written. */
   virtual void ready(Uint32 done) = 0;
+  /* How many of the entries handed over by ready() are still being worked
+   * on. Only the fault injection below asks. */
+  virtual Uint32 pending() const { return 0; }
 };
+
+/* Test-only fault injection, inert unless the environment variable
+ * RDRS_TEST_FAIL_BATCH_WHILE_DECODING is set when rdrs2 starts (as the
+ * MTR test rdrs2-golang.feature_store_batch_retry does). The first attempt
+ * of each batch read with an RS_BatchProgress then fails with a transient
+ * NDB error (266) as soon as entries it handed over are still pending(),
+ * so the read is retried while they are worked on. Mirrors the getenv()
+ * precedent RDRS_TTL_PURGE_FAIL_GETTABLE. */
+bool rdrs_test_fail_batch_while_decoding();
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_BATCH_PROGRESS_HPP_

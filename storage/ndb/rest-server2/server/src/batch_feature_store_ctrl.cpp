@@ -32,9 +32,11 @@
 #include "metrics.hpp"
 #include "parallel_for.hpp"
 #include "batch_progress.hpp"
+#include "logger.hpp"
 
 #include <drogon/HttpTypes.h>
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <simdjson.h>
@@ -99,9 +101,18 @@ class EntryDecoder : public RS_BatchProgress {
   ~EntryDecoder() override { waitAllNoThrow(); }
 
   void restart() override {
+    if (unlikely(rdrs_test_fail_batch_while_decoding())) {
+      const Uint32 still = pending();
+      if (still > 0) {
+        rdrs_logger::warn("RDRS_TEST_FAIL_BATCH_WHILE_DECODING: the retry "
+                          "waits for " +
+                          std::to_string(still) + " entries still decoding");
+      }
+    }
     waitAllNoThrow();
     m_processed = 0;
     m_nextEntry = 0;
+    m_decoded.store(0, std::memory_order_relaxed);
     m_failed = false;
     m_exception = nullptr;
   }
@@ -123,6 +134,7 @@ class EntryDecoder : public RS_BatchProgress {
     m_nextEntry = end;
     auto decodeRange = [this, first](std::size_t b, std::size_t e) {
       decode(first + b, first + e);
+      m_decoded.fetch_add(e - b, std::memory_order_relaxed);
     };
     /* This runs inside pk_batch_read: an exception (out of memory) must
      * not unwind through it. finish() rethrows it, after pk_batch_read
@@ -139,6 +151,11 @@ class EntryDecoder : public RS_BatchProgress {
     } catch (...) {
       if (m_exception == nullptr) m_exception = std::current_exception();
     }
+  }
+
+  Uint32 pending() const override {
+    return static_cast<Uint32>(
+      m_nextEntry - m_decoded.load(std::memory_order_relaxed));
   }
 
   /* After pk_batch_read succeeded: wait for the decoding still running and
@@ -217,6 +234,7 @@ class EntryDecoder : public RS_BatchProgress {
   std::size_t m_maxHelpers = 0;
   Uint32 m_processed = 0;       // responses parsed: [0, m_processed)
   std::size_t m_nextEntry = 0;  // entries handed to decoding
+  std::atomic<std::size_t> m_decoded{0};  // of those, entries decoded
   bool m_failed = false;
   RS_Status m_error = CRS_Status::SUCCESS.status;
   std::exception_ptr m_exception;

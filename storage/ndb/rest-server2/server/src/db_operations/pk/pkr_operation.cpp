@@ -19,6 +19,7 @@
 
 #include "pkr_operation.hpp"
 #include "NdbBlob.hpp"
+#include <cstdlib>
 #include "NdbOperation.hpp"
 #include "NdbRecAttr.hpp"
 #include "NdbTransaction.hpp"
@@ -707,14 +708,33 @@ RS_Status BatchKeyOperations::read_windowed() {
     if (unlikely(status.http_code != SUCCESS)) return status;
     m_last_key = chunk_first;
     Uint32 in_flight = 0;
+    /* An error while reads are in flight: let them complete before the
+     * caller closes their transactions. Closing a transaction with an
+     * outstanding asynchronous read frees its receivers while the data
+     * nodes still send it rows: "Received TRANSID_AI with wrong magic
+     * number", then a crash. Prepared but unsent reads (setup_read_
+     * operations() failed part way) are sent and waited for too. A poll
+     * that times out with nothing done gives up. */
+    auto fail = [&](RS_Status error) {
+      Uint32 outstanding = in_flight + m_num_sent_operations;
+      while (outstanding > 0) {
+        const int completed = m_ndb_object->sendPollNdb(
+          WAITFOR_RESPONSE_TIMEOUT, (int)outstanding);
+        if (completed <= 0) break;
+        outstanding -= std::min<Uint32>(outstanding, (Uint32)completed);
+      }
+      m_num_sent_operations = 0;
+      return error;
+    };
     while (m_last_key < chunk_last || in_flight > 0) {
       if (m_last_key < chunk_last && in_flight <= window / 2) {
         m_first_key = m_last_key;
         m_last_key = std::min(chunk_last, m_first_key + (window - in_flight));
         m_num_sent_operations = 0;
         status = setup_read_operations();
-        if (unlikely(status.http_code != SUCCESS)) return status;
+        if (unlikely(status.http_code != SUCCESS)) return fail(status);
         in_flight += m_num_sent_operations;
+        m_num_sent_operations = 0;
         if (in_flight == 0) continue;  // only invalid operations so far
       }
       /* Wait until at most half the window is in flight, or for the rest
@@ -741,7 +761,7 @@ RS_Status BatchKeyOperations::read_windowed() {
        * those that completed, so that the caller can start on them. */
       if (m_progress != nullptr) {
         status = write_ready_responses(false);
-        if (unlikely(status.http_code != SUCCESS)) return status;
+        if (unlikely(status.http_code != SUCCESS)) return fail(status);
       }
     }
     /* Every read of the chunk has completed. Keep each outcome and close
@@ -829,6 +849,12 @@ RS_Status BatchKeyOperations::create_responses(RS_BufferChain &chain,
   return RS_OK;
 }
 
+bool rdrs_test_fail_batch_while_decoding() {
+  static const bool on =
+    std::getenv("RDRS_TEST_FAIL_BATCH_WHILE_DECODING") != nullptr;
+  return on;
+}
+
 RS_Status BatchKeyOperations::write_ready_responses(bool all) {
   Uint32 ready = m_written;
   while (ready < m_numOperations &&
@@ -845,6 +871,26 @@ RS_Status BatchKeyOperations::write_ready_responses(bool all) {
   }
   m_written = ready;
   m_progress->ready(ready);
+  if (unlikely(m_fail_while_decoding) && ready < m_numOperations) {
+    const Uint32 pending = m_progress->pending();
+    if (pending > 0) {
+      m_fail_while_decoding = false;
+      rdrs_logger::warn("RDRS_TEST_FAIL_BATCH_WHILE_DECODING: failing the "
+                        "read at " +
+                        std::to_string(ready) + "/" +
+                        std::to_string(m_numOperations) +
+                        " operations, " + std::to_string(pending) +
+                        " entries still decoding");
+      NdbError error;
+      error.status = NdbError::TemporaryError;
+      error.classification = NdbError::TimeoutExpired;
+      error.code = 266;
+      error.mysql_code = -1;
+      error.message = "Injected by RDRS_TEST_FAIL_BATCH_WHILE_DECODING";
+      return RS_RONDB_SERVER_ERROR(
+        error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+    }
+  }
   return RS_OK;
 }
 
