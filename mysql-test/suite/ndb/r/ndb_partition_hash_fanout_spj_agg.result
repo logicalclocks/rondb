@@ -1,0 +1,285 @@
+set @save_ndb_join_pushdown = @@session.ndb_join_pushdown;
+set @save_ndb_join_pushdown_aggregate = @@session.ndb_join_pushdown_aggregate;
+set @save_ndb_join_pushdown_aggregate_outer_join =
+@@session.ndb_join_pushdown_aggregate_outer_join;
+set ndb_join_pushdown = on;
+CREATE TABLE nums (n INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+INSERT INTO nums
+WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 49)
+SELECT n FROM s;
+CREATE TABLE ent (
+entity_id INT NOT NULL,
+region CHAR(2) NOT NULL,
+seg INT NOT NULL,
+ref INT NULL,
+PRIMARY KEY (entity_id)
+) ENGINE=NDB
+PARTITION BY KEY () PARTITIONS 1;
+CREATE TABLE ev (
+entity_id INT NOT NULL,
+ts INT NOT NULL,
+id INT NOT NULL,
+seg INT NOT NULL,
+val INT NOT NULL,
+PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE evk (
+entity_id INT NOT NULL,
+ts INT NOT NULL,
+id INT NOT NULL,
+seg INT NOT NULL,
+val INT NOT NULL,
+PRIMARY KEY (entity_id, ts, id)
+) ENGINE=NDB
+PARTITION BY KEY (entity_id) PARTITIONS 8;
+CREATE TABLE segs (
+seg_id INT NOT NULL,
+name CHAR(8) NOT NULL,
+PRIMARY KEY (seg_id)
+) ENGINE=NDB;
+INSERT INTO ent
+SELECT n,
+CASE WHEN n IN (7, 21) THEN 'EU'
+              WHEN n IN (3, 11, 15) THEN 'US'
+              ELSE 'AS' END,
+n % 3,
+IF(n IN (5, 10), NULL, n)
+FROM nums WHERE n BETWEEN 1 AND 21;
+INSERT INTO ent VALUES (99, 'EU', 0, 99);
+INSERT INTO ev
+SELECT e.n, t.n, e.n * 1000 + t.n, t.n % 5, (e.n * 7 + t.n) % 50
+FROM nums e, nums t
+WHERE e.n BETWEEN 1 AND 20 AND t.n < 25;
+INSERT INTO ev VALUES (21, 0, 21000, 0, 5);
+INSERT INTO evk SELECT * FROM ev;
+INSERT INTO segs SELECT n, CONCAT('seg', n) FROM nums WHERE n < 5;
+SELECT COUNT(*) FROM ent;
+COUNT(*)
+22
+SELECT COUNT(*) FROM ev;
+COUNT(*)
+501
+SELECT COUNT(*) FROM evk;
+COUNT(*)
+501
+set ndb_join_pushdown_aggregate = on;
+set ndb_join_pushdown_aggregate_outer_join = on;
+#
+# 1. Aggregate leaf ev, child scan by the base key from one parent
+#    row (entity 7): its range goes to the 4 fragments of the
+#    interval of entity 7.
+#
+EXPLAIN SELECT STRAIGHT_JOIN ent.seg, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1
+GROUP BY ent.seg;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	ent	p0	ALL	PRIMARY	NULL	NULL	NULL	#	#	Parent of 2 pushed join@1; Using pushed join aggregation; Using pushed condition ((`test`.`ent`.`seg` = 1) and (`test`.`ent`.`region` = 'EU'))
+1	SIMPLE	ev	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	test.ent.entity_id	#	#	Child of 'ent' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join `test`.`ent`.`seg` AS `seg`,count(0) AS `cnt`,sum(`test`.`ev`.`val`) AS `total` from `test`.`ent` join `test`.`ev` where ((`test`.`ev`.`entity_id` = `test`.`ent`.`entity_id`) and (`test`.`ent`.`seg` = 1) and (`test`.`ent`.`region` = 'EU')) group by `test`.`ent`.`seg`
+SELECT STRAIGHT_JOIN ent.seg, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1
+GROUP BY ent.seg;
+seg	cnt	total
+1	25	325
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	4
+SELECT STRAIGHT_JOIN ent.seg, COUNT(*) AS cnt, SUM(evk.val) AS total
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1
+GROUP BY ent.seg;
+seg	cnt	total
+1	25	325
+set ndb_join_pushdown_aggregate = off;
+SELECT STRAIGHT_JOIN ent.seg, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1
+GROUP BY ent.seg;
+seg	cnt	total
+1	25	325
+set ndb_join_pushdown_aggregate = on;
+#
+# 2. Aggregate leaf ev, every parent row: the same, overlapping and
+#    different intervals.
+#
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, SUM(ev.val) AS total,
+MIN(ev.ts) AS min_ts, MAX(ev.id) AS max_id
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+GROUP BY ent.region;
+region	cnt	total	min_ts	max_id
+AS	400	10150	0	20024
+EU	26	330	0	21000
+US	75	2125	0	15024
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	8
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, SUM(evk.val) AS total,
+MIN(evk.ts) AS min_ts, MAX(evk.id) AS max_id
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+GROUP BY ent.region;
+region	cnt	total	min_ts	max_id
+AS	400	10150	0	20024
+EU	26	330	0	21000
+US	75	2125	0	15024
+set ndb_join_pushdown_aggregate = off;
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, SUM(ev.val) AS total,
+MIN(ev.ts) AS min_ts, MAX(ev.id) AS max_id
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+GROUP BY ent.region;
+region	cnt	total	min_ts	max_id
+AS	400	10150	0	20024
+EU	26	330	0	21000
+US	75	2125	0	15024
+set ndb_join_pushdown_aggregate = on;
+#
+# 3. Outer-joined aggregate leaf ev, the 'EU' parents: entity 7 is
+#    matched on all 4 fragments of its interval, entity 21 on one of
+#    its 4, entity 99 on none (one NULL-extended row).  Grouped by
+#    ref (= entity_id here), as the primary key would be read in
+#    index order and not aggregated in the data nodes.
+#
+EXPLAIN SELECT STRAIGHT_JOIN ent.ref, COUNT(*) AS cnt,
+COUNT(ev.id) AS matched, SUM(ev.val) AS total
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.ref
+WHERE ent.region = 'EU'
+GROUP BY ent.ref;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	ent	p0	ALL	NULL	NULL	NULL	NULL	#	#	Parent of 2 pushed join@1; Using pushed join aggregation; Using pushed condition (`test`.`ent`.`region` = 'EU'); Using temporary
+1	SIMPLE	ev	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	test.ent.ref	#	#	Child of 'ent' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join `test`.`ent`.`ref` AS `ref`,count(0) AS `cnt`,count(`test`.`ev`.`id`) AS `matched`,sum(`test`.`ev`.`val`) AS `total` from `test`.`ent` left join `test`.`ev` on((`test`.`ev`.`entity_id` = `test`.`ent`.`ref`)) where (`test`.`ent`.`region` = 'EU') group by `test`.`ent`.`ref`
+SELECT STRAIGHT_JOIN ent.ref, COUNT(*) AS cnt,
+COUNT(ev.id) AS matched, SUM(ev.val) AS total
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.ref
+WHERE ent.region = 'EU'
+GROUP BY ent.ref;
+ref	cnt	matched	total
+21	1	1	5
+7	25	25	325
+99	1	0	NULL
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	8
+SELECT STRAIGHT_JOIN ent.ref, COUNT(*) AS cnt,
+COUNT(evk.id) AS matched, SUM(evk.val) AS total
+FROM ent LEFT JOIN evk ON evk.entity_id = ent.ref
+WHERE ent.region = 'EU'
+GROUP BY ent.ref;
+ref	cnt	matched	total
+21	1	1	5
+7	25	25	325
+99	1	0	NULL
+set ndb_join_pushdown_aggregate = off;
+SELECT STRAIGHT_JOIN ent.ref, COUNT(*) AS cnt,
+COUNT(ev.id) AS matched, SUM(ev.val) AS total
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.ref
+WHERE ent.region = 'EU'
+GROUP BY ent.ref;
+ref	cnt	matched	total
+21	1	1	5
+7	25	25	325
+99	1	0	NULL
+set ndb_join_pushdown_aggregate = on;
+#
+# 4. Outer-joined aggregate leaf ev, every parent row, with NULL
+#    join keys (entities 5 and 10).
+#
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, COUNT(ev.id) AS matched,
+SUM(ev.val) AS total
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.ref
+GROUP BY ent.region;
+region	cnt	matched	total
+AS	352	350	8675
+EU	27	26	330
+US	75	75	2125
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	1	0	8
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, COUNT(evk.id) AS matched,
+SUM(evk.val) AS total
+FROM ent LEFT JOIN evk ON evk.entity_id = ent.ref
+GROUP BY ent.region;
+region	cnt	matched	total
+AS	352	350	8675
+EU	27	26	330
+US	75	75	2125
+set ndb_join_pushdown_aggregate = off;
+SELECT STRAIGHT_JOIN ent.region, COUNT(*) AS cnt, COUNT(ev.id) AS matched,
+SUM(ev.val) AS total
+FROM ent LEFT JOIN ev ON ev.entity_id = ent.ref
+GROUP BY ent.region;
+region	cnt	matched	total
+AS	352	350	8675
+EU	27	26	330
+US	75	75	2125
+set ndb_join_pushdown_aggregate = on;
+#
+# 5. Pushed root scan of ev with base-key equality, aggregated: DBTC
+#    scans the 4 fragments of the interval (ndb_pruned_scan_count 1)
+#    and sends JOIN_AGG_SETUP to every data node.  Entity 21 has
+#    rows in one fragment of its interval.
+#
+EXPLAIN SELECT STRAIGHT_JOIN segs.name, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7
+GROUP BY segs.name;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	ev	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	const	#	#	Parent of 2 pushed join@1; Using pushed join aggregation; Using temporary
+1	SIMPLE	segs	p0,p1,p2,p3,p4,p5,p6,p7	eq_ref	PRIMARY	PRIMARY	4	test.ev.seg	#	#	Child of 'ev' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join `test`.`segs`.`name` AS `name`,count(0) AS `cnt`,sum(`test`.`ev`.`val`) AS `total` from `test`.`ev` join `test`.`segs` where ((`test`.`segs`.`seg_id` = `test`.`ev`.`seg`) and (`test`.`ev`.`entity_id` = 7)) group by `test`.`segs`.`name`
+SELECT STRAIGHT_JOIN segs.name, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7
+GROUP BY segs.name;
+name	cnt	total
+seg0	5	95
+seg1	5	50
+seg2	5	55
+seg3	5	60
+seg4	5	65
+ndb_scan_count
+1
+ndb_pruned_scan_count
+1
+SELECT STRAIGHT_JOIN segs.name, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 21
+GROUP BY segs.name;
+name	cnt	total
+seg0	1	5
+ndb_scan_count
+1
+ndb_pruned_scan_count
+1
+SELECT STRAIGHT_JOIN segs.name, COUNT(*) AS cnt, SUM(evk.val) AS total
+FROM evk JOIN segs ON segs.seg_id = evk.seg
+WHERE evk.entity_id = 7
+GROUP BY segs.name;
+name	cnt	total
+seg0	5	95
+seg1	5	50
+seg2	5	55
+seg3	5	60
+seg4	5	65
+set ndb_join_pushdown_aggregate = off;
+SELECT STRAIGHT_JOIN segs.name, COUNT(*) AS cnt, SUM(ev.val) AS total
+FROM ev JOIN segs ON segs.seg_id = ev.seg
+WHERE ev.entity_id = 7
+GROUP BY segs.name;
+name	cnt	total
+seg0	5	95
+seg1	5	50
+seg2	5	55
+seg3	5	60
+seg4	5	65
+set ndb_join_pushdown_aggregate = on;
+#
+# No DBSPJ request, DBTC scan or join-aggregation state was leaked
+#
+structural leak checks acknowledged by all 2 data nodes
+DROP TABLE ent, ev, evk, segs, nums;
+set ndb_join_pushdown = @save_ndb_join_pushdown;
+set ndb_join_pushdown_aggregate = @save_ndb_join_pushdown_aggregate;
+set ndb_join_pushdown_aggregate_outer_join =
+@save_ndb_join_pushdown_aggregate_outer_join;

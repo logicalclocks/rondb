@@ -41,10 +41,12 @@
 #
 # Then the shapes are run with LIMIT 1, so mysqld closes the scan after
 # the first row while child fragments of intervals still have rows to
-# send, with the same checks.  Shape 4 has no LIMIT 1 form: mysqld does
-# not push it with LIMIT 1 (its EXPLAIN is printed), and shape 3 closes
-# a constant interval already.  At the end DUMP 2650 / 2560 / 2361-2364
-# (mem_leak_dumps.inc) check that nothing was leaked by any of the runs.
+# send, with the same checks.  Shape 4 has no LIMIT 1 form: with LIMIT 1
+# mysqld treats fe as semi-joined and does not push it under fp, since
+# its key refers to fo outside the pushed join (its EXPLAIN is printed);
+# shape 3 closes a constant interval already.  At the end DUMP 2650 /
+# 2560 / 2361-2364 (mem_leak_dumps.inc) check that nothing was leaked by
+# any of the runs.
 #
 --source include/have_ndb.inc
 --source suite/ndb/t/have_ndb_error_insert.inc

@@ -1,0 +1,140 @@
+CREATE TABLE fp (a INT NOT NULL PRIMARY KEY, b INT NOT NULL, c INT NOT NULL,
+KEY ib (b))
+ENGINE=NDB PARTITION BY KEY(a) PARTITIONS 8;
+CREATE TABLE fe (e INT NOT NULL, t INT NOT NULL, id INT NOT NULL,
+v INT NOT NULL, PRIMARY KEY (e, t, id))
+ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+  PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE fl (a INT NOT NULL PRIMARY KEY, c INT NOT NULL) ENGINE=NDB;
+CREATE TABLE fo (k INT NOT NULL PRIMARY KEY, k2 INT NOT NULL)
+ENGINE=InnoDB;
+INSERT INTO fp
+WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20)
+SELECT n, (n DIV 2) + 1, n % 5 FROM s;
+INSERT INTO fe
+WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 59)
+SELECT e.n + 1, t.n, i.n, (e.n * 7 + t.n * 3 + i.n) % 50
+FROM s AS e, s AS t, s AS i WHERE e.n < 12 AND t.n < 5;
+INSERT INTO fl
+WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 49)
+SELECT n, (n * 3) % 11 FROM s;
+INSERT INTO fo VALUES (3, 5), (8, 9);
+SELECT COUNT(*), COUNT(DISTINCT e), MIN(e), MAX(e) FROM fe;
+COUNT(*)	COUNT(DISTINCT e)	MIN(e)	MAX(e)
+3600	12	1	12
+CREATE VIEW spj_robust_dih_scans AS
+SELECT d.node_id, d.table_id,
+d.current_scan_count + d.scan_count_wait AS scans
+FROM ndbinfo.ndb$table_distribution_status_all AS d
+JOIN ndbinfo.dict_obj_info AS o ON o.id = d.table_id AND o.type <= 6
+LEFT JOIN ndbinfo.dict_obj_info AS p
+ON p.id = o.parent_obj_id AND p.type = o.parent_obj_type
+WHERE o.fq_name LIKE 'test/def/%' OR p.fq_name LIKE 'test/def/%';
+CREATE VIEW spj_robust_frag_scans AS
+SELECT node_id, block_instance, fq_name, fragment_num, conc_frag_scans
+FROM ndbinfo.operations_per_fragment
+WHERE fq_name LIKE 'test/def/%' OR parent_fq_name LIKE 'test/def/%';
+#
+# Reference results; every shape is executed as a pushed join
+#
+# Shape 0
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.a BETWEEN 6 AND 7;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	x	p1	range	PRIMARY,ib	PRIMARY	4	NULL	#	#	Parent of 2 pushed join@1; Using pushed condition (`test`.`x`.`a` between 6 and 7); Using MRR
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	test.x.b	#	#	Child of 'x' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum(((`test`.`x`.`c` * 100000) + `test`.`y`.`v`)) AS `chk` from `test`.`fp` `x` join `test`.`fe` `y` where ((`test`.`y`.`e` = `test`.`x`.`b`) and (`test`.`x`.`a` between 6 and 7))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+2	2	0	12
+600	90015400
+# Shape 1
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b AND y.v >= x.c;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	x	p0,p1,p2,p3,p4,p5,p6,p7	ALL	ib	NULL	NULL	NULL	#	#	Parent of 2 pushed join@1
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	test.x.b	#	#	Child of 'x' in pushed join@1; Using pushed condition (`test`.`y`.`v` >= `test`.`x`.`c`)
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum(((`test`.`x`.`c` * 100000) + `test`.`y`.`v`)) AS `chk` from `test`.`fp` `x` join `test`.`fe` `y` where ((`test`.`y`.`e` = `test`.`x`.`b`) and (`test`.`y`.`v` >= `test`.`x`.`c`))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	2	0	16
+5773	1132945675
+# Shape 2
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(y.v * 100 + z.c) AS chk FROM fe AS y JOIN fl AS z ON z.a = y.v WHERE y.e = 7;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	const	#	#	Parent of 2 pushed join@1
+1	SIMPLE	z	p0,p1,p2,p3,p4,p5,p6,p7	eq_ref	PRIMARY	PRIMARY	4	test.y.v	#	#	Child of 'y' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum(((`test`.`y`.`v` * 100) + `test`.`z`.`c`)) AS `chk` from `test`.`fe` `y` join `test`.`fl` `z` where ((`test`.`z`.`a` = `test`.`y`.`v`) and (`test`.`y`.`e` = 7))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+4	0	0	4
+300	701442
+# Shape 3
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = 7 AND y.t = x.c;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	x	p0,p1,p2,p3,p4,p5,p6,p7	ALL	NULL	NULL	NULL	NULL	#	#	Parent of 2 pushed join@1
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	8	const,test.x.c	#	#	Child of 'x' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum(((`test`.`x`.`c` * 100000) + `test`.`y`.`v`)) AS `chk` from `test`.`fp` `x` join `test`.`fe` `y` where ((`test`.`y`.`t` = `test`.`x`.`c`) and (`test`.`y`.`e` = 7))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	0	2	8
+1200	240028000
+# Shape 4
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(o.k * 100000 + x.c * 1000 + y.v) AS chk FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	o	NULL	ALL	PRIMARY	NULL	NULL	NULL	#	#	NULL
+1	SIMPLE	x	p0,p1,p2,p3,p4,p5,p6,p7	ref	ib	ib	4	test.o.k	#	#	Parent of 2 pushed join@1
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	8	test.o.k2,test.x.c	#	#	Child of 'x' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum((((`test`.`o`.`k` * 100000) + (`test`.`x`.`c` * 1000)) + `test`.`y`.`v`)) AS `chk` from `test`.`fo` `o` join `test`.`fp` `x` join `test`.`fe` `y` where ((`test`.`x`.`b` = `test`.`o`.`k`) and (`test`.`y`.`t` = `test`.`x`.`c`) and (`test`.`y`.`e` = `test`.`o`.`k2`))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+4	0	4	28
+240	132486000
+# Shape 5
+EXPLAIN SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 10000 + y.v * 100 + z.c) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b JOIN fl AS z ON z.a = y.v;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	x	p0,p1,p2,p3,p4,p5,p6,p7	ALL	ib	NULL	NULL	NULL	#	#	Parent of 3 pushed join@1
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	4	test.x.b	#	#	Child of 'x' in pushed join@1
+1	SIMPLE	z	p0,p1,p2,p3,p4,p5,p6,p7	eq_ref	PRIMARY	PRIMARY	4	test.y.v	#	#	Child of 'y' in pushed join@1
+Warnings:
+Note	1003	/* select#1 */ select straight_join count(0) AS `cnt`,sum((((`test`.`x`.`c` * 10000) + (`test`.`y`.`v` * 100)) + `test`.`z`.`c`)) AS `chk` from `test`.`fp` `x` join `test`.`fe` `y` join `test`.`fl` `z` where ((`test`.`y`.`e` = `test`.`x`.`b`) and (`test`.`z`.`a` = `test`.`y`.`v`))
+range_scans_received	pruned_received	const_pruned_received	range_scans_sent
+0	2	0	16
+6000	134619215
+All shapes were pushed
+#
+# The same results without pushdown
+#
+set ndb_join_pushdown = off;
+set ndb_join_pushdown = on;
+Every shape gives the same result without pushdown
+#
+# Run the fault matrix
+#
+#
+# 17542 fires in the shapes with a prune pattern on fe (0, 1, 5)
+#
+SELECT shape FROM spj_fired WHERE code = 17542 ORDER BY shape;
+shape
+0
+1
+5
+#
+# Scans closed after the first row (LIMIT 1)
+#
+Every shape with a LIMIT 1 form was closed after its first row
+# Shape 4 with LIMIT 1
+EXPLAIN SELECT STRAIGHT_JOIN o.k, y.id FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	o	NULL	ALL	PRIMARY	NULL	NULL	NULL	#	#	NULL
+1	SIMPLE	x	p0,p1,p2,p3,p4,p5,p6,p7	ref	ib	ib	4	test.o.k	#	#	NULL
+1	SIMPLE	y	p0,p1,p2,p3,p4,p5,p6,p7	ref	PRIMARY	PRIMARY	8	test.o.k2,test.x.c	#	#	NULL
+Warnings:
+Note	1003	Can't push semi joined table 'y' as child of 'x', table 'o' in its dependant join-nest(s) is not part of the pushed join
+Note	1003	/* select#1 */ select straight_join `test`.`o`.`k` AS `k`,`test`.`y`.`id` AS `id` from `test`.`fo` `o` join `test`.`fp` `x` join `test`.`fe` `y` where ((`test`.`x`.`b` = `test`.`o`.`k`) and (`test`.`y`.`t` = `test`.`x`.`c`) and (`test`.`y`.`e` = `test`.`o`.`k2`)) limit 1
+#
+# No DBSPJ request, DBTC scan or join-aggregation state was leaked
+#
+structural leak checks acknowledged by all 2 data nodes
+Fanout fault matrix: every run failed as expected or returned the reference result, nothing leaked
+DROP TEMPORARY TABLE spj_shapes, spj_faults, spj_fail, spj_fired;
+DROP VIEW spj_robust_dih_scans, spj_robust_frag_scans;
+DROP TABLE fp, fe, fl, fo;
