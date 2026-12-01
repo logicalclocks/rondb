@@ -8,12 +8,13 @@
 #
 # fe has PARTITION_HASH=1:2:4 over 8 partitions: the rows of one base key
 # (e) sit in the 4 fragments of its interval.  Shapes:
-#   0  index scan root (fp.b = 8) -> scan of fe by the base key: a
+#   0  range scan root (fp.a 6..7) -> scan of fe by the base key: a
 #      prune pattern with SF_PRUNE_INTERVAL, two parent rows with the
 #      same base key (one interval).  mysqld does not push a scan child
-#      under a lookup root.
+#      under a lookup root, and with an equality on fp.b it would
+#      propagate the constant to fe.e, leaving fe no parent.
 #   1  scan root -> scan of fe by the base key, with a pushed condition
-#      on a parent column: 20 parent rows over 10 base keys (the same,
+#      on a parent column: 20 parent rows over 11 base keys (the same,
 #      overlapping and different intervals), and the parameters of the
 #      condition are copied to every handle of an interval
 #   2  scan of fe with base-key equality (the root interval, from DBTC)
@@ -66,7 +67,7 @@ CREATE TABLE fo (k INT NOT NULL PRIMARY KEY, k2 INT NOT NULL)
   ENGINE=InnoDB;
 INSERT INTO fp
   WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20)
-  SELECT n, (n % 10) + 1, n % 5 FROM s;
+  SELECT n, (n DIV 2) + 1, n % 5 FROM s;
 # Base keys 1..12, 300 rows each (t 0..4, id 0..59)
 INSERT INTO fe
   WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 59)
@@ -98,8 +99,8 @@ CREATE TEMPORARY TABLE spj_shapes (s INT NOT NULL PRIMARY KEY,
                                    lim VARCHAR(512) NOT NULL,
                                    ref VARCHAR(64) NULL) ENGINE=MEMORY;
 INSERT INTO spj_shapes (s, q, lim) VALUES
-  (0, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.b = 8',
-      'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.b = 8 LIMIT 1'),
+  (0, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.a BETWEEN 6 AND 7',
+      'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.a BETWEEN 6 AND 7 LIMIT 1'),
   (1, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b AND y.v >= x.c',
       'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = x.b AND y.v >= x.c LIMIT 1'),
   (2, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(y.v * 100 + z.c) AS chk FROM fe AS y JOIN fl AS z ON z.a = y.v WHERE y.e = 7',
