@@ -1287,9 +1287,49 @@ Steps:
    refusal; its JIT mirror delta stays 408.
    NdbAggregatorMerge-t: GroupByLinkedSubstr words and refusals.
 
-Limits known so far: the filter instruction is not JIT-compiled (a plain
-scan with it runs interpreted); an IN list reads the column once per
-value; CTE filters and CASE conditions do not take the instruction.
+6. **JIT for the filter instruction: done 2026-12-01.** The scan-filter
+   JIT lowers `READ_ATTR_SUBSTR_TO_MEM` with the
+   `BRANCH_MEM_OP_ARG_INLINE_TYPE` behind it into the existing
+   `OP_BRANCH_MEM_OP_ARG` (no new stencil): the read emits no op, the
+   compare's op names the read's word, and the helper
+   (`ndb_jit_h_branch_mem_op_arg` -> `Dbtup::evalSubstrBranchForJit`)
+   reads the column, cuts the substring into cheapMemory and compares.
+   The read and the cut are one function for the interpreter and the
+   JIT (`Dbtup::readAttrSubstrToCheapMem`). Admitted in a scan filter
+   only, where the interpreter has the instruction; a branch that lands
+   on the compare, or a read without its compare, keeps the filter on the
+   interpreter. An error of the helper fails the scan with the
+   interpreter's code. Both JIT mirrors went to a fallback delta of 0
+   (ronsql_jit.ronsql_substring from 48, its cfg entry is gone;
+   ndb_push_agg_jit.testSubstrPushdown from 408). Bridge tests T75a to
+   T75e.
+
+Limits known so far: an IN list reads the column once per value; CTE
+filters and CASE conditions do not take the instruction.
+
+#### READ_PARTIAL_ATTR_TO_MEM (looked into 2026-12-01)
+
+Not used by SUBSTRING (it reads the column whole). Found while planning:
+- `Dbtup::varsize_reader` moved a copy of the source pointer to the start
+  position and then copied from the pointer it had not moved: a partial
+  read of a VARCHAR in memory, static or dynamic, from a position above 0
+  returned the first bytes of the value. CHAR and disk columns were read
+  from the position. Fixed.
+- The four readers advanced the output index by the whole value, not by
+  the bytes copied (the interpreter's handler takes the size from the
+  attribute header, so nothing used the wrong count). Fixed.
+- A partial read of a NULL disk column failed with 875
+  (ZPARTIAL_READ_ERROR) where a NULL column in memory gives NULL: the
+  disk readers did not clear partial_size. Fixed, not tested (no disk
+  table in the test).
+- Left as it is: a position at or past the end gives 0 bytes, which the
+  handler reports as NULL, so it cannot be told from a NULL column; and
+  `xfrm_reader` with a partial read returns without copying, reachable
+  only with xfrm_flag, which readAttributes clears.
+- No user in the tree but tests: testInterpreter (atrt) only reads from
+  position 0. New: Test 27 of ndb_push_agg.testInterpreterTypedRegs
+  (11 partial reads; its JIT mirror delta went from 1458 to 1546,
+  8 fragments for each new scan).
 
 ## Training module deliverable
 

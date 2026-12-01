@@ -1231,4 +1231,4 @@ ronsql_cli caught exception: Syntax error.
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
 AS ronsql_substring_jit_fallback_delta;
 ronsql_substring_jit_fallback_delta
-48
+0

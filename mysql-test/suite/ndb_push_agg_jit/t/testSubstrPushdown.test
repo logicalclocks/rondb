@@ -11,14 +11,12 @@
 # scans are ineligible (not fallbacks) since 6-0, and per-row
 # fallbacks never touch this counter.
 #
-# The delta is not 0 here: the JIT does not compile the scan filter
-# instruction READ_ATTR_SUBSTR_TO_MEM (RONDB-1167), so it rejects the
-# filter of each of the 51 plain scans of the test (47 single
-# comparisons, 4 combined filters) once for each of the 8 fragments,
-# and the interpreter runs it: 51 * 8 = 408.  The aggregation scans and
-# the join aggregations compile: the kOpGroupKeySubstr words of a GROUP
-# BY SUBSTRING program are skipped by the JIT, and the filter of an
-# aggregation scan is not offered to it.
+# The delta is 0: the scan-filter JIT lowers READ_ATTR_SUBSTR_TO_MEM, the
+# instruction of a SUBSTRING comparison, with the compare behind it
+# (RONDB-1167; it was 408 while the 51 plain filter scans of the test
+# ran interpreted on each of the 8 fragments).  The aggregation scans and
+# the join aggregations compile too: the kOpGroupKeySubstr words of a
+# GROUP BY SUBSTRING program are skipped by the JIT.
 SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
 --source suite/ndb_push_agg/t/testSubstrPushdown.test
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
