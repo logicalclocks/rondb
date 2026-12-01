@@ -41,7 +41,7 @@ connection default;
 --let $old_fit = `SELECT IF(((maj = 25 AND (mnr > 10 OR (mnr = 10 AND bld >= 15))) OR (maj = 26 AND (mnr > 2 OR (mnr = 2 AND bld >= 6))) OR maj > 26) AND NOT (maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 1)))), 1, 0) FROM (SELECT SUBSTRING_INDEX('$old_version', '.', 1) + 0 AS maj, SUBSTRING_INDEX(SUBSTRING_INDEX('$old_version', '.', 2), '.', -1) + 0 AS mnr, SUBSTRING_INDEX('$old_version', '.', -1) + 0 AS bld) AS v`
 if (!$old_fit)
 {
-  --skip Needs an ndbmtd_v2 with partition hash fanout and without fanout pruning in DBSPJ (25.10.15+ or 26.02.6+, before 26.10.1)
+  --skip Needs an ndbmtd_v2 with partition hash fanout and without fanout pruning in DBSPJ (25.10.15+ or 26.02.6+, before 26.10.1), found $old_version
 }
 
 set @save_ndb_join_pushdown = @@session.ndb_join_pushdown;
