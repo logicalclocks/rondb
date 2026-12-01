@@ -3,7 +3,8 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2, F3 and F4 too (§9); F5 is next.
+and tested, F2, F3 and F4 too; F5 is committed and not tested yet
+(§9).
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -508,3 +509,38 @@ them, so each change shows in the result diff.
   matched on one (one event), one without rows and NULL join keys, and
   an aggregated root scan pruned to an interval
   (`ndb_pruned_scan_count`), ending with the leak dumps.
+- **F5 (2026-12-01, committed, not tested yet):** RonSQL only (`RonSQLPreparer`).
+  - EXPLAIN prints a `Pruning:` line for each scan of a table with
+    partition hash fanout, and no line for other tables: `Pruning:
+    fanout interval of <z> fragments on (<base key columns>)`, or
+    `Pruning: none (<reason>)`. The decision mirrors the API:
+    - a child index scan (next to its Key and Bounds lines): the rule
+      of `appendPrunePattern` (`child_fanout_reason`): every data node
+      at `ndbd_support_spj_fanout_prune()`, an index starting with the
+      base key, and each base-key column a join key or a constant
+      equality bound (one operand on both sides);
+    - a join root (after `Root access:`): none for the first scan of a
+      CTE body and for any root of a query with CTEs; else the scan
+      config's bounds (`scan_config_fanout_reason`): a data node at
+      `ndbd_support_partition_hash_fanout()`, an index starting with
+      the base key, equality on every base-key column, and no IN list
+      with several values on one; a `PK_INDEX_SCAN` is equal on the
+      whole primary key;
+    - a CTE body of one scan, which prints no join plan: none, under
+      its `Body root:` line;
+    - a single-table scan (after the index lines): the same rule as a
+      root, the one `NdbIndexScanOperation::setBound` applies.
+  - D4: `assign_child_index_bounds` re-selects a child's ordered index
+    among the candidates that start with the join keys; when the join
+    keys hold the base key of a fanout table, a candidate starting with
+    the base key now wins over one that does not, before the bound
+    score. Other tables keep their plans.
+  - `body_fanout_join.inc` (5 topologies) pins the lines with fatal
+    greps: the interval of fj-1, fj-5, fj-7 and the new single-table
+    fj-14, no line for the `PARTITION BY KEY` twin (fj-2), none for
+    the CTE body of fj-10; fj-15 (new table `fj_evx` with index
+    `k_tev (fv_ts, fv_ent, fv_val)`) joins on (fv_ent, fv_ts) with a
+    bound on fv_val that `k_tev` would bind, and D4 keeps PRIMARY,
+    pruned; fj-16 joins on fv_ts, where only `k_tev` fits: none, the
+    index does not start with the base key. Each new case is a value
+    compare against mysqld too.

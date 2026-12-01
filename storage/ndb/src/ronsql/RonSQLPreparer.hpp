@@ -1616,6 +1616,23 @@ private:
   void print_join_plan_ops(QueryScope& scope, const char* line_prefix);
   // J-9: the "Root access:" line of a join plan's root.
   void print_root_access(QueryScope& scope, const char* indent);
+  // F5 (partition_hash_fanout_join_plan.md §3.5): the "Pruning:" line
+  // of a scan of a table with partition hash fanout, from "Pruning: "
+  // on; none_reason NULL means the scan goes to the fanout interval of
+  // the base key.
+  void print_fanout_pruning(const NdbDictionary::Table* tab,
+                            const char* none_reason);
+  // Why a scan-config scan (a single-table scan or a join root) of a
+  // fanout table is not pruned to an interval, NULL when it is: the
+  // rule of NdbIndexScanOperation::setBound and of
+  // NdbQueryIndexScanOperationDefImpl::checkPrunable.
+  const char* scan_config_fanout_reason(
+      const NdbDictionary::Table* tab, const ScanConfig* sc,
+      DynamicArray<ConditionalExpression*>& conds);
+  // Why a child index scan of a fanout table is not pruned to the
+  // interval of each parent row, NULL when it is: the rule of
+  // NdbQueryIndexScanOperationDefImpl::appendPrunePattern.
+  const char* child_fanout_reason(const JoinOp& op);
   void print(struct ConditionalExpression* ce,
              LexString prefix);
   // E-1: the arguments of GREATEST / LEAST, and a subquery by its table.
