@@ -2,11 +2,15 @@
 # (PARTITION_HASH, RONDB-1074; storage/ndb/docs/
 # partition_hash_fanout_join_plan.md), data-driven suite.
 #
-# Phase F0 pins the results before pruning.  Today a pushed join scans
-# every fragment of a fanout table; after phases F1-F3 it scans only the
-# z fragments of the base key.  The results must not change, so every
-# case is a value compare against mysqld.  F5 adds the EXPLAIN pruning
-# lines.
+# Phase F0 pinned the results before pruning; since phases F1-F3 a
+# pushed join scans only the z fragments of the base key.  The results
+# must not change, so every case is a value compare against mysqld.
+# Phase F5 pins the "Pruning:" lines of EXPLAIN (fatal greps): the
+# interval of a child scan (fj-1, fj-7), of a root scan (fj-5) and of a
+# single-table scan (fj-14), no line for a table without fanout (fj-2),
+# none for a CTE body's first scan (fj-10), the base-key index chosen
+# over one that binds more columns (D4, fj-15), and none for an index
+# that does not start with the base key (fj-16).
 #
 # Local tables:
 #   fj_ent  parents: fe_id 1..30 (hash PK), fe_seg = fe_id % 4,
@@ -20,6 +24,8 @@
 #   fj_evk48, fj_evk4
 #           twins of fj_evk with 48 and 4 partitions: more and fewer
 #           fragments than fj_ent has in every suite (8 to 32)
+#   fj_evx  fj_ev with a second ordered index k_tev (fv_ts, fv_ent,
+#           fv_val), which does not start with the base key
 #
 # A CTE body's first scan reads a share of the fragments of its table in
 # each DBSPJ worker, given by the worker's fragments of the main query's
@@ -46,6 +52,10 @@
 #      list of 4 fragments of fj_ent (MultiFrag SCAN_FRAGREQ)
 #  12  fj-9 over fj_evk4: the CTE body's table has fewer fragments
 #  13  CTE over fj_ent, main scan of fj_evk with a partition key equality
+#  14  single-table aggregate on fj_ev with base-key equality
+#  15  D4: a join on (fv_ent, fv_ts) into fj_evx with a bound on fv_val;
+#      k_tev would bind it, PRIMARY prunes the scan
+#  16  a join on fv_ts into fj_evx: only k_tev fits, not pruned
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -99,6 +109,15 @@ CREATE TABLE fj_evk4 (
   PRIMARY KEY (fv_ent, fv_ts, fv_id)
 ) ENGINE=NDB
 PARTITION BY KEY (fv_ent) PARTITIONS 4;
+CREATE TABLE fj_evx (
+  fv_ent INT NOT NULL,
+  fv_ts  INT NOT NULL,
+  fv_id  INT NOT NULL,
+  fv_val INT NOT NULL,
+  PRIMARY KEY (fv_ent, fv_ts, fv_id),
+  KEY k_tev (fv_ts, fv_ent, fv_val)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+PARTITION BY KEY () PARTITIONS 8;
 INSERT INTO fj_nums VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
 INSERT INTO fj_ent
   SELECT a.n * 10 + b.n + 1,
@@ -114,6 +133,7 @@ INSERT INTO fj_ev
 INSERT INTO fj_evk SELECT * FROM fj_ev;
 INSERT INTO fj_evk48 SELECT * FROM fj_ev;
 INSERT INTO fj_evk4 SELECT * FROM fj_ev;
+INSERT INTO fj_evx SELECT * FROM fj_ev;
 --enable_warnings
 --enable_query_log
 
@@ -127,6 +147,15 @@ FROM fj_ent AS e
 JOIN fj_ev AS v ON v.fv_ent = e.fe_id
 GROUP BY e.fe_seg;|
 --source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_1.out
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Pruning: fanout interval of 4 fragments on (fv_ent)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
 --echo == Expected result ==
 --sorted_result
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
@@ -142,6 +171,16 @@ FROM fj_ent AS e
 JOIN fj_evk AS v ON v.fv_ent = e.fe_id
 GROUP BY e.fe_seg;|
 --source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_2.out
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evk AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_explain.inc
+--error 1
+--exec grep -qF 'Pruning:' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
 --echo == Expected result ==
 --sorted_result
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
@@ -190,6 +229,16 @@ JOIN fj_ent AS e ON e.fe_id = v.fv_ent
 WHERE v.fv_ent = 7
 GROUP BY e.fe_seg;|
 --source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_5.out
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+JOIN fj_ent AS e ON e.fe_id = v.fv_ent
+WHERE v.fv_ent = 7
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Pruning: fanout interval of 4 fragments on (fv_ent)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
 --echo == Expected result ==
 --sorted_result
 SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
@@ -222,6 +271,16 @@ FROM fj_ent AS e
 LEFT JOIN fj_ev AS v ON v.fv_ent = e.fe_id
 GROUP BY e.fe_seg;|
 --source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_7.out
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
+       SUM(v.fv_val) AS total
+FROM fj_ent AS e
+LEFT JOIN fj_ev AS v ON v.fv_ent = e.fe_id
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Pruning: fanout interval of 4 fragments on (fv_ent)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
 --echo == Expected result ==
 --sorted_result
 SELECT e.fe_seg, COUNT(*) AS cnt, COUNT(v.fv_id) AS matched,
@@ -284,6 +343,19 @@ WITH c AS (
 SELECT COUNT(*) AS cnt, SUM(c.s) AS total
 FROM c;|
 --source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_10.out
+let $QUERY=
+WITH c AS (
+  SELECT v.fv_ts AS t, SUM(v.fv_val) AS s
+  FROM fj_ev AS v
+  WHERE v.fv_ent = 7
+  GROUP BY v.fv_ts
+)
+SELECT COUNT(*) AS cnt, SUM(c.s) AS total
+FROM c;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Pruning: none (the first scan of a CTE body)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
 --echo == Expected result ==
 WITH c AS (
   SELECT v.fv_ts AS t, SUM(v.fv_val) AS s
@@ -392,10 +464,87 @@ JOIN c ON c.seg = v.fv_ts
 WHERE v.fv_ent = 3
 GROUP BY v.fv_ts|
 
+--echo
+--echo === fj-14: single-table aggregate with base-key equality ===
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+WHERE v.fv_ent = 7;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_14.out
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+WHERE v.fv_ent = 7;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Pruning: fanout interval of 4 fragments on (fv_ent)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--echo == Expected result ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ev AS v
+WHERE v.fv_ent = 7|
+
+--echo
+--echo === fj-15: D4, the base-key index over one binding more columns ===
+# Both ordered indexes start with the join keys (fv_ent, fv_ts).  k_tev
+# would also bind fv_val >= 20, but its scan goes to every fragment;
+# PRIMARY starts with the base key, so each parent row's range goes to
+# the 4 fragments of its interval.
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ent = e.fe_id AND v.fv_ts = e.fe_seg
+WHERE v.fv_val >= 20
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_15.out
+let $QUERY=
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ent = e.fe_id AND v.fv_ts = e.fe_seg
+WHERE v.fv_val >= 20
+GROUP BY e.fe_seg;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Index: PRIMARY(fv_ent, fv_ts, fv_id)' $EXPLAIN_FILE
+--exec grep -qF 'Pruning: fanout interval of 4 fragments on (fv_ent)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--echo == Expected result ==
+--sorted_result
+SELECT e.fe_seg, COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ent = e.fe_id AND v.fv_ts = e.fe_seg
+WHERE v.fv_val >= 20
+GROUP BY e.fe_seg|
+
+--echo
+--echo === fj-16: an index that does not start with the base key ===
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ts = e.fe_seg
+WHERE e.fe_id <= 3;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_fj_16.out
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ts = e.fe_seg
+WHERE e.fe_id <= 3;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'Index: k_tev(fv_ts, fv_ent, fv_val)' $EXPLAIN_FILE
+--exec grep -qF 'Pruning: none (the index does not start with the base key)' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--echo == Expected result ==
+SELECT COUNT(*) AS cnt, SUM(v.fv_val) AS total
+FROM fj_ent AS e
+JOIN fj_evx AS v ON v.fv_ts = e.fe_seg
+WHERE e.fe_id <= 3|
+
 DELIMITER ;|
 
 --disable_query_log
 --disable_warnings
+DROP TABLE fj_evx;
 DROP TABLE fj_evk4;
 DROP TABLE fj_evk48;
 DROP TABLE fj_evk;
