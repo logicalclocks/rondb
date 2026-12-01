@@ -291,6 +291,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<arith_expr> arith_expr
 %type<arith_expr_list> arith_expr_list
 %type<conditional_expression> where_opt cond_expr having_opt in_list
+%type<conditional_expression> substring_spec
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
@@ -427,7 +428,22 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $1.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = $1.name;
+                                          $$->next = NULL;
+                                        }
+/* SUBSTRING of a column as a SELECT output: a GROUP BY key of an aggregate
+ * query.  It is a COLUMN output of the column, with the position and the
+ * length of the substring. */
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN;
+                                          $$->column.col_idx = $1->substring.arg->col_idx;
+                                          $$->column.substr_pos = $1->substring.pos;
+                                          $$->column.substr_len = $1->substring.len;
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                         }
 /* RONDB-1135: AVRO(column) prints the Avro-decoded JSON value of a binary
@@ -440,6 +456,8 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $3.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                           if (!context->avro_output($1, @1, $$)) YYERROR;
@@ -761,18 +779,7 @@ cond_expr:
 | T_DATE_ADD T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_ADD, $5); }
 | T_DATE_SUB T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_SUB, $5); }
 | T_EXTRACT T_LEFT interval_type T_FROM cond_expr T_RIGHT   { initptr($$); $$->op = T_EXTRACT; $$->extract.interval_type = $3; $$->extract.arg = $5; }
-/* SUBSTRING of a column, with the position and the optional length as
- * integer constants (RonSQLPreparer::Context::substring()).  The arguments
- * are parsed as conditions so that anything else is refused with a message
- * that says what is supported, not as a syntax error. */
-| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_RIGHT
-                                        { $$ = context->substring($3, $5, NULL); }
-| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_COMMA cond_expr T_RIGHT
-                                        { $$ = context->substring($3, $5, $7); }
-| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_RIGHT
-                                        { $$ = context->substring($3, $5, NULL); }
-| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_FOR cond_expr T_RIGHT
-                                        { $$ = context->substring($3, $5, $7); }
+| substring_spec                        { $$ = $1; }
 | aggfun T_LEFT arith_expr T_RIGHT    {
                                           initptr($$);
                                           $$->op = $1;
@@ -883,6 +890,21 @@ in_list:
   cond_expr                             { init_cond($$, $1, T_COMMA, NULL); }
 | in_list T_COMMA cond_expr            { init_cond($$, $3, T_COMMA, $1); }
 
+/* SUBSTRING of a column, with the position and the optional length as
+ * integer constants (RonSQLPreparer::Context::substring()).  The arguments
+ * are parsed as conditions so that anything else is refused with a message
+ * that says what is supported, not as a syntax error.  It is an operand of
+ * a condition, a SELECT output and a GROUP BY key. */
+substring_spec:
+  T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_FOR cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+
 having_opt:
   %empty                                { $$ = NULL; }
 | T_HAVING cond_expr                    { $$ = $2; }
@@ -897,7 +919,21 @@ groupby_cols:
 | groupby_cols T_COMMA groupby_col      { $$ = $1; $$.append($3); }
 
 groupby_col:
-  column_ref                            { initptr($$); $$->col_idx = $1.column_idx(context); $$->next = NULL; }
+  column_ref                            {
+                                          initptr($$);
+                                          $$->col_idx = $1.column_idx(context);
+                                          $$->substr_pos = 0;
+                                          $$->substr_len = 0;
+                                          $$->next = NULL;
+                                        }
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->col_idx = $1->substring.arg->col_idx;
+                                          $$->substr_pos = $1->substring.pos;
+                                          $$->substr_len = $1->substring.len;
+                                          $$->next = NULL;
+                                        }
 
 orderby_opt:
   %empty                                { $$ = NULL; }
@@ -918,6 +954,13 @@ orderby_col:
     $$->col_idx = $1.column_idx(context);
     $$->ascending = $2;
     $$->next = NULL;
+  }
+/* Parsed so that it is refused with a message that says what is supported
+ * (the alias of the SELECT output), not as a syntax error. */
+| substring_spec sort_direction_opt
+  {
+    context->orderby_substring($1, $2);
+    $$ = NULL;
   }
 
 sort_direction_opt:

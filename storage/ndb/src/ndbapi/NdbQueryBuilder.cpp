@@ -801,12 +801,6 @@ int NdbQueryOptionsImpl::copyAggregation(const NdbAggregator &src) {
   if (unlikely(!src.finalized())) {
     return Err_FinaliseNotCalled;
   }
-  /* NdbAggregator::GroupBySubstr: the join aggregation of the data nodes
-   * does not group by a SUBSTRING of a column yet (they reject the
-   * program, JoinAggInterpreter::Init). */
-  if (unlikely(src.uses_group_key_substr())) {
-    return Err_FunctionNotImplemented;
-  }
   const Uint32 len = src.instructions_length();
   if (len == 0) {
     return 0;

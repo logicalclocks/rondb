@@ -1707,7 +1707,8 @@ void NdbAggregator::groupByKeyType(Uint32 i, Uint32* type,
 }
 
 bool NdbAggregator::groupBySubstrColumn(const NdbDictionary::Column* col,
-                                        Uint32 pos, Uint32 len) {
+                                        Uint32 col_id, Uint32 pos,
+                                        Uint32 len) {
   if (pos == 0 || pos > 0xFFFF || len > 0xFFFF) {
     SetError(kErrSubstrRange);
     return false;
@@ -1724,7 +1725,6 @@ bool NdbAggregator::groupBySubstrColumn(const NdbDictionary::Column* col,
   /* The GROUP BY word names the column.  Finalize() adds the
    * kOpGroupKeySubstr words: the GROUP BY words of all columns come
    * first in the program. */
-  const Uint32 col_id = static_cast<Uint32>(col->getAttrId());
   buffer_[curr_prog_pos_++] =
       (col_id << 16) | (col->getType() & AGG_GB_COL_TYPE_MASK);
 
@@ -1752,7 +1752,8 @@ bool NdbAggregator::GroupBySubstr(const char* name, Uint32 pos, Uint32 len) {
     SetError(kErrInvalidColumnName);
     return false;
   }
-  return groupBySubstrColumn(col, pos, len);
+  return groupBySubstrColumn(col, static_cast<Uint32>(col->getAttrId()), pos,
+                             len);
 }
 
 bool NdbAggregator::GroupBySubstr(Int32 col_id, Uint32 pos, Uint32 len) {
@@ -1765,7 +1766,19 @@ bool NdbAggregator::GroupBySubstr(Int32 col_id, Uint32 pos, Uint32 len) {
     SetError(kErrInvalidColumnId);
     return false;
   }
-  return groupBySubstrColumn(col, pos, len);
+  return groupBySubstrColumn(col, static_cast<Uint32>(col->getAttrId()), pos,
+                             len);
+}
+
+bool NdbAggregator::GroupByLinkedSubstr(Uint32 position,
+                                        const NdbDictionary::Column *parentCol,
+                                        Uint32 pos, Uint32 len) {
+  if (parentCol == nullptr || position >= AGG_LINKED_COL_FLAG) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  return groupBySubstrColumn(parentCol, position | AGG_LINKED_COL_FLAG, pos,
+                             len);
 }
 
 bool NdbAggregator::GroupBy(const char* name) {

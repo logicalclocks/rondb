@@ -15,10 +15,10 @@
 # instruction READ_ATTR_SUBSTR_TO_MEM (RONDB-1167), so it rejects the
 # filter of each of the 51 plain scans of the test (47 single
 # comparisons, 4 combined filters) once for each of the 8 fragments,
-# and the interpreter runs it: 51 * 8 = 408.  The aggregation scans
-# compile: the kOpGroupKeySubstr words of a GROUP BY SUBSTRING program
-# are skipped by the JIT, and the filter of an aggregation scan is not
-# offered to it.
+# and the interpreter runs it: 51 * 8 = 408.  The aggregation scans and
+# the join aggregations compile: the kOpGroupKeySubstr words of a GROUP
+# BY SUBSTRING program are skipped by the JIT, and the filter of an
+# aggregation scan is not offered to it.
 SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
 --source suite/ndb_push_agg/t/testSubstrPushdown.test
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)

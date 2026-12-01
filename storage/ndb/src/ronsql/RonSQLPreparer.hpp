@@ -250,6 +250,13 @@ public:
         struct ConditionalExpression* value,
         struct ConditionalExpression* pos,
         struct ConditionalExpression* len);
+    // `spec`, from substring(), as a SELECT output or a GROUP BY key.
+    // Throws (UNSUPPORTED) inside a subquery or a CTE body.
+    void substring_key(const struct ConditionalExpression* spec);
+    // ORDER BY SUBSTRING(...): always throws (UNSUPPORTED).  ORDER BY
+    // takes the alias of the SELECT output instead.
+    void orderby_substring(const struct ConditionalExpression* spec,
+                           bool ascending);
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -725,6 +732,24 @@ private:
   [[noreturn]] void throw_parse_error(int parse_result);
   void resolve_orderby_aliases();
   void canonicalize_orderby_columns();
+  // SUBSTRING(col, pos [, len]) as a SELECT output or a GROUP BY key of
+  // the main statement (RONDB-1167): throws (UNSUPPORTED) for a statement
+  // that is not an aggregate query of one table without a WITH clause.
+  // check_substring_keys() runs on the statement as parsed,
+  // check_substring_key_columns() once the columns are resolved: it also
+  // needs a CHAR or VARCHAR column and data nodes that group by a
+  // SUBSTRING.
+  void check_substring_keys();
+  void check_substring_key_columns();
+  // A GROUP BY name that is the alias of a column or SUBSTRING output
+  // becomes that output's key, unless a table of the statement has a
+  // column of that name (MySQL groups by the column then).  have_tables
+  // is false when there is no dictionary (EXPLAIN without a cluster
+  // connection): the alias is taken.
+  void resolve_groupby_aliases(bool have_tables);
+  // True if the table of a single-table statement, or a table of the
+  // join plan of a join, has a column `name`.
+  bool from_tables_have_column(const char* name) const;
   static bool same_resolved_column(const QueryScope::ResolvedColumnRef& a,
                                    const QueryScope::ResolvedColumnRef& b);
   bool has_width(size_t pos);

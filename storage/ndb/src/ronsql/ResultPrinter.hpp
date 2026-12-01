@@ -214,7 +214,6 @@ private:
 
   DynamicArray<uint> m_groupby_cols;
   DynamicArray<Outputs*> m_outputs;
-  DynamicArray<uint> m_col_idx_groupby_map;
   bool m_json_output;
   bool m_utf8_output;
   bool m_tsv_output;

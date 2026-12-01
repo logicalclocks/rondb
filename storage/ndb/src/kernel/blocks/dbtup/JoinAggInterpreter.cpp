@@ -148,17 +148,6 @@ bool JoinAggInterpreter::Init(const Uint32* prog) {
   /* Common post-allocation steps. */
   initSharedAfterAlloc(prog);
 
-  /* kOpGroupKeySubstr: the group prologue of this class does not apply
-   * the transform yet (ProcessRec, and the keys of a CTE are also its
-   * lookup keys).  The NDB API refuses such a program in a pushed join. */
-  if (m_gb_key_substr) {
-    g_eventLogger->warning("JoinAggInterpreter::Init: aggregation program "
-        "rejected: SUBSTRING of a GROUP BY column is not supported in a "
-        "join aggregation");
-    m_program_rejected = true;
-    return false;
-  }
-
   /* kOpAvg hidden-slot assignment (cte_avg_plan.md).  Walk the agg
    * program once: each kOpAvg's visible dst slot gets a hidden COUNT
    * companion appended AFTER the header's slot count, so visible
@@ -1652,9 +1641,18 @@ Int32 JoinAggInterpreter::ProcessRec(Dbtup* block_tup,
               "(pos=%u words=%u)", position, m_attr_read_pos, words);
           return ZAGG_OTHER_ERROR;
         }
-        memcpy(m_attr_read_buf + m_attr_read_pos, ah, words * sizeof(Uint32));
-        header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + m_attr_read_pos);
+        const Uint32 col_pos = m_attr_read_pos;
+        memcpy(m_attr_read_buf + col_pos, ah, words * sizeof(Uint32));
+        header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + col_pos);
         m_attr_read_pos += words;
+        if (m_gb_types[i].substrPos != 0) {
+          thrjamDebug(jamBuf);
+          /* kOpGroupKeySubstr: the key is a SUBSTRING of the linked
+           * column.  The value came in a request: one that is not of the
+           * column's type fails the row. */
+          Int32 err = applyGBKeySubstr(i, col_pos);
+          if (unlikely(err != 0)) return err;
+        }
       } else {
         if (m_null_local_columns) {
           thrjam(jamBuf);
@@ -1677,16 +1675,24 @@ Int32 JoinAggInterpreter::ProcessRec(Dbtup* block_tup,
                 "aborting query", m_gb_cols[i] >> 16);
             return ZAGG_OTHER_ERROR;
           }
+          const Uint32 col_pos = m_attr_read_pos;
           int ret = block_tup->readSingleAttribute(
               req_struct, m_gb_cols[i] >> 16,
-              m_attr_read_buf + m_attr_read_pos,
-              g_attr_read_buf_len_ - m_attr_read_pos);
+              m_attr_read_buf + col_pos,
+              g_attr_read_buf_len_ - col_pos);
           if (ret < 0) {
             DEB_AGG(("read group by column error: %d", ret));
             return -ret;
           }
-          header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + m_attr_read_pos);
+          header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + col_pos);
           m_attr_read_pos += Uint32(ret);
+          if (m_gb_types[i].substrPos != 0) {
+            thrjamDebug(jamBuf);
+            /* kOpGroupKeySubstr: the key is a SUBSTRING of the column.
+             * The NULL of a NULL-extended row, above, stays a NULL. */
+            Int32 err = applyGBKeySubstr(i, col_pos);
+            if (unlikely(err != 0)) return err;
+          }
         }
       }
     }

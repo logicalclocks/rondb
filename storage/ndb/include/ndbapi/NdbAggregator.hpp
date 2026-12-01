@@ -447,12 +447,17 @@ class NdbAggregator {
    * Longvarchar when it can be longer than 255 bytes
    * (NdbSqlUtil::substr_result_type), with the id of the column.
    * The words that tell the data node are added by Finalize().  Needs
-   * data nodes with ndbd_support_substr_pushdown (error 4576).  Not
-   * supported in a pushed join or in a CTE: NdbQueryOptions::
-   * setAggregation and NdbQueryBuilder::defineCte refuse such a
-   * program. */
+   * data nodes with ndbd_support_substr_pushdown (error 4576).
+   * GroupByLinkedSubstr is the same for a column of a parent table of a
+   * pushed join, at `position` of the linked projection, as
+   * GroupByLinked.  Not supported in a CTE: NdbQueryBuilder::defineCte
+   * refuses such a program, since the columns of a CTE are typed from
+   * the columns its body groups by. */
   bool GroupBySubstr(const char* name, Uint32 pos, Uint32 len);
   bool GroupBySubstr(Int32 col_id, Uint32 pos, Uint32 len);
+  bool GroupByLinkedSubstr(Uint32 position,
+                           const NdbDictionary::Column *parentCol,
+                           Uint32 pos, Uint32 len);
 
   // Embedded interpreter support for CASE expressions
   bool EmbeddedInterp(Uint32 embedded_length);
@@ -683,8 +688,10 @@ class NdbAggregator {
    * GROUP BY key i, whose column gb_columns_[i] is known: those of the
    * column, or of the SUBSTRING of it (GroupBySubstr). */
   void groupByKeyType(Uint32 i, Uint32* type, Uint32* declared) const;
-  bool groupBySubstrColumn(const NdbDictionary::Column* col, Uint32 pos,
-                           Uint32 len);
+  // col_id is the id in the GROUP BY word: the attribute id of a column
+  // of the table, or a linked position with AGG_LINKED_COL_FLAG.
+  bool groupBySubstrColumn(const NdbDictionary::Column* col, Uint32 col_id,
+                           Uint32 pos, Uint32 len);
   bool disk_columns_;
   bool uses_wide_type_;   // any LoadColumn type > 31 (DATETIME2/TIMESTAMP2)
   bool single_row_mode_;  // single-row CTE projection program: GROUP BY

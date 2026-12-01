@@ -328,6 +328,12 @@ struct Outputs
     struct
     {
       Uint32 col_idx;
+      // SUBSTRING(column, substr_pos [, substr_len]) of the column, a
+      // GROUP BY key of an aggregate query (RONDB-1167).  substr_pos 0 is
+      // the column itself; substr_len 0 a substring to the end of the
+      // value.  col_idx is the column in both cases.
+      Uint32 substr_pos;
+      Uint32 substr_len;
     } column;
     struct
     {
@@ -431,6 +437,10 @@ struct ConditionalExpression
 struct GroupbyColumns
 {
   Uint32 col_idx;
+  // GROUP BY SUBSTRING(column, substr_pos [, substr_len]), as for
+  // Outputs::column: substr_pos 0 is GROUP BY the column itself.
+  Uint32 substr_pos;
+  Uint32 substr_len;
   struct GroupbyColumns* next;
 };
 

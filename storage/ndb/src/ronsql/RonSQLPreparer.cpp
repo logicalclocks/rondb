@@ -1484,6 +1484,114 @@ RonSQLPreparer::prepare_projection_only_query()
   }
 }
 
+// True if a SELECT output or a GROUP BY key of the statement is a
+// SUBSTRING of a column.
+static bool
+has_substring_key(const SelectStatement& stmt)
+{
+  for (const Outputs* o = stmt.outputs; o != NULL; o = o->next)
+  {
+    if (o->type == Outputs::Type::COLUMN && o->column.substr_pos != 0)
+      return true;
+  }
+  for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->substr_pos != 0) return true;
+  }
+  return false;
+}
+
+/*
+ * RONDB-1167: a SUBSTRING output or GROUP BY key is the GROUP BY key of a
+ * pushed aggregation, of one table or of a join
+ * (NdbAggregator::GroupBySubstr, GroupByLinkedSubstr).  The other
+ * statement shapes are refused here, on the statement as it was written:
+ * the paths that run them, and the rewrites of CTEs and of subqueries in
+ * the SELECT list, take a COLUMN output and a GROUP BY key for the column
+ * itself.  A subquery in WHERE is prepared and run as a statement of its
+ * own, so it is not affected.  SUBSTRING inside a CTE body or a subquery
+ * is refused when it is parsed (Context::substring_key), and a statement
+ * without an aggregate function after its outputs are registered
+ * (parse()).
+ */
+void
+RonSQLPreparer::check_substring_keys()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_substring_key(ast)) return;
+  require_unsupported(
+      ast.cte_list == NULL,
+      "SUBSTRING in the SELECT list or in GROUP BY is not supported in a "
+      "statement with a WITH clause.");
+  for (const Outputs* o = ast.outputs; o != NULL; o = o->next)
+  {
+    require_unsupported(
+        o->type != Outputs::Type::SUBQUERY_AGG,
+        "SUBSTRING in the SELECT list or in GROUP BY is not supported "
+        "together with a subquery in the SELECT list.");
+  }
+}
+
+/*
+ * The columns of the SUBSTRING outputs and GROUP BY keys, once the main
+ * scope has resolved them (load_single_table, load_join): a SUBSTRING is
+ * taken of a CHAR or VARCHAR column with a character set, by data nodes
+ * that group by one.  Checked here, before any scan:
+ * NdbAggregator::GroupBySubstr would refuse the column when the statement
+ * runs.
+ */
+void
+RonSQLPreparer::check_substring_key_columns()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_substring_key(ast)) return;
+  const QueryScope::ResolvedColumnRef* resolved =
+      m_main_scope.resolved_columns;
+  ronsql_require_bug(resolved != NULL,
+                     "SUBSTRING keys are checked before the columns are "
+                     "resolved.");
+  const Outputs* o = ast.outputs;
+  const GroupbyColumns* gb = ast.groupby_columns;
+  while (o != NULL || gb != NULL)
+  {
+    // The outputs first, then the GROUP BY keys
+    Uint32 col_idx = 0;
+    bool is_substring = false;
+    if (o != NULL)
+    {
+      is_substring = o->type == Outputs::Type::COLUMN &&
+                     o->column.substr_pos != 0;
+      if (is_substring) col_idx = o->column.col_idx;
+      o = o->next;
+    }
+    else
+    {
+      is_substring = gb->substr_pos != 0;
+      col_idx = gb->col_idx;
+      gb = gb->next;
+    }
+    if (!is_substring) continue;
+    ronsql_require_bug(col_idx < m_columns.size(),
+                       "A SUBSTRING key has a column index out of range.");
+    const QueryScope::ResolvedColumnRef& ref = resolved[col_idx];
+    const NdbDictionary::Column* col =
+        ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn
+            ? ref.dict_column : NULL;
+    const bool is_string =
+        col != NULL && col->getCharset() != NULL &&
+        (col->getType() == NdbDictionary::Column::Char ||
+         col->getType() == NdbDictionary::Column::Varchar ||
+         col->getType() == NdbDictionary::Column::Longvarchar);
+    require_unsupported(
+        is_string, "SUBSTRING is supported on CHAR and VARCHAR columns only.");
+  }
+  require_unsupported(
+      ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion()),
+      "SUBSTRING is not supported until every data node runs RonDB "
+      "26.10.1 or later.");
+}
+
 void
 RonSQLPreparer::parse()
 {
@@ -1512,6 +1620,9 @@ RonSQLPreparer::parse()
     // Before the rewrites below resolve CTE names without the qualifier.
     reject_qualified_cte_references();
     reject_cte_references_in_subqueries();
+    // RONDB-1167: on the statement as written, before the rewrites below,
+    // which take an output and a GROUP BY key for a plain column.
+    check_substring_keys();
     // RONDB-1124 (m3_run6_plan.md C2): MIN / MAX over one single-group CTE
     // (the fs_point form) becomes the single-table aggregate over the body.
     // It swaps the main compiler for the body's, so it must run before the
@@ -1522,6 +1633,11 @@ RonSQLPreparer::parse()
     // main aggregates a new compiler, so it too runs before registration.
     route_lastn_aggregate_to_api();
     const bool uses_aggregate_execution = register_main_outputs();
+    // RONDB-1167: a statement without aggregates returns rows, not groups.
+    require_unsupported(
+        uses_aggregate_execution || !has_substring_key(m_context.ast_root),
+        "SUBSTRING in the SELECT list is supported only as a GROUP BY key of "
+        "a query with an aggregate function, such as COUNT(*).");
     // Part B (join_nest_semantics_plan.md): LEFT->INNER promotion must
     // run before the non-aggregate gate (whose INNER-below-LEFT check
     // is thereby demoted to a defensive dead-man's check) and applies
@@ -1832,6 +1948,74 @@ RonSQLPreparer::resolve_orderby_aliases()
 }
 
 /*
+ * GROUP BY <alias> (RONDB-1167, TPC-H Q22 groups by the alias of a
+ * SUBSTRING): MySQL takes a GROUP BY name for a column of the FROM tables
+ * first and for the alias of a SELECT output otherwise.  So a GROUP BY
+ * name that is not a column of the table, and is the alias of a column or
+ * SUBSTRING output, becomes that output's key.  The registry entry of the
+ * name is marked as an alias, as resolve_orderby_aliases() does, so that
+ * the column lookup does not look it up as a column.  A name that is
+ * neither stays as it is, and the column lookup reports it.
+ *
+ * The tables are the table of load_single_table() or the tables of the
+ * join plan of load_join() (from_tables_have_column()); without a
+ * dictionary (have_tables false) no name is a known column, and the alias
+ * is taken.
+ */
+bool
+RonSQLPreparer::from_tables_have_column(const char* name) const
+{
+  if (!is_join_query())
+    return m_main_scope.table != NULL &&
+           m_main_scope.table->getColumn(name) != NULL;
+  const JoinPlan& plan = m_main_scope.join_plan;
+  for (Uint32 t = 0; t < plan.num_ops; t++)
+  {
+    if (plan.ops[t].table != NULL &&
+        plan.ops[t].table->getColumn(name) != NULL)
+      return true;
+  }
+  return false;
+}
+
+void
+RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
+{
+  for (GroupbyColumns* gb = m_context.ast_root.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->substr_pos != 0) continue;
+    const Uint32 col_idx = gb->col_idx;
+    // Only unqualified names can be aliases
+    if (m_column_qualifiers.size() > col_idx &&
+        m_column_qualifiers[col_idx].c_str() != NULL)
+      continue;
+    const char* name = m_columns[col_idx].c_str();
+    if (have_tables && from_tables_have_column(name)) continue;
+    Uint32 output_pos = 0;
+    const Outputs* out = find_orderby_output(
+        m_context.ast_root.outputs, name, output_pos);
+    if (out == NULL || out->type != Outputs::Type::COLUMN) continue;
+    // An output without an alias has the name of its column, which is
+    // the registry entry of this GROUP BY name: nothing to resolve.
+    if (out->column.substr_pos == 0 && out->column.col_idx == col_idx)
+      continue;
+    // The entry of the name stays a column when it is also the column of
+    // the output (SUBSTRING(c ...) AS c, without a dictionary).
+    const bool shares_entry_with_column = (out->column.col_idx == col_idx);
+    gb->col_idx = out->column.col_idx;
+    gb->substr_pos = out->column.substr_pos;
+    gb->substr_len = out->column.substr_len;
+    if (!shares_entry_with_column)
+    {
+      while (m_col_is_alias.size() <= col_idx)
+        m_col_is_alias.push(false);
+      m_col_is_alias[col_idx] = true;
+    }
+  }
+}
+
+/*
  * Two resolved column references denote the same underlying column when
  * they landed on the same join-plan op and the same stored attribute
  * (or the same CTE result column).  Used to unify differently-spelled
@@ -1883,10 +2067,12 @@ RonSQLPreparer::canonicalize_orderby_columns()
     Uint32 ob_idx = ob->col_idx;
     if (ob_idx >= num_cols)
       continue;
+    // A GROUP BY SUBSTRING(col ...) is not a GROUP BY col: ORDER BY col
+    // does not name it, under any spelling.
     bool literal_match = false;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->col_idx == ob_idx)
+      if (gb->substr_pos == 0 && gb->col_idx == ob_idx)
       {
         literal_match = true;
         break;
@@ -1900,7 +2086,7 @@ RonSQLPreparer::canonicalize_orderby_columns()
       continue;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->col_idx >= num_cols)
+      if (gb->substr_pos != 0 || gb->col_idx >= num_cols)
         continue;
       if (same_resolved_column(obr, resolved[gb->col_idx]))
       {
@@ -1959,7 +2145,14 @@ RonSQLPreparer::load()
   // m_conf.ndb is available. If m_conf.ndb is not available, we'll still be
   // able to do a partial EXPLAIN SELECT, so no need to fail yet.
   Ndb* ndb = m_conf.ndb;
-  if (ndb == NULL) return;
+  if (ndb == NULL)
+  {
+    // Without a dictionary a GROUP BY name that is an output alias cannot
+    // be a known column of the table: it is taken for the alias.
+    if (m_context.ast_root.cte_list == NULL)
+      resolve_groupby_aliases(/*have_tables=*/false);
+    return;
+  }
 
   // Populate m_dict
   m_dict = ndb->getDictionary();
@@ -2157,6 +2350,9 @@ RonSQLPreparer::load_single_table()
     throw RonSQLMaybeStaleSchema("Index's table id/version did not match"
                                  " table's object id/version.");
   }
+  // GROUP BY <alias of a SELECT output>, now that the table tells whether
+  // the name is a column.  Before the lookup below, which skips aliases.
+  resolve_groupby_aliases(/*have_tables=*/true);
   // Populate resolved_columns for the single-table path. Join queries use
   // resolve_columns_for_scope().
   QueryScope::ResolvedColumnRef* resolved =
@@ -2192,6 +2388,7 @@ RonSQLPreparer::load_single_table()
   }
   m_main_scope.resolved_columns = resolved;
   check_enum_set_columns(m_main_scope);  // T-15
+  check_substring_key_columns();  // RONDB-1167
   // F-9, F-11: before plan_index_and_filter takes keys, bounds and
   // filters from the WHERE.
   m_context.ast_root.where_expression = exact_constant_comparisons(
@@ -3107,6 +3304,8 @@ RonSQLPreparer::rewrite_lastn_cte_bodies()
     {
       GroupbyColumns* gb = m_amalloc->alloc_exc<GroupbyColumns>(1);
       gb->col_idx = o->column.col_idx;
+      gb->substr_pos = 0;
+      gb->substr_len = 0;
       gb->next = NULL;
       if (gb_tail == NULL) gb_head = gb;
       else gb_tail->next = gb;
@@ -4171,8 +4370,17 @@ RonSQLPreparer::load_join()
   // Set m_main_scope.table to root table (used by existing code paths)
   m_main_scope.table = m_main_scope.join_plan.ops[0].table;
 
+  // GROUP BY <alias of a SELECT output> (RONDB-1167), now that the join
+  // plan has the tables that tell whether the name is a column.  Before
+  // the resolution below, which skips aliases.  Not with CTEs or
+  // SELECT-list subqueries, whose rewrites have built GROUP BY lists of
+  // their own.
+  if (m_context.ast_root.cte_list == NULL && !m_has_select_subqueries)
+    resolve_groupby_aliases(/*have_tables=*/true);
+
   resolve_columns_for_scope(m_main_scope, m_context.ast_root, true);
   check_enum_set_columns(m_main_scope);  // T-15
+  check_substring_key_columns();  // RONDB-1167
 
   // F-9, F-11: comparisons with a stored column; those with a CTE output
   // follow in load(), once the CTE body scopes exist.
@@ -6204,6 +6412,8 @@ RonSQLPreparer::orderby_stored_column(
     const Outputs* o = ast_root.outputs;
     for (Uint32 i = 0; o != NULL && i < ob->output_idx; i++) o = o->next;
     if (o == NULL || o->type != Outputs::Type::COLUMN) return NULL;
+    // A SUBSTRING of the column does not sort as the column does.
+    if (o->column.substr_pos != 0) return NULL;
     col_idx = o->column.col_idx;
   } else {
     col_idx = ob->col_idx;
@@ -10355,6 +10565,8 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
 
     GroupbyColumns *gb = m_amalloc->alloc_exc<GroupbyColumns>(1);
     gb->col_idx = outer_col_idx;
+    gb->substr_pos = 0;
+    gb->substr_len = 0;
     gb->next = NULL;
     ast.groupby_columns = gb;
 
@@ -10366,6 +10578,8 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
           out->column.col_idx != outer_col_idx) {
         GroupbyColumns *extra = m_amalloc->alloc_exc<GroupbyColumns>(1);
         extra->col_idx = out->column.col_idx;
+        extra->substr_pos = 0;
+        extra->substr_len = 0;
         extra->next = NULL;
         // Append to end of GROUP BY list
         GroupbyColumns *last = ast.groupby_columns;
@@ -21638,8 +21852,21 @@ RonSQLPreparer::programAggregator(NdbAggregator* aggregator)
         m_main_scope.resolved_columns[groupby->col_idx];
     require_prm(col_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn,
                 "Single-table GROUP BY column is not a stored-table column.");
-    groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
-                    "Failed writing aggregation program. Please report a bug.");
+    if (groupby->substr_pos != 0)
+    {
+      // RONDB-1167: the data nodes group by the SUBSTRING of the column.
+      // check_substring_key_columns() has checked the column.
+      groupby_or_fail(aggregator,
+                      aggregator->GroupBySubstr((Int32)col_ref.attr_id,
+                                                groupby->substr_pos,
+                                                groupby->substr_len),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
+    else
+    {
+      groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
     groupby = groupby->next;
   }
   // Program aggregations
@@ -22504,9 +22731,23 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
         require_prm(
             col_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn,
             "Leaf GROUP BY column is not a stored-table column.");
-        groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
-                        "Failed writing aggregation program. "
-                        "Please report a bug.");
+        if (groupby->substr_pos != 0)
+        {
+          // RONDB-1167: the data nodes group by the SUBSTRING of the
+          // column.  check_substring_key_columns() has checked it.
+          groupby_or_fail(aggregator,
+                          aggregator->GroupBySubstr((Int32)col_ref.attr_id,
+                                                    groupby->substr_pos,
+                                                    groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else
+        {
+          groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
       }
     }
     else
@@ -22534,11 +22775,24 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
             "Linked GROUP BY column is not a stored-table column.");
         require_prm(col_ref.dict_column != NULL,
                     "Linked GROUP BY column descriptor is missing.");
-        groupby_or_fail(aggregator,
-                        aggregator->GroupByLinked(linked_proj_pos,
-                                                  col_ref.dict_column),
-                        "Failed writing aggregation program. "
-                        "Please report a bug.");
+        if (groupby->substr_pos != 0)
+        {
+          // RONDB-1167, as for a column of the leaf above
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinkedSubstr(
+                              linked_proj_pos, col_ref.dict_column,
+                              groupby->substr_pos, groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else
+        {
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinked(linked_proj_pos,
+                                                    col_ref.dict_column),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
       }
       linked_proj_pos++;
     }
@@ -24356,7 +24610,14 @@ RonSQLPreparer::print()
         if (is_avro_output(outputs))
           out << "CLIENT-SIDE AVRO DECODING: ";
         out << "C" << col_idx << ":"
-            << quoted_identifier(column_idx_to_name(col_idx)) << '\n';
+            << quoted_identifier(column_idx_to_name(col_idx));
+        if (outputs->column.substr_pos != 0)
+        {
+          out << " SUBSTRING from " << outputs->column.substr_pos;
+          if (outputs->column.substr_len != 0)
+            out << " for " << outputs->column.substr_len;
+        }
+        out << '\n';
       }
       break;
     case Outputs::Type::SUBQUERY_AGG:
@@ -24388,7 +24649,14 @@ RonSQLPreparer::print()
     {
       Uint32 col_idx = groupby->col_idx;
       out << "  C" << col_idx << ":"
-          << quoted_identifier(column_idx_to_name(col_idx)) << '\n';
+          << quoted_identifier(column_idx_to_name(col_idx));
+      if (groupby->substr_pos != 0)
+      {
+        out << " SUBSTRING from " << groupby->substr_pos;
+        if (groupby->substr_len != 0)
+          out << " for " << groupby->substr_len;
+      }
+      out << '\n';
       groupby = groupby->next;
     }
   }
@@ -25259,6 +25527,36 @@ RonSQLPreparer::Context::substring(struct ConditionalExpression* value,
     ce->substring.len = (Uint32)(len->constant_integer > MAX_ARG
                                      ? MAX_ARG : len->constant_integer);
   return ce;
+}
+
+void
+RonSQLPreparer::Context::substring_key(
+    const struct ConditionalExpression* spec)
+{
+  ronsql_require_bug(spec != NULL && spec->op == T_SUBSTRING &&
+                         spec->substring.arg != NULL &&
+                         spec->substring.arg->op == T_IDENTIFIER,
+                     "A SUBSTRING key is not a SUBSTRING of a column.");
+  // The outputs and the GROUP BY keys of a CTE body are the columns of the
+  // CTE, typed from the columns they name, and the rewrites of subqueries
+  // and CTEs copy them as plain columns.
+  if (m_subquery_depth > 0)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING in the SELECT list or in GROUP BY is only supported in "
+        "the outer query, not in a CTE body or subquery.");
+}
+
+void
+RonSQLPreparer::Context::orderby_substring(
+    const struct ConditionalExpression* spec, bool ascending)
+{
+  (void)spec;
+  (void)ascending;
+  throw RonSQLPermanentError(
+      RonSQLErrorClass::UNSUPPORTED,
+      "ORDER BY SUBSTRING(...) is not supported. Give the SUBSTRING in the "
+      "SELECT list an alias and use the alias in ORDER BY.");
 }
 
 /*

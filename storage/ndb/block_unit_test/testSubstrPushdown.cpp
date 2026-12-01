@@ -48,6 +48,18 @@
  * (so groups follow the collation: case, accents and, for PAD SPACE,
  * trailing spaces; a NULL column is a group of its own).
  *
+ * The same in a pushed join of substr_t with substr_bal (one row for most
+ * rows of substr_t, by the same id): with substr_t as the root, where the
+ * column reaches the aggregation at substr_bal as a linked value
+ * (GroupByLinkedSubstr), and with substr_t as the table read by its key,
+ * where the aggregation reads the column itself (GroupBySubstr).  Each
+ * program also counts the column the key is taken of, which it loads
+ * again after the key was cut out of it.  Every case runs a second time
+ * with error insert 4041, which makes the data nodes send groups to the
+ * API before the scan is done, so that the API merges partial groups by
+ * their SUBSTRING keys (the error insert does nothing in a build without
+ * ERROR_INSERT).
+ *
  * Schema (created by this test through mysqld):
  *   substr_t (
  *     id    INT NOT NULL PRIMARY KEY,
@@ -60,11 +72,18 @@
  *     lname VARCHAR(300) CHARACTER SET latin1 NOT NULL,
  *     acct  INT NOT NULL
  *   ) ENGINE=NDB
+ *   substr_bal (
+ *     id     INT NOT NULL PRIMARY KEY,
+ *     amount INT NOT NULL
+ *   ) ENGINE=NDB
  */
 
 #include <ndb_global.h>
 #include <ndb_opts.h>
 #include <NdbApi.hpp>
+#include <NdbRestarter.hpp>
+#include "NdbQueryBuilder.hpp"
+#include "NdbQueryOperation.hpp"
 
 #include <mysql.h>
 
@@ -254,7 +273,40 @@ static int setupSchema(MYSQL *conn) {
   return 0;
 }
 
+/* substr_bal: a row for the rows of substr_t except id 10 and the
+ * generated ids that 9 divides, and two rows, 100 and 101, without a row
+ * in substr_t.  amount is different in every row, so the COUNT(*) and the
+ * SUM(amount) of a group of a join tell which rows are in it. */
+static int setupJoinSchema(MYSQL *conn) {
+  if (runQuery(conn, "DROP TABLE IF EXISTS substr_bal") != 0) return -1;
+  if (runQuery(conn,
+        "CREATE TABLE substr_bal ("
+        "  id INT NOT NULL PRIMARY KEY,"
+        "  amount INT NOT NULL"
+        ") ENGINE=NDB") != 0) return -1;
+  std::string sql = "INSERT INTO substr_bal VALUES ";
+  bool first = true;
+  for (int id = 1; id <= 101; id++) {
+    bool present = false;
+    if (id <= rows[numRows - 1].id) {
+      present = (id != 10);
+    } else if (id >= firstGeneratedId && id <= lastGeneratedId) {
+      present = (id % 9 != 0);
+    } else {
+      present = (id >= 100);
+    }
+    if (!present) continue;
+    char row[64];
+    snprintf(row, sizeof(row), "%s(%d, %d)", first ? "" : ", ", id,
+             1000 + 3 * id);
+    sql += row;
+    first = false;
+  }
+  return runQuery(conn, sql.c_str());
+}
+
 static void dropSchema(MYSQL *conn) {
+  runQuery(conn, "DROP TABLE IF EXISTS substr_bal");
   runQuery(conn, "DROP TABLE IF EXISTS substr_t");
 }
 
@@ -1217,6 +1269,352 @@ static int runGroupByRefusals(const NdbDictionary::Table *tab) {
   return failed == 0 ? 0 : -1;
 }
 
+/* ------------------------------------------------------------------ */
+/* GROUP BY SUBSTRING(col, pos [, len]) in a pushed join               */
+/* ------------------------------------------------------------------ */
+
+/* COUNT(*), SUM(amount) and COUNT(col) of one group of the join */
+struct JoinGroup {
+  Uint64 count;
+  Int64 sum;
+  Uint64 colCount;
+};
+
+static bool joinGroupLess(const JoinGroup &a, const JoinGroup &b) {
+  if (a.count != b.count) return a.count < b.count;
+  if (a.sum != b.sum) return a.sum < b.sum;
+  return a.colCount < b.colCount;
+}
+
+static bool joinGroupEqual(const JoinGroup &a, const JoinGroup &b) {
+  return a.count == b.count && a.sum == b.sum && a.colCount == b.colCount;
+}
+
+static int runJoinGroupQuery(MYSQL *conn, const std::string &sql,
+                             std::vector<JoinGroup> &groups) {
+  groups.clear();
+  if (mysql_query(conn, sql.c_str()) != 0) {
+    fprintf(stderr, "SQL failed (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_RES *res = mysql_store_result(conn);
+  if (res == nullptr) {
+    fprintf(stderr, "No result (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_ROW row;
+  while ((row = mysql_fetch_row(res)) != nullptr) {
+    JoinGroup g;
+    g.count = strtoull(row[0], nullptr, 10);
+    g.sum = (row[1] == nullptr) ? 0 : strtoll(row[1], nullptr, 10);
+    g.colCount = strtoull(row[2], nullptr, 10);
+    groups.push_back(g);
+  }
+  mysql_free_result(res);
+  return 0;
+}
+
+/* SELECT COUNT(*), SUM(amount), COUNT(col) FROM substr_t JOIN substr_bal
+ * ON substr_bal.id = substr_t.id GROUP BY SUBSTRING(col, pos [, len]), as
+ * a pushed join.
+ *
+ * keyFromRoot: substr_t is scanned and substr_bal is read by its key.
+ * The aggregation runs at substr_bal, where the column of substr_t is a
+ * linked value: the key is GroupByLinkedSubstr of it, and COUNT(col)
+ * loads the same linked value.
+ * Otherwise substr_bal is scanned and substr_t is read by its key.  The
+ * aggregation runs at substr_t: the key is GroupBySubstr of its column,
+ * which COUNT(col) reads again, and amount is the linked value. */
+static int scanJoinGroups(Ndb *ndb, const NdbDictionary::Table *tTab,
+                          const NdbDictionary::Table *balTab,
+                          const KeySpec &key, bool keyFromRoot,
+                          std::vector<JoinGroup> &groups) {
+  groups.clear();
+  const NdbDictionary::Column *keyCol = tTab->getColumn(key.col);
+  const NdbDictionary::Column *amountCol = balTab->getColumn("amount");
+  if (keyCol == nullptr || amountCol == nullptr) {
+    fprintf(stderr, "No column %s or amount\n", key.col);
+    return -1;
+  }
+  const NdbDictionary::Table *rootTab = keyFromRoot ? tTab : balTab;
+  const NdbDictionary::Table *leafTab = keyFromRoot ? balTab : tTab;
+
+  NdbAggregator agg(leafTab);
+  bool ok = false;
+  if (keyFromRoot) {
+    ok = agg.GroupByLinkedSubstr(0, keyCol, key.pos, key.len) &&
+         agg.LoadColumn("amount", 0) && agg.Count(0, 0) && agg.Sum(1, 0) &&
+         agg.LoadLinkedColumn(0, 1, keyCol) && agg.Count(2, 1);
+  } else {
+    ok = agg.GroupBySubstr(key.col, key.pos, key.len) &&
+         agg.LoadLinkedColumn(0, 0, amountCol) && agg.Count(0, 0) &&
+         agg.Sum(1, 0) && agg.LoadColumn(key.col, 1) && agg.Count(2, 1);
+  }
+  if (!ok || !agg.Finalize()) {
+    fprintf(stderr, "Join aggregation program build failed: %s\n",
+            agg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    fprintf(stderr, "NdbQueryBuilder::create failed\n");
+    return -1;
+  }
+  const NdbQueryDef *queryDef = nullptr;
+  do {
+    const NdbQueryTableScanOperationDef *rootOp = qb->scanTable(rootTab);
+    if (rootOp == nullptr) {
+      fprintf(stderr, "scanTable failed: %s\n", qb->getNdbError().message);
+      break;
+    }
+    const NdbQueryOperand *joinKey[] = {qb->linkedValue(rootOp, "id"),
+                                        nullptr};
+    const NdbLinkedOperand *linked =
+        qb->linkedValue(rootOp, keyFromRoot ? key.col : "amount");
+    if (joinKey[0] == nullptr || linked == nullptr) {
+      fprintf(stderr, "linkedValue failed: %s\n", qb->getNdbError().message);
+      break;
+    }
+    NdbQueryOptions opts;
+    opts.setMatchType(NdbQueryOptions::MatchNonNull);
+    const int aggRc = opts.setAggregation(agg);
+    if (aggRc != 0) {
+      fprintf(stderr, "setAggregation failed: %d\n", aggRc);
+      break;
+    }
+    if (opts.addLinkedProjection(linked) != 0) {
+      fprintf(stderr, "addLinkedProjection failed\n");
+      break;
+    }
+    if (qb->readTuple(leafTab, joinKey, &opts) == nullptr) {
+      fprintf(stderr, "readTuple failed: %s\n", qb->getNdbError().message);
+      break;
+    }
+    queryDef = qb->prepare(ndb);
+    if (queryDef == nullptr) {
+      fprintf(stderr, "prepare failed: %s\n", qb->getNdbError().message);
+    }
+  } while (false);
+  qb->destroy();
+  if (queryDef == nullptr) {
+    return -1;
+  }
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    fprintf(stderr, "startTransaction failed: %s\n",
+            ndb->getNdbError().message);
+    queryDef->destroy();
+    return -1;
+  }
+  int result = -1;
+  NdbQuery *query = nullptr;
+  do {
+    query = trans->createQuery(queryDef);
+    if (query == nullptr) {
+      fprintf(stderr, "createQuery failed: %d %s\n",
+              trans->getNdbError().code, trans->getNdbError().message);
+      break;
+    }
+    if (trans->execute(NdbTransaction::NoCommit) != 0) {
+      fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
+              trans->getNdbError().message);
+      break;
+    }
+    NdbQuery::NextResultOutcome outcome;
+    while ((outcome = query->nextResult(true)) ==
+           NdbQuery::NextResult_gotRow) {
+    }
+    if (outcome == NdbQuery::NextResult_error) {
+      fprintf(stderr, "nextResult failed: %d %s\n",
+              query->getNdbError().code, query->getNdbError().message);
+      break;
+    }
+    NdbAggregator *resultAgg = query->getAggregator();
+    if (resultAgg == nullptr) {
+      fprintf(stderr, "The query has no aggregator\n");
+      break;
+    }
+    bool bad = false;
+    while (!bad) {
+      NdbAggregator::ResultRecord rec = resultAgg->FetchResultRecord();
+      if (rec.end()) break;
+      NdbAggregator::Column keyValue = rec.FetchGroupbyColumn();
+      NdbAggregator::Column endCol = rec.FetchGroupbyColumn();
+      NdbAggregator::Result count = rec.FetchAggregationResult();
+      NdbAggregator::Result sum = rec.FetchAggregationResult();
+      NdbAggregator::Result colCount = rec.FetchAggregationResult();
+      NdbAggregator::Result endRes = rec.FetchAggregationResult();
+      KeyValue decoded;
+      if (keyValue.end() || !endCol.end() || count.end() || sum.end() ||
+          colCount.end() || !endRes.end() || count.is_null() ||
+          sum.is_null()) {
+        fprintf(stderr, "A group does not have a key, a COUNT, a SUM and a "
+                "COUNT\n");
+        bad = true;
+      } else if (keyValue.type() != key.type) {
+        fprintf(stderr, "Key %s has type %d, expected %d\n",
+                keySql(key).c_str(), (int)keyValue.type(), (int)key.type);
+        bad = true;
+      } else if (decodeKey(keyValue, decoded) != 0) {
+        fprintf(stderr, "Key %s: %u bytes do not hold a value of its "
+                "type\n", keySql(key).c_str(), keyValue.byte_size());
+        bad = true;
+      } else {
+        JoinGroup g;
+        g.count = count.data_uint64();
+        g.sum = sum.data_int64();
+        g.colCount = colCount.is_null() ? 0 : colCount.data_uint64();
+        groups.push_back(g);
+      }
+    }
+    if (!bad) {
+      result = 0;
+    }
+  } while (false);
+  if (query != nullptr) {
+    query->close();
+  }
+  ndb->closeTransaction(trans);
+  queryDef->destroy();
+  return result;
+}
+
+static void printJoinGroups(const char *what,
+                            const std::vector<JoinGroup> &list) {
+  fprintf(stderr, "  %s (%u groups):", what, (unsigned)list.size());
+  for (size_t i = 0; i < list.size(); i++) {
+    fprintf(stderr, " %llu/%lld/%llu", (unsigned long long)list[i].count,
+            (long long)list[i].sum, (unsigned long long)list[i].colCount);
+  }
+  fprintf(stderr, "\n");
+}
+
+static int checkJoinGroups(Ndb *ndb, MYSQL *conn,
+                           const NdbDictionary::Table *tTab,
+                           const NdbDictionary::Table *balTab,
+                           const char *label, const KeySpec &key,
+                           bool keyFromRoot) {
+  const std::string sql =
+      std::string("SELECT COUNT(*), SUM(substr_bal.amount), COUNT(") +
+      key.col + ") FROM substr_t JOIN substr_bal ON substr_bal.id = "
+      "substr_t.id GROUP BY " + keySql(key);
+  std::vector<JoinGroup> expected;
+  std::vector<JoinGroup> actual;
+  if (runJoinGroupQuery(conn, sql, expected) != 0) return -1;
+  if (scanJoinGroups(ndb, tTab, balTab, key, keyFromRoot, actual) != 0) {
+    fprintf(stderr, "FAIL %s: pushed join failed (GROUP BY %s, key from "
+            "the %s)\n", label, keySql(key).c_str(),
+            keyFromRoot ? "root" : "table read by key");
+    return -1;
+  }
+  std::sort(expected.begin(), expected.end(), joinGroupLess);
+  std::sort(actual.begin(), actual.end(), joinGroupLess);
+  if (expected.size() != actual.size() ||
+      !std::equal(expected.begin(), expected.end(), actual.begin(),
+                  joinGroupEqual)) {
+    fprintf(stderr, "FAIL %s: %s, key from the %s (COUNT(*)/SUM(amount)/"
+            "COUNT(col) of each group)\n", label, sql.c_str(),
+            keyFromRoot ? "root" : "table read by key");
+    printJoinGroups("mysqld", expected);
+    printJoinGroups("join  ", actual);
+    return -1;
+  }
+  if (expected.size() < 3) {
+    fprintf(stderr, "FAIL %s: %s gives %u groups, so the case tests "
+            "nothing\n", label, sql.c_str(), (unsigned)expected.size());
+    return -1;
+  }
+  V("  OK  %-14s %-5s %3u groups  %s\n", label,
+    keyFromRoot ? "root" : "leaf", (unsigned)expected.size(), sql.c_str());
+  return 0;
+}
+
+static int runJoinGroupBy(Ndb *ndb, MYSQL *conn,
+                          const NdbDictionary::Table *tTab,
+                          const NdbDictionary::Table *balTab) {
+  const NdbDictionary::Column::Type vc = NdbDictionary::Column::Varchar;
+  const NdbDictionary::Column::Type lvc = NdbDictionary::Column::Longvarchar;
+  const KeySpec keys[] = {
+      makeKey("phone", "latin1", 1, 2, vc),
+      makeKey("vname", "latin1", 1, 2, vc),
+      makeKey("uname", "utf8mb4", 1, 1, vc),
+      /* The key of row 15 is one byte longer than the CHAR(6) */
+      makeKey("uchr", "utf8mb4", 1, 0, vc),
+      makeKey("lname", "latin1", 1, 0, lvc),
+  };
+  const char *const labels[] = {"join-phone", "join-vname", "join-uname",
+                                "join-uchr", "join-lname"};
+  const int numKeys = sizeof(keys) / sizeof(keys[0]);
+  int failed = 0;
+  for (int k = 0; k < numKeys; k++) {
+    if (checkJoinGroups(ndb, conn, tTab, balTab, labels[k], keys[k],
+                        true) != 0) {
+      failed++;
+    }
+    if (checkJoinGroups(ndb, conn, tTab, balTab, labels[k], keys[k],
+                        false) != 0) {
+      failed++;
+    }
+  }
+  if (failed != 0) {
+    fprintf(stderr, "%d of %d join GROUP BY cases failed\n", failed,
+            2 * numKeys);
+  }
+  return failed == 0 ? 0 : -1;
+}
+
+/* The join cases as they are, and again while the data nodes send groups
+ * to the API before the scan is done (error insert 4041) */
+static int runJoinTests(Ndb *ndb, MYSQL *conn, const char *connectString,
+                        const NdbDictionary::Table *tTab,
+                        const NdbDictionary::Table *balTab) {
+  V("\n=== Test: GROUP BY SUBSTRING in a pushed join ===\n");
+  int result = 0;
+  if (runJoinGroupBy(ndb, conn, tTab, balTab) != 0) result = -1;
+
+  V("\n=== Test: the same, with groups sent early (error insert 4041) "
+    "===\n");
+  NdbRestarter restarter(connectString);
+  if (restarter.insertErrorInAllNodes(4041) != 0) {
+    fprintf(stderr, "FAIL: could not set error insert 4041\n");
+    return -1;
+  }
+  if (runJoinGroupBy(ndb, conn, tTab, balTab) != 0) result = -1;
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    fprintf(stderr, "FAIL: could not clear error insert 4041\n");
+    result = -1;
+  }
+  return result;
+}
+
+/* A CTE types its columns from the columns its body groups by, so
+ * NdbQueryBuilder::defineCte refuses a body that groups by a SUBSTRING. */
+static int runCteRefusal(const NdbDictionary::Table *tTab) {
+  V("\n=== Test: defineCte refuses GROUP BY SUBSTRING ===\n");
+  NdbAggregator agg(tTab);
+  if (!agg.GroupBySubstr("phone", 1, 2) || !agg.LoadColumn("id", 0) ||
+      !agg.Count(0, 0) || !agg.Finalize()) {
+    fprintf(stderr, "FAIL cte: aggregation program build failed: %s\n",
+            agg.GetError().err_msg_);
+    return -1;
+  }
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    fprintf(stderr, "FAIL cte: NdbQueryBuilder::create failed\n");
+    return -1;
+  }
+  const int rc = qb->defineCte(0, tTab, agg);
+  qb->destroy();
+  if (rc != 4003) {
+    fprintf(stderr, "FAIL cte: defineCte returned %d, expected 4003\n", rc);
+    return -1;
+  }
+  V("  OK  defineCte refused with 4003\n");
+  return 0;
+}
+
 static void usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [options]\n"
@@ -1281,7 +1679,8 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    if (setupSchema(mysqlConn) != 0) {
+    if (setupSchema(mysqlConn) != 0 || setupJoinSchema(mysqlConn) != 0) {
+      dropSchema(mysqlConn);
       mysql_close(mysqlConn);
       ndb_end(0);
       return 1;
@@ -1309,6 +1708,18 @@ int main(int argc, char **argv) {
         if (runRefusals(tab) != 0) result = 1;
         if (runGroupBy(&ndb, mysqlConn, tab) != 0) result = 1;
         if (runGroupByRefusals(tab) != 0) result = 1;
+        dict->invalidateTable("substr_bal");
+        const NdbDictionary::Table *balTab = dict->getTable("substr_bal");
+        if (balTab == nullptr) {
+          fprintf(stderr, "Cannot find substr_bal: %s\n",
+                  dict->getNdbError().message);
+          result = 1;
+        } else {
+          if (runJoinTests(&ndb, mysqlConn, connectString, tab, balTab) != 0) {
+            result = 1;
+          }
+        }
+        if (runCteRefusal(tab) != 0) result = 1;
       }
     }
 

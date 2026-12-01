@@ -4565,6 +4565,16 @@ int NdbQueryImpl::prepareAggregation() {
     delete[] combinedAggColumns;
     delete[] combinedProg;
   }
+  /* NdbAggregator::GroupBySubstr / GroupByLinkedSubstr: an older data
+   * node fails each row of a program with kOpGroupKeySubstr words, which
+   * initForResults found in the program above.  Checked here for a scan
+   * root and a lookup root alike. */
+  if (m_aggregator != nullptr && m_aggregator->uses_group_key_substr() &&
+      !ndbd_support_substr_pushdown(
+          m_transaction.getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(Err_SubstrNotSupported);
+    return -1;
+  }
   return 0;
 }  // NdbQueryImpl::prepareAggregation
 

@@ -1230,8 +1230,62 @@ Steps:
    row whose CHAR(6) utf8mb4 value fills its 24 bytes; new mirror
    ndb_push_agg_jit.testSubstrPushdown with a fallback delta of 408 (51
    plain filter scans * 8 fragments).
-4. RonSQL GROUP BY / SELECT / ORDER BY alias, single table.
-5. Join aggregation (JoinAggInterpreter prologue, linked keys).
+4. **RonSQL GROUP BY / SELECT / ORDER BY alias, single table: done, the
+   user's test run passed 2026-12-01.** The grammar has one
+   `substring_spec` rule, used as a condition operand, a SELECT output
+   and a GROUP BY key. `Outputs::column` and `GroupbyColumns` carry
+   `substr_pos` / `substr_len` (0 / 0 is the column itself); `col_idx`
+   stays the column, so resolution, authorization and metadata are those
+   of the column. ResultPrinter finds the GROUP BY key of an output and
+   of an ORDER BY entry by (col_idx, substr_pos, substr_len)
+   (`find_groupby_key`; the col_idx -> key map is gone, it could hold
+   one key for a column). `programAggregator` emits `GroupBySubstr`.
+   `resolve_groupby_aliases()` (load_single_table): a GROUP BY name that
+   is not a column of the table and is the alias of a column or
+   SUBSTRING output becomes that output's key; a column of that name
+   wins, as in MySQL. This also makes GROUP BY the alias of a plain
+   column work on one table.
+   Refused (UNSUPPORTED): a SUBSTRING output or key in a CTE body or a
+   subquery (when parsed), in a statement with a WITH clause, in a join,
+   beside a SELECT-list subquery, in a query without an aggregate
+   function (`check_substring_keys`), of a column that is not CHAR /
+   VARCHAR or with older data nodes (`check_substring_key_columns`), and
+   `ORDER BY SUBSTRING(...)` (the alias is supported). An output that is
+   not a GROUP BY key gets the usual "ungrouped" error; a SUBSTRING as an
+   aggregate argument is a syntax error.
+   No program size estimate is involved (the plan named
+   ProgramSizeUnitTest): the aggregation program fails when it is
+   written, and the two key words per SUBSTRING are added by Finalize().
+   Tests: ronsql.ronsql_substring ss-19 to ss-35 (ss-19 is TPC-H Q22 on
+   one table) and ss-e10 to ss-e17, recorded by the user with every
+   comparison against mysqld empty; the ronsql_jit mirror keeps its
+   fallback delta of 32.
+5. **Join aggregation: done, the user's test run passed 2026-12-01.**
+   `JoinAggInterpreter::ProcessRec` applies `applyGBKeySubstr` to a
+   linked key (the value copied from the linked buffer) and to a key of
+   the scanned table; the NULL of a NULL-extended row stays NULL; Init
+   no longer rejects the words. In a multi-leaf aggregation the keys are
+   built from leaf 0's program for the rows of every leaf, so its words
+   apply to all. NDB API: `GroupByLinkedSubstr(position, parentCol, pos,
+   len)`; `setAggregation` takes such a program; `prepareAggregation`
+   checks `ndbd_support_substr_pushdown()` (4576) for scan and lookup
+   roots; `defineCte` still refuses it (4003).
+   RonSQL: the join refusal is gone; `programAggregator_join` emits
+   `GroupBySubstr` for a key of the last table and `GroupByLinkedSubstr`
+   for one of a table above it; `resolve_groupby_aliases()` and
+   `check_substring_key_columns()` also run in `load_join` (a GROUP BY
+   name that is a column of any table of the join is the column). Still
+   refused: a statement with a WITH clause, a SELECT-list subquery (the
+   multi-leaf emission site is theirs alone), CTE bodies and subqueries.
+   Tests: ronsql.ronsql_substring ss-36 to ss-43 (inner and LEFT joins,
+   key from the root and from the last table, the NULL group of a row
+   without a match, Q22 over a join, comma join), ss-e13 rewritten; the
+   ronsql_jit mirror delta went from 32 to 48 (ss-40 has a SUBSTRING
+   filter on a join root). testSubstrPushdown: 5 keys, each from the
+   root (linked) and from the table read by key, plain and with error
+   insert 4041 (groups sent early, merged by the API), and the defineCte
+   refusal; its JIT mirror delta stays 408.
+   NdbAggregatorMerge-t: GroupByLinkedSubstr words and refusals.
 
 Limits known so far: the filter instruction is not JIT-compiled (a plain
 scan with it runs interpreted); an IN list reads the column once per

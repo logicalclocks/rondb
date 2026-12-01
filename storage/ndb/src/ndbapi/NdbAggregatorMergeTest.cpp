@@ -1229,6 +1229,32 @@ static bool runGroupKeySubstrRefusals() {
         aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 0, 65535));
   CHECK(program[length - 1] ==
         aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 1, 1));
+
+  /* GroupByLinkedSubstr: a column of a parent table of a pushed join, at
+   * position 3 of the linked projection.  The GROUP BY word has the
+   * linked position, and Finalize adds the same words. */
+  NdbAggregator linked(nullptr);
+  CHECK(!linked.GroupByLinkedSubstr(3, nullptr, 2, 4));
+  CHECK(linked.GetError().errno_ == kErrInvalidColumnId);
+  CHECK(!linked.GroupByLinkedSubstr(3, &number, 2, 4));
+  CHECK(linked.GetError().errno_ == kErrSubstrColumn);
+  CHECK(!linked.GroupByLinkedSubstr(3, &text, 0, 4));
+  CHECK(linked.GetError().errno_ == kErrSubstrRange);
+  CHECK(!linked.uses_group_key_substr());
+  CHECK(linked.GroupByLinkedSubstr(3, &text, 2, 4));
+  CHECK(linked.uses_group_key_substr());
+  CHECK(linked.LoadInt64(1, 0));
+  CHECK(linked.Count(0, 0));
+  CHECK(linked.Finalize());
+  const Uint32 *linkedProgram = linked.buffer();
+  const Uint32 linkedLength = linked.instructions_length();
+  CHECK(linkedLength == 8 + 1 + 3 + 1 + 2);
+  CHECK(linkedProgram[8] ==
+        (((Uint32(3) | AGG_LINKED_COL_FLAG) << 16) | NDB_TYPE_VARCHAR));
+  CHECK(linkedProgram[linkedLength - 2] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 0, 2));
+  CHECK(linkedProgram[linkedLength - 1] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 0, 4));
   return true;
 }
 

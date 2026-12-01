@@ -7,10 +7,11 @@
 # READ_ATTR_SUBSTR_TO_MEM (RONDB-1167), the instruction of a SUBSTRING
 # comparison: the bridge rejects the filter and the interpreter runs
 # it.  A scan with an aggregation program of its own does not offer its
-# filter to the JIT, so only the two cases whose filter is on a scan
-# without one count: the join root of ss-16 and the CTE body of ss-17.
-# Each is run by RDRS and by ronsql_cli, and a reject counts once for
-# each of the 8 fragments: 2 * 2 * 8 = 32 (first recording 2026-11-30).
+# filter to the JIT, so only the three cases whose filter is on a scan
+# without one count: the join roots of ss-16 and ss-40 and the CTE body
+# of ss-17.  Each is run by RDRS and by ronsql_cli, and a reject counts
+# once for each of the 8 fragments: 3 * 2 * 8 = 48 (32 at the first
+# recording 2026-11-30, before ss-40).
 # The pin goes to 0 when the JIT lowers the instruction; re-record it
 # deliberately when it moves.
 SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);

@@ -33,6 +33,50 @@
 #   ss-16  on the root of a join, with the IN list
 #   ss-17  in the body of a CTE
 #   ss-18  in a scalar subquery and in the query around it, as Q22 does
+#
+# As a GROUP BY key, a SELECT output, and through the alias of the output
+# in GROUP BY and ORDER BY, in an aggregate query of one table: the data
+# nodes group by the substring (NdbAggregator::GroupBySubstr, the
+# kOpGroupKeySubstr words of the aggregation program), and the key is a
+# VARCHAR in the collation of the column.  The cases keep rows whose
+# substrings are equal under the collation but differ in bytes ('ab' and
+# 'AB') out of one group, since which of them a group shows is not
+# defined, in mysqld or here:
+#   ss-19  TPC-H Q22 on one table: the country code in the SELECT list,
+#          in WHERE (also of the scalar subquery), in GROUP BY and in
+#          ORDER BY, the last two through the alias
+#   ss-20  GROUP BY the SUBSTRING itself, written as SUBSTRING(FROM FOR)
+#          while the output is SUBSTR(,,); EXPLAIN shows the key
+#   ss-21  an output without an alias: its name is its text
+#   ss-22  a column and a SUBSTRING of another column as keys
+#   ss-23  a column and a SUBSTRING of the same column as keys
+#   ss-24  two SUBSTRINGs of one column, in another order than the outputs
+#   ss-25  ORDER BY the alias, descending, with LIMIT
+#   ss-26  ORDER BY an aggregate and then the alias; HAVING
+#   ss-27  a column that can be NULL: NULL and the empty string are groups
+#   ss-28  a position past every value: one group, the empty string
+#   ss-29  utf8mb4_0900_ai_ci VARCHAR: characters of two bytes; NO PAD, so
+#          'a ' and 'a' are two groups
+#   ss-30  utf8mb4_0900_ai_ci CHAR, without its pad, ordered by the key
+#   ss-31  VARCHAR(300) to its end: a key that can exceed 255 bytes
+#   ss-32  rows read by primary key, an IN list: aggregating key reads
+#   ss-33  rows read through an ordered index
+#   ss-34  no row passes the WHERE: no group
+#   ss-35  GROUP BY the alias of a plain column
+#
+# The same in a pushed join (NdbAggregator::GroupByLinkedSubstr for a
+# column of a table above the last one).  Order 13 of ss_ord names a
+# customer that does not exist:
+#   ss-36  of a column of the root table, which reaches the last table as
+#          a linked value
+#   ss-37  of a column of the last table, ordered by the key
+#   ss-38  LEFT JOIN, of a column of the table that keeps its rows
+#   ss-39  LEFT JOIN, of a column of the joined table: the row without a
+#          match is in the NULL group
+#   ss-40  the query of TPC-H Q22 over a join
+#   ss-41  beside a column of the other table as a key
+#   ss-42  a column of the root table and a SUBSTRING of it as keys
+#   ss-43  tables listed with commas
 # Refused, through ronsql_cli:
 #   ss-e1  SUBSTRING of something that is not a column
 #   ss-e2  position 0, a negative position, a position that is a column
@@ -43,6 +87,18 @@
 #   ss-e7  in a CASE condition
 #   ss-e8  in HAVING
 #   ss-e9  FOR without FROM
+#   ss-e10 in the SELECT list of a query without an aggregate
+#   ss-e11 an output that is not a GROUP BY key: another key, a SUBSTRING
+#          of another length, the column itself, and the column as output
+#          of a GROUP BY SUBSTRING
+#   ss-e12 an alias that is also a column of the table: GROUP BY takes the
+#          column, as in MySQL, so the output is not a key
+#   ss-e13 in a join with a CTE, and of an INT column of a joined table
+#   ss-e14 in a CTE body, in a statement with a CTE, in a subquery
+#   ss-e15 ORDER BY the SUBSTRING (the alias is supported), and ORDER BY
+#          the column of a GROUP BY SUBSTRING
+#   ss-e16 GROUP BY a SUBSTRING of an INT column, and from position 0
+#   ss-e17 as the argument of an aggregate
 
 --source include/have_ndb.inc
 --source include/have_util_curl.inc
@@ -95,7 +151,7 @@ CREATE TABLE ss_ord (
 INSERT INTO ss_ord VALUES
   (1, 1, 2), (2, 1, 3), (3, 2, 5), (4, 3, 7), (5, 3, 11), (6, 3, 13),
   (7, 5, 17), (8, 7, 19), (9, 11, 23), (10, 13, 29), (11, 15, 31),
-  (12, 18, 37);
+  (12, 18, 37), (13, 99, 41);
 --enable_warnings
 --enable_query_log
 
@@ -364,6 +420,208 @@ EOF
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
+--echo === ss-19: TPC-H Q22 on one table: SELECT, WHERE, GROUP BY and ORDER BY ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM ss_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM ss_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) GROUP BY cntrycode ORDER BY cntrycode;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-20: GROUP BY the SUBSTRING itself, written another way than the output ===
+let $explain_greps=
+SUBSTRING from 1 for 2;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTR(c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY SUBSTRING(c_phone FROM 1 FOR 2);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-21: an output without an alias ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 1, 2), COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY SUBSTRING(c_phone, 1, 2);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-22: a column and a SUBSTRING of another column as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT c_nat, SUBSTRING(c_phone FROM 1 FOR 1) AS d, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY c_nat, d;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-23: a column and a SUBSTRING of the same column as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, c_phone, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc, c_phone;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-24: two SUBSTRINGs of one column as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 4, 3) AS area, SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc, area;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-25: ORDER BY the alias, descending, with LIMIT ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc ORDER BY cc DESC LIMIT 4;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-26: ORDER BY an aggregate and then the alias; HAVING ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY cc HAVING COUNT(*) > 1 ORDER BY c DESC, cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-27: a column that can be NULL: NULL is a group, and so is the empty string ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_name FROM 2 FOR 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <= 500 AND c_acct > 0 GROUP BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-28: past the value: one group, the empty string ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 12) AS k, COUNT(*) AS c FROM ss_cust GROUP BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-29: utf8mb4_0900_ai_ci VARCHAR: characters of two bytes; NO PAD, so 'a ' and 'a' are two groups ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_uni, 1, 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct IN (100, 500, 600, 700, 800, 900, 1000, 1200, 1400, 1500, 1600) GROUP BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-30: utf8mb4_0900_ai_ci CHAR, without its pad ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_uchr, 1, 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <> 1100 AND c_acct <> 1300 GROUP BY k ORDER BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-31: VARCHAR(300) to its end: a key that can exceed 255 bytes ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_long, 250) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <> 1300 GROUP BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-32: rows read by primary key, an IN list ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_id IN (1, 3, 11, 2, 15, 99) GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-33: rows read through an ordered index ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat IN (3, 21, 7) GROUP BY cc ORDER BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-34: no row passes the WHERE: no group ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_acct > 100000 GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-35: GROUP BY the alias of a plain column ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT c_nat AS nation, COUNT(*) AS c FROM ss_cust GROUP BY nation ORDER BY nation;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-36: in a join, of a column of the root table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-37: in a join, of a column of the last table, ordered by the key ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_ord AS o JOIN ss_cust AS cu ON cu.c_id = o.o_cust GROUP BY cc ORDER BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-38: LEFT JOIN, of a column of the table that keeps its rows ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone, 1, 1) AS d, COUNT(*) AS c, COUNT(o.o_id) AS n FROM ss_cust AS cu LEFT JOIN ss_ord AS o ON o.o_cust = cu.c_id WHERE cu.c_nat <> 5 GROUP BY d;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-39: LEFT JOIN, of a column of the joined table: a row without a match is in the NULL group ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_ord AS o LEFT JOIN ss_cust AS cu ON cu.c_id = o.o_cust GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-40: the query of TPC-H Q22 over a join: SELECT, WHERE, GROUP BY and ORDER BY ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone FROM 1 FOR 2) AS cntrycode, COUNT(*) AS numord, SUM(o.o_qty) AS totqty FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id WHERE SUBSTRING(cu.c_phone FROM 1 FOR 2) IN ('13', '31', '18') GROUP BY cntrycode ORDER BY cntrycode;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-41: in a join, beside a column of the other table as a key ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT o.o_cust, SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY o.o_cust, cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-42: in a join, a column of the root table and a SUBSTRING of it as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT cu.c_phone, SUBSTRING(cu.c_phone, 1, 2) AS cc, SUM(o.o_qty) AS q FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY cu.c_phone, cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ss-43: tables listed with commas ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ss.sql
+--write_file $QUERY_FILE
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_cust AS cu, ss_ord AS o WHERE o.o_cust = cu.c_id GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
 --echo === ss-e1: SUBSTRING of something that is not a column ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ss_cust WHERE SUBSTRING('13-555', 1, 2) = '13';" 2>&1
@@ -417,6 +675,64 @@ EOF
 --echo === ss-e9: FOR without FROM ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ss_cust WHERE SUBSTRING(c_phone FOR 2) = '13';" 2>&1
+
+--echo
+--echo === ss-e10: in the SELECT list of a query without an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc FROM ss_cust;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc FROM ss_cust GROUP BY cc;" 2>&1
+
+--echo
+--echo === ss-e11: an output that is not a GROUP BY key ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY c_nat;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY SUBSTRING(c_phone, 1, 3);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY c_phone;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT c_phone, COUNT(*) AS c FROM ss_cust GROUP BY SUBSTRING(c_phone, 1, 2);" 2>&1
+
+--echo
+--echo === ss-e12: an alias that is also a column: GROUP BY takes the column ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS c_nat, COUNT(*) AS c FROM ss_cust GROUP BY c_nat;" 2>&1
+
+--echo
+--echo === ss-e13: in a join with a CTE, and of an INT column of a joined table ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT c_nat AS k, COUNT(*) AS n FROM ss_cust GROUP BY c_nat) SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust AS cu JOIN x ON x.k = cu.c_nat GROUP BY cc;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(o.o_qty, 1, 1) AS k, COUNT(*) AS c FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY k;" 2>&1
+
+--echo
+--echo === ss-e14: in a CTE body, in a statement with a CTE, and in a subquery ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS n FROM ss_cust GROUP BY cc) SELECT COUNT(*) AS g FROM x;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT c_nat AS k, COUNT(*) AS n FROM ss_cust GROUP BY c_nat) SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY cc;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ss_cust WHERE c_phone IN (SELECT SUBSTRING(c_phone, 1, 2) FROM ss_cust);" 2>&1
+
+--echo
+--echo === ss-e15: ORDER BY the SUBSTRING, and ORDER BY its column ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY cc ORDER BY SUBSTRING(c_phone, 1, 2);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust GROUP BY cc ORDER BY c_phone;" 2>&1
+
+--echo
+--echo === ss-e16: GROUP BY a SUBSTRING of an INT column, and from position 0 ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(c_nat, 1, 1) AS k, COUNT(*) AS c FROM ss_cust GROUP BY k;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ss_cust GROUP BY SUBSTRING(c_phone, 0, 2);" 2>&1
+
+--echo
+--echo === ss-e17: as the argument of an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(SUBSTRING(c_phone, 1, 2)) AS m FROM ss_cust;" 2>&1
 
 --let $QUERY=
 
