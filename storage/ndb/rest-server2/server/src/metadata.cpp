@@ -28,6 +28,7 @@
 #include <optional>
 #include <tuple>
 #include <atomic>
+#include <cstdint>
 #include <unordered_set>
 #include <util/require.h>
 #include <EventLogger.hpp>
@@ -64,6 +65,36 @@ bool FeatureMetadata::isComplex() const {
 namespace {
 std::atomic<bool> g_nativeDecoderEnabled{true};
 std::atomic<bool> g_failNativeDecodeForTests{false};
+
+/* Decode failures and fallbacks are logged, but per kind at the 1st, 2nd,
+ * 4th, 8th, ... occurrence only, with the running count: a feature with
+ * corrupt data is read on every request, and logging each one would flood
+ * the log and slow the request path. */
+std::atomic<std::uint64_t> g_nativeDeclines{0};    // fell back to Go
+std::atomic<std::uint64_t> g_decodeFailures{0};    // no JSON at all
+
+/* The schema of one feature: the record wrapper names the feature group
+ * and the feature (FeatureGroupAvroSchema::getAvroSchema). */
+std::string schemaForLog(const std::string &schemaJson) {
+  constexpr std::size_t kMax = 300;
+  if (schemaJson.size() <= kMax) return schemaJson;
+  return schemaJson.substr(0, kMax) + "...";
+}
+
+void logAvro(bool error, const std::string &msg) {
+  if (g_eventLogger == nullptr) return;  // unit tests without ndb_init()
+  if (error) {
+    g_eventLogger->error("%s", msg.c_str());
+  } else {
+    g_eventLogger->warning("%s", msg.c_str());
+  }
+}
+
+/* True at the 1st, 2nd, 4th, 8th, ... call for this counter. */
+bool logThisOne(std::atomic<std::uint64_t> &counter, std::uint64_t &count) {
+  count = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  return (count & (count - 1)) == 0;
+}
 }  // namespace
 
 void AvroDecoder::setNativeDecoderEnabled(bool enabled) {
@@ -93,6 +124,11 @@ RS_Status AvroDecoder::register_with_go_layer() {
   nativeSchema = g_nativeDecoderEnabled.load()
                      ? avrojson::compile(schemaJson)
                      : nullptr;
+  if (g_nativeDecoderEnabled.load() && nativeSchema == nullptr) {
+    logAvro(false, "Native Avro decoder: schema not supported, the Go layer "
+                   "decodes this feature (slower): " +
+                   schemaForLog(schemaJson));
+  }
   GoString goString;
   goString.p = schemaJson.c_str();
   goString.n = schemaJson.length();
@@ -102,6 +138,10 @@ RS_Status AvroDecoder::register_with_go_layer() {
     /* The Go layer rejects some schemas Hopsworks generates (map<string,_>);
      * the native transcoder alone serves those. */
     if (nativeSchema != nullptr) return CRS_Status::SUCCESS.status;
+    logAvro(true, "Avro schema supported by neither the native decoder nor "
+                  "the Go layer (" + std::string(rdrsErrorMessage(err)) +
+                  "); this feature cannot be read: " +
+                  schemaForLog(schemaJson));
     return CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status;
   }
 
@@ -124,11 +164,29 @@ std::pair<RS_Status, std::optional<std::vector<char>>>
      * second opinion only where its output is defined to be the same, and
      * never for a value whose JSON would exceed the output limit: that
      * would only move the memory blow-up into Go. */
+    std::uint64_t count = 0;
     if (tooLarge || schemaID < 0 || !avrojson::sameAsGo(*nativeSchema)) {
+      if (logThisOne(g_decodeFailures, count)) {
+        logAvro(true, std::string("Native Avro decoder failed on a value of ") +
+                      std::to_string(inData.size()) + " bytes (" +
+                      (tooLarge ? "its JSON would exceed the output limit"
+                                : "malformed, or not representable") +
+                      ") and the Go layer cannot decode this schema; the "
+                      "request fails (" + std::to_string(count) +
+                      " such failures so far). Schema: " +
+                      schemaForLog(schemaJson));
+      }
       return {CRS_Status(HTTP_CODE::SERVER_ERROR,
                          "Failed to decode the Avro value of a complex feature")
                   .status,
               std::nullopt};
+    }
+    if (logThisOne(g_nativeDeclines, count)) {
+      logAvro(false, "Native Avro decoder declined a value of " +
+                     std::to_string(inData.size()) + " bytes (malformed, or "
+                     "not representable); the Go layer decodes it (" +
+                     std::to_string(count) + " such values so far). Schema: " +
+                     schemaForLog(schemaJson));
     }
   }
   return decodeWithGo(inData);
@@ -153,6 +211,14 @@ std::pair<RS_Status, std::optional<std::vector<char>>>
 
   ErrorCode err = unmarshal_avro(schemaID, goSlice, &out, &outLen);
   if ( err != NO_ERROR ){
+    std::uint64_t count = 0;
+    if (logThisOne(g_decodeFailures, count)) {
+      logAvro(true, "Go layer failed to decode an Avro value of " +
+                    std::to_string(inData.size()) + " bytes (" +
+                    std::string(rdrsErrorMessage(err)) + "); the request "
+                    "fails (" + std::to_string(count) + " such failures so "
+                    "far). Schema: " + schemaForLog(schemaJson));
+    }
     return {CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status, std::nullopt};
   }
 
