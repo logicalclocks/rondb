@@ -3,8 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2 and F3 too; the rest of F3's tests and F4 are
-committed and not tested yet (§9).
+and tested, F2, F3 and F4 too (§9); F5 is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -445,7 +444,7 @@ them, so each change shows in the result diff.
   pins 4 fragment scans on `ev` (8 without pruning); the counter lines
   are re-recorded. Case 1 still sends 8 on `ev`, since entities 7 and
   99 lie in different intervals.
-- **F3 tests (2026-12-01, committed, not tested yet):** the rest of §5, through mysqld
+- **F3 tests (2026-12-01, committed and tested):** the rest of §5, through mysqld
   instead of new `testPartitioning` cases. mysqld reaches every shape
   §5 lists, including the two that looked NDB-API-only: a constant
   base key in a child's key (`ON y.e = 7 AND y.t = x.c`) gives a
@@ -459,14 +458,18 @@ them, so each change shows in the result diff.
     parent rows of one base key and of many, the latter with a pushed
     condition on a parent column so the parameters are copied to each
     handle; mysqld pushes no scan child under a lookup root, so every
-    shape has a scan root; the root
+    shape has a scan root, and none has an equality on the parent's
+    join column, which mysqld would propagate to the child as a
+    constant, leaving it no parent; the root
     interval; a constant interval; a parameter interval; a grandchild
     under an interval child), each failing with an allowed error or
     returning the reference result, with the DIH scan and fragment scan
     levels checked after each run. The reference runs print the DBSPJ
     counters of each shape and compare against the joins without
     pushdown. Then each shape runs with `LIMIT 1`, so the scan is closed
-    while interval handles still have rows to send, and the leak dumps
+    while interval handles still have rows to send (except the parameter
+    shape: with `LIMIT 1` mysqld treats the child as semi-joined and
+    does not push it, since its key refers to the outer table), and the leak dumps
     run at the end. 17542 (`ERROR_codes.txt`) fails in the loop of
     `scanFrag_parent_row` over a parent row's interval after the range
     went to the first fragment, so an aborted request holds a partial
@@ -483,11 +486,12 @@ them, so each change shows in the result diff.
     once both are upgraded, the pushed root is pruned in every phase,
     and the results do not change. It is skipped with another
     `ndbmtd_v2` (`ndb_partition_hash_fanout_upgrade` needs one from
-    before fanout tables).
+    before fanout tables). It has not run yet: no such
+    `ndbmtd_v2` was at hand when the others passed (2026-12-01).
   - Multi-batch repeat with several active handles is case 5 of
     `ndb.ndb_partition_hash_fanout_spj`; `z = 1` is every table without
     fanout, unchanged.
-- **F4 (2026-12-01, committed, not tested yet):** no code change. D2 holds:
+- **F4 (2026-12-01, committed and tested):** no code change. D2 holds:
   `sendJoinAggSetupReqs` sends SETUP to every connected data node
   whatever the scan covers, and a pruned root (`Prune_Interval`) is
   scanned by `fanout` workers with one fragment each

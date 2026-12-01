@@ -717,8 +717,11 @@ Optional, performance only:
   tested (P-62d for its per-row path). F3 (the NDB API: a pushed root
   scan on the base key is pruned to its interval, and child scans send
   the prune pattern with the interval flag, gated at 26.10.1) is
-  committed and tested (`ndb.ndb_partition_hash_fanout_spj`); next:
-  F4-F7.
+  committed and tested (`ndb.ndb_partition_hash_fanout_spj`), with
+  the DBSPJ fault matrix, a node failure and a rolling upgrade on
+  interval scans (plan §9). F4 (pushed join aggregation over intervals)
+  needed no code change and is tested
+  (`ndb.ndb_partition_hash_fanout_spj_agg`); next: F5-F7.
 - **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
   of the main query's table that commits between DBTC's and DBSPJ's
   reads of its partition count makes the shares overlap or leave gaps;
