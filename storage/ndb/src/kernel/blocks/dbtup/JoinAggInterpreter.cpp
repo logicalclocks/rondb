@@ -2004,14 +2004,12 @@ Int32 JoinAggInterpreter::ProcessRec(Dbtup* block_tup,
         req_struct->m_linked_attr_data = m_linked_attr_data;
         req_struct->m_linked_attr_len = m_linked_attr_len;
 
-        Uint32 local_tmpArea[16];
         /* Output slot 0 must be written by this embedded program, not
          * by an earlier one on the same row. */
         req_struct->m_interpreter_output_defined &= ~1U;
         int rc = block_tup->interpreterAggEmbedded(
             req_struct->signal, req_struct,
             &m_prog[exec_pos], emb_len,
-            local_tmpArea, 16,
             m_registers, m_loaded_regs);
 
         req_struct->no_exec_instructions = saved_instr_count;

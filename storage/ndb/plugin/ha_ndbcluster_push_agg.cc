@@ -331,12 +331,54 @@ static Uint32 get_branch_opcode(Item_func::Functype ft) {
 }
 
 /**
+ * The NDB column that a field of a pushed aggregate refers to.
+ *
+ * Without a build context (single-table aggregation) every field is a
+ * column of ndb_table.  With one (a pushed join) the field may belong to
+ * any table of the join: it is looked up in its own table, and *is_leaf
+ * says whether that is the leaf table, the one whose rows the aggregation
+ * program runs on.  A field index says nothing about another table than
+ * the field's own: looked up in the leaf table it gives another column, or
+ * none when that table has fewer columns.
+ *
+ * @param fi         The field
+ * @param ndb_table  The leaf table
+ * @param ctx        Build context of a pushed join (may be nullptr)
+ * @param is_leaf    Out: the field is a column of the leaf table
+ * @return the column, or nullptr when the field's table is not part of the
+ *         pushed join
+ */
+static const NdbDictionary::Column *agg_field_column(
+    const Item_field *fi, const NdbDictionary::Table *ndb_table,
+    const AggBuildContext *ctx, bool *is_leaf) {
+  *is_leaf = true;
+  if (ctx != nullptr) {
+    const uint tab_idx =
+        find_table_index(ctx->tables, ctx->table_count, fi->field->table);
+    if (tab_idx >= ctx->table_count) return nullptr;
+    if (tab_idx != ctx->leaf_tab_no) {
+      *is_leaf = false;
+      return ctx->ndb_tables[tab_idx]->getColumn(fi->field->field_index());
+    }
+  }
+  return ndb_table->getColumn(fi->field->field_index());
+}
+
+/**
  * Count agg program words needed to load/compute an expression.
  * Handles constants, fields, and arithmetic expression trees.
  * DECIMAL columns require an extra word for precision/scale info.
+ *
+ * The count must be that of emit_expr(), which loads a field of a parent
+ * table with LoadLinkedColumn(): the column is the one of the field's own
+ * table.  (It was looked up in the leaf table by the field's index, so a
+ * CASE arm on a parent-table column was counted by the type of an unrelated
+ * column: one word off when only one of the two is a DECIMAL, and with it
+ * the skip offsets of the arms after it.)
  */
 static Uint32 count_expr_words(Item *item,
-                               const NdbDictionary::Table *ndb_table) {
+                               const NdbDictionary::Table *ndb_table,
+                               const AggBuildContext *ctx) {
   switch (item->type()) {
     case Item::INT_ITEM:
     case Item::REAL_ITEM:
@@ -344,8 +386,9 @@ static Uint32 count_expr_words(Item *item,
       return 3;  // LoadInt64 or LoadDouble
     case Item::FIELD_ITEM: {
       const auto *fi = down_cast<const Item_field *>(item);
+      bool is_leaf;
       const NdbDictionary::Column *col =
-          ndb_table->getColumn(fi->field->field_index());
+          agg_field_column(fi, ndb_table, ctx, &is_leaf);
       if (col != nullptr &&
           (col->getType() == NdbDictionary::Column::Decimal ||
            col->getType() == NdbDictionary::Column::Decimalunsigned)) {
@@ -355,8 +398,8 @@ static Uint32 count_expr_words(Item *item,
     }
     case Item::FUNC_ITEM: {
       const auto *func = down_cast<const Item_func *>(item);
-      return count_expr_words(func->arguments()[0], ndb_table) +
-             count_expr_words(func->arguments()[1], ndb_table) +
+      return count_expr_words(func->arguments()[0], ndb_table, ctx) +
+             count_expr_words(func->arguments()[1], ndb_table, ctx) +
              1;  // +1 for arith op
     }
     default:
@@ -470,8 +513,9 @@ static bool emit_value_load(Item *item,
  * Count agg program words for a value expression.
  */
 static Uint32 count_value_load_words(Item *item,
-                                     const NdbDictionary::Table *ndb_table) {
-  return count_expr_words(item, ndb_table);
+                                     const NdbDictionary::Table *ndb_table,
+                                     const AggBuildContext *ctx) {
+  return count_expr_words(item, ndb_table, ctx);
 }
 
 /**
@@ -827,6 +871,61 @@ static bool emit_simple_case_cond_branch(Item *when_val,
 }
 
 /**
+ * The field that a searched-CASE WHEN condition compares with its constant.
+ * The condition has passed is_pushable_comparison(): a field and a constant,
+ * in either order.
+ */
+static const Item_field *comparison_field(Item *when_item) {
+  const auto *when_func = down_cast<const Item_func *>(when_item);
+  Item *cmp_left = when_func->arguments()[0];
+  Item *cmp_right = when_func->arguments()[1];
+  return down_cast<const Item_field *>(
+      cmp_left->type() == Item::FIELD_ITEM ? cmp_left : cmp_right);
+}
+
+/**
+ * Check that the conditions of a CASE read columns of the leaf table only.
+ *
+ * The conditions run in the embedded interpreter on the row of the leaf
+ * table: READ_ATTR and BRANCH_ATTR_OP_ARG name a column of that row.  For a
+ * pushed join ndb_can_push_aggregation() accepts a condition on a column of
+ * any table of the join, and emit_case_aggregation() looked every condition
+ * column up in the leaf table by its field index.  For a column of a parent
+ * table that is another column, which the program then compares instead, or
+ * no column when the leaf table has fewer: mysqld stopped on the null
+ * pointer in searched_comparison_words() (RONDB-1166).
+ *
+ * A condition on a parent-table column would have to compare the linked
+ * value (READ_LINKED_TO_MEM and BRANCH_MEM_OP_ARG, or
+ * READ_LINKED_COLUMN_TO_REG), which is not emitted here.  Such a CASE is
+ * refused, and the MySQL server evaluates the aggregates of the query.
+ */
+static bool case_conditions_on_leaf_table(const Item_func_case *case_item,
+                                          int n_pairs,
+                                          const NdbDictionary::Table *ndb_table,
+                                          const AggBuildContext *ctx) {
+  Item **args = case_item->arguments();
+  const int first_expr_num = case_item->get_first_expr_num();
+  bool is_leaf;
+  if (first_expr_num >= 0) {
+    // Simple CASE: the search column is the one column of every condition.
+    const auto *search_field =
+        down_cast<const Item_field *>(args[first_expr_num]);
+    return agg_field_column(search_field, ndb_table, ctx, &is_leaf) !=
+               nullptr &&
+           is_leaf;
+  }
+  for (int i = 0; i < n_pairs; i++) {
+    if (agg_field_column(comparison_field(args[i * 2]), ndb_table, ctx,
+                         &is_leaf) == nullptr ||
+        !is_leaf) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Emit an NdbAggregator program for a CASE aggregate expression.
  *
  * Supports searched CASE with multiple WHEN/THEN pairs and simple CASE.
@@ -869,6 +968,12 @@ static bool emit_case_aggregation(const Item_func_case *case_item,
   static constexpr Uint32 MAX_CASE_PAIRS = 32;
   Uint32 cond_words[MAX_CASE_PAIRS];
   if (n_pairs > (int)MAX_CASE_PAIRS) return false;
+
+  // On a refusal the caller gives up the whole program, and the MySQL
+  // server evaluates the aggregates.
+  if (!case_conditions_on_leaf_table(case_item, n_pairs, ndb_table, ctx)) {
+    return false;
+  }
 
   // For simple CASE with string search, BRANCH_ATTR_OP_ARG includes the
   // attribute read, so no separate READ_ATTR needed. For integer search,
@@ -918,10 +1023,11 @@ static bool emit_case_aggregation(const Item_func_case *case_item,
   // Each arm except the last also has a Skip(1 word).
   Uint32 arm_words[MAX_CASE_PAIRS + 1];  // n_pairs THEN arms + 1 ELSE arm
   for (int i = 0; i < n_pairs; i++) {
-    arm_words[i] = count_value_load_words(args[i * 2 + 1], ndb_table) + 1;  // load + op
+    arm_words[i] =
+        count_value_load_words(args[i * 2 + 1], ndb_table, ctx) + 1;  // load + op
   }
-  arm_words[n_pairs] =
-      count_value_load_words(args[else_idx], ndb_table) + 1;  // ELSE: load + RepeatAgg
+  arm_words[n_pairs] = count_value_load_words(args[else_idx], ndb_table, ctx) +
+                       1;  // ELSE: load + RepeatAgg
 
   // Compute skip offsets for each arm's output block in the embedded interp.
   // skip_offset = number of agg words to skip from the start of the agg arms

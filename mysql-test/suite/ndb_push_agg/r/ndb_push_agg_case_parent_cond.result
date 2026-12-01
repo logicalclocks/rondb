@@ -1,0 +1,65 @@
+############################################################
+# CASE in a pushed join aggregation: a condition on a parent table
+############################################################
+CREATE TABLE cp (
+pk INT PRIMARY KEY,
+grp INT NOT NULL,
+flag INT NOT NULL,
+qty INT NOT NULL,
+nat CHAR(8) NOT NULL,
+tag CHAR(8) NOT NULL,
+lvl INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE cl (
+pk INT PRIMARY KEY,
+val INT NOT NULL,
+other INT NOT NULL,
+price DECIMAL(10,2) NOT NULL,
+code CHAR(8) NOT NULL
+) ENGINE=NDB;
+INSERT INTO cp VALUES
+(1, 1, 1, 3, 'BRAZIL', 'x', 1),
+(2, 1, 0, 5, 'CANADA', 'y', 2),
+(3, 1, 1, 7, 'BRAZIL', 'y', 3),
+(4, 2, 0, 11, 'BRAZIL', 'x', 1),
+(5, 2, 1, 13, 'CANADA', 'x', 2),
+(6, 2, 0, 17, 'CANADA', 'y', 3),
+(7, 3, 1, 19, 'BRAZIL', 'y', 1),
+(8, 3, 0, 23, 'CANADA', 'x', 2);
+INSERT INTO cl VALUES
+(1, 10, 0, 1.50, 'CANADA'),
+(2, 20, 1, 2.50, 'BRAZIL'),
+(3, 30, 0, 3.50, 'CANADA'),
+(4, 40, 1, 4.50, 'CANADA'),
+(5, 50, 0, 5.50, 'BRAZIL'),
+(6, 60, 1, 6.50, 'BRAZIL'),
+(7, 70, 0, 7.50, 'CANADA'),
+(8, 80, 1, 8.50, 'BRAZIL');
+# P1: control: the condition on a column of the leaf table
+# P1: pushed=1 rows=3
+# P2: integer condition on cp.flag, field 2: field 2 of the leaf table
+#     is cl.other, which was compared instead
+# P2: pushed=0 rows=3
+# P3: string condition on cp.nat, field 4: cl.code was compared instead
+# P3: pushed=0 rows=3
+# P4: string condition on cp.tag, field 5: the leaf table has no field 5,
+#     and mysqld stopped on a null pointer
+# P4: pushed=0 rows=3
+# P5: simple CASE on cp.flag: cl.other was read instead
+# P5: pushed=0 rows=3
+# P6: simple CASE on cp.tag: no field 5 in the leaf table, a null pointer
+# P6: pushed=0 rows=3
+# P7: integer condition on cp.lvl, field 6: no such field in the leaf
+#     table (this one was refused before the fix too)
+# P7: pushed=0 rows=3
+# P8: the condition on the leaf table, the THEN arm on cp.qty, an INT at
+#     field 3 where the leaf table has the DECIMAL cl.price: the arm was
+#     counted one word too long
+# P8: pushed=1 rows=3
+# P9: AVG and COUNT over a CASE with a parent-table condition
+# P9: pushed=0 rows=3
+# P10: one aggregate that can be pushed and one that cannot: none is pushed
+# P10: pushed=0 rows=3
+# P11: two WHENs, the first on the leaf table, the second on its parent
+# P11: pushed=0 rows=3
+DROP TABLE cp, cl;

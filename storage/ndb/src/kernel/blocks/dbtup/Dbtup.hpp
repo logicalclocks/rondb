@@ -81,6 +81,18 @@ inline const char *dbgmask(const Uint32 bm[2]) {
 }
 #endif
 
+/**
+ * Hugo row check, see Dbtup::hugo_row_check(). Compiled only into debug
+ * and error insert builds, and off until DUMP 2384 <tableId>
+ * (TupHugoRowCheck) names the table to check.
+ */
+#if defined(VM_TRACE) || defined(ERROR_INSERT)
+#define DBTUP_HUGO_ROW_CHECK
+#include <atomic>
+/* Table id to check, RNIL when off. One value per data node process. */
+extern std::atomic<Uint32> g_dbtup_hugo_row_check_table;
+#endif
+
 #define ZWORDS_ON_PAGE 8192 /* NUMBER OF WORDS ON A PAGE.      */
 #define ZMIN_PAGE_LIMIT_TUPKEYREQ 5
 #define ZTUP_VERSION_BITS 15
@@ -3386,16 +3398,21 @@ public:
    * case).  Dispatches via the aggregation handler table with
    * IFLAG_DISALLOW_BACKWARD_JUMPS — programs are forward-only and
    * use no CALL/RETURN, so they terminate by construction and the
-   * loop runs without the 16000-instruction fuse. */
+   * loop runs without the 16000-instruction fuse.
+   *
+   * The interpreter's temporary area is coutBuffer, as for a scan
+   * filter: BRANCH_ATTR_OP_ARG and BRANCH_ATTR_EQ_NULL / NE_NULL read
+   * their column into it, and it takes a column of any size.  The
+   * scan filter of the row has returned when the aggregation program
+   * runs, and the aggregation reads its own columns into
+   * m_agg_attr_read_buf, so nothing else holds coutBuffer here. */
   int interpreterAggEmbedded(Signal *signal, KeyReqStruct *req_struct,
-                             Uint32 *mainProgram, Uint32 TmainProgLen,
-                             Uint32 *tmpArea, Uint32 tmpAreaSz);
+                             Uint32 *mainProgram, Uint32 TmainProgLen);
   /* aggRegistersLoaded: bit r set when the aggregation program's row
    * loaded aggRegisters[r]; READ_AGG_REG_TO_REG of another register
    * fails with ZREGISTER_INIT_ERROR (K-1). */
   int interpreterAggEmbedded(Signal *signal, KeyReqStruct *req_struct,
                              Uint32 *mainProgram, Uint32 TmainProgLen,
-                             Uint32 *tmpArea, Uint32 tmpAreaSz,
                              const Register *aggRegisters,
                              Uint32 aggRegistersLoaded);
 
@@ -4212,6 +4229,15 @@ public:
                        Uint32 *afterBuffer, Uint32 &noAfterWords,
                        Uint32 *beforeBuffer, Uint32 &noBeforeWords, bool disk,
                        bool ttl_as_update = false);
+
+#ifdef DBTUP_HUGO_ROW_CHECK
+  /* lqhOpPtrP is the Dblqh::TcConnectionrec of the operation */
+  void hugo_row_check(KeyReqStruct *req_struct, Operationrec *regOperPtr,
+                      Tablerec *regTabPtr, Fragrecord *regFragPtr, bool disk,
+                      const void *lqhOpPtrP);
+  /* Allocated at the first check in this instance */
+  Uint32 *m_hugo_row_check_buf{nullptr};
+#endif
 
   void sendTrigAttrInfo(Signal *signal, Uint32 *data, Uint32 dataLen,
                         bool executeDirect, BlockReference receiverReference);

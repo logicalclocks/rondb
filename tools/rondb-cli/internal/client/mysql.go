@@ -28,6 +28,7 @@ package client
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -47,6 +48,28 @@ type MySQLOptions struct {
 	Password string
 	TLS      bool   // Enable TLS (server certificate verified only with --tls-ca)
 	Database string // Default database for the connection (optional)
+	// Session is system variables to set on the connection, name to value
+	// as SET takes it (optional).  The driver sets them on every connection
+	// it opens, so they hold after the pool has replaced a connection.
+	Session map[string]string
+}
+
+// dsn returns the data source name of the options.  The driver takes a
+// parameter it does not know as a system variable to set.
+func (opts MySQLOptions) dsn() string {
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s",
+		opts.User, opts.Password, opts.Host, opts.Port, opts.Database)
+	params := url.Values{}
+	if opts.TLS {
+		params.Set("tls", "custom")
+	}
+	for name, value := range opts.Session {
+		params.Set(name, value)
+	}
+	if len(params) > 0 {
+		dsn += "?" + params.Encode()
+	}
+	return dsn
 }
 
 // sanitizeIdentifier escapes MySQL identifiers to prevent SQL injection.
@@ -68,16 +91,12 @@ func NewMySQLClient(host string, port int, user, password string) (*MySQLClient,
 
 // NewMySQLClientWithOptions creates a new MySQL client with extended options
 func NewMySQLClientWithOptions(opts MySQLOptions) (*MySQLClient, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s",
-		opts.User, opts.Password, opts.Host, opts.Port, opts.Database)
-
 	// Register TLS config if enabled
 	if opts.TLS {
 		mysql.RegisterTLSConfig("custom", tlsconf.Client())
-		dsn += "?tls=custom"
 	}
 
-	db, err := sql.Open("mysql", dsn)
+	db, err := sql.Open("mysql", opts.dsn())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database connection: %w", err)
 	}

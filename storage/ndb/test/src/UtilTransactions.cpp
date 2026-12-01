@@ -1128,7 +1128,16 @@ int UtilTransactions::verifyOrderedIndex(
         const BaseString scanRowString = scanRow.c_str();
         while (true)
         {
-          if (iop->nextResult() != 0){
+          const int res = iop->nextResult();
+          if (res == -1) {
+            /**
+             * The scan failed, e.g. the TC node of this transaction failed
+             * (error 4028). This says nothing about the index content, so
+             * handle it as any other error: retry if it is temporary.
+             */
+            goto error;
+          }
+          if (res != 0) {
             g_err << "Failed to find row using index: "
                   << destIndex->getName() << endl;
             g_err << " source index : " << (sourceIndex?sourceIndex->getName():"Table") << endl;
