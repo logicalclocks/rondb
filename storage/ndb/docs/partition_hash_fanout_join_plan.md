@@ -4,7 +4,7 @@ Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
 and tested, F2 to F5 too (§9), and F6 came with them; F7, the
-benchmark, is next.
+benchmark, is committed and runs (§9).
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -544,3 +544,33 @@ them, so each change shows in the result diff.
     pruned; fj-16 joins on fv_ts, where only `k_tev` fits: none, the
     index does not start with the base key. Each new case is a value
     compare against mysqld too.
+- **F7 (2026-12-01, committed and run):** TPC-H instead of an entity
+  star (`ffcc5e83ace`, rondb-cli). `lineitem` and `partsupp` have
+  primary keys of two columns, the first one their partitioning key, so
+  they can be fanout tables on it, and their partitioning by key is the
+  layout to compare with.
+  - `.load_tpch [SF] [T] [B] --fanout Z` creates both with
+    `PARTITION_HASH=1:1:Z` and the default partition count (`Z = 1`,
+    the default, is `PARTITION BY KEY (l_orderkey)` / `(ps_partkey)`),
+    refuses a `Z` above the partition count of `tpch.region`, and drops
+    and creates again a table that exists in another layout.
+  - `.bench_tpch` names the layout in each summary and gives the
+    fragment scans the pushed joins started per request (`frags`, the
+    DBSPJ `LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT +
+    LOCAL_TABLE_SCANS_SENT` of `ndbinfo.counters` around the timed
+    requests), and every DBSPJ counter that moved after each run.
+    `operations_per_fragment.tot_frag_scans` would miss the scans that
+    query thread blocks run (DBLQH counts them only in an LDM block).
+  - First run (2026-12-01): the unit tests passed, and the comparison
+    ran with `Z = 2`, the tables having 4 partitions.
+  - What it shows: the cost of a fanout table against the partitioning
+    by key, not a gain. TPC-H has no skew (1 to 7 lineitems per order,
+    4 suppliers per part), so a join by key reads `Z` fragments per key
+    where the partitioning by key reads 1. A fanout table gains where
+    one base key has many rows: they spread over `Z` fragments (memory,
+    LDM threads, inserts), and a scan of that key runs on `Z` LDMs in
+    parallel. What F1 to F5 gain is the pruning itself: before them a
+    join into a fanout table read every fragment per key, as the
+    `lineitem` and `partsupp` of an older `.load_tpch`, partitioned by
+    the whole primary key, still do (Q3, Q10, Q18 and Q21 took 12 to
+    24 % longer on that layout at scale factor 0.2).
