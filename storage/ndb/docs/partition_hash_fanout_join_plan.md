@@ -3,7 +3,7 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2 too; F3 is committed and not tested yet (§9).
+and tested, F2 and F3 too (§9); F4 is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -418,7 +418,7 @@ them, so each change shows in the result diff.
   sends a prune pattern built from two parent columns with the flag
   (a control that must be accepted) and one with a column missing
   (20007 at the first parent row).
-- **F3 (2026-12-01, committed, not tested yet):** the NDB API side.
+- **F3 (2026-12-01, committed and tested):** the NDB API side.
   `ndbd_support_spj_fanout_prune()` (`ndb_version.h.in`, 26.10.1) gates
   `SF_PRUNE_INTERVAL` (decision D1). Root: on a fanout table,
   `NdbQueryIndexScanOperationDefImpl::checkPrunable` takes the base-key
@@ -442,4 +442,5 @@ them, so each change shows in the result diff.
   isPrunable`). `ndb.ndb_partition_hash_fanout_spj`: the texts of
   cases 1 and 4 describe the pruning, and case 1b, one parent row,
   pins 4 fragment scans on `ev` (8 without pruning); the counter lines
-  are re-recorded.
+  are re-recorded. Case 1 still sends 8 on `ev`, since entities 7 and
+  99 lie in different intervals.
