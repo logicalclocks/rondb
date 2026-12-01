@@ -36,6 +36,18 @@
  *   - a substring or a constant of more than 255 bytes is compared as a
  *     LONGVARCHAR.
  *
+ * GROUP BY keys: NdbAggregator::GroupBySubstr() adds kOpGroupKeySubstr
+ * words to the aggregation program, and the data nodes group by the
+ * substring of the column.  Each case runs an aggregation scan with
+ * COUNT(*) and SUM(id) and compares the groups with those of the same
+ * GROUP BY in mysqld; ids are unique, so equal counts and sums mean the
+ * same rows in each group.  For a single key it also checks the key the
+ * scan returns: its type (a VARCHAR, or a LONGVARCHAR when it can exceed
+ * 255 bytes), that it is the substring of a row, byte for byte, and that
+ * the rows whose substring equals it in mysqld are the rows of its group
+ * (so groups follow the collation: case, accents and, for PAD SPACE,
+ * trailing spaces; a NULL column is a group of its own).
+ *
  * Schema (created by this test through mysqld):
  *   substr_t (
  *     id    INT NOT NULL PRIMARY KEY,
@@ -73,6 +85,7 @@ static bool verbose = false;
 #define U_CAA "\xC3\x85"  /* A with ring above */
 #define U_CAE "\xC3\x84"  /* A with diaeresis */
 #define U_COE "\xC3\x96"  /* O with diaeresis */
+#define U_GRIN "\xF0\x9F\x98\x80"  /* grinning face, 4 bytes */
 
 static MYSQL *connectMysql(int mysqlPort) {
   MYSQL *conn = mysql_init(nullptr);
@@ -175,6 +188,10 @@ static const Row rows[] = {
     {12, "ab cd", "ab cd", "ab cd", "ab c", "REPEAT('x',256)", 1200},
     {13, "AB-777", "AB", "AB", "AB", "REPEAT('X',260)", 1300},
     {14, "ab", "ab", "ab", "ab", "'ab'", 1400},
+    /* A CHAR(6) that fills its 24 bytes: its substring from 1 is longer
+     * than the column by the length prefix */
+    {15, "15-000-0000", "Zed", "zed",
+     U_GRIN U_GRIN U_GRIN U_GRIN U_GRIN U_GRIN, "'e'", 1500},
 };
 static const int numRows = sizeof(rows) / sizeof(rows[0]);
 
@@ -693,6 +710,513 @@ static int runRefusals(const NdbDictionary::Table *tab) {
   return failed == 0 ? 0 : -1;
 }
 
+/* ------------------------------------------------------------------ */
+/* GROUP BY SUBSTRING(col, pos [, len])                               */
+/* ------------------------------------------------------------------ */
+
+/* A GROUP BY key: SUBSTRING(col, pos [, len]), or the column itself when
+ * pos is 0 */
+struct KeySpec {
+  const char *col;
+  const char *charset;
+  Uint32 pos;
+  Uint32 len;  /* 0: no length, up to the end of the value */
+  NdbDictionary::Column::Type type;  /* the type the key must have */
+};
+
+struct KeyValue {
+  bool isNull;
+  std::string bytes;  /* without the length prefix */
+};
+
+struct Group {
+  std::vector<KeyValue> keys;
+  Uint64 count;
+  Int64 sum;
+};
+
+struct CountSum {
+  Uint64 count;
+  Int64 sum;
+};
+
+static bool countSumLess(const CountSum &a, const CountSum &b) {
+  if (a.count != b.count) return a.count < b.count;
+  return a.sum < b.sum;
+}
+
+static bool countSumEqual(const CountSum &a, const CountSum &b) {
+  return a.count == b.count && a.sum == b.sum;
+}
+
+static std::string keySql(const KeySpec &key) {
+  if (key.pos == 0) {
+    return key.col;
+  }
+  return substrSql(key.col, key.pos, key.len);
+}
+
+/* COUNT(*) and SUM(id) of each row a query returns */
+static int runCountSumQuery(MYSQL *conn, const std::string &sql,
+                            std::vector<CountSum> &rowsOut) {
+  rowsOut.clear();
+  if (mysql_query(conn, sql.c_str()) != 0) {
+    fprintf(stderr, "SQL failed (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_RES *res = mysql_store_result(conn);
+  if (res == nullptr) {
+    fprintf(stderr, "No result (%s): %s\n", sql.c_str(), mysql_error(conn));
+    return -1;
+  }
+  MYSQL_ROW row;
+  while ((row = mysql_fetch_row(res)) != nullptr) {
+    CountSum cs;
+    cs.count = strtoull(row[0], nullptr, 10);
+    cs.sum = (row[1] == nullptr) ? 0 : strtoll(row[1], nullptr, 10);
+    rowsOut.push_back(cs);
+  }
+  mysql_free_result(res);
+  return 0;
+}
+
+/* The bytes of a key the aggregation returned */
+static int decodeKey(NdbAggregator::Column &col, KeyValue &value) {
+  value.isNull = col.is_null();
+  value.bytes.clear();
+  if (value.isNull) {
+    return 0;
+  }
+  const unsigned char *p =
+      reinterpret_cast<const unsigned char *>(col.data());
+  const Uint32 size = col.byte_size();
+  switch (col.type()) {
+    case NdbDictionary::Column::Varchar:
+      if (size < 1 || Uint32(p[0]) + 1 != size) return -1;
+      value.bytes.assign(reinterpret_cast<const char *>(p) + 1, p[0]);
+      return 0;
+    case NdbDictionary::Column::Longvarchar: {
+      if (size < 2) return -1;
+      const Uint32 len = Uint32(p[0]) | (Uint32(p[1]) << 8);
+      if (len + 2 != size) return -1;
+      value.bytes.assign(reinterpret_cast<const char *>(p) + 2, len);
+      return 0;
+    }
+    default:
+      value.bytes.assign(reinterpret_cast<const char *>(p), size);
+      return 0;
+  }
+}
+
+/* Scan substr_t with GROUP BY the keys, COUNT(*) and SUM(id), under the
+ * filter if there is one, and return the groups */
+static int scanGroups(Ndb *ndb, const NdbDictionary::Table *tab,
+                      const KeySpec *keys, int numKeys, BuildFilter build,
+                      void *arg, std::vector<Group> &groups) {
+  groups.clear();
+  NdbAggregator agg(tab);
+  for (int k = 0; k < numKeys; k++) {
+    const bool ok = (keys[k].pos != 0)
+                        ? agg.GroupBySubstr(keys[k].col, keys[k].pos,
+                                            keys[k].len)
+                        : agg.GroupBy(keys[k].col);
+    if (!ok) {
+      fprintf(stderr, "GROUP BY %s failed: %s\n", keySql(keys[k]).c_str(),
+              agg.GetError().err_msg_);
+      return -1;
+    }
+  }
+  if (!agg.LoadColumn("id", 0) || !agg.Count(0, 0) || !agg.Sum(1, 0) ||
+      !agg.Finalize()) {
+    fprintf(stderr, "Aggregation program build failed: %s\n",
+            agg.GetError().err_msg_);
+    return -1;
+  }
+  if (!agg.uses_group_key_substr()) {
+    fprintf(stderr, "The aggregation program is not marked as grouping by "
+            "a SUBSTRING\n");
+    return -1;
+  }
+
+  NdbInterpretedCode code(tab);
+  if (build != nullptr) {
+    NdbScanFilter filter(&code);
+    filter.setSqlCmpSemantics();
+    if (build(filter, tab, arg) != 0) {
+      fprintf(stderr, "Filter build failed: %d %s\n",
+              filter.getNdbError().code, filter.getNdbError().message);
+      return -1;
+    }
+  }
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    fprintf(stderr, "startTransaction failed: %s\n",
+            ndb->getNdbError().message);
+    return -1;
+  }
+  int result = -1;
+  do {
+    NdbScanOperation *scan = trans->getNdbScanOperation(tab);
+    if (scan == nullptr) {
+      fprintf(stderr, "getNdbScanOperation failed: %s\n",
+              trans->getNdbError().message);
+      break;
+    }
+    if (scan->readTuples(NdbOperation::LM_CommittedRead) != 0) {
+      fprintf(stderr, "readTuples failed: %s\n",
+              scan->getNdbError().message);
+      break;
+    }
+    if (build != nullptr && scan->setInterpretedCode(&code) != 0) {
+      fprintf(stderr, "setInterpretedCode failed: %d %s\n",
+              scan->getNdbError().code, scan->getNdbError().message);
+      break;
+    }
+    if (scan->setAggregationCode(&agg) != 0) {
+      fprintf(stderr, "setAggregationCode failed: %d %s\n",
+              scan->getNdbError().code, scan->getNdbError().message);
+      break;
+    }
+    if (scan->DoAggregation() != 0) {
+      fprintf(stderr, "DoAggregation failed: %d %s / %d %s\n",
+              scan->getNdbError().code, scan->getNdbError().message,
+              trans->getNdbError().code, trans->getNdbError().message);
+      break;
+    }
+    bool bad = false;
+    while (!bad) {
+      NdbAggregator::ResultRecord rec = agg.FetchResultRecord();
+      if (rec.end()) break;
+      Group group;
+      for (int k = 0; k < numKeys && !bad; k++) {
+        NdbAggregator::Column col = rec.FetchGroupbyColumn();
+        const NdbDictionary::Column *tabCol = tab->getColumn(keys[k].col);
+        KeyValue value;
+        if (col.end() || tabCol == nullptr) {
+          fprintf(stderr, "Key %d of a group is missing\n", k);
+          bad = true;
+        } else if (col.type() != keys[k].type) {
+          fprintf(stderr, "Key %s has type %d, expected %d\n",
+                  keySql(keys[k]).c_str(), (int)col.type(),
+                  (int)keys[k].type);
+          bad = true;
+        } else if (col.id() != (Uint32)tabCol->getAttrId()) {
+          fprintf(stderr, "Key %s has column id %u, expected %d\n",
+                  keySql(keys[k]).c_str(), col.id(), tabCol->getAttrId());
+          bad = true;
+        } else if (decodeKey(col, value) != 0) {
+          fprintf(stderr, "Key %s: %u bytes do not hold a value of its "
+                  "type\n", keySql(keys[k]).c_str(), col.byte_size());
+          bad = true;
+        } else {
+          group.keys.push_back(value);
+        }
+      }
+      if (bad) break;
+      NdbAggregator::Column endCol = rec.FetchGroupbyColumn();
+      NdbAggregator::Result count = rec.FetchAggregationResult();
+      NdbAggregator::Result sum = rec.FetchAggregationResult();
+      NdbAggregator::Result endRes = rec.FetchAggregationResult();
+      if (!endCol.end() || count.end() || sum.end() || !endRes.end() ||
+          count.is_null() || sum.is_null()) {
+        fprintf(stderr, "A group does not have %d keys, a COUNT and a "
+                "SUM\n", numKeys);
+        bad = true;
+        break;
+      }
+      group.count = count.data_uint64();
+      group.sum = sum.data_int64();
+      groups.push_back(group);
+    }
+    if (!bad) {
+      result = 0;
+    }
+  } while (false);
+  ndb->closeTransaction(trans);
+  return result;
+}
+
+static void printCountSums(const char *what,
+                           const std::vector<CountSum> &list) {
+  fprintf(stderr, "  %s (%u groups):", what, (unsigned)list.size());
+  for (size_t i = 0; i < list.size(); i++) {
+    fprintf(stderr, " %llu/%lld", (unsigned long long)list[i].count,
+            (long long)list[i].sum);
+  }
+  fprintf(stderr, "\n");
+}
+
+/* One GROUP BY test */
+struct GroupCase {
+  const char *label;
+  KeySpec keys[3];
+  int numKeys;
+  const char *where;  /* nullptr: all rows */
+  BuildFilter build;  /* the filter for `where` */
+  unsigned minGroups; /* the case is only a test with this many groups */
+};
+
+/* The rows of the group in mysqld: those whose key is NULL, or equals the
+ * key the scan returned under the collation of the column */
+static int checkGroupKey(MYSQL *conn, const GroupCase &gc,
+                         const Group &group) {
+  const KeySpec &key = gc.keys[0];
+  const KeyValue &value = group.keys[0];
+  const std::string expr = keySql(key);
+  const std::string filter =
+      (gc.where == nullptr) ? std::string("")
+                            : " AND (" + std::string(gc.where) + ")";
+  const std::string shown =
+      value.isNull ? std::string("NULL") : "X'" + hexOf(value.bytes) + "'";
+  std::vector<CountSum> found;
+
+  if (!value.isNull) {
+    /* The key is the substring of a row, byte for byte */
+    const std::string sql =
+        "SELECT COUNT(*), 0 FROM substr_t WHERE HEX(" + expr + ") = '" +
+        hexOf(value.bytes) + "'" + filter;
+    if (runCountSumQuery(conn, sql, found) != 0) return -1;
+    if (found.size() != 1 || found[0].count == 0) {
+      fprintf(stderr, "FAIL %s: key %s of %s is not the substring of any "
+              "row\n", gc.label, shown.c_str(), expr.c_str());
+      return -1;
+    }
+  }
+  const std::string cond =
+      value.isNull ? expr + " IS NULL"
+                   : expr + " = " + sqlString(key.charset, value.bytes);
+  const std::string sql =
+      "SELECT COUNT(*), SUM(id) FROM substr_t WHERE " + cond + filter;
+  if (runCountSumQuery(conn, sql, found) != 0) return -1;
+  if (found.size() != 1 || found[0].count != group.count ||
+      found[0].sum != group.sum) {
+    fprintf(stderr, "FAIL %s: the group with key %s of %s has COUNT %llu "
+            "and SUM(id) %lld, mysqld has %llu and %lld for the rows with "
+            "that key\n", gc.label, shown.c_str(), expr.c_str(),
+            (unsigned long long)group.count, (long long)group.sum,
+            (unsigned long long)(found.empty() ? 0 : found[0].count),
+            (long long)(found.empty() ? 0 : found[0].sum));
+    return -1;
+  }
+  return 0;
+}
+
+static int checkGroups(Ndb *ndb, MYSQL *conn,
+                       const NdbDictionary::Table *tab,
+                       const GroupCase &gc) {
+  std::string groupBy;
+  for (int k = 0; k < gc.numKeys; k++) {
+    if (k != 0) groupBy += ", ";
+    groupBy += keySql(gc.keys[k]);
+  }
+  std::string sql = "SELECT COUNT(*), SUM(id) FROM substr_t";
+  if (gc.where != nullptr) {
+    sql += " WHERE ";
+    sql += gc.where;
+  }
+  sql += " GROUP BY " + groupBy;
+
+  std::vector<CountSum> expected;
+  if (runCountSumQuery(conn, sql, expected) != 0) return -1;
+  std::vector<Group> groups;
+  if (scanGroups(ndb, tab, gc.keys, gc.numKeys, gc.build, nullptr,
+                 groups) != 0) {
+    fprintf(stderr, "FAIL %s: aggregation scan failed (GROUP BY %s)\n",
+            gc.label, groupBy.c_str());
+    return -1;
+  }
+  std::vector<CountSum> actual;
+  for (size_t i = 0; i < groups.size(); i++) {
+    CountSum cs;
+    cs.count = groups[i].count;
+    cs.sum = groups[i].sum;
+    actual.push_back(cs);
+  }
+  std::sort(expected.begin(), expected.end(), countSumLess);
+  std::sort(actual.begin(), actual.end(), countSumLess);
+  if (expected.size() != actual.size() ||
+      !std::equal(expected.begin(), expected.end(), actual.begin(),
+                  countSumEqual)) {
+    fprintf(stderr, "FAIL %s: %s (COUNT(*)/SUM(id) of each group)\n",
+            gc.label, sql.c_str());
+    printCountSums("mysqld", expected);
+    printCountSums("scan  ", actual);
+    return -1;
+  }
+  if (expected.size() < gc.minGroups) {
+    fprintf(stderr, "FAIL %s: %s gives %u groups, so the case tests "
+            "nothing\n", gc.label, sql.c_str(), (unsigned)expected.size());
+    return -1;
+  }
+  if (gc.numKeys == 1) {
+    for (size_t i = 0; i < groups.size(); i++) {
+      if (checkGroupKey(conn, gc, groups[i]) != 0) return -1;
+    }
+  }
+  V("  OK  %-14s %3u groups  %s\n", gc.label, (unsigned)expected.size(),
+    sql.c_str());
+  return 0;
+}
+
+static KeySpec makeKey(const char *col, const char *charset, Uint32 pos,
+                       Uint32 len, NdbDictionary::Column::Type type) {
+  KeySpec key;
+  key.col = col;
+  key.charset = charset;
+  key.pos = pos;
+  key.len = len;
+  key.type = type;
+  return key;
+}
+
+static void addGroupCase(std::vector<GroupCase> &cases, const char *label,
+                         const KeySpec *keys, int numKeys,
+                         unsigned minGroups) {
+  GroupCase gc;
+  gc.label = label;
+  for (int k = 0; k < 3; k++) {
+    gc.keys[k] = (k < numKeys)
+                     ? keys[k]
+                     : makeKey("", "", 0, 0, NdbDictionary::Column::Undefined);
+  }
+  gc.numKeys = numKeys;
+  gc.where = nullptr;
+  gc.build = nullptr;
+  gc.minGroups = minGroups;
+  cases.push_back(gc);
+}
+
+static void addGroupCase1(std::vector<GroupCase> &cases, const char *label,
+                          const char *col, const char *charset, Uint32 pos,
+                          Uint32 len, NdbDictionary::Column::Type type,
+                          unsigned minGroups) {
+  const KeySpec key = makeKey(col, charset, pos, len, type);
+  addGroupCase(cases, label, &key, 1, minGroups);
+}
+
+static int runGroupBy(Ndb *ndb, MYSQL *conn,
+                      const NdbDictionary::Table *tab) {
+  V("\n=== Test: GROUP BY SUBSTRING(col, pos [, len]) ===\n");
+  const NdbDictionary::Column::Type vc = NdbDictionary::Column::Varchar;
+  const NdbDictionary::Column::Type lvc = NdbDictionary::Column::Longvarchar;
+  const NdbDictionary::Column::Type ch = NdbDictionary::Column::Char;
+  std::vector<GroupCase> cases;
+
+  /* CHAR(15) latin1: the country code of TPC-H Q22, and other cuts */
+  addGroupCase1(cases, "phone-1-2", "phone", "latin1", 1, 2, vc, 10);
+  addGroupCase1(cases, "phone-4-3", "phone", "latin1", 4, 3, vc, 10);
+  addGroupCase1(cases, "phone-1", "phone", "latin1", 1, 0, vc, 20);
+  /* '-', and '' with ' ' (PAD SPACE) */
+  addGroupCase1(cases, "phone-3-1", "phone", "latin1", 3, 1, vc, 2);
+  /* Past every value: one group, the empty string */
+  addGroupCase1(cases, "phone-past", "phone", "latin1", 16, 0, vc, 1);
+  /* VARCHAR(20) latin1, NULL in one row: case and trailing spaces do not
+   * split a group, a NULL is a group of its own */
+  addGroupCase1(cases, "vname-1-2", "vname", "latin1", 1, 2, vc, 6);
+  addGroupCase1(cases, "vname-1-1", "vname", "latin1", 1, 1, vc, 5);
+  addGroupCase1(cases, "vname-2-2", "vname", "latin1", 2, 2, vc, 6);
+  addGroupCase1(cases, "vname-3", "vname", "latin1", 3, 0, vc, 6);
+  /* VARCHAR(20) utf8mb4_0900_ai_ci, NULL in one row: positions count
+   * characters, accents and case do not split a group */
+  addGroupCase1(cases, "uname-1-1", "uname", "utf8mb4", 1, 1, vc, 4);
+  addGroupCase1(cases, "uname-2-2", "uname", "utf8mb4", 2, 2, vc, 6);
+  addGroupCase1(cases, "uname-2", "uname", "utf8mb4", 2, 0, vc, 6);
+  /* CHAR(6) utf8mb4_0900_ai_ci, NO PAD: a trailing space of the substring
+   * counts.  From position 1 the key of row 15 is 25 bytes, one more
+   * than the column. */
+  addGroupCase1(cases, "uchr-1-2", "uchr", "utf8mb4", 1, 2, vc, 6);
+  addGroupCase1(cases, "uchr-1", "uchr", "utf8mb4", 1, 0, vc, 10);
+  addGroupCase1(cases, "uchr-2-1", "uchr", "utf8mb4", 2, 1, vc, 4);
+  /* VARCHAR(300) latin1: a key that can exceed 255 bytes is a
+   * LONGVARCHAR, one that cannot is a VARCHAR */
+  addGroupCase1(cases, "lname-1", "lname", "latin1", 1, 0, lvc, 10);
+  addGroupCase1(cases, "lname-1-255", "lname", "latin1", 1, 255, vc, 8);
+  addGroupCase1(cases, "lname-1-256", "lname", "latin1", 1, 256, lvc, 8);
+  addGroupCase1(cases, "lname-259", "lname", "latin1", 259, 0, lvc, 4);
+
+  /* Several keys: a substring before and after a whole column, and two
+   * substrings.  The key of uchr from 1 grows by its length prefix in
+   * front of the next key. */
+  KeySpec keys[3];
+  keys[0] = makeKey("phone", "latin1", 1, 1, vc);
+  keys[1] = makeKey("uchr", "utf8mb4", 0, 0, ch);
+  addGroupCase(cases, "sub-col", keys, 2, 10);
+  keys[0] = makeKey("uchr", "utf8mb4", 0, 0, ch);
+  keys[1] = makeKey("phone", "latin1", 1, 2, vc);
+  addGroupCase(cases, "col-sub", keys, 2, 10);
+  keys[0] = makeKey("uchr", "utf8mb4", 1, 0, vc);
+  keys[1] = makeKey("vname", "latin1", 1, 1, vc);
+  keys[2] = makeKey("phone", "latin1", 1, 1, vc);
+  addGroupCase(cases, "sub-sub-sub", keys, 3, 10);
+  keys[0] = makeKey("vname", "latin1", 1, 2, vc);
+  keys[1] = makeKey("uname", "utf8mb4", 2, 0, vc);
+  addGroupCase(cases, "null-null", keys, 2, 10);
+
+  /* The WHERE and the GROUP BY of TPC-H Q22 on one scan */
+  addGroupCase1(cases, "q22", "phone", "latin1", 1, 2, vc, 7);
+  cases.back().where = "SUBSTRING(phone, 1, 2) IN "
+                       "('13','31','23','29','30','18','17')";
+  cases.back().build = buildInList;
+
+  int failed = 0;
+  for (size_t i = 0; i < cases.size(); i++) {
+    if (checkGroups(ndb, conn, tab, cases[i]) != 0) {
+      failed++;
+    }
+  }
+  if (failed != 0) {
+    fprintf(stderr, "%d of %u GROUP BY cases failed\n", failed,
+            (unsigned)cases.size());
+  }
+  return failed == 0 ? 0 : -1;
+}
+
+/* What GroupBySubstr must refuse.  Returns 0 when it refused. */
+static int expectGroupByRefusal(const NdbDictionary::Table *tab,
+                                const char *label, const char *colName,
+                                Uint32 pos, Uint32 len,
+                                Uint32 expectedError) {
+  NdbAggregator agg(tab);
+  if (agg.GroupBySubstr(colName, pos, len)) {
+    fprintf(stderr, "FAIL %s: GroupBySubstr was accepted\n", label);
+    return -1;
+  }
+  if (agg.GetError().errno_ != expectedError) {
+    fprintf(stderr, "FAIL %s: error %u (%s), expected %u\n", label,
+            agg.GetError().errno_, agg.GetError().err_msg_, expectedError);
+    return -1;
+  }
+  V("  OK  %s refused: %s\n", label, agg.GetError().err_msg_);
+  return 0;
+}
+
+static int runGroupByRefusals(const NdbDictionary::Table *tab) {
+  V("\n=== Test: what GroupBySubstr refuses ===\n");
+  int failed = 0;
+  if (expectGroupByRefusal(tab, "int column", "acct", 1, 2,
+                           kErrSubstrColumn) != 0) {
+    failed++;
+  }
+  if (expectGroupByRefusal(tab, "position 0", "phone", 0, 2,
+                           kErrSubstrRange) != 0) {
+    failed++;
+  }
+  if (expectGroupByRefusal(tab, "position 65536", "phone", 65536, 2,
+                           kErrSubstrRange) != 0) {
+    failed++;
+  }
+  if (expectGroupByRefusal(tab, "length 65536", "phone", 1, 65536,
+                           kErrSubstrRange) != 0) {
+    failed++;
+  }
+  if (expectGroupByRefusal(tab, "no such column", "nosuch", 1, 2,
+                           kErrInvalidColumnName) != 0) {
+    failed++;
+  }
+  return failed == 0 ? 0 : -1;
+}
+
 static void usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [options]\n"
@@ -783,6 +1307,8 @@ int main(int argc, char **argv) {
         if (runSingleComparisons(&ndb, mysqlConn, tab) != 0) result = 1;
         if (runCombinedFilters(&ndb, mysqlConn, tab) != 0) result = 1;
         if (runRefusals(tab) != 0) result = 1;
+        if (runGroupBy(&ndb, mysqlConn, tab) != 0) result = 1;
+        if (runGroupByRefusals(tab) != 0) result = 1;
       }
     }
 

@@ -1199,10 +1199,37 @@ Steps:
    instruction once for each fragment; that is the join root of ss-16
    and the CTE body of ss-17, run by RDRS and by ronsql_cli, on 8
    fragments.
-3. Aggregation key transform, standalone: declarative `kOpGroupKeySubstr`
-   words after the GROUP BY words, applied in the group prologue; the key
-   is typed VARCHAR in `publishGBTypes`; JIT bridge skips the words; no
-   program version bump (a 26.10.0 node crashes on one) - the API gates.
+3. **Aggregation key transform, standalone: done, the user's test run
+   passed 2026-12-01.** Declarative `kOpGroupKeySubstr` words (opcode 35, one
+   for the position and one for the length of a key). The interpreters
+   read them at Init, wherever they are in the program
+   (`initSharedAfterAlloc`, checked by `checkProgram`), and
+   `AggInterpreter::ProcessRec` replaces the column value in the group key
+   with `applyGBKeySubstr` (NdbSqlUtil::substr_slice in place; the key of
+   a CHAR column can be longer than the column by its length prefix).
+   `publishGBTypes` gives the key its VARCHAR / LONGVARCHAR type, so the
+   hash table, DBSPJ and DBLQH see it. The JIT bridge skips the words (the
+   group key is built before the compiled program runs). No program
+   version bump (a 26.10.0 node does not survive one): the API checks
+   `ndbd_support_substr_pushdown()` (4576) for a scan and for a
+   primary-key read with aggregation.
+   NDB API: `NdbAggregator::GroupBySubstr(col, pos, len)`; the words are
+   written by `Finalize()`, after the instructions, because the GROUP BY
+   words of all keys must come first. `gb_columns_[i]` stays the column;
+   the key's type comes from `groupByKeyType()` in the key comparison,
+   `FetchGroupbyColumn()` and the size estimates; `initForResults` reads
+   the words from a program.
+   Not in this step: `JoinAggInterpreter::Init` rejects a program with
+   the words, and `NdbQueryOptions::setAggregation` and
+   `NdbQueryBuilder::defineCte` refuse one with 4003 (step 5 lifts the
+   first two).
+   Tests: 3 cases in NdbAggregatorMerge-t; `group_key_substr_metadata` in
+   test/jit_proto/bridge_tests.c; 24 GROUP BY cases and 5 refusals added
+   to ndb_push_agg.testSubstrPushdown (groups compared with mysqld by
+   COUNT(*) and SUM(id), keys checked byte for byte), which also got a
+   row whose CHAR(6) utf8mb4 value fills its 24 bytes; new mirror
+   ndb_push_agg_jit.testSubstrPushdown with a fallback delta of 408 (51
+   plain filter scans * 8 fragments).
 4. RonSQL GROUP BY / SELECT / ORDER BY alias, single table.
 5. Join aggregation (JoinAggInterpreter prologue, linked keys).
 

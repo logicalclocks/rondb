@@ -148,6 +148,17 @@ bool JoinAggInterpreter::Init(const Uint32* prog) {
   /* Common post-allocation steps. */
   initSharedAfterAlloc(prog);
 
+  /* kOpGroupKeySubstr: the group prologue of this class does not apply
+   * the transform yet (ProcessRec, and the keys of a CTE are also its
+   * lookup keys).  The NDB API refuses such a program in a pushed join. */
+  if (m_gb_key_substr) {
+    g_eventLogger->warning("JoinAggInterpreter::Init: aggregation program "
+        "rejected: SUBSTRING of a GROUP BY column is not supported in a "
+        "join aggregation");
+    m_program_rejected = true;
+    return false;
+  }
+
   /* kOpAvg hidden-slot assignment (cte_avg_plan.md).  Walk the agg
    * program once: each kOpAvg's visible dst slot gets a hidden COUNT
    * companion appended AFTER the header's slot count, so visible

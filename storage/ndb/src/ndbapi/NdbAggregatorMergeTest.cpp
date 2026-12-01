@@ -1082,6 +1082,156 @@ static bool runCollationCase(Uint32 type, bool viaFinalize) {
   return true;
 }
 
+/* GROUP BY SUBSTRING(column, 2, 3) of a CHAR(8) latin1_swedish_ci column
+ * (GroupBySubstr).  Finalize adds the kOpGroupKeySubstr words after the
+ * instructions, and initForResults reads them from a program.  On both
+ * paths the keys are VARCHARs in the column's collation, not values of
+ * the column: 'ab', 'AB' and 'ab ' merge into one group, the empty
+ * string and NULL are groups of their own, and FetchGroupbyColumn gives
+ * the type of the key. */
+static bool mergeSubstrKey(NdbAggregator &agg, const char *text) {
+  const AggResItem one = unsignedSlot(1);
+  std::vector<Uint32> key;
+  if (text == nullptr) {
+    key.push_back(AttributeHeader(0, 0).m_value);
+  } else {
+    key = collationKey(NDB_TYPE_VARCHAR, text);
+  }
+  return agg.MergeLocalGroup(reinterpret_cast<const char *>(key.data()),
+                             Uint32(key.size() * sizeof(Uint32)), &one) == 0;
+}
+
+static bool checkSubstrGroup(NdbAggregator &agg, bool isNull,
+                             Uint32 keyLength, Uint64 count) {
+  NdbAggregator::ResultRecord row = agg.FetchResultRecord();
+  CHECK(!row.end());
+  NdbAggregator::Column key = row.FetchGroupbyColumn();
+  CHECK(!key.end());
+  CHECK(key.type() == NdbDictionary::Column::Varchar);
+  CHECK((key.is_null() != 0) == isNull);
+  if (!isNull) {
+    CHECK(key.byte_size() >= 1);
+    CHECK(Uint32(static_cast<unsigned char>(key.data()[0])) == keyLength);
+  }
+  CHECK(row.FetchGroupbyColumn().end());
+  CHECK(checkValue(row.FetchAggregationResult(), unsignedSlot(count)));
+  return true;
+}
+
+static bool runGroupKeySubstrCase(bool viaFinalize) {
+  NdbColumnImpl column;
+  column.setName("s");
+  column.setType(NdbDictionary::Column::Char);
+  column.setCharset(&my_charset_latin1);
+  column.m_attrSize = 1;
+  column.m_arraySize = 8;
+  column.m_attrId = 0;
+  NdbDictionary::Table table("t");
+  CHECK(table.addColumn(column) == 0);
+
+  NdbAggregator agg(viaFinalize ? &table : nullptr);
+  CHECK(!agg.uses_group_key_substr());
+  if (viaFinalize) {
+    CHECK(agg.GroupBySubstr(Int32(0), 2, 3));
+    CHECK(agg.LoadInt64(1, 0));
+    CHECK(agg.Count(0, 0));
+    CHECK(agg.Finalize());
+    /* Header, the GROUP BY word of the column, kOpLoadConst and its two
+     * operand words, kOpCount, then the position and the length. */
+    const Uint32 *program = agg.buffer();
+    const Uint32 length = agg.instructions_length();
+    CHECK(length == 8 + 1 + 3 + 1 + 2);
+    CHECK((program[0] & 0xFFFF) == length);
+    CHECK((program[8] >> 16) == 0);
+    CHECK(program[length - 2] ==
+          aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 0, 2));
+    CHECK(program[length - 1] ==
+          aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 0, 3));
+    /* The key counts as a VARCHAR of at most 3 bytes: a header word and
+     * one word, not the three words of the CHAR(8). */
+    CHECK(agg.typical_record_bytes() ==
+          4 * sizeof(Uint32) + 2 * sizeof(Uint32) + sizeof(AggResItem));
+  } else {
+    const NdbDictionary::Column *columns[] = {&column};
+    std::vector<Uint32> program(8 + 1 + 1 + 2, 0);
+    program[1] = (1u << 16) | 1;
+    program[8] = (Uint32(AGG_LINKED_COL_FLAG) << 16) | NDB_TYPE_CHAR;
+    program[9] = Uint32(kOpCount) << 26;
+    program[10] = aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 0, 2);
+    program[11] = aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 0, 3);
+    agg.initForResults(program.data(), Uint32(program.size()), columns, 1);
+  }
+  CHECK(agg.uses_group_key_substr());
+
+  CHECK(mergeSubstrKey(agg, "b"));
+  CHECK(mergeSubstrKey(agg, "ab"));
+  CHECK(mergeSubstrKey(agg, ""));
+  CHECK(mergeSubstrKey(agg, "AB"));
+  CHECK(mergeSubstrKey(agg, nullptr));
+  CHECK(mergeSubstrKey(agg, "ab "));
+  CHECK(mergeSubstrKey(agg, nullptr));
+  CHECK(agg.n_groups() == 4);
+
+  /* In the order of the collation, NULL first */
+  agg.PrepareResults();
+  CHECK(checkSubstrGroup(agg, true, 0, 2));
+  CHECK(checkSubstrGroup(agg, false, 0, 1));
+  CHECK(checkSubstrGroup(agg, false, 2, 3));
+  CHECK(checkSubstrGroup(agg, false, 1, 1));
+  CHECK(agg.FetchResultRecord().end());
+  return true;
+}
+
+static bool runGroupKeySubstrRefusals() {
+  NdbColumnImpl text;
+  text.setName("s");
+  text.setType(NdbDictionary::Column::Varchar);
+  text.setCharset(&my_charset_latin1);
+  text.m_attrSize = 1;
+  text.m_arraySize = 21;
+  text.m_attrId = 0;
+  NdbColumnImpl number;
+  number.setName("n");
+  number.setType(NdbDictionary::Column::Int);
+  number.m_attrSize = 4;
+  number.m_arraySize = 1;
+  number.m_attrId = 1;
+  NdbDictionary::Table table("t");
+  CHECK(table.addColumn(text) == 0);
+  CHECK(table.addColumn(number) == 0);
+
+  NdbAggregator agg(&table);
+  CHECK(!agg.GroupBySubstr(Int32(1), 1, 2));
+  CHECK(agg.GetError().errno_ == kErrSubstrColumn);
+  CHECK(!agg.GroupBySubstr(Int32(0), 0, 2));
+  CHECK(agg.GetError().errno_ == kErrSubstrRange);
+  CHECK(!agg.GroupBySubstr(Int32(0), 65536, 2));
+  CHECK(agg.GetError().errno_ == kErrSubstrRange);
+  CHECK(!agg.GroupBySubstr(Int32(0), 1, 65536));
+  CHECK(agg.GetError().errno_ == kErrSubstrRange);
+  CHECK(!agg.GroupBySubstr(Int32(2), 1, 2));
+  CHECK(agg.GetError().errno_ == kErrInvalidColumnId);
+  CHECK(!agg.uses_group_key_substr());
+  /* The largest position and length, and no length */
+  CHECK(agg.GroupBySubstr(Int32(0), 65535, 65535));
+  CHECK(agg.GroupBySubstr("s", 1, 0));
+  CHECK(agg.uses_group_key_substr());
+  CHECK(agg.LoadInt64(1, 0));
+  CHECK(agg.Count(0, 0));
+  CHECK(agg.Finalize());
+  /* A position and a length for key 0, a position only for key 1 */
+  const Uint32 *program = agg.buffer();
+  const Uint32 length = agg.instructions_length();
+  CHECK(length == 8 + 2 + 3 + 1 + 3);
+  CHECK(program[length - 3] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 0, 65535));
+  CHECK(program[length - 2] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 0, 65535));
+  CHECK(program[length - 1] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 1, 1));
+  return true;
+}
+
 int main() {
   if (ndb_init() != 0) return 1;
   bool passed = runNumericCases();
@@ -1129,13 +1279,22 @@ int main() {
       passed = false;
     }
   }
+  for (bool viaFinalize : {true, false}) {
+    if (!runGroupKeySubstrCase(viaFinalize)) {
+      fprintf(stderr, "group key substring viaFinalize=%u\n",
+              unsigned(viaFinalize));
+      passed = false;
+    }
+  }
+  if (!runGroupKeySubstrRefusals()) passed = false;
   ndb_end(0);
   printf("%s\n", passed
       ? "PASSED: result-size boundaries, bounded result batches, "
         "string arithmetic refusals, "
         "numeric boundaries, 18 string failure/recovery cases, "
         "19 MergeLocalGroup cases, 4 collation merge cases, "
-        "4 DOUBLE zero group cases and 3 program decode cases"
+        "4 DOUBLE zero group cases, 3 program decode cases and "
+        "3 SUBSTRING group key cases"
       : "FAILED");
   return passed ? 0 : 1;
 }

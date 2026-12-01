@@ -276,6 +276,14 @@ int NdbScanOperation::addAggregationCode() {
     return -1;
   }
   const NdbAggregator* code = m_aggregation_code;
+  /* NdbAggregator::GroupBySubstr: an older data node fails each row of
+   * a program with kOpGroupKeySubstr words. */
+  if (code->uses_group_key_substr() &&
+      !ndbd_support_substr_pushdown(
+          theNdbCon->getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(4576);
+    return -1;
+  }
   int res = insertATTRINFOData_NdbRecord((const char*)code->buffer(),
                                           code->instructions_length() << 2);
   theAggregationSize = code->instructions_length();

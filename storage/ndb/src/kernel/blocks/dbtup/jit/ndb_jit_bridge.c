@@ -109,6 +109,7 @@
 #define BR_kOpOrderBy       32
 #define BR_kOpLimit         33
 #define BR_kOpDropZeroCount 34
+#define BR_kOpGroupKeySubstr 35
 
 /* From storage/ndb/include/ndb_constants.h. */
 #define BR_NDB_TYPE_TINYINT          1
@@ -317,6 +318,7 @@ const char *ndb_jit_bridge_agg_op_name(uint32_t op) {
     case BR_kOpOrderBy:        return "kOpOrderBy";
     case BR_kOpLimit:          return "kOpLimit";
     case BR_kOpDropZeroCount:  return "kOpDropZeroCount";
+    case BR_kOpGroupKeySubstr: return "kOpGroupKeySubstr";
     default:                   return "kOp?";
   }
 }
@@ -4409,6 +4411,14 @@ JitBridgeReason ndb_jit_bridge_translate_ex(const uint32_t *ndb_prog,
          * Sorting, truncation and the empty-group drop run after
          * aggregation and redistribution; these words have no per-row
          * work, just like in the interpreter. */
+        pos += 1;
+        break;
+
+      case BR_kOpGroupKeySubstr:
+        /* Declarative: the SUBSTRING a GROUP BY key is of its column.
+         * The interpreter applies it when it builds the group key of a
+         * row, before it runs the compiled program, so the word has no
+         * per-row work here either. */
         pos += 1;
         break;
 

@@ -191,16 +191,22 @@ Int32 AggInterpreter::ProcessRec(Dbtup* block_tup,
     AttributeHeader* header = nullptr;
     m_attr_read_pos = 0;
     for (Uint32 i = 0; i < m_n_gb_cols; i++) {
+      const Uint32 col_pos = m_attr_read_pos;
       int ret = block_tup->readSingleAttribute(
           req_struct, m_gb_cols[i] >> 16,
-          m_attr_read_buf + m_attr_read_pos,
-          g_attr_read_buf_len_ - m_attr_read_pos);
+          m_attr_read_buf + col_pos,
+          g_attr_read_buf_len_ - col_pos);
       if (ret < 0) {
         DEB_AGG(("read group by column error: %d", ret));
         return -ret;
       }
-      header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + m_attr_read_pos);
+      header = reinterpret_cast<AttributeHeader*>(m_attr_read_buf + col_pos);
       m_attr_read_pos += Uint32(ret);
+      if (m_gb_types[i].substrPos != 0) {
+        /* kOpGroupKeySubstr: the key is a SUBSTRING of the column */
+        Int32 err = applyGBKeySubstr(i, col_pos);
+        if (unlikely(err != 0)) return err;
+      }
     }
 
     /* Step 2b: hash-table find / insert via the shared chunk allocator,

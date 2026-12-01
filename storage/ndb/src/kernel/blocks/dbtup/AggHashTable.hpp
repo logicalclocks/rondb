@@ -61,6 +61,14 @@ struct GBColTypeInfo {
                                    // never nullptr once published
                                    // (publishGBTypes)
   Uint32 maxBytes;                 // AttributeDescriptor::getSizeInBytes
+  /* kOpGroupKeySubstr: the key is SUBSTRING(column, substrPos
+   * [, substrLen]).  substrPos is 0 for a key that is the column, and
+   * substrLen 0 for a substring to the end of the value; both are set
+   * at Init.  Once published, typeId and maxBytes are those of the key,
+   * a VARCHAR or LONGVARCHAR, and srcTypeId is the column's type. */
+  Uint16 substrPos;
+  Uint16 substrLen;
+  Uint32 srcTypeId;
 };
 
 /* Query-memory allocation for GBHashTable growth (bucket segments and

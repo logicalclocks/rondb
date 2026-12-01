@@ -78,6 +78,7 @@ static const bool doPrintQueryTree = false;
 static const int Err_MemoryAlloc = 4000;
 static const int Err_UnknownColumn = 4004;
 static const int Err_FinaliseNotCalled = 4519;
+static const int Err_FunctionNotImplemented = 4003;
 
 /**
  * Dummy table used as placeholder for CTE subtree container nodes.
@@ -800,6 +801,12 @@ int NdbQueryOptionsImpl::copyAggregation(const NdbAggregator &src) {
   if (unlikely(!src.finalized())) {
     return Err_FinaliseNotCalled;
   }
+  /* NdbAggregator::GroupBySubstr: the join aggregation of the data nodes
+   * does not group by a SUBSTRING of a column yet (they reject the
+   * program, JoinAggInterpreter::Init). */
+  if (unlikely(src.uses_group_key_substr())) {
+    return Err_FunctionNotImplemented;
+  }
   const Uint32 len = src.instructions_length();
   if (len == 0) {
     return 0;
@@ -1404,6 +1411,13 @@ int NdbQueryBuilder::defineCte(Uint32 cteId,
   if (!aggProgram.finalized()) {
     ::setErrorCode(&m_impl, Err_FinaliseNotCalled);
     return Err_FinaliseNotCalled;
+  }
+  /* NdbAggregator::GroupBySubstr: the GROUP BY keys of a CTE are its
+   * columns, typed from the columns they group by, and a SUBSTRING key
+   * has another type than its column. */
+  if (aggProgram.uses_group_key_substr()) {
+    ::setErrorCode(&m_impl, Err_FunctionNotImplemented);
+    return Err_FunctionNotImplemented;
   }
 
   // Deep-copy aggregation program

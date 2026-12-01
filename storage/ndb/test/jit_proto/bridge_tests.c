@@ -75,6 +75,7 @@
 #define kOpAvg           31   /* ronsql_jit item 15 (RONDB-1107 AVG) */
 #define kOpOrderBy       32
 #define kOpLimit         33
+#define kOpGroupKeySubstr 35
 /* Phase 5C-2: the optimizer's DOUBLE-track rewrites. */
 #define kOpSumDouble     15
 #define kOpMaxDouble     17
@@ -5244,6 +5245,40 @@ static void test_cte_order_limit_metadata(void) {
   }
 }
 
+/* kOpGroupKeySubstr (the SUBSTRING a GROUP BY key is of its column) is
+ * declarative: the interpreter applies it when it builds the group key,
+ * before the compiled program runs.  The words must lower to nothing,
+ * after the instructions, where NdbAggregator writes them, and before
+ * them: the program with them gives the ops of the program without. */
+static void test_group_key_substr_metadata(void) {
+  const char *name = "group_key_substr_metadata";
+  const uint32_t with_words[] = {
+    enc_op(kOpGroupKeySubstr, (0u << 25) | (1u << 16) | 3u),  /* pos 3 */
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+    enc_op(kOpGroupKeySubstr, (0u << 25) | (0u << 16) | 1u),  /* pos 1 */
+    enc_op(kOpGroupKeySubstr, (1u << 25) | (0u << 16) | 2u),  /* len 2 */
+  };
+  const uint32_t without_words[] = {
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+  };
+  Program p;
+  Program q;
+  if (!expect_accepted_ex(name, without_words, 2, 1, &q, 4)) return;
+  if (!expect_accepted_ex(name, with_words, 5, 1, &p, 4)) return;
+  for (unsigned i = 0; i < p.n_ops; i++) {
+    if (p.ops[i].kind != q.ops[i].kind || p.ops[i].a != q.ops[i].a ||
+        p.ops[i].b != q.ops[i].b || p.ops[i].c != q.ops[i].c ||
+        p.ops[i].d != q.ops[i].d || p.ops[i].imm != q.ops[i].imm) {
+      mark_fail(name, "op %u differs from the program without the words",
+                i);
+      return;
+    }
+  }
+  mark_pass(name);
+}
+
 /* ------------------------------------------------------------------ */
 /* ronsql_jit item 15 — kOpAvg: typed SUM into the visible dst slot +   */
 /* COUNT into the hidden companion slot n_visible + ordinal.            */
@@ -6371,6 +6406,7 @@ int main(void) {
   test_u64_arith_operand_reject();
   test_f64_vs_u64_import();
   test_cte_order_limit_metadata();
+  test_group_key_substr_metadata();
   test_avg_bigint_single();
   test_avg_two_with_sum();
   test_avg_no_visible_count_rejects();

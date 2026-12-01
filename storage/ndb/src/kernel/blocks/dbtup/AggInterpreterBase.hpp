@@ -163,6 +163,7 @@ class AggInterpreterBase : public PushdownInterpreter {
       m_memory_budget(0), m_budget_increment(0),
       m_total_available(0),
       m_gb_types(nullptr), m_gb_types_inited(false),
+      m_gb_key_substr(false),
       m_load_column_meta(nullptr), m_load_column_meta_count(0),
       m_load_column_meta_capacity(0),
       m_column_meta(nullptr), m_column_meta_count(0),
@@ -833,8 +834,23 @@ class AggInterpreterBase : public PushdownInterpreter {
   /* Checks m_gb_types[] and publishes it to m_gb_map (m_gb_types_inited).
    * Refuses a GROUP BY column whose type has no compare function (BLOB,
    * TEXT, an undefined or unknown type), so every published cmpFn is
-   * set. */
+   * set.  A column with a kOpGroupKeySubstr transform gets the type of
+   * its key here (NdbSqlUtil::substr_result_type), whichever of the
+   * initGBTypes functions described the column; it is refused unless it
+   * is a CHAR, VARCHAR or LONGVARCHAR with a collation. */
   Int32 publishGBTypes(EmulatedJamBuffer *jamBuf);
+
+  /* kOpGroupKeySubstr: replaces the value of GROUP BY column gb_index,
+   * which the caller has just written at word col_pos of m_attr_read_buf
+   * (an AttributeHeader and the padded value, ending at m_attr_read_pos),
+   * with its SUBSTRING, as a VARCHAR or LONGVARCHAR padded with zero
+   * bytes, and moves m_attr_read_pos to its end.  A NULL stays a NULL.
+   * The key of a CHAR column can be longer than the column by its length
+   * prefix.  Call it for a column whose substrPos is not 0, once the
+   * GROUP BY types are published.  Returns 0, or ZAGG_OTHER_ERROR when
+   * the key does not fit the buffer or the value is not one of its type
+   * (a linked value comes from a request). */
+  Int32 applyGBKeySubstr(Uint32 gb_index, Uint32 col_pos);
 
   /* Step 3a-B — m_buf_block-resident pointer buffers.
    * `initBufBlock` allocates one combined block from RG_QUERY_MEMORY
@@ -890,6 +906,9 @@ class AggInterpreterBase : public PushdownInterpreter {
    * GBHashTable uses these for charset-aware hash + comparison. */
   GBColTypeInfo* m_gb_types;
   bool m_gb_types_inited;
+  /* The program has a kOpGroupKeySubstr word: the key of a GROUP BY
+   * column is a SUBSTRING of it (GBColTypeInfo::substrPos). */
+  bool m_gb_key_substr;
   /* D26: the strnxfrm scratch buffer is no longer owned by this (thread-
    * shared) interpreter — the group-key hash takes a per-LDM-thread buffer
    * (Dbtup::getAggXfrmBuf) as a required argument instead. */

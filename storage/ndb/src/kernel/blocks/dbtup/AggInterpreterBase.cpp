@@ -463,6 +463,32 @@ void AggInterpreterBase::initSharedAfterAlloc(const Uint32* prog) {
     while (i < m_n_gb_cols && m_cur_pos < m_prog_len) {
       m_gb_cols[i++] = m_prog[m_cur_pos++];
     }
+    /* kOpGroupKeySubstr: the SUBSTRING each key is of its column,
+     * wherever the words are in the program.  checkProgram has checked
+     * them. */
+    m_gb_key_substr = false;
+    for (i = 0; i < m_n_gb_cols; i++) {
+      m_gb_types[i].substrPos = 0;
+      m_gb_types[i].substrLen = 0;
+    }
+    for (Uint32 pos = m_cur_pos; pos < m_prog_len;
+         pos += aggInstructionWords(m_prog[pos])) {
+      const Uint32 word = m_prog[pos];
+      if (aggProgramOp(word) != kOpGroupKeySubstr) {
+        continue;
+      }
+      const Uint32 gb_index = aggGroupKeySubstrIndex(word);
+      if (unlikely(gb_index >= m_n_gb_cols)) {
+        continue;
+      }
+      const Uint16 part_value = Uint16(aggGroupKeySubstrValue(word));
+      if (aggGroupKeySubstrPart(word) == AGG_GB_SUBSTR_PART_POS) {
+        m_gb_types[gb_index].substrPos = part_value;
+        m_gb_key_substr = true;
+      } else {
+        m_gb_types[gb_index].substrLen = part_value;
+      }
+    }
     /* m_gb_map_buf was placement-new'd by initBufBlock; growth segments
      * are allocated on this interpreter's thread id. */
     m_gb_map = m_gb_map_buf;
@@ -530,6 +556,10 @@ const char* AggInterpreterBase::checkProgram(const Uint32* prog,
     return "too many GROUP BY columns";
   }
   memset(insn_starts, 0, insnStartWords(prog_len) * sizeof(Uint32));
+  /* The kOpGroupKeySubstr words of each GROUP BY column: bit 0 for a
+   * position, bit 1 for a length. */
+  Uint8 substr_parts[MAX_AGG_N_GROUPBY_COLS];
+  memset(substr_parts, 0, sizeof(substr_parts));
 
   const Uint32 start = 8 + n_gb_cols;
   for (Uint32 pos = start; pos < prog_len;) {
@@ -626,10 +656,31 @@ const char* AggInterpreterBase::checkProgram(const Uint32* prog,
           return "invalid embedded program";
         }
         break;
+      case kOpGroupKeySubstr: {
+        const Uint32 gb_index = aggGroupKeySubstrIndex(word);
+        const Uint8 part_bit = Uint8(1U << aggGroupKeySubstrPart(word));
+        if (gb_index >= n_gb_cols) {
+          return "SUBSTRING of a GROUP BY column out of range";
+        }
+        if (aggGroupKeySubstrValue(word) == 0) {
+          return "SUBSTRING of a GROUP BY column from position 0 or of "
+                 "length 0";
+        }
+        if ((substr_parts[gb_index] & part_bit) != 0) {
+          return "two SUBSTRING positions or lengths for a GROUP BY column";
+        }
+        substr_parts[gb_index] |= part_bit;
+        break;
+      }
       default:
         break;
     }
     pos += words;
+  }
+  for (Uint32 i = 0; i < n_gb_cols; i++) {
+    if (substr_parts[i] == 2) {
+      return "SUBSTRING length without a position for a GROUP BY column";
+    }
   }
 
   /* Skips are forward, so each target is known once every instruction
@@ -2168,6 +2219,11 @@ Int32 AggInterpreterBase::executeStandardOpcode(
        * JoinAggInterpreter::Init parsed them. */
       return 0;
 
+    case kOpGroupKeySubstr:
+      /* Declarative: initSharedAfterAlloc parsed it, and the group key
+       * of this row was built with it before the program ran. */
+      return 0;
+
     // Type-specific Sum operations
     case kOpSumBigint:
       reg_index = (value & 0x000F0000) >> 16;
@@ -2641,6 +2697,27 @@ Int32 AggInterpreterBase::publishGBTypes(EmulatedJamBuffer *jamBuf) {
   Uint32 max_xfrm_len = 0;
   for (Uint32 i = 0; i < m_n_gb_cols; i++) {
     thrjamDebug(jamBuf);
+    if (m_gb_types[i].substrPos != 0) {
+      thrjam(jamBuf);
+      /* kOpGroupKeySubstr: the key is a SUBSTRING of the column that the
+       * caller described.  The hash table, DBSPJ and DBLQH see the type
+       * of the key; applyGBKeySubstr keeps the column's. */
+      GBColTypeInfo &info = m_gb_types[i];
+      NdbSqlUtil::SubstrType key_type;
+      if (unlikely(!NdbSqlUtil::substr_result_type(info.typeId,
+                                                   info.maxBytes, info.cs,
+                                                   info.substrLen,
+                                                   &key_type))) {
+        g_eventLogger->debug("publishGBTypes: SUBSTRING of GROUP BY "
+            "column %u of type %u, which is not a string with a collation",
+            i, info.typeId);
+        return ZAGG_OTHER_ERROR;
+      }
+      info.srcTypeId = info.typeId;
+      info.typeId = key_type.typeId;
+      info.maxBytes = key_type.lb + key_type.maxPayload;
+      info.cmpFn = NdbSqlUtil::getStringResultCmp(key_type.typeId);
+    }
     /* A GROUP BY column needs a compare function: the group hash table
      * compares a column with a collation with it (findInBucket, DBLQH's
      * single-row CTE probe), and the ORDER BY top-N of a CTE every
@@ -2687,6 +2764,41 @@ Int32 AggInterpreterBase::publishGBTypes(EmulatedJamBuffer *jamBuf) {
 
   m_gb_types_inited = true;
   m_gb_map->setTypeMeta(m_gb_types, m_n_gb_cols);
+  return 0;
+}
+
+Int32 AggInterpreterBase::applyGBKeySubstr(Uint32 gb_index, Uint32 col_pos) {
+  const GBColTypeInfo &info = m_gb_types[gb_index];
+  Uint32 *const header = m_attr_read_buf + col_pos;
+  const AttributeHeader ah(*header);
+  if (ah.isNULL()) {
+    return 0;
+  }
+  /* The type of the key, as publishGBTypes set it.  The key is written
+   * over the value: it takes no more than the type of the key allows,
+   * and no more than is left of the buffer (whole words, so the padding
+   * below fits too). */
+  const Uint32 lb = (info.typeId == NDB_TYPE_LONGVARCHAR) ? 2 : 1;
+  const Uint32 room =
+      (g_attr_read_buf_len_ - (col_pos + 1)) * sizeof(Uint32);
+  char *const value = reinterpret_cast<char*>(header + 1);
+  const int key_bytes = NdbSqlUtil::substr_slice(
+      info.srcTypeId, info.cs, value, ah.getByteSize(), info.substrPos,
+      info.substrLen, lb, value,
+      info.maxBytes < room ? info.maxBytes : room);
+  if (unlikely(key_bytes < 0)) {
+    g_eventLogger->debug("applyGBKeySubstr: GROUP BY column %u holds a "
+        "value of %u bytes that is not one of type %u, or its SUBSTRING "
+        "does not fit the key buffer (pos=%u)", gb_index,
+        ah.getByteSize(), info.srcTypeId, col_pos);
+    return ZAGG_OTHER_ERROR;
+  }
+  /* The empty string has its length prefix, so it is not a NULL */
+  const Uint32 byte_size = Uint32(key_bytes);
+  const Uint32 padded = (byte_size + 3) & ~Uint32(3);
+  memset(value + byte_size, 0, padded - byte_size);
+  AttributeHeader::init(header, ah.getAttributeId(), byte_size);
+  m_attr_read_pos = col_pos + 1 + (padded >> 2);
   return 0;
 }
 
