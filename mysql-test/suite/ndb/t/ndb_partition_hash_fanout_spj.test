@@ -3,10 +3,11 @@
 # RONDB-1074 Phase 5 (storage/ndb/docs/partition_hash_fanout_join_plan.md):
 # pushed joins (DBSPJ) on a fanout table, PARTITION_HASH=1:2:4.
 #
-# Phase F0 pins the behaviour before pruning: the results, and how many
-# fragments the pushed scans visit.  The phases that add pruning re-record
-# the counter lines (range_scans_sent, pruned_received,
-# ndb_pruned_scan_count); every other line must stay the same.
+# Phase F0 pinned the behaviour before pruning: the results, and how
+# many fragments the pushed scans visit.  Phase F3 (the NDB API sends the
+# interval) re-recorded the counter lines (range_scans_sent,
+# pruned_received, ndb_pruned_scan_count), changed the texts of cases 1
+# and 4 and added case 1b; the results must not change.
 #
 #   ev    fanout table: the rows of one entity_id sit in 4 of 8 fragments
 #   evk   twin with PARTITION BY KEY(entity_id): the rows of one entity_id
@@ -88,8 +89,8 @@ set ndb_join_pushdown = on;
 
 --echo #
 --echo # 1. Child range scan by the base key, ent -> ev.
---echo #    Today ev is not pruned: its scan goes to all 8 fragments.  evk is
---echo #    pruned to the fragments of entities 7 and 99.
+--echo #    ev is pruned to the intervals of entities 7 and 99, 4 of its 8
+--echo #    fragments each; evk to the fragments of entities 7 and 99.
 --echo #
 
 --replace_column 10 # 11 #
@@ -109,6 +110,25 @@ WHERE ent.region = 'EU' AND ev.ts < 5;
 SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
 FROM ent JOIN evk ON evk.entity_id = ent.entity_id
 WHERE ent.region = 'EU' AND evk.ts < 5;
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--echo #
+--echo # 1b. One parent row (entity 7): the child scan of ev goes to the 4
+--echo #     fragments of its interval (8 without pruning), that of evk to 1.
+--echo #
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, ev.ts, ev.val
+FROM ent JOIN ev ON ev.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1 AND ev.ts < 5;
+--source suite/ndb/include/ndb_spj_counts.inc
+
+--source suite/ndb/include/ndb_spj_init_counts.inc
+--sorted_result
+SELECT STRAIGHT_JOIN ent.entity_id, evk.ts, evk.val
+FROM ent JOIN evk ON evk.entity_id = ent.entity_id
+WHERE ent.region = 'EU' AND ent.seg = 1 AND evk.ts < 5;
 --source suite/ndb/include/ndb_spj_counts.inc
 
 --echo #
@@ -146,9 +166,9 @@ WHERE ent.region = 'EU';
 
 --echo #
 --echo # 4. Root range scan with equality on the base key, ev -> segs.
---echo #    Today the pushed root on ev is not pruned (ndb_pruned_scan_count
---echo #    0), while the same scan without pushdown is.  evk is pruned
---echo #    both ways.
+--echo #    The pushed root on ev is pruned to the interval of entity 7
+--echo #    (ndb_pruned_scan_count 1), as the same scan without pushdown is.
+--echo #    evk is pruned both ways.
 --echo #
 
 --replace_column 10 # 11 #
