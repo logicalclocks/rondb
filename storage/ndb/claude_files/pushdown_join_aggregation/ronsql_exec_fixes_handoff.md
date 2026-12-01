@@ -721,7 +721,10 @@ Optional, performance only:
   the DBSPJ fault matrix, a node failure and a rolling upgrade on
   interval scans (plan §9). F4 (pushed join aggregation over intervals)
   needed no code change and is tested
-  (`ndb.ndb_partition_hash_fanout_spj_agg`); next: F5-F7.
+  (`ndb.ndb_partition_hash_fanout_spj_agg`). F5 (RonSQL: an EXPLAIN
+  `Pruning:` line on scans of fanout tables, and D4, the base-key index
+  for child scans) is committed and tested (`body_fanout_join.inc`
+  fj-14 to fj-16 and the pins); next: F7, the benchmark.
 - **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
   of the main query's table that commits between DBTC's and DBSPJ's
   reads of its partition count makes the shares overlap or leave gaps;

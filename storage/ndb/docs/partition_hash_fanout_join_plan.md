@@ -3,8 +3,8 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2, F3 and F4 too; F5 is committed and not tested yet
-(§9).
+and tested, F2 to F5 too (§9), and F6 came with them; F7, the
+benchmark, is next.
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -509,7 +509,7 @@ them, so each change shows in the result diff.
   matched on one (one event), one without rows and NULL join keys, and
   an aggregated root scan pruned to an interval
   (`ndb_pruned_scan_count`), ending with the leak dumps.
-- **F5 (2026-12-01, committed, not tested yet):** RonSQL only (`RonSQLPreparer`).
+- **F5 (2026-12-01, committed and tested):** RonSQL only (`RonSQLPreparer`).
   - EXPLAIN prints a `Pruning:` line for each scan of a table with
     partition hash fanout, and no line for other tables: `Pruning:
     fanout interval of <z> fragments on (<base key columns>)`, or
