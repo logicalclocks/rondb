@@ -3,7 +3,8 @@
 Status: APPROVED 2026-11-28 (decisions in §6). F0 is committed
 (`a30d4c37cfe`, findings in §8) and its tests are recorded
 (`23fbf1853b1`); N1 (§8.3) is fixed (`415e660f4b5`). F1 is committed
-and tested, F2 and F3 too (§9); F4 is next.
+and tested, F2 and F3 too; the rest of F3's tests and F4 are
+committed and not tested yet (§9).
 
 This is RONDB-1074 Phase 5 ("DBSPJ", deferred on 2026-07-02 in
 `partition_hash_fanout_plan.md`), extended to the NDB API and to RonSQL.
@@ -444,3 +445,57 @@ them, so each change shows in the result diff.
   pins 4 fragment scans on `ev` (8 without pruning); the counter lines
   are re-recorded. Case 1 still sends 8 on `ev`, since entities 7 and
   99 lie in different intervals.
+- **F3 tests (2026-12-01, committed, not tested yet):** the rest of §5, through mysqld
+  instead of new `testPartitioning` cases. mysqld reaches every shape
+  §5 lists, including the two that looked NDB-API-only: a constant
+  base key in a child's key (`ON y.e = 7 AND y.t = x.c`) gives a
+  constant interval, and a base key from a table outside the pushed
+  join (an InnoDB outer table) is a query parameter, which DBSPJ
+  expands into a constant interval too. The tables are created through
+  mysqld, as the project rule requires.
+  - `ndb_spj.ndb_spj_robust_fanout_fault_matrix`: the DBSPJ error
+    inserts of `ndb_spj_robust_fault_matrix` plus 17535, 17538, 17539
+    and the new 17542 against six fanout shapes (lookup root and scan
+    root with a prune pattern, the latter with a pushed condition on a
+    parent column so the parameters are copied to each handle; the root
+    interval; a constant interval; a parameter interval; a grandchild
+    under an interval child), each failing with an allowed error or
+    returning the reference result, with the DIH scan and fragment scan
+    levels checked after each run. The reference runs print the DBSPJ
+    counters of each shape and compare against the joins without
+    pushdown. Then each shape runs with `LIMIT 1`, so the scan is closed
+    while interval handles still have rows to send, and the leak dumps
+    run at the end. 17542 (`ERROR_codes.txt`) fails in the loop of
+    `scanFrag_parent_row` over a parent row's interval after the range
+    went to the first fragment, so an aborted request holds a partial
+    set of copies; it must fire in the three shapes with a prune
+    pattern on the fanout table.
+  - `ndb_spj.ndb_spj_robust_fanout_nodefail`: data node 2 killed while
+    a pushed join runs whose child scan has interval handles on both
+    nodes (5112 repeats the ranges, as in `ndb_spj_robust_nodefail`);
+    the query ends, nothing is left open or leaked, and the join gives
+    the reference result after the restart.
+  - `ndb.ndb_partition_hash_fanout_spj_upgrade`: a rolling upgrade from
+    an `ndbmtd_v2` with fanout tables but before 26.10.1; the child scan
+    stays unpruned while any old data node is connected and is pruned
+    once both are upgraded, the pushed root is pruned in every phase,
+    and the results do not change. It is skipped with another
+    `ndbmtd_v2` (`ndb_partition_hash_fanout_upgrade` needs one from
+    before fanout tables).
+  - Multi-batch repeat with several active handles is case 5 of
+    `ndb.ndb_partition_hash_fanout_spj`; `z = 1` is every table without
+    fanout, unchanged.
+- **F4 (2026-12-01, committed, not tested yet):** no code change. D2 holds:
+  `sendJoinAggSetupReqs` sends SETUP to every connected data node
+  whatever the scan covers, and a pruned root (`Prune_Interval`) is
+  scanned by `fanout` workers with one fragment each
+  (`scanParallelism` = the worker count), as a one-fragment prune is by
+  one. The outer-join leaf bitmask was verified in F0 (§8.1).
+  `ndb.ndb_partition_hash_fanout_spj_agg` runs mysqld's pushed join
+  aggregation on the fanout table against its `PARTITION BY KEY` twin
+  and against the aggregation in mysqld: an aggregate leaf from one
+  parent row and from all (DBSPJ counters), an outer-joined aggregate
+  leaf with an entity matched on all 4 fragments of its interval, one
+  matched on one (one event), one without rows and NULL join keys, and
+  an aggregated root scan pruned to an interval
+  (`ndb_pruned_scan_count`), ending with the leak dumps.
