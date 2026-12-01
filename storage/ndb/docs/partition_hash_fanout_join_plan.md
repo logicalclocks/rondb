@@ -564,12 +564,15 @@ them, so each change shows in the result diff.
   - First run (2026-12-01): the unit tests passed, and the comparison
     ran with `Z = 2`, the tables having 4 partitions.
   - What it shows: the cost of a fanout table against the partitioning
-    by key, not a gain. TPC-H has no skew (1 to 7 lineitems per order,
-    4 suppliers per part), so a join by key reads `Z` fragments per key
-    where the partitioning by key reads 1. A fanout table gains where
-    one base key has many rows: they spread over `Z` fragments (memory,
-    LDM threads, inserts), and a scan of that key runs on `Z` LDMs in
-    parallel. What F1 to F5 gain is the pruning itself: before them a
+    by key, not a gain. A fanout table gains where it gives a scan more
+    parallelism than one fragment per key: a query with few base keys,
+    each with many rows, scans each key in `Z` fragments, on up to `Z`
+    LDM threads, instead of in one. TPC-H has no such query: a key has
+    few rows (1 to 7 lineitems per order, 4 suppliers per part), and a
+    join over many orders reaches every fragment through its many keys
+    in both layouts. So a join by key reads `Z` fragments per key
+    where the partitioning by key reads 1, and gains nothing for it.
+    What F1 to F5 gain is the pruning itself: before them a
     join into a fanout table read every fragment per key, as the
     `lineitem` and `partsupp` of an older `.load_tpch`, partitioned by
     the whole primary key, still do (Q3, Q10, Q18 and Q21 took 12 to
