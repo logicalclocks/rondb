@@ -1058,6 +1058,9 @@ class Dbspj : public SimulatedBlock {
           ,m_scan_fragconf_len(0)
           ,m_lqhkeyconf_count(0)
           ,m_lqhkeyref_count(0)
+          ,m_trace_first_send_us(~Uint32(0))
+          ,m_trace_first_conf_us(~Uint32(0))
+          ,m_trace_last_conf_us(~Uint32(0))
 #endif
     {}
 
@@ -1086,6 +1089,9 @@ class Dbspj : public SimulatedBlock {
           ,m_scan_fragconf_len(0)
           ,m_lqhkeyconf_count(0)
           ,m_lqhkeyref_count(0)
+          ,m_trace_first_send_us(~Uint32(0))
+          ,m_trace_first_conf_us(~Uint32(0))
+          ,m_trace_last_conf_us(~Uint32(0))
 #endif
     {
       //    m_send.m_ref = 0;
@@ -1496,6 +1502,15 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_scan_fragconf_len;
     Uint32 m_lqhkeyconf_count;
     Uint32 m_lqhkeyref_count;
+    /**
+     * Microseconds from the start of the request (Request::m_trace_start)
+     * to the first LQHKEYREQ / SCAN_FRAGREQ this node sent, and to the
+     * first and the last LQHKEYCONF / SCAN_FRAGCONF it received.
+     * ~0: none yet.
+     */
+    Uint32 m_trace_first_send_us;
+    Uint32 m_trace_first_conf_us;
+    Uint32 m_trace_last_conf_us;
 #endif
   };  // struct TreeNode
 
@@ -1629,6 +1644,8 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_sum_running;
     Uint32 m_sum_waiting;
     NDB_TICKS m_save_time;
+    // When DBSPJ received the request; the per tree node times count from it
+    NDB_TICKS m_trace_start;
 #endif
 
     // Entire query may be either a 'scan' or 'lookup' type
@@ -2009,6 +2026,11 @@ class Dbspj : public SimulatedBlock {
 
   Uint32 checkTableError(Ptr<TreeNode> treeNodePtr) const;
   Uint32 getNodes(Signal *, BuildKeyReq &, Uint32 tableId);
+#ifdef SPJ_TRACE_TIME
+  Uint32 traceElapsedUs(Ptr<Request> requestPtr) const;
+  void traceSend(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr);
+  void traceConf(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr);
+#endif
 
   void startNextNodes(Signal *, Ptr<Request>, Ptr<TreeNode>, const RowPtr &);
 

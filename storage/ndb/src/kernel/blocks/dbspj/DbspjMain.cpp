@@ -1456,6 +1456,7 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_sum_running = 0;
   requestP->m_sum_waiting = 0;
   requestP->m_save_time = NdbTick_getCurrentTicks();
+  requestP->m_trace_start = requestP->m_save_time;
 #endif
   const Uint32 reqInfo = req->requestInfo;
   Uint32 var_index = 0;
@@ -1924,6 +1925,7 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_sum_running = 0;
   requestP->m_sum_waiting = 0;
   requestP->m_save_time = NdbTick_getCurrentTicks();
+  requestP->m_trace_start = requestP->m_save_time;
 #endif
   if (ScanFragReq::getUserIdFlag(req->requestInfo)) {
     requestP->m_user_id = req->variableData[0];
@@ -4492,13 +4494,19 @@ void Dbspj::sendConf(Signal *signal, Ptr<Request> requestPtr,
         }
 #ifdef SPJ_TRACE_TIME
         if (is_complete) {
+          /* Times in us from the request start, -1 for none */
           g_eventLogger->info("node[%u], #LQHKEYCONF: %u, #LQHKEYREF: %u,"
-                              " #SCAN_FRAGCONF: %u, SCAN_FRAGCONF_len: %u",
+                              " #SCAN_FRAGCONF: %u, SCAN_FRAGCONF_len: %u,"
+                              " first_send: %d, first_conf: %d,"
+                              " last_conf: %d",
             treeNodePtr.p->m_node_no,
             treeNodePtr.p->m_lqhkeyconf_count,
             treeNodePtr.p->m_lqhkeyref_count,
             treeNodePtr.p->m_scan_fragconf_count,
-            treeNodePtr.p->m_scan_fragconf_len);
+            treeNodePtr.p->m_scan_fragconf_len,
+            static_cast<int>(treeNodePtr.p->m_trace_first_send_us),
+            static_cast<int>(treeNodePtr.p->m_trace_first_conf_us),
+            static_cast<int>(treeNodePtr.p->m_trace_last_conf_us));
         }
 #endif
       }
@@ -4519,10 +4527,14 @@ void Dbspj::sendConf(Signal *signal, Ptr<Request> requestPtr,
       if (is_complete) {
         Uint32 cnt = requestPtr.p->m_cnt_batches;
         g_eventLogger->info(
-            "batches: %u avg_rows: %u avg_running: %u avg_wait: %u", cnt,
+            "batches: %u avg_rows: %u avg_running: %u avg_wait: %u"
+            " total: %u",
+            cnt,
             (requestPtr.p->m_sum_rows / cnt),
             (requestPtr.p->m_sum_running / cnt),
-            cnt == 1 ? 0 : requestPtr.p->m_sum_waiting / (cnt - 1));
+            cnt == 1 ? 0 : requestPtr.p->m_sum_waiting / (cnt - 1),
+            Uint32(NdbTick_Elapsed(requestPtr.p->m_trace_start, now)
+                       .microSec()));
       }
 #endif
 
@@ -5148,6 +5160,7 @@ void Dbspj::execLQHKEYCONF(Signal *signal) {
 
 #ifdef SPJ_TRACE_TIME
   treeNodePtr.p->m_lqhkeyconf_count++;
+  traceConf(requestPtr, treeNodePtr);
 #endif
   ndbrequire(treeNodePtr.p->m_info && treeNodePtr.p->m_info->m_execLQHKEYCONF);
   (this->*(treeNodePtr.p->m_info->m_execLQHKEYCONF))(signal, requestPtr,
@@ -5318,6 +5331,7 @@ void Dbspj::execSCAN_FRAGCONF(Signal *signal) {
 #ifdef SPJ_TRACE_TIME
   treeNodePtr.p->m_scan_fragconf_count++;
   treeNodePtr.p->m_scan_fragconf_len += conf->total_len;
+  traceConf(requestPtr, treeNodePtr);
 #endif
   ndbrequire(treeNodePtr.p->m_info &&
              treeNodePtr.p->m_info->m_execSCAN_FRAGCONF);
@@ -6181,6 +6195,33 @@ Uint32 Dbspj::checkTableError(Ptr<TreeNode> treeNodePtr) const {
   }
   return err;
 }
+
+#ifdef SPJ_TRACE_TIME
+/**
+ * Request timeline for SPJ_TRACE_TIME: the microseconds since DBSPJ
+ * received the request, and for each tree node when it first sent and
+ * when it first and last received a CONF. Printed with the node's
+ * counters when the request completes (sendConf).
+ */
+Uint32 Dbspj::traceElapsedUs(Ptr<Request> requestPtr) const {
+  const NDB_TICKS now = NdbTick_getCurrentTicks();
+  return Uint32(NdbTick_Elapsed(requestPtr.p->m_trace_start, now).microSec());
+}
+
+void Dbspj::traceSend(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr) {
+  if (treeNodePtr.p->m_trace_first_send_us == ~Uint32(0)) {
+    treeNodePtr.p->m_trace_first_send_us = traceElapsedUs(requestPtr);
+  }
+}
+
+void Dbspj::traceConf(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr) {
+  const Uint32 us = traceElapsedUs(requestPtr);
+  if (treeNodePtr.p->m_trace_first_conf_us == ~Uint32(0)) {
+    treeNodePtr.p->m_trace_first_conf_us = us;
+  }
+  treeNodePtr.p->m_trace_last_conf_us = us;
+}
+#endif
 
 void Dbspj::dumpScanFragHandle(Ptr<ScanFragHandle> fragPtr) const {
   jam();
@@ -9680,6 +9721,9 @@ void Dbspj::lookup_send(Signal *signal, Ptr<Request> requestPtr,
     // ::checkTableError() should be handled before we reach this far
     ndbassert(checkTableError(treeNodePtr) == 0);
   }
+#ifdef SPJ_TRACE_TIME
+  traceSend(requestPtr, treeNodePtr);
+#endif
 
   /**
    * Count number of expected reply signals:
@@ -14534,6 +14578,9 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
   ndbassert(bs_bytes > 0);
   ndbassert(bs_rows > 0);
   ndbassert(bs_rows <= bs_bytes);
+#ifdef SPJ_TRACE_TIME
+  traceSend(requestPtr, treeNodePtr);
+#endif
   /**
    * if (m_bits & T_PRUNE_PATTERN):
    * - Range keys sliced out to each ScanFragHandle
