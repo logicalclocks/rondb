@@ -9998,10 +9998,10 @@ static const char *validatePartitionHashCreate(
     order, the base key is not the one the user wrote: rows of one value of
     it are spread differently than intended, and no scan bound on it is
     pruned, as the PRIMARY ordered index does not start with the base key.
+    ER_ILLEGAL_HA_CREATE_OPTION prints at most 64 characters of a reason.
   */
   if (!base_key_in_column_order)
-    return "PARTITION_HASH base key columns must come first among the "
-           "primary key columns of the table, in PRIMARY KEY order";
+    return "PARTITION_HASH base key columns must lead the PK in table order";
 
   if (fully_replicated)
     return "PARTITION_HASH is not supported for fully replicated tables";

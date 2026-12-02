@@ -194,17 +194,17 @@ ERROR HY000: Table storage engine 'ndbcluster' does not support the create optio
 #
 CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
 COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must come first among the primary key columns of the table, in PRIMARY KEY order'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
 CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
 COMMENT="NDB_TABLE=PARTITION_HASH=1:1:1";
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must come first among the primary key columns of the table, in PRIMARY KEY order'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
 CREATE TABLE tx (b INT NOT NULL, x INT, a INT NOT NULL, PRIMARY KEY (a,b))
 ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must come first among the primary key columns of the table, in PRIMARY KEY order'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
 CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, c INT NOT NULL,
 PRIMARY KEY (a,b,c)) ENGINE=NDB
 COMMENT="NDB_TABLE=PARTITION_HASH=2:1:2";
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must come first among the primary key columns of the table, in PRIMARY KEY order'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
 CREATE TABLE tx (x INT, a INT NOT NULL, c INT NOT NULL, b INT NOT NULL,
 PRIMARY KEY (a,b,c)) ENGINE=NDB
 COMMENT="NDB_TABLE=PARTITION_HASH=1:2:2";
@@ -212,7 +212,7 @@ DROP TABLE tx;
 CREATE TABLE tx (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
 COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
 ALTER TABLE tx MODIFY a INT NOT NULL AFTER b;
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must come first among the primary key columns of the table, in PRIMARY KEY order'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
 DROP TABLE tx;
 #
 # Alter tests: PARTITION_HASH is preserved across unrelated alters
