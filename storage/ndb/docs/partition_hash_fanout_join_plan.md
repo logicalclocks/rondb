@@ -614,5 +614,19 @@ them, so each change shows in the result diff.
       and 1, 2, 4 and 4 of `customer_nation`. `ff4d0ce960b` fixes it,
       for tables without fanout too (no TPC-H query has such a root);
       `ronsql_join_prune` counts the fragment scans. The join numbers
-      above are from before the fix, which should give `frags` of 2,
-      3, 5 and 5.
+      above are from before the fix.
+  - After `ff4d0ce960b` (2026-12-02, same setup): the join `frags` are
+    2, 3, 5 and 5, and every RonSQL join took 40 to 60 us less (key
+    `join_agg` 638 us, `join_rows` 687 us); the scans did not change.
+    The RonSQL joins still gain little: 0.93 to 0.96x in `z2`, 1.18 to
+    1.22x in `z4` and `pk`, where MySQL, which does not push this
+    join, gains 1.5 to 2.0x. The cause is the parallelism of the child
+    scan in DBSPJ: without the API asking for it (`SFP_PARALLEL`,
+    `NdbQueryOperation::setMaxParallelism()`, which neither RonSQL nor
+    mysqld does for a child) and without row statistics, which a
+    request has not gathered before its first round,
+    `scanFrag_parallelism` starts `MIN(m_rootFragCnt, fragments)`
+    fragments, 1 under a root pruned to one fragment. The first round
+    reads one fragment of the interval, and the others follow in a
+    second round: `z2` reads its two fragments one after the other,
+    `z4` one and then three.
