@@ -630,3 +630,15 @@ them, so each change shows in the result diff.
     reads one fragment of the interval, and the others follow in a
     second round: `z2` reads its two fragments one after the other,
     `z4` one and then three.
+  - After `4c816af61d1` (2026-12-02, same setup): a child scan pruned
+    to a fanout interval starts, without statistics, at least the
+    fragments of one interval. The `frags` stay 2, 3, 5 and 5. The
+    RonSQL joins gain 1.27x (`join_agg`) and 1.45x (`join_rows`) in
+    `z2`, and 1.59x and 1.47x in `z4`. `pk` reads the same 4 fragments
+    as `z4` but is not a fanout table: its child scan is not pruned and
+    keeps the old rule, one fragment and then three, and it stays at
+    1.19x and 1.24x (`z4` 390 and 498 us, `pk` 522 and 589 us). Still
+    open: the RonSQL joins trail MySQL in `z4` (390 and 498 us against
+    338 and 373 us) although the RonSQL scans are faster (263 us
+    against 347 us), and `join_rows` gains nothing from `z2` to `z4`
+    (504 and 498 us) while `join_agg` does (490 and 390 us).
