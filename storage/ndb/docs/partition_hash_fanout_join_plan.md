@@ -642,3 +642,19 @@ them, so each change shows in the result diff.
     338 and 373 us) although the RonSQL scans are faster (263 us
     against 347 us), and `join_rows` gains nothing from `z2` to `z4`
     (504 and 498 us) while `join_agg` does (490 and 390 us).
+  - Where `join_rows` in `z4` spends its time (2026-12-02, closed):
+    one batch per request (`SCAN_BATCHES_RETURNED` 1.0), all fragment
+    scans local. RonSQL's phases (`x-ronsql-phases`) put about 47 us
+    outside RonSQL, 64 us in `drain` (27 us more than the scan's for
+    the same rows) and the rest in `firstbatch`. `SPJ_TRACE_TIME`, with
+    the per tree node timeline of `1d8f9d76c8e`, splits `firstbatch`
+    (418 us in that run): about 57 us in DBTC, the transport and RDRS,
+    13 us for DBSPJ to take the request, 27 us for the supplier root
+    and 318 us for the customer child, whose 4 fragments complete
+    about 190 to 320 us after DBSPJ sent them. The child's fragment
+    scans are slower than the plain scan's of the same fragments, and
+    on this cluster (`NumCPUs=4`: 4 threads per data node for all
+    work) the 4 fragments of `z4` do not run at once, which is why
+    `join_rows` gains nothing from `z2` to `z4` here. Not pursued
+    further: the next suspect is the cost of each fragment scan in
+    DBLQH (the JIT program cache among others), outside this plan.
