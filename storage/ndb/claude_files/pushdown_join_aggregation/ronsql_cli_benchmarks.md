@@ -334,10 +334,12 @@ forms:
 
 - **official**: the TPC-H formulation in MySQL dialect, with the validation
   literals. MySQL only.
-- **original**: the official query in RonSQL dialect, changed only
-  mechanically (comma joins written as `JOIN ... ON` in an order, `BETWEEN`
-  as a range, date arithmetic as a literal or `DATE_SUB`), with the same
-  columns and rows. Exists for the queries RonSQL runs as they are.
+- **original**: the official query as RonSQL takes it, with the same
+  columns and rows. Since RONDB-1167 (2026-12-02 in the registry) it is
+  the official text itself for Q1, Q3, Q5 and Q22; the others change it
+  only where RonSQL needs that (a join order written as `JOIN ... ON`,
+  arithmetic on constants written out, an ON equality turned around).
+  Exists for the queries RonSQL runs as they are.
 - **rewritten**: the query in a shape RonSQL runs, or runs faster.
 
 The original and rewritten forms are SQL that mysqld accepts too, so each
@@ -497,19 +499,19 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 
 | Query | Original | Rewritten | Result of the rewrite |
 |-------|----------|-----------|-----------------------|
-| Q1 pricing summary | yes | yes (table scan asked for with `USE INDEX ()`) | same |
+| Q1 pricing summary | yes, the official text | yes (table scan asked for with `USE INDEX ()`) | same |
 | Q2 minimum cost supplier | no | yes, three CTEs and a projection, part read once | same |
-| Q3 shipping priority | yes | | |
+| Q3 shipping priority | yes, the official text | | |
 | Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
-| Q5 local supplier volume | yes | yes, region first | same |
+| Q5 local supplier volume | yes, the official text | yes, region first | same |
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain | pivot: a revenue column per year |
 | Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
-| Q9 product type profit | no | yes, one chain | pivot: a profit column per year |
+| Q9 product type profit | no (EXTRACT as a GROUP BY key) | yes, the official FROM clause, the lookups chained | pivot: a profit column per year |
 | Q10 returned items | yes (nation first) | | |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first | same |
 | Q12 shipping modes | yes | | |
-| Q13 customer distribution | no | yes, CTE and LEFT JOIN | the zero bucket has `c_count` NULL |
+| Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, CTE and LEFT JOIN | the zero bucket has `c_count` NULL |
 | Q14 promotion effect | no | yes | two sums, the client divides |
 | Q15 top supplier | no | yes, `ORDER BY ... LIMIT 1` | one supplier also on a tie |
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
@@ -518,46 +520,48 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q19 discounted revenue | no | yes, three `SUM(CASE)` | three sums, the client adds |
 | Q20 part promotion | no | yes, CTE scan and HAVING | same |
 | Q21 waiting suppliers | no | yes, two CTEs | same |
-| Q22 sales opportunity | no | yes, CTE anti-join | pivot: count and sum per country code |
+| Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
-7 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12). The
-other 15 have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16,
-Q18, Q20, Q21) and 9 with a result the client has to finish or read
-differently (Q7, Q8, Q9, Q13, Q14, Q15, Q17, Q19, Q22). No official TPC-H
-text passes RonSQL's parser unchanged.
+9 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
+Q22), four of them as the official text (Q1, Q3, Q5, Q22). The other 13
+have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16, Q18, Q20,
+Q21) and 7 with a result the client has to finish or read differently
+(Q7, Q8, Q9, Q14, Q15, Q17, Q19). Q13 keeps its rewrite beside the
+original form. Until 2026-12-02 (RONDB-1167 in the registry) 7 ran in
+their original form and no official text passed RonSQL's parser.
 
 ### What RonSQL lacks
 
-Features that keep the 15 from running in their original form
+Features that keep the 13 from running in their original form
 (`.bench_tpch missing` prints this from the registry):
 
 | Feature | Queries |
 |---------|---------|
-| IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants, it does not run as a semi-join) | Q2 Q4 Q17 Q20 Q21 Q22 |
-| Derived tables (a subquery in FROM) | Q7 Q8 Q9 Q13 Q22 |
-| Scalar functions as outputs and GROUP BY on an expression (`EXTRACT(YEAR ...)`, `SUBSTRING`) | Q7 Q8 Q9 Q22 |
+| IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS has no semi-join) | Q2 Q4 Q17 Q20 Q21 |
+| A derived table that computes expressions in its SELECT list (one that selects columns and SUBSTRINGs is merged, one that aggregates runs as a CTE) | Q7 Q8 Q9 |
+| `EXTRACT(YEAR ...)` as an output and a GROUP BY key (`SUBSTRING` is one) | Q7 Q8 Q9 |
 | Arithmetic over aggregates, and non-integer constants, in a SELECT list | Q8 Q14 Q17 Q20 |
 | Correlated subqueries with a join inside, several correlations, a non-equality correlation, or arithmetic on the result | Q2 Q17 Q20 Q21 |
 | A subquery condition on a column of a joined table | Q2 Q18 Q21 |
 | A WHERE disjunction of AND groups that reads two tables | Q7 Q19 |
 | LIKE, NOT and nested AND / OR in a CASE condition | Q14 |
-| A condition other than column equality in ON | Q13 |
 | `COUNT(DISTINCT col)` | Q16 |
 | An aggregate over an expression as a CTE output | Q15 |
 | A subquery that reads a CTE, or a comparison between outputs of two CTEs | Q15 |
 | Aggregation that reads columns of sibling join branches | Q18 |
 
-Spelling the original forms had to change: comma joins of stored tables
-(17 queries), `date '...'` literals and `date ± interval` (12), `BETWEEN`
-(4), `x NOT LIKE y` / `x NOT IN` (2), `SELECT *` in EXISTS (3), a table
-alias without `AS` (3), arithmetic on constants in WHERE (2), a keyword as
-an alias (`value`, Q11), a factor inside a scalar subquery's SELECT list
-(Q11), `CREATE VIEW` (Q15).
+Spelling the original forms had to change, or the official text has and
+RonSQL refuses: a join order written as `JOIN ... ON` (Q10, Q11, Q12), a
+table alias without `AS` (3), arithmetic on constants in WHERE (2),
+`x NOT IN` (Q16), a qualified ON equality with the earlier table first
+(Q13), a keyword as an alias (`value`, Q11), a factor inside a scalar
+subquery's SELECT list (Q11), `CREATE VIEW` (Q15). Comma joins, `DATE`
+literals with `± INTERVAL`, `BETWEEN`, `x NOT LIKE y` and `SELECT *` in
+EXISTS parse since RONDB-1167.
 
-What would make the nine inexact rewrites exact: expressions in the SELECT
-list and as GROUP BY keys (Q7, Q8, Q9, Q14, Q19, Q22), `COALESCE` or a
-non-equality ON condition (Q13), HAVING or expression aggregates in a CTE
-body (Q15, Q17).
+What would make the seven inexact rewrites exact: expressions in the
+SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q14, Q19), HAVING or
+expression aggregates in a CTE body (Q15, Q17).
 
 Rules that shaped the rewrites, each found in the preparer:
 
@@ -862,8 +866,8 @@ and is outside the rules the same way; it was not added.
 
 | Index | For |
 |-------|-----|
-| `lineitem(l_partkey, l_suppkey)` | lineitem from part (Q17, Q19, Q20) and from part and partsupp (Q9) |
-| `partsupp(ps_suppkey)` | partsupp from supplier (Q9, Q11 rewritten) |
+| `lineitem(l_partkey, l_suppkey)` | lineitem from part (Q9, Q17, Q19, Q20) |
+| `partsupp(ps_suppkey)` | partsupp from supplier (Q11 rewritten) |
 | `nation(n_regionkey)` | nation from region (Q5 rewritten, Q8) |
 | `orders(o_custkey, o_orderdate)` | the order-date range as a bound when orders is joined from customer (Q3, Q5, Q8, Q10) |
 | `lineitem(l_receiptdate)` | Q12's receipt-date range instead of a scan of lineitem |
@@ -876,8 +880,14 @@ or its correlated subquery scans lineitem per outer row.
 The forms rely on these; `verify` settles each. A wrong result here shows
 as a difference from MySQL, not as an error:
 
-- a real table keyed from two tables above it (Q8, Q9; MTR has it for a
+- a real table keyed from two tables above it (Q8; MTR has it for a
   CTE child, gc-17 / gc-20);
+- lookups chained for the aggregation below an index-scan child of the
+  root (Q9: part, lineitem through `idx_lineitem_partkey_suppkey`, then
+  four lookups; `ronsql_cte_dd_star_agg` sa-2 chains below the root);
+- the official Q13 and Q22 with qualified names (`ronsql_on_condition`
+  oc-1 and `ronsql_not_exists_join` ne-1 run them unqualified, Q13 with
+  a column list on the alias);
 - a CASE condition on a DATE or CHAR column of a table above the last one
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
@@ -885,10 +895,7 @@ as a difference from MySQL, not as an error:
 - a CTE scan joined to a CTE lookup inside a CTE body (none found by a
   text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
   output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);
-- GROUP BY on an aggregate output of a LEFT-joined CTE (Q13);
-- a CASE over the NULL rows of a CTE anti-join, and a string range in a
-  CASE (Q22; its 14 CASE aggregates are an estimated 650 to 800 of the 1024
-  words an aggregation program may have);
+- GROUP BY on an aggregate output of a LEFT-joined CTE (Q13 rewritten);
 - CTEs of about 1.5M groups at SF 1 (Q18, Q21; `ronsql_large` proves 100k).
 
 ## Known risks / scaling notes

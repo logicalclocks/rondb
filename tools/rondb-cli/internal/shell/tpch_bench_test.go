@@ -50,9 +50,15 @@ var (
 	tpchJoinHead    = regexp.MustCompile(`(?is)^\s*(\w+)(?:\s+AS\s+(\w+))?\s+ON\b(.*)$`)
 	tpchJoinEnd     = regexp.MustCompile(`(?i)\bLEFT\b|\bWHERE\b|\bGROUP\b|\bORDER\b|\)|;`)
 	tpchOnCondition = regexp.MustCompile(`^\s*(\w+)\.\w+\s*=\s*(\w+)\.\w+\s*$`)
-	tpchAnd         = regexp.MustCompile(`(?i)\bAND\b`)
-	tpchSelectList  = regexp.MustCompile(`(?is)\bSELECT\b(.*?)\bFROM\b`)
-	tpchDecimal     = regexp.MustCompile(`\d+\.\d+`)
+	// The other ON terms RonSQL takes since RONDB-1167 (RonSQLParser.y
+	// on_term): an equality of two columns that are not both qualified,
+	// column [NOT] LIKE 'pattern' and column <comparison> constant.  String
+	// literals have been blanked.
+	tpchOnEquality = regexp.MustCompile(`^\s*(\w+\.)?\w+\s*=\s*(\w+\.)?\w+\s*$`)
+	tpchOnFilter   = regexp.MustCompile(`(?i)^\s*(\w+\.)?\w+\s*((NOT\s+)?LIKE\b|<>|!=|<=|>=|=|<|>)\s*(DATE\s*|-?\d+(\.\d+)?)?\s*$`)
+	tpchAnd        = regexp.MustCompile(`(?i)\bAND\b`)
+	tpchSelectList = regexp.MustCompile(`(?is)\bSELECT\b(.*?)\bFROM\b`)
+	tpchDecimal    = regexp.MustCompile(`\d+\.\d+`)
 )
 
 // tpchKeywordLists reads the keywords RonSQL implements and all MySQL
@@ -137,8 +143,9 @@ func tpchLintRonSQL(sql string, implemented, mysql map[string]bool) []string {
 			}
 		}
 	}
-	// Each ON equality is <joined table>.<column> = <earlier table>.<column>
-	// (RonSQLParser.y join_condition, RonSQLPreparer check_join_conditions).
+	// A qualified ON equality is <joined table>.<column> = <earlier
+	// table>.<column> (RonSQLPreparer check_join_conditions); the other terms
+	// are unqualified equalities and filters on one column.
 	for _, after := range tpchJoinWord.Split(bare, -1)[1:] {
 		head := tpchJoinHead.FindStringSubmatch(after)
 		if head == nil {
@@ -156,8 +163,9 @@ func tpchLintRonSQL(sql string, implemented, mysql map[string]bool) []string {
 		for _, cond := range tpchAnd.Split(conditions, -1) {
 			sides := tpchOnCondition.FindStringSubmatch(cond)
 			switch {
+			case sides == nil && (tpchOnEquality.MatchString(cond) || tpchOnFilter.MatchString(cond)):
 			case sides == nil:
-				problems = append(problems, "ON condition is not alias.column = alias.column: "+strings.TrimSpace(cond))
+				problems = append(problems, "ON condition is not a column equality or a column filter: "+strings.TrimSpace(cond))
 			case !strings.EqualFold(sides[1], joined) || strings.EqualFold(sides[2], joined):
 				problems = append(problems, "ON condition does not have the joined table on the left only: "+strings.TrimSpace(cond))
 			}
@@ -212,8 +220,8 @@ func TestTPCHRegistry(t *testing.T) {
 		if q.Rewritten == "" && q.Deviation != "" {
 			t.Errorf("%s: a deviation without a rewritten form", q.label())
 		}
-		if len(q.Dialect) == 0 {
-			t.Errorf("%s: no official TPC-H text passes RonSQL's parser unchanged; say what differs", q.label())
+		if q.Original != "" && (q.Original == q.Official) != (len(q.Dialect) == 0) {
+			t.Errorf("%s: Dialect says what the original form changed in the official text, and only that", q.label())
 		}
 		for _, key := range q.Missing {
 			if f, ok := features[key]; !ok || f.Spelling {
@@ -266,24 +274,31 @@ func TestTPCHRegistry(t *testing.T) {
 
 func TestTPCHLintRonSQL(t *testing.T) {
 	implemented, mysql, ok := tpchKeywordLists(t)
-	clean := "SELECT COUNT(*) AS cnt FROM orders AS o JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey " +
-		"WHERE o.o_comment LIKE '%special -- requests%';"
-	if p := tpchLintRonSQL(clean, implemented, mysql); len(p) != 0 {
-		t.Errorf("clean statement: %v", p)
+	clean := []string{
+		"SELECT COUNT(*) AS cnt FROM orders AS o JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey " +
+			"WHERE o.o_comment LIKE '%special -- requests%';",
+		"SELECT COUNT(*) AS cnt FROM customer AS c LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey " +
+			"AND o.o_comment NOT LIKE '%special%' AND o.o_orderdate >= DATE '1994-01-01' AND o.o_totalprice > -1.5;",
+		"SELECT COUNT(*) AS cnt FROM customer LEFT JOIN orders ON c_custkey = o_custkey AND o_custkey = customer.c_custkey;",
+	}
+	for _, sql := range clean {
+		if p := tpchLintRonSQL(sql, implemented, mysql); len(p) != 0 {
+			t.Errorf("clean statement %s: %v", sql, p)
+		}
 	}
 	refused := map[string]string{
 		"SELECT COUNT(*) FROM orders":                                                                                                     "does not end with ;",
 		"SELECT COUNT(*) FROM orders; SELECT COUNT(*) FROM region;":                                                                       "not exactly one ;",
 		"SELECT COUNT(*) FROM orders -- all of them\n;":                                                                                   "has --",
-		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l ON o.o_orderkey = 1;":                                                        "ON condition is not",
-		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l ON l_orderkey = o.o_id;":                                                     "ON condition is not",
+		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey + 1;":                                         "ON condition is not",
+		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey OR l.l_partkey = 1;":                          "ON condition is not",
 		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l ON o.o_orderkey = l.l_orderkey;":                                             "joined table on the left",
 		"SELECT COUNT(*) FROM orders AS o JOIN lineitem ON lineitem.l_orderkey = o.o_orderkey JOIN part AS p ON p.k = o.k AND o.x = p.y;": "joined table on the left",
 		"SELECT COUNT(*) FROM orders AS o JOIN lineitem AS l WHERE l.l_orderkey = o.o_orderkey;":                                          "JOIN without ON",
 		"SELECT SUM(l_extendedprice * 0.5) AS half FROM lineitem;":                                                                        "non-integer constant",
 	}
 	if ok {
-		refused["SELECT COUNT(*) FROM lineitem WHERE l_discount BETWEEN 0.05 AND 0.07;"] = "BETWEEN"
+		refused["SELECT l_returnflag, COUNT(*) AS n FROM lineitem GROUP BY l_returnflag WITH ROLLUP;"] = "ROLLUP"
 		refused["SELECT COUNT(DISTINCT l_suppkey) FROM lineitem;"] = "DISTINCT"
 		refused["SELECT SUM(ps_availqty) AS value FROM partsupp;"] = "value"
 	}

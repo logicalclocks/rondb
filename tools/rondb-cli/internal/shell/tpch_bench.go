@@ -120,9 +120,11 @@ type tpchQuery struct {
 	// official query, beyond its spelling.  Set exactly when Original is
 	// empty.
 	Missing []string
-	// Dialect lists keys of tpchFeatures for the spelling the official
-	// text uses and RonSQL's parser refuses (comma joins, BETWEEN, date
-	// literals): what the original form had to change.
+	// Dialect lists keys of tpchFeatures for what the original form
+	// changed in the official text (arithmetic on constants, a join
+	// order), or for a query without one, what the official text has that
+	// RonSQL's parser refuses (NOT IN).  Empty when Original is the
+	// official text.
 	Dialect []string
 	// Indexes lists names of tpchExtraIndexes the RonSQL forms use.
 	Indexes []string
@@ -524,9 +526,15 @@ func (s *Shell) listTPCH() {
 	fmt.Println()
 	fmt.Printf("  %d of %d run in their original form; %d more run rewritten; %d have no RonSQL form.\n",
 		original, len(tpchQueries), rewrittenOnly, none)
-	fmt.Println("  \"original\" is the official query in RonSQL dialect: comma joins written as JOIN ... ON,")
-	fmt.Println("  BETWEEN as a range, date arithmetic as a literal; same columns and rows.  No official")
-	fmt.Println("  TPC-H text passes RonSQL's parser unchanged (.bench_tpch missing).")
+	asWritten := 0
+	for i := range tpchQueries {
+		if tpchQueries[i].Original == tpchQueries[i].Official {
+			asWritten++
+		}
+	}
+	fmt.Println("  \"original\" is the official query as RonSQL takes it, with the same columns and rows:")
+	fmt.Printf("  the official text itself for %d queries, changed where RonSQL needs it for the others\n", asWritten)
+	fmt.Println("  (.bench_tpch missing).")
 	fmt.Println()
 	fmt.Println(tpchUsage())
 	fmt.Println()
@@ -575,8 +583,8 @@ func (s *Shell) listTPCHMissing() {
 	fmt.Println()
 	printGroup(fmt.Sprintf("Features that keep %d of the %d official queries from running, by the queries that need each",
 		len(tpchQueries)-original, len(tpchQueries)), blocking)
-	printGroup("Spelling of the official text that RonSQL's parser refuses (the original forms write it another way)",
-		spelling)
+	printGroup("What the original forms write differently from the official text, or the official text has and "+
+		"RonSQL's parser refuses", spelling)
 }
 
 // showTPCH prints one query: what runs, why not, and the SQL.
@@ -611,8 +619,15 @@ func (s *Shell) showTPCH(args []string) error {
 			fmt.Printf("    - %s\n", tpchFeatureText(key))
 		}
 	}
+	if q.Original != "" && q.Original == q.Official {
+		fmt.Println("  The original form is the official text.")
+	}
 	if len(q.Dialect) > 0 {
-		fmt.Println("  Spelling of the official text RonSQL's parser refuses:")
+		if q.Original != "" {
+			fmt.Println("  What the original form writes differently from the official text:")
+		} else {
+			fmt.Println("  Spelling of the official text RonSQL's parser refuses:")
+		}
 		for _, key := range q.Dialect {
 			fmt.Printf("    - %s\n", tpchFeatureText(key))
 		}
