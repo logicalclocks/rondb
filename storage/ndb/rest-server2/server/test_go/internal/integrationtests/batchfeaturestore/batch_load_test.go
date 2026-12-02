@@ -193,9 +193,8 @@ func runLoad(t *testing.T, keys []string, batch, clients int, duration time.Dura
 						err = fmt.Errorf("HTTP %d: %.300s", resp.StatusCode, buf.Bytes())
 					}
 				}
-				// Every row must be COMPLETE; checking every 50th response
-				// keeps the client from being the bottleneck.
-				if err == nil && i%50 == 0 &&
+				// Every row must be COMPLETE.
+				if err == nil &&
 					(bytes.Contains(buf.Bytes(), []byte(`"MISSING"`)) ||
 						bytes.Contains(buf.Bytes(), []byte(`"ERROR"`))) {
 					err = fmt.Errorf("row not COMPLETE: %.300s", buf.Bytes())
