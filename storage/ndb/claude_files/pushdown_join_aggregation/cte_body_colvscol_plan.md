@@ -20,7 +20,13 @@ scan child with GROUP BY on the parent, lookup child, typed-register
 pair, the pair on a LEFT JOIN's right table promoting it to INNER) and
 filter-P4, which had unqualified ON columns and only ever hit a syntax
 error, rewritten as the cross-table probe. The user docs (rondb-docs,
-CTE chapter) still state the root-op restriction.
+CTE chapter) still state the root-op restriction. The JIT mirror's
+fallback pin (`ronsql_cte_jit.ronsql_cte_dd_filter`) went from 0 to 128,
+recorded deliberately: filter-49 compares INT with SMALLINT UNSIGNED in
+typed registers, and the JIT refuses register ops in a standalone scan
+filter (`ndb_jit_bridge_translate_scan_filter`, `allow_reg_ops=0`), one
+count per compile attempt of the child scan's filter. The other new
+pairs are same-type (`BRANCH_ATTR_OP_ATTR`), which the bridge takes.
 
 Outcome log:
 - **W0**: the D4 hang does NOT reproduce on current binaries — probe ran
