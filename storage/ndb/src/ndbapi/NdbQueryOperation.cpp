@@ -6822,7 +6822,7 @@ int NdbQueryOperationImpl::prepareKeyInfo(
     /**
      * RonDB: a multi-range bound on the query root, constants only.  Each
      * range is stamped with its length and range number; the pruning
-     * state stays Prune_No (only setBound() asks for a prune check).
+     * state stays Prune_No (a multi-range bound is never pruned).
      */
     const NdbQueryIndexScanOperationDefImpl &def =
         static_cast<const NdbQueryIndexScanOperationDefImpl &>(m_operationDef);
@@ -6840,6 +6840,17 @@ int NdbQueryOperationImpl::prepareKeyInfo(
   } else if (bounds) {
     const int error = prepareIndexKeyInfo(keyInfo, bounds, actualParam);
     if (unlikely(error)) return error;
+    /**
+     * RonDB: a bound in the query definition (RonSQL defines the bound of
+     * its root, from constants) prunes as one from setBound() does, so
+     * have isPrunable() check it. Without this a root bound on the whole
+     * distribution key scanned every fragment instead of one, and one on
+     * the base key of a fanout table every fragment instead of its
+     * interval.
+     */
+    if (bounds->lowKeys > 0 || bounds->highKeys > 0) {
+      m_queryImpl.m_prunability = NdbQueryImpl::Prune_Unknown;
+    }
   }
 
   const NdbQueryOperandImpl *const *keys = m_operationDef.getKeyOperands();
