@@ -391,7 +391,7 @@ test_temporals()
   date_add.mysql_time.day = 19;
   date_add.mysql_time.time_type = MYSQL_TIMESTAMP_DATE;
   CHECK_BYTES(date_add, date, "\x73\xd5\x0f");
-  // The time part must be absent for a DATE and present otherwise.
+  // A DATE takes no constant with a time part.
   CHECK_PERMANENT(string_ce("2026-11-19 10:00:00"), date, kSemantic);
   CHECK_PERMANENT(string_ce("not a date"), date, kSemantic);
   CHECK_PERMANENT(int_ce(20261119), date, kSemantic);
@@ -401,11 +401,14 @@ test_temporals()
   C dt0 = column("dt0", C::Datetime2);
   dt0.setPrecision(0);
   CHECK_BYTES(string_ce("2026-11-19 12:34:56"), dt0, "\x99\xbb\x66\xc8\xb8");
-  CHECK_PERMANENT(string_ce("2026-11-19"), dt0, kSemantic);
+  // A date, as a string or from DATE_ADD, is the midnight that starts it.
+  CHECK_BYTES(string_ce("2026-11-19"), dt0, "\x99\xbb\x66\x00\x00");
+  CHECK_BYTES(date_add, dt0, "\x99\xbb\x66\x00\x00");
   C dt3 = column("dt3", C::Datetime2);
   dt3.setPrecision(3);
   CHECK_BYTES(string_ce("2026-11-19 12:34:56.789"), dt3,
               "\x99\xbb\x66\xc8\xb8\x1e\xd2");
+  CHECK_BYTES(string_ce("2026-11-19"), dt3, "\x99\xbb\x66\x00\x00\x00\x00");
   C dt2 = column("dt2", C::Datetime2);
   dt2.setPrecision(2);
   CHECK_BYTES(string_ce("2026-11-19 12:34:56.789"), dt2,
@@ -418,10 +421,14 @@ test_temporals()
   CHECK_BYTES(string_ce("2038-01-19 03:14:07"), ts0, "\x7f\xff\xff\xff");
   CHECK_PERMANENT(string_ce("1970-01-01 00:00:00"), ts0, kSemantic);
   CHECK_PERMANENT(string_ce("2038-01-19 03:14:08"), ts0, kSemantic);
+  // A date is its midnight in UTC; that of 1970-01-01 is out of range.
+  CHECK_BYTES(string_ce("2023-11-14"), ts0, "\x65\x52\xb8\x80");
+  CHECK_PERMANENT(string_ce("1970-01-01"), ts0, kSemantic);
   C ts2 = column("ts2", C::Timestamp2);
   ts2.setPrecision(2);
   CHECK_BYTES(string_ce("2023-11-14 22:13:20.12"), ts2,
               "\x65\x53\xf1\x00\x0c");
+  CHECK_BYTES(string_ce("2023-11-14"), ts2, "\x65\x52\xb8\x80\x00");
 }
 
 // Column types no comparison constant is encoded for.

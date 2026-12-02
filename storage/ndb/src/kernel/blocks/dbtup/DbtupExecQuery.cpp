@@ -6276,6 +6276,81 @@ int Dbtup::evalBranchMemForJit(const Uint32 *inst) {
   }
 }
 
+int Dbtup::readAttrSubstrToCheapMem(KeyReqStruct *req_struct, Uint32 inst0,
+                                    Uint32 inst1) {
+  const Uint32 attrId = inst0 >> 16;
+  const Uint32 lb = Interpreter::getReadSubstr_LongPrefix(inst0) ? 2 : 1;
+  const Uint32 pos = Interpreter::getReadSubstr_Pos(inst1);
+  const Uint32 len = Interpreter::getReadSubstr_Len(inst1);
+
+  /* attrId is a field of the program: it indexes the descriptor. */
+  if (unlikely(attrId >= req_struct->tablePtrP->m_no_of_attributes)) {
+    jam();
+    return -ZATTRIBUTE_ID_ERROR;
+  }
+  const Uint32 *attrDescriptor =
+      req_struct->tablePtrP->tabDescriptor + (attrId * ZAD_SIZE);
+  const Uint32 typeId = AttributeDescriptor::getType(attrDescriptor[0]);
+  const CHARSET_INFO *cs = nullptr;
+  if (AttributeOffset::getCharsetFlag(attrDescriptor[1])) {
+    const Uint32 csPos = AttributeOffset::getCharsetPos(attrDescriptor[1]);
+    cs = req_struct->tablePtrP->charsetArray[csPos];
+  }
+
+  /* The column is read whole to cheapMemory[0] and cut there: the result
+   * is at most the 2 bytes of a length prefix longer than the value
+   * read. */
+  Uint32 *const memory_ptr = &cheapMemory[0];
+  Uint32 theAttrinfo = (attrId << 16);
+  const int TnoDataRW = readAttributes(req_struct, &theAttrinfo, (Uint32)1,
+                                       memory_ptr,
+                                       (Uint32)MAX_VAR_SIZE_IN_WORDS);
+  if (unlikely(TnoDataRW < 0)) {
+    jamDebug();
+    return TnoDataRW;
+  }
+  const AttributeHeader ah(memory_ptr[0]);
+  if (ah.isNULL()) {
+    /* The NULL header stays: the compare takes it as a NULL value. */
+    return 0;
+  }
+  /* A column that is not a CHAR, VARCHAR or LONGVARCHAR with a
+   * collation, a position 0, or a substring that does not fit the
+   * length prefix the program asks for. */
+  uchar *const value = (uchar *)&memory_ptr[1];
+  const int written = NdbSqlUtil::substr_slice(
+      typeId, cs, value, ah.getByteSize(), pos, len, lb, value,
+      (MAX_VAR_SIZE_IN_WORDS - 1) * 4);
+  if (unlikely(written < 0)) {
+    jam();
+    return -ZPARTIAL_READ_ERROR;
+  }
+  /* The bytes after the value in its last word are zero, as after a
+   * value readAttributes wrote. */
+  const Uint32 byteSize = Uint32(written);
+  for (Uint32 i = byteSize; (i & 3) != 0; i++) {
+    value[i] = 0;
+  }
+  AttributeHeader::init(memory_ptr, attrId, byteSize);
+  return 0;
+}
+
+bool Dbtup::isReadAttrSubstrForJit(Uint32 inst0) {
+  return Interpreter::getOpCode(inst0) ==
+         Interpreter::READ_ATTR_SUBSTR_TO_MEM;
+}
+
+int Dbtup::evalSubstrBranchForJit(KeyReqStruct *req_struct,
+                                  const Uint32 *inst) {
+  /* The bridge has checked that the compare is right behind the two
+   * words of the read, inside the program. */
+  const int rc = readAttrSubstrToCheapMem(req_struct, inst[0], inst[1]);
+  if (unlikely(rc < 0)) {
+    return rc;
+  }
+  return evalBranchMemForJit(inst + 2);
+}
+
 Uint64 Dbtup::readCheapMemForJit(Uint32 byte_off, Uint32 width) {
   const char *base = (const char *)&cheapMemory[0];
   switch (width) {
@@ -9781,6 +9856,30 @@ struct Dbtup::InterpreterContext {
     return INTERP_CONTINUE;
   }
 
+  /* READ_ATTR_SUBSTR_TO_MEM — SUBSTRING(column, pos, len) to
+   * cheapMemory[0], as an AttributeHeader and a VARCHAR or LONGVARCHAR
+   * value in the collation of the column (RONDB-1167).  The
+   * BRANCH_MEM_OP_ARG_INLINE_TYPE after it compares the value with a
+   * constant.  The column is read whole to the same place and cut there:
+   * the result is at most the 2 bytes of a length prefix longer than the
+   * value read. */
+  static inline int handleReadAttrSubstrToMem(InterpreterContext& ctx) {
+    ctx.RnoOfInstructions += 3;
+    if (unlikely(operandsPastEnd(ctx, 1))) {
+      return -ZOUTSIDE_OF_PROGRAM_ERROR;
+    }
+    const Uint32 ins2 = ctx.TcurrentProgram[ctx.TprogramCounter];
+    ctx.TprogramCounter++;
+    /* The read and the cut are the JIT's too (evalSubstrBranchForJit).
+     * TheapMemoryChar is cheapMemory, where the function writes. */
+    const int rc = ctx.tup->readAttrSubstrToCheapMem(
+        ctx.req_struct, ctx.theInstruction, ins2);
+    if (unlikely(rc < 0)) {
+      return rc;
+    }
+    return INTERP_CONTINUE;
+  }
+
   /* STR_TO_INT64 — parse a string in heap memory to 64-bit integer */
   static inline int handleStrToInt64(InterpreterContext& ctx) {
     Uint32 offsetType = ctx.TregMemBuffer[ctx.theRegister];
@@ -11150,7 +11249,7 @@ s_cte_filter_handlers[INTERP_HANDLER_TABLE_SIZE] = {
   /* 109  (unused)                */ nullptr,
   /* 110  (unused)                */ nullptr,
   /* 111  (unused)                */ nullptr,
-  /* 112  (unused)                */ nullptr,
+  /* 112  READ_ATTR_SUBSTR_TO_MEM */ nullptr,
   /* 113  READ_UINT8_REG_TO_REG   */ &Dbtup::InterpreterContext::handleReadUint8RegToReg,
   /* 114  READ_UINT16_REG_TO_REG  */ &Dbtup::InterpreterContext::handleReadUint16RegToReg,
   /* 115  READ_UINT32_REG_TO_REG  */ &Dbtup::InterpreterContext::handleReadUint32RegToReg,
@@ -11494,6 +11593,9 @@ int Dbtup::interpreterNextLab(Signal* signal,
           break;
         case Interpreter::READ_ATTR_TO_MEM:
           INTERP_DISPATCH(handleReadAttrToMem);
+          break;
+        case Interpreter::READ_ATTR_SUBSTR_TO_MEM:
+          INTERP_DISPATCH(handleReadAttrSubstrToMem);
           break;
 
         case Interpreter::READ_LINKED_TO_MEM:

@@ -6315,12 +6315,107 @@ k	sn
 20	12
 5	12
 
-=== filter-between (probe): BETWEEN in CTE-body WHERE is rejected ===
-Syntax error in SQL statement: Unimplemented keyword. If this was intended as an identifier, use backtick quotation.
-> WITH sums AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey) SELECT sums.k, SUM(sums.t) FROM customer AS c JOIN sums ON sums.k = c.c_custkey GROUP BY sums.k;
-!                                                                                              ^^^^^^^
-Error handling: RPE
-ronsql_cli caught exception: Syntax error.
+=== filter-between (probe): BETWEEN (o_totalprice BETWEEN 5000 AND 6000) in CTE-body WHERE ===
+== Query ==
+WITH sums AS (
+SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey)
+SELECT sums.k, SUM(sums.t)
+FROM customer AS c
+JOIN sums ON sums.k = c.c_custkey
+GROUP BY sums.k;
+
+Number of output lines, including header: 76
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH sums AS (
+SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey)
+SELECT sums.k, SUM(sums.t)
+FROM customer AS c
+JOIN sums ON sums.k = c.c_custkey
+GROUP BY sums.k|
+k	SUM(sums.t)
+100	0
+101	1
+102	2
+103	3
+104	4
+105	0
+106	1
+107	2
+108	3
+109	4
+110	0
+111	1
+112	2
+113	3
+114	4
+115	0
+116	1
+117	2
+118	3
+119	4
+120	0
+121	1
+122	2
+123	3
+124	4
+125	0
+126	1
+127	2
+128	3
+129	4
+130	0
+131	1
+132	2
+133	3
+134	4
+135	0
+136	1
+137	2
+138	3
+139	4
+140	0
+141	1
+142	2
+143	3
+144	4
+145	0
+146	1
+147	2
+148	3
+74	4
+75	0
+76	1
+77	2
+78	3
+79	4
+80	0
+81	1
+82	2
+83	3
+84	4
+85	0
+86	1
+87	2
+88	3
+89	4
+90	0
+91	1
+92	2
+93	3
+94	4
+95	0
+96	1
+97	2
+98	3
+99	4
 
 === filter-in (probe): IN-list (o_shippriority IN (0,2,4)) in CTE-body WHERE ===
 == Query ==

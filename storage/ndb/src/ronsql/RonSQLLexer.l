@@ -332,8 +332,8 @@ SINGLE_QUOTED_STRING_CHARACTER_EXCEPT_APOSTROPHE_AND_BACKSLASH         [^\0\047\
 "%"       keyword(MODULO);
 "&"       keyword(BITWISE_AND);
 "&&"      keyword(AND);
-"("       keyword(LEFT);
-")"       keyword(RIGHT);
+"("       { context->lex_left_paren(); keyword(LEFT); }
+")"       { context->lex_right_paren(); keyword(RIGHT); }
 "*"       keyword(MULTIPLY);
 "+"       keyword(PLUS);
 ","       keyword(COMMA);
@@ -390,7 +390,19 @@ SINGLE_QUOTED_STRING_CHARACTER_EXCEPT_APOSTROPHE_AND_BACKSLASH         [^\0\047\
     }
     else
     {
-      return keywords_implemented_in_ronsql[mid].value;
+      const TokenKind kw = keywords_implemented_in_ronsql[mid].value;
+      // The AND that ends a BETWEEN is a token of its own, see
+      // RonSQLPreparer::Context::lex_and_ends_between().  && is not AND
+      // there, as in MySQL.
+      if (kw == T_BETWEEN)
+      {
+        context->lex_between();
+      }
+      else if (kw == T_AND && context->lex_and_ends_between())
+      {
+        return T_BETWEEN_AND;
+      }
+      return kw;
     }
   }
   /*

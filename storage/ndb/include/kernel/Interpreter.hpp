@@ -376,7 +376,35 @@ class Interpreter {
   static constexpr Uint32 READ_PARTIAL_ATTR_TO_MEM = 47;
   /* Overflow constant 47 free */
   static constexpr Uint32 READ_ATTR_TO_MEM = 48;
-  /* Overflow constant 48 free */
+
+  /**
+   * READ_ATTR_SUBSTR_TO_MEM: SUBSTRING(column, pos, len) of a CHAR,
+   * VARCHAR or LONGVARCHAR column of the row, written to cheapMemory[0]
+   * as an AttributeHeader and a VARCHAR or LONGVARCHAR value in the
+   * collation of the column (RONDB-1167).  A NULL column gives a NULL
+   * header.  The BRANCH_MEM_OP_ARG_INLINE_TYPE that follows compares the
+   * value with a constant of that type, so a scan filter can test
+   * SUBSTRING(col, pos, len) <op> 'literal'.  The substring is the one
+   * MySQL returns (NdbSqlUtil::substr_slice): positions count
+   * characters, and a CHAR value loses its trailing pad first.
+   *
+   * Word layout:
+   *   Word 0: opcode | (longPrefix << 6) | (attrId << 16)
+   *           longPrefix: the value written has a length prefix of 2
+   *             bytes (LONGVARCHAR) instead of 1 (VARCHAR).  The API
+   *             chooses 2 when the substring or the constant it is
+   *             compared with can be longer than 255 bytes.
+   *   Word 1: (pos << 16) | len
+   *           pos: position of the first character, from 1.
+   *           len: number of characters, 0 for all up to the end.
+   *
+   * Only in the normal interpreter: CTE filters and the programs
+   * embedded in aggregation programs do not take it.  Needs data nodes
+   * that ndbd_support_substr_pushdown() is true for; an older one fails
+   * the operation with error 871.
+   */
+  static constexpr Uint32 READ_ATTR_SUBSTR_TO_MEM =
+                          READ_ATTR_TO_MEM + OVERFLOW_OPCODE;
 
   static constexpr Uint32 READ_UINT8_MEM_TO_REG = 49;
   static constexpr Uint32 READ_UINT8_REG_TO_REG =
@@ -440,6 +468,11 @@ class Interpreter {
    */
   static Uint32 Read(Uint32 AttrId, Uint32 RegDest);
   static Uint32 ReadFull(Uint32 AttrId, Uint32 RegMemOffset, Uint32 RegDest);
+  static Uint32 ReadSubstr(Uint32 AttrId, bool LongPrefix);
+  static Uint32 ReadSubstr_2(Uint32 Pos, Uint32 Len);
+  static bool getReadSubstr_LongPrefix(Uint32 op);
+  static Uint32 getReadSubstr_Pos(Uint32 op2);
+  static Uint32 getReadSubstr_Len(Uint32 op2);
   static Uint32 ReadPartial(Uint32 AttrId,
                             Uint32 RegMemOffset,
                             Uint32 RegPos,
@@ -760,6 +793,28 @@ Interpreter::ReadFull(Uint32 AttrId,
          (RegMemOffset << 6) +
          (RegDest << 12) +
          READ_ATTR_TO_MEM;
+}
+
+/* Bit 15 makes READ_ATTR_TO_MEM the opcode READ_ATTR_SUBSTR_TO_MEM */
+inline Uint32 Interpreter::ReadSubstr(Uint32 AttrId, bool LongPrefix) {
+  return (AttrId << 16) + (1 << 15) + ((LongPrefix ? 1 : 0) << 6) +
+         READ_ATTR_TO_MEM;
+}
+
+inline Uint32 Interpreter::ReadSubstr_2(Uint32 Pos, Uint32 Len) {
+  return (Pos << 16) + Len;
+}
+
+inline bool Interpreter::getReadSubstr_LongPrefix(Uint32 op) {
+  return ((op >> 6) & 1) != 0;
+}
+
+inline Uint32 Interpreter::getReadSubstr_Pos(Uint32 op2) {
+  return (op2 >> 16) & 0xFFFF;
+}
+
+inline Uint32 Interpreter::getReadSubstr_Len(Uint32 op2) {
+  return op2 & 0xFFFF;
 }
 
 inline Uint32
@@ -1642,6 +1697,9 @@ inline Uint32 *Interpreter::getInstructionPreProcessingInfo(
     case BRANCH_ATTR_EQ_NULL:
     case BRANCH_ATTR_NE_NULL:
       processing = LABEL_ADDRESS_REPLACEMENT;
+      return op + 2;
+    case READ_ATTR_SUBSTR_TO_MEM:
+      /* The instruction word and the position and length word */
       return op + 2;
     case BRANCH_LINKED_EQ_NULL:
     case BRANCH_LINKED_NE_NULL:

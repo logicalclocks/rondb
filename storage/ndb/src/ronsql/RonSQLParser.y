@@ -213,6 +213,15 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_KW_LEFT T_KW_OUTER
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
+%token T_DATE
+/* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
+ * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
+ * As T_AND it could end the upper bound as well as continue it with a
+ * condition: a reduce/reduce conflict that precedence does not resolve. */
+%token T_BETWEEN T_BETWEEN_AND
+/* SUBSTRING(col, pos [, len]) and SUBSTRING(col FROM pos [FOR len]).  SUBSTR
+ * is the same token (Keywords.hpp). */
+%token T_SUBSTRING T_FOR
 
 // RonSQLPreparer.cpp needs some values that are inequal to all tokens. They
 // need to be declared here but aren't used in the lexer or parser.
@@ -245,8 +254,11 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %left T_OR
 %left T_XOR
 %left T_AND
-%precedence T_NOT
-%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN
+/* Right associative for NOT a NOT BETWEEN b AND c, where the second NOT is
+ * shifted: NOT (a NOT BETWEEN b AND c). */
+%right T_NOT
+/* BETWEEN binds as the comparisons do, like LIKE and IN. */
+%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN T_BETWEEN
 %left T_BITWISE_OR
 %left T_BITWISE_AND
 %left T_BITSHIFT_LEFT T_BITSHIFT_RIGHT
@@ -279,6 +291,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<arith_expr> arith_expr
 %type<arith_expr_list> arith_expr_list
 %type<conditional_expression> where_opt cond_expr having_opt in_list
+%type<conditional_expression> substring_spec
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
@@ -415,7 +428,22 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $1.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = $1.name;
+                                          $$->next = NULL;
+                                        }
+/* SUBSTRING of a column as a SELECT output: a GROUP BY key of an aggregate
+ * query.  It is a COLUMN output of the column, with the position and the
+ * length of the substring. */
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN;
+                                          $$->column.col_idx = $1->substring.arg->col_idx;
+                                          $$->column.substr_pos = $1->substring.pos;
+                                          $$->column.substr_len = $1->substring.len;
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                         }
 /* RONDB-1135: AVRO(column) prints the Avro-decoded JSON value of a binary
@@ -428,6 +456,8 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $3.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                           if (!context->avro_output($1, @1, $$)) YYERROR;
@@ -654,6 +684,9 @@ where_opt:
 cond_expr:
   column_ref                            { initptr($$); $$->op = T_IDENTIFIER; $$->col_idx = $1.column_idx(context); }
 | T_STRING                              { initptr($$); $$->op = T_STRING; $$->string = $1; }
+/* DATE 'YYYY-MM-DD', the standard date literal: the string, checked to be a
+ * date. */
+| T_DATE T_STRING                       { $$ = context->date_literal($2); }
 | T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
 | T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
 | T_MINUS cond_expr %prec T_UNARY_MINUS
@@ -674,6 +707,21 @@ cond_expr:
 | cond_expr T_LT cond_expr              { init_cond($$, $1, T_LT, $3); }
 | cond_expr T_NOT_EQUALS cond_expr      { init_cond($$, $1, T_NOT_EQUALS, $3); }
 | cond_expr T_LIKE cond_expr            { init_cond($$, $1, T_LIKE, $3); }
+/* a BETWEEN b AND c is a >= b AND a <= c, and a NOT BETWEEN b AND c is
+ * a < b OR a > c (Context::between), so the rest of the pipeline never
+ * sees a BETWEEN. */
+| cond_expr T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $3, $5, /*negated*/false,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
+| cond_expr T_NOT T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $4, $6, /*negated*/true,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
 | cond_expr T_IN T_LEFT in_list T_RIGHT {
     /* Expand col IN (a, b, c) to col = a OR col = b OR col = c */
     ConditionalExpression* item = $4;
@@ -707,8 +755,20 @@ cond_expr:
 | cond_expr T_BITWISE_AND cond_expr     { init_cond($$, $1, T_BITWISE_AND, $3); }
 | cond_expr T_BITSHIFT_LEFT cond_expr   { init_cond($$, $1, T_BITSHIFT_LEFT, $3); }
 | cond_expr T_BITSHIFT_RIGHT cond_expr  { init_cond($$, $1, T_BITSHIFT_RIGHT, $3); }
-| cond_expr T_PLUS cond_expr            { init_cond($$, $1, T_PLUS, $3); }
-| cond_expr T_MINUS cond_expr           { init_cond($$, $1, T_MINUS, $3); }
+/* date + INTERVAL n unit and INTERVAL n unit + date are DATE_ADD(date,
+ * INTERVAL n unit), and date - INTERVAL n unit is DATE_SUB(date, INTERVAL n
+ * unit), as in MySQL. */
+| cond_expr T_PLUS cond_expr            {
+    if ($3->op == T_INTERVAL)
+      init_cond($$, $1, T_DATE_ADD, $3);
+    else if ($1->op == T_INTERVAL)
+      init_cond($$, $3, T_DATE_ADD, $1);
+    else
+      init_cond($$, $1, T_PLUS, $3);
+  }
+| cond_expr T_MINUS cond_expr           {
+    init_cond($$, $1, $3->op == T_INTERVAL ? T_DATE_SUB : T_MINUS, $3);
+  }
 | cond_expr T_MULTIPLY cond_expr        { init_cond($$, $1, T_MULTIPLY, $3); }
 | cond_expr T_SLASH cond_expr           { init_cond($$, $1, T_SLASH, $3); }
 | cond_expr T_DIV cond_expr             { init_cond($$, $1, T_DIV, $3); }
@@ -719,6 +779,7 @@ cond_expr:
 | T_DATE_ADD T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_ADD, $5); }
 | T_DATE_SUB T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_SUB, $5); }
 | T_EXTRACT T_LEFT interval_type T_FROM cond_expr T_RIGHT   { initptr($$); $$->op = T_EXTRACT; $$->extract.interval_type = $3; $$->extract.arg = $5; }
+| substring_spec                        { $$ = $1; }
 | aggfun T_LEFT arith_expr T_RIGHT    {
                                           initptr($$);
                                           $$->op = $1;
@@ -829,6 +890,21 @@ in_list:
   cond_expr                             { init_cond($$, $1, T_COMMA, NULL); }
 | in_list T_COMMA cond_expr            { init_cond($$, $3, T_COMMA, $1); }
 
+/* SUBSTRING of a column, with the position and the optional length as
+ * integer constants (RonSQLPreparer::Context::substring()).  The arguments
+ * are parsed as conditions so that anything else is refused with a message
+ * that says what is supported, not as a syntax error.  It is an operand of
+ * a condition, a SELECT output and a GROUP BY key. */
+substring_spec:
+  T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_FOR cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+
 having_opt:
   %empty                                { $$ = NULL; }
 | T_HAVING cond_expr                    { $$ = $2; }
@@ -843,7 +919,21 @@ groupby_cols:
 | groupby_cols T_COMMA groupby_col      { $$ = $1; $$.append($3); }
 
 groupby_col:
-  column_ref                            { initptr($$); $$->col_idx = $1.column_idx(context); $$->next = NULL; }
+  column_ref                            {
+                                          initptr($$);
+                                          $$->col_idx = $1.column_idx(context);
+                                          $$->substr_pos = 0;
+                                          $$->substr_len = 0;
+                                          $$->next = NULL;
+                                        }
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->col_idx = $1->substring.arg->col_idx;
+                                          $$->substr_pos = $1->substring.pos;
+                                          $$->substr_len = $1->substring.len;
+                                          $$->next = NULL;
+                                        }
 
 orderby_opt:
   %empty                                { $$ = NULL; }
@@ -864,6 +954,13 @@ orderby_col:
     $$->col_idx = $1.column_idx(context);
     $$->ascending = $2;
     $$->next = NULL;
+  }
+/* Parsed so that it is refused with a message that says what is supported
+ * (the alias of the SELECT output), not as a syntax error. */
+| substring_spec sort_direction_opt
+  {
+    context->orderby_substring($1, $2);
+    $$ = NULL;
   }
 
 sort_direction_opt:

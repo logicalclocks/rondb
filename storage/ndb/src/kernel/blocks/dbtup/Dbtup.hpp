@@ -3468,6 +3468,30 @@ public:
    * should fall the row back to the interpreter. */
   int evalBranchMemForJit(const Uint32 *inst);
 
+  /* RONDB-1167: READ_ATTR_SUBSTR_TO_MEM.  Reads the column the
+   * instruction names from the row of req_struct and writes
+   * SUBSTRING(value, pos [, len]) to cheapMemory[0], as an
+   * AttributeHeader and a VARCHAR or LONGVARCHAR value; the header of a
+   * NULL column stays a NULL header.  inst0 and inst1 are the two words
+   * of the instruction.  Returns 0, or the negative of the error the
+   * row fails with: the column id is past the table, the read failed,
+   * or the column is not a CHAR, VARCHAR or LONGVARCHAR with a
+   * collation, the position is 0, or the substring does not fit the
+   * length prefix the instruction asks for (ZPARTIAL_READ_ERROR).  The
+   * interpreter's handler and the JIT both run it. */
+  int readAttrSubstrToCheapMem(KeyReqStruct *req_struct, Uint32 inst0,
+                               Uint32 inst1);
+
+  /* RONDB-1167: JIT evaluation of a READ_ATTR_SUBSTR_TO_MEM and the
+   * BRANCH_MEM_OP_ARG_INLINE_TYPE right behind it, which the bridge
+   * lowers to one op: inst is the first word of the read.  Returns 1 to
+   * take the branch, 0 to fall through, or the negative error of the
+   * read or of evalBranchMemForJit, which are the errors the
+   * interpreter fails the row with.  isReadAttrSubstrForJit tells
+   * whether inst0 is the first word of such a read. */
+  int evalSubstrBranchForJit(KeyReqStruct *req_struct, const Uint32 *inst);
+  static bool isReadAttrSubstrForJit(Uint32 inst0);
+
   /* ronsql_jit slice 2 item 6: raw heap-memory (cheapMemory) read for
    * OP_READ_MEM_TO_REG. width 1/2/4 zero-extends; width 8 reads raw
    * bits (Int64 semantics). The caller (bridge) bounds-checked the

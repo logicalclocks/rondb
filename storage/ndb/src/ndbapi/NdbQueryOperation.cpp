@@ -549,6 +549,7 @@ static const int Err_FalsePredicate = 899;
 static const int Err_MemoryAlloc = 4000;
 static const int Err_SendFailed = 4002;
 static const int Err_FunctionNotImplemented = 4003;
+static const int Err_SubstrNotSupported = 4576;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
 static const int Err_NodeFailCausedAbort = 4028;
@@ -4564,6 +4565,16 @@ int NdbQueryImpl::prepareAggregation() {
     delete[] combinedAggColumns;
     delete[] combinedProg;
   }
+  /* NdbAggregator::GroupBySubstr / GroupByLinkedSubstr: an older data
+   * node fails each row of a program with kOpGroupKeySubstr words, which
+   * initForResults found in the program above.  Checked here for a scan
+   * root and a lookup root alike. */
+  if (m_aggregator != nullptr && m_aggregator->uses_group_key_substr() &&
+      !ndbd_support_substr_pushdown(
+          m_transaction.getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(Err_SubstrNotSupported);
+    return -1;
+  }
   return 0;
 }  // NdbQueryImpl::prepareAggregation
 
@@ -7319,6 +7330,15 @@ int NdbQueryOperationImpl::setInterpretedCode(const NdbInterpretedCode &code) {
   if (unlikely((code.m_flags & NdbInterpretedCode::Finalised) == 0)) {
     //  NdbInterpretedCode::finalise() not called.
     getQuery().setErrorCode(Err_FinaliseNotCalled);
+    return -1;
+  }
+
+  // SUBSTRING compares need data nodes that know the instruction.
+  if (unlikely(code.uses_substr() &&
+               !ndbd_support_substr_pushdown(
+                   getQuery().getNdbTransaction().getNdb()
+                       ->getMinDbNodeVersion()))) {
+    getQuery().setErrorCode(Err_SubstrNotSupported);
     return -1;
   }
 

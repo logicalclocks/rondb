@@ -1,7 +1,7 @@
 # RonSQL parser review and cleanup plan
 
 Review started: 2026-10-27
-Updated: 2026-11-03
+Updated: 2026-11-28 (RONDB-1167 feature status, under "Feature candidates")
 Original baseline: 7128c75dca405f5e0fff6be19ae2b584beb1566d
 Cleanup review baseline: 45a7568faed6fe58aca99170be3a50c03a4495c9
 Follow-up review baseline: 6b0b7da91c5dacf5d6401b2ec65135fa7d254ecb
@@ -1029,7 +1029,8 @@ ordinary SQL comments and broader floating-literal spellings.
 ORDER BY ordinals can reuse OUTPUT_REF with range validation.
 Ordinary aggregate aliases in HAVING need explicit register and AVG handling.
 
-NOT LIKE and BETWEEN need lowering, precedence and NULL-semantics review.
+NOT LIKE needs lowering, precedence and NULL-semantics review.
+BETWEEN is written, see "RONDB-1167: TPC-H syntax" below.
 Do not classify general NOT IN subqueries as a syntax-only addition.
 
 Explicit unary-minus precedence in both expression grammars, using
@@ -1041,6 +1042,294 @@ General SELECT expressions, richer CASE, nested subqueries, DISTINCT, UNION,
 window functions and OFFSET require broader semantic/execution design.
 Long-term direction: syntax AST, scoped resolution, validation, explicit
 lowering, compilation. Avoid undertaking that redesign as one cleanup patch.
+
+### RONDB-1167: TPC-H syntax (status 2026-11-28)
+
+Goal: run TPC-H queries as the benchmark writes them.
+
+**Comma joins: done, tested by the user and pushed (48a684bb8bd).**
+`FROM a, b WHERE a.x = b.y` in aggregate queries and CTE bodies. A statement
+is planned as written; only when QueryPlanner::plan refuses a comma table
+does RonSQLPreparer::plan_joins() take the join keys from the WHERE
+equalities (class CommaJoinLinker) and plan once more. Tests:
+ronsql.ronsql_comma_join, six `*-comma` cases in rdrs2-ronsqltpch.
+
+**DATE literals, date arithmetic and BETWEEN: done 2026-11-28, tested by
+the user.** All three are rewritten by the parser into forms the preparer
+already ran:
+- `DATE 'x'` is the string `'x'`, checked to be a date without a time part
+  (Context::date_literal()).
+- `d + INTERVAL n unit` and `INTERVAL n unit + d` are
+  `DATE_ADD(d, INTERVAL n unit)`, and `d - INTERVAL n unit` is
+  `DATE_SUB(d, INTERVAL n unit)` (grammar actions).
+- `a BETWEEN b AND c` is `a >= b AND a <= c`, and `a NOT BETWEEN b AND c` is
+  `a < b OR a > c` (Context::between()). The AND of a BETWEEN is the token
+  T_BETWEEN_AND, which the lexer makes of the first AND after the BETWEEN at
+  its parenthesis depth (Context::lex_and_ends_between()): as T_AND it gave
+  a reduce/reduce conflict. T_NOT is now %right, for
+  `NOT a NOT BETWEEN b AND c`.
+Tests: ronsql.ronsql_between_date, five cases in rdrs2-ronsqltpch
+(datescan-between, Q12-interval, Q3-dates, Q5-dates, Q10-between).
+ronsql_null_logic_paths lost its "BETWEEN is not implemented" case, and its
+`NOT LIKE` / `NOT IN` syntax errors are now reported at LIKE / IN, not at
+NOT. ronsql_cte_dd_filter (ronsql_cte and its five mirrors) had a probe,
+filter-between, that asserted the refusal of BETWEEN in a CTE body; it was
+missed in 54f067851ce, failed, and is now a comparison with mysqld (result
+written from the data of cte_data.inc, not recorded; passed 2026-11-30).
+ronsql_cte_dd_index had a disabled probe, BETWEEN as an index bound in a
+CTE body; it is now index-18, which compares with mysqld and requires the
+plan of index-2 (`Body root: INDEX_SCAN using idx_l_partkey`, a fatal grep,
+the only one in that file). Its result is the recorded one of index-2 with
+the query text changed; passed 2026-11-30.
+
+**A date on a DATETIME or TIMESTAMP column: done 2026-11-28, tested by the
+user.** encode_constant() refused a constant without a time part
+on these columns ("presence/absence of the time part must match"), so
+`dt >= DATE '1995-01-01'` and `dt >= '1995-01-01'` failed on a stored
+column, while a CTE output (cte_temporal_constant()) and a MIN / MAX in
+HAVING (having_string_to_datetime()) took the date as its midnight, as
+MySQL does. encode_constant() now does the same, for a string and for a
+DATE_ADD / DATE_SUB result; a TIMESTAMP reads the midnight as UTC, as every
+TIMESTAMP constant. A constant with a time part on a DATE column is still
+refused there. Tests: bd-20 to bd-27 and bd-e7 in
+ronsql.ronsql_between_date, EncodeConstantUnitTest (test_temporals).
+
+#### Comma joins: work left
+
+Functional gaps:
+- **FROM orders that fork.** The root is always the first table in FROM and
+  the join tree is never turned into a chain. TPC-H Q10 as written
+  (`customer, orders, lineitem, nation`: nation joins customer while
+  lineitem joins orders) should be refused by the aggregation-leaf rule
+  (by reading the code, not run); it runs with lineitem first (Q10-comma).
+  Needs a choice of root, or chaining of the lookup
+  branches (compare F-fanout in
+  `claude_files/pushdown_join_aggregation/cte_fix_plan.md`).
+- **Equalities under OR.** A join key is a top-level AND conjunct. TPC-H
+  Q19 repeats `p_partkey = l_partkey` in each OR branch; the common
+  equality would have to be factored out.
+- **Queries without aggregates.** `SELECT a.x, b.y FROM a, b WHERE ...` is
+  refused by the projection-only gate in parse(), before the rewrite runs.
+- **CTEs.** A grouped CTE joined with a comma is refused, and an equality
+  between a table and a CTE is not taken as a join key.
+- **Keys from two parents.** A comma table takes all its key columns from
+  one placed table.
+
+Paths without a test:
+- a table read through a unique hash index (KEY_UNIQUE_INDEX);
+- a key of several columns (two equalities to one parent);
+- a comma join together with a SELECT-list subquery (num_injected_joins);
+- a self-join of one table under two aliases.
+
+Housekeeping:
+- The refusal still says that only a CTE without GROUP BY can be joined
+  with a comma. Changing it re-records ronsql_cte_scalar (ronsql and
+  ronsql_jit) and ronsql_comma_join.
+- No user documentation and no claude_files notes yet.
+
+#### Dates and BETWEEN: limits
+
+- `DATE 'x'` is a string constant: it is compared in the type of the column
+  it meets, as every RonSQL constant is. With a DATE column that is a date
+  comparison, and with a DATETIME / TIMESTAMP column the date is its
+  midnight (TIMESTAMP: in UTC, where MySQL uses the session time zone).
+  With a CHAR / VARCHAR column it is a text comparison, where MySQL
+  compares as dates.
+- A constant with a time part on a stored DATE column is refused
+  (encode_constant()), where MySQL compares as datetimes; on a DATE CTE
+  output it is rewritten to a comparison with the date
+  (emit_cte_temporal_filter_atom()).
+- Date arithmetic is done on constants only (`o_date + INTERVAL 1 DAY` is
+  refused), and gives the constant DATE_ADD gave before (I_MYSQL_TIME).
+  That constant is taken where a DATE_ADD was taken, which is not
+  everywhere a string is: is_having_string_operand(), the is_const of the
+  CTE-column filter, the GREATEST / LEAST comparand and the OR-atom routing
+  in classify_where_by_table() name T_STRING only. Not checked one by one.
+  Folding to the text of the date would make it a string everywhere.
+- A subquery as the value that BETWEEN tests is refused: the value is one
+  node under both comparisons, and the subquery passes would meet it
+  twice. A bound can be a subquery. (The left operand of an IN list is
+  shared the same way and is not refused.)
+- BETWEEN compares the value with each bound in the column's type. MySQL
+  converts all three operands to one type; the two agree when the types do.
+- `&&` is not the AND of a BETWEEN, as in MySQL.
+- No `TIME '...'` or `TIMESTAMP '...'` literal, and `x NOT LIKE p` and
+  `x NOT IN (...)` are still syntax errors.
+
+#### SUBSTRING pushdown (plan approved 2026-11-30)
+
+Goal: `SUBSTRING(col, pos [, len])` / `SUBSTRING(col FROM pos [FOR len])` /
+`SUBSTR` as a WHERE operand and as a GROUP BY key and SELECT output of
+aggregate queries, single table and pushed joins (TPC-H Q22 uses all
+three). `pos >= 1` and `len >= 1` are integer constants and `col` is a
+stored CHAR / VARCHAR / LONGVARCHAR column. The substring is the one
+MySQL returns (characters, not bytes; a CHAR loses its pad first) and is a
+VARCHAR in the column's collation. Q22 as written also needs a derived
+table, `SELECT *` in EXISTS and a NOT EXISTS over more than 1000 keys:
+not part of this work.
+
+Steps:
+1. **Shared helper and the filter instruction: done, the user's test run
+   passed 2026-11-30.** `NdbSqlUtil::substr_result_type()` / `substr_slice()`;
+   interpreter instruction `READ_ATTR_SUBSTR_TO_MEM` (slot 112), which
+   writes the substring to cheapMemory[0] for the existing
+   `BRANCH_MEM_OP_ARG_INLINE_TYPE`; `NdbInterpretedCode::branch_col_substr_*`,
+   `NdbScanFilter::cmp_substr()`; `ndbd_support_substr_pushdown()`
+   (26.10.1) and error 4576, checked when a program is attached to a scan
+   or a pushed join. Tests: `testsubstr()` in NdbSqlUtil-t,
+   ndb_push_agg.testSubstrPushdown (block_unit_test/testSubstrPushdown.cpp,
+   each filter compared with the same WHERE in mysqld).
+2. **RonSQL WHERE: done, the user's test run passed 2026-11-30.** SUBSTR,
+   SUBSTRING and FOR are implemented keywords; `cond_expr` has the four
+   forms and builds a `T_SUBSTRING` node (Context::substring(): a column
+   name, and integer constants of at least 1, larger than 65535 taken as
+   65535); a constant on the left is moved to the right (simplify_ce);
+   `apply_filter_cmp` hands a SUBSTRING on the left to
+   `apply_filter_substring_cmp`, which checks the column type, the
+   string constant and the data node version, and calls `cmp_substr`.
+   This serves every filter built by apply_filter: single table, join
+   root and children, CTE bodies, the residual filter of key lookups.
+   Refused: SUBSTRING compared with a column or a number, under LIKE, in
+   a CASE condition, in HAVING, on a CTE output. Test:
+   ronsql.ronsql_substring (ss-1 to ss-18, ss-e1 to ss-e9), recorded by
+   the user 2026-11-30 with every comparison against mysqld empty. Its
+   ronsql_jit mirror has a recorded fallback delta of 32
+   (ronsql_mirrors.cfg): the filter of a scan without an aggregation
+   program of its own is offered to the JIT, which rejects the new
+   instruction once for each fragment; that is the join root of ss-16
+   and the CTE body of ss-17, run by RDRS and by ronsql_cli, on 8
+   fragments.
+3. **Aggregation key transform, standalone: done, the user's test run
+   passed 2026-12-01.** Declarative `kOpGroupKeySubstr` words (opcode 35, one
+   for the position and one for the length of a key). The interpreters
+   read them at Init, wherever they are in the program
+   (`initSharedAfterAlloc`, checked by `checkProgram`), and
+   `AggInterpreter::ProcessRec` replaces the column value in the group key
+   with `applyGBKeySubstr` (NdbSqlUtil::substr_slice in place; the key of
+   a CHAR column can be longer than the column by its length prefix).
+   `publishGBTypes` gives the key its VARCHAR / LONGVARCHAR type, so the
+   hash table, DBSPJ and DBLQH see it. The JIT bridge skips the words (the
+   group key is built before the compiled program runs). No program
+   version bump (a 26.10.0 node does not survive one): the API checks
+   `ndbd_support_substr_pushdown()` (4576) for a scan and for a
+   primary-key read with aggregation.
+   NDB API: `NdbAggregator::GroupBySubstr(col, pos, len)`; the words are
+   written by `Finalize()`, after the instructions, because the GROUP BY
+   words of all keys must come first. `gb_columns_[i]` stays the column;
+   the key's type comes from `groupByKeyType()` in the key comparison,
+   `FetchGroupbyColumn()` and the size estimates; `initForResults` reads
+   the words from a program.
+   Not in this step: `JoinAggInterpreter::Init` rejects a program with
+   the words, and `NdbQueryOptions::setAggregation` and
+   `NdbQueryBuilder::defineCte` refuse one with 4003 (step 5 lifts the
+   first two).
+   Tests: 3 cases in NdbAggregatorMerge-t; `group_key_substr_metadata` in
+   test/jit_proto/bridge_tests.c; 24 GROUP BY cases and 5 refusals added
+   to ndb_push_agg.testSubstrPushdown (groups compared with mysqld by
+   COUNT(*) and SUM(id), keys checked byte for byte), which also got a
+   row whose CHAR(6) utf8mb4 value fills its 24 bytes; new mirror
+   ndb_push_agg_jit.testSubstrPushdown with a fallback delta of 408 (51
+   plain filter scans * 8 fragments).
+4. **RonSQL GROUP BY / SELECT / ORDER BY alias, single table: done, the
+   user's test run passed 2026-12-01.** The grammar has one
+   `substring_spec` rule, used as a condition operand, a SELECT output
+   and a GROUP BY key. `Outputs::column` and `GroupbyColumns` carry
+   `substr_pos` / `substr_len` (0 / 0 is the column itself); `col_idx`
+   stays the column, so resolution, authorization and metadata are those
+   of the column. ResultPrinter finds the GROUP BY key of an output and
+   of an ORDER BY entry by (col_idx, substr_pos, substr_len)
+   (`find_groupby_key`; the col_idx -> key map is gone, it could hold
+   one key for a column). `programAggregator` emits `GroupBySubstr`.
+   `resolve_groupby_aliases()` (load_single_table): a GROUP BY name that
+   is not a column of the table and is the alias of a column or
+   SUBSTRING output becomes that output's key; a column of that name
+   wins, as in MySQL. This also makes GROUP BY the alias of a plain
+   column work on one table.
+   Refused (UNSUPPORTED): a SUBSTRING output or key in a CTE body or a
+   subquery (when parsed), in a statement with a WITH clause, in a join,
+   beside a SELECT-list subquery, in a query without an aggregate
+   function (`check_substring_keys`), of a column that is not CHAR /
+   VARCHAR or with older data nodes (`check_substring_key_columns`), and
+   `ORDER BY SUBSTRING(...)` (the alias is supported). An output that is
+   not a GROUP BY key gets the usual "ungrouped" error; a SUBSTRING as an
+   aggregate argument is a syntax error.
+   No program size estimate is involved (the plan named
+   ProgramSizeUnitTest): the aggregation program fails when it is
+   written, and the two key words per SUBSTRING are added by Finalize().
+   Tests: ronsql.ronsql_substring ss-19 to ss-35 (ss-19 is TPC-H Q22 on
+   one table) and ss-e10 to ss-e17, recorded by the user with every
+   comparison against mysqld empty; the ronsql_jit mirror keeps its
+   fallback delta of 32.
+5. **Join aggregation: done, the user's test run passed 2026-12-01.**
+   `JoinAggInterpreter::ProcessRec` applies `applyGBKeySubstr` to a
+   linked key (the value copied from the linked buffer) and to a key of
+   the scanned table; the NULL of a NULL-extended row stays NULL; Init
+   no longer rejects the words. In a multi-leaf aggregation the keys are
+   built from leaf 0's program for the rows of every leaf, so its words
+   apply to all. NDB API: `GroupByLinkedSubstr(position, parentCol, pos,
+   len)`; `setAggregation` takes such a program; `prepareAggregation`
+   checks `ndbd_support_substr_pushdown()` (4576) for scan and lookup
+   roots; `defineCte` still refuses it (4003).
+   RonSQL: the join refusal is gone; `programAggregator_join` emits
+   `GroupBySubstr` for a key of the last table and `GroupByLinkedSubstr`
+   for one of a table above it; `resolve_groupby_aliases()` and
+   `check_substring_key_columns()` also run in `load_join` (a GROUP BY
+   name that is a column of any table of the join is the column). Still
+   refused: a statement with a WITH clause, a SELECT-list subquery (the
+   multi-leaf emission site is theirs alone), CTE bodies and subqueries.
+   Tests: ronsql.ronsql_substring ss-36 to ss-43 (inner and LEFT joins,
+   key from the root and from the last table, the NULL group of a row
+   without a match, Q22 over a join, comma join), ss-e13 rewritten; the
+   ronsql_jit mirror delta went from 32 to 48 (ss-40 has a SUBSTRING
+   filter on a join root). testSubstrPushdown: 5 keys, each from the
+   root (linked) and from the table read by key, plain and with error
+   insert 4041 (groups sent early, merged by the API), and the defineCte
+   refusal; its JIT mirror delta stays 408.
+   NdbAggregatorMerge-t: GroupByLinkedSubstr words and refusals.
+
+6. **JIT for the filter instruction: done 2026-12-01.** The scan-filter
+   JIT lowers `READ_ATTR_SUBSTR_TO_MEM` with the
+   `BRANCH_MEM_OP_ARG_INLINE_TYPE` behind it into the existing
+   `OP_BRANCH_MEM_OP_ARG` (no new stencil): the read emits no op, the
+   compare's op names the read's word, and the helper
+   (`ndb_jit_h_branch_mem_op_arg` -> `Dbtup::evalSubstrBranchForJit`)
+   reads the column, cuts the substring into cheapMemory and compares.
+   The read and the cut are one function for the interpreter and the
+   JIT (`Dbtup::readAttrSubstrToCheapMem`). Admitted in a scan filter
+   only, where the interpreter has the instruction; a branch that lands
+   on the compare, or a read without its compare, keeps the filter on the
+   interpreter. An error of the helper fails the scan with the
+   interpreter's code. Both JIT mirrors went to a fallback delta of 0
+   (ronsql_jit.ronsql_substring from 48, its cfg entry is gone;
+   ndb_push_agg_jit.testSubstrPushdown from 408). Bridge tests T75a to
+   T75e.
+
+Limits known so far: an IN list reads the column once per value; CTE
+filters and CASE conditions do not take the instruction.
+
+#### READ_PARTIAL_ATTR_TO_MEM (looked into 2026-12-01)
+
+Not used by SUBSTRING (it reads the column whole). Found while planning:
+- `Dbtup::varsize_reader` moved a copy of the source pointer to the start
+  position and then copied from the pointer it had not moved: a partial
+  read of a VARCHAR in memory, static or dynamic, from a position above 0
+  returned the first bytes of the value. CHAR and disk columns were read
+  from the position. Fixed.
+- The four readers advanced the output index by the whole value, not by
+  the bytes copied (the interpreter's handler takes the size from the
+  attribute header, so nothing used the wrong count). Fixed.
+- A partial read of a NULL disk column failed with 875
+  (ZPARTIAL_READ_ERROR) where a NULL column in memory gives NULL: the
+  disk readers did not clear partial_size. Fixed, not tested (no disk
+  table in the test).
+- Left as it is: a position at or past the end gives 0 bytes, which the
+  handler reports as NULL, so it cannot be told from a NULL column; and
+  `xfrm_reader` with a partial read returns without copying, reachable
+  only with xfrm_flag, which readAttributes clears.
+- No user in the tree but tests: testInterpreter (atrt) only reads from
+  position 0. New: Test 27 of ndb_push_agg.testInterpreterTypedRegs
+  (11 partial reads; its JIT mirror delta went from 1458 to 1546,
+  8 fragments for each new scan).
 
 ## Training module deliverable
 

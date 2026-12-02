@@ -179,6 +179,16 @@ public:
     size_t m_err_len = 0;
     int m_subquery_depth = 0;
     AggregationAPICompiler* m_inner_agg = NULL;
+    // Lexer state for the AND of BETWEEN ... AND (lex_and_ends_between()):
+    // the parenthesis depth, and for each BETWEEN whose AND is not yet read
+    // the depth it was read at, the innermost first.
+    struct PendingBetween
+    {
+      Uint32 paren_depth;
+      PendingBetween* outer;
+    };
+    Uint32 m_lex_paren_depth = 0;
+    PendingBetween* m_lex_pending_between = NULL;
     // Authorization inventory (see m_access_scopes): recording is on only
     // while bison runs, so post-parse AST rewrites add nothing to it.
     bool m_collect_access = false;
@@ -221,6 +231,41 @@ public:
     // there.
     struct ConditionalExpression* case_condition(
         struct ConditionalExpression* ce);
+    // The lexer calls these for ( and ), for BETWEEN, and for AND.
+    // lex_and_ends_between() returns true for the AND of a BETWEEN ... AND,
+    // which the lexer then returns as T_BETWEEN_AND: the first AND after
+    // the BETWEEN that is not inside a parenthesis opened after it.
+    void lex_left_paren();
+    void lex_right_paren();
+    void lex_between();
+    bool lex_and_ends_between();
+    // DATE 'text': returns the string constant 'text'.  Throws (SEMANTIC)
+    // unless the text is a date without a time part.
+    struct ConditionalExpression* date_literal(LexString text);
+    // SUBSTRING(value, pos) and SUBSTRING(value, pos, len), len NULL for
+    // the form without a length: returns a T_SUBSTRING node.  Throws
+    // (UNSUPPORTED) unless `value` is a column name and `pos` and `len` are
+    // integer constants of at least 1.
+    struct ConditionalExpression* substring(
+        struct ConditionalExpression* value,
+        struct ConditionalExpression* pos,
+        struct ConditionalExpression* len);
+    // `spec`, from substring(), as a SELECT output or a GROUP BY key.
+    // Throws (UNSUPPORTED) inside a subquery or a CTE body.
+    void substring_key(const struct ConditionalExpression* spec);
+    // ORDER BY SUBSTRING(...): always throws (UNSUPPORTED).  ORDER BY
+    // takes the alias of the SELECT output instead.
+    void orderby_substring(const struct ConditionalExpression* spec,
+                           bool ascending);
+    // value BETWEEN low AND high: returns value >= low AND value <= high,
+    // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
+    // is the source text of the whole condition.  Throws (UNSUPPORTED) when
+    // `value` has a subquery.
+    struct ConditionalExpression* between(
+        struct ConditionalExpression* value,
+        struct ConditionalExpression* low,
+        struct ConditionalExpression* high,
+        bool negated, LexString sql);
     // Throws (UNSUPPORTED) unless the left-hand side of every ON equality
     // in `conditions` is qualified with the alias of the joined `table`.
     void check_join_conditions(const struct TableRef& table,
@@ -687,12 +732,79 @@ private:
   [[noreturn]] void throw_parse_error(int parse_result);
   void resolve_orderby_aliases();
   void canonicalize_orderby_columns();
+  // SUBSTRING(col, pos [, len]) as a SELECT output or a GROUP BY key of
+  // the main statement (RONDB-1167): throws (UNSUPPORTED) for a statement
+  // that is not an aggregate query of one table without a WITH clause.
+  // check_substring_keys() runs on the statement as parsed,
+  // check_substring_key_columns() once the columns are resolved: it also
+  // needs a CHAR or VARCHAR column and data nodes that group by a
+  // SUBSTRING.
+  void check_substring_keys();
+  void check_substring_key_columns();
+  // A GROUP BY name that is the alias of a column or SUBSTRING output
+  // becomes that output's key, unless a table of the statement has a
+  // column of that name (MySQL groups by the column then).  have_tables
+  // is false when there is no dictionary (EXPLAIN without a cluster
+  // connection): the alias is taken.
+  void resolve_groupby_aliases(bool have_tables);
+  // True if the table of a single-table statement, or a table of the
+  // join plan of a join, has a column `name`.
+  bool from_tables_have_column(const char* name) const;
   static bool same_resolved_column(const QueryScope::ResolvedColumnRef& a,
                                    const QueryScope::ResolvedColumnRef& b);
   bool has_width(size_t pos);
   void load();
   void load_single_table();
   void load_join();
+  /*
+   * Plan the joins of one SELECT body, the main query's or a CTE's, into
+   * `plan`.  visible_ctes are the CTEs the body can name.  The body is
+   * planned as written first.  Only when QueryPlanner::plan refuses a table
+   * that is joined with a comma (FROM a, b WHERE a.x = b.y) does
+   * link_comma_joins() rewrite the body, which is then planned again; a
+   * body it cannot rewrite fails with the error of the first attempt.  A
+   * statement that writes its joins with JOIN ... ON never reaches the
+   * rewrite.
+   */
+  void plan_joins(SelectStatement& stmt, JoinPlan& plan,
+                  const CteDefinition* visible_ctes,
+                  Uint32 num_injected_joins);
+  /*
+   * Give the tables that `stmt` joins with a comma the ON conditions of an
+   * explicit join, taken from the WHERE clause, and order the join list so
+   * that each table follows the one it is joined to:
+   *  - A join key is a top-level WHERE conjunct `column = column` between
+   *    two stored tables, qualified or not, whose columns plan() can link
+   *    (QueryPlanner::linkableColumns).
+   *  - The first table in FROM stays the root.  After it comes, each time,
+   *    the first table in FROM order that can be joined to the tables
+   *    already placed: a comma table that has a key to one of them, or a
+   *    table with ON conditions whose tables are all placed.  The order in
+   *    FROM therefore steers the plan, the last table placed being the one
+   *    the aggregation runs on.
+   *  - A comma table is joined to one placed table, the one whose
+   *    equalities give it the best access (QueryPlanner::selectJoinKey):
+   *    its whole primary key, else a whole unique index, else the longest
+   *    leading part of an ordered index.  Of equal ones the table placed
+   *    last wins, which continues a chain instead of forking it.
+   *  - The equalities used leave the WHERE clause; the others stay in it
+   *    as conditions between two tables.
+   *  - A comma table that has equalities to a placed table but no index
+   *    for them gets them all as ON conditions, so that plan() reports
+   *    the missing index or the type mismatch.
+   * The last num_injected_joins joins (the SELECT-list subqueries of the
+   * main query, which load_join() expects last) keep their place.  A CTE
+   * without GROUP BY that is joined with a comma stays as it is.
+   * Returns false, with `stmt` unchanged, when no comma table got a
+   * condition: there is no equality for it (a cross join), or one of the
+   * comma operands is a grouped CTE.
+   */
+  bool link_comma_joins(SelectStatement& stmt,
+                        const CteDefinition* visible_ctes,
+                        Uint32 num_injected_joins);
+  // The state and the steps of link_comma_joins() (defined in
+  // RonSQLPreparer.cpp).
+  class CommaJoinLinker;
   // Phase I.16b/c partial-key-CTE root rewrite, extracted from
   // load_join() (non_aggregate_phase_6.md): also called from parse()
   // ahead of the projection-only gate for non-aggregate queries, so
@@ -1458,6 +1570,11 @@ private:
                         NdbScanFilter::BinaryCondition cond,
                         struct ConditionalExpression* left,
                         struct ConditionalExpression* right);
+  // SUBSTRING(col, pos, len) <cond> 'string': `left` is the T_SUBSTRING.
+  void apply_filter_substring_cmp(NdbScanFilter* filter, QueryScope& scope,
+                                  NdbScanFilter::BinaryCondition cond,
+                                  struct ConditionalExpression* left,
+                                  struct ConditionalExpression* right);
   void apply_filter_like(NdbScanFilter* filter, QueryScope& scope,
                          NdbScanFilter::BinaryCondition cond,
                          struct ConditionalExpression* left,

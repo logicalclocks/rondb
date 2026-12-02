@@ -60,6 +60,8 @@ enum NdbAggregatorError {
   kErrMixedStringCaseArms,
   kErrTooBigGroupKey,
   kErrStringArithmetic,
+  kErrSubstrColumn,
+  kErrSubstrRange,
   kErrMaxErrno
 };
 
@@ -82,6 +84,8 @@ static AggregationError g_errors_[] = {
   {kErrMixedStringCaseArms, "MIN/MAX over CASE arms needs strings of one type and collation in all arms, or in none"},
   {kErrTooBigGroupKey, "The GROUP BY columns of one group could be larger than 65535 bytes"},
   {kErrStringArithmetic, "Arithmetic on a string (CHAR/VARCHAR) register is not supported"},
+  {kErrSubstrColumn, "SUBSTRING as a GROUP BY key needs a CHAR or VARCHAR column with a character set"},
+  {kErrSubstrRange, "SUBSTRING as a GROUP BY key needs a position from 1 to 65535 and a length of at most 65535"},
   {kErrMaxErrno, ""}
 };
 
@@ -292,6 +296,14 @@ class NdbAggregator {
   bool uses_wide_type() const {
     return uses_wide_type_;
   }
+  // True if a GROUP BY key is a SUBSTRING of its column (GroupBySubstr,
+  // or a program with kOpGroupKeySubstr words given to initForResults).
+  // Such a program must only be sent to data nodes with
+  // ndbd_support_substr_pushdown: a scan and a primary-key read with it
+  // fail with error 4576 otherwise.
+  bool uses_group_key_substr() const {
+    return uses_group_key_substr_;
+  }
 
   /* The bytes of a result record that holds one group whose strings are
    * short: the result and group headers, the GROUP BY key and the
@@ -423,6 +435,29 @@ class NdbAggregator {
   bool GroupBy(const char* name);
   bool GroupBy(Int32 col_id);
   bool GroupByLinked(Uint32 position, const NdbDictionary::Column *parentCol);
+  /* GROUP BY SUBSTRING(column, pos [, len]).  pos is the position of
+   * the first character, from 1, and len the number of characters, 0
+   * for all up to the end of the value; both are at most 65535.  The
+   * column is a CHAR, VARCHAR or LONGVARCHAR with a character set
+   * (kErrSubstrColumn otherwise).  The key is the string MySQL's
+   * SUBSTRING returns: positions count characters, a CHAR value loses
+   * its trailing pad first, a position past the value gives the empty
+   * string and a NULL column a NULL key.  Rows group under the column's
+   * collation.  FetchGroupbyColumn() returns the key as a Varchar, or a
+   * Longvarchar when it can be longer than 255 bytes
+   * (NdbSqlUtil::substr_result_type), with the id of the column.
+   * The words that tell the data node are added by Finalize().  Needs
+   * data nodes with ndbd_support_substr_pushdown (error 4576).
+   * GroupByLinkedSubstr is the same for a column of a parent table of a
+   * pushed join, at `position` of the linked projection, as
+   * GroupByLinked.  Not supported in a CTE: NdbQueryBuilder::defineCte
+   * refuses such a program, since the columns of a CTE are typed from
+   * the columns its body groups by. */
+  bool GroupBySubstr(const char* name, Uint32 pos, Uint32 len);
+  bool GroupBySubstr(Int32 col_id, Uint32 pos, Uint32 len);
+  bool GroupByLinkedSubstr(Uint32 position,
+                           const NdbDictionary::Column *parentCol,
+                           Uint32 pos, Uint32 len);
 
   // Embedded interpreter support for CASE expressions
   bool EmbeddedInterp(Uint32 embedded_length);
@@ -560,6 +595,15 @@ class NdbAggregator {
   Uint32 agg_arm_bytes_[MAX_AGG_N_RESULTS];
   Uint32 reg_types_[kRegTotal];
 
+  /* GroupBySubstr: the key of GROUP BY column i is SUBSTRING(column,
+   * gb_substr_pos_[i] [, gb_substr_len_[i]]).  A position 0 is a key
+   * that is the column, a length 0 a substring to the end.
+   * gb_columns_[i] stays the column. */
+  Uint16 gb_substr_pos_[MAX_AGG_N_GROUPBY_COLS];
+  Uint16 gb_substr_len_[MAX_AGG_N_GROUPBY_COLS];
+  bool uses_group_key_substr_;
+  bool gb_substr_words_added_;  // Finalize() has written the words
+
   Uint32 n_gb_cols_;
   Uint32 gb_col_ids_[MAX_AGG_N_GROUPBY_COLS];
   GBCmpContext gb_cmp_ctx_;
@@ -637,7 +681,17 @@ class NdbAggregator {
   Uint32 gb_key_bytes_;
   Uint32 gb_key_bytes_typical_;
   Uint32 typical_record_bytes_;
-  void addGroupByKeyBytes(const NdbDictionary::Column* col);
+  /* A GROUP BY key of type `type` and a declared size of `declared`
+   * bytes, length prefix included. */
+  void addGroupByKeyBytes(Uint32 type, Uint32 declared);
+  /* The type and the declared size in bytes, length prefix included, of
+   * GROUP BY key i, whose column gb_columns_[i] is known: those of the
+   * column, or of the SUBSTRING of it (GroupBySubstr). */
+  void groupByKeyType(Uint32 i, Uint32* type, Uint32* declared) const;
+  // col_id is the id in the GROUP BY word: the attribute id of a column
+  // of the table, or a linked position with AGG_LINKED_COL_FLAG.
+  bool groupBySubstrColumn(const NdbDictionary::Column* col, Uint32 col_id,
+                           Uint32 pos, Uint32 len);
   bool disk_columns_;
   bool uses_wide_type_;   // any LoadColumn type > 31 (DATETIME2/TIMESTAMP2)
   bool single_row_mode_;  // single-row CTE projection program: GROUP BY

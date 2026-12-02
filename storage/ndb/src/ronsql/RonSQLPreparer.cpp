@@ -765,6 +765,8 @@ condition_children(Expression& ce)
     return {ce.interval.arg, NULL};
   case T_EXTRACT:
     return {ce.extract.arg, NULL};
+  case T_SUBSTRING:
+    return {ce.substring.arg, NULL};
   case I_IN_SUBQUERY:
     return {ce.in_subquery.expr, NULL};
   case I_CORR_SCALAR:
@@ -1482,6 +1484,114 @@ RonSQLPreparer::prepare_projection_only_query()
   }
 }
 
+// True if a SELECT output or a GROUP BY key of the statement is a
+// SUBSTRING of a column.
+static bool
+has_substring_key(const SelectStatement& stmt)
+{
+  for (const Outputs* o = stmt.outputs; o != NULL; o = o->next)
+  {
+    if (o->type == Outputs::Type::COLUMN && o->column.substr_pos != 0)
+      return true;
+  }
+  for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->substr_pos != 0) return true;
+  }
+  return false;
+}
+
+/*
+ * RONDB-1167: a SUBSTRING output or GROUP BY key is the GROUP BY key of a
+ * pushed aggregation, of one table or of a join
+ * (NdbAggregator::GroupBySubstr, GroupByLinkedSubstr).  The other
+ * statement shapes are refused here, on the statement as it was written:
+ * the paths that run them, and the rewrites of CTEs and of subqueries in
+ * the SELECT list, take a COLUMN output and a GROUP BY key for the column
+ * itself.  A subquery in WHERE is prepared and run as a statement of its
+ * own, so it is not affected.  SUBSTRING inside a CTE body or a subquery
+ * is refused when it is parsed (Context::substring_key), and a statement
+ * without an aggregate function after its outputs are registered
+ * (parse()).
+ */
+void
+RonSQLPreparer::check_substring_keys()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_substring_key(ast)) return;
+  require_unsupported(
+      ast.cte_list == NULL,
+      "SUBSTRING in the SELECT list or in GROUP BY is not supported in a "
+      "statement with a WITH clause.");
+  for (const Outputs* o = ast.outputs; o != NULL; o = o->next)
+  {
+    require_unsupported(
+        o->type != Outputs::Type::SUBQUERY_AGG,
+        "SUBSTRING in the SELECT list or in GROUP BY is not supported "
+        "together with a subquery in the SELECT list.");
+  }
+}
+
+/*
+ * The columns of the SUBSTRING outputs and GROUP BY keys, once the main
+ * scope has resolved them (load_single_table, load_join): a SUBSTRING is
+ * taken of a CHAR or VARCHAR column with a character set, by data nodes
+ * that group by one.  Checked here, before any scan:
+ * NdbAggregator::GroupBySubstr would refuse the column when the statement
+ * runs.
+ */
+void
+RonSQLPreparer::check_substring_key_columns()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_substring_key(ast)) return;
+  const QueryScope::ResolvedColumnRef* resolved =
+      m_main_scope.resolved_columns;
+  ronsql_require_bug(resolved != NULL,
+                     "SUBSTRING keys are checked before the columns are "
+                     "resolved.");
+  const Outputs* o = ast.outputs;
+  const GroupbyColumns* gb = ast.groupby_columns;
+  while (o != NULL || gb != NULL)
+  {
+    // The outputs first, then the GROUP BY keys
+    Uint32 col_idx = 0;
+    bool is_substring = false;
+    if (o != NULL)
+    {
+      is_substring = o->type == Outputs::Type::COLUMN &&
+                     o->column.substr_pos != 0;
+      if (is_substring) col_idx = o->column.col_idx;
+      o = o->next;
+    }
+    else
+    {
+      is_substring = gb->substr_pos != 0;
+      col_idx = gb->col_idx;
+      gb = gb->next;
+    }
+    if (!is_substring) continue;
+    ronsql_require_bug(col_idx < m_columns.size(),
+                       "A SUBSTRING key has a column index out of range.");
+    const QueryScope::ResolvedColumnRef& ref = resolved[col_idx];
+    const NdbDictionary::Column* col =
+        ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn
+            ? ref.dict_column : NULL;
+    const bool is_string =
+        col != NULL && col->getCharset() != NULL &&
+        (col->getType() == NdbDictionary::Column::Char ||
+         col->getType() == NdbDictionary::Column::Varchar ||
+         col->getType() == NdbDictionary::Column::Longvarchar);
+    require_unsupported(
+        is_string, "SUBSTRING is supported on CHAR and VARCHAR columns only.");
+  }
+  require_unsupported(
+      ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion()),
+      "SUBSTRING is not supported until every data node runs RonDB "
+      "26.10.1 or later.");
+}
+
 void
 RonSQLPreparer::parse()
 {
@@ -1510,6 +1620,9 @@ RonSQLPreparer::parse()
     // Before the rewrites below resolve CTE names without the qualifier.
     reject_qualified_cte_references();
     reject_cte_references_in_subqueries();
+    // RONDB-1167: on the statement as written, before the rewrites below,
+    // which take an output and a GROUP BY key for a plain column.
+    check_substring_keys();
     // RONDB-1124 (m3_run6_plan.md C2): MIN / MAX over one single-group CTE
     // (the fs_point form) becomes the single-table aggregate over the body.
     // It swaps the main compiler for the body's, so it must run before the
@@ -1520,6 +1633,11 @@ RonSQLPreparer::parse()
     // main aggregates a new compiler, so it too runs before registration.
     route_lastn_aggregate_to_api();
     const bool uses_aggregate_execution = register_main_outputs();
+    // RONDB-1167: a statement without aggregates returns rows, not groups.
+    require_unsupported(
+        uses_aggregate_execution || !has_substring_key(m_context.ast_root),
+        "SUBSTRING in the SELECT list is supported only as a GROUP BY key of "
+        "a query with an aggregate function, such as COUNT(*).");
     // Part B (join_nest_semantics_plan.md): LEFT->INNER promotion must
     // run before the non-aggregate gate (whose INNER-below-LEFT check
     // is thereby demoted to a defensive dead-man's check) and applies
@@ -1830,6 +1948,74 @@ RonSQLPreparer::resolve_orderby_aliases()
 }
 
 /*
+ * GROUP BY <alias> (RONDB-1167, TPC-H Q22 groups by the alias of a
+ * SUBSTRING): MySQL takes a GROUP BY name for a column of the FROM tables
+ * first and for the alias of a SELECT output otherwise.  So a GROUP BY
+ * name that is not a column of the table, and is the alias of a column or
+ * SUBSTRING output, becomes that output's key.  The registry entry of the
+ * name is marked as an alias, as resolve_orderby_aliases() does, so that
+ * the column lookup does not look it up as a column.  A name that is
+ * neither stays as it is, and the column lookup reports it.
+ *
+ * The tables are the table of load_single_table() or the tables of the
+ * join plan of load_join() (from_tables_have_column()); without a
+ * dictionary (have_tables false) no name is a known column, and the alias
+ * is taken.
+ */
+bool
+RonSQLPreparer::from_tables_have_column(const char* name) const
+{
+  if (!is_join_query())
+    return m_main_scope.table != NULL &&
+           m_main_scope.table->getColumn(name) != NULL;
+  const JoinPlan& plan = m_main_scope.join_plan;
+  for (Uint32 t = 0; t < plan.num_ops; t++)
+  {
+    if (plan.ops[t].table != NULL &&
+        plan.ops[t].table->getColumn(name) != NULL)
+      return true;
+  }
+  return false;
+}
+
+void
+RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
+{
+  for (GroupbyColumns* gb = m_context.ast_root.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->substr_pos != 0) continue;
+    const Uint32 col_idx = gb->col_idx;
+    // Only unqualified names can be aliases
+    if (m_column_qualifiers.size() > col_idx &&
+        m_column_qualifiers[col_idx].c_str() != NULL)
+      continue;
+    const char* name = m_columns[col_idx].c_str();
+    if (have_tables && from_tables_have_column(name)) continue;
+    Uint32 output_pos = 0;
+    const Outputs* out = find_orderby_output(
+        m_context.ast_root.outputs, name, output_pos);
+    if (out == NULL || out->type != Outputs::Type::COLUMN) continue;
+    // An output without an alias has the name of its column, which is
+    // the registry entry of this GROUP BY name: nothing to resolve.
+    if (out->column.substr_pos == 0 && out->column.col_idx == col_idx)
+      continue;
+    // The entry of the name stays a column when it is also the column of
+    // the output (SUBSTRING(c ...) AS c, without a dictionary).
+    const bool shares_entry_with_column = (out->column.col_idx == col_idx);
+    gb->col_idx = out->column.col_idx;
+    gb->substr_pos = out->column.substr_pos;
+    gb->substr_len = out->column.substr_len;
+    if (!shares_entry_with_column)
+    {
+      while (m_col_is_alias.size() <= col_idx)
+        m_col_is_alias.push(false);
+      m_col_is_alias[col_idx] = true;
+    }
+  }
+}
+
+/*
  * Two resolved column references denote the same underlying column when
  * they landed on the same join-plan op and the same stored attribute
  * (or the same CTE result column).  Used to unify differently-spelled
@@ -1881,10 +2067,12 @@ RonSQLPreparer::canonicalize_orderby_columns()
     Uint32 ob_idx = ob->col_idx;
     if (ob_idx >= num_cols)
       continue;
+    // A GROUP BY SUBSTRING(col ...) is not a GROUP BY col: ORDER BY col
+    // does not name it, under any spelling.
     bool literal_match = false;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->col_idx == ob_idx)
+      if (gb->substr_pos == 0 && gb->col_idx == ob_idx)
       {
         literal_match = true;
         break;
@@ -1898,7 +2086,7 @@ RonSQLPreparer::canonicalize_orderby_columns()
       continue;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->col_idx >= num_cols)
+      if (gb->substr_pos != 0 || gb->col_idx >= num_cols)
         continue;
       if (same_resolved_column(obr, resolved[gb->col_idx]))
       {
@@ -1957,7 +2145,14 @@ RonSQLPreparer::load()
   // m_conf.ndb is available. If m_conf.ndb is not available, we'll still be
   // able to do a partial EXPLAIN SELECT, so no need to fail yet.
   Ndb* ndb = m_conf.ndb;
-  if (ndb == NULL) return;
+  if (ndb == NULL)
+  {
+    // Without a dictionary a GROUP BY name that is an output alias cannot
+    // be a known column of the table: it is taken for the alias.
+    if (m_context.ast_root.cte_list == NULL)
+      resolve_groupby_aliases(/*have_tables=*/false);
+    return;
+  }
 
   // Populate m_dict
   m_dict = ndb->getDictionary();
@@ -2155,6 +2350,9 @@ RonSQLPreparer::load_single_table()
     throw RonSQLMaybeStaleSchema("Index's table id/version did not match"
                                  " table's object id/version.");
   }
+  // GROUP BY <alias of a SELECT output>, now that the table tells whether
+  // the name is a column.  Before the lookup below, which skips aliases.
+  resolve_groupby_aliases(/*have_tables=*/true);
   // Populate resolved_columns for the single-table path. Join queries use
   // resolve_columns_for_scope().
   QueryScope::ResolvedColumnRef* resolved =
@@ -2190,6 +2388,7 @@ RonSQLPreparer::load_single_table()
   }
   m_main_scope.resolved_columns = resolved;
   check_enum_set_columns(m_main_scope);  // T-15
+  check_substring_key_columns();  // RONDB-1167
   // F-9, F-11: before plan_index_and_filter takes keys, bounds and
   // filters from the WHERE.
   m_context.ast_root.where_expression = exact_constant_comparisons(
@@ -3105,6 +3304,8 @@ RonSQLPreparer::rewrite_lastn_cte_bodies()
     {
       GroupbyColumns* gb = m_amalloc->alloc_exc<GroupbyColumns>(1);
       gb->col_idx = o->column.col_idx;
+      gb->substr_pos = 0;
+      gb->substr_len = 0;
       gb->next = NULL;
       if (gb_tail == NULL) gb_head = gb;
       else gb_tail->next = gb;
@@ -3652,27 +3853,504 @@ RonSQLPreparer::register_cte_filter_linked_projs(QueryScope& scope)
 }
 
 void
-RonSQLPreparer::load_join()
+RonSQLPreparer::plan_joins(SelectStatement& stmt, JoinPlan& plan,
+                           const CteDefinition* visible_ctes,
+                           Uint32 num_injected_joins)
 {
   std::basic_ostream<char>& err = *m_conf.err_stream;
+  const char* db = m_conf.ndb ? m_conf.ndb->getDatabaseName() : nullptr;
 
+  std::exception_ptr refusal;
+  std::string detail;
+  try
+  {
+    QueryPlanner::plan(stmt.root_table, stmt.joins, m_dict, err, plan,
+                       m_conf.schema_cache, db, visible_ctes);
+    return;
+  }
+  catch (const RonSQLCommaJoinError& e)
+  {
+    refusal = std::current_exception();
+    detail = e.detail();
+  }
+  if (!link_comma_joins(stmt, visible_ctes, num_injected_joins))
+  {
+    err << detail << std::endl;
+    std::rethrow_exception(refusal);
+  }
+  // An ON condition made of a WHERE equality rejects NULL like any other,
+  // so it promotes the LEFT JOIN of the table it names.
+  promote_left_joins(stmt.joins);
+  try
+  {
+    QueryPlanner::plan(stmt.root_table, stmt.joins, m_dict, err, plan,
+                       m_conf.schema_cache, db, visible_ctes);
+  }
+  catch (const RonSQLCommaJoinError& e)
+  {
+    // A comma table that the WHERE clause joins to no table before it.
+    err << e.detail() << std::endl;
+    throw;
+  }
+}
+
+/*
+ * The work of link_comma_joins() on one SELECT body: the relations of its
+ * FROM clause, the WHERE equalities between them, and the join order as it
+ * is built.
+ */
+class RonSQLPreparer::CommaJoinLinker
+{
+public:
+  CommaJoinLinker(RonSQLPreparer& preparer, SelectStatement& stmt,
+                  const CteDefinition* visible_ctes,
+                  Uint32 num_injected_joins);
+  // What link_comma_joins() does and returns.
+  bool run();
+
+private:
+  // A relation of the FROM clause.
+  struct Relation
+  {
+    const TableRef* ref;
+    JoinClause* clause;                 // NULL for the root
+    const NdbDictionary::Table* table;  // NULL for a CTE
+    const CteDefinition* cte;           // NULL for a stored table
+    bool comma;                         // a stored table without ON conditions
+    bool placed;
+    bool indexes_listed;
+    Uint32 first_index;                 // its indexes, in m_indexes
+    Uint32 num_indexes;
+  };
+  // A top-level WHERE conjunct `column = column` between two stored tables.
+  struct Equality
+  {
+    Uint32 conjunct;       // its index in m_conjuncts
+    Uint32 rel[2];         // the relation of the left and of the right side
+    LexCString column[2];
+    bool linkable;         // QueryPlanner::plan takes it as a join key
+  };
+
+  bool collect_relations();
+  bool add_relation(const TableRef* ref, JoinClause* clause);
+  bool collect_equalities();
+  static bool has_column(const Relation& rel, const LexCString& name);
+  Int32 owner(const ConditionalExpression* column) const;
+  void place_relations();
+  bool is_placed(const LexCString& alias) const;
+  bool link_to_best_parent(Uint32 r);
+  void link_leftover_tables();
+  Uint32 equalities_between(Uint32 r, Uint32 p, bool only_linkable,
+                            Uint32 eq_of[], const char* col_of[]) const;
+  void link(Uint32 r, const Uint32 eq_of[], Uint32 n);
+  void write_statement();
+
+  RonSQLPreparer& m_preparer;
+  SelectStatement& m_stmt;
+  const CteDefinition* const m_visible_ctes;
+  const Uint32 m_num_injected_joins;
+  const bool m_is_main_query;
+
+  Relation m_rels[MAX_SPJ_TREE_NODES];  // in the order written, the root first
+  Uint32 m_num_rels = 0;
+  Uint32 m_num_ordered = 0;             // all but the injected joins
+  ConditionalExpression* m_conjuncts[MAX_WHERE_CONJUNCTS];
+  bool m_conjunct_used[MAX_WHERE_CONJUNCTS];
+  Uint32 m_num_conjuncts = 0;
+  Equality m_eqs[MAX_WHERE_CONJUNCTS];
+  Uint32 m_num_eqs = 0;
+  DynamicArray<QueryPlanner::JoinIndex> m_indexes;
+  Uint32 m_order[MAX_SPJ_TREE_NODES];   // the relations placed, in join order
+  Uint32 m_num_placed = 0;
+  bool m_linked = false;                // a comma table got ON conditions
+};
+
+RonSQLPreparer::CommaJoinLinker::CommaJoinLinker(
+    RonSQLPreparer& preparer, SelectStatement& stmt,
+    const CteDefinition* visible_ctes, Uint32 num_injected_joins)
+  : m_preparer(preparer),
+    m_stmt(stmt),
+    m_visible_ctes(visible_ctes),
+    m_num_injected_joins(num_injected_joins),
+    m_is_main_query(&stmt == &preparer.m_context.ast_root),
+    m_indexes(preparer.m_amalloc)
+{
+}
+
+bool
+RonSQLPreparer::CommaJoinLinker::run()
+{
+  if (!collect_relations()) return false;
+  if (!collect_equalities()) return false;
+  place_relations();
+  link_leftover_tables();
+  if (!m_linked) return false;
+  write_statement();
+  return true;
+}
+
+// The relations of the FROM clause.  False when the rewrite ends here.
+bool
+RonSQLPreparer::CommaJoinLinker::collect_relations()
+{
+  if (!add_relation(m_stmt.root_table, NULL)) return false;
+  for (JoinClause* clause = m_stmt.joins; clause != NULL; clause = clause->next)
+  {
+    if (!add_relation(&clause->table, clause)) return false;
+  }
+  ronsql_require_bug(m_num_injected_joins < m_num_rels,
+                     "A statement has more injected joins than joins.");
+  m_num_ordered = m_num_rels - m_num_injected_joins;
+  return true;
+}
+
+// False for a relation that ends the rewrite: one too many, or a grouped
+// CTE joined with a comma.
+bool
+RonSQLPreparer::CommaJoinLinker::add_relation(const TableRef* ref,
+                                              JoinClause* clause)
+{
+  if (m_num_rels == MAX_SPJ_TREE_NODES) return false;
+  Relation& rel = m_rels[m_num_rels++];
+  rel.ref = ref;
+  rel.clause = clause;
+  rel.table = NULL;
+  rel.cte = NULL;
+  for (const CteDefinition* c = m_visible_ctes; c != NULL; c = c->next)
+  {
+    if (strcmp(c->name.c_str(), ref->name.c_str()) == 0)
+    {
+      rel.cte = c;
+      break;
+    }
+  }
+  if (rel.cte == NULL)
+  {
+    const NdbDictionary::Dictionary* dict = m_preparer.m_dict;
+    rel.table = dict->getTable(ref->name.c_str());
+    if (rel.table == NULL)
+    {
+      // As QueryPlanner::plan reports it, which stopped at a comma table
+      // before it reached this one.
+      *m_preparer.m_conf.err_stream
+          << "Table '" << ref->name.c_str() << "' not found." << std::endl;
+      throw RonSQLDictionaryError("Table not found.", dict->getNdbError());
+    }
+  }
+  const bool conditionless = (clause != NULL && clause->conditions == NULL);
+  rel.comma = conditionless && rel.cte == NULL;
+  rel.placed = false;
+  rel.indexes_listed = false;
+  rel.first_index = 0;
+  rel.num_indexes = 0;
+  return !(conditionless && rel.cte != NULL &&
+           rel.cte->stmt->groupby_columns != NULL);
+}
+
+// The top-level WHERE conjuncts, and the equalities among them.  False
+// when the WHERE clause has more conjuncts than can be collected: conjuncts
+// cannot be taken out of a WHERE that was not collected whole.
+bool
+RonSQLPreparer::CommaJoinLinker::collect_equalities()
+{
+  const BooleanTermCollection terms = collect_boolean_terms(
+      m_stmt.where_expression, T_AND, m_conjuncts, MAX_WHERE_CONJUNCTS);
+  if (!terms.complete) return false;
+  m_num_conjuncts = terms.count;
+  for (Uint32 i = 0; i < m_num_conjuncts; i++)
+  {
+    m_conjunct_used[i] = false;
+    const ConditionalExpression* ce = m_conjuncts[i];
+    if (ce->op != T_EQUALS ||
+        ce->args.left == NULL || ce->args.left->op != T_IDENTIFIER ||
+        ce->args.right == NULL || ce->args.right->op != T_IDENTIFIER)
+      continue;
+    const Int32 left = owner(ce->args.left);
+    const Int32 right = owner(ce->args.right);
+    if (left < 0 || right < 0 || left == right ||
+        m_rels[left].table == NULL || m_rels[right].table == NULL)
+      continue;
+    Equality& eq = m_eqs[m_num_eqs++];
+    eq.conjunct = i;
+    eq.rel[0] = (Uint32)left;
+    eq.rel[1] = (Uint32)right;
+    eq.column[0] = m_preparer.m_columns[ce->args.left->col_idx];
+    eq.column[1] = m_preparer.m_columns[ce->args.right->col_idx];
+    eq.linkable = QueryPlanner::linkableColumns(
+        m_rels[left].table->getColumn(eq.column[0].c_str()),
+        m_rels[right].table->getColumn(eq.column[1].c_str()));
+  }
+  return true;
+}
+
+bool
+RonSQLPreparer::CommaJoinLinker::has_column(const Relation& rel,
+                                            const LexCString& name)
+{
+  if (rel.table != NULL) return rel.table->getColumn(name.c_str()) != NULL;
+  for (const Outputs* o = rel.cte->stmt->outputs; o != NULL; o = o->next)
+  {
+    if (o->output_name.len == name.len &&
+        strncmp(o->output_name.str, name.str, name.len) == 0)
+      return true;
+  }
+  return false;
+}
+
+// The relation a column reference names, as resolve_columns_for_scope()
+// resolves it after planning; -1 for a reference it will refuse (no such
+// column, or an unqualified name that two relations have) and for the
+// alias of an output.
+Int32
+RonSQLPreparer::CommaJoinLinker::owner(
+    const ConditionalExpression* column) const
+{
+  const Uint32 col_idx = column->col_idx;
+  if (m_is_main_query &&
+      m_preparer.m_col_is_alias.size() > col_idx &&
+      m_preparer.m_col_is_alias[col_idx])
+    return -1;
+  const LexCString& name = m_preparer.m_columns[col_idx];
+  const LexCString& qualifier = m_preparer.m_column_qualifiers[col_idx];
+  Int32 found = -1;
+  for (Uint32 r = 0; r < m_num_rels; r++)
+  {
+    if (qualifier.str != NULL)
+    {
+      if (!(m_rels[r].ref->alias == qualifier)) continue;
+      return has_column(m_rels[r], name) ? (Int32)r : -1;
+    }
+    if (!has_column(m_rels[r], name)) continue;
+    if (found >= 0) return -1;
+    found = (Int32)r;
+  }
+  return found;
+}
+
+// Place one relation at a time, after the root: the first in FROM order
+// that can be joined to the ones placed.
+void
+RonSQLPreparer::CommaJoinLinker::place_relations()
+{
+  m_rels[0].placed = true;
+  m_order[m_num_placed++] = 0;
+  for (bool progress = true; progress; )
+  {
+    progress = false;
+    for (Uint32 r = 1; r < m_num_ordered && !progress; r++)
+    {
+      Relation& rel = m_rels[r];
+      if (rel.placed) continue;
+      if (rel.comma)
+      {
+        if (!link_to_best_parent(r)) continue;
+      }
+      else
+      {
+        bool joinable = true;
+        for (const JoinCondition* jc = rel.clause->conditions;
+             joinable && jc != NULL; jc = jc->next)
+        {
+          joinable = is_placed(jc->parent_table);
+        }
+        if (!joinable) continue;
+      }
+      rel.placed = true;
+      m_order[m_num_placed++] = r;
+      progress = true;
+    }
+  }
+}
+
+bool
+RonSQLPreparer::CommaJoinLinker::is_placed(const LexCString& alias) const
+{
+  for (Uint32 i = 0; i < m_num_placed; i++)
+  {
+    if (m_rels[m_order[i]].ref->alias == alias) return true;
+  }
+  return false;
+}
+
+// Join comma table r to the placed table that gives it the best access.
+// False when no placed table gives it one.
+bool
+RonSQLPreparer::CommaJoinLinker::link_to_best_parent(Uint32 r)
+{
+  Relation& rel = m_rels[r];
+  const char* db = m_preparer.m_conf.ndb
+                       ? m_preparer.m_conf.ndb->getDatabaseName() : nullptr;
+  Uint32 eq_of[MAX_WHERE_CONJUNCTS];
+  const char* col_of[MAX_WHERE_CONJUNCTS];
+  bool chosen[MAX_WHERE_CONJUNCTS];
+  Uint32 best_eqs[MAX_JOIN_KEY_COLS];
+  Uint32 num_best = 0;
+  QueryPlanner::KeyAccess best_access = QueryPlanner::KEY_NONE;
+  for (Uint32 i = 0; i < m_num_placed; i++)
+  {
+    const Uint32 n = equalities_between(r, m_order[i], true, eq_of, col_of);
+    if (n == 0) continue;
+    if (!rel.indexes_listed)
+    {
+      rel.first_index = m_indexes.size();
+      QueryPlanner::collectJoinIndexes(m_preparer.m_dict, rel.table,
+                                       m_preparer.m_conf.schema_cache, db,
+                                       m_indexes);
+      rel.num_indexes = m_indexes.size() - rel.first_index;
+      rel.indexes_listed = true;
+    }
+    const QueryPlanner::KeyAccess access = QueryPlanner::selectJoinKey(
+        rel.table, m_indexes, rel.first_index, rel.num_indexes,
+        col_of, n, chosen);
+    Uint32 num_chosen = 0;
+    for (Uint32 c = 0; c < n; c++)
+    {
+      if (chosen[c]) num_chosen++;
+    }
+    if (access == QueryPlanner::KEY_NONE || access < best_access ||
+        (access == best_access && num_chosen < num_best))
+      continue;
+    best_access = access;
+    num_best = 0;
+    for (Uint32 c = 0; c < n; c++)
+    {
+      if (chosen[c]) best_eqs[num_best++] = eq_of[c];
+    }
+  }
+  if (best_access == QueryPlanner::KEY_NONE) return false;
+  link(r, best_eqs, num_best);
+  return true;
+}
+
+// A comma table left over has no index for its equalities to a placed
+// table, or no such equality.  With the equalities as its ON conditions
+// QueryPlanner::plan reports the missing index or the type mismatch;
+// without any it reports the comma join.
+void
+RonSQLPreparer::CommaJoinLinker::link_leftover_tables()
+{
+  for (Uint32 r = 1; r < m_num_ordered; r++)
+  {
+    if (m_rels[r].placed || !m_rels[r].comma) continue;
+    Uint32 eq_of[MAX_WHERE_CONJUNCTS];
+    const char* col_of[MAX_WHERE_CONJUNCTS];
+    for (Uint32 i = 0; i < m_num_placed; i++)
+    {
+      Uint32 n = equalities_between(r, m_order[i], false, eq_of, col_of);
+      if (n == 0) continue;
+      if (n > MAX_JOIN_KEY_COLS) n = MAX_JOIN_KEY_COLS;
+      link(r, eq_of, n);
+      break;
+    }
+  }
+}
+
+// The equalities not yet used between relation r and relation p: eq_of[]
+// gets them and col_of[] r's column of each.  Returns how many.
+Uint32
+RonSQLPreparer::CommaJoinLinker::equalities_between(
+    Uint32 r, Uint32 p, bool only_linkable,
+    Uint32 eq_of[], const char* col_of[]) const
+{
+  Uint32 n = 0;
+  for (Uint32 e = 0; e < m_num_eqs; e++)
+  {
+    const Equality& eq = m_eqs[e];
+    if (m_conjunct_used[eq.conjunct]) continue;
+    if (only_linkable && !eq.linkable) continue;
+    const Uint32 side = (eq.rel[0] == r) ? 0 : 1;
+    if (eq.rel[side] != r || eq.rel[1 - side] != p) continue;
+    eq_of[n] = e;
+    col_of[n] = eq.column[side].c_str();
+    n++;
+  }
+  return n;
+}
+
+// Make the equalities eq_of[0 .. n) the ON conditions of comma table r,
+// its column on the left as check_join_conditions() wants it, and take
+// them out of the WHERE.
+void
+RonSQLPreparer::CommaJoinLinker::link(Uint32 r, const Uint32 eq_of[],
+                                      Uint32 n)
+{
+  JoinCondition* head = NULL;
+  JoinCondition* tail = NULL;
+  for (Uint32 i = 0; i < n; i++)
+  {
+    const Equality& eq = m_eqs[eq_of[i]];
+    const Uint32 side = (eq.rel[0] == r) ? 0 : 1;
+    JoinCondition* cond = m_preparer.m_amalloc->alloc_exc<JoinCondition>(1);
+    cond->child_table = m_rels[r].ref->alias;
+    cond->child_column = eq.column[side];
+    cond->parent_table = m_rels[eq.rel[1 - side]].ref->alias;
+    cond->parent_column = eq.column[1 - side];
+    cond->next = NULL;
+    if (tail == NULL) head = cond; else tail->next = cond;
+    tail = cond;
+    m_conjunct_used[eq.conjunct] = true;
+  }
+  m_rels[r].clause->conditions = head;
+  m_linked = true;
+}
+
+// Write the join order and the remaining WHERE clause to the statement.
+void
+RonSQLPreparer::CommaJoinLinker::write_statement()
+{
+  // The join list: the relations placed, in join order, then the ones left
+  // over and the injected joins as they were.  It has a join, a comma
+  // table having got ON conditions.
+  JoinClause* joins[MAX_SPJ_TREE_NODES];
+  Uint32 num_joins = 0;
+  for (Uint32 i = 1; i < m_num_placed; i++)
+  {
+    joins[num_joins++] = m_rels[m_order[i]].clause;
+  }
+  for (Uint32 r = 1; r < m_num_rels; r++)
+  {
+    if (!m_rels[r].placed) joins[num_joins++] = m_rels[r].clause;
+  }
+  for (Uint32 i = 0; i + 1 < num_joins; i++) joins[i]->next = joins[i + 1];
+  joins[num_joins - 1]->next = NULL;
+  m_stmt.joins = joins[0];
+
+  ConditionalExpression* where = NULL;
+  for (Uint32 i = 0; i < m_num_conjuncts; i++)
+  {
+    if (!m_conjunct_used[i])
+    {
+      where = append_condition(m_preparer.m_amalloc, T_AND, where,
+                               m_conjuncts[i]);
+    }
+  }
+  m_stmt.where_expression = where;
+}
+
+bool
+RonSQLPreparer::link_comma_joins(SelectStatement& stmt,
+                                 const CteDefinition* visible_ctes,
+                                 Uint32 num_injected_joins)
+{
+  CommaJoinLinker linker(*this, stmt, visible_ctes, num_injected_joins);
+  return linker.run();
+}
+
+void
+RonSQLPreparer::load_join()
+{
   // No-op for non-aggregate queries — parse() already ran the rewrite
   // ahead of the projection-only gate; for aggregate queries this is
   // the original (byte-identical) timing.
   maybe_rewrite_partial_key_cte_root();
   normalize_cte_join_key_order();
 
-  // Build the join plan via QueryPlanner
-  const char* db = m_conf.ndb ? m_conf.ndb->getDatabaseName() : nullptr;
-  QueryPlanner::plan(
-      m_context.ast_root.root_table,
-      m_context.ast_root.joins,
-      m_dict,
-      err,
-      m_main_scope.join_plan,
-      m_conf.schema_cache,
-      db,
-      m_context.ast_root.cte_list);
+  // Build the join plan via QueryPlanner.  The joins injected for the
+  // SELECT-list subqueries are the last ones, and must stay so for the
+  // mapping below.
+  plan_joins(m_context.ast_root, m_main_scope.join_plan,
+             m_context.ast_root.cte_list,
+             m_has_select_subqueries ? m_merged_leaves.size() : Uint32(0));
 
   // For multi-leaf subquery pushdown, map merged leaves to plan op indices.
   // Each merged leaf corresponds to a JoinClause that was appended to the
@@ -3692,8 +4370,17 @@ RonSQLPreparer::load_join()
   // Set m_main_scope.table to root table (used by existing code paths)
   m_main_scope.table = m_main_scope.join_plan.ops[0].table;
 
+  // GROUP BY <alias of a SELECT output> (RONDB-1167), now that the join
+  // plan has the tables that tell whether the name is a column.  Before
+  // the resolution below, which skips aliases.  Not with CTEs or
+  // SELECT-list subqueries, whose rewrites have built GROUP BY lists of
+  // their own.
+  if (m_context.ast_root.cte_list == NULL && !m_has_select_subqueries)
+    resolve_groupby_aliases(/*have_tables=*/true);
+
   resolve_columns_for_scope(m_main_scope, m_context.ast_root, true);
   check_enum_set_columns(m_main_scope);  // T-15
+  check_substring_key_columns();  // RONDB-1167
 
   // F-9, F-11: comparisons with a stored column; those with a CTE output
   // follow in load(), once the CTE body scopes exist.
@@ -4035,6 +4722,8 @@ is_null_for_null_columns(const ColumnTable& table_of, Uint32 t,
     return is_null_for_null_columns(table_of, t, ce->interval.arg);
   case T_EXTRACT:
     return is_null_for_null_columns(table_of, t, ce->extract.arg);
+  case T_SUBSTRING:
+    return is_null_for_null_columns(table_of, t, ce->substring.arg);
   case T_AND:
   case T_OR:
     return is_null_for_null_columns(table_of, t, ce->args.left) &&
@@ -5723,6 +6412,8 @@ RonSQLPreparer::orderby_stored_column(
     const Outputs* o = ast_root.outputs;
     for (Uint32 i = 0; o != NULL && i < ob->output_idx; i++) o = o->next;
     if (o == NULL || o->type != Outputs::Type::COLUMN) return NULL;
+    // A SUBSTRING of the column does not sort as the column does.
+    if (o->column.substr_pos != 0) return NULL;
     col_idx = o->column.col_idx;
   } else {
     col_idx = ob->col_idx;
@@ -6510,9 +7201,17 @@ append_non_correlation_where(ArenaSqlBuilder& sql,
                              Uint32 count)
 {
   for (Uint32 i = 0; i < count; i++)
+  {
+    const LexString& span = conditions[i]->conjunct_sql;
+    // The two comparisons a BETWEEN was parsed into (Context::between) are
+    // consecutive conjuncts with the span of the BETWEEN: write it once.
+    if (i > 0 && conditions[i - 1]->conjunct_sql.str == span.str &&
+        conditions[i - 1]->conjunct_sql.len == span.len)
+      continue;
     sql << (i == 0 ? " WHERE (" : " AND (")
-        << original_subquery_span(inner_stmt, conditions[i]->conjunct_sql)
+        << original_subquery_span(inner_stmt, span)
         << ")";
+  }
 }
 }  // namespace
 
@@ -8193,9 +8892,6 @@ RonSQLPreparer::enforce_single_row_cte_body(const CteDefinition* cte,
 void
 RonSQLPreparer::build_cte_scopes()
 {
-  std::basic_ostream<char>& err = *m_conf.err_stream;
-  const char* db = m_conf.ndb ? m_conf.ndb->getDatabaseName() : nullptr;
-
   CteDefinition* prev = NULL;
   for (CteDefinition* cte = m_context.ast_root.cte_list;
        cte != NULL;
@@ -8217,9 +8913,7 @@ RonSQLPreparer::build_cte_scopes()
     // "(t LEFT c) INNER n", as in the main query (E-8): without the
     // promotion the tree means "t LEFT (c INNER n)".
     promote_left_joins(cte->stmt->joins);
-    QueryPlanner::plan(cte->stmt->root_table, cte->stmt->joins, m_dict,
-                       err, scope->join_plan, m_conf.schema_cache, db,
-                       visible_head);
+    plan_joins(*cte->stmt, scope->join_plan, visible_head, 0);
     scope->table = scope->join_plan.ops[0].table;
     scope->agg = cte->stmt->agg;
     resolve_columns_for_cte_scope(*scope, *cte->stmt);
@@ -9871,6 +10565,8 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
 
     GroupbyColumns *gb = m_amalloc->alloc_exc<GroupbyColumns>(1);
     gb->col_idx = outer_col_idx;
+    gb->substr_pos = 0;
+    gb->substr_len = 0;
     gb->next = NULL;
     ast.groupby_columns = gb;
 
@@ -9882,6 +10578,8 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
           out->column.col_idx != outer_col_idx) {
         GroupbyColumns *extra = m_amalloc->alloc_exc<GroupbyColumns>(1);
         extra->col_idx = out->column.col_idx;
+        extra->substr_pos = 0;
+        extra->substr_len = 0;
         extra->next = NULL;
         // Append to end of GROUP BY list
         GroupbyColumns *last = ast.groupby_columns;
@@ -11053,6 +11751,9 @@ RonSQLPreparer::substitute_subquery_results_ce(ConditionalExpression** ce_ptr,
   case T_EXTRACT:
     substitute_subquery_results_ce(&ce->extract.arg, 0);
     return;
+  case T_SUBSTRING:
+    // The argument is a column name (Context::substring()).
+    return;
   case T_NOT:
   case T_EXCLAMATION:
     substitute_subquery_results_ce(&ce->args.left, -polarity, is_condition);
@@ -11221,6 +11922,8 @@ is_null_constant(const ConditionalExpression* ce)
     return is_null_constant(ce->interval.arg);
   case T_EXTRACT:
     return is_null_constant(ce->extract.arg);
+  case T_SUBSTRING:
+    return is_null_constant(ce->substring.arg);
   case T_PLUS:
   case T_MINUS:
   case T_MULTIPLY:
@@ -19367,6 +20070,12 @@ RonSQLPreparer::unload_schema() {
 }
 
 constexpr const char* filter_fail = "Failed to apply filter.";
+// SUBSTRING compared with anything but a string literal
+constexpr const char* SUBSTRING_OPERAND_UNSUPPORTED =
+    "SUBSTRING can only be compared with a string constant.";
+// The string goes into the filter program with a length prefix, in a
+// field of 16 bits (NdbInterpretedCode::branch_col_substr_*).
+constexpr Uint32 SUBSTRING_LITERAL_MAX_BYTES = 0xFFFF - 2;
 
 void
 RonSQLPreparer::apply_filter_top_level(NdbScanFilter* filter)
@@ -19526,9 +20235,17 @@ RonSQLPreparer::apply_filter_cmp(NdbScanFilter* filter,
                                  struct ConditionalExpression* left,
                                  struct ConditionalExpression* right)
 {
+  if (left->op == T_SUBSTRING) {
+    apply_filter_substring_cmp(filter, scope, cond, left, right);
+    return;
+  }
   if (left->op != T_IDENTIFIER) {
     throw RonSQLPermanentError("For comparison operators, at least one of the"
                                " operands must be a column name");
+  }
+  if (right->op == T_SUBSTRING) {
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               SUBSTRING_OPERAND_UNSUPPORTED);
   }
   require_run(scope.resolved_columns != NULL,
               "WHERE filter comparison: missing resolved columns.");
@@ -19577,6 +20294,73 @@ RonSQLPreparer::apply_filter_cmp(NdbScanFilter* filter,
                               DBG(left_ref.attr_id),
                               DBG(rv).val,
                               rv.len)) >= 0,
+              filter_fail);
+}
+
+/*
+ * SUBSTRING(col, pos, len) <cond> 'string' (RONDB-1167).  The data node
+ * cuts the substring out of the column as MySQL does (characters, not
+ * bytes; a CHAR without its trailing pad) and compares it as a VARCHAR in
+ * the collation of the column: NdbScanFilter::cmp_substr().  The string is
+ * sent in the character set of the column, without a length prefix.
+ *
+ * Everything cmp_substr() could refuse is checked here: its failure is
+ * taken as a schema that changed, and retried.
+ */
+void
+RonSQLPreparer::apply_filter_substring_cmp(
+    NdbScanFilter* filter, QueryScope& scope,
+    NdbScanFilter::BinaryCondition cond,
+    struct ConditionalExpression* left,
+    struct ConditionalExpression* right)
+{
+  const ConditionalExpression* column = left->substring.arg;
+  ronsql_require_bug(column != NULL && column->op == T_IDENTIFIER,
+                     "A SUBSTRING has no column.");
+  require_run(scope.resolved_columns != NULL,
+              "WHERE SUBSTRING filter: missing resolved columns.");
+  const QueryScope::ResolvedColumnRef& ref =
+      scope.resolved_columns[column->col_idx];
+  if (ref.kind != QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
+      ref.dict_column == NULL) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING in WHERE is supported on a column of a table only, not "
+        "on an output of a CTE.");
+  }
+  const NdbDictionary::Column::Type type = ref.dict_column->getType();
+  if ((type != NdbDictionary::Column::Char &&
+       type != NdbDictionary::Column::Varchar &&
+       type != NdbDictionary::Column::Longvarchar) ||
+      ref.dict_column->getCharset() == NULL) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING is supported on CHAR and VARCHAR columns only.");
+  }
+  if (right->op != T_STRING) {
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               SUBSTRING_OPERAND_UNSUPPORTED);
+  }
+  if (!ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion())) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING is not supported until every data node runs RonDB "
+        "26.10.1 or later.");
+  }
+  // The data node compares in the character set of the column.
+  LexString literal = literal_in_column_charset(right->string,
+                                                ref.dict_column);
+  if (literal.len > SUBSTRING_LITERAL_MAX_BYTES) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The string compared with a SUBSTRING is too long.");
+  }
+  require_sch(DBG(filter->cmp_substr(cond,
+                                      ref.attr_id,
+                                      left->substring.pos,
+                                      left->substring.len,
+                                      literal.str,
+                                      (Uint32)literal.len)) >= 0,
               filter_fail);
 }
 
@@ -19735,7 +20519,8 @@ RonSQLPreparer::inexact_comparison_constant(NdbDictionary::Column::Type type,
     } else {
       return false;
     }
-    // A DATE literal is refused by encode_constant.
+    // A date is its midnight (encode_constant), which the type holds at
+    // any precision.
     if (mt.time_type != MYSQL_TIMESTAMP_DATETIME) return false;
     if (precision < 0 || precision > DATETIME_MAX_DECIMALS) return false;
     const unsigned int dec = static_cast<unsigned int>(precision);
@@ -20346,11 +21131,22 @@ RonSQLPreparer::encode_constant(struct ConditionalExpression *ce,
       retlen = 4 + static_cast<Uint32>(precision + 1) / 2;
     require_run(retlen <= binlen, "Temporal precision out of range.");
     int warnings = 0;
+    if (mt.time_type == MYSQL_TIMESTAMP_DATE &&
+        timetype == MYSQL_TIMESTAMP_DATETIME) {
+      // A date compared with a DATETIME or TIMESTAMP column is the midnight
+      // that starts it, as in MySQL: dt >= DATE '1995-01-01' and
+      // dt >= '1995-01-01' are dt >= '1995-01-01 00:00:00'.  A MYSQL_TIME
+      // of a date has no time part, and midnight has no fraction, so the
+      // column holds it at any precision.  The other way round stays
+      // refused: a constant with a time part lies between two values of a
+      // DATE column.
+      mt.time_type = MYSQL_TIMESTAMP_DATETIME;
+    }
     if (unlikely(mt.time_type != timetype)) {
       throw RonSQLPermanentError("DATE/DATETIME/TIMESTAMP column compared to"
                                  " a valid date/time constant of the wrong"
-                                 " type. Note that presence/absence of the"
-                                 " time part must match.");
+                                 " type. Note that a DATE column takes only"
+                                 " a constant without a time part.");
     }
     switch (type) {
     case NdbDictionary::Column::Type::Date: {
@@ -20520,7 +21316,8 @@ RonSQLPreparer::simplify_ce(struct ConditionalExpression* ce, int maxdepth)
         simplify_ce(ce->args.left, maxdepth - 1);
       struct ConditionalExpression* right =
         simplify_ce(ce->args.right, maxdepth - 1);
-      if (left->op != T_IDENTIFIER && right->op == T_IDENTIFIER ) {
+      if (left->op != T_IDENTIFIER && left->op != T_SUBSTRING &&
+          (right->op == T_IDENTIFIER || right->op == T_SUBSTRING)) {
         if      (op == T_GE) op = T_LE;
         else if (op == T_GT) op = T_LT;
         else if (op == T_LE) op = T_GE;
@@ -21055,8 +21852,21 @@ RonSQLPreparer::programAggregator(NdbAggregator* aggregator)
         m_main_scope.resolved_columns[groupby->col_idx];
     require_prm(col_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn,
                 "Single-table GROUP BY column is not a stored-table column.");
-    groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
-                    "Failed writing aggregation program. Please report a bug.");
+    if (groupby->substr_pos != 0)
+    {
+      // RONDB-1167: the data nodes group by the SUBSTRING of the column.
+      // check_substring_key_columns() has checked the column.
+      groupby_or_fail(aggregator,
+                      aggregator->GroupBySubstr((Int32)col_ref.attr_id,
+                                                groupby->substr_pos,
+                                                groupby->substr_len),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
+    else
+    {
+      groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
     groupby = groupby->next;
   }
   // Program aggregations
@@ -21921,9 +22731,23 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
         require_prm(
             col_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn,
             "Leaf GROUP BY column is not a stored-table column.");
-        groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
-                        "Failed writing aggregation program. "
-                        "Please report a bug.");
+        if (groupby->substr_pos != 0)
+        {
+          // RONDB-1167: the data nodes group by the SUBSTRING of the
+          // column.  check_substring_key_columns() has checked it.
+          groupby_or_fail(aggregator,
+                          aggregator->GroupBySubstr((Int32)col_ref.attr_id,
+                                                    groupby->substr_pos,
+                                                    groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else
+        {
+          groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
       }
     }
     else
@@ -21951,11 +22775,24 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
             "Linked GROUP BY column is not a stored-table column.");
         require_prm(col_ref.dict_column != NULL,
                     "Linked GROUP BY column descriptor is missing.");
-        groupby_or_fail(aggregator,
-                        aggregator->GroupByLinked(linked_proj_pos,
-                                                  col_ref.dict_column),
-                        "Failed writing aggregation program. "
-                        "Please report a bug.");
+        if (groupby->substr_pos != 0)
+        {
+          // RONDB-1167, as for a column of the leaf above
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinkedSubstr(
+                              linked_proj_pos, col_ref.dict_column,
+                              groupby->substr_pos, groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else
+        {
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinked(linked_proj_pos,
+                                                    col_ref.dict_column),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
       }
       linked_proj_pos++;
     }
@@ -23773,7 +24610,14 @@ RonSQLPreparer::print()
         if (is_avro_output(outputs))
           out << "CLIENT-SIDE AVRO DECODING: ";
         out << "C" << col_idx << ":"
-            << quoted_identifier(column_idx_to_name(col_idx)) << '\n';
+            << quoted_identifier(column_idx_to_name(col_idx));
+        if (outputs->column.substr_pos != 0)
+        {
+          out << " SUBSTRING from " << outputs->column.substr_pos;
+          if (outputs->column.substr_len != 0)
+            out << " for " << outputs->column.substr_len;
+        }
+        out << '\n';
       }
       break;
     case Outputs::Type::SUBQUERY_AGG:
@@ -23805,7 +24649,14 @@ RonSQLPreparer::print()
     {
       Uint32 col_idx = groupby->col_idx;
       out << "  C" << col_idx << ":"
-          << quoted_identifier(column_idx_to_name(col_idx)) << '\n';
+          << quoted_identifier(column_idx_to_name(col_idx));
+      if (groupby->substr_pos != 0)
+      {
+        out << " SUBSTRING from " << groupby->substr_pos;
+        if (groupby->substr_len != 0)
+          out << " for " << groupby->substr_len;
+      }
+      out << '\n';
       groupby = groupby->next;
     }
   }
@@ -24222,6 +25073,17 @@ RonSQLPreparer::print(struct ConditionalExpression* ce,
       print(ce->extract.arg, prefix_arg);
       return;
     }
+  case T_SUBSTRING:
+    {
+      out << "SUBSTRING from " << ce->substring.pos;
+      if (ce->substring.len != 0) {
+        out << " for " << ce->substring.len;
+      }
+      out << '\n' << prefix << "╰─ ";
+      LexString prefix_arg = prefix.concat(LexString{"   ", 3}, m_amalloc);
+      print(ce->substring.arg, prefix_arg);
+      return;
+    }
   case I_MYSQL_TIME:
     {
       char to[MAX_DATE_STRING_REP_LENGTH];
@@ -24541,6 +25403,197 @@ RonSQLPreparer::Context::case_condition(struct ConditionalExpression* ce)
         RonSQLErrorClass::UNSUPPORTED,
         "A subquery is not supported in a CASE condition.");
   return ce;
+}
+
+/*
+ * The AND of a BETWEEN ... AND.  In `a BETWEEN b AND c` the grammar cannot
+ * tell this AND from the AND of two conditions: with one token for both,
+ * `c` could end the BETWEEN or be the left side of a longer condition, a
+ * reduce/reduce conflict.  So the lexer returns it as T_BETWEEN_AND.  It is
+ * the first AND after the BETWEEN at the parenthesis depth of the BETWEEN:
+ * an AND inside a parenthesis opened after it belongs to a bound, as in
+ * a BETWEEN (SELECT MIN(x) FROM t WHERE p AND q) AND 5.  A BETWEEN in the
+ * lower bound of another one is read before the outer one's AND, hence
+ * the stack.
+ */
+void
+RonSQLPreparer::Context::lex_left_paren()
+{
+  m_lex_paren_depth++;
+}
+
+void
+RonSQLPreparer::Context::lex_right_paren()
+{
+  if (m_lex_paren_depth > 0) m_lex_paren_depth--;
+  // A BETWEEN whose parenthesis ends before its AND is a syntax error, which
+  // the parser reports at this parenthesis.
+  while (m_lex_pending_between != NULL &&
+         m_lex_pending_between->paren_depth > m_lex_paren_depth)
+  {
+    m_lex_pending_between = m_lex_pending_between->outer;
+  }
+}
+
+void
+RonSQLPreparer::Context::lex_between()
+{
+  PendingBetween* pending = get_allocator()->alloc_exc<PendingBetween>(1);
+  pending->paren_depth = m_lex_paren_depth;
+  pending->outer = m_lex_pending_between;
+  m_lex_pending_between = pending;
+}
+
+bool
+RonSQLPreparer::Context::lex_and_ends_between()
+{
+  if (m_lex_pending_between == NULL ||
+      m_lex_pending_between->paren_depth != m_lex_paren_depth)
+    return false;
+  m_lex_pending_between = m_lex_pending_between->outer;
+  return true;
+}
+
+/*
+ * DATE 'YYYY-MM-DD', the date literal of standard SQL, as TPC-H writes its
+ * dates.  It becomes the string constant it holds: a constant is compared
+ * in the type of the column it is compared with (encode_constant), so the
+ * string is a date wherever it meets a DATE column, and date arithmetic
+ * (DATE '1998-12-01' - INTERVAL '90' DAY) takes a string as its date.  The
+ * text is checked here, with the rules of rondb_str_to_mysql_time(), so
+ * that DATE 'x' fails as a statement and not only where it is used.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::date_literal(LexString text)
+{
+  MYSQL_TIME date;
+  MYSQL_TIME_STATUS status;
+  if (str_to_datetime(text.str, text.len, &date, 0, &status) ||
+      status.warnings != 0 ||
+      status.m_deprecation.m_kind !=
+          MYSQL_TIME_STATUS::DEPRECATION::DEPR_KIND::DP_NONE ||
+      date.time_type != MYSQL_TIMESTAMP_DATE)
+  {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::SEMANTIC,
+        "A DATE literal must be a date without a time part, as in "
+        "DATE '1998-12-01'.");
+  }
+  ConditionalExpression* ce =
+      get_allocator()->alloc_exc<ConditionalExpression>(1);
+  ce->conjunct_sql = LexString{NULL, 0};
+  ce->op = T_STRING;
+  ce->string = text;
+  return ce;
+}
+
+/*
+ * SUBSTRING(value, pos [, len]) and SUBSTRING(value FROM pos [FOR len]),
+ * also spelled SUBSTR (RONDB-1167): a T_SUBSTRING node.
+ *
+ * The data nodes evaluate it, on the column of the row (a scan filter:
+ * RonSQLPreparer::apply_filter_substring_cmp()), so `value` must be a
+ * column name, and `pos` and `len` integer constants.  MySQL counts a
+ * negative position from the end of the value and gives the empty string
+ * for position 0 and for a length below 1; these are refused.  No column
+ * has 65535 characters, so a larger position is past every value and a
+ * larger length reaches the end of every value, as 65535 does.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::substring(struct ConditionalExpression* value,
+                                   struct ConditionalExpression* pos,
+                                   struct ConditionalExpression* len)
+{
+  static const Int64 MAX_ARG = 0xFFFF;
+  if (value->op != T_IDENTIFIER)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The first argument of SUBSTRING must be a column name.");
+  if (pos->op != T_INT || pos->constant_integer < 1 ||
+      (len != NULL && (len->op != T_INT || len->constant_integer < 1)))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "The position and the length of SUBSTRING must be integer constants "
+        "of at least 1.");
+  ConditionalExpression* ce =
+      get_allocator()->alloc_exc<ConditionalExpression>(1);
+  ce->conjunct_sql = LexString{NULL, 0};
+  ce->op = T_SUBSTRING;
+  ce->substring.arg = value;
+  ce->substring.pos = (Uint32)(pos->constant_integer > MAX_ARG
+                                   ? MAX_ARG : pos->constant_integer);
+  ce->substring.len = 0;
+  if (len != NULL)
+    ce->substring.len = (Uint32)(len->constant_integer > MAX_ARG
+                                     ? MAX_ARG : len->constant_integer);
+  return ce;
+}
+
+void
+RonSQLPreparer::Context::substring_key(
+    const struct ConditionalExpression* spec)
+{
+  ronsql_require_bug(spec != NULL && spec->op == T_SUBSTRING &&
+                         spec->substring.arg != NULL &&
+                         spec->substring.arg->op == T_IDENTIFIER,
+                     "A SUBSTRING key is not a SUBSTRING of a column.");
+  // The outputs and the GROUP BY keys of a CTE body are the columns of the
+  // CTE, typed from the columns they name, and the rewrites of subqueries
+  // and CTEs copy them as plain columns.
+  if (m_subquery_depth > 0)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "SUBSTRING in the SELECT list or in GROUP BY is only supported in "
+        "the outer query, not in a CTE body or subquery.");
+}
+
+void
+RonSQLPreparer::Context::orderby_substring(
+    const struct ConditionalExpression* spec, bool ascending)
+{
+  (void)spec;
+  (void)ascending;
+  throw RonSQLPermanentError(
+      RonSQLErrorClass::UNSUPPORTED,
+      "ORDER BY SUBSTRING(...) is not supported. Give the SUBSTRING in the "
+      "SELECT list an alias and use the alias in ORDER BY.");
+}
+
+/*
+ * value BETWEEN low AND high is value >= low AND value <= high, and
+ * value NOT BETWEEN low AND high is value < low OR value > high.  Both hold
+ * for NULL operands too: each side is the definition of the other in SQL's
+ * three-valued logic.  The comparisons are ordinary ones, so index bounds,
+ * pushed filters and keys are made of them as of comparisons written out.
+ *
+ * `value` is the left operand of both comparisons, one node as the left
+ * operand of an IN list is.  A subquery there would be met twice by the
+ * passes that run and replace subqueries, so it is refused; a bound can be
+ * a subquery.
+ *
+ * The two comparisons of a BETWEEN are conjuncts of the WHERE clause they
+ * are in, and decorrelation copies the source text of a conjunct
+ * (conjunct_sql): each has the text of the whole BETWEEN, which
+ * append_non_correlation_where() writes once.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::between(struct ConditionalExpression* value,
+                                 struct ConditionalExpression* low,
+                                 struct ConditionalExpression* high,
+                                 bool negated, LexString sql)
+{
+  if (RonSQLPreparer::ce_has_subquery(value))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "A subquery is not supported as the value that BETWEEN tests.");
+  ArenaMalloc* amalloc = get_allocator();
+  ConditionalExpression* lower =
+      new_condition_node(amalloc, negated ? T_LT : T_GE, value, low);
+  ConditionalExpression* upper =
+      new_condition_node(amalloc, negated ? T_GT : T_LE, value, high);
+  lower->conjunct_sql = sql;
+  upper->conjunct_sql = sql;
+  return new_condition_node(amalloc, negated ? T_OR : T_AND, lower, upper);
 }
 
 /*

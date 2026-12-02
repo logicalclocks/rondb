@@ -1,0 +1,23 @@
+# Mirror of suite/ndb_push_agg/t/testSubstrPushdown.test with the JIT active
+# (CompiledInterpreter=ON) — the JIT arm of the RONDB-1056
+# differential. Test logic lives ONLY in the sourced original.
+#
+# The recorded fallback delta below is the Phase 6-2 coverage pin for
+# this test: every JIT program reject it causes (join-agg, standalone
+# aggregation, scan filter — one count per compile attempt) is
+# counted. A change in EITHER direction is a coverage change:
+# investigate, then re-record deliberately. Deltas are deterministic:
+# compile attempts are per setup / per storedProc, background stat
+# scans are ineligible (not fallbacks) since 6-0, and per-row
+# fallbacks never touch this counter.
+#
+# The delta is 0: the scan-filter JIT lowers READ_ATTR_SUBSTR_TO_MEM, the
+# instruction of a SUBSTRING comparison, with the compare behind it
+# (RONDB-1167; it was 408 while the 51 plain filter scans of the test
+# ran interpreted on each of the 8 fragments).  The aggregation scans and
+# the join aggregations compile too: the kOpGroupKeySubstr words of a
+# GROUP BY SUBSTRING program are skipped by the JIT.
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+--source suite/ndb_push_agg/t/testSubstrPushdown.test
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+       AS testSubstrPushdown_jit_fallback_delta;

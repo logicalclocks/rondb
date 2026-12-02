@@ -1,0 +1,1234 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== ss-1: SUBSTRING(col FROM 1 FOR 2) on a CHAR column ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) = '13';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+3	1500
+
+=== ss-2: the IN list of TPC-H Q22 ===
+== Query ==
+SELECT c_nat, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') GROUP BY c_nat;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c	s
+13	1	400
+19	1	500
+20	1	600
+21	2	1700
+3	3	1500
+7	2	800
+8	1	700
+
+=== ss-3: SUBSTR(col, pos, len) inside the value ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTR(c_phone, 4, 3) = '555';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	300
+
+=== ss-4: no length, with a comma and with FROM ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 8) >= '5';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+4	2400
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTR(c_phone FROM 2) = '3';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	1100
+
+=== ss-5: the other comparisons ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) <> '13' AND SUBSTRING(c_phone, 1, 2) < '30';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+9	5850
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) > '17' AND SUBSTRING(c_phone, 1, 2) <= '29';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+4	3200
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) >= '30' OR SUBSTRING(c_phone, 4, 3) < '111';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+11	9500
+
+=== ss-6: the constant on the left ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE '13' = SUBSTRING(c_phone, 1, 2);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+3	1500
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE '20' > SUBSTRING(c_phone, 1, 2);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+9	4850
+
+=== ss-7: BETWEEN and NOT BETWEEN ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) BETWEEN '17' AND '23';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+5	3500
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) NOT BETWEEN '17' AND '23';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+13	10050
+
+=== ss-8: NOT, and a column that can be NULL ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_name, 1, 2) = 'Al';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+4	1900
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_name, 1, 2) <> 'Al';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+13	11350
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE NOT (SUBSTRING(c_name, 1, 2) = 'Al');
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+13	11350
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_name, 1, 1) = 'A' OR SUBSTRING(c_uni, 1, 1) = 'z';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+9	7900
+
+=== ss-9: no regard to case, and trailing spaces under PAD SPACE ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) = 'AB';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+3	3900
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 3) = 'ab';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	2600
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) = '1 ';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	900
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_name, 3, 2) = ' b';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	800
+
+=== ss-10: the empty string ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 1, 1) = '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	1000
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 11, 2) = '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+6	6900
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_phone, 3) <> '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+14	9150
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_name, 10, 3) = '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+17	13250
+
+=== ss-11: utf8mb4_0900_ai_ci VARCHAR ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uni, 5, 2) = '13';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	400
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uni, 1, 1) = 'a';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+9	6300
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uni, 1, 2) = 'a';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	600
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uni, 1, 2) = 'a ';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	500
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uni FROM 1 FOR 3) = 'oaa' OR SUBSTRING(c_uni, 2) = 'ao-13';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	1000
+
+=== ss-12: utf8mb4_0900_ai_ci CHAR ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uchr, 1, 2) = 'aa';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	800
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uchr, 1, 2) = 'a';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	600
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uchr, 1, 2) = 'a ';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	300
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_uchr, 3) = 'o' OR SUBSTRING(c_uchr, 1, 6) = 'abcdef' OR SUBSTRING(c_uchr, 1, 3) = '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+3	2000
+
+=== ss-13: VARCHAR(300), on both sides of 255 bytes ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_long, 259, 2) = 'ab' OR SUBSTRING(c_long, 260) = 'c' OR SUBSTRING(c_long, 261, 4) = 'tail';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+3	1200
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_long, 1, 260) = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+4	2900
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_long, 2) = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	1400
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE SUBSTRING(c_long, 1, 10) < 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+17	13150
+
+=== ss-14: beside an equality on an indexed column ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat = 3 AND SUBSTRING(c_phone, 4) <> '';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	400
+
+=== ss-15: on the joined table of a JOIN ... ON ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_ord AS o JOIN ss_cust AS cu ON cu.c_id = o.o_cust WHERE SUBSTRING(cu.c_phone, 1, 2) = '13';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	q
+6	59
+
+=== ss-16: on the root of a join ===
+== Query ==
+SELECT cu.c_nat, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id WHERE SUBSTRING(cu.c_phone FROM 1 FOR 2) IN ('13', '31', '18') GROUP BY cu.c_nat;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c	q
+21	2	36
+3	6	59
+8	1	19
+
+=== ss-17: in the body of a CTE ===
+== Query ==
+WITH per_nat AS (SELECT c_nat AS k, COUNT(*) AS n, SUM(c_acct) AS a FROM ss_cust WHERE SUBSTRING(c_phone, 1, 2) IN ('13', '31', '17') GROUP BY c_nat) SELECT COUNT(*) AS g, SUM(n) AS sn, SUM(a) AS sa FROM per_nat;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+g	sn	sa
+3	7	4000
+
+=== ss-18: in a scalar subquery and in the query around it ===
+== Query ==
+SELECT c_nat, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM ss_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM ss_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) GROUP BY c_nat;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	numcust	totacctbal
+21	1	1500
+3	1	1100
+7	1	800
+8	1	700
+
+=== ss-19: TPC-H Q22 on one table: SELECT, WHERE, GROUP BY and ORDER BY ===
+== Query ==
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM ss_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM ss_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) GROUP BY cntrycode ORDER BY cntrycode;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cntrycode	numcust	totacctbal
+13	1	1100
+17	1	800
+18	1	700
+31	1	1500
+
+=== ss-20: GROUP BY the SUBSTRING itself, written another way than the output ===
+== Query ==
+SELECT SUBSTR(c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY SUBSTRING(c_phone FROM 1 FOR 2);
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	s
+	1	1000
+1	1	900
+10	1	-50
+13	3	1500
+17	2	800
+18	1	700
+22	1	1600
+23	1	400
+29	1	500
+30	1	600
+31	2	1700
+== Explain Query ==
+
+=== ss-21: an output without an alias ===
+== Query ==
+SELECT SUBSTRING(c_phone, 1, 2), COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY SUBSTRING(c_phone, 1, 2);
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SUBSTRING(c_phone, 1, 2)	c
+	1
+1	1
+10	1
+13	3
+17	2
+18	1
+22	1
+23	1
+29	1
+30	1
+31	2
+
+=== ss-22: a column and a SUBSTRING of another column as keys ===
+== Query ==
+SELECT c_nat, SUBSTRING(c_phone FROM 1 FOR 1) AS d, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY c_nat, d;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	d	c	s
+0		1	1000
+0	1	1	-50
+1	1	1	900
+12	2	1	1600
+13	2	1	400
+19	2	1	500
+20	3	1	600
+21	3	2	1700
+3	1	3	1500
+7	1	2	800
+8	1	1	700
+
+=== ss-23: a column and a SUBSTRING of the same column as keys ===
+== Query ==
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, c_phone, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc, c_phone;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c_phone	c
+		1
+1	1	1
+10	10-123-4567	1
+13	13	1
+13	13-000-9999	1
+13	13-555-1234	1
+17	17-000-1111	1
+17	17-888-9999	1
+18	18-666-7777	1
+22	22-999-0001	1
+23	23-111-2222	1
+29	29-333-4444	1
+30	30-444-5555	1
+31	31-222-3333	1
+31	31-555-0000	1
+
+=== ss-24: two SUBSTRINGs of one column as keys ===
+== Query ==
+SELECT SUBSTRING(c_phone, 4, 3) AS area, SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc, area;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+area	cc	c
+		1
+	1	1
+	13	1
+000	13	1
+000	17	1
+111	23	1
+123	10	1
+222	31	1
+333	29	1
+444	30	1
+555	13	1
+555	31	1
+666	18	1
+888	17	1
+999	22	1
+
+=== ss-25: ORDER BY the alias, descending, with LIMIT ===
+== Query ==
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_nat <> 5 GROUP BY cc ORDER BY cc DESC LIMIT 4;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c
+31	2
+30	1
+29	1
+23	1
+
+=== ss-26: ORDER BY an aggregate and then the alias; HAVING ===
+== Query ==
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat <> 5 GROUP BY cc HAVING COUNT(*) > 1 ORDER BY c DESC, cc;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	s
+13	3	1500
+17	2	800
+31	2	1700
+
+=== ss-27: a column that can be NULL: NULL is a group, and so is the empty string ===
+== Query ==
+SELECT SUBSTRING(c_name FROM 2 FOR 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <= 500 AND c_acct > 0 GROUP BY k;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c	s
+	1	400
+NULL	1	300
+li	2	600
+ob	1	200
+
+=== ss-28: past the value: one group, the empty string ===
+== Query ==
+SELECT SUBSTRING(c_phone, 12) AS k, COUNT(*) AS c FROM ss_cust GROUP BY k;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c
+	18
+
+=== ss-29: utf8mb4_0900_ai_ci VARCHAR: characters of two bytes; NO PAD, so 'a ' and 'a' are two groups ===
+== Query ==
+SELECT SUBSTRING(c_uni, 1, 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct IN (100, 500, 600, 700, 800, 900, 1000, 1200, 1400, 1500, 1600) GROUP BY k;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c	s
+	1	800
+a	1	600
+a 	1	500
+ab	3	3300
+u1	2	3100
+zz	1	1000
+åä	1	100
+öä	1	900
+
+=== ss-30: utf8mb4_0900_ai_ci CHAR, without its pad ===
+== Query ==
+SELECT SUBSTRING(c_uchr, 1, 2) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <> 1100 AND c_acct <> 1300 GROUP BY k ORDER BY k;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c	s
+	1	500
+a	1	600
+a 	1	300
+åä	2	800
+ab	4	3800
+c1	4	3050
+öä	1	900
+xy	1	200
+zz	1	1000
+
+=== ss-31: VARCHAR(300) to its end: a key that can exceed 255 bytes ===
+== Query ==
+SELECT SUBSTRING(c_long, 250) AS k, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_acct <> 1300 GROUP BY k;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c	s
+	9	7450
+xxxxxx	1	1100
+xxxxxxx	1	1200
+xxxxxxxxxab	1	200
+xxxxxxxxxxc	1	300
+xxxxxxxxxxx	1	100
+xxxxxxxxxxxtail	1	700
+xxxxxxxxxxxx	1	800
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy	1	400
+
+=== ss-32: rows read by primary key, an IN list ===
+== Query ==
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_id IN (1, 3, 11, 2, 15, 99) GROUP BY cc;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	s
+13	3	1500
+31	2	1700
+
+=== ss-33: rows read through an ordered index ===
+== Query ==
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(c_acct) AS s FROM ss_cust WHERE c_nat IN (3, 21, 7) GROUP BY cc ORDER BY cc;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	s
+13	3	1500
+17	2	800
+31	2	1700
+
+=== ss-34: no row passes the WHERE: no group ===
+== Query ==
+SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust WHERE c_acct > 100000 GROUP BY cc;
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+
+=== ss-35: GROUP BY the alias of a plain column ===
+== Query ==
+SELECT c_nat AS nation, COUNT(*) AS c FROM ss_cust GROUP BY nation ORDER BY nation;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nation	c
+0	2
+1	1
+3	3
+5	3
+7	2
+8	1
+12	1
+13	1
+19	1
+20	1
+21	2
+
+=== ss-36: in a join, of a column of the root table ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone FROM 1 FOR 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY cc;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	q
+13	6	59
+17	1	37
+18	1	19
+29	1	17
+31	2	36
+AB	1	29
+
+=== ss-37: in a join, of a column of the last table, ordered by the key ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_ord AS o JOIN ss_cust AS cu ON cu.c_id = o.o_cust GROUP BY cc ORDER BY cc;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	q
+13	6	59
+17	1	37
+18	1	19
+29	1	17
+31	2	36
+AB	1	29
+
+=== ss-38: LEFT JOIN, of a column of the table that keeps its rows ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone, 1, 1) AS d, COUNT(*) AS c, COUNT(o.o_id) AS n FROM ss_cust AS cu LEFT JOIN ss_ord AS o ON o.o_cust = cu.c_id WHERE cu.c_nat <> 5 GROUP BY d;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+d	c	n
+	1	0
+1	11	8
+2	3	1
+3	3	2
+
+=== ss-39: LEFT JOIN, of a column of the joined table: a row without a match is in the NULL group ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_ord AS o LEFT JOIN ss_cust AS cu ON cu.c_id = o.o_cust GROUP BY cc;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	q
+13	6	59
+17	1	37
+18	1	19
+29	1	17
+31	2	36
+AB	1	29
+NULL	1	41
+
+=== ss-40: the query of TPC-H Q22 over a join: SELECT, WHERE, GROUP BY and ORDER BY ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone FROM 1 FOR 2) AS cntrycode, COUNT(*) AS numord, SUM(o.o_qty) AS totqty FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id WHERE SUBSTRING(cu.c_phone FROM 1 FOR 2) IN ('13', '31', '18') GROUP BY cntrycode ORDER BY cntrycode;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cntrycode	numord	totqty
+13	6	59
+18	1	19
+31	2	36
+
+=== ss-41: in a join, beside a column of the other table as a key ===
+== Query ==
+SELECT o.o_cust, SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY o.o_cust, cc;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+o_cust	cc	c
+1	13	2
+11	13	1
+13	AB	1
+15	31	1
+18	17	1
+2	31	1
+3	13	3
+5	29	1
+7	18	1
+
+=== ss-42: in a join, a column of the root table and a SUBSTRING of it as keys ===
+== Query ==
+SELECT cu.c_phone, SUBSTRING(cu.c_phone, 1, 2) AS cc, SUM(o.o_qty) AS q FROM ss_cust AS cu JOIN ss_ord AS o ON o.o_cust = cu.c_id GROUP BY cu.c_phone, cc;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_phone	cc	q
+13	13	23
+13-000-9999	13	31
+13-555-1234	13	5
+17-000-1111	17	37
+18-666-7777	18	19
+29-333-4444	29	17
+31-222-3333	31	31
+31-555-0000	31	5
+AB-777	AB	29
+
+=== ss-43: tables listed with commas ===
+== Query ==
+SELECT SUBSTRING(cu.c_phone, 1, 2) AS cc, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ss_cust AS cu, ss_ord AS o WHERE o.o_cust = cu.c_id GROUP BY cc;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	q
+13	6	59
+17	1	37
+18	1	19
+29	1	17
+31	2	36
+AB	1	29
+
+=== ss-e1: SUBSTRING of something that is not a column ===
+Error handling: RPE
+ronsql_cli caught exception: The first argument of SUBSTRING must be a column name.
+Error handling: RPE
+ronsql_cli caught exception: The first argument of SUBSTRING must be a column name.
+
+=== ss-e2: a position that is 0, negative, or a column ===
+Error handling: RPE
+ronsql_cli caught exception: The position and the length of SUBSTRING must be integer constants of at least 1.
+Error handling: RPE
+ronsql_cli caught exception: The position and the length of SUBSTRING must be integer constants of at least 1.
+Error handling: RPE
+ronsql_cli caught exception: The position and the length of SUBSTRING must be integer constants of at least 1.
+
+=== ss-e3: length 0 ===
+Error handling: RPE
+ronsql_cli caught exception: The position and the length of SUBSTRING must be integer constants of at least 1.
+
+=== ss-e4: SUBSTRING of an INT column ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING is supported on CHAR and VARCHAR columns only.
+
+=== ss-e5: compared with a column, and with a number ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING can only be compared with a string constant.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING can only be compared with a string constant.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING can only be compared with a string constant.
+
+=== ss-e6: as the left side of LIKE ===
+Error handling: RPE
+ronsql_cli caught exception: LIKE requires a column name on the left side
+
+=== ss-e7: in a CASE condition ===
+Error handling: RPE
+ronsql_cli caught exception: CASE condition atom: left side must resolve to a column after simplification.
+
+=== ss-e8: in HAVING ===
+Error handling: RPE
+ronsql_cli caught exception: Unsupported expression type in HAVING clause.
+
+=== ss-e9: FOR without FROM ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM ss_cust WHERE SUBSTRING(c_phone FOR 2) = '13';
+!                                                           ^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+
+=== ss-e10: in the SELECT list of a query without an aggregate ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list is supported only as a GROUP BY key of a query with an aggregate function, such as COUNT(*).
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list is supported only as a GROUP BY key of a query with an aggregate function, such as COUNT(*).
+
+=== ss-e11: an output that is not a GROUP BY key ===
+Syntax error: SELECT expression SUBSTRING(`c_phone` FROM 1 FOR 2) is not in the GROUP BY clause.
+Add the same SUBSTRING, or the alias of this SELECT expression, to the GROUP BY clause.
+Error handling: RPE
+ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expression.
+Syntax error: SELECT expression SUBSTRING(`c_phone` FROM 1 FOR 2) is not in the GROUP BY clause.
+Add the same SUBSTRING, or the alias of this SELECT expression, to the GROUP BY clause.
+Error handling: RPE
+ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expression.
+Syntax error: SELECT expression SUBSTRING(`c_phone` FROM 1 FOR 2) is not in the GROUP BY clause.
+Add the same SUBSTRING, or the alias of this SELECT expression, to the GROUP BY clause.
+Error handling: RPE
+ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expression.
+Syntax error: SELECT expression refers to ungrouped column `c_phone` outside of aggregate function.
+You can either add this column to the GROUP BY clause, or use it within an aggregate function e.g. Sum(`c_phone`).
+Error handling: RPE
+ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expression.
+
+=== ss-e12: an alias that is also a column: GROUP BY takes the column ===
+Syntax error: SELECT expression SUBSTRING(`c_phone` FROM 1 FOR 2) is not in the GROUP BY clause.
+Add the same SUBSTRING, or the alias of this SELECT expression, to the GROUP BY clause.
+Error handling: RPE
+ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expression.
+
+=== ss-e13: in a join with a CTE, and of an INT column of a joined table ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list or in GROUP BY is not supported in a statement with a WITH clause.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING is supported on CHAR and VARCHAR columns only.
+
+=== ss-e14: in a CTE body, in a statement with a CTE, and in a subquery ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list or in GROUP BY is only supported in the outer query, not in a CTE body or subquery.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list or in GROUP BY is not supported in a statement with a WITH clause.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING in the SELECT list or in GROUP BY is only supported in the outer query, not in a CTE body or subquery.
+
+=== ss-e15: ORDER BY the SUBSTRING, and ORDER BY its column ===
+Error handling: RPE
+ronsql_cli caught exception: ORDER BY SUBSTRING(...) is not supported. Give the SUBSTRING in the SELECT list an alias and use the alias in ORDER BY.
+Syntax error: ORDER BY refers to column `c_phone` which is not in the GROUP BY clause.
+Error handling: RPE
+ronsql_cli caught exception: ORDER BY column not in GROUP BY clause.
+
+=== ss-e16: GROUP BY a SUBSTRING of an INT column, and from position 0 ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING is supported on CHAR and VARCHAR columns only.
+Error handling: RPE
+ronsql_cli caught exception: The position and the length of SUBSTRING must be integer constants of at least 1.
+
+=== ss-e17: as the argument of an aggregate ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT MAX(SUBSTRING(c_phone, 1, 2)) AS m FROM ss_cust;
+!            ^^^^^^^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_substring_jit_fallback_delta;
+ronsql_substring_jit_fallback_delta
+0

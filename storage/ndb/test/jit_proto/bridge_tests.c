@@ -75,6 +75,7 @@
 #define kOpAvg           31   /* ronsql_jit item 15 (RONDB-1107 AVG) */
 #define kOpOrderBy       32
 #define kOpLimit         33
+#define kOpGroupKeySubstr 35
 /* Phase 5C-2: the optimizer's DOUBLE-track rewrites. */
 #define kOpSumDouble     15
 #define kOpMaxDouble     17
@@ -4382,6 +4383,155 @@ static void test_branch_mem_truncated_reject(void) {
                   JIT_BRIDGE_MALFORMED, 1, EMB_BRANCH_MEM_OP_ARG);
 }
 
+/* ------------------------------------------------------------------ */
+/* RONDB-1167 — READ_ATTR_SUBSTR_TO_MEM (48 + 64) in a scan filter:    */
+/* SUBSTRING(column, pos [, len]) of the row's column to cheapMemory,  */
+/* compared by the BRANCH_MEM_OP_ARG_INLINE_TYPE right behind it.  The */
+/* two lower to one OP_BRANCH_MEM_OP_ARG that names the read's word.   */
+/* ------------------------------------------------------------------ */
+#define EMB_READ_ATTR_SUBSTR_TO_MEM 112
+
+/* word 0 of the read: attrId in bits 31..16, long-prefix flag in bit 6 */
+static uint32_t enc_emb_read_substr(uint32_t attr_id) {
+  return enc_emb_op_word(EMB_READ_ATTR_SUBSTR_TO_MEM,
+                         (attr_id & 0xFFFFu) << 16);
+}
+
+/* T75a: SUBSTRING(col 2, 1, 2) <> '13' refuses the row.
+ *   pc0-1  the read: column 2, pos 1, len 2
+ *   pc2-5  BRANCH_MEM_OP_ARG_INLINE_TYPE NE -> pc7, VARCHAR, 3 bytes
+ *   pc6    EXIT_OK
+ *   pc7    EXIT_REFUSE
+ * Expected lowering (4 ops, as T41):
+ *   op0 OP_BRANCH_MEM_OP_ARG   b = 0, the word of the read; c = op2
+ *   op1 OP_EXIT
+ *   op2 OP_FILTER_REJECT_EXIT
+ *   op3 OP_EXIT                (trailing accept) */
+static void test_scan_filter_substr_lower(void) {
+  const char *name = "T75a scan_filter_substr_lower";
+  uint32_t filter_prog[8] = {
+    enc_emb_read_substr(/*attr_id=*/2),
+    (1u << 16) | 2u,
+    enc_emb_op_word(EMB_BRANCH_MEM_OP_ARG_INLINE,
+                    (3u << 6) | (1u << 12) | (5u << 16)),   /* NE */
+    ((uint32_t)NDB_TYPE_VARCHAR << 16) | 3u,
+    (3u << 16) | 8u,        /* columnSizeBytes=3, csNumber=8 */
+    0x00333102u,            /* length byte 2, '1', '3' */
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, 0),
+  };
+  Program p;
+  if (!assert_scan_filter_accepted(name, filter_prog, 8, &p,
+                                   /*expected_n_ops=*/4)) return;
+  if (!expect_op_field(name, &p, 0, "kind", p.ops[0].kind,
+                       OP_BRANCH_MEM_OP_ARG)) return;
+  if (!expect_op_field(name, &p, 0, "b", p.ops[0].b, 0)) return;
+  if (!expect_op_field(name, &p, 0, "c", p.ops[0].c, 2)) return;
+  if (!expect_op_field(name, &p, 1, "kind", p.ops[1].kind, OP_EXIT)) return;
+  if (!expect_op_field(name, &p, 2, "kind", p.ops[2].kind,
+                       OP_FILTER_REJECT_EXIT)) return;
+  if (!expect_op_field(name, &p, 3, "kind", p.ops[3].kind, OP_EXIT)) return;
+  mark_pass(name);
+}
+
+/* T75b: two of them, an AND: each names its own read (words 0 and 6). */
+static void test_scan_filter_substr_two(void) {
+  const char *name = "T75b scan_filter_substr_two";
+  uint32_t filter_prog[14] = {
+    enc_emb_read_substr(/*attr_id=*/2),
+    (1u << 16) | 2u,
+    enc_emb_op_word(EMB_BRANCH_MEM_OP_ARG_INLINE,
+                    (3u << 6) | (1u << 12) | (11u << 16)),  /* -> pc13 */
+    ((uint32_t)NDB_TYPE_VARCHAR << 16) | 3u,
+    (3u << 16) | 8u,
+    0x00333102u,
+    enc_emb_read_substr(/*attr_id=*/3),
+    (4u << 16) | 0u,        /* pos 4, to the end */
+    enc_emb_op_word(EMB_BRANCH_MEM_OP_ARG_INLINE,
+                    (3u << 6) | (1u << 12) | (5u << 16)),   /* -> pc13 */
+    ((uint32_t)NDB_TYPE_VARCHAR << 16) | 3u,
+    (21u << 16) | 8u,
+    0x00333102u,
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, 0),
+  };
+  Program p;
+  if (!assert_scan_filter_accepted(name, filter_prog, 14, &p,
+                                   /*expected_n_ops=*/5)) return;
+  if (!expect_op_field(name, &p, 0, "kind", p.ops[0].kind,
+                       OP_BRANCH_MEM_OP_ARG)) return;
+  if (!expect_op_field(name, &p, 0, "b", p.ops[0].b, 0)) return;
+  if (!expect_op_field(name, &p, 0, "c", p.ops[0].c, 3)) return;
+  if (!expect_op_field(name, &p, 1, "kind", p.ops[1].kind,
+                       OP_BRANCH_MEM_OP_ARG)) return;
+  if (!expect_op_field(name, &p, 1, "b", p.ops[1].b, 6)) return;
+  if (!expect_op_field(name, &p, 1, "c", p.ops[1].c, 3)) return;
+  if (!expect_op_field(name, &p, 2, "kind", p.ops[2].kind, OP_EXIT)) return;
+  if (!expect_op_field(name, &p, 3, "kind", p.ops[3].kind,
+                       OP_FILTER_REJECT_EXIT)) return;
+  mark_pass(name);
+}
+
+/* T75c: a read that is not followed by its compare has no lowering. */
+static void test_scan_filter_substr_alone_reject(void) {
+  uint32_t filter_prog[4] = {
+    enc_emb_read_substr(/*attr_id=*/2),
+    (1u << 16) | 2u,
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, 0),
+  };
+  assert_scan_filter_rejected("T75c scan_filter_substr_alone_reject",
+                              filter_prog, 4,
+                              JIT_BRIDGE_UNSUPPORTED_OP,
+                              /*want_word=*/1,
+                              EMB_READ_ATTR_SUBSTR_TO_MEM);
+}
+
+/* T75d: a branch that lands on the compare skips the read in the
+ * interpreter; the one op of both cannot, so the filter stays on the
+ * interpreter.  pc0-1 BRANCH_ATTR_NE_NULL -> pc4, the compare. */
+static void test_scan_filter_substr_branch_into_reject(void) {
+  uint32_t filter_prog[10] = {
+    enc_emb_branch_attr_null(EMB_BRANCH_ATTR_NE_NULL, /*offset=*/4),
+    enc_emb_attr_id(1),
+    enc_emb_read_substr(/*attr_id=*/2),
+    (1u << 16) | 2u,
+    enc_emb_op_word(EMB_BRANCH_MEM_OP_ARG_INLINE,
+                    (3u << 6) | (1u << 12) | (5u << 16)),   /* -> pc9 */
+    ((uint32_t)NDB_TYPE_VARCHAR << 16) | 3u,
+    (3u << 16) | 8u,
+    0x00333102u,
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, 0),
+  };
+  assert_scan_filter_rejected("T75d scan_filter_substr_branch_into_reject",
+                              filter_prog, 10,
+                              JIT_BRIDGE_UNSUPPORTED_OP,
+                              /*want_word=*/5,
+                              EMB_BRANCH_MEM_OP_ARG_INLINE);
+}
+
+/* T75e: the interpreter has the instruction in a scan filter only: in
+ * the program of a CASE condition of an aggregation it fails the row,
+ * so the bridge does not lower it there. */
+static void test_substr_in_aggregation_reject(void) {
+  uint32_t prog[9] = {
+    enc_op(kOpEmbeddedInterp, /*emb_len=*/8),
+    enc_emb_read_substr(/*attr_id=*/2),
+    (1u << 16) | 2u,
+    enc_emb_op_word(EMB_BRANCH_MEM_OP_ARG_INLINE,
+                    (3u << 6) | (1u << 12) | (5u << 16)),
+    ((uint32_t)NDB_TYPE_VARCHAR << 16) | 3u,
+    (3u << 16) | 8u,
+    0x00333102u,
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
+  };
+  assert_rejected("T75e substr_in_aggregation_reject", prog, 9,
+                  JIT_BRIDGE_UNSUPPORTED_OP, 1,
+                  EMB_READ_ATTR_SUBSTR_TO_MEM);
+}
+
 
 /* ------------------------------------------------------------------ */
 /* ronsql_jit slice 2 item 6 — LOAD_DOUBLE_CONST (45) + F64 compares  */
@@ -5242,6 +5392,40 @@ static void test_cte_order_limit_metadata(void) {
                          OP_OVERFLOW_EXIT)) return;
     mark_pass(name);
   }
+}
+
+/* kOpGroupKeySubstr (the SUBSTRING a GROUP BY key is of its column) is
+ * declarative: the interpreter applies it when it builds the group key,
+ * before the compiled program runs.  The words must lower to nothing,
+ * after the instructions, where NdbAggregator writes them, and before
+ * them: the program with them gives the ops of the program without. */
+static void test_group_key_substr_metadata(void) {
+  const char *name = "group_key_substr_metadata";
+  const uint32_t with_words[] = {
+    enc_op(kOpGroupKeySubstr, (0u << 25) | (1u << 16) | 3u),  /* pos 3 */
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+    enc_op(kOpGroupKeySubstr, (0u << 25) | (0u << 16) | 1u),  /* pos 1 */
+    enc_op(kOpGroupKeySubstr, (1u << 25) | (0u << 16) | 2u),  /* len 2 */
+  };
+  const uint32_t without_words[] = {
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+  };
+  Program p;
+  Program q;
+  if (!expect_accepted_ex(name, without_words, 2, 1, &q, 4)) return;
+  if (!expect_accepted_ex(name, with_words, 5, 1, &p, 4)) return;
+  for (unsigned i = 0; i < p.n_ops; i++) {
+    if (p.ops[i].kind != q.ops[i].kind || p.ops[i].a != q.ops[i].a ||
+        p.ops[i].b != q.ops[i].b || p.ops[i].c != q.ops[i].c ||
+        p.ops[i].d != q.ops[i].d || p.ops[i].imm != q.ops[i].imm) {
+      mark_fail(name, "op %u differs from the program without the words",
+                i);
+      return;
+    }
+  }
+  mark_pass(name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -6335,6 +6519,11 @@ int main(void) {
   test_branch_mem_like_reject();
   test_scan_filter_branch_mem_reject();
   test_branch_mem_truncated_reject();
+  test_scan_filter_substr_lower();
+  test_scan_filter_substr_two();
+  test_scan_filter_substr_alone_reject();
+  test_scan_filter_substr_branch_into_reject();
+  test_substr_in_aggregation_reject();
   test_f64_compare_col_vs_literal();
   test_f64_compare_int_vs_literal();
   test_read_mem_u32_accept();
@@ -6371,6 +6560,7 @@ int main(void) {
   test_u64_arith_operand_reject();
   test_f64_vs_u64_import();
   test_cte_order_limit_metadata();
+  test_group_key_substr_metadata();
   test_avg_bigint_single();
   test_avg_two_with_sum();
   test_avg_no_visible_count_rejects();

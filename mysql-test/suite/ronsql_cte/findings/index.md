@@ -75,7 +75,7 @@ Confirmed against the existing committed tests
 | Composite index-scan root on leading-eq + DATE range (was index-8) | `WITH os AS (SELECT o_orderdate AS d, COUNT(*) AS n FROM orders WHERE o_orderstatus = 'O' AND o_orderdate > '1995-06-01' GROUP BY o_orderdate) SELECT MIN(d) AS mnd, MAX(d) AS mxd, SUM(n) AS sn, COUNT(*) AS g FROM os;` | NEXT-PHASE-disabled (D9) | I.9 — composite idx_o_status_date index-scan root with a DATE range on the 2nd col; "Failed to create CTE body index-scan root" | body_index.inc (NEXT-PHASE comment) |
 | Nullable MIN/MAX via index — EXPLAIN plan gap | `WITH mx AS (SELECT MAX(o_clerk) AS m FROM orders) SELECT m FROM mx;` | NEXT-PHASE-disabled | I.10 nullable extension — want INDEX_SCAN via idx_o_clerk, got TABLE_SCAN; VALUES already correct (index-14 keeps value-compare ENABLED + asserts the TABLE_SCAN fallback) | body_index.inc (NEXT-PHASE comment) + index-14 |
 | Scalar MIN/MAX-via-index + WHERE composition | `WITH mx AS (SELECT MAX(p_size) AS m FROM part WHERE p_size < 40) SELECT m FROM mx;` | NEXT-PHASE-disabled | I.10 detects a single-op body whose only output is a direct-column MIN/MAX; a WHERE bound may force the residual-filter path and drop maxRows=1 — uncertain | body_index.inc (NEXT-PHASE comment) |
-| BETWEEN as an index bound in a CTE body | `WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q FROM lineitem WHERE l_partkey BETWEEN 40 AND 60 GROUP BY l_partkey) SELECT k, q FROM lp;` | NEXT-PHASE-disabled | I.9 / W3 — uncertain whether BETWEEN lowers to the same low+high NdbQueryIndexBound that `col >= x AND col <= y` produces (matrix marks BETWEEN UNCERTAIN) | body_index.inc (NEXT-PHASE comment) |
+| BETWEEN as an index bound in a CTE body | `WITH lp AS (SELECT l_partkey AS k, SUM(l_quantity) AS q FROM lineitem WHERE l_partkey BETWEEN 40 AND 60 GROUP BY l_partkey) SELECT MIN(k) AS mnk, MAX(k) AS mxk, SUM(q) AS sq, COUNT(*) AS g FROM lp;` | ENABLED (RONDB-1167) | The grammar rewrites `a BETWEEN b AND c` to `a >= b AND a <= c` at parse time (`RonSQLPreparer::Context::between()`), so the planner gets the two conditions of index-2 and builds the same low and high bound. Value-compare plus a fatal grep for `Body root: INDEX_SCAN using idx_l_partkey` | body_index.inc index-18 |
 | MIN/MAX over a DATE column in a CTE (was index-9) | `WITH os AS (SELECT o_orderdate AS d, SUM(o_shippriority) AS t FROM orders WHERE o_orderstatus = 'F' AND o_orderdate >= '1995-03-01' AND o_shippriority < 3 GROUP BY o_orderdate) SELECT MIN(d) AS mnd, MAX(d) AS mxd, SUM(t) AS st, COUNT(*) AS g FROM os;` | NEXT-PHASE-disabled (D17) | ERROR "Failed writing aggregation program. Please report a bug." — DATE aggregate output not yet supported | body_index.inc (NEXT-PHASE comment) |
 | Scalar COUNT(*) over EMPTY input (index-17) | `WITH x AS (SELECT c_mktsegment AS s, COUNT(*) AS n FROM customer IGNORE INDEX (idx_c_nationkey) WHERE c_nationkey = 4 AND c_mktsegment = 'BUILDING' GROUP BY c_mktsegment) SELECT MIN(s) AS mns, MAX(s) AS mxs, SUM(n) AS sn, COUNT(*) AS g FROM x;` | ENABLED (D16 FIXED) | `NdbAggregator::PrepareResults` now applies the RONDB-831 COUNT-null→0 fixup in the scalar (no-GROUP-BY) path; COUNT reads 0, MIN/MAX/SUM stay NULL | body_index.inc index-17 |
 
@@ -85,8 +85,11 @@ Confirmed against the existing committed tests
   index-1, -2, -3, -6, -7, -10, -11, -12, -13, -14, -15, -16, -17 (D16 FIXED).
   **Disabled probes: 4** (index-4, -5, -8 — D9 index-scan-root; index-9 — D17
   MIN/MAX over DATE; all NEXT-PHASE). Plus 1 rejection-assert (index-P1) and
-  3 other NEXT-PHASE probes (nullable MIN/MAX EXPLAIN gap, MIN/MAX+WHERE,
-  BETWEEN).
+  2 other NEXT-PHASE probes (nullable MIN/MAX EXPLAIN gap, MIN/MAX+WHERE).
+- **index-18 (BETWEEN as an index bound)** was the third NEXT-PHASE probe
+  and is enabled since RONDB-1167. Its EXPLAIN grep is fatal, unlike the
+  `|| true` greps of the other cases: the plan is what the probe asks
+  about, and a table scan returns the same rows.
 - **QUERY_FILE used for all single-quoted-literal cases**: index-6 (CHAR
   `p_brand`), index-7/9 (composite, CHAR `o_orderstatus` + DATE), index-17
   (CHAR `c_mktsegment`). (The DATE/composite-DATE cases index-4/5/8 are now
