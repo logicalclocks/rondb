@@ -231,6 +231,14 @@ int NdbScanOperation::addInterpretedCode() {
     m_flags &= ~Uint8(OF_NO_DISK);
   }
 
+  /* SUBSTRING compares need data nodes that know the instruction */
+  if (code->uses_substr() &&
+      !ndbd_support_substr_pushdown(
+          theNdbCon->getNdb()->getMinDbNodeVersion())) {
+    setErrorCodeAbort(4576);
+    return -1;
+  }
+
   /* Main program size depends on whether there's subroutines */
   mainProgramWords = code->m_first_sub_instruction_pos
                          ? code->m_first_sub_instruction_pos
@@ -268,6 +276,14 @@ int NdbScanOperation::addAggregationCode() {
     return -1;
   }
   const NdbAggregator* code = m_aggregation_code;
+  /* NdbAggregator::GroupBySubstr: an older data node fails each row of
+   * a program with kOpGroupKeySubstr words. */
+  if (code->uses_group_key_substr() &&
+      !ndbd_support_substr_pushdown(
+          theNdbCon->getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(4576);
+    return -1;
+  }
   int res = insertATTRINFOData_NdbRecord((const char*)code->buffer(),
                                           code->instructions_length() << 2);
   theAggregationSize = code->instructions_length();

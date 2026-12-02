@@ -182,6 +182,39 @@ binary_value_bytes(const Attr* attr,
   }
 }
 
+/*
+ * The position in GROUP BY of a key, or -1 when it is not a GROUP BY key:
+ * the column col_idx itself when substr_pos is 0, else
+ * SUBSTRING(col_idx, substr_pos [, substr_len]) (RONDB-1167).  A column
+ * and a SUBSTRING of it are different keys, and so are two different
+ * SUBSTRINGs of one column, so a key is found by all three values.
+ */
+static int
+find_groupby_key(const struct SelectStatement* query, Uint32 col_idx,
+                 Uint32 substr_pos, Uint32 substr_len)
+{
+  int i = 0;
+  for (const struct GroupbyColumns* g = query->groupby_columns; g != NULL;
+       g = g->next, i++)
+  {
+    if (g->col_idx == col_idx && g->substr_pos == substr_pos &&
+        g->substr_len == substr_len)
+      return i;
+  }
+  return -1;
+}
+
+// Prints SUBSTRING(`col` FROM pos [FOR len]) for a message.
+static void
+print_substring_key(std::basic_ostream<char>& out, const LexCString& column,
+                    Uint32 substr_pos, Uint32 substr_len)
+{
+  out << "SUBSTRING(" << quoted_identifier(column) << " FROM " << substr_pos;
+  if (substr_len != 0)
+    out << " FOR " << substr_len;
+  out << ")";
+}
+
 ResultPrinter::ResultPrinter(ArenaMalloc* amalloc,
                              struct SelectStatement* query,
                              DynamicArray<LexCString>* column_names,
@@ -197,7 +230,6 @@ ResultPrinter::ResultPrinter(ArenaMalloc* amalloc,
   m_program(amalloc),
   m_groupby_cols(amalloc),
   m_outputs(amalloc),
-  m_col_idx_groupby_map(amalloc),
   m_orderby_specs(amalloc),
   m_has_orderby(query->orderby_columns != NULL ||
                 query->having_expression != NULL)
@@ -239,7 +271,6 @@ ResultPrinter::ResultPrinter(ArenaMalloc* amalloc,
   m_program(amalloc),
   m_groupby_cols(amalloc),
   m_outputs(amalloc),
-  m_col_idx_groupby_map(amalloc),
   m_orderby_specs(amalloc),
   m_has_orderby(false)
 {
@@ -269,39 +300,38 @@ ResultPrinter::validate_orderby_columns()
 
       if (out->type == Outputs::Type::COLUMN)
       {
-        // Column alias — resolve to GROUP BY index like a regular column
+        // Column alias — resolve to GROUP BY index like a regular column.
+        // The alias of a SUBSTRING output is the GROUP BY key that is that
+        // SUBSTRING: it sorts as the key's VARCHAR, in the collation of
+        // the column.
         Uint32 col_idx = out->column.col_idx;
-        bool found = false;
-        for (Uint32 i = 0; i < m_groupby_cols.size(); i++)
+        const int key = find_groupby_key(m_query, col_idx,
+                                         out->column.substr_pos,
+                                         out->column.substr_len);
+        if (key < 0)
         {
-          if (m_groupby_cols[i] == col_idx)
-          {
-            while (m_col_idx_groupby_map.size() < col_idx + 1)
-              m_col_idx_groupby_map.push(0);
-            m_col_idx_groupby_map[col_idx] = i;
-            CHARSET_INFO* charset = NULL;
-            if (m_column_metadata != NULL &&
-                m_column_metadata[col_idx].has_metadata)
-              charset = m_column_metadata[col_idx].charset;
-            OrderbySpec spec;
-            spec.kind = OrderbySpec::Kind::GROUPBY_COL;
-            spec.groupby_idx = i;
-            spec.ascending = ob->ascending;
-            spec.charset = charset;
-            spec.decimal_scale = double_sort_scale(col_idx);
-            m_orderby_specs.push(spec);
-            found = true;
-            break;
-          }
-        }
-        if (!found)
-        {
-          err << "Syntax error: ORDER BY alias refers to column "
-              << quoted_identifier(column_names[out->column.col_idx])
-              << " which is not in the GROUP BY clause." << endl;
+          err << "Syntax error: ORDER BY alias refers to ";
+          if (out->column.substr_pos != 0)
+            print_substring_key(err, column_names[col_idx],
+                                out->column.substr_pos,
+                                out->column.substr_len);
+          else
+            err << "column " << quoted_identifier(column_names[col_idx]);
+          err << " which is not in the GROUP BY clause." << endl;
           throw RonSQLPermanentError(
               "ORDER BY column not in GROUP BY clause.");
         }
+        CHARSET_INFO* charset = NULL;
+        if (m_column_metadata != NULL &&
+            m_column_metadata[col_idx].has_metadata)
+          charset = m_column_metadata[col_idx].charset;
+        OrderbySpec spec;
+        spec.kind = OrderbySpec::Kind::GROUPBY_COL;
+        spec.groupby_idx = (Uint32)key;
+        spec.ascending = ob->ascending;
+        spec.charset = charset;
+        spec.decimal_scale = double_sort_scale(col_idx);
+        m_orderby_specs.push(spec);
       }
       else if (out->type == Outputs::Type::AVG)
       {
@@ -345,32 +375,11 @@ ResultPrinter::validate_orderby_columns()
     }
     else
     {
-      // TABLE_COLUMN — existing logic
+      // TABLE_COLUMN: the column itself must be a GROUP BY key.  A GROUP
+      // BY SUBSTRING of the column is another key.
       Uint32 col_idx = ob->col_idx;
-      bool found = false;
-      for (Uint32 i = 0; i < m_groupby_cols.size(); i++)
-      {
-        if (m_groupby_cols[i] == col_idx)
-        {
-          while (m_col_idx_groupby_map.size() < col_idx + 1)
-            m_col_idx_groupby_map.push(0);
-          m_col_idx_groupby_map[col_idx] = i;
-          CHARSET_INFO* charset = NULL;
-          if (m_column_metadata != NULL &&
-              m_column_metadata[col_idx].has_metadata)
-            charset = m_column_metadata[col_idx].charset;
-          OrderbySpec spec;
-          spec.kind = OrderbySpec::Kind::GROUPBY_COL;
-          spec.groupby_idx = i;
-          spec.ascending = ob->ascending;
-          spec.charset = charset;
-          spec.decimal_scale = double_sort_scale(col_idx);
-          m_orderby_specs.push(spec);
-          found = true;
-          break;
-        }
-      }
-      if (!found)
+      const int key = find_groupby_key(m_query, col_idx, 0, 0);
+      if (key < 0)
       {
         assert(m_column_names->size() > col_idx);
         err << "Syntax error: ORDER BY refers to column "
@@ -378,6 +387,17 @@ ResultPrinter::validate_orderby_columns()
             << " which is not in the GROUP BY clause." << endl;
         throw RonSQLPermanentError("ORDER BY column not in GROUP BY clause.");
       }
+      CHARSET_INFO* charset = NULL;
+      if (m_column_metadata != NULL &&
+          m_column_metadata[col_idx].has_metadata)
+        charset = m_column_metadata[col_idx].charset;
+      OrderbySpec spec;
+      spec.kind = OrderbySpec::Kind::GROUPBY_COL;
+      spec.groupby_idx = (Uint32)key;
+      spec.ascending = ob->ascending;
+      spec.charset = charset;
+      spec.decimal_scale = double_sort_scale(col_idx);
+      m_orderby_specs.push(spec);
     }
     ob = ob->next;
   }
@@ -399,7 +419,6 @@ ResultPrinter::compile()
   }
   // Populate and validate m_outputs, an array of the SELECT expressions.
   // Calculate number_of_aggregates.
-  // Populate m_col_idx_groupby_map.
   Uint32 number_of_aggregates = 0;
   {
     struct Outputs* o = m_query->outputs;
@@ -409,32 +428,33 @@ ResultPrinter::compile()
       switch (o->type)
       {
       case Outputs::Type::COLUMN:
-        for (Uint32 i = 0; ; i++)
         {
-          // Validate that the column appears in the GROUP BY clause
+          // Validate that the column, or the SUBSTRING of it that the
+          // output is, appears in the GROUP BY clause
           Uint32 col_idx = o->column.col_idx;
-          if (i >= m_groupby_cols.size())
-          {
-            assert(m_column_names->size() > col_idx);
-            err << "Syntax error: SELECT expression refers to ungrouped column "
-                << quoted_identifier(column_names[col_idx])
-                << " outside of aggregate function." << endl
-                << "You can either add this column to the GROUP BY clause, "
-                << "or use it within an aggregate function e.g. Sum("
-                << quoted_identifier(column_names[col_idx])
-                << ")." << endl;
-            throw RonSQLPermanentError("Ungrouped column in non-aggregated SELECT expression.");
-            // todo Test for aggregates without groups and groups without aggregates.
-          }
-          if (m_groupby_cols[i] == col_idx)
-          {
-            while (m_col_idx_groupby_map.size() < col_idx + 1)
-            {
-              m_col_idx_groupby_map.push(0);
-            }
-            m_col_idx_groupby_map[col_idx] = i;
+          if (find_groupby_key(m_query, col_idx, o->column.substr_pos,
+                               o->column.substr_len) >= 0)
             break;
+          assert(m_column_names->size() > col_idx);
+          if (o->column.substr_pos != 0)
+          {
+            err << "Syntax error: SELECT expression ";
+            print_substring_key(err, column_names[col_idx],
+                                o->column.substr_pos, o->column.substr_len);
+            err << " is not in the GROUP BY clause." << endl
+                << "Add the same SUBSTRING, or the alias of this SELECT "
+                << "expression, to the GROUP BY clause." << endl;
+            throw RonSQLPermanentError("Ungrouped column in non-aggregated SELECT expression.");
           }
+          err << "Syntax error: SELECT expression refers to ungrouped column "
+              << quoted_identifier(column_names[col_idx])
+              << " outside of aggregate function." << endl
+              << "You can either add this column to the GROUP BY clause, "
+              << "or use it within an aggregate function e.g. Sum("
+              << quoted_identifier(column_names[col_idx])
+              << ")." << endl;
+          throw RonSQLPermanentError("Ungrouped column in non-aggregated SELECT expression.");
+          // todo Test for aggregates without groups and groups without aggregates.
         }
         break;
       case Outputs::Type::AGGREGATE:
@@ -570,7 +590,13 @@ ResultPrinter::compile()
                            "precision.");
         Cmd cmd;
         cmd.type = Cmd::Type::PRINT_GROUP_BY_COLUMN;
-        cmd.print_group_by_column.reg_g = m_col_idx_groupby_map[o->column.col_idx];
+        // compile() has checked above that the output is a GROUP BY key
+        const int groupby_key = find_groupby_key(
+            m_query, o->column.col_idx, o->column.substr_pos,
+            o->column.substr_len);
+        ronsql_require_bug(groupby_key >= 0,
+                           "A GROUP BY output is not a GROUP BY key.");
+        cmd.print_group_by_column.reg_g = (Uint32)groupby_key;
         cmd.print_group_by_column.charset = charset;
         cmd.print_group_by_column.precision = precision;
         cmd.print_group_by_column.scale = scale;
@@ -4186,8 +4212,16 @@ ResultPrinter::explain(std::basic_ostream<char>* out_stream)
       OrderbySpec& spec = m_orderby_specs[i];
       if (spec.kind == OrderbySpec::Kind::GROUPBY_COL)
       {
-        Uint32 col_idx = m_groupby_cols[spec.groupby_idx];
-        out << quoted_identifier(column_names[col_idx]);
+        const struct GroupbyColumns* key = m_query->groupby_columns;
+        for (Uint32 k = 0; k < spec.groupby_idx && key != NULL; k++)
+          key = key->next;
+        ronsql_require_bug(key != NULL,
+                           "A sort key is not a GROUP BY key.");
+        if (key->substr_pos != 0)
+          print_substring_key(out, column_names[key->col_idx],
+                              key->substr_pos, key->substr_len);
+        else
+          out << quoted_identifier(column_names[key->col_idx]);
       }
       else
       {

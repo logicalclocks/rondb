@@ -109,6 +109,7 @@
 #define BR_kOpOrderBy       32
 #define BR_kOpLimit         33
 #define BR_kOpDropZeroCount 34
+#define BR_kOpGroupKeySubstr 35
 
 /* From storage/ndb/include/ndb_constants.h. */
 #define BR_NDB_TYPE_TINYINT          1
@@ -229,6 +230,13 @@
 #define BR_EMB_READ_LINKED_TO_MEM   39
 #define BR_EMB_BRANCH_LINKED_EQ_NULL 41
 #define BR_EMB_BRANCH_LINKED_NE_NULL 42
+/* RONDB-1167: READ_ATTR_SUBSTR_TO_MEM (READ_ATTR_TO_MEM, 48, with the
+ * overflow bit: 48 + 64) writes SUBSTRING(column, pos [, len]) of the
+ * row's column to cheapMemory[0], for the BRANCH_MEM_OP_ARG_INLINE_TYPE
+ * right behind it.  Two words: opcode | long-prefix flag | attrId << 16,
+ * then pos << 16 | len.  Lowered with its compare into one
+ * OP_BRANCH_MEM_OP_ARG, in a scan filter only. */
+#define BR_EMB_READ_ATTR_SUBSTR_TO_MEM 112
 
 /* Cap on embedded-block length. Larger blocks reject and the program
  * falls back to the interpreter. The cap bounds two stack arrays:
@@ -317,6 +325,7 @@ const char *ndb_jit_bridge_agg_op_name(uint32_t op) {
     case BR_kOpOrderBy:        return "kOpOrderBy";
     case BR_kOpLimit:          return "kOpLimit";
     case BR_kOpDropZeroCount:  return "kOpDropZeroCount";
+    case BR_kOpGroupKeySubstr: return "kOpGroupKeySubstr";
     default:                   return "kOp?";
   }
 }
@@ -346,6 +355,8 @@ const char *ndb_jit_bridge_emb_op_name(uint32_t op) {
     case BR_EMB_BRANCH_ATTR_OP_PARAM:  return "BRANCH_ATTR_OP_PARAM";
     case BR_EMB_BRANCH_ATTR_OP_ATTR:   return "BRANCH_ATTR_OP_ATTR";
     case BR_EMB_READ_LINKED_TO_MEM:    return "READ_LINKED_TO_MEM";
+    case BR_EMB_READ_ATTR_SUBSTR_TO_MEM:
+      return "READ_ATTR_SUBSTR_TO_MEM";
     case BR_EMB_BRANCH_LINKED_EQ_NULL: return "BRANCH_LINKED_EQ_NULL";
     case BR_EMB_BRANCH_LINKED_NE_NULL: return "BRANCH_LINKED_NE_NULL";
     case BR_EMB_READ_LINKED_COL_TO_REG:return "READ_LINKED_COLUMN_TO_REG";
@@ -549,6 +560,9 @@ static inline int embedded_filters_enabled(void) {
 /*   READ_LINKED_TO_MEM   → OP_LOAD_LINKED_TO_MEM (reject if          */
 /*                          !allow_linked_ops — scan-filter path)     */
 /*   BRANCH_LINKED_*_NULL → OP_BRANCH_LINKED_*_NULL (likewise)        */
+/*   READ_ATTR_SUBSTR_TO_MEM → no Op: the BRANCH_MEM_OP_ARG_INLINE_TYPE*/
+/*                          behind it emits one OP_BRANCH_MEM_OP_ARG   */
+/*                          for both (scan-filter path only)          */
 /*   LOAD_CONST16         → stage row-disposition skip_offset          */
 /*   WRITE_INTERP_OUTPUT  → no Op for skip_offset 0, OP_JUMP otherwise*/
 /*   EXIT_OK              → no Op (fall through to outer program)     */
@@ -918,6 +932,10 @@ static int emb_null_path_reg_safe(const uint32_t *emb_prog, uint32_t emb_len,
         case BR_EMB_READ_LINKED_TO_MEM:
           pc += 1;
           break;
+        /* RONDB-1167: two words, no register read or written */
+        case BR_EMB_READ_ATTR_SUBSTR_TO_MEM:
+          pc += 2;
+          break;
         case BR_EMB_BRANCH_LINKED_EQ_NULL:
         case BR_EMB_BRANCH_LINKED_NE_NULL:
           if ((inst >> 31) != 0) return 0;
@@ -1143,6 +1161,15 @@ static JitBridgeReason translate_embedded_block(
   uint8_t  read_attr_dst = 0;
   uint16_t read_attr_op_idx = 0;
 
+  /* RONDB-1167: READ_ATTR_SUBSTR_TO_MEM + BRANCH_MEM_OP_ARG_INLINE_TYPE
+   * fusion state.  The read emits no op: the compare right behind it
+   * emits the one OP_BRANCH_MEM_OP_ARG of both, which names the read's
+   * word, and the helper does the read and then the compare.  Any other
+   * instruction clears it (captured into prev_* at the top of each
+   * iteration). */
+  uint8_t  substr_read_pending = 0;
+  uint32_t substr_read_pc = 0;
+
   /* ronsql_jit slice 2 item 6: per-embedded-reg F64 tracking.
    * emb_reg_f64[r] — the reg holds double BITS (LOAD_DOUBLE_CONST,
    * or a READ_ATTR retroactively converted to the F64 load).
@@ -1213,6 +1240,9 @@ static JitBridgeReason translate_embedded_block(
     uint8_t  prev_read_attr_dst     = read_attr_dst;
     uint16_t prev_read_attr_op_idx  = read_attr_op_idx;
     read_attr_pending = 0;
+    const uint8_t  prev_substr_read_pending = substr_read_pending;
+    const uint32_t prev_substr_read_pc      = substr_read_pc;
+    substr_read_pending = 0;
     const uint8_t prev_lc16_reg = last_lc16_reg;
     last_lc16_reg = 0xFF;
     int branch_folded = 0;
@@ -2297,8 +2327,23 @@ static JitBridgeReason translate_embedded_block(
          * target, and the instruction's word count (38 = 4 header
          * words + literal, 40 = 3 + literal). Linked-gated: the
          * compared value comes from READ_LINKED_TO_MEM, which only
-         * the join-agg path wires up. */
-        if (!allow_attr_op_arg || !allow_linked_ops) {
+         * the join-agg path wires up.
+         *
+         * RONDB-1167: or from the READ_ATTR_SUBSTR_TO_MEM right before
+         * a 40, in a scan filter.  The two are one op: op->b names the
+         * read's word, and the helper does the read and then this
+         * compare.  A branch that lands on the compare would skip the
+         * read in the interpreter and compare what an earlier
+         * instruction staged; the one op cannot do that, so such a
+         * program stays on the interpreter.  Every branch goes forward,
+         * so all branches to this instruction are recorded by now. */
+        const int fused_substr =
+            prev_substr_read_pending &&
+            emb_op == BR_EMB_BRANCH_MEM_OP_ARG_INLINE;
+        if (!allow_attr_op_arg || (!allow_linked_ops && !fused_substr) ||
+            (fused_substr &&
+             ((emb_branch_in_bits[emb_pc >> 5] >> (emb_pc & 31u)) & 1u)
+                 != 0)) {
           if (out_err) {
             out_err->reason         = JIT_BRIDGE_UNSUPPORTED_OP;
             out_err->offending_word = outer_word_pos + 1 + emb_pc;
@@ -2364,8 +2409,12 @@ static JitBridgeReason translate_embedded_block(
           return JIT_BRIDGE_MALFORMED;
         }
         pending_target_emb_pc[out_op_idx] = (uint16_t)target_emb_pc;
+        /* The read is at a lower pc than its compare, so its offset
+         * passed the 0xFFFF check above too. */
         if (!emit_op(out_prog, OP_BRANCH_MEM_OP_ARG, /*a=*/0,
-                     /*b=*/(uint16_t)(attr_op_arg_base + emb_pc),
+                     /*b=*/(uint16_t)(attr_op_arg_base +
+                                      (fused_substr ? prev_substr_read_pc
+                                                    : emb_pc)),
                      /*c=*/0, /*imm=*/0)) {
           if (out_err) {
             out_err->reason         = JIT_BRIDGE_PROG_TOO_LARGE;
@@ -2375,6 +2424,57 @@ static JitBridgeReason translate_embedded_block(
           return JIT_BRIDGE_PROG_TOO_LARGE;
         }
         emb_pc += inst_words;
+        break;
+      }
+
+      case BR_EMB_READ_ATTR_SUBSTR_TO_MEM: {
+        /* RONDB-1167: SUBSTRING(column, pos [, len]) of the row's column
+         * to cheapMemory[0].  The interpreter has this instruction in a
+         * scan filter only: not in the program of a CASE condition of an
+         * aggregation and not in a CTE filter, which fail it with
+         * ZNO_INSTRUCTION_ERROR, so it is lowered for a scan filter only
+         * (!allow_linked_ops).  It reads the row (allow_attr_op_arg).
+         *
+         * It emits no op.  It must be followed at once by the
+         * BRANCH_MEM_OP_ARG_INLINE_TYPE that compares what it staged, as
+         * NdbInterpretedCode::branch_col_substr_* writes the two: that
+         * case emits one OP_BRANCH_MEM_OP_ARG for both.  A branch to this
+         * word lands on that op.  The column, the position and the
+         * length are checked by the helper for each row, as the
+         * interpreter checks them: a wrong one fails the scan with the
+         * interpreter's error. */
+        if (allow_linked_ops || !allow_attr_op_arg) {
+          if (out_err) {
+            out_err->reason         = JIT_BRIDGE_UNSUPPORTED_OP;
+            out_err->offending_word = outer_word_pos + 1 + emb_pc;
+            out_err->offending_op   = emb_op;
+          }
+          return JIT_BRIDGE_UNSUPPORTED_OP;
+        }
+        if (emb_pc + 2 >= emb_len) {
+          if (out_err) {
+            out_err->reason         = JIT_BRIDGE_MALFORMED;
+            out_err->offending_word = outer_word_pos + 1 + emb_pc;
+            out_err->offending_op   = emb_op;
+          }
+          return JIT_BRIDGE_MALFORMED;
+        }
+        {
+          const uint32_t next = emb_prog[emb_pc + 2];
+          const uint8_t next_op =
+              (uint8_t)((next & 0x3Fu) | (((next >> 15) & 0x1u) << 6));
+          if (next_op != BR_EMB_BRANCH_MEM_OP_ARG_INLINE) {
+            if (out_err) {
+              out_err->reason         = JIT_BRIDGE_UNSUPPORTED_OP;
+              out_err->offending_word = outer_word_pos + 1 + emb_pc;
+              out_err->offending_op   = emb_op;
+            }
+            return JIT_BRIDGE_UNSUPPORTED_OP;
+          }
+        }
+        substr_read_pending = 1;
+        substr_read_pc = emb_pc;
+        emb_pc += 2;
         break;
       }
 
@@ -4425,6 +4525,14 @@ JitBridgeReason ndb_jit_bridge_translate_ex(const uint32_t *ndb_prog,
          * Sorting, truncation and the empty-group drop run after
          * aggregation and redistribution; these words have no per-row
          * work, just like in the interpreter. */
+        pos += 1;
+        break;
+
+      case BR_kOpGroupKeySubstr:
+        /* Declarative: the SUBSTRING a GROUP BY key is of its column.
+         * The interpreter applies it when it builds the group key of a
+         * row, before it runs the compiled program, so the word has no
+         * per-row work here either. */
         pos += 1;
         break;
 

@@ -866,12 +866,32 @@ WITH segs AS (
 SELECT segs.k, SUM(segs.n) AS sn
 FROM nation AS n JOIN segs ON segs.k = n.n_nationkey GROUP BY segs.k|
 
-# filter-between (probe→REJECTED): BETWEEN is a reserved keyword in RonSQL with
-# no grammar rule, so it cleanly rejects with a syntax error.  Rejection-assert.
+# filter-between (probe→SUPPORTED): BETWEEN in a CTE-body WHERE.  The grammar
+# rewrites `a BETWEEN b AND c` to `a >= b AND a <= c` at parse time
+# (RonSQLPreparer::Context::between(), RONDB-1167), so apply_filter's existing
+# T_AND/T_GE/T_LE handle it.  Until then BETWEEN was a reserved keyword with
+# no grammar rule, and this case asserted the syntax error.  75 orders are in
+# the range (o_totalprice is n*13.37, n 374 to 448), one per customer.
 --echo
---echo === filter-between (probe): BETWEEN in CTE-body WHERE is rejected ===
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH sums AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey) SELECT sums.k, SUM(sums.t) FROM customer AS c JOIN sums ON sums.k = c.c_custkey GROUP BY sums.k;' 2>&1
+--echo === filter-between (probe): BETWEEN (o_totalprice BETWEEN 5000 AND 6000) in CTE-body WHERE ===
+let $QUERY=
+WITH sums AS (
+  SELECT o_custkey AS k, SUM(o_shippriority) AS t
+  FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey)
+SELECT sums.k, SUM(sums.t)
+FROM customer AS c
+JOIN sums ON sums.k = c.c_custkey
+GROUP BY sums.k;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH sums AS (
+  SELECT o_custkey AS k, SUM(o_shippriority) AS t
+  FROM orders WHERE o_totalprice BETWEEN 5000 AND 6000 GROUP BY o_custkey)
+SELECT sums.k, SUM(sums.t)
+FROM customer AS c
+JOIN sums ON sums.k = c.c_custkey
+GROUP BY sums.k|
 
 # filter-in (probe→SUPPORTED): IN-list in a CTE-body WHERE.  The grammar
 # expands `col IN (a,b,c)` to `col = a OR col = b OR col = c` at parse time

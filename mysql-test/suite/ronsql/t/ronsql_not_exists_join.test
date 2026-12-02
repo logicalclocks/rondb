@@ -1,0 +1,139 @@
+# RONDB-1167: NOT EXISTS as an anti-join, pushed with the aggregation: what
+# TPC-H Q22 needs when more customers have orders than a key list holds.
+#
+# NOT EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k [AND conditions
+# on inner]) was run as a key list: the keys of the subquery were read
+# first, at most 1000 of them.  When the inner table has an ordered index
+# on the correlation column(s), the main statement aggregates and reads one
+# table, and the subquery only filters the inner table, the inner table is
+# now the last joined table of the statement, as an anti-join
+# (RonSQLPreparer::not_exists_as_anti_join): an index scan that is the
+# aggregation leaf and gives the aggregation the rows of the outer table
+# without a match.  EXPLAIN reports it.  Anything else keeps the key list.
+#
+# ne_cust has 2500 customers and 2000 of them have orders, twice what the
+# key list holds: before, every statement below failed with
+# "IN-subquery returned more than 1000 values".
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   ne-1  TPC-H Q22 as it is written, on the tables of this test
+#   ne-2  GROUP BY a column of the outer table; EXPLAIN reports the
+#         anti-join
+#   ne-3  no GROUP BY
+#   ne-4  a condition on the inner table in the subquery: a customer whose
+#         orders all fail it has no match
+#   ne-5  a WHERE on the outer table beside the NOT EXISTS
+#   ne-6  HAVING, ORDER BY and LIMIT of the main statement
+#   ne-7  a subquery condition that no order passes: every customer
+#   ne-8  the key list still runs a subquery without an index on its
+#         correlation column (fewer than 1000 keys)
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+SET SESSION cte_max_recursion_depth = 10000;
+CREATE TABLE ne_cust (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_nat INT NOT NULL,
+  c_phone CHAR(15) CHARACTER SET latin1 NOT NULL,
+  c_acct INT NOT NULL
+) ENGINE=NDB;
+INSERT INTO ne_cust
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2500)
+  SELECT n, n % 25, CONCAT(10 + n % 25, '-555-', n), (n * 37) % 1000 FROM s;
+# A customer whose id is no multiple of 5 has one, two or three orders.
+CREATE TABLE ne_ord (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_cust INT NOT NULL,
+  o_qty INT NOT NULL,
+  o_part INT NOT NULL,
+  KEY o_cust_idx (o_cust)
+) ENGINE=NDB;
+INSERT INTO ne_ord
+  SELECT c_id * 4 + k.k, c_id, (c_id + k.k * 7) % 50, c_id % 30
+  FROM ne_cust JOIN (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) AS k
+  WHERE c_id % 5 <> 0 AND k.k <= c_id % 3;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === ne-1: TPC-H Q22 as it is written ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT cntrycode, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM (SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, c_acct FROM ne_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM ne_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id)) AS custsale GROUP BY cntrycode ORDER BY cntrycode;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-2: GROUP BY a column of the outer table ===
+let $explain_greps=
+runs as an anti-join: an index scan of;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-3: no GROUP BY ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s, MIN(c_id) AS lo, MAX(c_id) AS hi FROM ne_cust WHERE NOT EXISTS (SELECT 1 FROM ne_ord WHERE o_cust = c_id);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-4: a condition on the inner table in the subquery ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-5: a WHERE on the outer table beside the NOT EXISTS ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE c_acct >= 500 AND c_nat <> 7 AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty < 10) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-6: HAVING, ORDER BY and LIMIT of the main statement ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id) GROUP BY c_nat HAVING COUNT(*) > 15 ORDER BY s DESC, c_nat LIMIT 5;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ne-7: a subquery condition that no order passes ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty > 1000);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# o_part has no index, so this subquery is a key list: its 30 values.
+--echo
+--echo === ne-8: the key list, for a correlation column without an index ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ne.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE c_id < 100 AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_part = c_id);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE ne_ord;
+DROP TABLE ne_cust;
+--enable_warnings
+--enable_query_log

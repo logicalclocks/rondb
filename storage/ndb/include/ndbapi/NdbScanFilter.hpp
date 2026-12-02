@@ -162,6 +162,26 @@ class NdbScanFilter {
   int cmp(BinaryCondition cond, int ColId, const void *val, Uint32 len = 0);
 
   /**
+   * Compare SUBSTRING(<b>ColId</b>, <b>pos</b>, <b>len</b>) with the
+   * string <b>val</b> (RONDB-1167).
+   *
+   * ColId is a CHAR, VARCHAR or LONGVARCHAR column.  pos is the position
+   * of the first character, from 1, and len the number of characters; a
+   * len of 0 takes all up to the end of the value.  val points to the
+   * valLen bytes of the string in the character set of the column,
+   * without initial length bytes.  The substring is the one MySQL
+   * returns, and it compares as a VARCHAR in the collation of the
+   * column.  A NULL column compares as a NULL value does in cmp().
+   * Only the comparison conditions EQ,NE,LT,LE,GT,GE are supported.
+   * See NdbInterpretedCode::branch_col_substr_eq() for the data node
+   * version it needs.
+   *
+   *  @return  0 if successful, -1 otherwise
+   */
+  int cmp_substr(BinaryCondition cond, int ColId, Uint32 pos, Uint32 len,
+                 const void *val, Uint32 valLen);
+
+  /**
    * Compare column <b>ColId1</b> with <b>ColId2</b>
    *
    * Compare two column which has to be of the exact same data type,

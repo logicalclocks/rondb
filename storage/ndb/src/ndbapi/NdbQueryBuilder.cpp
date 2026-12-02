@@ -78,6 +78,7 @@ static const bool doPrintQueryTree = false;
 static const int Err_MemoryAlloc = 4000;
 static const int Err_UnknownColumn = 4004;
 static const int Err_FinaliseNotCalled = 4519;
+static const int Err_FunctionNotImplemented = 4003;
 
 /**
  * Dummy table used as placeholder for CTE subtree container nodes.
@@ -1404,6 +1405,13 @@ int NdbQueryBuilder::defineCte(Uint32 cteId,
   if (!aggProgram.finalized()) {
     ::setErrorCode(&m_impl, Err_FinaliseNotCalled);
     return Err_FinaliseNotCalled;
+  }
+  /* NdbAggregator::GroupBySubstr: the GROUP BY keys of a CTE are its
+   * columns, typed from the columns they group by, and a SUBSTRING key
+   * has another type than its column. */
+  if (aggProgram.uses_group_key_substr()) {
+    ::setErrorCode(&m_impl, Err_FunctionNotImplemented);
+    return Err_FunctionNotImplemented;
   }
 
   // Deep-copy aggregation program

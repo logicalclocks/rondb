@@ -87,8 +87,32 @@ sqlExec(MYSQL *conn, const char *query)
 static void
 dropTestTable(MYSQL *conn)
 {
+  (void)sqlExec(conn, "DROP TABLE IF EXISTS interp_read_partial");
   (void)sqlExec(conn, "DROP TABLE IF EXISTS interp_typed_regs_iwidth");
   (void)sqlExec(conn, "DROP TABLE IF EXISTS interp_typed_regs");
+}
+
+/* One row for read_partial (testPartialReads): a VARCHAR in memory, one
+ * that is NULL, a dynamic one, a CHAR of several words and a VARCHAR
+ * with two length bytes. */
+static int
+createPartialReadTable(MYSQL *conn)
+{
+  if (sqlExec(conn,
+      "CREATE TABLE interp_read_partial ("
+      "  pk INT NOT NULL,"
+      "  v VARCHAR(40) CHARACTER SET latin1 NOT NULL,"
+      "  vn VARCHAR(40) CHARACTER SET latin1 NULL,"
+      "  dv VARCHAR(40) CHARACTER SET latin1 COLUMN_FORMAT DYNAMIC NULL,"
+      "  f CHAR(12) CHARACTER SET latin1 NOT NULL,"
+      "  lv VARCHAR(300) CHARACTER SET latin1 NOT NULL,"
+      "  PRIMARY KEY USING HASH (pk)"
+      ") ENGINE=NDB") != 0) return -1;
+
+  return sqlExec(conn,
+      "INSERT INTO interp_read_partial VALUES"
+      " (1, 'abcdefghijklmnop', NULL, 'ABCDEFGH', 'fixedcolumn!',"
+      "     REPEAT('xy', 100))");
 }
 
 static int
@@ -253,7 +277,8 @@ createTestTable(MYSQL *conn)
       "     '2030-01-01 00:00:00', '06:30:00', 1901, 123.45, 120.00)"
       ) != 0) return -1;
 
-  return createBoundaryTable(conn);
+  if (createBoundaryTable(conn) != 0) return -1;
+  return createPartialReadTable(conn);
 }
 
 static const NdbDictionary::Table *
@@ -4247,6 +4272,110 @@ testErrorHandlerMatrix(Ndb *ndb, const NdbDictionary::Table *tab)
   return rc;
 }
 
+/* read_partial of `size` bytes from byte `pos` of the stored value of a
+ * column of interp_read_partial, to memory offset 8.  The stored value of
+ * a VARCHAR starts with its length bytes.  The row passes the filter when
+ * the instruction gives the nExpected bytes of `expected`, or, with
+ * `expected` NULL, when it gives NULL: a NULL column, and also a
+ * position at or past the end of the value. */
+static int
+expectPartialRead(const char *name, Ndb *ndb,
+                  const NdbDictionary::Table *tab, const char *column,
+                  Uint16 pos, Uint16 size, const unsigned char *expected,
+                  Uint32 nExpected)
+{
+  const Uint32 REJECT = 0;
+  const Uint32 ACCEPT = 1;
+  const Uint32 MEM_OFFSET = 8;
+  static const int expectedPks[] = { 1 };
+  Uint32 buf[512];
+  NdbInterpretedCode code(tab, buf, 512);
+  const Uint32 attr = attrId(tab, column);
+  bool ok = attr != 0xFFFFFFFF &&
+            code.load_const_u16(0, MEM_OFFSET) == 0 &&
+            code.load_const_u16(1, pos) == 0 &&
+            code.load_const_u16(2, size) == 0 &&
+            code.read_partial(attr, 0, 1, 2, 3) == 0;
+  if (ok && expected == NULL) {
+    ok = code.branch_ne_null(3, REJECT) == 0;
+  } else if (ok) {
+    /* The number of bytes read, then each of them; the value is behind
+     * the 4 bytes of its header in memory. */
+    ok = code.branch_eq_null(3, REJECT) == 0 &&
+         code.load_const_u16(4, (Uint16)nExpected) == 0 &&
+         code.branch_ne(3, 4, REJECT) == 0;
+    for (Uint32 i = 0; ok && i < nExpected; i++) {
+      ok = code.read_uint8_to_reg_const(5, MEM_OFFSET + 4 + i) == 0 &&
+           code.load_const_u16(6, expected[i]) == 0 &&
+           code.branch_ne(5, 6, REJECT) == 0;
+    }
+  }
+  ok = ok &&
+       code.branch_label(ACCEPT) == 0 &&
+       code.def_label(REJECT) == 0 &&
+       code.interpret_exit_nok() == 0 &&
+       code.def_label(ACCEPT) == 0 &&
+       code.interpret_exit_ok() == 0 &&
+       code.finalise() == 0;
+  if (!ok) {
+    printf("%s ... FAILED (build)\n", name);
+    return -1;
+  }
+  return expectPks(name, ndb, tab, &code, expectedPks, 1);
+}
+
+/* READ_PARTIAL_ATTR_TO_MEM from a position above 0.  For a VARCHAR in
+ * memory (static or dynamic) the instruction returned the first bytes of
+ * the value whatever the position was (Dbtup::varsize_reader copied from
+ * the start of the value); a CHAR was read from the position. */
+static int
+testPartialReads(Ndb *ndb, const NdbDictionary::Table *)
+{
+  const NdbDictionary::Table *tab =
+      getNamedTable(ndb, "interp_read_partial");
+  if (tab == NULL) {
+    printf("Test 27: partial reads ... FAILED (no table)\n");
+    return -1;
+  }
+  int rc = 0;
+  /* 'abcdefghijklmnop': one length byte, 16, then the 16 characters */
+  static const unsigned char vLength[] = { 16 };
+  static const unsigned char vStart[] = { 16, 'a', 'b', 'c' };
+  static const unsigned char vInside[] = { 'c', 'd', 'e', 'f' };
+  static const unsigned char vEnd[] = { 'o', 'p' };
+  if (expectPartialRead("Test 27a: VARCHAR, its length byte", ndb, tab, "v",
+                        0, 1, vLength, 1) != 0) rc = -1;
+  if (expectPartialRead("Test 27b: VARCHAR, from position 0", ndb, tab, "v",
+                        0, 4, vStart, 4) != 0) rc = -1;
+  if (expectPartialRead("Test 27c: VARCHAR, from position 3", ndb, tab, "v",
+                        3, 4, vInside, 4) != 0) rc = -1;
+  if (expectPartialRead("Test 27d: VARCHAR, cut at the end of the value",
+                        ndb, tab, "v", 15, 10, vEnd, 2) != 0) rc = -1;
+  if (expectPartialRead("Test 27e: VARCHAR, a position past the value",
+                        ndb, tab, "v", 17, 4, NULL, 0) != 0) rc = -1;
+  if (expectPartialRead("Test 27f: VARCHAR that is NULL", ndb, tab, "vn",
+                        0, 4, NULL, 0) != 0) rc = -1;
+  /* 'ABCDEFGH' behind its length byte */
+  static const unsigned char dvInside[] = { 'E', 'F', 'G' };
+  if (expectPartialRead("Test 27g: dynamic VARCHAR, from position 5", ndb,
+                        tab, "dv", 5, 3, dvInside, 3) != 0) rc = -1;
+  /* 'fixedcolumn!', no length byte */
+  static const unsigned char fInside[] = { 'c', 'o', 'l', 'u', 'm', 'n' };
+  if (expectPartialRead("Test 27h: CHAR, from position 5", ndb, tab, "f",
+                        5, 6, fInside, 6) != 0) rc = -1;
+  /* 'xy' 100 times behind two length bytes, 200 = 0xC8, 0 */
+  static const unsigned char lvLength[] = { 0xC8, 0 };
+  static const unsigned char lvInside[] = { 'x', 'y', 'x', 'y' };
+  static const unsigned char lvEnd[] = { 'y', 'x', 'y' };
+  if (expectPartialRead("Test 27i: long VARCHAR, its length bytes", ndb,
+                        tab, "lv", 0, 2, lvLength, 2) != 0) rc = -1;
+  if (expectPartialRead("Test 27j: long VARCHAR, from position 2", ndb, tab,
+                        "lv", 2, 4, lvInside, 4) != 0) rc = -1;
+  if (expectPartialRead("Test 27k: long VARCHAR, cut at the end", ndb, tab,
+                        "lv", 199, 8, lvEnd, 3) != 0) rc = -1;
+  return rc;
+}
+
 struct TestEntry {
   int number;
   int (*fn)(Ndb *, const NdbDictionary::Table *);
@@ -4278,7 +4407,8 @@ static const TestEntry g_tests[] = {
   { 23, testDateTimeAndDecimalTriage },
   { 24, testMemoryOpcodeExpansion },
   { 25, testSearchSortStringLibraryOpcodes },
-  { 26, testErrorHandlerMatrix }
+  { 26, testErrorHandlerMatrix },
+  { 27, testPartialReads }
 };
 
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);

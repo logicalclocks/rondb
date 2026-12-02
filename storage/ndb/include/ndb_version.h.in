@@ -1427,6 +1427,41 @@ ndbd_support_agg_wide_type(Uint32 x) {
 }
 
 /*
+ * SUBSTRING pushdown (RONDB-1167): the READ_ATTR_SUBSTR_TO_MEM instruction
+ * of interpreted programs, which a scan filter uses to compare
+ * SUBSTRING(col, pos, len) with a constant, and the kOpGroupKeySubstr
+ * words of an aggregation program, which make such a substring a GROUP BY
+ * key.  An older data node fails the instruction with error 871 and the
+ * aggregation words with error 1868 on the first row, so the API refuses
+ * to send either (error 4576).
+ */
+#define NDBD_SUBSTR_PUSHDOWN_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_substr_pushdown(Uint32 x) {
+  return x >= NDBD_SUBSTR_PUSHDOWN_MIN_VERSION;
+}
+
+/*
+ * Existence join as the leaf of a pushed aggregation (RONDB-1167): an
+ * index scan with MatchNullOnly as the aggregation leaf, which gives the
+ * aggregation the parent rows that have no match and none of the rows it
+ * scans (NOT EXISTS).  DBSPJ asks for it with the existence flag of the
+ * OuterJoinAgg word of SCAN_FRAGREQ (ScanFragReq::makeOuterJoinAggWord).
+ * An older data node would aggregate the matching rows too, as for an
+ * outer join, and take the flag for part of the range count, so the API
+ * refuses to send such a query (error 4577).
+ */
+#define NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_existence_join_agg(Uint32 x) {
+  return x >= NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION;
+}
+
+/*
  * Configurable fragsPerWorker for pushed-aggregation (JoinAgg) queries.
  * The API may bundle 2/4/8 root fragments per SPJ worker by encoding
  * log2(fragsPerWorker) in bits 16-17 of SCAN_TABREQ::storedProcId (see

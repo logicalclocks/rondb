@@ -143,7 +143,9 @@ GBHashEntryCmp::operator()(const GBHashEntry &n1,
 }
 
 NdbAggregator::NdbAggregator(const NdbDictionary::Table* table) :
-  table_impl_(nullptr), n_gb_cols_(0), n_agg_results_(0),
+  table_impl_(nullptr),
+  uses_group_key_substr_(false), gb_substr_words_added_(false),
+  n_gb_cols_(0), n_agg_results_(0),
   agg_results_(nullptr), result_pos_(0), gb_cmp_(nullptr),
   gb_float_keys_(false),
   finalized_(false), finished_(false),
@@ -168,6 +170,8 @@ NdbAggregator::NdbAggregator(const NdbDictionary::Table* table) :
     memset(agg_ops_, kOpUnknown, MAX_AGGREGATION_OP_SIZE * 4);
     vec_result_final_.clear();
     memset(gb_columns_, 0, sizeof(gb_columns_));
+    memset(gb_substr_pos_, 0, sizeof(gb_substr_pos_));
+    memset(gb_substr_len_, 0, sizeof(gb_substr_len_));
     memset(reg_columns_, 0, sizeof(reg_columns_));
     memset(agg_columns_, 0, sizeof(agg_columns_));
     memset(agg_arm_bytes_, 0, sizeof(agg_arm_bytes_));
@@ -240,17 +244,16 @@ void NdbAggregator::initForResults(const Uint32 *programBuffer,
     }
   }
 
-  // Partial groups merge under the GROUP BY columns' comparison, as for
-  // an aggregator built by Finalize.
-  if (n_gb_cols_ > 0 && n_gb_cols_ <= MAX_AGG_N_GROUPBY_COLS) {
-    setupGroupByCompare();
-  }
-
   // Record the aggregate function of each slot, which the merge of the
-  // partial results and the COUNT NULL->0 fixup use.  Instructions start
-  // at PROGRAM_HEADER_SIZE + n_gb_cols_.  Step over the operand words of
-  // each instruction: a constant's data word can look like any
-  // aggregate opcode (E-1).
+  // partial results and the COUNT NULL->0 fixup use, and the SUBSTRING a
+  // GROUP BY key is of its column (kOpGroupKeySubstr), which the
+  // comparison of the keys and FetchGroupbyColumn() use.  Instructions
+  // start at PROGRAM_HEADER_SIZE + n_gb_cols_.  Step over the operand
+  // words of each instruction: a constant's data word can look like any
+  // opcode (E-1).
+  memset(gb_substr_pos_, 0, sizeof(gb_substr_pos_));
+  memset(gb_substr_len_, 0, sizeof(gb_substr_len_));
+  uses_group_key_substr_ = false;
   Uint32 pos = PROGRAM_HEADER_SIZE + n_gb_cols_;
   while (pos < programLen) {
     const Uint32 word = programBuffer[pos];
@@ -260,8 +263,25 @@ void NdbAggregator::initForResults(const Uint32 *programBuffer,
       if (agg_id < MAX_AGG_N_RESULTS) {
         agg_ops_[agg_id] = (InterpreterOp)op;
       }
+    } else if (op == kOpGroupKeySubstr) {
+      const Uint32 gb_index = aggGroupKeySubstrIndex(word);
+      if (gb_index < n_gb_cols_ && gb_index < MAX_AGG_N_GROUPBY_COLS) {
+        const Uint16 part_value = Uint16(aggGroupKeySubstrValue(word));
+        if (aggGroupKeySubstrPart(word) == AGG_GB_SUBSTR_PART_POS) {
+          gb_substr_pos_[gb_index] = part_value;
+          uses_group_key_substr_ = true;
+        } else {
+          gb_substr_len_[gb_index] = part_value;
+        }
+      }
     }
     pos += aggInstructionWords(word);
+  }
+
+  // Partial groups merge under the GROUP BY keys' comparison, as for an
+  // aggregator built by Finalize.
+  if (n_gb_cols_ > 0 && n_gb_cols_ <= MAX_AGG_N_GROUPBY_COLS) {
+    setupGroupByCompare();
   }
 
   finalized_ = true;
@@ -591,7 +611,11 @@ void NdbAggregator::setupGroupByCompare() {
       gb_cmp_ctx_.col_meta[i].cs = nullptr;
       continue;
     }
-    const Uint32 type_id = (Uint32)col->getType();
+    /* A key that is a SUBSTRING of its column (GroupBySubstr) is a
+     * VARCHAR or LONGVARCHAR in the column's collation. */
+    Uint32 type_id = 0;
+    Uint32 declared = 0;
+    groupByKeyType(i, &type_id, &declared);
     gb_cmp_ctx_.col_meta[i].typeId = type_id;
     gb_cmp_ctx_.col_meta[i].cs = col->getCharset();
     if (type_id == NDB_TYPE_FLOAT || type_id == NDB_TYPE_DOUBLE) {
@@ -1658,11 +1682,103 @@ static Uint32 typicalValueBytes(Uint32 type, Uint32 declared) {
   return declared < typical ? declared : typical;
 }
 
-void NdbAggregator::addGroupByKeyBytes(const NdbDictionary::Column* col) {
-  const Uint32 declared = static_cast<Uint32>(col->getSizeInBytes());
-  const Uint32 typical = typicalValueBytes(col->getType(), declared);
+void NdbAggregator::addGroupByKeyBytes(Uint32 type, Uint32 declared) {
+  const Uint32 typical = typicalValueBytes(type, declared);
   gb_key_bytes_ += sizeof(AttributeHeader) + ((declared + 3) & ~3U);
   gb_key_bytes_typical_ += sizeof(AttributeHeader) + ((typical + 3) & ~3U);
+}
+
+void NdbAggregator::groupByKeyType(Uint32 i, Uint32* type,
+                                   Uint32* declared) const {
+  const NdbDictionary::Column* col = gb_columns_[i];
+  *type = static_cast<Uint32>(col->getType());
+  *declared = static_cast<Uint32>(col->getSizeInBytes());
+  if (gb_substr_pos_[i] != 0) {
+    /* The rule the data node uses for the key (publishGBTypes).  A
+     * column that cannot have a SUBSTRING came with a program given to
+     * initForResults, and keeps its own type. */
+    NdbSqlUtil::SubstrType key_type;
+    if (NdbSqlUtil::substr_result_type(*type, *declared, col->getCharset(),
+                                       gb_substr_len_[i], &key_type)) {
+      *type = key_type.typeId;
+      *declared = key_type.lb + key_type.maxPayload;
+    }
+  }
+}
+
+bool NdbAggregator::groupBySubstrColumn(const NdbDictionary::Column* col,
+                                        Uint32 col_id, Uint32 pos,
+                                        Uint32 len) {
+  if (pos == 0 || pos > 0xFFFF || len > 0xFFFF) {
+    SetError(kErrSubstrRange);
+    return false;
+  }
+  NdbSqlUtil::SubstrType key_type;
+  if (!NdbSqlUtil::substr_result_type(
+          static_cast<Uint32>(col->getType()),
+          static_cast<Uint32>(col->getSizeInBytes()), col->getCharset(),
+          len, &key_type)) {
+    SetError(kErrSubstrColumn);
+    return false;
+  }
+  if (!HasGroupByRoom()) return false;
+  /* The GROUP BY word names the column.  Finalize() adds the
+   * kOpGroupKeySubstr words: the GROUP BY words of all columns come
+   * first in the program. */
+  buffer_[curr_prog_pos_++] =
+      (col_id << 16) | (col->getType() & AGG_GB_COL_TYPE_MASK);
+
+  gb_col_ids_[n_gb_cols_] = col_id;
+  gb_columns_[n_gb_cols_] = col;
+  gb_substr_pos_[n_gb_cols_] = static_cast<Uint16>(pos);
+  gb_substr_len_[n_gb_cols_] = static_cast<Uint16>(len);
+  uses_group_key_substr_ = true;
+  n_gb_cols_++;
+  addGroupByKeyBytes(key_type.typeId, key_type.lb + key_type.maxPayload);
+
+  if (col->getStorageType() == NDB_STORAGETYPE_DISK) {
+    disk_columns_ = true;
+  }
+  return true;
+}
+
+bool NdbAggregator::GroupBySubstr(const char* name, Uint32 pos, Uint32 len) {
+  if (name == nullptr) {
+    SetError(kErrInvalidColumnName);
+    return false;
+  }
+  const NdbDictionary::Column* col = table_impl_->getColumn(name);
+  if (col == nullptr) {
+    SetError(kErrInvalidColumnName);
+    return false;
+  }
+  return groupBySubstrColumn(col, static_cast<Uint32>(col->getAttrId()), pos,
+                             len);
+}
+
+bool NdbAggregator::GroupBySubstr(Int32 col_id, Uint32 pos, Uint32 len) {
+  if (col_id & AGG_LINKED_COL_FLAG) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  const NdbDictionary::Column* col = table_impl_->getColumn(col_id);
+  if (col == nullptr) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  return groupBySubstrColumn(col, static_cast<Uint32>(col->getAttrId()), pos,
+                             len);
+}
+
+bool NdbAggregator::GroupByLinkedSubstr(Uint32 position,
+                                        const NdbDictionary::Column *parentCol,
+                                        Uint32 pos, Uint32 len) {
+  if (parentCol == nullptr || position >= AGG_LINKED_COL_FLAG) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  return groupBySubstrColumn(parentCol, position | AGG_LINKED_COL_FLAG, pos,
+                             len);
 }
 
 bool NdbAggregator::GroupBy(const char* name) {
@@ -1686,7 +1802,8 @@ bool NdbAggregator::GroupBy(const char* name) {
   buffer_[curr_prog_pos_++] =
       (col_id << 16) | (col->getType() & AGG_GB_COL_TYPE_MASK);
 
-  addGroupByKeyBytes(col);
+  addGroupByKeyBytes(col->getType(),
+                     static_cast<Uint32>(col->getSizeInBytes()));
 
   gb_col_ids_[n_gb_cols_] = col_id;
   gb_columns_[n_gb_cols_] = col;
@@ -1723,7 +1840,8 @@ bool NdbAggregator::GroupBy(Int32 col_id) {
   if (!HasGroupByRoom()) return false;
   buffer_[curr_prog_pos_++] = raw_col_id << 16;
 
-  addGroupByKeyBytes(col);
+  addGroupByKeyBytes(col->getType(),
+                     static_cast<Uint32>(col->getSizeInBytes()));
   if (col->getStorageType() == NDB_STORAGETYPE_DISK) {
     disk_columns_ = true;
   }
@@ -1752,7 +1870,8 @@ bool NdbAggregator::GroupByLinked(Uint32 position,
   buffer_[curr_prog_pos_++] =
       (col_id << 16) | (parentCol->getType() & AGG_GB_COL_TYPE_MASK);
 
-  addGroupByKeyBytes(parentCol);
+  addGroupByKeyBytes(parentCol->getType(),
+                     static_cast<Uint32>(parentCol->getSizeInBytes()));
   if (parentCol->getStorageType() == NDB_STORAGETYPE_DISK) {
     disk_columns_ = true;
   }
@@ -1859,6 +1978,24 @@ bool NdbAggregator::Finalize() {
   if (finalized_) {
     SetError(kErrAlreadyFinalized);
     return false;
+  }
+  if (uses_group_key_substr_ && !gb_substr_words_added_) {
+    /* GroupBySubstr: tell the data node which keys are a SUBSTRING of
+     * their column.  The words are declarative, so they may follow the
+     * instructions; once only, should Finalize() fail and run again. */
+    for (Uint32 i = 0; i < n_gb_cols_; i++) {
+      if (gb_substr_pos_[i] == 0) {
+        continue;
+      }
+      if (!HasRoom(2)) return false;
+      buffer_[curr_prog_pos_++] = aggGroupKeySubstrWord(
+          AGG_GB_SUBSTR_PART_POS, i, gb_substr_pos_[i]);
+      if (gb_substr_len_[i] != 0) {
+        buffer_[curr_prog_pos_++] = aggGroupKeySubstrWord(
+            AGG_GB_SUBSTR_PART_LEN, i, gb_substr_len_[i]);
+      }
+    }
+    gb_substr_words_added_ = true;
   }
   instructions_length_ = curr_prog_pos_;
   if (instructions_length_ >= MAX_AGG_PROGRAM_WORD_SIZE) {
@@ -2079,7 +2216,12 @@ NdbAggregator::Column NdbAggregator::ResultRecord::FetchGroupbyColumn() {
           ? aggregator_->gb_columns_[gb_idx] : nullptr;
   NdbDictionary::Column::Type type;
   if (gb_col != nullptr) {
-    type = gb_col->getType();
+    /* The type of the key: the column's, or a Varchar / Longvarchar
+     * when the key is a SUBSTRING of the column (GroupBySubstr). */
+    Uint32 key_type = 0;
+    Uint32 declared = 0;
+    aggregator_->groupByKeyType(gb_idx, &key_type, &declared);
+    type = static_cast<NdbDictionary::Column::Type>(key_type);
   } else {
     const NdbDictionary::Column *col =
         aggregator_->table_impl()->getColumn(id);

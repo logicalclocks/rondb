@@ -1612,11 +1612,41 @@ ndb_jit_h_branch_mem_op_arg(JitState *s, uint32_t inst_word_off) {
         "(inst_word_off=%u)", inst_word_off);
     abort();
   }
-  int rc = ctx->block_tup->evalBranchMemForJit(ctx->prog_buf +
-                                               inst_word_off);
-  if (unlikely(rc < 0)) {
-    s->row_fallback = 1;
-    return 0;
+  const Uint32 *inst = ctx->prog_buf + inst_word_off;
+  int rc;
+  if (Dbtup::isReadAttrSubstrForJit(inst[0])) {
+    /* RONDB-1167: the bridge lowered a READ_ATTR_SUBSTR_TO_MEM and the
+     * compare behind it to this one op, in a scan filter: read the
+     * column of the row, write its SUBSTRING to cheapMemory[0], then
+     * compare.  It reads the local tuple, as branch_attr_op_arg does. */
+    if (ctx->req_struct == nullptr) {
+      g_eventLogger->error(
+          "ndb_jit_h_branch_mem_op_arg: no row for a SUBSTRING read "
+          "(inst_word_off=%u)", inst_word_off);
+      abort();
+    }
+    if (unlikely(ctx->req_struct->tablePtrP == nullptr)) {
+      s->row_fallback = 1;
+      return 0;
+    }
+    rc = ctx->block_tup->evalSubstrBranchForJit(ctx->req_struct, inst);
+    if (unlikely(rc < 0)) {
+      /* The interpreter fails the row with this error (a column that
+       * has no SUBSTRING, a position 0, a compare of a type without a
+       * compare function).  A scan filter has no per-row fallback:
+       * dbtup_jit_invoke_scan_filter hands the code to
+       * interpreterStartLab for the TUPKEY_abort, as for
+       * branch_attr_op_arg. */
+      ctx->error_code = -rc;
+      s->row_fallback = 1;
+      return 0;
+    }
+  } else {
+    rc = ctx->block_tup->evalBranchMemForJit(inst);
+    if (unlikely(rc < 0)) {
+      s->row_fallback = 1;
+      return 0;
+    }
   }
 #ifdef ERROR_INSERT
   if (ctx->trace_enabled) {

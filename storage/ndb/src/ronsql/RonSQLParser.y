@@ -176,8 +176,12 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
   AggregationAPICompiler::Expr* arith_expr;
   struct TableRef* table_ref;
   struct JoinClause* join_clause;
-  struct JoinCondition* join_condition;
-  RonSQLListBuilder<JoinCondition> join_condition_list;
+  /* An ON clause, or one term of it: the equalities of two qualified
+   * columns, and the AND of everything else (JoinClause::on_expression). */
+  struct {
+    RonSQLListBuilder<JoinCondition> conditions;
+    struct ConditionalExpression* expression;
+  } on_condition;
   RonSQLListBuilder<JoinClause> join_list;
   /* Phase I.17h: optional FROM clause at top-level SELECT.  Captures
    * either a populated FROM (root_table + joins) or an empty FROM
@@ -187,7 +191,14 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
   struct {
     TableRef* root_table;
     JoinClause* joins;
+    /* FROM (SELECT ...) [AS] alias [(name, ...)]: the body, the alias and
+     * the column list of the derived table, with root_table NULL;
+     * otherwise NULL. */
+    struct SelectStatement* derived;
+    LexCString derived_alias;
+    struct DerivedColumnName* derived_columns;
   } from_clause_val;
+  RonSQLListBuilder<DerivedColumnName> derived_column_list;
   struct SelectStatement* subquery_stmt;
   struct CteDefinition* cte_def;
   RonSQLListBuilder<CteDefinition> cte_list;
@@ -213,6 +224,15 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_KW_LEFT T_KW_OUTER
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
+%token T_DATE
+/* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
+ * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
+ * As T_AND it could end the upper bound as well as continue it with a
+ * condition: a reduce/reduce conflict that precedence does not resolve. */
+%token T_BETWEEN T_BETWEEN_AND
+/* SUBSTRING(col, pos [, len]) and SUBSTRING(col FROM pos [FOR len]).  SUBSTR
+ * is the same token (Keywords.hpp). */
+%token T_SUBSTRING T_FOR
 
 // RonSQLPreparer.cpp needs some values that are inequal to all tokens. They
 // need to be declared here but aren't used in the lexer or parser.
@@ -245,8 +265,11 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %left T_OR
 %left T_XOR
 %left T_AND
-%precedence T_NOT
-%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN
+/* Right associative for NOT a NOT BETWEEN b AND c, where the second NOT is
+ * shifted: NOT (a NOT BETWEEN b AND c). */
+%right T_NOT
+/* BETWEEN binds as the comparisons do, like LIKE and IN. */
+%left T_EQUALS T_GE T_GT T_LE T_LT T_NOT_EQUALS T_IS T_LIKE T_IN T_BETWEEN
 %left T_BITWISE_OR
 %left T_BITWISE_AND
 %left T_BITSHIFT_LEFT T_BITSHIFT_RIGHT
@@ -279,16 +302,21 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<arith_expr> arith_expr
 %type<arith_expr_list> arith_expr_list
 %type<conditional_expression> where_opt cond_expr having_opt in_list
+%type<conditional_expression> substring_spec
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
 %type<index_name_list> index_name_list
 %type<join_clause> join_clause
-%type<join_condition> join_condition
-%type<join_condition_list> join_condition_list
+%type<on_condition> on_condition on_term
+%type<tokenkindval> on_cmp_op
+%type<conditional_expression> on_literal
 %type<join_list> join_list
 %type<from_clause_val> from_clause
 %type<subquery_stmt> subquery inner_select_body
+%type<subquery_stmt> derived_body exists_subquery exists_select_body
+%type<str_c> derived_alias
+%type<derived_column_list> derived_columns_opt derived_column_list
 %type<cte_def> cte_def
 %type<cte_list> cte_list cte_opt
 
@@ -312,6 +340,9 @@ selectstatement:
     if ($6.joins != NULL) {
       context->ast_root.joins = $6.joins;
     }
+    context->ast_root.derived_table = $6.derived;
+    context->ast_root.derived_alias = $6.derived_alias;
+    context->ast_root.derived_columns = $6.derived_columns;
     context->ast_root.where_expression = $7;
     context->ast_root.groupby_columns = $8;
     context->ast_root.having_expression = $9;
@@ -345,8 +376,74 @@ cte_opt:
  * cross-join over the matching scalar CTEs.  Mandatory in CTE
  * bodies and subqueries, which use inner_select_body. */
 from_clause:
-  T_FROM table_ref join_list           { $$.root_table = $2; $$.joins = $3.head; }
-| %empty                                { $$.root_table = NULL; $$.joins = NULL; }
+  T_FROM table_ref join_list
+  {
+    $$.root_table = $2;
+    $$.joins = $3.head;
+    $$.derived = NULL;
+    $$.derived_alias = LexCString{NULL, 0};
+    $$.derived_columns = NULL;
+  }
+/* RONDB-1167: a derived table, as TPC-H Q22 and Q13 aggregate over one.
+ * RonSQLPreparer::rewrite_derived_table() folds a body that selects columns
+ * and filters rows into the statement, and makes any other body a CTE with
+ * the alias as its name.  Only a CTE takes the join list; it is parsed for
+ * both, so that the join that is not supported is refused with a message
+ * that says so, not as a syntax error. */
+| T_FROM T_LEFT derived_body T_RIGHT derived_alias derived_columns_opt join_list
+  {
+    $$.root_table = NULL;
+    $$.joins = $7.head;
+    $$.derived = $3;
+    $$.derived_alias = $5;
+    $$.derived_columns = $6.head;
+  }
+| %empty
+  {
+    $$.root_table = NULL;
+    $$.joins = NULL;
+    $$.derived = NULL;
+    $$.derived_alias = LexCString{NULL, 0};
+    $$.derived_columns = NULL;
+  }
+
+derived_body:
+  { context->enter_derived_table(); }
+  inner_select_body
+  {
+    AggregationAPICompiler* body_agg = context->leave_derived_table();
+    $$ = $2;
+    $$->agg = body_agg;
+  }
+
+/* MySQL requires the alias and takes it with or without AS. */
+derived_alias:
+  T_AS identifier_c                     { $$ = $2; }
+| identifier_c                          { $$ = $1; }
+
+/* The names of the outputs of the derived table, as in TPC-H Q13:
+ * (SELECT c_custkey, COUNT(o_orderkey) ...) AS c_orders (c_custkey, c_count) */
+derived_columns_opt:
+  %empty                                { $$ = {NULL, NULL}; }
+| T_LEFT derived_column_list T_RIGHT    { $$ = $2; }
+
+derived_column_list:
+  identifier_c
+  {
+    initptr($$.head);
+    $$.head->name = $1;
+    $$.head->next = NULL;
+    $$.tail = $$.head;
+  }
+| derived_column_list T_COMMA identifier_c
+  {
+    DerivedColumnName* node =
+        context->get_allocator()->alloc_exc<DerivedColumnName>(1);
+    node->name = $3;
+    node->next = NULL;
+    $$ = $1;
+    $$.append(node);
+  }
 
 cte_list:
   cte_def                               { $$ = {$1, $1}; }
@@ -415,7 +512,22 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $1.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = $1.name;
+                                          $$->next = NULL;
+                                        }
+/* SUBSTRING of a column as a SELECT output: a GROUP BY key of an aggregate
+ * query.  It is a COLUMN output of the column, with the position and the
+ * length of the substring. */
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN;
+                                          $$->column.col_idx = $1->substring.arg->col_idx;
+                                          $$->column.substr_pos = $1->substring.pos;
+                                          $$->column.substr_len = $1->substring.len;
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                         }
 /* RONDB-1135: AVRO(column) prints the Avro-decoded JSON value of a binary
@@ -428,6 +540,8 @@ nonaliased_output:
                                           initptr($$);
                                           $$->type = Outputs::Type::COLUMN;
                                           $$->column.col_idx = $3.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                           if (!context->avro_output($1, @1, $$)) YYERROR;
@@ -590,22 +704,26 @@ join_list:
 | join_list join_clause                 { $$ = $1; $$.append($2); }
 
 join_clause:
-  T_JOIN table_ref T_ON join_condition_list
+  T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$2, $4.head);
-    $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2, $4.head);
+    context->check_join_conditions(*$2, $4.conditions.head);
+    $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2,
+                                   $4.conditions.head);
+    $$->on_expression = context->on_expression($4.expression);
   }
-| T_KW_LEFT T_JOIN table_ref T_ON join_condition_list
+| T_KW_LEFT T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$3, $5.head);
+    context->check_join_conditions(*$3, $5.conditions.head);
     $$ = context->make_join_clause(
-        JoinClause::LEFT_OUTER_JOIN, *$3, $5.head);
+        JoinClause::LEFT_OUTER_JOIN, *$3, $5.conditions.head);
+    $$->on_expression = context->on_expression($5.expression);
   }
-| T_KW_LEFT T_KW_OUTER T_JOIN table_ref T_ON join_condition_list
+| T_KW_LEFT T_KW_OUTER T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$4, $6.head);
+    context->check_join_conditions(*$4, $6.conditions.head);
     $$ = context->make_join_clause(
-        JoinClause::LEFT_OUTER_JOIN, *$4, $6.head);
+        JoinClause::LEFT_OUTER_JOIN, *$4, $6.conditions.head);
+    $$->on_expression = context->on_expression($6.expression);
   }
 | T_COMMA table_ref
   {
@@ -619,29 +737,143 @@ join_clause:
     $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2, NULL);
   }
 
-join_condition_list:
-  join_condition
-  {
-    $$ = {$1, $1};
-  }
-| join_condition_list T_AND join_condition
+/* An ON clause is terms joined by AND.  An equality of two qualified
+ * columns is a JoinCondition, as it always was, and its columns are not
+ * entered in the column registry.  Every other term (RONDB-1167, for TPC-H
+ * Q13) is a condition like one of a WHERE clause, ANDed into
+ * JoinClause::on_expression: RonSQLPreparer::link_on_conditions() makes it
+ * a join key or a filter once the tables are known.  A term that is not
+ * one of the simple forms below is written in parentheses, which take any
+ * condition. */
+on_condition:
+  on_term                               { $$ = $1; }
+| on_condition T_AND on_term
   {
     $$ = $1;
-    $$.append($3);
+    if ($3.conditions.head != NULL)
+    {
+      $$.conditions.append($3.conditions.head);
+    }
+    if ($3.expression != NULL)
+    {
+      if ($$.expression == NULL)
+      {
+        $$.expression = $3.expression;
+      }
+      else
+      {
+        struct ConditionalExpression* both;
+        init_cond(both, $$.expression, T_AND, $3.expression);
+        $$.expression = both;
+      }
+    }
   }
 
-join_condition:
-  identifier_c T_DOT identifier_c T_EQUALS identifier_c T_DOT identifier_c
+on_term:
+  column_ref T_EQUALS column_ref
   {
-    /* ON columns bypass column_name_to_idx; record them for authorization. */
-    context->note_column_ref($1, $3);
-    context->note_column_ref($5, $7);
-    initptr($$);
-    $$->child_table = $1;
-    $$->child_column = $3;
-    $$->parent_table = $5;
-    $$->parent_column = $7;
-    $$->next = NULL;
+    $$.conditions = {NULL, NULL};
+    $$.expression = NULL;
+    if ($1.qualified && $3.qualified)
+    {
+      /* These columns bypass column_name_to_idx; record them for
+       * authorization. */
+      context->note_column_ref($1.qualifier, $1.name);
+      context->note_column_ref($3.qualifier, $3.name);
+      struct JoinCondition* jc;
+      initptr(jc);
+      jc->child_table = $1.qualifier;
+      jc->child_column = $1.name;
+      jc->parent_table = $3.qualifier;
+      jc->parent_column = $3.name;
+      jc->next = NULL;
+      $$.conditions = {jc, jc};
+    }
+    else
+    {
+      struct ConditionalExpression* left;
+      struct ConditionalExpression* right;
+      initptr(left);
+      left->op = T_IDENTIFIER;
+      left->col_idx = $1.column_idx(context);
+      initptr(right);
+      right->op = T_IDENTIFIER;
+      right->col_idx = $3.column_idx(context);
+      init_cond($$.expression, left, T_EQUALS, right);
+    }
+  }
+| column_ref on_cmp_op on_literal
+  {
+    struct ConditionalExpression* column;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, column, $2, $3);
+  }
+| column_ref T_LIKE T_STRING
+  {
+    struct ConditionalExpression* column;
+    struct ConditionalExpression* pattern;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    initptr(pattern);
+    pattern->op = T_STRING;
+    pattern->string = $3;
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, column, T_LIKE, pattern);
+  }
+| column_ref T_NOT T_LIKE T_STRING
+  {
+    struct ConditionalExpression* column;
+    struct ConditionalExpression* pattern;
+    struct ConditionalExpression* like;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    initptr(pattern);
+    pattern->op = T_STRING;
+    pattern->string = $4;
+    init_cond(like, column, T_LIKE, pattern);
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, like, T_NOT, NULL);
+  }
+| T_LEFT cond_expr T_RIGHT
+  {
+    $$.conditions = {NULL, NULL};
+    $$.expression = $2;
+  }
+
+on_cmp_op:
+  T_EQUALS                              { $$ = T_EQUALS; }
+| T_NOT_EQUALS                          { $$ = T_NOT_EQUALS; }
+| T_LT                                  { $$ = T_LT; }
+| T_LE                                  { $$ = T_LE; }
+| T_GT                                  { $$ = T_GT; }
+| T_GE                                  { $$ = T_GE; }
+
+on_literal:
+  T_STRING                              { initptr($$); $$->op = T_STRING; $$->string = $1; }
+| T_DATE T_STRING                       { $$ = context->date_literal($2); }
+| T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
+| T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
+| T_MINUS T_INT
+  {
+    struct ConditionalExpression* number;
+    initptr(number);
+    number->op = T_INT;
+    number->constant_integer = $2;
+    init_cond($$, NULL, T_MINUS, number);
+  }
+| T_MINUS T_FLOAT
+  {
+    struct ConditionalExpression* number;
+    initptr(number);
+    number->op = T_FLOAT;
+    number->constant_float.dbl = $2.dbl;
+    number->constant_float.ls = $2.ls;
+    init_cond($$, NULL, T_MINUS, number);
   }
 
 where_opt:
@@ -654,6 +886,9 @@ where_opt:
 cond_expr:
   column_ref                            { initptr($$); $$->op = T_IDENTIFIER; $$->col_idx = $1.column_idx(context); }
 | T_STRING                              { initptr($$); $$->op = T_STRING; $$->string = $1; }
+/* DATE 'YYYY-MM-DD', the standard date literal: the string, checked to be a
+ * date. */
+| T_DATE T_STRING                       { $$ = context->date_literal($2); }
 | T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
 | T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
 | T_MINUS cond_expr %prec T_UNARY_MINUS
@@ -674,6 +909,28 @@ cond_expr:
 | cond_expr T_LT cond_expr              { init_cond($$, $1, T_LT, $3); }
 | cond_expr T_NOT_EQUALS cond_expr      { init_cond($$, $1, T_NOT_EQUALS, $3); }
 | cond_expr T_LIKE cond_expr            { init_cond($$, $1, T_LIKE, $3); }
+/* a NOT LIKE b is NOT (a LIKE b), UNKNOWN for a NULL operand like it. */
+| cond_expr T_NOT T_LIKE cond_expr %prec T_LIKE
+    {
+      struct ConditionalExpression* like;
+      init_cond(like, $1, T_LIKE, $4);
+      init_cond($$, like, T_NOT, NULL);
+    }
+/* a BETWEEN b AND c is a >= b AND a <= c, and a NOT BETWEEN b AND c is
+ * a < b OR a > c (Context::between), so the rest of the pipeline never
+ * sees a BETWEEN. */
+| cond_expr T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $3, $5, /*negated*/false,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
+| cond_expr T_NOT T_BETWEEN cond_expr T_BETWEEN_AND cond_expr %prec T_BETWEEN
+    {
+      $$ = context->between($1, $4, $6, /*negated*/true,
+                            LexString{(@$).begin,
+                                      size_t((@$).end - (@$).begin)});
+    }
 | cond_expr T_IN T_LEFT in_list T_RIGHT {
     /* Expand col IN (a, b, c) to col = a OR col = b OR col = c */
     ConditionalExpression* item = $4;
@@ -707,8 +964,20 @@ cond_expr:
 | cond_expr T_BITWISE_AND cond_expr     { init_cond($$, $1, T_BITWISE_AND, $3); }
 | cond_expr T_BITSHIFT_LEFT cond_expr   { init_cond($$, $1, T_BITSHIFT_LEFT, $3); }
 | cond_expr T_BITSHIFT_RIGHT cond_expr  { init_cond($$, $1, T_BITSHIFT_RIGHT, $3); }
-| cond_expr T_PLUS cond_expr            { init_cond($$, $1, T_PLUS, $3); }
-| cond_expr T_MINUS cond_expr           { init_cond($$, $1, T_MINUS, $3); }
+/* date + INTERVAL n unit and INTERVAL n unit + date are DATE_ADD(date,
+ * INTERVAL n unit), and date - INTERVAL n unit is DATE_SUB(date, INTERVAL n
+ * unit), as in MySQL. */
+| cond_expr T_PLUS cond_expr            {
+    if ($3->op == T_INTERVAL)
+      init_cond($$, $1, T_DATE_ADD, $3);
+    else if ($1->op == T_INTERVAL)
+      init_cond($$, $3, T_DATE_ADD, $1);
+    else
+      init_cond($$, $1, T_PLUS, $3);
+  }
+| cond_expr T_MINUS cond_expr           {
+    init_cond($$, $1, $3->op == T_INTERVAL ? T_DATE_SUB : T_MINUS, $3);
+  }
 | cond_expr T_MULTIPLY cond_expr        { init_cond($$, $1, T_MULTIPLY, $3); }
 | cond_expr T_SLASH cond_expr           { init_cond($$, $1, T_SLASH, $3); }
 | cond_expr T_DIV cond_expr             { init_cond($$, $1, T_DIV, $3); }
@@ -719,6 +988,7 @@ cond_expr:
 | T_DATE_ADD T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_ADD, $5); }
 | T_DATE_SUB T_LEFT cond_expr T_COMMA cond_expr T_RIGHT     { init_cond($$, $3, T_DATE_SUB, $5); }
 | T_EXTRACT T_LEFT interval_type T_FROM cond_expr T_RIGHT   { initptr($$); $$->op = T_EXTRACT; $$->extract.interval_type = $3; $$->extract.arg = $5; }
+| substring_spec                        { $$ = $1; }
 | aggfun T_LEFT arith_expr T_RIGHT    {
                                           initptr($$);
                                           $$->op = $1;
@@ -751,7 +1021,8 @@ cond_expr:
                                           $$->having_agg.agg_index2 = context->get_agg()->Count($3);
                                           $$->having_agg.arg = $3;
                                         }
-| T_EXISTS T_LEFT subquery T_RIGHT    {
+| T_EXISTS T_LEFT exists_subquery T_RIGHT
+                                        {
                                           initptr($$);
                                           $$->op = T_EXISTS;
                                           $$->subquery.stmt = $3;
@@ -782,26 +1053,38 @@ inner_select_body:
   T_SELECT outputlist T_FROM table_ref join_list where_opt
   groupby_opt having_opt orderby_opt limit_opt
   {
-    $$ = context->make_select_statement();
-    $$->do_explain = false;
-    $$->cte_list = NULL;
-    $$->outputs = $2.head;
-    $$->select_list_sql =
-        LexString{(@2).begin, size_t((@2).end - (@2).begin)};
-    $$->root_table = $4;
-    $$->table = $4->name;
-    $$->joins = $5.head;
-    $$->where_expression = $6;
-    $$->groupby_columns = $7;
-    $$->having_expression = $8;
-    $$->orderby_columns = $9;
-    $$->limit = $10;
-    /* FRAGS_PER_WORKER is a main-statement-only hint. */
-    $$->frags_per_worker = 0;
-    $$->is_single_row_cte = false;
-    $$->sql_begin = (@1).begin;
-    $$->sql_end = (@10).end;
+    $$ = context->inner_select(
+        $2.head, LexString{(@2).begin, size_t((@2).end - (@2).begin)},
+        $4, $5.head, $6, $7, $8, $9, $10, (@1).begin, (@10).end);
   }
+
+/* The subquery of EXISTS.  What it selects does not matter to EXISTS, so
+ * beside a SELECT list it takes `*` (TPC-H Q4, Q21 and Q22 write
+ * EXISTS (SELECT * ...)) and an integer constant (SELECT 1): the statement
+ * then has no outputs.  Other subqueries are compared as a value and keep
+ * the SELECT list. */
+exists_subquery:
+  { context->enter_subquery(); }
+  exists_select_body
+  {
+    AggregationAPICompiler* subq_agg = context->leave_subquery();
+    $$ = $2;
+    $$->agg = subq_agg;
+  }
+
+exists_select_body:
+  inner_select_body                     { $$ = $1; }
+| T_SELECT exists_select_list T_FROM table_ref join_list where_opt
+  groupby_opt having_opt orderby_opt limit_opt
+  {
+    $$ = context->inner_select(
+        NULL, LexString{(@2).begin, size_t((@2).end - (@2).begin)},
+        $4, $5.head, $6, $7, $8, $9, $10, (@1).begin, (@10).end);
+  }
+
+exists_select_list:
+  T_MULTIPLY                            { }
+| T_INT                                 { }
 
 interval_type:
   T_MICROSECOND                         { $$ = T_MICROSECOND; }
@@ -829,6 +1112,21 @@ in_list:
   cond_expr                             { init_cond($$, $1, T_COMMA, NULL); }
 | in_list T_COMMA cond_expr            { init_cond($$, $3, T_COMMA, $1); }
 
+/* SUBSTRING of a column, with the position and the optional length as
+ * integer constants (RonSQLPreparer::Context::substring()).  The arguments
+ * are parsed as conditions so that anything else is refused with a message
+ * that says what is supported, not as a syntax error.  It is an operand of
+ * a condition, a SELECT output and a GROUP BY key. */
+substring_spec:
+  T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_COMMA cond_expr T_COMMA cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, NULL); }
+| T_SUBSTRING T_LEFT cond_expr T_FROM cond_expr T_FOR cond_expr T_RIGHT
+                                        { $$ = context->substring($3, $5, $7); }
+
 having_opt:
   %empty                                { $$ = NULL; }
 | T_HAVING cond_expr                    { $$ = $2; }
@@ -843,7 +1141,21 @@ groupby_cols:
 | groupby_cols T_COMMA groupby_col      { $$ = $1; $$.append($3); }
 
 groupby_col:
-  column_ref                            { initptr($$); $$->col_idx = $1.column_idx(context); $$->next = NULL; }
+  column_ref                            {
+                                          initptr($$);
+                                          $$->col_idx = $1.column_idx(context);
+                                          $$->substr_pos = 0;
+                                          $$->substr_len = 0;
+                                          $$->next = NULL;
+                                        }
+| substring_spec                        {
+                                          context->substring_key($1);
+                                          initptr($$);
+                                          $$->col_idx = $1->substring.arg->col_idx;
+                                          $$->substr_pos = $1->substring.pos;
+                                          $$->substr_len = $1->substring.len;
+                                          $$->next = NULL;
+                                        }
 
 orderby_opt:
   %empty                                { $$ = NULL; }
@@ -864,6 +1176,13 @@ orderby_col:
     $$->col_idx = $1.column_idx(context);
     $$->ascending = $2;
     $$->next = NULL;
+  }
+/* Parsed so that it is refused with a message that says what is supported
+ * (the alias of the SELECT output), not as a syntax error. */
+| substring_spec sort_direction_opt
+  {
+    context->orderby_substring($1, $2);
+    $$ = NULL;
   }
 
 sort_direction_opt:

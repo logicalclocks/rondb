@@ -655,6 +655,8 @@ Dbtup::readFixedSizeTHManyWordNotNULL(Uint8* outBuffer,
                             &srcBytes,
                             &src,
                             0);
+        /* The bytes copied, not those of the whole value */
+        newIndexBuf = indexBuf + srcBytes;
       }
       ahOut->setByteSize(srcBytes);
       memcpy(dst, src, srcBytes);
@@ -868,16 +870,21 @@ bool Dbtup::varsize_reader(Uint8 *outBuffer, KeyReqStruct *req_struct,
     {
       thrjamDebug(req_struct->jamBuffer);
       thrjamDataDebug(req_struct->jamBuffer, srcBytes);
+      /* A partial read (READ_PARTIAL_ATTR_TO_MEM) moves the start and
+       * cuts the size.  The copy below used srcPtr, which the partial
+       * read did not move: with a start position above 0 it returned the
+       * first bytes of the value, not the bytes from that position. */
+      Uint8* src_ptr = (Uint8*)srcPtr;
       if (unlikely(req_struct->partial_size != 0)) {
         thrjamDebug(req_struct->jamBuffer);
-        Uint8* src_ptr = (Uint8*)srcPtr;
         handle_partial_read(req_struct,
                             &srcBytes,
                             &src_ptr,
                             0);
+        newIndexBuf = indexBuf + srcBytes;
       }
       ah_out->setByteSize(srcBytes);
-      memcpy(dst, srcPtr, srcBytes);
+      memcpy(dst, src_ptr, srcBytes);
       zero32(dst, srcBytes);
       req_struct->out_buf_index = newIndexBuf;
 #if 0
@@ -1708,6 +1715,8 @@ Dbtup::readDiskFixedSizeNotNULL(Uint8* outBuffer,
                             &srcBytes,
                             &src,
                             0);
+        /* The bytes copied, not those of the whole value */
+        newIndexBuf = indexBuf + srcBytes;
       }
       ahOut->setByteSize(srcBytes);
       memcpy(dst, src, srcBytes);
@@ -1744,6 +1753,10 @@ Dbtup::readDiskFixedSizeNULLable(Uint8* outBuffer,
   } else {
     thrjamDebug(req_struct->jamBuffer);
     ahOut->setNULL();
+    /* A partial read of a NULL is a NULL, as for a column in memory:
+     * left set, readAttributes fails the read with
+     * ZPARTIAL_READ_ERROR. */
+    req_struct->partial_size = 0;
     return true;
   }
 }
@@ -1797,6 +1810,8 @@ Dbtup::readDiskVarAsFixedSizeNotNULL(Uint8* outBuffer,
                             &srcBytes,
                             &src,
                             0);
+        /* The bytes copied, not those of the whole value */
+        newIndexBuf = indexBuf + srcBytes;
       }
       ahOut->setByteSize(srcBytes);
       memcpy(dst, src, srcBytes);
@@ -1833,6 +1848,8 @@ Dbtup::readDiskVarAsFixedSizeNULLable(Uint8* outBuffer,
   } else {
     thrjamDebug(req_struct->jamBuffer);
     ahOut->setNULL();
+    /* As readDiskFixedSizeNULLable */
+    req_struct->partial_size = 0;
     return true;
   }
 }

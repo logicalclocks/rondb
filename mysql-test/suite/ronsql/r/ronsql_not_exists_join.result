@@ -1,0 +1,178 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== ne-1: TPC-H Q22 as it is written ===
+== Query ==
+SELECT cntrycode, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM (SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, c_acct FROM ne_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM ne_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id)) AS custsale GROUP BY cntrycode ORDER BY cntrycode;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cntrycode	numcust	totacctbal
+30	51	37965
+
+=== ne-2: GROUP BY a column of the outer table ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id) GROUP BY c_nat;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+0	100	50250
+10	100	49750
+15	100	48250
+20	100	50750
+5	100	50250
+== Explain Query ==
+
+=== ne-3: no GROUP BY ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s, MIN(c_id) AS lo, MAX(c_id) AS hi FROM ne_cust WHERE NOT EXISTS (SELECT 1 FROM ne_ord WHERE o_cust = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s	lo	hi
+500	249250	5	2500
+
+=== ne-4: a condition on the inner table in the subquery ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+0	100	50250
+1	100	51450
+10	100	49750
+11	67	32044
+12	67	33973
+13	66	31996
+14	67	32481
+15	100	48250
+16	50	25850
+17	50	24700
+18	50	24550
+19	50	24400
+2	83	42917
+20	100	50750
+21	50	25100
+22	50	24950
+23	50	24800
+24	50	26650
+3	84	42074
+4	83	43509
+5	100	50250
+6	84	42398
+7	83	40722
+8	83	42343
+9	67	33536
+
+=== ne-5: a WHERE on the outer table beside the NOT EXISTS ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE c_acct >= 500 AND c_nat <> 7 AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty < 10) GROUP BY c_nat;
+
+Number of output lines, including header: 25
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+0	53	39000
+1	27	19974
+10	48	36635
+11	40	29480
+12	40	30560
+13	39	29159
+14	40	29820
+15	48	35365
+16	41	31072
+17	41	30264
+18	33	24278
+19	34	24802
+2	27	20973
+20	51	37965
+21	34	24993
+22	34	25026
+23	36	26361
+24	36	27343
+3	26	19936
+4	25	18875
+5	51	38535
+6	26	20272
+8	24	18104
+9	25	18500
+
+=== ne-6: HAVING, ORDER BY and LIMIT of the main statement ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id) GROUP BY c_nat HAVING COUNT(*) > 15 ORDER BY s DESC, c_nat LIMIT 5;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+20	100	50750
+0	100	50250
+5	100	50250
+10	100	49750
+15	100	48250
+
+=== ne-7: a subquery condition that no order passes ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE NOT EXISTS (SELECT * FROM ne_ord WHERE o_cust = c_id AND o_qty > 1000);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+2500	1250250
+
+=== ne-8: the key list, for a correlation column without an index ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ne_cust WHERE c_id < 100 AND NOT EXISTS (SELECT * FROM ne_ord WHERE o_part = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+75	36830

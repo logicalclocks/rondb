@@ -208,8 +208,49 @@ enum InterpreterOp {
    * arrives, before the filter can stop the row. */
   kOpDropZeroCount,
 
+  /* GROUP BY key transform: the key of GROUP BY column gb_index is
+   * SUBSTRING(value, pos [, len]) of the column, not the column.
+   * Declarative no-op per row; the aggregation interpreters parse the
+   * words at Init and apply them when they build the group key of a row.
+   *   kOpGroupKeySubstr: (op << 26) | (part << 25) | (gb_index << 16)
+   *                      | (value & 0xFFFF)
+   *               part 0: value = pos, the first character, from 1.
+   *               part 1: value = len, a number of characters, at
+   *                       least 1.  Without this word the substring
+   *                       runs to the end of the value.
+   * A column has at most one word of each part, and a part 1 word only
+   * with a part 0 word.  The GROUP BY word still names the source
+   * column, which is a CHAR, VARCHAR or LONGVARCHAR with a collation.
+   * The key is the string MySQL's SUBSTRING returns, as a VARCHAR or
+   * LONGVARCHAR in the column's collation
+   * (NdbSqlUtil::substr_result_type), and NULL for a NULL column.
+   * Needs a data node with ndbd_support_substr_pushdown(), which the
+   * NDB API checks.  The program version is not raised for it, as an
+   * older data node does not survive a program of a newer version;
+   * it fails each row of a program with this word with
+   * ZAGG_WRONG_OPERATION. */
+  kOpGroupKeySubstr,
+
   kOpTotal
 };
+
+/* The fields of a kOpGroupKeySubstr word */
+#define AGG_GB_SUBSTR_PART_POS 0
+#define AGG_GB_SUBSTR_PART_LEN 1
+static inline Uint32 aggGroupKeySubstrWord(Uint32 part, Uint32 gb_index,
+                                           Uint32 value) {
+  return (Uint32(kOpGroupKeySubstr) << 26) | ((part & 1) << 25) |
+         ((gb_index & 0x1FF) << 16) | (value & 0xFFFF);
+}
+static inline Uint32 aggGroupKeySubstrPart(Uint32 word) {
+  return (word >> 25) & 1;
+}
+static inline Uint32 aggGroupKeySubstrIndex(Uint32 word) {
+  return (word >> 16) & 0x1FF;
+}
+static inline Uint32 aggGroupKeySubstrValue(Uint32 word) {
+  return word & 0xFFFF;
+}
 
 /*
  * Decoding of an aggregation program for the walks over it in the NDB API

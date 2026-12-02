@@ -1044,6 +1044,53 @@ class NdbInterpretedCode {
                               Uint32 columnSizeR, Uint32 label);
 
   /*
+   * branch_col_substr_*: compare SUBSTRING(column, pos, len) with a
+   * string constant (RONDB-1167).  The substring is the one MySQL
+   * returns: positions count characters, a CHAR value loses its trailing
+   * pad first, and a position past the value gives the empty string.  It
+   * compares as a VARCHAR in the collation of the column, so a PAD SPACE
+   * collation ignores trailing spaces and a NO PAD collation does not.
+   *
+   *   attrId   a CHAR, VARCHAR or LONGVARCHAR column of the table of
+   *            this program.
+   *   pos      position of the first character, 1 to 65535.
+   *   len      number of characters, at most 65535; 0 takes all up to
+   *            the end of the value.
+   *   val      the bytes of the constant in the character set of the
+   *            column, without a length prefix; valLen of them (0 for
+   *            the empty string).
+   *
+   * Emits READ_ATTR_SUBSTR_TO_MEM, which writes the substring to the
+   * interpreter memory, and a BRANCH_MEM_OP_ARG_INLINE_TYPE, which
+   * compares it with the constant.  A NULL column follows the
+   * unknown-value semantics of the program.  Not for CTE filters or the
+   * programs embedded in aggregation programs.
+   *
+   * Inequality semantics follow the inverted convention of
+   * branch_col_*: branch_col_substr_lt branches when
+   * val < SUBSTRING(column, pos, len), and so on.
+   *
+   * The data nodes must support it (ndbd_support_substr_pushdown): a
+   * scan or pushed join refuses a program that uses_substr() with error
+   * 4576 when one of them does not.
+   */
+  int branch_col_substr_eq(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+  int branch_col_substr_ne(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+  int branch_col_substr_lt(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+  int branch_col_substr_le(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+  int branch_col_substr_gt(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+  int branch_col_substr_ge(Uint32 attrId, Uint32 pos, Uint32 len,
+                           const void *val, Uint32 valLen, Uint32 label);
+
+  /* Whether the program has a branch_col_substr_* instruction */
+  bool uses_substr() const { return (m_flags & UsesSubstr) != 0; }
+
+  /*
    * branch_linked_isnull / branch_linked_isnotnull: branch based on
    * the AttributeHeader.isNULL() flag of the linked column at
    * `position` in the linked-attr buffer.  Used by CTE filter mode
@@ -1464,7 +1511,10 @@ class NdbInterpretedCode {
     /* Object state : Set if currently defining a subroutine */
     InSubroutineDef = 0x4,
     /* Has this program been finalised? */
-    Finalised = 0x8
+    Finalised = 0x8,
+    /* Set if the program has a READ_ATTR_SUBSTR_TO_MEM instruction,
+       which the data nodes must support. */
+    UsesSubstr = 0x10
   };
   Uint32 m_flags;
 
@@ -1563,6 +1613,9 @@ class NdbInterpretedCode {
                                Uint32 posR, Uint32 typeId,
                                Uint32 csNumber, Uint32 columnSizeL,
                                Uint32 columnSizeR, Uint32 label);
+  int branch_col_substr_val(Uint32 branch_type, Uint32 attrId, Uint32 pos,
+                            Uint32 len, const void *val, Uint32 valLen,
+                            Uint32 label);
   int branch_col_param(Uint32 branch_type, Uint32 attrId, Uint32 paramId,
                        Uint32 label);
   int getInfo(Uint32 number, CodeMetaInfo &info) const;
