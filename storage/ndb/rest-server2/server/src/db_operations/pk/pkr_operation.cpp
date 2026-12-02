@@ -136,12 +136,23 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     std::string_view db;
     std::string_view table;
     const NdbDictionary::Table *dict;
-    RS_RowSizeHint *hint;
   };
   static constexpr Uint32 kTableLookups = 8;
   TableLookup table_lookups[kTableLookups];
-  /* The last read sized: reads of the same columns share its layout. */
+  /* The distinct sets of columns read so far (the first kColumnSetHints): the
+   * reads of each share one row layout and, unless the caller gave them a
+   * hint, one learned row size. The size learned for some columns of a
+   * table says nothing about others, so it is not shared beyond them. */
+  struct ColumnSet {
+    const KeyOperation *first;
+    RS_RowSizeHint *hint;
+  };
+  ColumnSet column_sets[kColumnSetHints];
+  Uint32 num_column_sets = 0;
+  /* The last read sized and the hint of its columns: consecutive reads
+   * mostly read the same ones. */
   const KeyOperation *prev_sized = nullptr;
+  RS_RowSizeHint *prev_set_hint = nullptr;
   Uint32 num_table_lookups = 0;
   std::string_view catalog;
   bool catalog_set = false;
@@ -164,11 +175,9 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     const std::string_view req_db(req->DB());
     const std::string_view req_table(req->Table());
     const NdbDictionary::Table *tableDict = nullptr;
-    RS_RowSizeHint *table_hint = nullptr;
     for (Uint32 k = 0; k < num_table_lookups; k++) {
       if (table_lookups[k].db == req_db && table_lookups[k].table == req_table) {
         tableDict = table_lookups[k].dict;
-        table_hint = table_lookups[k].hint;
         break;
       }
     }
@@ -216,16 +225,10 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
         return err;
       }
       if (num_table_lookups < kTableLookups) {
-        static_assert(kTableLookups <= kTableHints);
-        table_hint = &m_table_hints[num_table_lookups];
-        table_hint->bytes.store(0, std::memory_order_relaxed);
-        table_lookups[num_table_lookups++] =
-          {req_db, req_table, tableDict, table_hint};
+        table_lookups[num_table_lookups++] = {req_db, req_table, tableDict};
       }
     }
     key_op->m_tableDict = tableDict;
-    key_op->m_hint = (m_op_hints != nullptr && m_op_hints[i] != nullptr)
-                       ? m_op_hints[i] : table_hint;
     Uint32 numPrimaryKeys = (Uint32)tableDict->getNoOfPrimaryKeys();
     Uint32 numColumns = (Uint32)tableDict->getNoOfColumns();
     Uint32 numReadColumns = req->ReadColumnsCount();
@@ -456,16 +459,41 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       }
       key_op->m_num_read_columns = numColumns;
     }
+    /* Without a hint from the caller, a read learns into the hint of its
+     * set of columns, kept for this batch only; none once column_sets is
+     * full: it is charged its declared size. */
+    RS_RowSizeHint *set_hint = nullptr;
+    const KeyOperation *same = nullptr;
     if (prev_sized != nullptr && same_read_columns(prev_sized, key_op)) {
-      key_op->m_row_size = prev_sized->m_row_size;
+      same = prev_sized;
+      set_hint = prev_set_hint;
+    } else {
+      for (Uint32 k = 0; k < num_column_sets; k++) {
+        if (same_read_columns(column_sets[k].first, key_op)) {
+          same = column_sets[k].first;
+          set_hint = column_sets[k].hint;
+          break;
+        }
+      }
+    }
+    if (same != nullptr) {
+      key_op->m_row_size = same->m_row_size;
     } else {
       key_op->m_row_size = build_row_size(amalloc, key_op);
       if (unlikely(key_op->m_row_size == nullptr)) {
         return RS_SERVER_ERROR(
           std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
       }
+      if (num_column_sets < kColumnSetHints) {
+        set_hint = &m_column_set_hints[num_column_sets];
+        set_hint->bytes.store(0, std::memory_order_relaxed);
+        column_sets[num_column_sets++] = {key_op, set_hint};
+      }
     }
     prev_sized = key_op;
+    prev_set_hint = set_hint;
+    key_op->m_hint = (m_op_hints != nullptr && m_op_hints[i] != nullptr)
+                       ? m_op_hints[i] : set_hint;
     key_op->m_declared_bytes = key_op->m_row_size->declared_bytes;
   }
   return status;

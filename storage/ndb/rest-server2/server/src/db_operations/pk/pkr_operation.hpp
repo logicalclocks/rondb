@@ -124,10 +124,10 @@ class BatchKeyOperations {
   /* The read window's byte cap (read_window.hpp). Per-operation learned
    * row sizes from the caller (a feature group's, nullptr entries
    * allowed), or nullptr. Without one an operation learns into a hint of
-   * its table kept for this batch only. */
+   * its set of read columns kept for this batch only. */
   RS_RowSizeHint *const *m_op_hints = nullptr;
-  static constexpr Uint32 kTableHints = 8;
-  RS_RowSizeHint m_table_hints[kTableHints];
+  static constexpr Uint32 kColumnSetHints = 8;
+  RS_RowSizeHint m_column_set_hints[kColumnSetHints];
   /* Sum of m_charge over the reads in flight. */
   Uint64 m_bytes_in_flight = 0;
   /* The end of the reads from `first` (at most to `limit`) that fit the
