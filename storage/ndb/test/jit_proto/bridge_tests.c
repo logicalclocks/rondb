@@ -4510,19 +4510,34 @@ static void test_read_mem_bound_reject(void) {
                   JIT_BRIDGE_MALFORMED, 1, EMB_READ_INT64_MEM_TO_REG);
 }
 
-/* T75e: LOAD_DOUBLE_CONST is a reg op — rejected on the scan-filter
- * path like the rest of the register family. */
+/* T75e: LOAD_DOUBLE_CONST on the scan-filter path. Rejected with the
+ * rest of the register family until RONDB-1124 admitted register ops
+ * there; a constant load reads nothing, so it lowers as on the
+ * aggregation path (T75a): OP_LOAD_CONST_INT with the double's bit
+ * pattern into r9 (embedded r1), then the reject and the tail exit. */
 static void test_scan_filter_double_const_reject(void) {
+  const char *name = "T75e scan_filter_double_const_accept";
   uint32_t filter_prog[4] = {
     enc_emb_load_double_hdr(1),
     0x00000000u,
     0x40040000u,
     enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
   };
-  assert_scan_filter_rejected("T75e scan_filter_double_const_reject",
-                              filter_prog, 4,
-                              JIT_BRIDGE_UNSUPPORTED_OP,
-                              /*want_word=*/1, EMB_LOAD_DOUBLE_CONST);
+  Program p;
+  if (!assert_scan_filter_accepted(name, filter_prog, 4, &p,
+                                   /*expected_n_ops=*/3)) return;
+  if (!expect_op_field(name, &p, 0, "kind", p.ops[0].kind,
+                       OP_LOAD_CONST_INT)) return;
+  if (!expect_op_field(name, &p, 0, "a", p.ops[0].a, 9)) return;
+  if (p.ops[0].imm != (int64_t)0x4004000000000000LL) {
+    mark_fail(name, "imm=%llx, want 4004000000000000",
+              (unsigned long long)p.ops[0].imm);
+    return;
+  }
+  if (!expect_op_field(name, &p, 1, "kind", p.ops[1].kind,
+                       OP_FILTER_REJECT_EXIT)) return;
+  if (!expect_op_field(name, &p, 2, "kind", p.ops[2].kind, OP_EXIT)) return;
+  mark_pass(name);
 }
 
 
