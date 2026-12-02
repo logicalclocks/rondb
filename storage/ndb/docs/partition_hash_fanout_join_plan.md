@@ -658,3 +658,17 @@ them, so each change shows in the result diff.
     `join_rows` gains nothing from `z2` to `z4` here. Not pursued
     further: the next suspect is the cost of each fragment scan in
     DBLQH (the JIT program cache among others), outside this plan.
+
+## 10. Follow-ups (decided 2026-12-02)
+
+- **Next:** pruning on equality in the detail-key columns. A query that
+  binds the base key and the detail key, the whole partitioning key,
+  reads the one fragment of that hash instead of the interval.
+- **Not done:** fanout pruning in the MySQL optimizer's costing. No
+  optimizer changes for fanout tables.
+- **Kept as notes, not now:**
+  - `PARTITION_HASH` on fully replicated tables.
+  - A child scan that is not pruned, under a root of one fragment (a
+    lookup, or a scan pruned to one fragment), still starts one
+    fragment in its first round (`scanFrag_parallelism`,
+    `MIN(m_rootFragCnt, ...)`): the `pk` layout's 1.2x in F7.
