@@ -178,6 +178,9 @@ public:
     const char* m_err_pos = NULL;
     size_t m_err_len = 0;
     int m_subquery_depth = 0;
+    // The subquery depth of the body of the derived table being parsed
+    // (enter_derived_table()); 0 outside one.
+    int m_derived_depth = 0;
     AggregationAPICompiler* m_inner_agg = NULL;
     // Lexer state for the AND of BETWEEN ... AND (lex_and_ends_between()):
     // the parenthesis depth, and for each BETWEEN whose AND is not yet read
@@ -212,6 +215,19 @@ public:
                       size_t bytes, size_t alignment) noexcept;
     // Allocate an arena-owned statement with its default member initializers.
     SelectStatement* make_select_statement();
+    // The statement of a subquery, a CTE body or a derived table body, from
+    // the parts the grammar parsed.  `outputs` is NULL for the subquery of
+    // EXISTS written with `*` or a constant; `select_list_sql` is the source
+    // text of the SELECT list, and sql_begin to sql_end that of the whole
+    // statement.
+    SelectStatement* inner_select(
+        Outputs* outputs, LexString select_list_sql,
+        TableRef* table, JoinClause* joins,
+        struct ConditionalExpression* where,
+        struct GroupbyColumns* groupby,
+        struct ConditionalExpression* having,
+        struct OrderbyColumns* orderby,
+        Int64 limit, char* sql_begin, char* sql_end);
     // Callers attach index hints and record authorization after construction.
     TableRef* make_table_ref(
         LexCString database, LexCString name, LexCString alias);
@@ -251,7 +267,9 @@ public:
         struct ConditionalExpression* pos,
         struct ConditionalExpression* len);
     // `spec`, from substring(), as a SELECT output or a GROUP BY key.
-    // Throws (UNSUPPORTED) inside a subquery or a CTE body.
+    // Throws (UNSUPPORTED) inside a subquery or a CTE body.  The body of a
+    // derived table takes it: merge_derived_table() makes it an output or a
+    // key of the query around the derived table.
     void substring_key(const struct ConditionalExpression* spec);
     // ORDER BY SUBSTRING(...): always throws (UNSUPPORTED).  ORDER BY
     // takes the alias of the SELECT output instead.
@@ -295,6 +313,12 @@ public:
                      Outputs* output);
     // is_cte_body: the body is a WITH-list entry rather than a subquery.
     void enter_subquery(bool is_cte_body = false);
+    // The body of a derived table, FROM (SELECT ...) alias, of the main
+    // statement.  A scope of its own, as a CTE body is: it does not see the
+    // tables of the query around it.  leave_derived_table() returns what
+    // leave_subquery() does.
+    void enter_derived_table();
+    AggregationAPICompiler* leave_derived_table();
     // Record a table reference / a column reference that is not registered
     // through (qualified_)column_name_to_idx (ON conditions) for
     // authorization.
@@ -345,6 +369,9 @@ private:
     Uint32 enclosing;     // scope parsing returns to; the main SELECT: 0
     bool is_cte_body;     // a CTE body cannot see its enclosing scope
     Uint32 visible_ctes;  // leading WITH-list entries visible in this scope
+    // The body of a derived table: scoped as a CTE body (is_cte_body is
+    // set too), but not an entry of the WITH list.
+    bool is_derived_table;
   };
   struct AccessTableRef
   {
@@ -634,6 +661,10 @@ private:
   // flatten_single_group_cte() folded into a single-table aggregate
   // ({NULL, 0} when no flatten ran); reported by EXPLAIN.
   LexCString m_flattened_cte = LexCString{NULL, 0};
+  // RONDB-1167: alias of the derived table merge_derived_table() folded
+  // into the statement ({NULL, 0} when the statement has none); reported
+  // by EXPLAIN.
+  LexCString m_merged_derived_table = LexCString{NULL, 0};
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -844,6 +875,44 @@ private:
    * aggregates are bound to their compiler; a no-op for every other
    * shape. */
   void flatten_single_group_cte();
+  /* RONDB-1167: fold the derived table of the main statement,
+   * FROM (SELECT ...) alias, into the statement: the tables and the WHERE
+   * of its body become the statement's, and the names of its outputs
+   * become the columns and SUBSTRINGs they stand for.  Parse-time AST
+   * rewrite, run before every other; a no-op for a statement without a
+   * derived table.  Throws for a derived table it cannot fold. */
+  void merge_derived_table();
+  /* The output of the derived table `body`, with alias `alias`, that the
+   * column reference col_idx of the query around it names; NULL when it
+   * names none.  Throws (SEMANTIC) when the reference has another
+   * qualifier than `alias`, and when `required` and it names no output. */
+  const Outputs* derived_table_output(const SelectStatement& body,
+                                      const LexCString& alias,
+                                      Uint32 col_idx, bool required) const;
+  /* A column, or a SUBSTRING of one, of the query around a derived table
+   * that names the output `out` of the derived table becomes what `out`
+   * is.  Throws (UNSUPPORTED) for a SUBSTRING of a SUBSTRING. */
+  static void take_derived_table_output(const Outputs* out, Uint32& col_idx,
+                                        Uint32& substr_pos,
+                                        Uint32& substr_len);
+  /* The column names in `ce`, a condition of the query around the derived
+   * table `body`, become what the outputs they name are.  `outer` gets the
+   * columns that were named, `done` the nodes that are rewritten (the left
+   * operand of an IN list is one node under every comparison). */
+  void merge_derived_table_condition(
+      const SelectStatement& body, const LexCString& alias,
+      ConditionalExpression* ce, bool* outer,
+      DynamicArray<const ConditionalExpression*>& done);
+  /* Mark the columns that the aggregate functions in a HAVING load. */
+  void mark_having_aggregate_refs(bool* refs,
+                                  const ConditionalExpression* ce) const;
+  /* Mark the columns that the subqueries in `ce` name, and for
+   * mark_statement_column_refs() those that `stmt` and the subqueries in
+   * it name: all of them, at any depth. */
+  void mark_subquery_column_refs_ce(bool* refs,
+                                    const ConditionalExpression* ce) const;
+  void mark_statement_column_refs(bool* refs,
+                                  const SelectStatement& stmt) const;
   bool where_binds_name_to_literal(const ConditionalExpression* ce,
                                    const LexCString& name,
                                    const LexCString& alias) const;

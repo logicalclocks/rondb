@@ -187,6 +187,10 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
   struct {
     TableRef* root_table;
     JoinClause* joins;
+    /* FROM (SELECT ...) [AS] alias: the body and the alias of the derived
+     * table, with root_table NULL; otherwise NULL. */
+    struct SelectStatement* derived;
+    LexCString derived_alias;
   } from_clause_val;
   struct SelectStatement* subquery_stmt;
   struct CteDefinition* cte_def;
@@ -302,6 +306,8 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<join_list> join_list
 %type<from_clause_val> from_clause
 %type<subquery_stmt> subquery inner_select_body
+%type<subquery_stmt> derived_body exists_subquery exists_select_body
+%type<str_c> derived_alias
 %type<cte_def> cte_def
 %type<cte_list> cte_list cte_opt
 
@@ -325,6 +331,8 @@ selectstatement:
     if ($6.joins != NULL) {
       context->ast_root.joins = $6.joins;
     }
+    context->ast_root.derived_table = $6.derived;
+    context->ast_root.derived_alias = $6.derived_alias;
     context->ast_root.where_expression = $7;
     context->ast_root.groupby_columns = $8;
     context->ast_root.having_expression = $9;
@@ -358,8 +366,45 @@ cte_opt:
  * cross-join over the matching scalar CTEs.  Mandatory in CTE
  * bodies and subqueries, which use inner_select_body. */
 from_clause:
-  T_FROM table_ref join_list           { $$.root_table = $2; $$.joins = $3.head; }
-| %empty                                { $$.root_table = NULL; $$.joins = NULL; }
+  T_FROM table_ref join_list
+  {
+    $$.root_table = $2;
+    $$.joins = $3.head;
+    $$.derived = NULL;
+    $$.derived_alias = LexCString{NULL, 0};
+  }
+/* RONDB-1167: a derived table, as TPC-H Q22 aggregates over one.
+ * RonSQLPreparer::merge_derived_table() folds the body into the statement,
+ * and refuses the join list: it is parsed so that a join with a derived
+ * table is refused with a message that says so, not as a syntax error. */
+| T_FROM T_LEFT derived_body T_RIGHT derived_alias join_list
+  {
+    $$.root_table = NULL;
+    $$.joins = $6.head;
+    $$.derived = $3;
+    $$.derived_alias = $5;
+  }
+| %empty
+  {
+    $$.root_table = NULL;
+    $$.joins = NULL;
+    $$.derived = NULL;
+    $$.derived_alias = LexCString{NULL, 0};
+  }
+
+derived_body:
+  { context->enter_derived_table(); }
+  inner_select_body
+  {
+    AggregationAPICompiler* body_agg = context->leave_derived_table();
+    $$ = $2;
+    $$->agg = body_agg;
+  }
+
+/* MySQL requires the alias and takes it with or without AS. */
+derived_alias:
+  T_AS identifier_c                     { $$ = $2; }
+| identifier_c                          { $$ = $1; }
 
 cte_list:
   cte_def                               { $$ = {$1, $1}; }
@@ -812,7 +857,8 @@ cond_expr:
                                           $$->having_agg.agg_index2 = context->get_agg()->Count($3);
                                           $$->having_agg.arg = $3;
                                         }
-| T_EXISTS T_LEFT subquery T_RIGHT    {
+| T_EXISTS T_LEFT exists_subquery T_RIGHT
+                                        {
                                           initptr($$);
                                           $$->op = T_EXISTS;
                                           $$->subquery.stmt = $3;
@@ -843,26 +889,38 @@ inner_select_body:
   T_SELECT outputlist T_FROM table_ref join_list where_opt
   groupby_opt having_opt orderby_opt limit_opt
   {
-    $$ = context->make_select_statement();
-    $$->do_explain = false;
-    $$->cte_list = NULL;
-    $$->outputs = $2.head;
-    $$->select_list_sql =
-        LexString{(@2).begin, size_t((@2).end - (@2).begin)};
-    $$->root_table = $4;
-    $$->table = $4->name;
-    $$->joins = $5.head;
-    $$->where_expression = $6;
-    $$->groupby_columns = $7;
-    $$->having_expression = $8;
-    $$->orderby_columns = $9;
-    $$->limit = $10;
-    /* FRAGS_PER_WORKER is a main-statement-only hint. */
-    $$->frags_per_worker = 0;
-    $$->is_single_row_cte = false;
-    $$->sql_begin = (@1).begin;
-    $$->sql_end = (@10).end;
+    $$ = context->inner_select(
+        $2.head, LexString{(@2).begin, size_t((@2).end - (@2).begin)},
+        $4, $5.head, $6, $7, $8, $9, $10, (@1).begin, (@10).end);
   }
+
+/* The subquery of EXISTS.  What it selects does not matter to EXISTS, so
+ * beside a SELECT list it takes `*` (TPC-H Q4, Q21 and Q22 write
+ * EXISTS (SELECT * ...)) and an integer constant (SELECT 1): the statement
+ * then has no outputs.  Other subqueries are compared as a value and keep
+ * the SELECT list. */
+exists_subquery:
+  { context->enter_subquery(); }
+  exists_select_body
+  {
+    AggregationAPICompiler* subq_agg = context->leave_subquery();
+    $$ = $2;
+    $$->agg = subq_agg;
+  }
+
+exists_select_body:
+  inner_select_body                     { $$ = $1; }
+| T_SELECT exists_select_list T_FROM table_ref join_list where_opt
+  groupby_opt having_opt orderby_opt limit_opt
+  {
+    $$ = context->inner_select(
+        NULL, LexString{(@2).begin, size_t((@2).end - (@2).begin)},
+        $4, $5.head, $6, $7, $8, $9, $10, (@1).begin, (@10).end);
+  }
+
+exists_select_list:
+  T_MULTIPLY                            { }
+| T_INT                                 { }
 
 interval_type:
   T_MICROSECOND                         { $$ = T_MICROSECOND; }

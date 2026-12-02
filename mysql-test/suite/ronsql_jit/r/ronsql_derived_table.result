@@ -1,0 +1,467 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== dt-1: TPC-H Q22 as it is written ===
+== Query ==
+SELECT cntrycode, COUNT(*) AS numcust, SUM(c_acct) AS totacctbal FROM (SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, c_acct FROM dt_cust WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acct > (SELECT AVG(c_acct) FROM dt_cust WHERE c_acct > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')) AND NOT EXISTS (SELECT * FROM dt_ord WHERE o_cust = c_id)) AS custsale GROUP BY cntrycode ORDER BY cntrycode;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cntrycode	numcust	totacctbal
+13	1	1100
+17	1	800
+31	2	2400
+
+=== dt-2: outputs that are columns, under their own names ===
+== Query ==
+SELECT c_nat, COUNT(*) AS c, SUM(c_acct) AS s FROM (SELECT c_nat, c_acct FROM dt_cust WHERE c_acct > 300) AS d GROUP BY c_nat;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c	s
+0	1	1000
+1	1	900
+12	1	1600
+13	1	400
+19	1	500
+20	1	600
+21	2	2400
+3	1	1100
+5	3	3900
+7	1	800
+8	1	700
+
+=== dt-3: outputs with aliases, as GROUP BY key and in aggregates ===
+== Query ==
+SELECT nat, COUNT(*) AS c, SUM(bal) AS s, MIN(bal) AS lo, MAX(bal) AS hi FROM (SELECT c_nat AS nat, c_acct AS bal FROM dt_cust) AS d GROUP BY nat;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c	s	lo	hi
+0	2	950	-50	1000
+1	1	900	900	900
+12	1	1600	1600	1600
+13	1	400	400	400
+19	1	500	500	500
+20	1	600	600	600
+21	3	2600	200	1500
+3	3	1500	100	1100
+5	3	3900	1200	1400
+7	2	800	0	800
+8	1	700	700	700
+== Explain Query ==
+
+=== dt-4: names qualified with the alias of the derived table ===
+== Query ==
+SELECT d.nat, COUNT(*) AS c, SUM(d.bal) AS s FROM (SELECT c_nat AS nat, c_acct AS bal FROM dt_cust WHERE c_id <> 17) AS d WHERE d.bal > 100 GROUP BY d.nat ORDER BY d.nat;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c	s
+0	1	1000
+1	1	900
+3	2	1400
+5	3	3900
+7	1	800
+8	1	700
+12	1	1600
+13	1	400
+19	1	500
+20	1	600
+21	3	2600
+
+=== dt-5: the alias without AS ===
+== Query ==
+SELECT nat, COUNT(*) AS c FROM (SELECT c_nat AS nat FROM dt_cust WHERE c_acct >= 500) d GROUP BY nat;
+
+Number of output lines, including header: 11
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c
+0	1
+1	1
+12	1
+19	1
+20	1
+21	2
+3	1
+5	3
+7	1
+8	1
+
+=== dt-6: a WHERE of the query, on a SUBSTRING output and on a column output ===
+== Query ==
+SELECT cc, COUNT(*) AS c, SUM(bal) AS s FROM (SELECT SUBSTRING(c_phone, 1, 2) AS cc, c_acct AS bal FROM dt_cust WHERE c_nat <> 5) AS d WHERE cc IN ('13', '31', '17') AND bal > 100 GROUP BY cc;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c	s
+13	2	1400
+17	1	800
+31	3	2600
+
+=== dt-7: outputs the query does not use ===
+== Query ==
+SELECT nat, MAX(bal) AS hi FROM (SELECT c_id, c_name, c_acct AS bal, c_phone, c_nat AS nat FROM dt_cust WHERE c_acct > 0) AS d GROUP BY nat;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	hi
+0	1000
+1	900
+12	1600
+13	400
+19	500
+20	600
+21	1500
+3	1100
+5	1400
+7	800
+8	700
+
+=== dt-8: SUBSTRING in the query of a column output ===
+== Query ==
+SELECT SUBSTRING(ph, 1, 2) AS cc, COUNT(*) AS c FROM (SELECT c_phone AS ph, c_nat FROM dt_cust) AS d WHERE c_nat <> 5 AND SUBSTRING(ph, 1, 1) = '1' GROUP BY cc;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cc	c
+10	2
+11	1
+13	3
+17	2
+18	1
+== Explain Query ==
+
+=== dt-9: GROUP BY and ORDER BY an alias of the SELECT list of the query, LIMIT ===
+== Query ==
+SELECT nat AS k, COUNT(*) AS c, SUM(bal) AS s FROM (SELECT c_nat AS nat, c_acct AS bal FROM dt_cust) AS d GROUP BY k ORDER BY k DESC LIMIT 4;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	c	s
+21	3	2600
+20	1	600
+19	1	500
+13	1	400
+
+=== dt-10: no GROUP BY ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(bal) AS s, MIN(bal) AS lo, MAX(bal) AS hi FROM (SELECT c_acct AS bal FROM dt_cust WHERE c_nat = 5) AS d;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s	lo	hi
+3	3900	1200	1400
+
+=== dt-11: a join in the derived table ===
+== Query ==
+SELECT nat, COUNT(*) AS c, SUM(qty) AS q FROM (SELECT c.c_nat AS nat, o.o_qty AS qty FROM dt_cust AS c JOIN dt_ord AS o ON o.o_cust = c.c_id WHERE o.o_qty > 3) AS d GROUP BY nat ORDER BY nat;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c	q
+3	3	31
+5	2	52
+7	1	31
+8	1	19
+19	1	17
+21	1	5
+
+=== dt-12: HAVING, ORDER BY an aggregate and then the key ===
+== Query ==
+SELECT nat, COUNT(*) AS c, SUM(bal) AS s FROM (SELECT c_nat AS nat, c_acct AS bal FROM dt_cust) AS d GROUP BY nat HAVING COUNT(*) > 1 AND SUM(bal) > 500 ORDER BY s DESC, nat;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c	s
+5	3	3900
+21	3	2600
+3	3	1500
+0	2	950
+7	2	800
+
+=== dt-13: a table alias in the body; names without it in the query and in the body's WHERE ===
+== Query ==
+SELECT c_nat, COUNT(*) AS c, SUM(c_acct) AS s FROM (SELECT cu.c_nat, cu.c_acct FROM dt_cust AS cu WHERE c_acct > 0) AS d GROUP BY c_nat;
+
+Number of output lines, including header: 12
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c	s
+0	1	1000
+1	1	900
+12	1	1600
+13	1	400
+19	1	500
+20	1	600
+21	3	2600
+3	3	1500
+5	3	3900
+7	1	800
+8	1	700
+
+=== dt-14: EXISTS in the WHERE of the derived table and a WHERE of the query ===
+== Query ==
+SELECT nat, COUNT(*) AS c, SUM(bal) AS s FROM (SELECT c_nat AS nat, c_acct AS bal FROM dt_cust WHERE EXISTS (SELECT * FROM dt_ord WHERE o_cust = c_id)) AS d WHERE bal >= 200 GROUP BY nat;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nat	c	s
+19	1	500
+21	1	200
+3	1	300
+5	2	2500
+8	1	700
+
+=== dt-15: no row passes the WHERE of the derived table ===
+== Query ==
+SELECT nat, COUNT(*) AS c FROM (SELECT c_nat AS nat FROM dt_cust WHERE c_acct > 100000) AS d GROUP BY nat;
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+
+=== dt-16: EXISTS (SELECT * ...) ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM dt_cust WHERE EXISTS (SELECT * FROM dt_ord WHERE o_cust = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+8	4300
+
+=== dt-17: EXISTS (SELECT 1 ...) with a condition on the inner table ===
+== Query ==
+SELECT c_nat, COUNT(*) AS c FROM dt_cust WHERE EXISTS (SELECT 1 FROM dt_ord WHERE o_cust = c_id AND o_qty > 10) GROUP BY c_nat;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c
+19	1
+3	1
+5	2
+7	1
+8	1
+
+=== dt-18: NOT EXISTS (SELECT * ...) and NOT EXISTS (SELECT 1 ...) ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(c_acct) AS s FROM dt_cust WHERE NOT EXISTS (SELECT * FROM dt_ord WHERE o_cust = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+11	10150
+== Query ==
+SELECT c_nat, COUNT(*) AS c FROM dt_cust WHERE c_acct > 0 AND NOT EXISTS (SELECT 1 FROM dt_ord WHERE o_cust = c_id AND o_qty > 10) GROUP BY c_nat;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	c
+0	1
+1	1
+12	1
+13	1
+20	1
+21	3
+3	2
+5	1
+7	1
+
+=== dt-e1: a derived table that aggregates, or has ORDER BY and LIMIT ===
+Error handling: RPE
+ronsql_cli caught exception: A derived table is supported only when it selects columns and filters rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and LIMIT. Write a derived table that aggregates as a CTE (WITH ...).
+Error handling: RPE
+ronsql_cli caught exception: A derived table is supported only when it selects columns and filters rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and LIMIT. Write a derived table that aggregates as a CTE (WITH ...).
+Error handling: RPE
+ronsql_cli caught exception: A derived table is supported only when it selects columns and filters rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and LIMIT. Write a derived table that aggregates as a CTE (WITH ...).
+
+=== dt-e2: a derived table joined with a table, and as the joined table ===
+Error handling: RPE
+ronsql_cli caught exception: A derived table joined with other tables is not supported. A derived table is supported as the whole FROM clause.
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM dt_ord AS o JOIN (SELECT c_id FROM dt_cust) AS d ON d.c_id = o.o_cust;
+!                                            ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+
+=== dt-e3: a name that is no output of the derived table ===
+Column 'c_nat' is not an output of the derived table 'd'.
+Error handling: RPE
+ronsql_cli caught exception: Column is not an output of the derived table.
+Column 'c_acct' is not an output of the derived table 'd'.
+Error handling: RPE
+ronsql_cli caught exception: Column is not an output of the derived table.
+Column 'c_acct' is not an output of the derived table 'd'.
+Error handling: RPE
+ronsql_cli caught exception: Column is not an output of the derived table.
+Column 'c_acct' is not an output of the derived table 'd'.
+Error handling: RPE
+ronsql_cli caught exception: Column is not an output of the derived table.
+
+=== dt-e4: a name qualified with the table of the body ===
+Unknown table 'dt_cust' in column 'dt_cust.c_acct'. The query reads the derived table 'd' only.
+Error handling: RPE
+ronsql_cli caught exception: Unknown table in a column of a query on a derived table.
+
+=== dt-e5: two outputs with one name ===
+The derived table 'd' has two outputs named 'x'.
+Error handling: RPE
+ronsql_cli caught exception: Duplicate column name in a derived table.
+
+=== dt-e6: a SUBSTRING output in an aggregate, in a SUBSTRING, and in ORDER BY alone ===
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is a SUBSTRING is supported in the SELECT list, GROUP BY, ORDER BY and WHERE of the query on the derived table, not in an aggregate function.
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING of an output of a derived table that is a SUBSTRING is not supported.
+Error handling: RPE
+ronsql_cli caught exception: ORDER BY an output of a derived table that is a SUBSTRING is supported only when the SELECT list has that output.
+
+=== dt-e7: a subquery in the WHERE of the query on the derived table ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery in the WHERE or HAVING of a query on a derived table is not supported. A subquery in the WHERE of the derived table is.
+
+=== dt-e8: an output with the name of another column that the body uses ===
+The output 'c_nat' of the derived table 'd' has the name of another column that the derived table or a subquery in it uses. Give the output another alias.
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table has the name of another column used inside it.
+
+=== dt-e9: no alias; a derived table in a subquery ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM (SELECT c_acct FROM dt_cust);
+!                                                       ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM dt_cust WHERE c_acct > (SELECT MAX(x) FROM (SELECT c_acct AS x FROM dt_cust) AS d);
+!                                                                      ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+
+=== dt-e10: * and a constant as what a scalar or IN subquery selects ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM dt_cust WHERE c_id IN (SELECT * FROM dt_ord);
+!                                                         ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM dt_cust WHERE c_acct > (SELECT 1 FROM dt_ord);
+!                                                          ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_derived_table_jit_fallback_delta;
+ronsql_derived_table_jit_fallback_delta
+0

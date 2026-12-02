@@ -1331,6 +1331,47 @@ Not used by SUBSTRING (it reads the column whole). Found while planning:
   (11 partial reads; its JIT mirror delta went from 1458 to 1546,
   8 fragments for each new scan).
 
+#### TPC-H Q22 as written (plan agreed 2026-12-01)
+
+Q22 as written needs three things beside SUBSTRING: a derived table in
+FROM, `SELECT *` in EXISTS, and a NOT EXISTS over more than 1000 keys.
+Steps:
+1. **Derived table and the EXISTS select list: done 2026-12-02.**
+   - `FROM (SELECT ...) [AS] alias` as the whole FROM of the main
+     statement.  The body is parsed as a scope of its own
+     (Context::enter_derived_table) and folded into the statement by
+     `merge_derived_table()`, the first rewrite of parse(): the body's
+     tables, joins and WHERE become the statement's, and a name of the
+     query that names an output of the body becomes the column or the
+     SUBSTRING the output is.  SELECT list, GROUP BY, ORDER BY and WHERE
+     are rewritten in place; an argument of an aggregate function keeps
+     its registry entry, which takes the name and qualifier of the
+     output's column.  EXPLAIN reports the merge.
+   - Merged: a body without aggregate, GROUP BY, HAVING, ORDER BY and
+     LIMIT, whose outputs are columns and SUBSTRINGs of columns.  Its
+     WHERE can have subqueries; they become subqueries of the main WHERE.
+   - Refused: a derived table that aggregates (the message says to write
+     it as a CTE), a derived table joined with other tables, a subquery in
+     the query around the derived table, a name that is no output, a
+     SUBSTRING output inside an aggregate function, and an output whose
+     name is another column that the body uses and that an aggregate of
+     the query loads.  A derived table inside a subquery or a CTE body,
+     and as the joined table of a JOIN, is a syntax error.
+   - The subquery of EXISTS takes `*` and an integer constant beside a
+     SELECT list (`exists_subquery` in the grammar); such a statement has
+     no outputs.  EXISTS runs as before, through the key list.
+   - Test: ronsql.ronsql_derived_table (dt-1 is Q22 as written, on tables
+     where fewer than 1000 customers have orders) and its ronsql_jit
+     mirror (fallback delta 0).
+2. Anti-join against the real table for NOT EXISTS, pushed with the
+   aggregation (DBSPJ, DBLQH, DBTUP, NDB API): not started.
+3. RonSQL: NOT EXISTS as that join: not started.
+4. EXISTS as a pushed join: not started.
+
+Open: a derived table that aggregates could become a CTE named by its
+alias (`FROM (SELECT ... GROUP BY ...) AS x` is `WITH x AS (...) ... FROM
+x`); not decided, refused for now.
+
 ## Training module deliverable
 
 Target: /Users/mikael/github/hops_slideware/2026-10/ronsql_parser_training/index.html

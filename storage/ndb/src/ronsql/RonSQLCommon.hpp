@@ -538,6 +538,13 @@ struct SelectStatement
   // Context::leave_subquery(). The main query's aggregator lives on
   // QueryScope::agg and is not stored here.
   AggregationAPICompiler* agg = NULL;
+
+  // RONDB-1167: FROM (SELECT ...) [AS] alias, a derived table.  Only the
+  // main statement has one: its body and its alias, with root_table NULL.
+  // RonSQLPreparer::merge_derived_table() folds the body into the
+  // statement during parse() and sets derived_table back to NULL.
+  SelectStatement* derived_table = NULL;
+  LexCString derived_alias = LexCString{NULL, 0};
 };
 
 struct CteDefinition
