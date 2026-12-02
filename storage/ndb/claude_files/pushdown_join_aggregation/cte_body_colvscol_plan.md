@@ -27,6 +27,10 @@ typed registers, and the JIT refuses register ops in a standalone scan
 filter (`ndb_jit_bridge_translate_scan_filter`, `allow_reg_ops=0`), one
 count per compile attempt of the child scan's filter. The other new
 pairs are same-type (`BRANCH_ATTR_OP_ATTR`), which the bridge takes.
+The JIT then learned register ops in scan filters, with a per-row
+interpreter fallback on the scan-filter path
+(`compiled_interpreter/STATUS_AND_NEXT_STEPS.md`, 2026-12-02), which
+brings the pin back to 0.
 
 Outcome log:
 - **W0**: the D4 hang does NOT reproduce on current binaries — probe ran

@@ -1892,8 +1892,12 @@ static JitBridgeReason translate_embedded_block(
          * The offset is a wire constant, so the interpreter's
          * runtime MAX_HEAP_OFFSET check becomes a compile-time
          * bound: out-of-range programs reject (the interpreter
-         * would error the query — the fallback reproduces that). */
-        if (!allow_reg_ops) {
+         * would error the query — the fallback reproduces that).
+         * RONDB-1124: a standalone scan filter (no linked ops) has
+         * register ops but no heap the program wrote — the values a
+         * heap read relies on come from READ_LINKED_TO_MEM — so the
+         * read stays refused there. */
+        if (!allow_reg_ops || !allow_linked_ops) {
           if (out_err) {
             out_err->reason         = JIT_BRIDGE_UNSUPPORTED_OP;
             out_err->offending_word = outer_word_pos + 1 + emb_pc;
@@ -2772,8 +2776,8 @@ static JitBridgeReason translate_embedded_block(
 
     /* RONDB-1124: check the registers this instruction reads, then
      * carry the path state to the branch target and past this
-     * instruction.  Only the aggregation path lowers register
-     * instructions (allow_reg_ops). */
+     * instruction.  Register instructions are lowered only with
+     * allow_reg_ops (the aggregation path and scan filters). */
     if (path_live) {
       if (allow_reg_ops) {
         uint8_t reads = 0;
@@ -2917,6 +2921,18 @@ JitBridgeReason ndb_jit_bridge_translate_scan_filter(
   PendingCaseJump pending_case_jumps[BC_MAX_OPS];
   uint16_t n_pending_case_jumps = 0;
   uint32_t refuse_code = BR_NO_REFUSE_CODE;
+  /* RONDB-1124: register ops are admitted. NdbScanFilter::cmp_typed
+   * (two numeric columns of different types) reads both columns into
+   * registers, guards each with BRANCH_REG_EQ_NULL and compares them
+   * with BRANCH_*_REG_REG. A row the register model cannot represent
+   * (a NULL load without a guard, BIGINT UNSIGNED, FLOAT or DOUBLE
+   * behind a plain load) sets row_fallback, and
+   * dbtup_jit_invoke_scan_filter has DBTUP re-run that row on the
+   * interpreter, as the aggregation path does. Register imports from an
+   * outer program, linked reads and heap reads stay refused: a scan
+   * filter has none of those sources. Register arithmetic stays refused
+   * too: its fallback edge is a pending case jump, which the check
+   * below rejects. */
   JitBridgeReason rc =
       translate_embedded_block(filter_prog, n_words, out_prog, out_err,
                                /*outer_word_pos=*/0,
@@ -2926,7 +2942,7 @@ JitBridgeReason ndb_jit_bridge_translate_scan_filter(
                                /*allow_linked_ops=*/0,
                                /*allow_attr_op_arg=*/1,
                                /*attr_op_arg_base=*/0,
-                               /*allow_reg_ops=*/0,
+                               /*allow_reg_ops=*/1,
                                pending_case_jumps,
                                &n_pending_case_jumps,
                                &refuse_code,

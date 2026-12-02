@@ -6477,6 +6477,7 @@ int Dbtup::interpreterStartLab(Signal *signal, KeyReqStruct *req_struct) {
         abort();
       }
 #endif
+      bool run_interpreter = (jit_filter == nullptr);
       if (jit_filter != nullptr) {
         jamDebug();
         /* prog_buf = the exec region (the filter program); the helper reads
@@ -6490,11 +6491,11 @@ int Dbtup::interpreterStartLab(Signal *signal, KeyReqStruct *req_struct) {
         const Uint32 RsubPC = RinstructionCounter + RexecRegionLen +
                               RfinalUpdateLen + RfinalRLen;
         int jit_error = 0;
-        bool accepted = dbtup_jit_invoke_scan_filter(
+        const DbtupJitFilterVerdict verdict = dbtup_jit_invoke_scan_filter(
             this, req_struct, reinterpret_cast<JitEntry>(jit_filter),
             &cinBuffer[RinstructionCounter], &cinBuffer[RsubPC], RsubLen,
             &jit_error);
-        if (unlikely(jit_error != 0)) {
+        if (unlikely(verdict == DBTUP_JIT_FILTER_ERROR)) {
           jam();
           /* A cold-call helper hit a kernel-eval error (ronsql_jit item
            * 12 made this reachable: LIKE pushed on a column type with no
@@ -6502,10 +6503,10 @@ int Dbtup::interpreterStartLab(Signal *signal, KeyReqStruct *req_struct) {
            * a negative handler return: TUPKEY_abort with the code. */
           return TUPKEY_abort(req_struct, jit_error);
         }
-        if (accepted) {
+        if (likely(verdict == DBTUP_JIT_FILTER_ACCEPT)) {
           jamDebug();
           RinstructionCounter += RexecRegionLen;
-        } else {
+        } else if (verdict == DBTUP_JIT_FILTER_REJECT) {
           jamDebug();
           /* Row rejected by the JIT filter — same disposition as the
            * interpreter's EXIT_REFUSE for a scan: TUPKEY_abort with the
@@ -6517,8 +6518,30 @@ int Dbtup::interpreterStartLab(Signal *signal, KeyReqStruct *req_struct) {
            * skip-row vs abort-scan from this code (626/899 => skip). */
           return TUPKEY_abort(req_struct,
                               scan_rec_ptr->m_jit_filter_reject_code);
+        } else {
+          jamDebug();
+          /* RONDB-1124: DBTUP_JIT_FILTER_FALLBACK. The JIT could not
+           * finish this row (a value its register model cannot
+           * represent, such as a NULL without a guard or a BIGINT
+           * UNSIGNED); its run was discarded and the row runs on the
+           * interpreter below, which gives the exact verdict. The
+           * aggregation path does the same per row. */
+#ifdef ERROR_INSERT
+          /* ERROR_INSERT 4060: as on the aggregation path, a per-row
+           * fallback enters the interpreter, which the canary forbids. */
+          if (jit_error_inserted(4060)) {
+            g_eventLogger->error(
+                "ERROR_INSERT 4060: a row of a JIT-compiled scan filter "
+                "(RexecRegionLen=%u) fell back to the interpreter. Aborting "
+                "per test directive.",
+                RexecRegionLen);
+            abort();
+          }
+#endif
+          run_interpreter = true;
         }
-      } else {
+      }
+      if (run_interpreter) {
         Uint32 RsubPC= RinstructionCounter + RexecRegionLen
           + RfinalUpdateLen + RfinalRLen;
         TnoDataRW= interpreterNextLab(signal,
