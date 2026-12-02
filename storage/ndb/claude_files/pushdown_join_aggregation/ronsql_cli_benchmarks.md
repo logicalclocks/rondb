@@ -625,6 +625,23 @@ of lookups into small tables that ends in a filter by the list of keys
 that pass, when the list is short. That needs the row counts RonSQL does
 not have (see "no selectivity estimate" above).
 
+### Q4: the CTE starts from the orders of the quarter
+
+Q4's rewritten form changed on 2026-12-02 (`64aeeab151d`). The first one
+started its CTE from `lineitem`, because a CTE body could compare two
+columns (`l_commitdate < l_receiptdate`) only on its first table: it read
+every lineitem (1.2M at scale factor 0.2), about 63 % of them late, and
+looked up the order of each late one to drop about 96 % of them by date.
+RonSQL took more than ten times MySQL's time. The present form starts
+from the orders of the quarter (`idx_orders_orderdate`, about 11.4k) and
+compares the two dates on `lineitem`, the child, keyed on `l_orderkey`,
+the order MySQL reads the official query in; RonSQL now accepts such a
+comparison on any table of a CTE body (`body_filter.inc` Group 10).
+Scale factor 0.2, release build, `.bench_tpch all q4 1 3`: RonSQL 24.2 ms,
+MySQL 66.5 ms on the same form, 2.7x faster. The join alone outside a CTE
+(it counts late lines, not orders) took 49.7 ms on RonSQL and 89.0 ms on
+MySQL, one request each through the CLI.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
