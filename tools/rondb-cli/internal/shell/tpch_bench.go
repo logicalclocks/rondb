@@ -382,6 +382,7 @@ func tpchBenchCompletions() []readline.PrefixCompleterInterface {
 		readline.PcItem("rewritten", run...),
 		readline.PcItem("official", run...),
 		readline.PcItem("all", run...),
+		readline.PcItem("skew", tpchSkewCompletions()...),
 	}
 	for i := range tpchQueries {
 		items = append(items, readline.PcItem(tpchQueries[i].label(), run...))
@@ -403,6 +404,12 @@ func tpchUsage() string {
   .bench_tpch all [qN ...] [T] [N] [engine]        Phase 1, then phase 2
   .bench_tpch official [qN ...] [T] [N]            The official formulations on the MySQL server
   .bench_tpch <qN> [qN ...] [T] [N] [engine]       Every form of the named queries
+  .bench_tpch skew [layout ...] [query ...] [T] [N] [engine]
+                                            The customers of one nation (thousands of rows, hundreds
+                                            kept) in a table partitioned by nation (key), a fanout
+                                            table on it (z2, z4 ...) and one partitioned by its whole
+                                            primary key (pk); default every layout, 1 x 100.
+                                            Queries: scan_agg, scan_rows, join_agg, join_rows
   qN: the queries to run (q4, q4 q18 or q4,q18).  Every query when none is named.
   --show: with check, verify or a run, print the SQL of each statement.
   --straight: with verify, a run or explain ... mysql, the MySQL server joins in the order
@@ -441,6 +448,8 @@ func (s *Shell) runBenchTPCH(args []string) error {
 		return s.tpchCheck(rest)
 	case "verify":
 		return s.tpchVerify(rest)
+	case "skew":
+		return s.tpchBenchSkew(rest)
 	case "original", "rewritten", "official", "all":
 		opts, err := s.parseTPCHRunOpts(rest, sub == "official")
 		if err != nil {
@@ -1665,17 +1674,23 @@ func (s *Shell) parseTPCHRunOpts(args []string, mysqlOnly bool) (tpchRunOpts, er
 	return o, nil
 }
 
-// tpchResult is one line of a summary: one form of one query on the
-// engines that ran it.
-type tpchResult struct {
-	query     *tpchQuery
-	form      tpchForm
+// tpchSides is what one statement gave on the engines that ran it: the
+// figures, the error and the DBSPJ counters of each.
+type tpchSides struct {
 	ronsql    *benchRunStats
 	ronsqlErr error
 	ronsqlSPJ *tpchSPJRun
 	mysql     *benchRunStats
 	mysqlErr  error
 	mysqlSPJ  *tpchSPJRun
+}
+
+// tpchResult is one line of a summary: one form of one query on the
+// engines that ran it.
+type tpchResult struct {
+	query *tpchQuery
+	form  tpchForm
+	tpchSides
 }
 
 // tpchSPJSentCounters are the DBSPJ counters of ndbinfo.counters that
@@ -1793,15 +1808,22 @@ func (s *Shell) tpchSPJProbe(run *tpchSPJRun) func() func(int64) {
 	}
 }
 
-// tpchRunForm benchmarks one form on the selected engines.  With the
-// MySQL connection it also reads the DBSPJ counters of each run.
+// tpchRunForm benchmarks one form on the selected engines.
 func (s *Shell) tpchRunForm(q *tpchQuery, f tpchForm, o tpchRunOpts) tpchResult {
 	res := tpchResult{query: q, form: f}
-	entry := q.benchEntry(f)
 	if o.showSQL {
 		tpchPrintSQL(q, f)
 	}
-	if o.ronsql && f != tpchFormOfficial {
+	res.tpchSides = s.tpchRunSides(q.benchEntry(f), o.ronsql && f != tpchFormOfficial, o)
+	return res
+}
+
+// tpchRunSides benchmarks one statement on RonSQL when runRonSQL and on
+// the MySQL server when o.mysql, with the MySQL settings of o.  With the
+// MySQL connection it also reads the DBSPJ counters of each run.
+func (s *Shell) tpchRunSides(entry *RonSQLBenchQuery, runRonSQL bool, o tpchRunOpts) tpchSides {
+	var res tpchSides
+	if runRonSQL {
 		onRonSQL := *entry
 		if s.mysqlClient != nil {
 			res.ronsqlSPJ = &tpchSPJRun{}

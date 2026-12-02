@@ -362,6 +362,7 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 .bench_tpch rewritten [qN ...] [T] [N]  Phase 2: the rewritten queries
 .bench_tpch all [qN ...] [T] [N] [engine]  Both phases (engine: both | ronsql | mysql; default 1 thread x 3 requests)
 .bench_tpch official [qN ...] [T] [N]   The official formulations on the MySQL server
+.bench_tpch skew [layout ...] [query ...] [T] [N] [engine]  One nation's customers per layout (fanout gain)
 ```
 
 `qN` names the queries to run (`q4`, `q4 q18` or `q4,q18`); every query runs
@@ -413,6 +414,44 @@ the cost of the fanout with the partitioning by key:
 .load_tpch 0.2 --fanout 4
 .bench_tpch indexes
 .bench_tpch all 1 3
+```
+
+That comparison shows what a fanout table costs, not what it gains: a
+TPC-H key has few rows (1 to 7 lineitems per order), and a join over many
+orders reaches every fragment in both layouts. A fanout table gains where
+a scan reads the many rows of one key, which it then reads in `Z` fragments
+in parallel instead of in one. `.bench_tpch skew` makes that case on the
+TPC-H data: the customers of one nation (6000 at scale factor 1), of which
+the filter `c_mktsegment = 'BUILDING' AND c_acctbal > 5000.00` keeps about
+550. It copies `customer` into `customer_nation`, keyed by
+`(c_nationkey, c_custkey)`, once per layout, and runs four queries in each:
+
+| layout | `customer_nation` | a scan of one nation reads |
+|--------|-------------------|----------------------------|
+| `key` | `PARTITION BY KEY (c_nationkey)` | one fragment |
+| `z2`, `z4` ... | `PARTITION_HASH=1:1:Z` | `Z` fragments, in parallel |
+| `pk` | partitioned by the whole primary key | every fragment |
+
+| query | shape |
+|-------|-------|
+| `scan_agg` | `COUNT`, `SUM`, `MAX` over the kept customers of a random nation, one scan |
+| `scan_rows` | the kept customers of a random nation, as rows |
+| `join_agg` | a pushed join from a random supplier to the kept customers of its nation, aggregated |
+| `join_rows` | the same join, as rows |
+
+The layouts default to `key`, the fanouts 2, 4, 8 ... up to the partition
+count, and `pk`; the runs to 1 thread x 100 requests. The summary gives
+each query in each layout, its fragment scans, and its average latency
+against the `key` layout (`vs key`, above `1.00x` faster). In a fanout
+layout the RonSQL EXPLAIN must show the pruning of the scan
+(`Pruning: fanout interval of Z fragments on (c_nationkey)`), or the run
+warns. `customer_nation` stays in the last layout; `.drop_tpch` drops it
+with the database.
+
+```
+.bench_tpch skew                  # every layout, 1 x 100, both engines
+.bench_tpch skew key z4 8 200     # key and fanout 4, 8 threads x 200
+.bench_tpch skew join_rows ronsql
 ```
 
 `.bench_tpch` runs all 22 TPC-H queries. Each has up to three forms: the

@@ -4332,6 +4332,8 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     .bench_tpch all [qN ...] [T] [N] [engine]  Phase 1, then phase 2 (engine: both | ronsql | mysql; default both, 1x3)
     .bench_tpch official [qN ...] [T] [N]  The official formulations on the MySQL server
     .bench_tpch <qN> [qN ...] [T] [N] [engine]  Every form of the named queries
+    .bench_tpch skew [layout ...] [query ...] [T] [N] [engine]  A scan of one nation's customers in each layout:
+                                         key, fanout z2 z4 ..., pk (the gain of fanout tables)
     qN names the queries to run (q4, q4 q18 or q4,q18); every query when none is named
     --show prints the SQL of each statement that check, verify or a run executes
     --straight makes the MySQL server join in the order of the statement (SELECT STRAIGHT_JOIN),
@@ -4507,6 +4509,17 @@ Common parameters:
      .load_tpch 0.2 --fanout 4       The same data, lineitem and partsupp with fanout 4
      .bench_tpch indexes
      .bench_tpch all 1 3
+   TPC-H has no query that gains from a fanout table: its keys have few
+   rows.  .bench_tpch skew makes one: the customers of one nation (6000
+   at SF 1, about 550 of them kept by its filter), in a copy of customer
+   keyed by (c_nationkey, c_custkey) that it creates again in each layout:
+   key (a nation in one fragment), z2, z4 ... (a fanout table, a nation
+   in that many fragments, read in parallel) and pk (a nation in every
+   fragment).  The summary gives each query in each layout, and its
+   latency against the key layout.
+     .bench_tpch skew                Every layout up to the partition count, 1 x 100
+     .bench_tpch skew key z4 8 200   The key layout and fanout 4, 8 threads x 200
+     .bench_tpch skew join_rows ronsql  One query, on RonSQL only
 
    RonSQL joins in the order the statement gives, so each form names its
    tables in the order that reads the fewest rows.  MySQL chooses its own
