@@ -38,6 +38,20 @@ non-zero pins (`testInterpreterTypedRegs` 1458, `ronsql_fs_fuzz_spec` 136,
 `ndb_push_agg_case_arm_types` 17, `ronsql_in_list_spj` 8,
 `ronsql_cte_dd_bigquery` 2) fall where their rejects are register ops in
 scan filters.
+**Run 2026-12-02 (debug build, `8d57e468df4` + `6749613917e`):**
+bridge_tests green after T75e (a scan filter that only loads a double
+constant, pinned as refused) became an acceptance test; the four JIT
+suites green. `ronsql_cte_dd_filter` passed at 0 as predicted; one other
+pin moved, `testInterpreterTypedRegs` 1458 → 1049 (re-recorded): 409
+programs of constant loads, column loads and register compares now
+compile. The node log's fallback families of the remaining 1049 are all
+scan-filter refusals this change keeps: reason 1 (opcodes the JIT has
+no lowering for: bitwise, shifts, DIV/MOD, heap reads and writes, NULL
+and 32-bit constants, special instructions), reason 8 (ADD/MUL of two
+LOAD_DOUBLE_CONST: no double arithmetic) and reason 9 (a compare and an
+ADD of registers no instruction wrote: the interpreter fails such rows).
+The other seven non-zero pins did not move: their rejects are not
+register ops in scan filters.
 
 ## Session 2026-09-04 — rebase onto latest CTE development + stable merges
 
