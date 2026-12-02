@@ -577,3 +577,42 @@ them, so each change shows in the result diff.
     `lineitem` and `partsupp` of an older `.load_tpch`, partitioned by
     the whole primary key, still do (Q3, Q10, Q18 and Q21 took 12 to
     24 % longer on that layout at scale factor 0.2).
+  - `.bench_tpch skew` (2026-12-02, `8a508bdbbbc`, `3cd71faa616`) is
+    the case a fanout table is for, the one that motivated it: hundreds
+    of rows among thousands of one key, wanted in milliseconds. It copies
+    `customer` into `customer_nation`, keyed by `(c_nationkey,
+    c_custkey)` (6000 customers per nation at scale factor 1, of which
+    `c_mktsegment = 'BUILDING' AND c_acctbal > 5000.00` keeps about
+    550), creates it again in each layout (`key`: `PARTITION BY KEY
+    (c_nationkey)`; `zN`: `PARTITION_HASH=1:1:N`; `pk`: the whole
+    primary key) and runs on RonSQL and MySQL a scan of one nation
+    (`scan_agg`, `scan_rows`) and a join from one supplier, by its
+    primary key, to the customers of its nation (`join_agg`,
+    `join_rows`), with the speedup against `key`.
+  - Result, scale factor 0.2 (1229 customers in nation 0, 107 kept), 4
+    partitions, 100 requests: a scan of one nation took 480 to 590 us
+    in `key`, 340 to 370 us in `z2` (1.4 to 1.6x) and 260 to 280 us in
+    `z4` and `pk` (1.8 to 2.3x), alike on both engines: about 190 us
+    plus 0.24 us per row of the nation in one fragment. `z4` and `pk`
+    read the same 4 fragments here; with more partitions than `Z`, `pk`
+    reads fragments without rows of the nation too. The joins gained
+    1.2 to 1.3x on RonSQL and 1.5 to 2.1x on MySQL, which reads the
+    supplier as a constant and runs the single-table scan.
+  - The first runs found two faults, neither in F1 to F5:
+    - `customer_nation` had the columns of `customer` in their order.
+      NDB orders the primary key by column position, so `c_custkey` was
+      its base key: a nation sat in one fragment in `z4`
+      (`ndb_select_all --rowid`), and no scan on `c_nationkey` was
+      pruned. `3cd71faa616` puts `c_nationkey` first; `bdc8dfdadd9`
+      and `d4d086e88d8` make `CREATE TABLE` refuse such a table
+      (`partition_hash_fanout_plan.md`, validation).
+    - A RonSQL join root that binds the whole primary key, or the base
+      key of a fanout table, scanned every fragment: NdbQuery checked a
+      root for pruning only for a bound from `setBound()` (mysqld's),
+      not for one of the query definition (RonSQL's). The join `frags`
+      were 5, 6, 8 and 8 for `key`, `z2`, `z4` and `pk`: 4 of supplier
+      and 1, 2, 4 and 4 of `customer_nation`. `ff4d0ce960b` fixes it,
+      for tables without fanout too (no TPC-H query has such a root);
+      `ronsql_join_prune` counts the fragment scans. The join numbers
+      above are from before the fix, which should give `frags` of 2,
+      3, 5 and 5.
