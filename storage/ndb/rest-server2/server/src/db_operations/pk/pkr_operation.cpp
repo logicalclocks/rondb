@@ -429,8 +429,9 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
           if (use_blob_values == false) {
             use_blob_values = true;
             m_single_transaction = true;
+            /* One per column read: all of them (numReadColumns is 0). */
             key_op->m_blob_handles = (NdbBlob**)
-              amalloc->alloc_bytes(sizeof(NdbBlob*) * numReadColumns, 8);
+              amalloc->alloc_bytes(sizeof(NdbBlob*) * numColumns, 8);
             if (unlikely(key_op->m_blob_handles == nullptr)) {
               return RS_SERVER_ERROR(
                   std::string(
