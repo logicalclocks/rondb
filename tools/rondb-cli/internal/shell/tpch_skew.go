@@ -77,17 +77,24 @@ const (
 	tpchSkewJoinFilter = "c.c_mktsegment = 'BUILDING' AND c.c_acctbal > 5000.00"
 )
 
-// tpchSkewColumns are the columns of customer, in its order, which
-// customer_nation has too.
-const tpchSkewColumns = "c_custkey, c_name, c_address, c_nationkey, c_phone, c_acctbal, c_mktsegment, c_comment"
+// tpchSkewColumns are the columns of customer_nation, in its order: those
+// of customer, with the primary key first.
+const tpchSkewColumns = "c_nationkey, c_custkey, c_name, c_address, c_phone, c_acctbal, c_mktsegment, c_comment"
 
 // tpchSkewDDL is customer keyed by its nation first.  The layout adds the
 // partitioning (tpchSkewLayout.ddl).
+//
+// NDB orders the primary-key columns of a table by their position in the
+// table, not by PRIMARY KEY (...), and PARTITION_HASH=1:1:N takes the
+// first of them as the base key.  c_nationkey is therefore the first
+// column: after c_custkey it would make c_custkey the base key, and the
+// rows of a nation would sit in one fragment in layout zN for N equal to
+// the partition count.
 const tpchSkewDDL = `CREATE TABLE tpch.customer_nation (
+		c_nationkey INT NOT NULL,
 		c_custkey INT NOT NULL,
 		c_name VARCHAR(25) NOT NULL,
 		c_address VARCHAR(40) NOT NULL,
-		c_nationkey INT NOT NULL,
 		c_phone CHAR(15) NOT NULL,
 		c_acctbal DECIMAL(15,2) NOT NULL,
 		c_mktsegment CHAR(10) NOT NULL,

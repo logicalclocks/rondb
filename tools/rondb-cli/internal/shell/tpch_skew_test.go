@@ -28,6 +28,7 @@ package shell
 import (
 	"math/rand"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,27 +37,39 @@ import (
 
 // customer_nation is customer keyed by its nation first, in each layout.
 func TestTPCHSkewLayouts(t *testing.T) {
-	// the column definitions of customer, in its order
+	// the column definitions of a DDL, in its order
 	columnLine := regexp.MustCompile(`(?m)^\s*(c_[a-z]+) (.*),$`)
-	columns := func(ddl string) string {
+	columns := func(ddl string) []string {
 		var lines []string
 		for _, m := range columnLine.FindAllStringSubmatch(ddl, -1) {
 			lines = append(lines, m[1]+" "+m[2])
 		}
-		return strings.Join(lines, "; ")
+		return lines
 	}
-	if got, want := columns(tpchSkewDDL), columns(tpchTableDDL["customer"]); got != want || got == "" {
+	sorted := func(lines []string) string {
+		s := append([]string(nil), lines...)
+		sort.Strings(s)
+		return strings.Join(s, "; ")
+	}
+	skew := columns(tpchSkewDDL)
+	if got, want := sorted(skew), sorted(columns(tpchTableDDL["customer"])); got != want || got == "" {
 		t.Errorf("the columns of customer_nation:\n %s\nare not those of customer:\n %s", got, want)
 	}
 	var names []string
-	for _, m := range columnLine.FindAllStringSubmatch(tpchTableDDL["customer"], -1) {
-		names = append(names, m[1])
+	for _, line := range skew {
+		names = append(names, strings.Fields(line)[0])
 	}
 	if got := strings.Join(names, ", "); got != tpchSkewColumns {
-		t.Errorf("tpchSkewColumns %q, the columns of customer are %q", tpchSkewColumns, got)
+		t.Errorf("tpchSkewColumns %q, the columns of customer_nation are %q", tpchSkewColumns, got)
 	}
 	if !strings.Contains(tpchSkewDDL, "PRIMARY KEY (c_nationkey, c_custkey)") {
 		t.Error("customer_nation is not keyed by (c_nationkey, c_custkey)")
+	}
+	// NDB orders the primary-key columns by their position in the table,
+	// and PARTITION_HASH=1:1:N takes the first as the base key: the key
+	// columns must come first, in key order.
+	if len(names) < 2 || names[0] != "c_nationkey" || names[1] != "c_custkey" {
+		t.Errorf("the columns of customer_nation start %v, want c_nationkey, c_custkey", names)
 	}
 	for _, c := range []struct {
 		layout tpchSkewLayout

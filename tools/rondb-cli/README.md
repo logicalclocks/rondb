@@ -424,7 +424,10 @@ in parallel instead of in one. `.bench_tpch skew` makes that case on the
 TPC-H data: the customers of one nation (6000 at scale factor 1), of which
 the filter `c_mktsegment = 'BUILDING' AND c_acctbal > 5000.00` keeps about
 550. It copies `customer` into `customer_nation`, keyed by
-`(c_nationkey, c_custkey)`, once per layout, and runs four queries in each:
+`(c_nationkey, c_custkey)`, once per layout, and runs four queries in each.
+`c_nationkey` is its first column: NDB orders the primary-key columns by
+their position in the table, not by `PRIMARY KEY (...)`, and
+`PARTITION_HASH` takes its base key from the first of them.
 
 | layout | `customer_nation` | a scan of one nation reads |
 |--------|-------------------|----------------------------|
