@@ -310,8 +310,11 @@ LIMIT 10;`,
 		},
 		Missing: []string{"subquery-cap"},
 		Dialect: []string{"date-literal", "select-star"},
-		Note: "The rewrite holds the qualifying orders in a CTE (lineitem first: a CTE body compares two columns " +
-			"only on its first table) and the main query regroups it by priority.",
+		Note: "The rewrite holds the qualifying orders in a CTE and the main query regroups it by priority. The " +
+			"CTE starts from the orders of the quarter (idx_orders_orderdate) and compares the two dates on " +
+			"lineitem, the child, as MySQL reads the query; starting from lineitem, as the rewrite had to before a " +
+			"CTE body could compare two columns of a table other than its first, read every lineitem and looked " +
+			"up the order of each late one, about ten times slower.",
 		Official: `SELECT o_orderpriority, COUNT(*) AS order_count
 FROM orders
 WHERE o_orderdate >= DATE '1993-07-01'
@@ -323,11 +326,11 @@ GROUP BY o_orderpriority
 ORDER BY o_orderpriority;`,
 		Rewritten: `WITH late AS (
   SELECT o.o_orderkey AS ok, o.o_orderpriority AS pri, COUNT(*) AS n
-  FROM lineitem AS l
-  JOIN orders AS o ON o.o_orderkey = l.l_orderkey
-  WHERE l.l_commitdate < l.l_receiptdate
-    AND o.o_orderdate >= '1993-07-01'
+  FROM orders AS o
+  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
+  WHERE o.o_orderdate >= '1993-07-01'
     AND o.o_orderdate < '1993-10-01'
+    AND l.l_commitdate < l.l_receiptdate
   GROUP BY o.o_orderkey, o.o_orderpriority)
 SELECT late.pri AS o_orderpriority, COUNT(*) AS order_count
 FROM late

@@ -1175,9 +1175,13 @@ SELECT f.g, f.n FROM f|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH sup AS (SELECT s_nationkey AS k, COUNT(*) AS n FROM supplier WHERE s_acctbal < s_margin GROUP BY s_nationkey) SELECT sup.k, SUM(sup.n) FROM nation AS na JOIN sup ON sup.k = na.n_nationkey GROUP BY sup.k;' 2>&1
 
 --echo
---echo === filter-P4 (rejection): pair on a non-root op of a join body ===
+--echo === filter-P4 (rejection): pair of columns of two tables of a join body ===
+# RONDB-1124: a pair of two columns of one table is accepted on any op of
+# a join body (Group 10); a pair across two tables stays refused.  The
+# probe before it had unqualified columns in ON and failed with a syntax
+# error, so it never reached the gate.
 --error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH j AS (SELECT o_custkey AS k, COUNT(*) AS n FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE l_quantity < l_partkey GROUP BY o_custkey) SELECT j.k, SUM(j.n) FROM customer AS c JOIN j ON j.k = c.c_custkey GROUP BY j.k;' 2>&1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH j AS (SELECT c.c_custkey AS k, COUNT(*) AS n FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey WHERE c.c_custkey < o.o_clerk GROUP BY c.c_custkey) SELECT j.k, j.n FROM j;' 2>&1
 
 # =====================================================================
 # Group 9 — string col-vs-col on CTE OUTPUTS in the main WHERE
@@ -1369,6 +1373,116 @@ GROUP BY f.g|
 --echo === filter-P10 (rejection): charset mismatch (latin1 vs utf8mb4) ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH f AS (SELECT grp AS g, MIN(w1) AS a, MAX(w2) AS b, COUNT(*) AS n FROM cvc GROUP BY grp) SELECT f.g, SUM(f.n) FROM cvc AS c JOIN f ON f.g = c.grp WHERE f.a < f.b GROUP BY f.g;' 2>&1
+
+# =====================================================================
+# Group 10 — col-vs-col on a CHILD op of a CTE join body (RONDB-1124).
+# A comparison of two columns of one table goes to that table's op, so
+# the body may start at the table its bounds are on and keep the
+# comparison on a child: TPC-H Q4 reads the orders of a date range and
+# compares l_commitdate < l_receiptdate on lineitem, where the gate
+# made it start from every lineitem.  The schema has no ordered index
+# starting with l_orderkey, so the scan cases reach lineitem through
+# idx_l_partkey and orders through idx_o_custkey.
+#   47  scan child, INT pair, GROUP BY parent columns (Q4's shape)
+#   48  lookup child, nullable INT pair, GROUP BY child columns
+#   49  scan child, INT vs SMALLINT UNSIGNED (typed registers): only
+#       customers 1 to 4, whose orders have o_shippriority = o_custkey
+#   50  the pair on the right table of a LEFT JOIN, which it promotes
+#       to INNER: customers without a kept order are not counted
+# filter-P4 (above) pins that a pair across two tables stays refused.
+# =====================================================================
+
+--echo
+--echo === filter-47: scan child, INT pair (l_quantity < l_suppkey), GROUP BY parent ===
+let $QUERY=
+WITH pl AS (
+  SELECT p.p_partkey AS k, p.p_brand AS b, COUNT(*) AS n
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE l.l_quantity < l.l_suppkey
+  GROUP BY p.p_partkey, p.p_brand)
+SELECT pl.b, COUNT(*), SUM(pl.n)
+FROM pl GROUP BY pl.b;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH pl AS (
+  SELECT p.p_partkey AS k, p.p_brand AS b, COUNT(*) AS n
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE l.l_quantity < l.l_suppkey
+  GROUP BY p.p_partkey, p.p_brand)
+SELECT pl.b, COUNT(*), SUM(pl.n)
+FROM pl GROUP BY pl.b|
+
+--echo
+--echo === filter-48: lookup child, nullable INT pair (o_custkey < o_clerk) ===
+let $QUERY=
+WITH lo AS (
+  SELECT o.o_orderkey AS k, o.o_orderstatus AS ost, COUNT(*) AS n
+  FROM lineitem AS l
+  JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+  WHERE o.o_custkey < o.o_clerk
+  GROUP BY o.o_orderkey, o.o_orderstatus)
+SELECT lo.ost, COUNT(*), SUM(lo.n)
+FROM lo GROUP BY lo.ost;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH lo AS (
+  SELECT o.o_orderkey AS k, o.o_orderstatus AS ost, COUNT(*) AS n
+  FROM lineitem AS l
+  JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+  WHERE o.o_custkey < o.o_clerk
+  GROUP BY o.o_orderkey, o.o_orderstatus)
+SELECT lo.ost, COUNT(*), SUM(lo.n)
+FROM lo GROUP BY lo.ost|
+
+--echo
+--echo === filter-49: scan child, INT vs SMALLINT UNSIGNED (o_custkey <= o_shippriority) ===
+let $QUERY=
+WITH co AS (
+  SELECT c.c_custkey AS k, c.c_nationkey AS nk, COUNT(*) AS n
+  FROM customer AS c
+  JOIN orders AS o ON o.o_custkey = c.c_custkey
+  WHERE o.o_custkey <= o.o_shippriority
+  GROUP BY c.c_custkey, c.c_nationkey)
+SELECT co.nk, COUNT(*), SUM(co.n)
+FROM co GROUP BY co.nk;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH co AS (
+  SELECT c.c_custkey AS k, c.c_nationkey AS nk, COUNT(*) AS n
+  FROM customer AS c
+  JOIN orders AS o ON o.o_custkey = c.c_custkey
+  WHERE o.o_custkey <= o.o_shippriority
+  GROUP BY c.c_custkey, c.c_nationkey)
+SELECT co.nk, COUNT(*), SUM(co.n)
+FROM co GROUP BY co.nk|
+
+--echo
+--echo === filter-50: pair on the right table of a LEFT JOIN (promoted to INNER) ===
+let $QUERY=
+WITH cl AS (
+  SELECT c.c_custkey AS k, c.c_nationkey AS nk, COUNT(*) AS n
+  FROM customer AS c
+  LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+  WHERE o.o_custkey < o.o_clerk
+  GROUP BY c.c_custkey, c.c_nationkey)
+SELECT cl.nk, COUNT(*), SUM(cl.n)
+FROM cl GROUP BY cl.nk;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH cl AS (
+  SELECT c.c_custkey AS k, c.c_nationkey AS nk, COUNT(*) AS n
+  FROM customer AS c
+  LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+  WHERE o.o_custkey < o.o_clerk
+  GROUP BY c.c_custkey, c.c_nationkey)
+SELECT cl.nk, COUNT(*), SUM(cl.n)
+FROM cl GROUP BY cl.nk|
 
 DELIMITER ;|
 

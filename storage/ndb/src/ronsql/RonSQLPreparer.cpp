@@ -6427,17 +6427,24 @@ static const char* const FILTER_COLUMN_PAIR_UNSUPPORTED =
  * (column-vs-column).
  *
  * A col-vs-col comparison is accepted when both operands are stored
- * columns of the body's root op and filter_can_compare_columns takes
- * the pair: the same type (tier (a), NdbScanFilter::cmp ->
+ * columns of the same op of the body and filter_can_compare_columns
+ * takes the pair: the same type (tier (a), NdbScanFilter::cmp ->
  * BRANCH_ATTR_OP_ATTR), or since F-13 two numeric columns of any types
  * (tier (b), NdbScanFilter::cmp_typed -> typed registers).
  * apply_filter_cmp emits by the same test — sharing the predicate keeps
  * gate and emit from drifting (an emit-time 4557 would surface as a
  * retryable RonSQLMaybeStaleSchema and turn into a client retry storm).
  *
+ * RONDB-1124: the op need not be the body's root.  classify_where_by_table
+ * gives a comparison of two columns of one table to that table's op, and
+ * emit_child_ops builds a child's filter through apply_filter_cmp as the
+ * main query does, so a body may start where its bounds are (TPC-H Q4:
+ * the orders of a date range first, the comparison of two lineitem dates
+ * on the child) instead of at the table of the comparison.
+ *
  * Everything else throws a permanent error: other mixed-type pairs
- * (DECIMAL, strings, temporal types) and pairs not both on the body's
- * root op (child-op and cross-table compares in join bodies).
+ * (DECIMAL, strings, temporal types) and pairs of columns of two tables
+ * (cross-table compares in join bodies).
  * Column-vs-constant predicates are unaffected.  Main-query col-vs-col
  * does not flow through build_cte_scopes; apply_filter_cmp refuses its
  * unsupported pairs when it builds the filter.
@@ -6469,13 +6476,12 @@ RonSQLPreparer::check_cte_body_col_vs_col(
               QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
           right_ref.kind !=
               QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
-          left_ref.join_op_idx != 0 ||
-          right_ref.join_op_idx != 0)
+          left_ref.join_op_idx != right_ref.join_op_idx)
       {
         throw RonSQLPermanentError(
             "Column-vs-column comparison in a CTE body WHERE clause is "
-            "only supported between two stored columns of the body's first "
-            "FROM table. Compare a column to a constant instead.");
+            "only supported between two stored columns of the same FROM "
+            "table. Compare a column to a constant instead.");
       }
       require_run(left_ref.dict_column != NULL &&
                       right_ref.dict_column != NULL,
@@ -8303,9 +8309,9 @@ RonSQLPreparer::build_cte_scopes()
     cte->stmt->where_expression =
         exact_constant_comparisons(*scope, cte->stmt->where_expression);
     classify_where_by_table(*scope, cte->stmt->where_expression);
-    // Col-vs-col in a CTE-body WHERE: tier-(a) pairs (identical-type
-    // stored columns of the body root op) pass through to the
-    // NdbScanFilter attr-vs-attr emit; everything else is rejected
+    // Col-vs-col in a CTE-body WHERE: pairs of stored columns of one op
+    // of the body pass through to that op's NdbScanFilter attr-vs-attr
+    // (or typed-register) emit; everything else is rejected
     // permanently before scan-config selection and emit.  See
     // check_cte_body_col_vs_col (F-colvscol, cte_body_colvscol_plan.md).
     check_cte_body_col_vs_col(*scope, cte->stmt->where_expression);

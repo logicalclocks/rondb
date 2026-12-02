@@ -5,6 +5,23 @@
 W5 docs done (rondb-docs PR #104 commit `48d46cd`, fix-plan F-colvscol
 closed, findings D4/D12 rows flipped to SUPPORTED).**
 
+**Follow-up (RONDB-1124, 2026-12-02): any op of a join body.** The gate
+took a pair only on the body's root op, so TPC-H Q4's rewrite had to
+start from every lineitem (`l_commitdate < l_receiptdate`) and look up
+the order of each late line: about ten times MySQL's time, which reads
+the orders of the quarter first. `classify_where_by_table` already gives
+a pair of one table to that table's op and `emit_child_ops` builds child
+filters through `apply_filter_cmp`, as the main query does (the join
+from orders to lineitem with that comparison on the child ran correctly
+outside a CTE: 49.7 ms against MySQL's 89.0 ms). The gate now takes a
+pair whose two columns are on the same op, any op; a pair across two
+tables stays refused. MTR: `body_filter.inc` Group 10 (filter-47..50:
+scan child with GROUP BY on the parent, lookup child, typed-register
+pair, the pair on a LEFT JOIN's right table promoting it to INNER) and
+filter-P4, which had unqualified ON columns and only ever hit a syntax
+error, rewritten as the cross-table probe. The user docs (rondb-docs,
+CTE chapter) still state the root-op restriction.
+
 Outcome log:
 - **W0**: the D4 hang does NOT reproduce on current binaries — probe ran
   the exact D4 query (plus an isolated no-join variant and the D12
