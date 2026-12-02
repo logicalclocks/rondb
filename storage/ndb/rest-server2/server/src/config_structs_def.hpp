@@ -144,6 +144,15 @@ CLASS
     " one transaction per batch, the operations sent in one execute round"
     " (up to 50 more in the last round). Not a cap on the batch request;"
     " see MaxOperationsPerBatchRequest.")
+ CM(Uint32, maxBytesPerNdbExecute, MaxBytesPerNdbExecute, 1048576,
+    "Most bytes of rows a batch request has in flight to NDB at a time,"
+    " next to MaxOperationsPerNdbExecute: fewer reads are sent at once when"
+    " rows are large, so that a batch cannot fill the data nodes' send"
+    " buffers towards this server (8 MB by default, shared by every"
+    " request). A read is charged the declared maximum of the columns it"
+    " reads until rows of its feature group (or table) have been read, then"
+    " their actual size plus a quarter. At least one read is always in"
+    " flight. Also bounds the rounds of a batch read in one transaction.")
  CM(Uint32, operationIdMaxSize, OperationIDMaxSize, 256,
     "Maximum length of operation ID strings.")
  CM(Uint32, featureStoreScanDefaultLimit, FeatureStoreScanDefaultLimit, 1000,
@@ -186,6 +195,10 @@ CLASS
          "MaxOperationsPerNdbExecute should be <= 512")
  PROBLEM(maxOperationsPerNdbExecute < 50,
          "MaxOperationsPerNdbExecute should be >= 50")
+ PROBLEM(maxBytesPerNdbExecute < 65536,
+         "MaxBytesPerNdbExecute should be >= 65536")
+ PROBLEM(maxBytesPerNdbExecute > 67108864,
+         "MaxBytesPerNdbExecute should be <= 67108864")
  PROBLEM(featureStoreScanDefaultLimit < 1,
          "FeatureStoreScanDefaultLimit should be >= 1")
  PROBLEM(featureStoreScanMaxLimit < featureStoreScanDefaultLimit,

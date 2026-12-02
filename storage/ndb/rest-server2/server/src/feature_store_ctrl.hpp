@@ -125,6 +125,11 @@ struct PKReadTemplate {
 std::vector<PKReadTemplate>
 GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata);
 
+/* The learned row size of each read's feature group, for pk_batch_read:
+ * the read window's byte cap charges each read from it. */
+std::vector<RS_RowSizeHint *>
+GetRowSizeHints(const std::vector<PKReadParams> &readParams);
+
 PKReadParams
 GetPkReadParams(
   const PKReadTemplate &t,

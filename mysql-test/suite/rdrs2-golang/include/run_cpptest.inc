@@ -127,6 +127,8 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                                               # fallback to Go (cluster-free)
                  'parallel_for_test',         # RONDB-1165 parallel decode
                                               # pool (cluster-free)
+                 'read_window_test',          # RONDB-1165 read window byte
+                                              # cap estimate (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)
                  'error_handling_test',       # pure error-classification tests

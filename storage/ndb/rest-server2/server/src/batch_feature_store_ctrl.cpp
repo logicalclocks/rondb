@@ -496,6 +496,8 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                          *metadata, featureStatus, detailedStatus,
                          reqStruct.GetOptions().includeDetailedStatus);
     // pk_batch_read
+    const std::vector<RS_RowSizeHint *> rowSizeHints =
+      GetRowSizeHints(readParams);
     status = pk_batch_read((void*)&amalloc,
                            noOps,
                            true,
@@ -505,7 +507,8 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                            rl_identity.empty() ? nullptr : rl_identity.c_str(),
                            (unsigned int)rl_identity.size(),
                            nullptr,
-                           &decoder);
+                           &decoder,
+                           rowSizeHints.data());
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
       DEB_BFS_CTRL("pk_batch_read failed: http_code: %u, message: %s",

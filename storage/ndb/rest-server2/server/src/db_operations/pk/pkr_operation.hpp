@@ -21,6 +21,7 @@
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKR_OPERATION_HPP_
 
 #include "src/batch_progress.hpp"
+#include "src/read_window.hpp"
 #include "pkr_request.hpp"
 #include "pkr_response.hpp"
 #include "common.hpp"
@@ -37,6 +38,7 @@
 struct RS_BufferChain;
 
 class FilterNode;
+class BatchKeyOperations;
 
 struct KeyOperation {
   Uint32 m_num_pk_columns;
@@ -51,6 +53,15 @@ struct KeyOperation {
   /* Outcome of the read once its transaction is closed early
    * (one transaction per operation); m_ndbOperation is then nullptr. */
   NdbError m_op_error;
+  /* The read window's byte cap (read_window.hpp): the declared maximum
+   * of the columns this read returns, what it is charged while in flight,
+   * the learned row size it is charged from and learns into (nullptr:
+   * charged the declared size), and the batch whose bytes in flight it
+   * counts in. */
+  Uint32 m_declared_bytes;
+  Uint32 m_charge;
+  RS_RowSizeHint *m_hint;
+  BatchKeyOperations *m_owner;
   const NdbDictionary::Table *m_tableDict;
   const NdbDictionary::Column **m_pkColumns;
   const NdbDictionary::Column **m_readColumns;
@@ -91,6 +102,19 @@ class BatchKeyOperations {
   /* rdrs_test_fail_batch_while_decoding() (batch_progress.hpp): fail
    * this attempt once entries handed to m_progress are still pending. */
   bool m_fail_while_decoding = false;
+  /* The read window's byte cap (read_window.hpp). Per-operation learned
+   * row sizes from the caller (a feature group's, nullptr entries
+   * allowed), or nullptr. Without one an operation learns into a hint of
+   * its table kept for this batch only. */
+  RS_RowSizeHint *const *m_op_hints = nullptr;
+  static constexpr Uint32 kTableHints = 8;
+  RS_RowSizeHint m_table_hints[kTableHints];
+  /* Sum of m_charge over the reads in flight. */
+  Uint64 m_bytes_in_flight = 0;
+  /* The end of the reads from `first` (at most to `limit`) that fit the
+   * byte cap, each charged; at least one valid read when `must_send`. */
+  Uint32 take_reads(Uint32 first, Uint32 limit, Uint64 budget,
+                    bool must_send);
 
  public:
    BatchKeyOperations();
@@ -107,7 +131,8 @@ class BatchKeyOperations {
                                const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len,
                                const void *op_filters = nullptr,
-                               RS_BatchProgress *progress = nullptr);
+                               RS_BatchProgress *progress = nullptr,
+                               RS_RowSizeHint *const *op_hints = nullptr);
    RS_Status init_batch_operations(ArenaMalloc*,
                                    Uint32,
                                    bool is_batch,
@@ -119,6 +144,13 @@ class BatchKeyOperations {
    RS_Status setup_read_operations();
    RS_Status execute();
    RS_Status read_windowed();
+   /* A read's transaction completed (operation_completed): release its
+    * charge and learn its row size. */
+   void read_completed(KeyOperation *key_op);
+   /* The bytes of the row a completed read returned, counted as
+    * m_declared_bytes counts its maximum. */
+   static Uint32 actual_bytes(const KeyOperation *key_op);
+   static Uint32 declared_bytes(const KeyOperation *key_op);
    /* RONDB-1144: responses are written into the chain's buffers; a
     * response that overflows a shared buffer is rewritten in a fresh one. */
    RS_Status create_response(RS_BufferChain &resp_chain);

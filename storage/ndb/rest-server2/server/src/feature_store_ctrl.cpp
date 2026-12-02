@@ -531,8 +531,19 @@ GetPkReadParams(
   param.filters = std::move(filters);
   param.readColumns = t.columns;
   param.operationId = t.operationId;
+  param.rowSizeHint = fgFeature.rowSizeHint.get();
   DEB_FS_CTRL("Add PKReadParams: %s", param.to_string().c_str());
   return param;
+}
+
+std::vector<RS_RowSizeHint *>
+GetRowSizeHints(const std::vector<PKReadParams> &readParams) {
+  std::vector<RS_RowSizeHint *> hints;
+  hints.reserve(readParams.size());
+  for (const PKReadParams &param : readParams) {
+    hints.push_back(param.rowSizeHint);
+  }
+  return hints;
 }
 
 std::vector<PKReadParams>
@@ -827,6 +838,8 @@ void FeatureStoreCtrl::featureStore(
     // pk_batch_read
     {
       DEB_FS_CTRL("Perform Batch PK Read for Feature Store request");
+      const std::vector<RS_RowSizeHint *> rowSizeHints =
+        GetRowSizeHints(readParams);
       RS_Status status = pk_batch_read((void*)&amalloc,
                                        noOps,
                                        true,
@@ -835,7 +848,10 @@ void FeatureStoreCtrl::featureStore(
                                        currentThreadIndex,
                                        rl_identity.empty() ? nullptr
                                                            : rl_identity.c_str(),
-                                       (unsigned int)rl_identity.size());
+                                       (unsigned int)rl_identity.size(),
+                                       nullptr,
+                                       nullptr,
+                                       rowSizeHints.data());
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
         DEB_FS_CTRL("pk_batch_read failed: http_code: %u, message: %s",

@@ -542,6 +542,8 @@ class PkBatchRun {
         break;
       }
     }
+    const std::vector<RS_RowSizeHint *> rowSizeHints =
+      GetRowSizeHints(readParams);
     status = pk_batch_read(
       (void*)&m_amalloc,
       static_cast<unsigned int>(m_noOps),
@@ -551,7 +553,9 @@ class PkBatchRun {
       static_cast<unsigned int>(threadIndex),
       rl_identity.empty() ? nullptr : rl_identity.c_str(),
       (unsigned int)rl_identity.size(),
-      anyFilter ? static_cast<const void*>(opFilters.data()) : nullptr);
+      anyFilter ? static_cast<const void*>(opFilters.data()) : nullptr,
+      nullptr,
+      rowSizeHints.data());
     if (unlikely(status.http_code != SUCCESS)) {
       return status;
     }

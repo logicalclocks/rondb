@@ -23,6 +23,7 @@
 #include "avro_json.hpp"
 #include "operations_feature_store.hpp"
 #include "constants.hpp"
+#include "read_window.hpp"
 #include "feature_store_error_code.hpp"
 #include <ndb_types.h>
 
@@ -82,6 +83,12 @@ struct FeatureGroupFeatures {
   bool spine;
   std::vector<FeatureMetadata> features;
   std::vector<ServingKey> primaryKeyMap;
+  /* The learned size of a row of this feature group's table, which the
+   * read window's byte cap charges its reads from (read_window.hpp).
+   * Kept for the life of this metadata, across requests; shared by its
+   * copies. */
+  std::shared_ptr<RS_RowSizeHint> rowSizeHint =
+    std::make_shared<RS_RowSizeHint>();
 
   bool isSpine() const {
     return spine;

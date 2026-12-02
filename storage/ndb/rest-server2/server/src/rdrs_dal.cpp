@@ -192,7 +192,8 @@ RS_Status pk_batch_read(void *amalloc_void,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
                         const void *op_filters,
-                        RS_BatchProgress *progress) {
+                        RS_BatchProgress *progress,
+                        RS_RowSizeHint *const *row_size_hints) {
   ArenaMalloc *amalloc = (ArenaMalloc*)amalloc_void;
   Ndb *ndb_object  = nullptr;
   RS_Status status = rdrsRonDBConnectionPool->GetNdbObject(&ndb_object,
@@ -219,7 +220,8 @@ RS_Status pk_batch_read(void *amalloc_void,
                                       rate_limit_identity,
                                       rate_limit_identity_len,
                                       op_filters,
-                                      progress);
+                                      progress,
+                                      row_size_hints);
   )
   rdrsRonDBConnectionPool->ReturnNdbObject(ndb_object,
                                            &status,

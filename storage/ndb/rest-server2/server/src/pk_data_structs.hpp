@@ -87,6 +87,9 @@ class PKReadParams {
   std::vector<PKReadFilter> filters;
   std::vector<PKReadReadColumn> readColumns;
   std::string operationId;
+  /* The learned row size the read is charged from (read_window.hpp);
+   * set for a feature group's read, else nullptr. */
+  struct RS_RowSizeHint *rowSizeHint = nullptr;
   std::string to_string();
   RS_Status validate();
   RS_Status validate_columns();

@@ -192,6 +192,10 @@ RS_Status shutdown_connection();
 struct RS_BufferChain;
 /* Optional: told as the responses are written (batch_progress.hpp). */
 struct RS_BatchProgress;
+/* Optional: one per request, the learned row size of its feature group
+ * that the read window's byte cap charges it from and learns into
+ * (read_window.hpp); nullptr entries allowed. */
+struct RS_RowSizeHint;
 RS_Status pk_batch_read(void *amalloc,
                         unsigned int no_req,
                         bool is_batch,
@@ -201,7 +205,9 @@ RS_Status pk_batch_read(void *amalloc,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
                         const void *op_filters = nullptr,
-                        struct RS_BatchProgress *progress = nullptr);
+                        struct RS_BatchProgress *progress = nullptr,
+                        struct RS_RowSizeHint *const *row_size_hints =
+                          nullptr);
 
 /**
  * RonSQL query

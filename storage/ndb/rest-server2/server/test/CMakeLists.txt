@@ -214,3 +214,15 @@ TARGET_LINK_LIBRARIES(
   ${GTEST_LIBRARIES}
 )
 add_test(NAME parallel_for_test COMMAND parallel_for_test)
+
+# The estimate behind the read window's byte cap (MaxBytesPerNdbExecute).
+NDB_ADD_EXECUTABLE(read_window_test read_window_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  read_window_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME read_window_test COMMAND read_window_test)
