@@ -53,9 +53,11 @@
 # recorded once through ronsql_cli:
 #   cte-e1  NOT over a comparison    cte-e2  LIKE    cte-e3  OR under AND
 #   case-e1 NOT over a comparison    case-e2 IS NULL case-e3 LIKE
-# RonSQL's grammar has no NOT LIKE, NOT IN or <=> and no NULL literal
-# (IN (11, NULL)); the matrix writes NOT (x LIKE p) and NOT (x IN (...)),
-# and the syntax errors are recorded once (parse-e1 to parse-e4).  The
+# RonSQL's grammar has no NOT IN or <=> and no NULL literal
+# (IN (11, NULL)); the matrix writes NOT (x IN (...)), and the syntax errors
+# are recorded once (parse-e2 to parse-e4).  x NOT LIKE p is NOT (x LIKE p)
+# in the grammar, which is how the matrix writes it; NOT LIKE itself is in
+# ronsql_on_condition (oc-12).  The
 # matrix writes BETWEEN as the two comparisons that the parser makes of it
 # (b17, b18); BETWEEN itself is in ronsql_between_date.
 #
@@ -293,11 +295,6 @@ DELIMITER ;|
 --echo === case-e3: LIKE in a CASE condition is refused ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(CASE WHEN s LIKE 'a%' THEN 1 ELSE 0 END) AS n FROM nl_t;" 2>&1
-
---echo
---echo === parse-e1: NOT LIKE is a syntax error (b02 writes NOT (s LIKE 'a%')) ===
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS n FROM nl_t WHERE s NOT LIKE 'a%';" 2>&1
 
 --echo
 --echo === parse-e2: NOT IN is a syntax error (b12 writes NOT (flt IN (11, 66))) ===

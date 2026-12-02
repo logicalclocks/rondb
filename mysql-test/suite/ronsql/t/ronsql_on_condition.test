@@ -1,0 +1,278 @@
+# RONDB-1167: what TPC-H Q13 needs beside a derived table that aggregates
+# (ronsql_derived_table.test): an ON clause with column names that have no
+# table and with a condition on the joined table, and NOT LIKE.
+#
+#   SELECT c_count, COUNT(*) AS custdist
+#   FROM (SELECT c_custkey, COUNT(o_orderkey)
+#         FROM customer LEFT OUTER JOIN orders
+#           ON c_custkey = o_custkey
+#           AND o_comment NOT LIKE '%special%requests%'
+#         GROUP BY c_custkey) AS c_orders (c_custkey, c_count)
+#   GROUP BY c_count ORDER BY custdist DESC, c_count DESC
+#
+# An ON clause is terms joined by AND.  An equality of two qualified
+# columns, <joined>.<column> = <earlier>.<column>, is a join condition as
+# before.  Every other term is resolved when the statement is planned and
+# the tables are known (RonSQLPreparer::link_on_conditions):
+#  - an equality between a column of the joined table and a column of a
+#    table before it, in either order and with or without table names, is
+#    a join condition too;
+#  - any other condition of an INNER JOIN is moved to the WHERE clause;
+#  - any other condition of a LEFT JOIN is the filter of the joined table:
+#    a row of it that fails the filter is no match, and a row of the
+#    tables before it without a match is NULL-extended.  It names columns
+#    of the joined table only.
+# A term is `column <comparison> constant`, `column [NOT] LIKE 'pattern'`
+# or any condition in parentheses.
+#
+# NOT LIKE is NOT (... LIKE ...) everywhere a condition is taken.
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   oc-1   TPC-H Q13 as it is written, on the tables of this test.
+#          Customer 2 has only orders that the filter removes, customer 4
+#          has none, and the comment of customer 5's order is NULL: all
+#          three have a count of 0
+#   oc-2   the derived table of Q13 as a query of its own
+#   oc-3   qualified names, the joined table first, a filter that compares
+#          with a number
+#   oc-4   COUNT(*) beside COUNT(column): the NULL-extended rows count
+#   oc-5   no GROUP BY, a LIKE filter
+#   oc-6   INNER JOIN: names without table, the earlier table first, and a
+#          condition that is moved to the WHERE
+#   oc-7   a condition in parentheses, with OR
+#   oc-8   a WHERE on the table before the LEFT JOIN
+#   oc-9   a WHERE on the joined table that rejects NULL: the join is an
+#          INNER JOIN, and the ON filter still holds
+#   oc-10  the joined table is read by its primary key (a lookup): orders
+#          LEFT JOIN customer with a filter on the customer
+#   oc-11  the join in a CTE body written with WITH
+#   oc-12  NOT LIKE in a WHERE, on a column that can be NULL
+#   oc-13  two columns in the join condition, one written with its table
+#          and one without
+# Refused, through ronsql_cli:
+#   oc-e1  a LEFT JOIN without an equality with a table before it
+#   oc-e2  a condition on another table in the ON of a LEFT JOIN
+#   oc-e3  a column that no table has, and one that two tables have
+#   oc-e4  a subquery in ON
+#   oc-e5  a query without aggregate function
+#   oc-e6  a join with a CTE whose ON clause has more than qualified
+#          equalities
+#   oc-e7  a term that needs parentheses
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE oc_cust (
+  c_custkey INT NOT NULL PRIMARY KEY,
+  c_name VARCHAR(25) CHARACTER SET latin1 NULL,
+  c_nat INT NOT NULL
+) ENGINE=NDB;
+INSERT INTO oc_cust VALUES
+  (1, 'Alice', 3), (2, 'Bob', 3), (3, NULL, 5), (4, 'Dan', 5),
+  (5, 'Erin', 7), (6, 'Fay', 7), (7, 'Gus', 7), (8, 'Hal', 9);
+# Order 17 names a customer that does not exist.
+CREATE TABLE oc_ord (
+  o_orderkey INT NOT NULL PRIMARY KEY,
+  o_custkey INT NOT NULL,
+  o_part INT NOT NULL,
+  o_qty INT NOT NULL,
+  o_comment VARCHAR(79) CHARACTER SET latin1 NULL,
+  KEY o_custkey_idx (o_custkey)
+) ENGINE=NDB;
+INSERT INTO oc_ord VALUES
+  (1, 1, 1, 5, 'quick delivery'),
+  (2, 1, 2, 12, 'the special gift requests wrapping'),
+  (3, 1, 3, 20, 'none'),
+  (4, 2, 1, 15, 'special packaging requests'),
+  (5, 3, 1, 8, 'leave at the door'),
+  (6, 3, 2, 33, 'fragile'),
+  (7, 5, 1, 40, NULL),
+  (8, 6, 1, 2, 'a special customer'),
+  (9, 6, 2, 25, 'requests a special box'),
+  (10, 7, 1, 11, 'ordinary'),
+  (11, 8, 1, 3, 'special requests'),
+  (12, 8, 2, 14, 'no special  requests at all'),
+  (13, 8, 3, 21, 'ring twice'),
+  (14, 8, 4, 35, 'back door'),
+  (15, 1, 4, 50, 'special'),
+  (16, 3, 3, 1, 'requests'),
+  (17, 99, 1, 9, 'nobody');
+CREATE TABLE oc_part (
+  p_cust INT NOT NULL,
+  p_part INT NOT NULL,
+  p_w INT NOT NULL,
+  PRIMARY KEY (p_cust, p_part)
+) ENGINE=NDB;
+INSERT INTO oc_part VALUES
+  (1, 1, 10), (1, 2, 20), (1, 3, 30), (3, 1, 40), (3, 2, 50), (8, 4, 60),
+  (6, 1, 70);
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === oc-1: TPC-H Q13 as it is written ===
+let $explain_greps=
+runs as a CTE of that name: it does more than select columns and filter rows;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_count, COUNT(*) AS custdist FROM (SELECT c_custkey, COUNT(o_orderkey) FROM oc_cust LEFT OUTER JOIN oc_ord ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey) AS c_orders (c_custkey, c_count) GROUP BY c_count ORDER BY custdist DESC, c_count DESC;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-2: the derived table of Q13 as a query of its own ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_custkey, COUNT(o_orderkey) AS c_count FROM oc_cust LEFT OUTER JOIN oc_ord ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-3: qualified names, the joined table first, a filter with a number ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c.c_custkey, COUNT(o.o_orderkey) AS n, SUM(o.o_qty) AS q FROM oc_cust AS c LEFT JOIN oc_ord AS o ON o.o_custkey = c.c_custkey AND o.o_qty > 10 GROUP BY c.c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-4: COUNT(*) beside COUNT(column) ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS r, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON o_custkey = c_custkey AND o_qty >= 20 GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-5: no GROUP BY, a LIKE filter ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS r, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_comment LIKE '%special%';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-6: INNER JOIN, the earlier table first, a condition moved to the WHERE ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(o_qty) AS q FROM oc_cust JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-7: a condition in parentheses, with OR ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_custkey, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON o_custkey = c_custkey AND (o_qty < 5 OR o_qty > 30) GROUP BY c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-8: a WHERE on the table before the LEFT JOIN ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_custkey, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 WHERE c_nat <> 3 GROUP BY c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-9: a WHERE on the joined table that rejects NULL ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_custkey, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 WHERE o_qty < 40 GROUP BY c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# Customer 99 does not exist, and the filter removes every customer but 1
+# and 2: the orders of the others are NULL-extended.
+--echo
+--echo === oc-10: the joined table is read by its primary key ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT o_custkey, COUNT(*) AS r, COUNT(c_custkey) AS n FROM oc_ord LEFT JOIN oc_cust ON c_custkey = o_custkey AND c_nat = 3 GROUP BY o_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-11: the join in a CTE body written with WITH ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+WITH c_orders AS (SELECT c_custkey AS k, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 GROUP BY c_custkey) SELECT n, COUNT(*) AS g FROM c_orders GROUP BY n;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-12: NOT LIKE in a WHERE, on a column that can be NULL ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(o_qty) AS q FROM oc_ord WHERE o_comment NOT LIKE '%special%requests%';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n FROM oc_cust WHERE c_name NOT LIKE 'A%' GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-13: two columns in the join condition, one with its table and one without ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_oc.sql
+--write_file $QUERY_FILE
+SELECT o_custkey, COUNT(*) AS r, SUM(p_w) AS w FROM oc_ord LEFT JOIN oc_part ON oc_part.p_cust = oc_ord.o_custkey AND o_part = p_part AND p_w < 60 GROUP BY o_custkey;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === oc-e1: a LEFT JOIN without an equality with a table before it ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON o_qty > 10;" 2>&1
+
+--echo
+--echo === oc-e2: a condition on another table in the ON of a LEFT JOIN ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND c_nat = 3;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND (o_qty > c_nat);" 2>&1
+
+--echo
+--echo === oc-e3: a column that no table has, and one that two tables have ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_nokey;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_ord AS a LEFT JOIN oc_ord AS b ON o_custkey = o_orderkey;" 2>&1
+
+--echo
+--echo === oc-e4: a subquery in ON ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND (o_qty > (SELECT MIN(o_qty) FROM oc_ord));" 2>&1
+
+--echo
+--echo === oc-e5: a query without aggregate function ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT c_custkey, o_orderkey FROM oc_cust JOIN oc_ord ON c_custkey = o_custkey;" 2>&1
+
+--echo
+--echo === oc-e6: a join with a CTE takes qualified equalities only ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT o_custkey AS k, COUNT(*) AS n FROM oc_ord GROUP BY o_custkey) SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN x ON k = c_custkey AND n > 1;" 2>&1
+
+--echo
+--echo === oc-e7: a term that needs parentheses ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty + 1 > 10;" 2>&1
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE oc_part;
+DROP TABLE oc_ord;
+DROP TABLE oc_cust;
+--enable_warnings
+--enable_query_log

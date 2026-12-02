@@ -11,6 +11,16 @@
 # derived table, so the data nodes see nothing new.  EXPLAIN reports the
 # merge.
 #
+# Any other derived table - one with an aggregate function, GROUP BY,
+# ORDER BY or LIMIT, as TPC-H Q13 has one - becomes a CTE with the alias
+# as its name (RonSQLPreparer::derived_table_to_cte):
+# FROM (body) AS x is WITH x AS (body) ... FROM x.  The statement then
+# runs as one with a WITH clause, with the limits of one, and takes
+# joins.  EXPLAIN reports the rewrite.
+#
+# The alias takes a column list, (SELECT ...) AS x (a, b), which names
+# the outputs of the derived table for the query around it.
+#
 # EXISTS does not use what its subquery selects, so the subquery takes
 # `*` and an integer constant beside a SELECT list.  It runs as before:
 # the keys of the subquery are read first, at most 1000 of them.
@@ -42,9 +52,25 @@
 #   dt-16  EXISTS (SELECT * ...)
 #   dt-17  EXISTS (SELECT 1 ...) with a condition on the inner table
 #   dt-18  NOT EXISTS (SELECT * ...) and NOT EXISTS (SELECT 1 ...)
+# A derived table that becomes a CTE, and the column list:
+#   dt-19  a derived table that aggregates, grouped again by its key;
+#          EXPLAIN reports the CTE
+#   dt-20  the form of TPC-H Q13: a column list on the alias, GROUP BY the
+#          COUNT output of the derived table, ORDER BY the aggregate and
+#          then the key, both descending
+#   dt-21  aggregates over all groups of the derived table, no GROUP BY
+#   dt-22  a WHERE of the query on a key and on an aggregate output
+#   dt-23  names qualified with the alias, a WHERE in the derived table
+#   dt-24  a table joined on its primary key below the derived table
+#   dt-25  a column list on a derived table that is merged, naming a
+#          SUBSTRING output
+#   dt-26  ORDER BY and LIMIT in a derived table that aggregates
 # Refused, through ronsql_cli:
-#   dt-e1  a derived table that aggregates, or has ORDER BY and LIMIT
-#   dt-e2  a derived table joined with a table, and as the joined table
+#   dt-e1  what a CTE body does not take, in a derived table that becomes
+#          one: HAVING, a subquery in WHERE, a SUBSTRING output; and
+#          SUBSTRING in the query on such a derived table
+#   dt-e2  a derived table that is merged, joined with a table; a derived
+#          table as the joined table
 #   dt-e3  a name that is no output of the derived table: in the SELECT
 #          list, in an aggregate function, in WHERE and in GROUP BY
 #   dt-e4  a name qualified with the table of the body
@@ -56,6 +82,12 @@
 #   dt-e8  an output with the name of another column that the body uses
 #   dt-e9  no alias; a derived table in a subquery
 #   dt-e10 `*` and a constant as what a scalar or IN subquery selects
+#   dt-e11 an alias that is the name of a CTE, of a table the derived
+#          table reads, of a table the statement joins, and of a table a
+#          subquery reads
+#   dt-e12 a column list with another count than the SELECT list, with a
+#          name twice, with an ORDER BY of the derived table naming an
+#          output it renames; the old name of a renamed output
 
 --source include/have_ndb.inc
 --source include/have_util_curl.inc
@@ -262,16 +294,91 @@ EOF
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
---echo === dt-e1: a derived table that aggregates, or has ORDER BY and LIMIT ===
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT k, SUM(n) AS s FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat) AS d GROUP BY k;" 2>&1
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(m) AS x FROM (SELECT MAX(c_acct) AS m FROM dt_cust) AS d;" 2>&1
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_nat FROM dt_cust ORDER BY c_nat LIMIT 3) AS d;" 2>&1
+--echo === dt-19: a derived table that aggregates, grouped again by its key ===
+let $explain_greps=
+runs as a CTE of that name: it does more than select columns and filter rows;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT k, SUM(n) AS s FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat) AS d GROUP BY k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# Customers by their number of orders: six have one, one has two, one three.
+--echo
+--echo === dt-20: the form of TPC-H Q13, with a column list on the alias ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT c_count, COUNT(*) AS custdist FROM (SELECT o_cust, COUNT(o_id) FROM dt_ord GROUP BY o_cust) AS c_orders (c_custkey, c_count) GROUP BY c_count ORDER BY custdist DESC, c_count DESC;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
 
 --echo
---echo === dt-e2: a derived table joined with a table, and as the joined table ===
+--echo === dt-21: aggregates over all groups of the derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS g, SUM(n) AS r, MIN(n) AS lo, MAX(n) AS hi FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat) AS d;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dt-22: a WHERE of the query on a key and on an aggregate output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS g, SUM(n) AS r, SUM(s) AS t FROM (SELECT c_nat AS k, COUNT(*) AS n, SUM(c_acct) AS s FROM dt_cust GROUP BY c_nat) AS d WHERE n > 1 AND k <> 5;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dt-23: names qualified with the alias, a WHERE in the derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT d.k, SUM(d.s) AS t FROM (SELECT c_nat AS k, SUM(c_acct) AS s FROM dt_cust WHERE c_acct > 0 GROUP BY c_nat) AS d GROUP BY d.k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# Order 12 names a customer that does not exist: its group joins no row of
+# dt_cust and is in no group of the result.
+--echo
+--echo === dt-24: a table joined on its primary key below the derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT c.c_nat, SUM(d.n) AS t FROM (SELECT o_cust AS k, COUNT(*) AS n FROM dt_ord GROUP BY o_cust) AS d JOIN dt_cust AS c ON c.c_id = d.k GROUP BY c.c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dt-25: a column list on a derived table that is merged ===
+let $explain_greps=
+merged into the query: it only selects columns and filters rows;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT cc, COUNT(*) AS c, SUM(bal) AS s FROM (SELECT SUBSTRING(c_phone, 1, 2), c_acct FROM dt_cust WHERE c_nat <> 5) AS d (cc, bal) GROUP BY cc;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# Three nations have three customers each; the key breaks the tie, so the
+# three groups that are kept are the same in MySQL and RonSQL.
+--echo
+--echo === dt-26: ORDER BY and LIMIT in a derived table that aggregates ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dt.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS g, SUM(n) AS r, SUM(s) AS t FROM (SELECT c_nat AS k, COUNT(*) AS n, SUM(c_acct) AS s FROM dt_cust GROUP BY c_nat ORDER BY n DESC, k LIMIT 3) AS d;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dt-e1: what a CTE body does not take, in a derived table that becomes a CTE ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat HAVING COUNT(*) > 1) AS d;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust WHERE c_acct > (SELECT AVG(c_acct) FROM dt_cust) GROUP BY c_nat) AS d;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT cc, SUM(n) AS s FROM (SELECT SUBSTRING(c_phone, 1, 2) AS cc, COUNT(*) AS n FROM dt_cust GROUP BY SUBSTRING(c_phone, 1, 2)) AS d GROUP BY cc;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUBSTRING(nm, 1, 1) AS i, SUM(n) AS s FROM (SELECT c_name AS nm, COUNT(*) AS n FROM dt_cust GROUP BY c_name) AS d GROUP BY i;" 2>&1
+
+--echo
+--echo === dt-e2: a derived table that is merged, joined with a table; a derived table as the joined table ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_id FROM dt_cust) AS d JOIN dt_ord AS o ON o.o_cust = d.c_id;" 2>&1
 --error 1
@@ -330,6 +437,28 @@ EOF
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM dt_cust WHERE c_id IN (SELECT * FROM dt_ord);" 2>&1
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM dt_cust WHERE c_acct > (SELECT 1 FROM dt_ord);" 2>&1
+
+--echo
+--echo === dt-e11: an alias that is the name of a CTE or of a table of the statement ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH d AS (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat) SELECT SUM(n) AS s FROM (SELECT o_cust AS k, COUNT(*) AS n FROM dt_ord GROUP BY o_cust) AS d;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(n) AS s FROM (SELECT o_cust AS k, COUNT(*) AS n FROM dt_ord GROUP BY o_cust) AS dt_ord;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(dt_cust.n) AS s FROM (SELECT o_cust AS k, COUNT(*) AS n FROM dt_ord GROUP BY o_cust) AS dt_cust JOIN dt_cust AS c ON c.c_id = dt_cust.k;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(n) AS s FROM (SELECT o_cust AS k, COUNT(*) AS n FROM dt_ord GROUP BY o_cust) AS dt_cust WHERE k > (SELECT MIN(c_id) FROM dt_cust);" 2>&1
+
+--echo
+--echo === dt-e12: a column list that does not fit the derived table ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_nat, c_acct FROM dt_cust) AS d (a);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT c_nat, c_acct FROM dt_cust) AS d (a, a);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(cnt) AS s FROM (SELECT c_nat AS k, COUNT(*) AS n FROM dt_cust GROUP BY c_nat ORDER BY n DESC, k LIMIT 3) AS d (grp, cnt);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT c_nat, COUNT(*) AS c FROM (SELECT c_nat, c_acct FROM dt_cust) AS d (a, b) GROUP BY c_nat;" 2>&1
 
 --let $QUERY=
 

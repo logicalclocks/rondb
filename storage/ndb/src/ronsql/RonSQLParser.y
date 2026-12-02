@@ -176,8 +176,12 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
   AggregationAPICompiler::Expr* arith_expr;
   struct TableRef* table_ref;
   struct JoinClause* join_clause;
-  struct JoinCondition* join_condition;
-  RonSQLListBuilder<JoinCondition> join_condition_list;
+  /* An ON clause, or one term of it: the equalities of two qualified
+   * columns, and the AND of everything else (JoinClause::on_expression). */
+  struct {
+    RonSQLListBuilder<JoinCondition> conditions;
+    struct ConditionalExpression* expression;
+  } on_condition;
   RonSQLListBuilder<JoinClause> join_list;
   /* Phase I.17h: optional FROM clause at top-level SELECT.  Captures
    * either a populated FROM (root_table + joins) or an empty FROM
@@ -187,11 +191,14 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
   struct {
     TableRef* root_table;
     JoinClause* joins;
-    /* FROM (SELECT ...) [AS] alias: the body and the alias of the derived
-     * table, with root_table NULL; otherwise NULL. */
+    /* FROM (SELECT ...) [AS] alias [(name, ...)]: the body, the alias and
+     * the column list of the derived table, with root_table NULL;
+     * otherwise NULL. */
     struct SelectStatement* derived;
     LexCString derived_alias;
+    struct DerivedColumnName* derived_columns;
   } from_clause_val;
+  RonSQLListBuilder<DerivedColumnName> derived_column_list;
   struct SelectStatement* subquery_stmt;
   struct CteDefinition* cte_def;
   RonSQLListBuilder<CteDefinition> cte_list;
@@ -301,13 +308,15 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<index_hint> index_hint_opt
 %type<index_name_list> index_name_list
 %type<join_clause> join_clause
-%type<join_condition> join_condition
-%type<join_condition_list> join_condition_list
+%type<on_condition> on_condition on_term
+%type<tokenkindval> on_cmp_op
+%type<conditional_expression> on_literal
 %type<join_list> join_list
 %type<from_clause_val> from_clause
 %type<subquery_stmt> subquery inner_select_body
 %type<subquery_stmt> derived_body exists_subquery exists_select_body
 %type<str_c> derived_alias
+%type<derived_column_list> derived_columns_opt derived_column_list
 %type<cte_def> cte_def
 %type<cte_list> cte_list cte_opt
 
@@ -333,6 +342,7 @@ selectstatement:
     }
     context->ast_root.derived_table = $6.derived;
     context->ast_root.derived_alias = $6.derived_alias;
+    context->ast_root.derived_columns = $6.derived_columns;
     context->ast_root.where_expression = $7;
     context->ast_root.groupby_columns = $8;
     context->ast_root.having_expression = $9;
@@ -372,17 +382,21 @@ from_clause:
     $$.joins = $3.head;
     $$.derived = NULL;
     $$.derived_alias = LexCString{NULL, 0};
+    $$.derived_columns = NULL;
   }
-/* RONDB-1167: a derived table, as TPC-H Q22 aggregates over one.
- * RonSQLPreparer::merge_derived_table() folds the body into the statement,
- * and refuses the join list: it is parsed so that a join with a derived
- * table is refused with a message that says so, not as a syntax error. */
-| T_FROM T_LEFT derived_body T_RIGHT derived_alias join_list
+/* RONDB-1167: a derived table, as TPC-H Q22 and Q13 aggregate over one.
+ * RonSQLPreparer::rewrite_derived_table() folds a body that selects columns
+ * and filters rows into the statement, and makes any other body a CTE with
+ * the alias as its name.  Only a CTE takes the join list; it is parsed for
+ * both, so that the join that is not supported is refused with a message
+ * that says so, not as a syntax error. */
+| T_FROM T_LEFT derived_body T_RIGHT derived_alias derived_columns_opt join_list
   {
     $$.root_table = NULL;
-    $$.joins = $6.head;
+    $$.joins = $7.head;
     $$.derived = $3;
     $$.derived_alias = $5;
+    $$.derived_columns = $6.head;
   }
 | %empty
   {
@@ -390,6 +404,7 @@ from_clause:
     $$.joins = NULL;
     $$.derived = NULL;
     $$.derived_alias = LexCString{NULL, 0};
+    $$.derived_columns = NULL;
   }
 
 derived_body:
@@ -405,6 +420,30 @@ derived_body:
 derived_alias:
   T_AS identifier_c                     { $$ = $2; }
 | identifier_c                          { $$ = $1; }
+
+/* The names of the outputs of the derived table, as in TPC-H Q13:
+ * (SELECT c_custkey, COUNT(o_orderkey) ...) AS c_orders (c_custkey, c_count) */
+derived_columns_opt:
+  %empty                                { $$ = {NULL, NULL}; }
+| T_LEFT derived_column_list T_RIGHT    { $$ = $2; }
+
+derived_column_list:
+  identifier_c
+  {
+    initptr($$.head);
+    $$.head->name = $1;
+    $$.head->next = NULL;
+    $$.tail = $$.head;
+  }
+| derived_column_list T_COMMA identifier_c
+  {
+    DerivedColumnName* node =
+        context->get_allocator()->alloc_exc<DerivedColumnName>(1);
+    node->name = $3;
+    node->next = NULL;
+    $$ = $1;
+    $$.append(node);
+  }
 
 cte_list:
   cte_def                               { $$ = {$1, $1}; }
@@ -665,22 +704,26 @@ join_list:
 | join_list join_clause                 { $$ = $1; $$.append($2); }
 
 join_clause:
-  T_JOIN table_ref T_ON join_condition_list
+  T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$2, $4.head);
-    $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2, $4.head);
+    context->check_join_conditions(*$2, $4.conditions.head);
+    $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2,
+                                   $4.conditions.head);
+    $$->on_expression = context->on_expression($4.expression);
   }
-| T_KW_LEFT T_JOIN table_ref T_ON join_condition_list
+| T_KW_LEFT T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$3, $5.head);
+    context->check_join_conditions(*$3, $5.conditions.head);
     $$ = context->make_join_clause(
-        JoinClause::LEFT_OUTER_JOIN, *$3, $5.head);
+        JoinClause::LEFT_OUTER_JOIN, *$3, $5.conditions.head);
+    $$->on_expression = context->on_expression($5.expression);
   }
-| T_KW_LEFT T_KW_OUTER T_JOIN table_ref T_ON join_condition_list
+| T_KW_LEFT T_KW_OUTER T_JOIN table_ref T_ON on_condition
   {
-    context->check_join_conditions(*$4, $6.head);
+    context->check_join_conditions(*$4, $6.conditions.head);
     $$ = context->make_join_clause(
-        JoinClause::LEFT_OUTER_JOIN, *$4, $6.head);
+        JoinClause::LEFT_OUTER_JOIN, *$4, $6.conditions.head);
+    $$->on_expression = context->on_expression($6.expression);
   }
 | T_COMMA table_ref
   {
@@ -694,29 +737,143 @@ join_clause:
     $$ = context->make_join_clause(JoinClause::INNER_JOIN, *$2, NULL);
   }
 
-join_condition_list:
-  join_condition
-  {
-    $$ = {$1, $1};
-  }
-| join_condition_list T_AND join_condition
+/* An ON clause is terms joined by AND.  An equality of two qualified
+ * columns is a JoinCondition, as it always was, and its columns are not
+ * entered in the column registry.  Every other term (RONDB-1167, for TPC-H
+ * Q13) is a condition like one of a WHERE clause, ANDed into
+ * JoinClause::on_expression: RonSQLPreparer::link_on_conditions() makes it
+ * a join key or a filter once the tables are known.  A term that is not
+ * one of the simple forms below is written in parentheses, which take any
+ * condition. */
+on_condition:
+  on_term                               { $$ = $1; }
+| on_condition T_AND on_term
   {
     $$ = $1;
-    $$.append($3);
+    if ($3.conditions.head != NULL)
+    {
+      $$.conditions.append($3.conditions.head);
+    }
+    if ($3.expression != NULL)
+    {
+      if ($$.expression == NULL)
+      {
+        $$.expression = $3.expression;
+      }
+      else
+      {
+        struct ConditionalExpression* both;
+        init_cond(both, $$.expression, T_AND, $3.expression);
+        $$.expression = both;
+      }
+    }
   }
 
-join_condition:
-  identifier_c T_DOT identifier_c T_EQUALS identifier_c T_DOT identifier_c
+on_term:
+  column_ref T_EQUALS column_ref
   {
-    /* ON columns bypass column_name_to_idx; record them for authorization. */
-    context->note_column_ref($1, $3);
-    context->note_column_ref($5, $7);
-    initptr($$);
-    $$->child_table = $1;
-    $$->child_column = $3;
-    $$->parent_table = $5;
-    $$->parent_column = $7;
-    $$->next = NULL;
+    $$.conditions = {NULL, NULL};
+    $$.expression = NULL;
+    if ($1.qualified && $3.qualified)
+    {
+      /* These columns bypass column_name_to_idx; record them for
+       * authorization. */
+      context->note_column_ref($1.qualifier, $1.name);
+      context->note_column_ref($3.qualifier, $3.name);
+      struct JoinCondition* jc;
+      initptr(jc);
+      jc->child_table = $1.qualifier;
+      jc->child_column = $1.name;
+      jc->parent_table = $3.qualifier;
+      jc->parent_column = $3.name;
+      jc->next = NULL;
+      $$.conditions = {jc, jc};
+    }
+    else
+    {
+      struct ConditionalExpression* left;
+      struct ConditionalExpression* right;
+      initptr(left);
+      left->op = T_IDENTIFIER;
+      left->col_idx = $1.column_idx(context);
+      initptr(right);
+      right->op = T_IDENTIFIER;
+      right->col_idx = $3.column_idx(context);
+      init_cond($$.expression, left, T_EQUALS, right);
+    }
+  }
+| column_ref on_cmp_op on_literal
+  {
+    struct ConditionalExpression* column;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, column, $2, $3);
+  }
+| column_ref T_LIKE T_STRING
+  {
+    struct ConditionalExpression* column;
+    struct ConditionalExpression* pattern;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    initptr(pattern);
+    pattern->op = T_STRING;
+    pattern->string = $3;
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, column, T_LIKE, pattern);
+  }
+| column_ref T_NOT T_LIKE T_STRING
+  {
+    struct ConditionalExpression* column;
+    struct ConditionalExpression* pattern;
+    struct ConditionalExpression* like;
+    initptr(column);
+    column->op = T_IDENTIFIER;
+    column->col_idx = $1.column_idx(context);
+    initptr(pattern);
+    pattern->op = T_STRING;
+    pattern->string = $4;
+    init_cond(like, column, T_LIKE, pattern);
+    $$.conditions = {NULL, NULL};
+    init_cond($$.expression, like, T_NOT, NULL);
+  }
+| T_LEFT cond_expr T_RIGHT
+  {
+    $$.conditions = {NULL, NULL};
+    $$.expression = $2;
+  }
+
+on_cmp_op:
+  T_EQUALS                              { $$ = T_EQUALS; }
+| T_NOT_EQUALS                          { $$ = T_NOT_EQUALS; }
+| T_LT                                  { $$ = T_LT; }
+| T_LE                                  { $$ = T_LE; }
+| T_GT                                  { $$ = T_GT; }
+| T_GE                                  { $$ = T_GE; }
+
+on_literal:
+  T_STRING                              { initptr($$); $$->op = T_STRING; $$->string = $1; }
+| T_DATE T_STRING                       { $$ = context->date_literal($2); }
+| T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
+| T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
+| T_MINUS T_INT
+  {
+    struct ConditionalExpression* number;
+    initptr(number);
+    number->op = T_INT;
+    number->constant_integer = $2;
+    init_cond($$, NULL, T_MINUS, number);
+  }
+| T_MINUS T_FLOAT
+  {
+    struct ConditionalExpression* number;
+    initptr(number);
+    number->op = T_FLOAT;
+    number->constant_float.dbl = $2.dbl;
+    number->constant_float.ls = $2.ls;
+    init_cond($$, NULL, T_MINUS, number);
   }
 
 where_opt:
@@ -752,6 +909,13 @@ cond_expr:
 | cond_expr T_LT cond_expr              { init_cond($$, $1, T_LT, $3); }
 | cond_expr T_NOT_EQUALS cond_expr      { init_cond($$, $1, T_NOT_EQUALS, $3); }
 | cond_expr T_LIKE cond_expr            { init_cond($$, $1, T_LIKE, $3); }
+/* a NOT LIKE b is NOT (a LIKE b), UNKNOWN for a NULL operand like it. */
+| cond_expr T_NOT T_LIKE cond_expr %prec T_LIKE
+    {
+      struct ConditionalExpression* like;
+      init_cond(like, $1, T_LIKE, $4);
+      init_cond($$, like, T_NOT, NULL);
+    }
 /* a BETWEEN b AND c is a >= b AND a <= c, and a NOT BETWEEN b AND c is
  * a < b OR a > c (Context::between), so the rest of the pipeline never
  * sees a BETWEEN. */

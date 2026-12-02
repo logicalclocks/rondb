@@ -269,7 +269,8 @@ public:
     // `spec`, from substring(), as a SELECT output or a GROUP BY key.
     // Throws (UNSUPPORTED) inside a subquery or a CTE body.  The body of a
     // derived table takes it: merge_derived_table() makes it an output or a
-    // key of the query around the derived table.
+    // key of the query around the derived table, and derived_table_to_cte()
+    // refuses it in a body that becomes a CTE.
     void substring_key(const struct ConditionalExpression* spec);
     // ORDER BY SUBSTRING(...): always throws (UNSUPPORTED).  ORDER BY
     // takes the alias of the SELECT output instead.
@@ -288,6 +289,11 @@ public:
     // in `conditions` is qualified with the alias of the joined `table`.
     void check_join_conditions(const struct TableRef& table,
                                const struct JoinCondition* conditions);
+    // RONDB-1167: `ce` as JoinClause::on_expression, what an ON clause has
+    // beside its qualified equalities (NULL for nothing).  Returns `ce`.
+    // Throws (UNSUPPORTED) for a subquery or an aggregate function in it.
+    struct ConditionalExpression* on_expression(
+        struct ConditionalExpression* ce);
     // Phase I.5 v2b — n-ary GREATEST / LEAST.  Operands are folded
     // left-associative into a chain of Greatest2 / Least2 SVM ops.
     // Each operand must be a Load (column ref) or LoadConstantInteger.
@@ -665,6 +671,10 @@ private:
   // into the statement ({NULL, 0} when the statement has none); reported
   // by EXPLAIN.
   LexCString m_merged_derived_table = LexCString{NULL, 0};
+  // RONDB-1167: alias of the derived table derived_table_to_cte() made a
+  // CTE of that name ({NULL, 0} when the statement has none); reported by
+  // EXPLAIN.
+  LexCString m_derived_table_cte = LexCString{NULL, 0};
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -753,6 +763,7 @@ private:
   void reject_cte_references_in_subqueries();
   void resolve_access();
   bool access_is_cte(const LexCString& name, Uint32 scope) const;
+  bool access_is_derived_table(const LexCString& name) const;
   void add_accessed_column(Uint32 table_idx, const LexCString& column);
   void configure();
   AggregationAPICompiler* make_aggregation_compiler();
@@ -836,6 +847,41 @@ private:
   // The state and the steps of link_comma_joins() (defined in
   // RonSQLPreparer.cpp).
   class CommaJoinLinker;
+  /*
+   * RONDB-1167: resolve JoinClause::on_expression of every join of `stmt`,
+   * what its ON clause has beside equalities of two qualified columns
+   * (TPC-H Q13: ON c_custkey = o_custkey AND o_comment NOT LIKE '...').
+   * Run before the body is planned, when the dictionary tells which table
+   * has a column that is written without one.  For each top-level conjunct:
+   *  - `column = column` between the joined table and a table before it,
+   *    in either order, becomes a JoinCondition of the join, as if written
+   *    <joined>.<column> = <earlier>.<column>;
+   *  - any other conjunct of an INNER JOIN is moved to the WHERE clause,
+   *    where it means the same;
+   *  - any other conjunct of a LEFT JOIN stays in on_expression and becomes
+   *    the filter of the joined table (attach_on_filters()): a row of it
+   *    that fails the filter is no match, and a row of the tables before it
+   *    without a match is NULL-extended.  It must name columns of the
+   *    joined table only.
+   * The joined table must be a stored table: a join with a CTE takes
+   * qualified equalities only.  A table before it can be a CTE.
+   * Throws for that, for a column that no table or more than one table has,
+   * for a LEFT JOIN left without a JoinCondition, and for a conjunct of a
+   * LEFT JOIN that is neither.  Returns true when a join got a JoinCondition:
+   * the caller runs promote_left_joins() again.  A statement without
+   * on_expression is not touched and no table is looked up.
+   */
+  bool link_on_conditions(SelectStatement& stmt,
+                          const CteDefinition* visible_ctes);
+  // The state and the steps of link_on_conditions() (defined in
+  // RonSQLPreparer.cpp).
+  class OnConditionLinker;
+  /* RONDB-1167: AND what link_on_conditions() left in on_expression of a
+   * join of `stmt` into the filter of the join's operation in the plan of
+   * `scope` (join_where_ce).  After promote_left_to_inner_for_where(),
+   * which takes every condition on a LEFT-joined table for a WHERE
+   * condition, as the filters of the SELECT-list subqueries are. */
+  void attach_on_filters(QueryScope& scope, const SelectStatement& stmt);
   // Phase I.16b/c partial-key-CTE root rewrite, extracted from
   // load_join() (non_aggregate_phase_6.md): also called from parse()
   // ahead of the projection-only gate for non-aggregate queries, so
@@ -875,12 +921,22 @@ private:
    * aggregates are bound to their compiler; a no-op for every other
    * shape. */
   void flatten_single_group_cte();
-  /* RONDB-1167: fold the derived table of the main statement,
-   * FROM (SELECT ...) alias, into the statement: the tables and the WHERE
+  /* RONDB-1167: rewrite the derived table of the main statement,
+   * FROM (SELECT ...) alias [(name, ...)], away: the column list names its
+   * outputs (name_derived_table_outputs()), then a body that only selects
+   * columns and filters rows is folded into the statement
+   * (merge_derived_table()) and any other body becomes a CTE
+   * (derived_table_to_cte()).  Parse-time AST rewrite, run before every
+   * other; a no-op for a statement without a derived table.  Each of the
+   * three throws for what it does not support. */
+  void rewrite_derived_table();
+  void name_derived_table_outputs();
+  /* The derived table becomes the last CTE of the WITH list, named by its
+   * alias, and the statement reads that CTE as its root table. */
+  void derived_table_to_cte();
+  /* Fold the derived table into the statement: the tables and the WHERE
    * of its body become the statement's, and the names of its outputs
-   * become the columns and SUBSTRINGs they stand for.  Parse-time AST
-   * rewrite, run before every other; a no-op for a statement without a
-   * derived table.  Throws for a derived table it cannot fold. */
+   * become the columns and SUBSTRINGs they stand for. */
   void merge_derived_table();
   /* The output of the derived table `body`, with alias `alias`, that the
    * column reference col_idx of the query around it names; NULL when it
