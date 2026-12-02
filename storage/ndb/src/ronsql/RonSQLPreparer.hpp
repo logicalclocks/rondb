@@ -675,6 +675,10 @@ private:
   // CTE of that name ({NULL, 0} when the statement has none); reported by
   // EXPLAIN.
   LexCString m_derived_table_cte = LexCString{NULL, 0};
+  // RONDB-1167: alias of the inner table of the NOT EXISTS subquery that
+  // not_exists_as_anti_join() made an anti-join ({NULL, 0} when the
+  // statement has none); reported by EXPLAIN.
+  LexCString m_anti_join_exists = LexCString{NULL, 0};
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -1440,6 +1444,57 @@ private:
                          const LexCString& alias_b);
   void rewrite_select_subqueries_as_joins();
   void decorrelate_exists();
+  /*
+   * RONDB-1167: NOT EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k
+   * [AND conditions on inner]) as an anti-join of the main statement, as
+   * TPC-H Q22 needs it for more keys than a key list holds:
+   *
+   *   ... FROM customer WHERE ... AND NOT EXISTS
+   *       (SELECT * FROM orders WHERE o_custkey = c_custkey)
+   *
+   * The inner table becomes the last joined table of the statement, with
+   * JoinClause::ANTI_JOIN: its correlation equalities are the join
+   * conditions and its other conditions the filter of the joined table
+   * (JoinClause::on_expression).  In the plan it is the aggregation leaf, an
+   * index scan with MatchNullOnly: the data nodes give the aggregation the
+   * rows of the outer table without a match (the existence join,
+   * ndbd_support_existence_join_agg()).
+   *
+   * Taken when all of this holds; otherwise the function returns false with
+   * nothing changed, and decorrelate_exists() makes the key list as before:
+   *  - the main statement aggregates, reads one stored table, and has no
+   *    WITH clause, no SELECT-list subquery and no other NOT EXISTS that
+   *    became an anti-join;
+   *  - the subquery has no GROUP BY, HAVING, ORDER BY, LIMIT, aggregate or
+   *    index hint;
+   *  - every correlation equality is between identically declared columns,
+   *    and together their inner columns are the leading part of an ordered
+   *    index of the inner table, not its whole primary key or a whole
+   *    unique index (those make a lookup, which has no existence join);
+   *  - every other condition of the subquery names columns of the inner
+   *    table only and has no subquery;
+   *  - no column that the main statement names without its table is a
+   *    column of the inner table too, and the main statement names at most
+   *    MAX_LINKED_PROJS columns: as a join it reads them as linked columns;
+   *  - every data node has the existence join.
+   * `inner_conjuncts` are the top-level conjuncts of the subquery's WHERE.
+   */
+  bool not_exists_as_anti_join(SelectStatement& inner_stmt,
+                               const NdbDictionary::Table* inner_table,
+                               ConditionalExpression** inner_conjuncts,
+                               Uint32 num_inner);
+  /* Whether every column that `ce`, a condition of an EXISTS subquery,
+   * names is a column of the inner table: written with the alias of the
+   * inner table, or without a table and a column of `inner_table`. */
+  bool exists_condition_names_inner(const ConditionalExpression* ce,
+                                    const LexCString& inner_alias,
+                                    const NdbDictionary::Table* inner_table)
+      const;
+  /* Make every column name in `ce` one that is qualified with
+   * `inner_alias`, so that the join resolves it to the inner table also
+   * when the outer table has a column of that name. */
+  void qualify_exists_condition(ConditionalExpression* ce,
+                                const LexCString& inner_alias);
   void decorrelate_scalar();
   // The correlation predicate decorrelate_scalar() rewrites: an equality
   // between a column of the inner table and one of the outer query.

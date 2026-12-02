@@ -550,6 +550,7 @@ static const int Err_MemoryAlloc = 4000;
 static const int Err_SendFailed = 4002;
 static const int Err_FunctionNotImplemented = 4003;
 static const int Err_SubstrNotSupported = 4576;
+static const int Err_ExistenceJoinNotSupported = 4577;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
 static const int Err_NodeFailCausedAbort = 4028;
@@ -4574,6 +4575,28 @@ int NdbQueryImpl::prepareAggregation() {
           m_transaction.getNdb()->getMinDbNodeVersion())) {
     setErrorCode(Err_SubstrNotSupported);
     return -1;
+  }
+  /* RONDB-1167: an anti-join (MatchNullOnly) as the aggregation leaf is an
+   * existence join: the aggregation gets the parent rows without a match
+   * and none of the leaf's rows.  The data nodes do that for an index scan
+   * (DBSPJ sends the existence flag of the OuterJoinAgg word), from the
+   * version that has the flag: an older one would aggregate the matching
+   * rows too, as for an outer join, and so would every version for a
+   * lookup.  A lookup into a CTE has its own anti-join flag
+   * (CTE_LOOKUP_ANTI_JOIN_FLAG). */
+  for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+    const NdbQueryOperationDefImpl &def = getQueryDef().getQueryOperation(i);
+    if (!def.isAggregateLeaf() ||
+        (def.getMatchType() & NdbQueryOptions::MatchNullOnly) == 0 ||
+        def.getType() == NdbQueryOperationDef::CteLookup) {
+      continue;
+    }
+    if (def.getType() != NdbQueryOperationDef::OrderedIndexScan ||
+        !ndbd_support_existence_join_agg(
+            m_transaction.getNdb()->getMinDbNodeVersion())) {
+      setErrorCode(Err_ExistenceJoinNotSupported);
+      return -1;
+    }
   }
   return 0;
 }  // NdbQueryImpl::prepareAggregation

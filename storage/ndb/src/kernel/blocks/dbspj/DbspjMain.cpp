@@ -2598,6 +2598,7 @@ Dbspj::build(Build_context& ctx,
                    ((bits & TreeNode::T_LEAF) ? " T_LEAF" : ""),
                (bits & TreeNode::T_INNER_JOIN) ? " T_INNER_JOIN" : "",
                (bits & TreeNode::T_FIRST_MATCH) ? " T_FIRST_MATCH" : "",
+               (bits & TreeNode::T_ANTI_JOIN) ? " T_ANTI_JOIN" : "",
                (bits & TreeNode::T_EXPECT_TRANSID_AI) ?
                    " T_EXPECT_TRANSID_AI" : "",
                (bits & TreeNode::T_ATTR_INTERPRETED) ?
@@ -3549,7 +3550,18 @@ Uint32 Dbspj::appendTreeNode(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
     const bool leafAndFirstMatch =
         treeNodePtr.p->isLeaf() &&
         (treeNodePtr.p->m_bits & TreeNode::T_FIRST_MATCH);
-    if (leafAndFirstMatch && !pruned) {
+    /**
+     * Not for an aggregation leaf (RONDB-1167, the existence join):
+     * removeMatchedKeys() finds the parent row of a range by the row id in
+     * the range header and reads its match bit there.  The rows of an
+     * aggregation leaf stay in DBLQH, so no match bit is ever set, and an
+     * outer-joined aggregation leaf numbers its ranges 0, 1, 2, ...
+     * (scanFrag_parent_row), which are not row ids of the scan ancestor.
+     * Each fragment ends a range at its first row instead.
+     */
+    const bool aggregateLeaf =
+        (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) != 0;
+    if (leafAndFirstMatch && !pruned && !aggregateLeaf) {
       /**
        * firstMatch execution 'REDUCE_KEYS' to remove already found matches.
        * Only relevant if not 'pruned', else there are different keys sent
@@ -14071,6 +14083,16 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
    */
   ScanFragReq::setJoinAggFlag(req->requestInfo, 0);
   ScanFragReq::setOuterJoinAggFlag(req->requestInfo, 0);
+  /**
+   * RONDB-1167: an anti-join as the aggregation leaf is the leaf of an
+   * existence join, NOT EXISTS: the aggregation gets the parent rows
+   * without a match (handleAggLeafScanComplete) and no row of this scan.
+   * It goes with the OuterJoinAggFlag, which an anti-join leaf always has
+   * when it has a parent: it is never T_INNER_JOIN.
+   */
+  const Uint32 existenceLeaf =
+      ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
+       (treeNodePtr.p->m_bits & TreeNode::T_ANTI_JOIN)) ? 1 : 0;
   Uint32 agg_extra = 0;
   if ((treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN) &&
       !(treeNodePtr.p->m_bits & TreeNode::T_CTE_INDIRECT_FEED)) {
@@ -14443,7 +14465,8 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
           }
           if (ScanFragReq::getOuterJoinAggFlag(req->requestInfo)) {
             jam();
-            req->variableData[vpos++] = data.m_agg_range_cnt;
+            req->variableData[vpos++] = ScanFragReq::makeOuterJoinAggWord(
+                data.m_agg_range_cnt, existenceLeaf);
           }
           DEB_CTE(("(%u) Send SCAN_FRAGREQ from node: %u with T_CTE_SCAN",
             instance(), treeNodePtr.p->m_node_no));
@@ -14480,7 +14503,8 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
           }
           if (ScanFragReq::getOuterJoinAggFlag(req->requestInfo)) {
             jam();
-            req->variableData[vpos++] = data.m_agg_range_cnt;
+            req->variableData[vpos++] = ScanFragReq::makeOuterJoinAggWord(
+                data.m_agg_range_cnt, existenceLeaf);
           }
         }
       }
@@ -16966,7 +16990,7 @@ Uint32 Dbspj::parseDA(Build_context &ctx, Ptr<Request> requestPtr,
     if (treeBits & DABits::NI_ANTI_JOIN) {
       jam();
       DEBUG("FIRST_MATCH optimization used for ANTI_JOIN");
-      treeNodePtr.p->m_bits |= TreeNode::T_FIRST_MATCH;
+      treeNodePtr.p->m_bits |= TreeNode::T_FIRST_MATCH | TreeNode::T_ANTI_JOIN;
     }  // DABits::NI_ANTI_JOIN
 
     if (treeBits & DABits::NI_AGGREGATE) {

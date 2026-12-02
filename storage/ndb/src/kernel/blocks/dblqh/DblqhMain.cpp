@@ -27757,6 +27757,8 @@ void Dblqh::scanTupkeyConfLab(Signal* signal,
   ScanRecord * const scanPtr = scanptr.p;
   Uint32 scan_direct_count = m_scan_direct_count;
   last_row |= scanPtr->m_first_match_flag;
+  /* RONDB-1167: an existence join asks only whether the range has a row. */
+  last_row |= scanPtr->m_join_agg_existence;
   m_scan_direct_count = scan_direct_count + 1;
 
   if (!scanPtr->lcpScan &&
@@ -27942,6 +27944,22 @@ void Dblqh::scanTupkeyConfLab(Signal* signal,
         scanptr.i));
       scanPtr->scan_lastSeen = __LINE__;
       scanPtr->scanReleaseCounter = rows + 1;
+      if (scanPtr->m_join_agg_existence && scanPtr->readCommitted) {
+        /**
+         * RONDB-1167: the first row of a range of an existence join ends
+         * the range, and accScanCloseConfLab starts the next one.  A join
+         * aggregation scan counts no row in the batch above, so with
+         * rows + 1 scanLockReleasedLab would take the batch for ended
+         * early: it would send SCAN_FRAGCONF, and the SCAN_NEXTREQ after
+         * it would end the whole scan with its other ranges unread
+         * (continueScanNextReqLab on m_last_row).  With the counter at the
+         * batch size it closes the range, as it does for the last row of
+         * a range that is sent to the API.  DBSPJ scans read committed, so
+         * there is no lock to release for the row.
+         */
+        jam();
+        scanPtr->scanReleaseCounter = scanPtr->m_curr_batch_size_rows;
+      }
       scanReleaseLocksLab(signal, regTcPtr);
       return;
     }
@@ -28623,8 +28641,11 @@ Uint32 Dblqh::initScanrec(const ScanFragReq *scanFragReq,
   if (ScanFragReq::getOuterJoinAggFlag(reqinfo)) {
     jam();
     scanPtr->m_outer_join_agg_scan = 1;
-    Uint32 rangeCount = scanFragReq->variableData[extra_len_index];
+    const Uint32 ojaWord = scanFragReq->variableData[extra_len_index];
     extra_len_index++;
+    const Uint32 rangeCount = ScanFragReq::getOuterJoinAggRangeCount(ojaWord);
+    scanPtr->m_join_agg_existence =
+        ScanFragReq::getOuterJoinAggExistenceFlag(ojaWord);
     ndbrequire(rangeCount > 0);
     scanPtr->m_local_matched_range_count = rangeCount;
     Uint32 bitmask_words = (rangeCount + 31) / 32;
@@ -28647,6 +28668,7 @@ Uint32 Dblqh::initScanrec(const ScanFragReq *scanFragReq,
                bitmask_words));
   } else {
     scanPtr->m_outer_join_agg_scan = 0;
+    scanPtr->m_join_agg_existence = 0;
   }
   if (refToMain(scanFragReq->resultRef) == DBSPJ) {
     AGGT(("AGGT(%u) LQH SPJ scan start tab=%u frag=%u aggFlag=%u key=0x%x "
@@ -30371,6 +30393,7 @@ void Dblqh::execCOPY_FRAGREQ(Signal *signal) {
     scanPtr->readCommitted = 0;
     scanPtr->prioAFlag = ZFALSE;
     scanPtr->m_first_match_flag = 0;
+    scanPtr->m_join_agg_existence = 0;
     scanPtr->scanStoredProcId = RNIL;
     scanPtr->scanAccPtr = RNIL;
     scanPtr->scan_lastSeen = __LINE__;

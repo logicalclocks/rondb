@@ -8354,6 +8354,195 @@ append_non_correlation_where(ArenaSqlBuilder& sql,
 }
 }  // namespace
 
+bool
+RonSQLPreparer::exists_condition_names_inner(
+    const ConditionalExpression* ce, const LexCString& inner_alias,
+    const NdbDictionary::Table* inner_table) const
+{
+  if (ce == NULL)
+    return true;
+  if (ce->op == T_IDENTIFIER)
+  {
+    const LexCString& qualifier = m_column_qualifiers[ce->col_idx];
+    if (qualifier.c_str() != NULL && !(qualifier == inner_alias))
+      return false;
+    return inner_table->getColumn(m_columns[ce->col_idx].c_str()) != NULL;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  return exists_condition_names_inner(children.first, inner_alias,
+                                      inner_table) &&
+         exists_condition_names_inner(children.second, inner_alias,
+                                      inner_table);
+}
+
+void
+RonSQLPreparer::qualify_exists_condition(ConditionalExpression* ce,
+                                         const LexCString& inner_alias)
+{
+  if (ce == NULL)
+    return;
+  if (ce->op == T_IDENTIFIER)
+  {
+    // A copy: the registry can grow below.  A node that several
+    // comparisons share (the left operand of an IN list) gets the same
+    // entry each time.
+    const LexCString name = m_columns[ce->col_idx];
+    ce->col_idx = m_context.qualified_column_name_to_idx(inner_alias, name);
+    return;
+  }
+  const MutableConditionChildren children = condition_children(*ce);
+  qualify_exists_condition(children.first, inner_alias);
+  qualify_exists_condition(children.second, inner_alias);
+}
+
+bool
+RonSQLPreparer::not_exists_as_anti_join(
+    SelectStatement& inner_stmt, const NdbDictionary::Table* inner_table,
+    ConditionalExpression** inner_conjuncts, Uint32 num_inner)
+{
+  SelectStatement& ast = m_context.ast_root;
+
+  // ---- The statements that take this route.  Nothing is changed before
+  // the last check has passed.
+  if (!m_is_aggregate_query || m_has_select_subqueries ||
+      ast.cte_list != NULL || ast.joins != NULL || ast.root_table == NULL ||
+      m_anti_join_exists.c_str() != NULL)
+    return false;
+  if (inner_stmt.root_table == NULL ||
+      inner_stmt.root_table->hint_kind != TableRef::HintKind::HINT_NONE ||
+      inner_stmt.groupby_columns != NULL ||
+      inner_stmt.having_expression != NULL ||
+      inner_stmt.orderby_columns != NULL || inner_stmt.limit >= 0 ||
+      inner_stmt.agg != NULL)
+    return false;
+  if (!ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
+    return false;
+  const LexCString inner_alias = inner_stmt.root_table->alias;
+  const LexCString outer_alias = ast.root_table->alias;
+  if (inner_alias == outer_alias)
+    return false;
+  const NdbDictionary::Table* outer_table =
+      m_dict->getTable(ast.table.c_str());
+  if (outer_table == NULL)
+    return false;  // load_single_table() reports it
+
+  // ---- The conditions of the subquery: correlation equalities are the
+  // join key, the others the filter of the inner table.
+  Uint32 key_inner_idx[MAX_JOIN_KEY_COLS];
+  Uint32 key_outer_idx[MAX_JOIN_KEY_COLS];
+  const char* key_cols[MAX_JOIN_KEY_COLS];
+  Uint32 num_keys = 0;
+  ConditionalExpression* filters[MAX_WHERE_CONJUNCTS];
+  Uint32 num_filters = 0;
+  for (Uint32 j = 0; j < num_inner; j++)
+  {
+    ConditionalExpression* ic = inner_conjuncts[j];
+    if (ic->op == T_EQUALS &&
+        ic->args.left != NULL && ic->args.left->op == T_IDENTIFIER &&
+        ic->args.right != NULL && ic->args.right->op == T_IDENTIFIER)
+    {
+      // As decorrelate_exists() tells the sides apart: by the qualifier,
+      // else a name that the inner table has is the inner table's.
+      const bool left_is_inner = exists_condition_names_inner(
+          ic->args.left, inner_alias, inner_table);
+      const bool right_is_inner = exists_condition_names_inner(
+          ic->args.right, inner_alias, inner_table);
+      if (left_is_inner != right_is_inner)
+      {
+        const Uint32 inner_idx =
+            left_is_inner ? ic->args.left->col_idx : ic->args.right->col_idx;
+        const Uint32 outer_idx =
+            left_is_inner ? ic->args.right->col_idx : ic->args.left->col_idx;
+        const LexCString& outer_qualifier = m_column_qualifiers[outer_idx];
+        if (outer_qualifier.c_str() != NULL &&
+            !(outer_qualifier == outer_alias))
+          return false;
+        if (num_keys == MAX_JOIN_KEY_COLS ||
+            !QueryPlanner::linkableColumns(
+                inner_table->getColumn(m_columns[inner_idx].c_str()),
+                outer_table->getColumn(m_columns[outer_idx].c_str())))
+          return false;
+        key_inner_idx[num_keys] = inner_idx;
+        key_outer_idx[num_keys] = outer_idx;
+        key_cols[num_keys] = m_columns[inner_idx].c_str();
+        num_keys++;
+        continue;
+      }
+    }
+    if (ce_has_subquery(ic) ||
+        !exists_condition_names_inner(ic, inner_alias, inner_table))
+      return false;
+    filters[num_filters++] = ic;
+  }
+  if (num_keys == 0)
+    return false;
+
+  // ---- The key must make the inner table an index scan.
+  const char* db = m_conf.ndb->getDatabaseName();
+  DynamicArray<QueryPlanner::JoinIndex> indexes(m_amalloc);
+  QueryPlanner::collectJoinIndexes(m_dict, inner_table, m_conf.schema_cache,
+                                   db, indexes);
+  bool chosen[MAX_JOIN_KEY_COLS];
+  if (QueryPlanner::selectJoinKey(inner_table, indexes, 0, indexes.size(),
+                                  key_cols, num_keys, chosen) !=
+      QueryPlanner::KEY_ORDERED_INDEX)
+    return false;
+  for (Uint32 k = 0; k < num_keys; k++)
+  {
+    if (!chosen[k])
+      return false;
+  }
+
+  // ---- The columns of the main statement.  As a join it resolves a name
+  // without a table over both tables, and reads its columns as linked
+  // columns of the leaf.
+  const bool* used = collect_scope_column_refs(ast);
+  Uint32 num_used = 0;
+  for (Uint32 i = 0; i < m_columns.size(); i++)
+  {
+    if (!used[i])
+      continue;
+    if (m_col_is_alias.size() > i && m_col_is_alias[i])
+      continue;
+    num_used++;
+    if (m_column_qualifiers[i].c_str() == NULL &&
+        inner_table->getColumn(m_columns[i].c_str()) != NULL)
+      return false;
+  }
+  if (num_used > MAX_LINKED_PROJS)
+    return false;
+
+  // ---- The join.
+  JoinCondition* conditions = NULL;
+  JoinCondition* last = NULL;
+  for (Uint32 k = 0; k < num_keys; k++)
+  {
+    JoinCondition* cond = m_amalloc->alloc_exc<JoinCondition>(1);
+    cond->child_table = inner_alias;
+    cond->child_column = m_columns[key_inner_idx[k]];
+    cond->parent_table = outer_alias;
+    cond->parent_column = m_columns[key_outer_idx[k]];
+    cond->next = NULL;
+    if (last == NULL)
+      conditions = cond;
+    else
+      last->next = cond;
+    last = cond;
+  }
+  ConditionalExpression* filter = NULL;
+  for (Uint32 f = 0; f < num_filters; f++)
+  {
+    qualify_exists_condition(filters[f], inner_alias);
+    filter = append_condition(m_amalloc, T_AND, filter, filters[f]);
+  }
+  JoinClause* clause = m_context.make_join_clause(
+      JoinClause::ANTI_JOIN, *inner_stmt.root_table, conditions);
+  clause->on_expression = filter;
+  ast.joins = clause;
+  m_anti_join_exists = inner_alias;
+  return true;
+}
+
 void
 RonSQLPreparer::decorrelate_exists()
 {
@@ -8442,6 +8631,16 @@ RonSQLPreparer::decorrelate_exists()
     require_prm(num_inner > 0,
                 "EXISTS subquery must have a WHERE clause with "
                 "correlation predicates.");
+
+    // RONDB-1167: NOT EXISTS as an anti-join of the statement, which has
+    // no limit on the number of keys.  The conjunct is then the join and is
+    // not kept in the WHERE.
+    if (is_not_exists &&
+        not_exists_as_anti_join(*inner_stmt, inner_table, inner_conjuncts,
+                                num_inner))
+    {
+      continue;
+    }
 
     // Classify inner conjuncts: find correlation predicate and
     // collect non-correlation predicates
@@ -25535,6 +25734,14 @@ RonSQLPreparer::print()
     out << "Derived table '" << m_merged_derived_table.c_str()
         << "' merged into the query: it only selects columns and filters"
            " rows, so the query runs over its tables and WHERE.\n\n";
+  }
+  // RONDB-1167: the NOT EXISTS subquery became an anti-join
+  // (not_exists_as_anti_join).
+  if (m_anti_join_exists.c_str() != NULL) {
+    out << "NOT EXISTS on '" << m_anti_join_exists.c_str()
+        << "' runs as an anti-join: an index scan of '"
+        << m_anti_join_exists.c_str() << "' as the last joined table, which"
+           " gives the aggregation the rows without a match.\n\n";
   }
   // RONDB-1167: the derived table became a CTE (derived_table_to_cte).
   if (m_derived_table_cte.c_str() != NULL) {

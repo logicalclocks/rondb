@@ -1362,10 +1362,67 @@ Steps:
    - Test: ronsql.ronsql_derived_table (dt-1 is Q22 as written, on tables
      where fewer than 1000 customers have orders) and its ronsql_jit
      mirror (fallback delta 0).
-2. Anti-join against the real table for NOT EXISTS, pushed with the
-   aggregation (DBSPJ, DBLQH, DBTUP, NDB API): not started.
-3. RonSQL: NOT EXISTS as that join: not started.
-4. EXISTS as a pushed join: not started.
+2. **Existence join in the data nodes, for an index scan leaf: written
+   2026-12-02; its tests passed, the regression suites were running when
+   it was committed.**
+   - An anti-join (NI_ANTI_JOIN, MatchNullOnly) index scan as the
+     aggregation leaf.  It was already handled as an outer-joined leaf:
+     OuterJoinAggFlag, the match bitmask of DBLQH, and the NULL row of
+     handleAggLeafScanComplete() for each parent row without a match.  New
+     is that the rows of the scan are not aggregated.
+   - Wire: the word that OuterJoinAggFlag adds to SCAN_FRAGREQ has the
+     range count in bits 0-15 and the existence flag in bit 31
+     (ScanFragReq::makeOuterJoinAggWord).  No requestInfo bit is used.
+   - DBSPJ: TreeNode::T_ANTI_JOIN (the reused bit 0x8000), set from
+     NI_ANTI_JOIN; scanFrag_send() sets the existence flag for an
+     aggregation leaf with it.  A first-match aggregation leaf no longer
+     gets T_REDUCE_KEYS: removeMatchedKeys() takes the range number for a
+     row id of the scan ancestor, which it is not for an outer-joined
+     aggregation leaf (ranges are numbered 0, 1, 2, ...).
+   - DBLQH: ScanRecord::m_join_agg_existence.  The first row of a range
+     ends the range.  For that scanTupkeyConfLab sets scanReleaseCounter to
+     the batch size, not rows + 1: a join aggregation scan counts no row,
+     and with rows + 1 scanLockReleasedLab sent SCAN_FRAGCONF and the next
+     SCAN_NEXTREQ ended the whole scan with its other ranges unread
+     (continueScanNextReqLab on m_last_row).  That is also why the plain
+     FirstMatch flag was not enough for an aggregation scan.
+   - DBTUP: KeyReqStruct::m_join_agg_existence; handleJoinAggRow() returns
+     without feeding the row.
+   - NDB API: prepareAggregation() refuses MatchNullOnly on an aggregation
+     leaf unless it is an ordered index scan and every data node has
+     ndbd_support_existence_join_agg() (26.10.1), error 4577.  A lookup
+     leaf is refused: the data nodes would aggregate the row it finds.  A
+     CTE lookup keeps its own anti-join flag.
+   - Test: block_unit_test/testExistenceJoinAgg.cpp (6000 parent rows, so
+     more than one batch of ranges; a filter on the child scan; the API
+     refusal), run by ndb_push_agg.testExistenceJoinAgg and its
+     ndb_push_agg_jit mirror (fallback delta 0).
+3. **RonSQL: NOT EXISTS as that anti-join: written 2026-12-02; its test
+   passed, the regression suites were running when it was committed.**
+   - decorrelate_exists() calls not_exists_as_anti_join() for a NOT EXISTS
+     before it makes the key list.  It adds the inner table as the last
+     joined table with the new JoinClause::ANTI_JOIN: the correlation
+     equalities (one or more) are the JoinConditions and the other
+     conditions the filter (JoinClause::on_expression, as for the ON clause
+     of Q13).  QueryPlanner::plan maps it to JoinOp::ANTI_JOIN, which the
+     emit already made MatchNullOnly.  EXPLAIN reports it.
+   - Taken only when the conditions in the comment of
+     not_exists_as_anti_join() (RonSQLPreparer.hpp) hold; otherwise the
+     key list runs as before.  The main ones: an aggregate main statement
+     over one stored table without WITH, the correlation columns the
+     leading part of an ordered index and not a whole primary or unique
+     key, and no column name of the main statement that the inner table
+     has too.
+   - Existing NOT EXISTS tests whose inner table has such an index take
+     the new route: ronsql_subquery Tests 19 to 23 (lineitem has
+     idx_orderkey) and dt-1 and dt-18 of ronsql_derived_table.  Test 29 of
+     ronsql_subquery and e1-7 of ronsql_explain_conditions keep the key
+     list: their inner tables have no index on the correlation column.
+   - Test: ronsql.ronsql_not_exists_join, with 2000 keys in the subquery
+     (all eight statements match mysqld; JIT mirror fallback delta 0).
+4. EXISTS as a pushed join: not started.  The lookup leaf of an anti-join
+   (inner key a whole primary or unique key) is not started either; it
+   keeps the key list.
 
 #### Derived table as a CTE, column list (TPC-H Q13; plan agreed 2026-12-02)
 
@@ -1411,9 +1468,10 @@ derived table.
 
 #### ON clause and NOT LIKE (TPC-H Q13; written 2026-12-02)
 
-**Recorded 2026-12-02 by the user: the 14 statements of
+**Done 2026-12-02, tested by the user: the 14 statements of
 ronsql.ronsql_on_condition that are compared with mysqld match it, Q13 as
-written among them. The regression suites have not run on this build yet.**
+written among them, and ronsql, ronsql_jit, ronsql_cte and ronsql_cte_jit
+passed.**
 The last two things Q13 as written needs: `ON c_custkey = o_custkey AND o_comment NOT LIKE '...'` in
 the LEFT JOIN of its derived table.
 

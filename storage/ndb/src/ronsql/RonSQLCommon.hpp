@@ -490,7 +490,11 @@ struct JoinCondition
 
 struct JoinClause
 {
-  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN };
+  /* ANTI_JOIN (RONDB-1167) is not written in SQL:
+   * RonSQLPreparer::not_exists_as_anti_join() makes one of a NOT EXISTS
+   * subquery.  The result has the rows of the tables before it that have
+   * no match in `table`; `table` gives it no column. */
+  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN, ANTI_JOIN };
   JoinType join_type;
   TableRef table;
   JoinCondition *conditions;  /* linked list of ON conditions */

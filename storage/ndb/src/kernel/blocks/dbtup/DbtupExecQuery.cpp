@@ -2578,6 +2578,7 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
 #endif
     req_struct.scan_rec = lqhScanPtrP;
     req_struct.m_join_agg_state_key = lqhScanPtrP->m_join_agg_state_key;
+    req_struct.m_join_agg_existence = (lqhScanPtrP->m_join_agg_existence != 0);
     req_struct.m_agg_read = 0;
     /*
      * TTL related
@@ -2663,6 +2664,7 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
     req_struct.m_row_id.m_page_idx = row_id_page_idx;
     req_struct.scan_rec = nullptr;
     req_struct.m_join_agg_state_key = lqhOpPtrP->m_join_agg_state_key;
+    req_struct.m_join_agg_existence = false;
     req_struct.m_agg_read = lqhOpPtrP->m_agg_read;
     regOperPtr->ttl_ignore = lqhOpPtrP->ttl_ignore;
     regOperPtr->ttl_only_expired = lqhOpPtrP->ttl_only_expired;
@@ -5881,6 +5883,17 @@ int Dbtup::prepareAndHandleJoinAggRow(KeyReqStruct *req_struct,
 int Dbtup::handleJoinAggRow(KeyReqStruct *req_struct,
                             const Uint32 *linked_data,
                             Uint32 linked_len) {
+  if (unlikely(req_struct->m_join_agg_existence)) {
+    /**
+     * RONDB-1167: the leaf scan of an existence join.  The row passed the
+     * filter of the scan, which is all the join asks of it: DBLQH marks
+     * its range as matched on the TUPKEYCONF, and DBSPJ gives the
+     * aggregation the parent rows whose range has no match.
+     */
+    jam();
+    req_struct->read_length = 0;
+    return 0;
+  }
   Uint32 encodedKey = req_struct->m_join_agg_state_key;
   Uint32 baseKey = JoinAggregationState::decodeBaseKey(encodedKey);
   Uint32 leafIndex = JoinAggregationState::decodeLeafIndex(encodedKey);
