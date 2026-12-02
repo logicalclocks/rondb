@@ -178,6 +178,9 @@ public:
     const char* m_err_pos = NULL;
     size_t m_err_len = 0;
     int m_subquery_depth = 0;
+    // The subquery depth of the body of the derived table being parsed
+    // (enter_derived_table()); 0 outside one.
+    int m_derived_depth = 0;
     AggregationAPICompiler* m_inner_agg = NULL;
     // Lexer state for the AND of BETWEEN ... AND (lex_and_ends_between()):
     // the parenthesis depth, and for each BETWEEN whose AND is not yet read
@@ -212,6 +215,19 @@ public:
                       size_t bytes, size_t alignment) noexcept;
     // Allocate an arena-owned statement with its default member initializers.
     SelectStatement* make_select_statement();
+    // The statement of a subquery, a CTE body or a derived table body, from
+    // the parts the grammar parsed.  `outputs` is NULL for the subquery of
+    // EXISTS written with `*` or a constant; `select_list_sql` is the source
+    // text of the SELECT list, and sql_begin to sql_end that of the whole
+    // statement.
+    SelectStatement* inner_select(
+        Outputs* outputs, LexString select_list_sql,
+        TableRef* table, JoinClause* joins,
+        struct ConditionalExpression* where,
+        struct GroupbyColumns* groupby,
+        struct ConditionalExpression* having,
+        struct OrderbyColumns* orderby,
+        Int64 limit, char* sql_begin, char* sql_end);
     // Callers attach index hints and record authorization after construction.
     TableRef* make_table_ref(
         LexCString database, LexCString name, LexCString alias);
@@ -251,7 +267,10 @@ public:
         struct ConditionalExpression* pos,
         struct ConditionalExpression* len);
     // `spec`, from substring(), as a SELECT output or a GROUP BY key.
-    // Throws (UNSUPPORTED) inside a subquery or a CTE body.
+    // Throws (UNSUPPORTED) inside a subquery or a CTE body.  The body of a
+    // derived table takes it: merge_derived_table() makes it an output or a
+    // key of the query around the derived table, and derived_table_to_cte()
+    // refuses it in a body that becomes a CTE.
     void substring_key(const struct ConditionalExpression* spec);
     // ORDER BY SUBSTRING(...): always throws (UNSUPPORTED).  ORDER BY
     // takes the alias of the SELECT output instead.
@@ -270,6 +289,11 @@ public:
     // in `conditions` is qualified with the alias of the joined `table`.
     void check_join_conditions(const struct TableRef& table,
                                const struct JoinCondition* conditions);
+    // RONDB-1167: `ce` as JoinClause::on_expression, what an ON clause has
+    // beside its qualified equalities (NULL for nothing).  Returns `ce`.
+    // Throws (UNSUPPORTED) for a subquery or an aggregate function in it.
+    struct ConditionalExpression* on_expression(
+        struct ConditionalExpression* ce);
     // Phase I.5 v2b — n-ary GREATEST / LEAST.  Operands are folded
     // left-associative into a chain of Greatest2 / Least2 SVM ops.
     // Each operand must be a Load (column ref) or LoadConstantInteger.
@@ -295,6 +319,12 @@ public:
                      Outputs* output);
     // is_cte_body: the body is a WITH-list entry rather than a subquery.
     void enter_subquery(bool is_cte_body = false);
+    // The body of a derived table, FROM (SELECT ...) alias, of the main
+    // statement.  A scope of its own, as a CTE body is: it does not see the
+    // tables of the query around it.  leave_derived_table() returns what
+    // leave_subquery() does.
+    void enter_derived_table();
+    AggregationAPICompiler* leave_derived_table();
     // Record a table reference / a column reference that is not registered
     // through (qualified_)column_name_to_idx (ON conditions) for
     // authorization.
@@ -345,6 +375,9 @@ private:
     Uint32 enclosing;     // scope parsing returns to; the main SELECT: 0
     bool is_cte_body;     // a CTE body cannot see its enclosing scope
     Uint32 visible_ctes;  // leading WITH-list entries visible in this scope
+    // The body of a derived table: scoped as a CTE body (is_cte_body is
+    // set too), but not an entry of the WITH list.
+    bool is_derived_table;
   };
   struct AccessTableRef
   {
@@ -634,6 +667,18 @@ private:
   // flatten_single_group_cte() folded into a single-table aggregate
   // ({NULL, 0} when no flatten ran); reported by EXPLAIN.
   LexCString m_flattened_cte = LexCString{NULL, 0};
+  // RONDB-1167: alias of the derived table merge_derived_table() folded
+  // into the statement ({NULL, 0} when the statement has none); reported
+  // by EXPLAIN.
+  LexCString m_merged_derived_table = LexCString{NULL, 0};
+  // RONDB-1167: alias of the derived table derived_table_to_cte() made a
+  // CTE of that name ({NULL, 0} when the statement has none); reported by
+  // EXPLAIN.
+  LexCString m_derived_table_cte = LexCString{NULL, 0};
+  // RONDB-1167: alias of the inner table of the NOT EXISTS subquery that
+  // not_exists_as_anti_join() made an anti-join ({NULL, 0} when the
+  // statement has none); reported by EXPLAIN.
+  LexCString m_anti_join_exists = LexCString{NULL, 0};
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -722,6 +767,7 @@ private:
   void reject_cte_references_in_subqueries();
   void resolve_access();
   bool access_is_cte(const LexCString& name, Uint32 scope) const;
+  bool access_is_derived_table(const LexCString& name) const;
   void add_accessed_column(Uint32 table_idx, const LexCString& column);
   void configure();
   AggregationAPICompiler* make_aggregation_compiler();
@@ -805,6 +851,41 @@ private:
   // The state and the steps of link_comma_joins() (defined in
   // RonSQLPreparer.cpp).
   class CommaJoinLinker;
+  /*
+   * RONDB-1167: resolve JoinClause::on_expression of every join of `stmt`,
+   * what its ON clause has beside equalities of two qualified columns
+   * (TPC-H Q13: ON c_custkey = o_custkey AND o_comment NOT LIKE '...').
+   * Run before the body is planned, when the dictionary tells which table
+   * has a column that is written without one.  For each top-level conjunct:
+   *  - `column = column` between the joined table and a table before it,
+   *    in either order, becomes a JoinCondition of the join, as if written
+   *    <joined>.<column> = <earlier>.<column>;
+   *  - any other conjunct of an INNER JOIN is moved to the WHERE clause,
+   *    where it means the same;
+   *  - any other conjunct of a LEFT JOIN stays in on_expression and becomes
+   *    the filter of the joined table (attach_on_filters()): a row of it
+   *    that fails the filter is no match, and a row of the tables before it
+   *    without a match is NULL-extended.  It must name columns of the
+   *    joined table only.
+   * The joined table must be a stored table: a join with a CTE takes
+   * qualified equalities only.  A table before it can be a CTE.
+   * Throws for that, for a column that no table or more than one table has,
+   * for a LEFT JOIN left without a JoinCondition, and for a conjunct of a
+   * LEFT JOIN that is neither.  Returns true when a join got a JoinCondition:
+   * the caller runs promote_left_joins() again.  A statement without
+   * on_expression is not touched and no table is looked up.
+   */
+  bool link_on_conditions(SelectStatement& stmt,
+                          const CteDefinition* visible_ctes);
+  // The state and the steps of link_on_conditions() (defined in
+  // RonSQLPreparer.cpp).
+  class OnConditionLinker;
+  /* RONDB-1167: AND what link_on_conditions() left in on_expression of a
+   * join of `stmt` into the filter of the join's operation in the plan of
+   * `scope` (join_where_ce).  After promote_left_to_inner_for_where(),
+   * which takes every condition on a LEFT-joined table for a WHERE
+   * condition, as the filters of the SELECT-list subqueries are. */
+  void attach_on_filters(QueryScope& scope, const SelectStatement& stmt);
   // Phase I.16b/c partial-key-CTE root rewrite, extracted from
   // load_join() (non_aggregate_phase_6.md): also called from parse()
   // ahead of the projection-only gate for non-aggregate queries, so
@@ -844,6 +925,54 @@ private:
    * aggregates are bound to their compiler; a no-op for every other
    * shape. */
   void flatten_single_group_cte();
+  /* RONDB-1167: rewrite the derived table of the main statement,
+   * FROM (SELECT ...) alias [(name, ...)], away: the column list names its
+   * outputs (name_derived_table_outputs()), then a body that only selects
+   * columns and filters rows is folded into the statement
+   * (merge_derived_table()) and any other body becomes a CTE
+   * (derived_table_to_cte()).  Parse-time AST rewrite, run before every
+   * other; a no-op for a statement without a derived table.  Each of the
+   * three throws for what it does not support. */
+  void rewrite_derived_table();
+  void name_derived_table_outputs();
+  /* The derived table becomes the last CTE of the WITH list, named by its
+   * alias, and the statement reads that CTE as its root table. */
+  void derived_table_to_cte();
+  /* Fold the derived table into the statement: the tables and the WHERE
+   * of its body become the statement's, and the names of its outputs
+   * become the columns and SUBSTRINGs they stand for. */
+  void merge_derived_table();
+  /* The output of the derived table `body`, with alias `alias`, that the
+   * column reference col_idx of the query around it names; NULL when it
+   * names none.  Throws (SEMANTIC) when the reference has another
+   * qualifier than `alias`, and when `required` and it names no output. */
+  const Outputs* derived_table_output(const SelectStatement& body,
+                                      const LexCString& alias,
+                                      Uint32 col_idx, bool required) const;
+  /* A column, or a SUBSTRING of one, of the query around a derived table
+   * that names the output `out` of the derived table becomes what `out`
+   * is.  Throws (UNSUPPORTED) for a SUBSTRING of a SUBSTRING. */
+  static void take_derived_table_output(const Outputs* out, Uint32& col_idx,
+                                        Uint32& substr_pos,
+                                        Uint32& substr_len);
+  /* The column names in `ce`, a condition of the query around the derived
+   * table `body`, become what the outputs they name are.  `outer` gets the
+   * columns that were named, `done` the nodes that are rewritten (the left
+   * operand of an IN list is one node under every comparison). */
+  void merge_derived_table_condition(
+      const SelectStatement& body, const LexCString& alias,
+      ConditionalExpression* ce, bool* outer,
+      DynamicArray<const ConditionalExpression*>& done);
+  /* Mark the columns that the aggregate functions in a HAVING load. */
+  void mark_having_aggregate_refs(bool* refs,
+                                  const ConditionalExpression* ce) const;
+  /* Mark the columns that the subqueries in `ce` name, and for
+   * mark_statement_column_refs() those that `stmt` and the subqueries in
+   * it name: all of them, at any depth. */
+  void mark_subquery_column_refs_ce(bool* refs,
+                                    const ConditionalExpression* ce) const;
+  void mark_statement_column_refs(bool* refs,
+                                  const SelectStatement& stmt) const;
   bool where_binds_name_to_literal(const ConditionalExpression* ce,
                                    const LexCString& name,
                                    const LexCString& alias) const;
@@ -1315,6 +1444,57 @@ private:
                          const LexCString& alias_b);
   void rewrite_select_subqueries_as_joins();
   void decorrelate_exists();
+  /*
+   * RONDB-1167: NOT EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k
+   * [AND conditions on inner]) as an anti-join of the main statement, as
+   * TPC-H Q22 needs it for more keys than a key list holds:
+   *
+   *   ... FROM customer WHERE ... AND NOT EXISTS
+   *       (SELECT * FROM orders WHERE o_custkey = c_custkey)
+   *
+   * The inner table becomes the last joined table of the statement, with
+   * JoinClause::ANTI_JOIN: its correlation equalities are the join
+   * conditions and its other conditions the filter of the joined table
+   * (JoinClause::on_expression).  In the plan it is the aggregation leaf, an
+   * index scan with MatchNullOnly: the data nodes give the aggregation the
+   * rows of the outer table without a match (the existence join,
+   * ndbd_support_existence_join_agg()).
+   *
+   * Taken when all of this holds; otherwise the function returns false with
+   * nothing changed, and decorrelate_exists() makes the key list as before:
+   *  - the main statement aggregates, reads one stored table, and has no
+   *    WITH clause, no SELECT-list subquery and no other NOT EXISTS that
+   *    became an anti-join;
+   *  - the subquery has no GROUP BY, HAVING, ORDER BY, LIMIT, aggregate or
+   *    index hint;
+   *  - every correlation equality is between identically declared columns,
+   *    and together their inner columns are the leading part of an ordered
+   *    index of the inner table, not its whole primary key or a whole
+   *    unique index (those make a lookup, which has no existence join);
+   *  - every other condition of the subquery names columns of the inner
+   *    table only and has no subquery;
+   *  - no column that the main statement names without its table is a
+   *    column of the inner table too, and the main statement names at most
+   *    MAX_LINKED_PROJS columns: as a join it reads them as linked columns;
+   *  - every data node has the existence join.
+   * `inner_conjuncts` are the top-level conjuncts of the subquery's WHERE.
+   */
+  bool not_exists_as_anti_join(SelectStatement& inner_stmt,
+                               const NdbDictionary::Table* inner_table,
+                               ConditionalExpression** inner_conjuncts,
+                               Uint32 num_inner);
+  /* Whether every column that `ce`, a condition of an EXISTS subquery,
+   * names is a column of the inner table: written with the alias of the
+   * inner table, or without a table and a column of `inner_table`. */
+  bool exists_condition_names_inner(const ConditionalExpression* ce,
+                                    const LexCString& inner_alias,
+                                    const NdbDictionary::Table* inner_table)
+      const;
+  /* Make every column name in `ce` one that is qualified with
+   * `inner_alias`, so that the join resolves it to the inner table also
+   * when the outer table has a column of that name. */
+  void qualify_exists_condition(ConditionalExpression* ce,
+                                const LexCString& inner_alias);
   void decorrelate_scalar();
   // The correlation predicate decorrelate_scalar() rewrites: an equality
   // between a column of the inner table and one of the outer query.

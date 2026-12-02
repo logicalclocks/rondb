@@ -7776,11 +7776,9 @@ Error handling: RPE
 ronsql_cli caught exception: A comparison of two columns in a WHERE clause is not supported for these types: the columns must have the same type, precision, length, scale and character set (BLOB/TEXT excluded), or both be integer, FLOAT or DOUBLE columns. Compare a column to a constant instead.
 
 === filter-P4 (rejection): pair on a non-root op of a join body ===
-Syntax error in SQL statement: Unexpected at this point
-> WITH j AS (SELECT o_custkey AS k, COUNT(*) AS n FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE l_quantity < l_partkey GROUP BY o_custkey) SELECT j.k, SUM(j.n) FROM customer AS c JOIN j ON j.k = c.c_custkey GROUP BY j.k;
-!                                                                                         ^
+Cannot push join: no suitable index on join columns for table 'lineitem'. Create a primary key, unique index, or ordered index on the join columns.
 Error handling: RPE
-ronsql_cli caught exception: Syntax error.
+ronsql_cli caught exception: No suitable index for join columns.
 
 === filter-40: CHAR(1) MIN vs MAX outputs of one CTE (mn < mx) ===
 == Query ==

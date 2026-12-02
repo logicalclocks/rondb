@@ -1331,6 +1331,195 @@ Not used by SUBSTRING (it reads the column whole). Found while planning:
   (11 partial reads; its JIT mirror delta went from 1458 to 1546,
   8 fragments for each new scan).
 
+#### TPC-H Q22 as written (plan agreed 2026-12-01)
+
+Q22 as written needs three things beside SUBSTRING: a derived table in
+FROM, `SELECT *` in EXISTS, and a NOT EXISTS over more than 1000 keys.
+Steps:
+1. **Derived table and the EXISTS select list: done 2026-12-02.**
+   - `FROM (SELECT ...) [AS] alias` as the whole FROM of the main
+     statement.  The body is parsed as a scope of its own
+     (Context::enter_derived_table) and folded into the statement by
+     `merge_derived_table()`, the first rewrite of parse(): the body's
+     tables, joins and WHERE become the statement's, and a name of the
+     query that names an output of the body becomes the column or the
+     SUBSTRING the output is.  SELECT list, GROUP BY, ORDER BY and WHERE
+     are rewritten in place; an argument of an aggregate function keeps
+     its registry entry, which takes the name and qualifier of the
+     output's column.  EXPLAIN reports the merge.
+   - Merged: a body without aggregate, GROUP BY, HAVING, ORDER BY and
+     LIMIT, whose outputs are columns and SUBSTRINGs of columns.  Its
+     WHERE can have subqueries; they become subqueries of the main WHERE.
+   - Refused: a merged derived table joined with other tables, a subquery
+     in the query around the derived table, a name that is no output, a
+     SUBSTRING output inside an aggregate function, and an output whose
+     name is another column that the body uses and that an aggregate of
+     the query loads.  A derived table inside a subquery or a CTE body,
+     and as the joined table of a JOIN, is a syntax error.
+   - The subquery of EXISTS takes `*` and an integer constant beside a
+     SELECT list (`exists_subquery` in the grammar); such a statement has
+     no outputs.  EXISTS runs as before, through the key list.
+   - Test: ronsql.ronsql_derived_table (dt-1 is Q22 as written, on tables
+     where fewer than 1000 customers have orders) and its ronsql_jit
+     mirror (fallback delta 0).
+2. **Existence join in the data nodes, for an index scan leaf: written
+   2026-12-02; its tests passed, the regression suites were running when
+   it was committed.**
+   - An anti-join (NI_ANTI_JOIN, MatchNullOnly) index scan as the
+     aggregation leaf.  It was already handled as an outer-joined leaf:
+     OuterJoinAggFlag, the match bitmask of DBLQH, and the NULL row of
+     handleAggLeafScanComplete() for each parent row without a match.  New
+     is that the rows of the scan are not aggregated.
+   - Wire: the word that OuterJoinAggFlag adds to SCAN_FRAGREQ has the
+     range count in bits 0-15 and the existence flag in bit 31
+     (ScanFragReq::makeOuterJoinAggWord).  No requestInfo bit is used.
+   - DBSPJ: TreeNode::T_ANTI_JOIN (the reused bit 0x8000), set from
+     NI_ANTI_JOIN; scanFrag_send() sets the existence flag for an
+     aggregation leaf with it.  A first-match aggregation leaf no longer
+     gets T_REDUCE_KEYS: removeMatchedKeys() takes the range number for a
+     row id of the scan ancestor, which it is not for an outer-joined
+     aggregation leaf (ranges are numbered 0, 1, 2, ...).
+   - DBLQH: ScanRecord::m_join_agg_existence.  The first row of a range
+     ends the range.  For that scanTupkeyConfLab sets scanReleaseCounter to
+     the batch size, not rows + 1: a join aggregation scan counts no row,
+     and with rows + 1 scanLockReleasedLab sent SCAN_FRAGCONF and the next
+     SCAN_NEXTREQ ended the whole scan with its other ranges unread
+     (continueScanNextReqLab on m_last_row).  That is also why the plain
+     FirstMatch flag was not enough for an aggregation scan.
+   - DBTUP: KeyReqStruct::m_join_agg_existence; handleJoinAggRow() returns
+     without feeding the row.
+   - NDB API: prepareAggregation() refuses MatchNullOnly on an aggregation
+     leaf unless it is an ordered index scan and every data node has
+     ndbd_support_existence_join_agg() (26.10.1), error 4577.  A lookup
+     leaf is refused: the data nodes would aggregate the row it finds.  A
+     CTE lookup keeps its own anti-join flag.
+   - Test: block_unit_test/testExistenceJoinAgg.cpp (6000 parent rows, so
+     more than one batch of ranges; a filter on the child scan; the API
+     refusal), run by ndb_push_agg.testExistenceJoinAgg and its
+     ndb_push_agg_jit mirror (fallback delta 0).
+3. **RonSQL: NOT EXISTS as that anti-join: written 2026-12-02; its test
+   passed, the regression suites were running when it was committed.**
+   - decorrelate_exists() calls not_exists_as_anti_join() for a NOT EXISTS
+     before it makes the key list.  It adds the inner table as the last
+     joined table with the new JoinClause::ANTI_JOIN: the correlation
+     equalities (one or more) are the JoinConditions and the other
+     conditions the filter (JoinClause::on_expression, as for the ON clause
+     of Q13).  QueryPlanner::plan maps it to JoinOp::ANTI_JOIN, which the
+     emit already made MatchNullOnly.  EXPLAIN reports it.
+   - Taken only when the conditions in the comment of
+     not_exists_as_anti_join() (RonSQLPreparer.hpp) hold; otherwise the
+     key list runs as before.  The main ones: an aggregate main statement
+     over one stored table without WITH, the correlation columns the
+     leading part of an ordered index and not a whole primary or unique
+     key, and no column name of the main statement that the inner table
+     has too.
+   - Existing NOT EXISTS tests whose inner table has such an index take
+     the new route: ronsql_subquery Tests 19 to 23 (lineitem has
+     idx_orderkey) and dt-1 and dt-18 of ronsql_derived_table.  Test 29 of
+     ronsql_subquery and e1-7 of ronsql_explain_conditions keep the key
+     list: their inner tables have no index on the correlation column.
+   - Test: ronsql.ronsql_not_exists_join, with 2000 keys in the subquery
+     (all eight statements match mysqld; JIT mirror fallback delta 0).
+4. EXISTS as a pushed join: not started.  The lookup leaf of an anti-join
+   (inner key a whole primary or unique key) is not started either; it
+   keeps the key list.
+
+#### Derived table as a CTE, column list (TPC-H Q13; plan agreed 2026-12-02)
+
+**Done 2026-12-02, tested by the user** (ronsql, ronsql_jit, ronsql_cte and
+ronsql_cte_jit passed; the JIT mirror of ronsql_derived_table kept its
+fallback delta of 0).
+
+A derived table whose body does more than select columns and filter rows
+(an aggregate function, GROUP BY, HAVING, ORDER BY or LIMIT) becomes a CTE:
+`FROM (body) AS x` is `WITH x AS (body) ... FROM x`.
+- `rewrite_derived_table()` is the first rewrite of parse(). It names the
+  outputs from the column list, refuses two outputs with one name, and then
+  calls `merge_derived_table()` (step 1 above) or `derived_table_to_cte()`.
+- `derived_table_to_cte()` appends the body as the last entry of the WITH
+  list, named by the alias, and makes that CTE the root table. The body was
+  already parsed as a CTE body scope. Every later stage sees a statement
+  with a WITH clause, so the limits are those of a CTE: no HAVING and no
+  subquery in the body, a table joined below the derived table on its
+  primary key or a unique key. The join list of the statement is kept (the
+  merge still refuses it). EXPLAIN reports the rewrite.
+- Refused in `derived_table_to_cte()`: a SUBSTRING output or key of the body
+  (the parser lets it through for the merge), an alias that is the name of a
+  CTE of the WITH list, of a table the body reads, or of a table the
+  statement joins. SUBSTRING in the query on such a derived table is
+  refused in `check_substring_keys()`.
+- Authorization inventory: parse() enters the alias as a CTE name, last in
+  `m_access_cte_names`, and as a table reference of the main scope. A
+  column qualified with the alias is then charged to no stored table, and a
+  subquery or a database-qualified reference that reads a stored table with
+  the name of the alias is refused (`access_is_derived_table()` words the
+  message).
+- Column list, `(SELECT ...) AS x (a, b)`: grammar `derived_columns_opt`,
+  `SelectStatement::derived_columns`, applied by
+  `name_derived_table_outputs()` for the merge and the CTE alike. An ORDER
+  BY of the body that names an output the list renames is refused: it is
+  resolved by name after the renaming.
+- Test: cases dt-19 to dt-26, dt-e11 and dt-e12 in
+  ronsql.ronsql_derived_table; dt-e1 and dt-e2 changed. dt-20 has the form
+  of Q13 without the LEFT JOIN of its body.
+
+Not done: a derived table as the joined table of a JOIN, and more than one
+derived table.
+
+#### ON clause and NOT LIKE (TPC-H Q13; written 2026-12-02)
+
+**Done 2026-12-02, tested by the user: the 14 statements of
+ronsql.ronsql_on_condition that are compared with mysqld match it, Q13 as
+written among them, and ronsql, ronsql_jit, ronsql_cte and ronsql_cte_jit
+passed.**
+The last two things Q13 as written needs: `ON c_custkey = o_custkey AND o_comment NOT LIKE '...'` in
+the LEFT JOIN of its derived table.
+
+- `a NOT LIKE b` is `NOT (a LIKE b)` in the grammar (`cond_expr`), the form
+  the filters already ran and ronsql_null_logic_paths tests.
+- An ON clause is terms joined by AND (`on_condition`, `on_term`):
+  - `q1.c1 = q2.c2`, both names qualified, is a JoinCondition as before,
+    and its columns are still not entered in the column registry, so a
+    statement that parsed before is parsed into the same AST and registry;
+  - every other term is a ConditionalExpression ANDed into
+    `JoinClause::on_expression`: `column = column` with a name that has no
+    table, `column <comparison> constant`, `column [NOT] LIKE 'pattern'`,
+    and any condition in parentheses. A subquery or an aggregate function
+    in it is refused when it is parsed (`Context::on_expression()`).
+- `link_on_conditions()` (class OnConditionLinker) resolves `on_expression`
+  when the tables are known: at the start of load_join() for the main
+  statement and before the body is planned in build_cte_scopes(). Each
+  top-level conjunct that is `column = column` between the joined table and
+  a table before it, in either order, becomes a JoinCondition. What is left
+  is moved to the WHERE for an INNER JOIN, and stays in `on_expression` as
+  the filter on the joined table for a LEFT JOIN. promote_left_joins() runs
+  again after it.
+- `attach_on_filters()` ANDs that filter into `join_where_ce` of the join's
+  operation, after promote_left_to_inner_for_where() and
+  assign_child_index_bounds(), as the filters of SELECT-list subqueries
+  are. The data nodes take a row that the filter of an outer-joined
+  aggregate leaf rejects for no match (scan: the range is not marked
+  matched; lookup: E-6), and a CTE body's outer-joined scan leaf sends
+  its match bitmap since S-6b. The combination, a filter on that leaf of
+  a CTE body, is new and is what test oc-1 runs.
+- Limits, each refused with a message: a LEFT JOIN without an equality
+  with a table before it; in the ON of a LEFT JOIN a condition that names
+  another table; a join whose joined table is a CTE (it takes qualified
+  equalities only, because the rewrites of parse() read its conditions
+  before the tables are known); a main query without aggregate function.
+  A qualified equality written `<earlier>.<column> = <joined>.<column>`
+  is still refused by check_join_conditions(), as before.
+- Test: ronsql.ronsql_on_condition (oc-1 is Q13 as written, on the tables
+  of the test). Recorded results that change: ronsql.ronsql_null_logic_paths
+  (parse-e1, NOT LIKE as a syntax error, is removed) and
+  ronsql_cte.ronsql_cte_dd_filter with its mirrors (filter-P4 recorded the
+  syntax error of an unqualified ON; it now records "no suitable index on
+  join columns for table 'lineitem'", since lineitem has no index on
+  l_orderkey alone. Its title, a column pair on a non-root op of a join
+  body, is still not what it tests: that needs a join on indexed columns,
+  such as lineitem JOIN orders ON o_orderkey = l_orderkey with the pair
+  on orders).
+
 ## Training module deliverable
 
 Target: /Users/mikael/github/hops_slideware/2026-10/ronsql_parser_training/index.html

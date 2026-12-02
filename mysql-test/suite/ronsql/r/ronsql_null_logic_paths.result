@@ -6640,13 +6640,6 @@ ronsql_cli caught exception: CASE condition atom: only =, !=, <, <=, >, >= suppo
 Error handling: RPE
 ronsql_cli caught exception: CASE condition atom: only =, !=, <, <=, >, >= supported.
 
-=== parse-e1: NOT LIKE is a syntax error (b02 writes NOT (s LIKE 'a%')) ===
-Syntax error in SQL statement: Unexpected at this point
-> SELECT COUNT(*) AS n FROM nl_t WHERE s NOT LIKE 'a%';
-!                                            ^^^^
-Error handling: RPE
-ronsql_cli caught exception: Syntax error.
-
 === parse-e2: NOT IN is a syntax error (b12 writes NOT (flt IN (11, 66))) ===
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) AS n FROM nl_t WHERE flt NOT IN (11, 66);

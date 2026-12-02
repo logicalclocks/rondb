@@ -1222,7 +1222,16 @@ class Dbspj : public SimulatedBlock {
        */
       T_SCAN_REPEATABLE = 0x4000,
 
-      // 0x8000, Deprecated, available for reuse
+      /**
+       * An anti-join (NI_ANTI_JOIN, MatchNullOnly in the API): the result
+       * has the parent rows without a match.  T_FIRST_MATCH is set too.
+       * As a scan T_AGGREGATE_LEAF it is the leaf of an existence join
+       * (RONDB-1167): scanFrag_send() asks DBLQH not to aggregate the rows
+       * of the scan, and the parent rows without a match reach the
+       * aggregation as the NULL rows of an outer join do
+       * (handleAggLeafScanComplete()).
+       */
+      T_ANTI_JOIN = 0x8000,
 
       /**
        * Does this node need the m_prepare() method to be called.

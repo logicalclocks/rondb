@@ -1,0 +1,316 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== oc-1: TPC-H Q13 as it is written ===
+== Query ==
+SELECT c_count, COUNT(*) AS custdist FROM (SELECT c_custkey, COUNT(o_orderkey) FROM oc_cust LEFT OUTER JOIN oc_ord ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey) AS c_orders (c_custkey, c_count) GROUP BY c_count ORDER BY custdist DESC, c_count DESC;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_count	custdist
+0	3
+3	2
+2	2
+1	1
+== Explain Query ==
+
+=== oc-2: the derived table of Q13 as a query of its own ===
+== Query ==
+SELECT c_custkey, COUNT(o_orderkey) AS c_count FROM oc_cust LEFT OUTER JOIN oc_ord ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_custkey	c_count
+1	3
+2	0
+3	3
+4	0
+5	0
+6	2
+7	1
+8	2
+
+=== oc-3: qualified names, the joined table first, a filter with a number ===
+== Query ==
+SELECT c.c_custkey, COUNT(o.o_orderkey) AS n, SUM(o.o_qty) AS q FROM oc_cust AS c LEFT JOIN oc_ord AS o ON o.o_custkey = c.c_custkey AND o.o_qty > 10 GROUP BY c.c_custkey;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_custkey	n	q
+1	3	82
+2	1	15
+3	1	33
+4	0	NULL
+5	1	40
+6	1	25
+7	1	11
+8	3	70
+
+=== oc-4: COUNT(*) beside COUNT(column) ===
+== Query ==
+SELECT c_nat, COUNT(*) AS r, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON o_custkey = c_custkey AND o_qty >= 20 GROUP BY c_nat;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	r	n
+3	3	2
+5	2	1
+7	3	2
+9	2	2
+
+=== oc-5: no GROUP BY, a LIKE filter ===
+== Query ==
+SELECT COUNT(*) AS r, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_comment LIKE '%special%';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+r	n	q
+11	7	121
+
+=== oc-6: INNER JOIN, the earlier table first, a condition moved to the WHERE ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(o_qty) AS q FROM oc_cust JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 GROUP BY c_nat;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	q
+3	4	97
+5	1	33
+7	3	76
+9	3	70
+
+=== oc-7: a condition in parentheses, with OR ===
+== Query ==
+SELECT c_custkey, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON o_custkey = c_custkey AND (o_qty < 5 OR o_qty > 30) GROUP BY c_custkey;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_custkey	n	q
+1	1	50
+2	0	NULL
+3	2	34
+4	0	NULL
+5	1	40
+6	1	2
+7	0	NULL
+8	2	38
+
+=== oc-8: a WHERE on the table before the LEFT JOIN ===
+== Query ==
+SELECT c_custkey, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 WHERE c_nat <> 3 GROUP BY c_custkey;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_custkey	n
+3	1
+4	0
+5	1
+6	1
+7	1
+8	3
+
+=== oc-9: a WHERE on the joined table that rejects NULL ===
+== Query ==
+SELECT c_custkey, COUNT(o_orderkey) AS n, SUM(o_qty) AS q FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 WHERE o_qty < 40 GROUP BY c_custkey;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_custkey	n	q
+1	2	32
+2	1	15
+3	1	33
+6	1	25
+7	1	11
+8	3	70
+
+=== oc-10: the joined table is read by its primary key ===
+== Query ==
+SELECT o_custkey, COUNT(*) AS r, COUNT(c_custkey) AS n FROM oc_ord LEFT JOIN oc_cust ON c_custkey = o_custkey AND c_nat = 3 GROUP BY o_custkey;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+o_custkey	r	n
+1	4	4
+2	1	1
+3	3	0
+5	1	0
+6	2	0
+7	1	0
+8	4	0
+99	1	0
+
+=== oc-11: the join in a CTE body written with WITH ===
+== Query ==
+WITH c_orders AS (SELECT c_custkey AS k, COUNT(o_orderkey) AS n FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty > 10 GROUP BY c_custkey) SELECT n, COUNT(*) AS g FROM c_orders GROUP BY n;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	g
+0	1
+1	5
+3	2
+
+=== oc-12: NOT LIKE in a WHERE, on a column that can be NULL ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(o_qty) AS q FROM oc_ord WHERE o_comment NOT LIKE '%special%requests%';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	q
+12	220
+== Query ==
+SELECT c_nat, COUNT(*) AS n FROM oc_cust WHERE c_name NOT LIKE 'A%' GROUP BY c_nat;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n
+3	1
+5	1
+7	3
+9	1
+
+=== oc-13: two columns in the join condition, one with its table and one without ===
+== Query ==
+SELECT o_custkey, COUNT(*) AS r, SUM(p_w) AS w FROM oc_ord LEFT JOIN oc_part ON oc_part.p_cust = oc_ord.o_custkey AND o_part = p_part AND p_w < 60 GROUP BY o_custkey;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+o_custkey	r	w
+1	4	60
+2	1	NULL
+3	3	90
+5	1	NULL
+6	2	NULL
+7	1	NULL
+8	4	NULL
+99	1	NULL
+
+=== oc-e1: a LEFT JOIN without an equality with a table before it ===
+The ON condition of LEFT JOIN 'oc_ord' has no equality between a column of 'oc_ord' and a column of a table before it.
+Error handling: RPE
+ronsql_cli caught exception: A LEFT JOIN without an equality between the joined table and a table before it is not supported.
+
+=== oc-e2: a condition on another table in the ON of a LEFT JOIN ===
+The ON condition of LEFT JOIN 'oc_ord' has a condition that names a column of another table and is no equality between a column of 'oc_ord' and a column of a table before it. Beside such equalities it takes conditions on columns of 'oc_ord' only.
+Error handling: RPE
+ronsql_cli caught exception: An ON condition of a LEFT JOIN on columns of other tables is not supported.
+The ON condition of LEFT JOIN 'oc_ord' has a condition that names a column of another table and is no equality between a column of 'oc_ord' and a column of a table before it. Beside such equalities it takes conditions on columns of 'oc_ord' only.
+Error handling: RPE
+ronsql_cli caught exception: An ON condition of a LEFT JOIN on columns of other tables is not supported.
+
+=== oc-e3: a column that no table has, and one that two tables have ===
+Column 'o_nokey' not found in any visible table or CTE.
+Error handling: RPE
+ronsql_cli caught exception: Column not found.
+Ambiguous column 'o_custkey' found in multiple tables or CTEs. Use 'table.column' syntax.
+Error handling: RPE
+ronsql_cli caught exception: Ambiguous column.
+
+=== oc-e4: a subquery in ON ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery in an ON condition is not supported.
+
+=== oc-e5: a query without aggregate function ===
+Error handling: RPE
+ronsql_cli caught exception: An ON condition with a column name that has no table, or with a condition that is no equality of two columns, is supported only in a query with an aggregate function and in a CTE body.
+
+=== oc-e6: a join with a CTE takes qualified equalities only ===
+The ON condition of the join with the CTE 'x' has a column name without its table, or a condition that is no equality of two columns. A join with a CTE takes equalities written <CTE>.<column> = <table>.<column> only.
+Error handling: RPE
+ronsql_cli caught exception: An ON condition of a join with a CTE other than qualified equalities is not supported.
+
+=== oc-e7: a term that needs parentheses ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT COUNT(*) AS c FROM oc_cust LEFT JOIN oc_ord ON c_custkey = o_custkey AND o_qty + 1 > 10;
+!                                                                                       ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_on_condition_jit_fallback_delta;
+ronsql_on_condition_jit_fallback_delta
+0

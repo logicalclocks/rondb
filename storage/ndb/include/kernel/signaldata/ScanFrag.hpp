@@ -172,6 +172,23 @@ class ScanFragReq {
   static void setOuterJoinAggFlag(Uint32 &requestInfo, Uint32 val);
   static Uint32 getOuterJoinAggFlag(const Uint32 &requestInfo);
 
+  /* The variableData word that the OuterJoinAggFlag adds, after the JoinAgg
+   * word: the number of ranges (parent rows) of the request in bits 0-15,
+   * and the existence flag in bit 31 (RONDB-1167).
+   *
+   * Existence flag: the scan is the leaf of an existence join, NOT EXISTS
+   * (SELECT ... WHERE inner.key = outer.key).  Only whether a range has a
+   * row matters: DBLQH marks the range as matched and ends it at its first
+   * row, and the row is not given to the aggregation.  DBSPJ then gives the
+   * aggregation the parent rows whose range has no match.
+   *
+   * A data node older than NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION takes the
+   * whole word for the range count, so the API does not send such a query
+   * to a cluster with one (ndbd_support_existence_join_agg()). */
+  static Uint32 makeOuterJoinAggWord(Uint32 rangeCount, Uint32 existence);
+  static Uint32 getOuterJoinAggRangeCount(Uint32 word);
+  static Uint32 getOuterJoinAggExistenceFlag(Uint32 word);
+
   /* RONDB-1120 P1: ONE extra variableData word (the identity word,
    * JoinAggregationState::packIdentWord — queryTag/cteId/leafIdx;
    * transid comes from the signal) follows the aggStateKey word,
@@ -716,6 +733,24 @@ inline void ScanFragReq::setOuterJoinAggFlag(Uint32 &requestInfo, UintR val) {
 
 inline Uint32 ScanFragReq::getOuterJoinAggFlag(const Uint32 &requestInfo) {
   return (requestInfo >> SF_OUTER_JOIN_AGG_SHIFT) & 1;
+}
+
+#define SF_OJA_RANGE_COUNT_MASK (0xFFFF)
+#define SF_OJA_EXISTENCE_SHIFT (31)
+
+inline Uint32 ScanFragReq::makeOuterJoinAggWord(Uint32 rangeCount,
+                                                Uint32 existence) {
+  ASSERT_BOOL(existence, "ScanFragReq::makeOuterJoinAggWord");
+  return (rangeCount & SF_OJA_RANGE_COUNT_MASK) |
+         (existence << SF_OJA_EXISTENCE_SHIFT);
+}
+
+inline Uint32 ScanFragReq::getOuterJoinAggRangeCount(Uint32 word) {
+  return word & SF_OJA_RANGE_COUNT_MASK;
+}
+
+inline Uint32 ScanFragReq::getOuterJoinAggExistenceFlag(Uint32 word) {
+  return (word >> SF_OJA_EXISTENCE_SHIFT) & 1;
 }
 
 inline void ScanFragReq::setJoinAggIdentityFlag(Uint32 &requestInfo,

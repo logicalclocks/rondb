@@ -833,6 +833,7 @@ class Dblqh : public SimulatedBlock {
       m_join_agg_evict_rows(0),
       m_rows_examined(0),
       m_outer_join_agg_scan(0),
+      m_join_agg_existence(0),
       m_local_matched_ranges(nullptr),
       m_local_matched_words(0),
       m_ttl_purge_window_size(0),
@@ -1009,6 +1010,10 @@ class Dblqh : public SimulatedBlock {
     Uint32 m_join_agg_evict_rows;   // Evicted group rows sent to API during this scan batch
     Uint32 m_rows_examined;          // Total rows examined in this scan batch
     Uint8 m_outer_join_agg_scan;     // Set from OuterJoinAggFlag in SCAN_FRAGREQ
+    /* RONDB-1167: the scan is the leaf of an existence join (the existence
+     * flag of the OuterJoinAgg word): a row marks its range as matched and
+     * ends it, and is not given to the aggregation. */
+    Uint8 m_join_agg_existence;
     Uint32 *m_local_matched_ranges;  // Per-ScanRecord local bitmask (allocated per scan)
     Uint32 m_local_matched_words;    // Size of the local bitmask in words
     Uint32 m_local_matched_range_count; // Number of ranges to track

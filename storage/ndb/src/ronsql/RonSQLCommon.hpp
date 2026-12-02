@@ -490,15 +490,36 @@ struct JoinCondition
 
 struct JoinClause
 {
-  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN };
+  /* ANTI_JOIN (RONDB-1167) is not written in SQL:
+   * RonSQLPreparer::not_exists_as_anti_join() makes one of a NOT EXISTS
+   * subquery.  The result has the rows of the tables before it that have
+   * no match in `table`; `table` gives it no column. */
+  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN, ANTI_JOIN };
   JoinType join_type;
   TableRef table;
   JoinCondition *conditions;  /* linked list of ON conditions */
   struct JoinClause *next;
+  /* RONDB-1167: what the ON clause has beside `conditions`, ANDed: an
+   * equality of two columns of which one is written without its table, and
+   * conditions that are no equality of two columns (TPC-H Q13:
+   * ON c_custkey = o_custkey AND o_comment NOT LIKE '...').  NULL for an ON
+   * clause of qualified equalities only.
+   * RonSQLPreparer::link_on_conditions() resolves it once the tables are
+   * known: an equality between the joined table and a table before it
+   * becomes a JoinCondition, and what is left is moved to the WHERE (INNER
+   * JOIN) or stays here as the filter on the joined table (LEFT JOIN). */
+  struct ConditionalExpression* on_expression = NULL;
 };
 
 struct CteDefinition;
 class AggregationAPICompiler;
+
+/* One name of the column list of a derived table, (SELECT ...) AS x (a, b). */
+struct DerivedColumnName
+{
+  LexCString name;
+  struct DerivedColumnName* next;
+};
 
 struct SelectStatement
 {
@@ -538,6 +559,16 @@ struct SelectStatement
   // Context::leave_subquery(). The main query's aggregator lives on
   // QueryScope::agg and is not stored here.
   AggregationAPICompiler* agg = NULL;
+
+  // RONDB-1167: FROM (SELECT ...) [AS] alias [(name, ...)], a derived
+  // table.  Only the main statement has one: its body, its alias and the
+  // names the column list gives its outputs (NULL without one), with
+  // root_table NULL.  RonSQLPreparer::rewrite_derived_table() folds the
+  // body into the statement, or makes it a CTE, during parse() and sets
+  // derived_table back to NULL.
+  SelectStatement* derived_table = NULL;
+  LexCString derived_alias = LexCString{NULL, 0};
+  DerivedColumnName* derived_columns = NULL;
 };
 
 struct CteDefinition

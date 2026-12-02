@@ -198,7 +198,9 @@ QueryPlanner::plan(
     childOp.alias = jc->table.alias;
     childOp.is_root = false;
     childOp.match_type = (jc->join_type == JoinClause::LEFT_OUTER_JOIN)
-        ? JoinOp::LEFT_OUTER : JoinOp::INNER;
+        ? JoinOp::LEFT_OUTER
+        : (jc->join_type == JoinClause::ANTI_JOIN) ? JoinOp::ANTI_JOIN
+                                                    : JoinOp::INNER;
     childOp.num_low_bounds = 0;
     childOp.num_high_bounds = 0;
     childOp.type = JoinOp::TABLE_SCAN;

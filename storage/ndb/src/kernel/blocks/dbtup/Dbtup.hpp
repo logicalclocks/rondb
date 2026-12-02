@@ -2520,6 +2520,10 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
     Uint32 agg_curr_batch_size_bytes;
     Uint32 agg_n_res_recs;
     Uint32 m_join_agg_state_key;  // Pool index for join agg state (RNIL if none)
+    /* RONDB-1167: the row is of the leaf scan of an existence join
+     * (Dblqh::ScanRecord::m_join_agg_existence): handleJoinAggRow() does
+     * not give it to the aggregation. */
+    bool m_join_agg_existence;
     /* Aggregation on a primary-key read (RONDB-1124 WP-F F1b): key
      * operations only, copied from Dblqh::TcConnectionrec::m_agg_read. */
     Uint32 m_agg_read;

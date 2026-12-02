@@ -522,6 +522,15 @@ RonSQLPreparer::reject_qualified_cte_references()
     const AccessTableRef& ref = m_access_table_refs[i];
     if (ref.database.str == NULL) continue;
     if (!access_is_cte(ref.name, ref.scope)) continue;
+    if (access_is_derived_table(ref.name))
+      throw RonSQLPermanentError(
+          RonSQLErrorClass::UNSUPPORTED,
+          std::string("Table ") + ref.database.c_str() + "." +
+          ref.name.c_str() + " is the stored table " + ref.name.c_str() +
+          ", and " + ref.name.c_str() + " is also the alias of the derived "
+          "table of the statement. Reading a stored table that has the name "
+          "of the derived table in the same statement is not supported. "
+          "Give the derived table another alias.");
     throw RonSQLPermanentError(
         RonSQLErrorClass::UNSUPPORTED,
         std::string("Table ") + ref.database.c_str() + "." +
@@ -552,6 +561,15 @@ RonSQLPreparer::reject_cte_references_in_subqueries()
     const AccessScope& s = m_access_scopes[ref.scope];
     if (ref.scope == 0 || s.is_cte_body) continue;
     if (!access_is_cte(ref.name, ref.scope)) continue;
+    if (access_is_derived_table(ref.name))
+      throw RonSQLPermanentError(
+          RonSQLErrorClass::UNSUPPORTED,
+          std::string("A subquery reads the table ") + ref.name.c_str() +
+          ", and " + ref.name.c_str() + " is also the alias of the derived "
+          "table of the statement. A subquery reads the stored table of "
+          "that name, and reading a stored table that has the name of the "
+          "derived table in the same statement is not supported. Give the "
+          "derived table another alias.");
     throw RonSQLPermanentError(
         RonSQLErrorClass::UNSUPPORTED,
         std::string("A subquery cannot read the CTE ") + ref.name.c_str() +
@@ -578,6 +596,25 @@ RonSQLPreparer::access_is_cte(const LexCString& name, Uint32 scope) const
     if (m_access_cte_names[i] == name) return true;
   }
   return false;
+}
+
+/*
+ * Whether `name` is the alias of the derived table of the statement and not
+ * the name of a CTE of its WITH list too.  parse() enters the alias in the
+ * inventory as a CTE name; this tells the two apart for a message.  Valid
+ * on the statement as written, before rewrite_derived_table().
+ */
+bool
+RonSQLPreparer::access_is_derived_table(const LexCString& name) const
+{
+  const SelectStatement& root = m_context.ast_root;
+  if (root.derived_table == NULL || !(root.derived_alias == name))
+    return false;
+  for (const CteDefinition* cte = root.cte_list; cte != NULL; cte = cte->next)
+  {
+    if (cte->name == name) return false;
+  }
+  return true;
 }
 
 void
@@ -1258,6 +1295,20 @@ RonSQLPreparer::prepare_projection_only_query()
   // complete-key coverage check below.  The load_join() call
   // stays (aggregate-path timing unchanged); this earlier
   // invocation makes that one a no-op via its root_is_cte bail.
+  //
+  // RONDB-1167: an ON clause with more than qualified equalities is
+  // resolved when the tables are known (link_on_conditions()), after the
+  // rewrite and the gate below have read the join conditions, and its
+  // filter on a LEFT-joined table has only run with pushed aggregation.
+  for (const JoinClause* join = m_context.ast_root.joins; join != NULL;
+       join = join->next)
+  {
+    require_unsupported(
+        join->on_expression == NULL,
+        "An ON condition with a column name that has no table, or with a "
+        "condition that is no equality of two columns, is supported only in "
+        "a query with an aggregate function and in a CTE body.");
+  }
   maybe_rewrite_partial_key_cte_root();
   bool from_is_cte = false;
   for (const CteDefinition* cte = m_context.ast_root.cte_list;
@@ -1520,6 +1571,13 @@ RonSQLPreparer::check_substring_keys()
 {
   const SelectStatement& ast = m_context.ast_root;
   if (!has_substring_key(ast)) return;
+  // The statement has a WITH clause too when its derived table became a
+  // CTE (derived_table_to_cte()).
+  require_unsupported(
+      m_derived_table_cte.c_str() == NULL,
+      "SUBSTRING in the SELECT list or in GROUP BY is not supported in a "
+      "query on a derived table that has aggregate functions, GROUP BY, "
+      "ORDER BY or LIMIT.");
   require_unsupported(
       ast.cte_list == NULL,
       "SUBSTRING in the SELECT list or in GROUP BY is not supported in a "
@@ -1597,7 +1655,8 @@ RonSQLPreparer::parse()
 {
   // Scope 0 of the authorization inventory: the main SELECT, which sees
   // every CTE.
-  m_access_scopes.push(AccessScope{0, false, ~Uint32(0)});
+  m_access_scopes.push(AccessScope{0, false, ~Uint32(0),
+                                   /*is_derived_table=*/false});
   m_context.m_access_scope = 0;
   m_context.m_collect_access = true;
   int parse_result = rsqlp_parse(m_scanner); /* datatype to match declaration
@@ -1617,9 +1676,25 @@ RonSQLPreparer::parse()
     {
       m_access_cte_names.push(cte->name);
     }
+    // RONDB-1167: the alias of a derived table names it as the name of a
+    // CTE names the CTE, for the main SELECT and its subqueries.  It is
+    // last in the list, where no CTE body sees it, and the body of the
+    // derived table does not see it either: it was parsed as a CTE body
+    // that sees the WITH list only.
+    if (m_context.ast_root.derived_table != NULL)
+    {
+      const LexCString alias = m_context.ast_root.derived_alias;
+      m_access_cte_names.push(alias);
+      m_access_table_refs.push(
+          AccessTableRef{0, LexCString{NULL, 0}, alias, alias});
+    }
     // Before the rewrites below resolve CTE names without the qualifier.
     reject_qualified_cte_references();
     reject_cte_references_in_subqueries();
+    // RONDB-1167: FROM (SELECT ...) alias becomes the statement over the
+    // tables of the derived table, or a statement over a CTE.  First, so
+    // that every check and rewrite below sees that statement.
+    rewrite_derived_table();
     // RONDB-1167: on the statement as written, before the rewrites below,
     // which take an output and a GROUP BY key for a plain column.
     check_substring_keys();
@@ -2818,6 +2893,7 @@ RonSQLPreparer::maybe_rewrite_partial_key_cte_root()
         // Build a new JoinClause carrying the original root as a
         // child of the CTE: same conditions as match, flipped.
         JoinClause* new_jc = m_amalloc->alloc_exc<JoinClause>(1);
+        new_jc->on_expression = NULL;
         new_jc->join_type = JoinClause::INNER_JOIN;
         new_jc->table = *m_context.ast_root.root_table;  // no hint (above)
         new_jc->conditions = match->conditions;
@@ -3800,6 +3876,724 @@ RonSQLPreparer::flatten_single_group_cte()
 }
 
 /*
+ * RONDB-1167: a derived table, FROM (SELECT ...) alias.  TPC-H Q22
+ * aggregates over one:
+ *
+ *   SELECT cntrycode, COUNT(*), SUM(c_acctbal)
+ *   FROM (SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cntrycode, c_acctbal
+ *         FROM customer WHERE ...) AS custsale
+ *   GROUP BY cntrycode ORDER BY cntrycode
+ *
+ * A body that only selects columns and filters rows produces the rows of its
+ * FROM and WHERE, so the statement is the same statement over the body's
+ * tables, as MySQL runs it too (it merges such a derived table).  It is
+ * rewritten into that statement here, at parse time, before every check and
+ * rewrite of parse(): each later stage sees a statement without a derived
+ * table.  EXPLAIN reports the merge (print()).
+ *
+ * Merged (rewrite_derived_table() makes any other body a CTE):
+ *  - a body without aggregate function, GROUP BY, HAVING, ORDER BY and
+ *    LIMIT, whose outputs, with distinct names, are columns and SUBSTRINGs
+ *    of columns.  Its FROM, with joins, and its WHERE, with subqueries, are
+ *    free.
+ * Supported of the query around it (anything else is refused with a message
+ * that says what is):
+ *  - the derived table is the whole FROM of the main statement;
+ *  - the query has no subquery of its own.
+ *
+ * Rewrite: a column name of the query around the derived table names an
+ * output of the derived table, optionally qualified with its alias; any
+ * other name is unknown, whatever the tables of the body have.
+ *  - In the SELECT list, GROUP BY, ORDER BY and WHERE the name is replaced
+ *    by the column, or the SUBSTRING, that the output is.  GROUP BY takes a
+ *    name that is no output for an alias of the SELECT list, and ORDER BY
+ *    takes it for one first, as MySQL does.
+ *  - An argument of an aggregate function loads its column by registry
+ *    entry, which cannot be replaced.  When the entry is not the one of the
+ *    output's column, it gets that column's name and qualifier.  That is
+ *    refused when the body or a subquery uses the same entry for a column
+ *    of its own.
+ *  - The body's tables and joins become the statement's, and its WHERE is
+ *    ANDed with the statement's.
+ * Column registry: the body's entries were flagged inner when the body was
+ * parsed and are un-flagged; an entry of the query around it that nothing
+ * references any more becomes an alias-only sentinel, or goes back to inner
+ * when a subquery still uses it.
+ */
+namespace {
+bool*
+new_column_flags(ArenaMalloc* amalloc, Uint32 num_cols)
+{
+  bool* flags = amalloc->alloc_exc<bool>(num_cols > 0 ? num_cols : 1);
+  for (Uint32 i = 0; i < num_cols; i++) flags[i] = false;
+  return flags;
+}
+
+// Whether `node` is in `done`; it is added when it is not.
+bool
+condition_node_done(DynamicArray<const ConditionalExpression*>& done,
+                    const ConditionalExpression* node)
+{
+  for (Uint32 i = 0; i < done.size(); i++)
+  {
+    if (done[i] == node) return true;
+  }
+  done.push(node);
+  return false;
+}
+}  // namespace
+
+const Outputs*
+RonSQLPreparer::derived_table_output(const SelectStatement& body,
+                                     const LexCString& alias,
+                                     Uint32 col_idx, bool required) const
+{
+  ronsql_require_bug(col_idx < m_columns.size(),
+                     "A column of a query on a derived table has an index "
+                     "out of range.");
+  std::basic_ostream<char>& err = *m_conf.err_stream;
+  const LexCString& qualifier = m_column_qualifiers[col_idx];
+  const LexCString& name = m_columns[col_idx];
+  if (qualifier.c_str() != NULL && !(qualifier == alias))
+  {
+    err << "Unknown table '" << qualifier.c_str() << "' in column '"
+        << qualifier.c_str() << "." << name.c_str() << "'. The query reads"
+           " the derived table '" << alias.c_str() << "' only." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::SEMANTIC,
+                               "Unknown table in a column of a query on a "
+                               "derived table.");
+  }
+  for (const Outputs* bo = body.outputs; bo != NULL; bo = bo->next)
+  {
+    if (lex_name_eq(bo->output_name, name))
+      return bo;
+  }
+  if (required)
+  {
+    err << "Column '" << name.c_str() << "' is not an output of the derived"
+           " table '" << alias.c_str() << "'." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::SEMANTIC,
+                               "Column is not an output of the derived "
+                               "table.");
+  }
+  return NULL;
+}
+
+void
+RonSQLPreparer::take_derived_table_output(const Outputs* out, Uint32& col_idx,
+                                          Uint32& substr_pos,
+                                          Uint32& substr_len)
+{
+  if (out->column.substr_pos != 0)
+  {
+    require_unsupported(
+        substr_pos == 0,
+        "SUBSTRING of an output of a derived table that is a SUBSTRING is "
+        "not supported.");
+    substr_pos = out->column.substr_pos;
+    substr_len = out->column.substr_len;
+  }
+  col_idx = out->column.col_idx;
+}
+
+void
+RonSQLPreparer::merge_derived_table_condition(
+    const SelectStatement& body, const LexCString& alias,
+    ConditionalExpression* ce, bool* outer,
+    DynamicArray<const ConditionalExpression*>& done)
+{
+  if (ce == NULL)
+    return;
+  if ((ce->op == T_IDENTIFIER || ce->op == T_SUBSTRING) &&
+      condition_node_done(done, ce))
+    return;
+  if (ce->op == T_SUBSTRING)
+  {
+    // SUBSTRING(name, ...) of the query itself: of a column output.
+    ConditionalExpression* arg = ce->substring.arg;
+    ronsql_require_bug(arg != NULL && arg->op == T_IDENTIFIER,
+                       "A SUBSTRING is not a SUBSTRING of a column.");
+    if (condition_node_done(done, arg))
+      return;
+    outer[arg->col_idx] = true;
+    const Outputs* out =
+        derived_table_output(body, alias, arg->col_idx, /*required=*/true);
+    Uint32 substr_pos = ce->substring.pos;
+    Uint32 substr_len = ce->substring.len;
+    take_derived_table_output(out, arg->col_idx, substr_pos, substr_len);
+    return;
+  }
+  if (ce->op == T_IDENTIFIER)
+  {
+    outer[ce->col_idx] = true;
+    const Outputs* out =
+        derived_table_output(body, alias, ce->col_idx, /*required=*/true);
+    if (out->column.substr_pos == 0)
+    {
+      ce->col_idx = out->column.col_idx;
+      return;
+    }
+    // The name of a SUBSTRING output is that SUBSTRING, a node as
+    // Context::substring() builds it.
+    ConditionalExpression* arg =
+        m_amalloc->alloc_exc<ConditionalExpression>(1);
+    arg->conjunct_sql = LexString{NULL, 0};
+    arg->op = T_IDENTIFIER;
+    arg->col_idx = out->column.col_idx;
+    done.push(arg);
+    ce->op = T_SUBSTRING;
+    ce->substring.arg = arg;
+    ce->substring.pos = out->column.substr_pos;
+    ce->substring.len = out->column.substr_len;
+    return;
+  }
+  const MutableConditionChildren children = condition_children(*ce);
+  merge_derived_table_condition(body, alias, children.first, outer, done);
+  merge_derived_table_condition(body, alias, children.second, outer, done);
+}
+
+void
+RonSQLPreparer::mark_having_aggregate_refs(
+    bool* refs, const ConditionalExpression* ce) const
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    mark_scope_column_refs_expr(refs, ce->having_agg.arg);
+    return;
+  default:
+    break;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  mark_having_aggregate_refs(refs, children.first);
+  mark_having_aggregate_refs(refs, children.second);
+}
+
+void
+RonSQLPreparer::mark_subquery_column_refs_ce(
+    bool* refs, const ConditionalExpression* ce) const
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_EXISTS:
+  case I_SUBQUERY:
+    if (ce->subquery.stmt != NULL)
+      mark_statement_column_refs(refs, *ce->subquery.stmt);
+    break;
+  case I_IN_SUBQUERY:
+    if (ce->in_subquery.stmt != NULL)
+      mark_statement_column_refs(refs, *ce->in_subquery.stmt);
+    break;
+  default:
+    break;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  mark_subquery_column_refs_ce(refs, children.first);
+  mark_subquery_column_refs_ce(refs, children.second);
+}
+
+void
+RonSQLPreparer::mark_statement_column_refs(bool* refs,
+                                           const SelectStatement& stmt) const
+{
+  for (const Outputs* o = stmt.outputs; o != NULL; o = o->next)
+  {
+    switch (o->type)
+    {
+    case Outputs::Type::COLUMN:
+      mark_scope_column_ref(refs, o->column.col_idx);
+      break;
+    case Outputs::Type::AGGREGATE:
+      mark_scope_column_refs_expr(refs, o->aggregate.arg);
+      break;
+    case Outputs::Type::AVG:
+      mark_scope_column_refs_expr(refs, o->avg.arg);
+      break;
+    case Outputs::Type::SUBQUERY_AGG:
+      if (o->subquery_agg.stmt != NULL)
+        mark_statement_column_refs(refs, *o->subquery_agg.stmt);
+      break;
+    }
+  }
+  for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
+       gb = gb->next)
+    mark_scope_column_ref(refs, gb->col_idx);
+  for (const OrderbyColumns* ob = stmt.orderby_columns; ob != NULL;
+       ob = ob->next)
+  {
+    if (ob->kind == OrderbyColumns::Kind::TABLE_COLUMN)
+      mark_scope_column_ref(refs, ob->col_idx);
+  }
+  mark_scope_column_refs_ce(refs, stmt.where_expression);
+  mark_scope_column_refs_ce(refs, stmt.having_expression);
+  mark_having_aggregate_refs(refs, stmt.having_expression);
+  mark_subquery_column_refs_ce(refs, stmt.where_expression);
+  mark_subquery_column_refs_ce(refs, stmt.having_expression);
+}
+
+/*
+ * RONDB-1167: the derived table of the main statement, FROM (SELECT ...)
+ * alias, is rewritten away at parse time, before every check and rewrite
+ * of parse():
+ *  - a body that only selects columns and filters rows is folded into the
+ *    statement (merge_derived_table());
+ *  - any other body - one with an aggregate function, GROUP BY, HAVING,
+ *    ORDER BY or LIMIT - becomes a CTE (derived_table_to_cte()).
+ * Before either, the column list of the alias names the outputs.
+ */
+void
+RonSQLPreparer::rewrite_derived_table()
+{
+  SelectStatement& root = m_context.ast_root;
+  SelectStatement* body = root.derived_table;
+  if (body == NULL)
+    return;
+  const LexCString alias = root.derived_alias;
+  std::basic_ostream<char>& err = *m_conf.err_stream;
+  ronsql_require_bug(root.root_table == NULL && body->root_table != NULL,
+                     "A statement with a derived table has a table of its "
+                     "own, or the derived table has none.");
+
+  name_derived_table_outputs();
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+  {
+    for (const Outputs* other = bo->next; other != NULL; other = other->next)
+    {
+      if (!(other->output_name == bo->output_name)) continue;
+      err << "The derived table '" << alias.c_str() << "' has two outputs"
+             " named '" << bo->output_name << "'." << std::endl;
+      throw RonSQLPermanentError(RonSQLErrorClass::SEMANTIC,
+                                 "Duplicate column name in a derived table.");
+    }
+  }
+
+  bool selects_and_filters =
+      body->outputs != NULL && body->groupby_columns == NULL &&
+      body->having_expression == NULL && body->orderby_columns == NULL &&
+      body->limit < 0 && body->agg == NULL;
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+  {
+    if (bo->type != Outputs::Type::COLUMN)
+      selects_and_filters = false;
+  }
+  if (selects_and_filters)
+    merge_derived_table();
+  else
+    derived_table_to_cte();
+}
+
+/*
+ * The column list of a derived table, (SELECT ...) AS x (a, b), as TPC-H
+ * Q13 has one: its names are the names of the outputs of the body, in
+ * order, for the query around the derived table.
+ *
+ * The body itself knows an output by the name its SELECT list gave it, and
+ * only its ORDER BY can use that name (an output alias; a GROUP BY of a body
+ * names columns of its tables).  The ORDER BY is resolved by name later,
+ * when the outputs have the names of the column list, so an ORDER BY name
+ * that would then be another output, or an output where it was a column of
+ * a table, or the reverse, is refused: the names of the SELECT list say the
+ * same without the column list.
+ */
+void
+RonSQLPreparer::name_derived_table_outputs()
+{
+  SelectStatement& root = m_context.ast_root;
+  SelectStatement* body = root.derived_table;
+  const DerivedColumnName* names = root.derived_columns;
+  if (names == NULL)
+    return;
+  const LexCString alias = root.derived_alias;
+  std::basic_ostream<char>& err = *m_conf.err_stream;
+
+  Uint32 num_outputs = 0;
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+    num_outputs++;
+  Uint32 num_names = 0;
+  for (const DerivedColumnName* n = names; n != NULL; n = n->next)
+    num_names++;
+  if (num_names != num_outputs)
+  {
+    err << "The derived table '" << alias.c_str() << "' selects "
+        << num_outputs << " columns, and its column list has " << num_names
+        << " names." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::SEMANTIC,
+                               "The SELECT list and the column list of a "
+                               "derived table have different column counts.");
+  }
+
+  for (const OrderbyColumns* ob = body->orderby_columns; ob != NULL;
+       ob = ob->next)
+  {
+    if (ob->kind != OrderbyColumns::Kind::TABLE_COLUMN) continue;
+    if (m_column_qualifiers[ob->col_idx].c_str() != NULL) continue;
+    const LexCString& name = m_columns[ob->col_idx];
+    Uint32 old_pos = 0;
+    const bool was_output =
+        find_orderby_output(body->outputs, name.c_str(), old_pos) != NULL;
+    Uint32 new_pos = 0;
+    bool is_output = false;
+    for (const DerivedColumnName* n = names; n != NULL;
+         n = n->next, new_pos++)
+    {
+      if (n->name == name)
+      {
+        is_output = true;
+        break;
+      }
+    }
+    if (was_output == is_output && (!was_output || old_pos == new_pos))
+      continue;
+    err << "ORDER BY '" << name.c_str() << "' in the derived table '"
+        << alias.c_str() << "' names "
+        << (was_output ? "an output that the column list of the derived "
+                         "table renames"
+                       : "a column that has the name of an output in the "
+                         "column list of the derived table")
+        << ". Name the outputs with AS in the SELECT list of the derived"
+           " table instead of the column list." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               "ORDER BY in a derived table names a column "
+                               "that its column list renames.");
+  }
+
+  const DerivedColumnName* n = names;
+  for (Outputs* bo = body->outputs; bo != NULL; bo = bo->next, n = n->next)
+    bo->output_name = LexString(n->name);
+}
+
+/*
+ * RONDB-1167: a derived table whose body does more than select columns and
+ * filter rows.  TPC-H Q13 aggregates over one that aggregates:
+ *
+ *   SELECT c_count, COUNT(*) AS custdist
+ *   FROM (SELECT c_custkey, COUNT(o_orderkey)
+ *         FROM customer LEFT OUTER JOIN orders ON ...
+ *         GROUP BY c_custkey) AS c_orders (c_custkey, c_count)
+ *   GROUP BY c_count ORDER BY custdist DESC, c_count DESC
+ *
+ * `FROM (body) AS x` is `WITH x AS (body) ... FROM x`: the body was parsed
+ * as the body of a CTE is, in a scope of its own that sees the WITH list
+ * and not the query around it (Context::enter_derived_table()).  It becomes
+ * the last entry of the WITH list, which it sees and which does not see it,
+ * and the statement reads the CTE as its root table.  Every later stage
+ * sees a statement with a WITH clause and runs it as one, with the limits of
+ * one.  The joins of the statement stay: a CTE takes them.  EXPLAIN reports
+ * the rewrite (print()).
+ *
+ * Refused here, where the name of a CTE would not mean what the alias of a
+ * derived table means, or where the check on a CTE body ran at parse time:
+ *  - a SUBSTRING output or GROUP BY key of the body, which the parser lets
+ *    through for the merge (Context::substring_key());
+ *  - an alias that is the name of a CTE of the WITH list, or of a table
+ *    that the body or a join of the statement reads: a table reference
+ *    resolves to a CTE by its name alone (find_cte_definition()).
+ * A subquery that reads a stored table with the name of the alias is
+ * refused in parse() (reject_cte_references_in_subqueries()).
+ */
+void
+RonSQLPreparer::derived_table_to_cte()
+{
+  SelectStatement& root = m_context.ast_root;
+  SelectStatement* body = root.derived_table;
+  const LexCString alias = root.derived_alias;
+  std::basic_ostream<char>& err = *m_conf.err_stream;
+
+  require_unsupported(
+      !has_substring_key(*body),
+      "SUBSTRING in the SELECT list or in GROUP BY of a derived table is "
+      "supported only when the derived table selects columns and filters "
+      "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
+      "LIMIT.");
+
+  CteDefinition* last = NULL;
+  for (CteDefinition* cte = root.cte_list; cte != NULL; cte = cte->next)
+  {
+    if (cte->name == alias)
+    {
+      err << "The derived table has the alias '" << alias.c_str() << "',"
+             " which is the name of a CTE of the WITH clause. Give the"
+             " derived table another alias." << std::endl;
+      throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                                 "A derived table with the name of a CTE is "
+                                 "not supported.");
+    }
+    last = cte;
+  }
+  bool reads_alias = (body->root_table->name == alias);
+  for (const JoinClause* jc = body->joins; jc != NULL; jc = jc->next)
+  {
+    if (jc->table.name == alias) reads_alias = true;
+  }
+  for (const JoinClause* jc = root.joins; jc != NULL; jc = jc->next)
+  {
+    if (jc->table.name == alias || jc->table.alias == alias)
+      reads_alias = true;
+  }
+  if (reads_alias)
+  {
+    err << "The derived table has the alias '" << alias.c_str() << "',"
+           " which is also the name or the alias of a table that the"
+           " derived table reads or the statement joins. Give the derived"
+           " table another alias." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               "A derived table with the name of a table of "
+                               "the statement is not supported.");
+  }
+
+  CteDefinition* def = m_amalloc->alloc_exc<CteDefinition>(1);
+  def->name = alias;
+  def->stmt = body;
+  def->next = NULL;
+  if (last == NULL)
+    root.cte_list = def;
+  else
+    last->next = def;
+  root.root_table =
+      m_context.make_table_ref(LexCString{NULL, 0}, alias, alias);
+  root.table = alias;
+  root.derived_table = NULL;
+  m_derived_table_cte = alias;
+}
+
+void
+RonSQLPreparer::merge_derived_table()
+{
+  SelectStatement& root = m_context.ast_root;
+  SelectStatement* body = root.derived_table;
+  const LexCString alias = root.derived_alias;
+  std::basic_ostream<char>& err = *m_conf.err_stream;
+
+  // ---- What is supported.
+  require_unsupported(
+      root.joins == NULL,
+      "A derived table that only selects columns and filters rows is "
+      "supported as the whole FROM clause, not joined with other tables.");
+  // A subquery of the query around the derived table names outputs of the
+  // derived table by text, which this rewrite does not reach.
+  for (const Outputs* o = root.outputs; o != NULL; o = o->next)
+  {
+    require_unsupported(
+        o->type != Outputs::Type::SUBQUERY_AGG,
+        "A subquery in the SELECT list of a query on a derived table is not "
+        "supported.");
+  }
+  require_unsupported(
+      !ce_has_subquery(root.where_expression) &&
+          !ce_has_subquery(root.having_expression),
+      "A subquery in the WHERE or HAVING of a query on a derived table is "
+      "not supported. A subquery in the WHERE of the derived table is.");
+
+  // ---- The columns the body and its subqueries name.
+  const Uint32 num_cols = m_columns.size();
+  bool* body_refs = new_column_flags(m_amalloc, num_cols);
+  bool* subquery_refs = new_column_flags(m_amalloc, num_cols);
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+    mark_scope_column_ref(body_refs, bo->column.col_idx);
+  mark_scope_column_refs_ce(body_refs, body->where_expression);
+  for (const JoinClause* jc = body->joins; jc != NULL; jc = jc->next)
+    mark_scope_column_refs_ce(body_refs, jc->on_expression);
+  mark_subquery_column_refs_ce(subquery_refs, body->where_expression);
+
+  // ---- SELECT list.  `outer` gets the columns the query names outside
+  // aggregate functions, `load_refs` those its aggregate functions load.
+  bool* outer = new_column_flags(m_amalloc, num_cols);
+  bool* load_refs = new_column_flags(m_amalloc, num_cols);
+  for (Outputs* o = root.outputs; o != NULL; o = o->next)
+  {
+    switch (o->type)
+    {
+    case Outputs::Type::COLUMN:
+    {
+      outer[o->column.col_idx] = true;
+      const Outputs* out = derived_table_output(*body, alias,
+                                                o->column.col_idx,
+                                                /*required=*/true);
+      take_derived_table_output(out, o->column.col_idx, o->column.substr_pos,
+                                o->column.substr_len);
+      break;
+    }
+    case Outputs::Type::AGGREGATE:
+      mark_scope_column_refs_expr(load_refs, o->aggregate.arg);
+      break;
+    case Outputs::Type::AVG:
+      mark_scope_column_refs_expr(load_refs, o->avg.arg);
+      break;
+    case Outputs::Type::SUBQUERY_AGG:
+      break;  // Refused above
+    }
+  }
+  mark_having_aggregate_refs(load_refs, root.having_expression);
+
+  // ---- GROUP BY: an output of the derived table, else an alias of the
+  // SELECT list, whose column is already the body's.
+  for (GroupbyColumns* gb = root.groupby_columns; gb != NULL; gb = gb->next)
+  {
+    const Uint32 col_idx = gb->col_idx;
+    outer[col_idx] = true;
+    const Outputs* out = derived_table_output(*body, alias, col_idx,
+                                              /*required=*/false);
+    if (out != NULL)
+    {
+      take_derived_table_output(out, gb->col_idx, gb->substr_pos,
+                                gb->substr_len);
+      continue;
+    }
+    Uint32 output_pos = 0;
+    const Outputs* aliased =
+        (m_column_qualifiers[col_idx].c_str() == NULL && gb->substr_pos == 0)
+            ? find_orderby_output(root.outputs, m_columns[col_idx].c_str(),
+                                  output_pos)
+            : NULL;
+    if (aliased == NULL || aliased->type != Outputs::Type::COLUMN)
+    {
+      // Neither: reported as a name that is no output.
+      derived_table_output(*body, alias, col_idx, /*required=*/true);
+      ronsql_bug("A GROUP BY name that is no output of the derived table "
+                 "was not refused.");
+    }
+    gb->col_idx = aliased->column.col_idx;
+    gb->substr_pos = aliased->column.substr_pos;
+    gb->substr_len = aliased->column.substr_len;
+  }
+
+  // ---- ORDER BY: an alias of the SELECT list first, else an output of the
+  // derived table.  A SUBSTRING is ordered by through the SELECT output
+  // that is it (Context::orderby_substring()).
+  for (OrderbyColumns* ob = root.orderby_columns; ob != NULL; ob = ob->next)
+  {
+    if (ob->kind != OrderbyColumns::Kind::TABLE_COLUMN) continue;
+    const Uint32 col_idx = ob->col_idx;
+    outer[col_idx] = true;
+    Uint32 output_pos = 0;
+    if (m_column_qualifiers[col_idx].c_str() == NULL &&
+        find_orderby_output(root.outputs, m_columns[col_idx].c_str(),
+                            output_pos) != NULL)
+    {
+      ob->kind = OrderbyColumns::Kind::OUTPUT_REF;
+      ob->output_idx = output_pos;
+      continue;
+    }
+    const Outputs* out = derived_table_output(*body, alias, col_idx,
+                                              /*required=*/true);
+    if (out->column.substr_pos == 0)
+    {
+      ob->col_idx = out->column.col_idx;
+      continue;
+    }
+    bool selected = false;
+    output_pos = 0;
+    for (const Outputs* o = root.outputs; o != NULL;
+         o = o->next, output_pos++)
+    {
+      if (o->type == Outputs::Type::COLUMN &&
+          o->column.col_idx == out->column.col_idx &&
+          o->column.substr_pos == out->column.substr_pos &&
+          o->column.substr_len == out->column.substr_len)
+      {
+        selected = true;
+        break;
+      }
+    }
+    require_unsupported(
+        selected,
+        "ORDER BY an output of a derived table that is a SUBSTRING is "
+        "supported only when the SELECT list has that output.");
+    ob->kind = OrderbyColumns::Kind::OUTPUT_REF;
+    ob->output_idx = output_pos;
+  }
+
+  // ---- WHERE.
+  DynamicArray<const ConditionalExpression*> done(m_amalloc);
+  merge_derived_table_condition(*body, alias, root.where_expression, outer,
+                                done);
+
+  // ---- Arguments of aggregate functions.  Collect the entries to rename
+  // first: a name is taken from an entry as the body spelled it.
+  Uint32* rename_to = m_amalloc->alloc_exc<Uint32>(num_cols > 0 ? num_cols : 1);
+  for (Uint32 i = 0; i < num_cols; i++)
+  {
+    rename_to[i] = i;
+    if (!load_refs[i]) continue;
+    const Outputs* out = derived_table_output(*body, alias, i,
+                                              /*required=*/true);
+    require_unsupported(
+        out->column.substr_pos == 0,
+        "An output of a derived table that is a SUBSTRING is supported in "
+        "the SELECT list, GROUP BY, ORDER BY and WHERE of the query on the "
+        "derived table, not in an aggregate function.");
+    const Uint32 target = out->column.col_idx;
+    if (target == i) continue;
+    const bool used_inside = body_refs[i] || subquery_refs[i];
+    if (m_column_qualifiers[i].c_str() == NULL &&
+        m_columns[i] == m_columns[target] && used_inside)
+    {
+      // The body names the output's column without a qualifier too: the
+      // entry is that column already.
+      continue;
+    }
+    if (used_inside)
+    {
+      err << "The output '" << m_columns[i].c_str() << "' of the derived"
+             " table '" << alias.c_str() << "' has the name of another"
+             " column that the derived table or a subquery in it uses. Give"
+             " the output another alias." << std::endl;
+      throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                                 "An output of a derived table has the name "
+                                 "of another column used inside it.");
+    }
+    rename_to[i] = target;
+  }
+  for (Uint32 i = 0; i < num_cols; i++)
+  {
+    if (rename_to[i] == i) continue;
+    // No target is renamed: a target is an entry the body uses.
+    const LexCString name = m_columns[rename_to[i]];
+    const LexCString qualifier = m_column_qualifiers[rename_to[i]];
+    m_columns[i] = name;
+    m_column_qualifiers[i] = qualifier;
+  }
+
+  // ---- The statement over the body's tables.
+  root.root_table = body->root_table;
+  root.table = body->table;
+  root.joins = body->joins;
+  root.where_expression = append_condition(
+      m_amalloc, T_AND, body->where_expression, root.where_expression);
+  root.derived_table = NULL;
+  m_merged_derived_table = alias;
+
+  // ---- Column registry.
+  for (Uint32 i = 0; i < num_cols; i++)
+  {
+    if (body_refs[i] && i < m_col_is_inner.size())
+      m_col_is_inner[i] = false;
+  }
+  const bool* used = collect_scope_column_refs(root);
+  for (Uint32 i = 0; i < num_cols; i++)
+  {
+    if (!outer[i] || used[i]) continue;
+    if (subquery_refs[i])
+    {
+      // Only a subquery names it now, as if the query never had.
+      if (i < m_col_is_inner.size()) m_col_is_inner[i] = true;
+      continue;
+    }
+    while (m_col_is_alias.size() <= i)
+      m_col_is_alias.push(false);
+    m_col_is_alias[i] = true;
+  }
+}
+
+/*
  * Phase i26: register linked projections for the ancestor real-table
  * columns referenced by CTE-op jump-table filters
  * (JoinOp::needs_parent_linked_attrs, set by classify_where_by_table's
@@ -4336,9 +5130,350 @@ RonSQLPreparer::link_comma_joins(SelectStatement& stmt,
   return linker.run();
 }
 
+/*
+ * The work of link_on_conditions() on one SELECT body: the relations of its
+ * FROM clause, in the order written.
+ */
+class RonSQLPreparer::OnConditionLinker
+{
+public:
+  OnConditionLinker(RonSQLPreparer& preparer, SelectStatement& stmt,
+                    const CteDefinition* visible_ctes);
+  // What link_on_conditions() does and returns.
+  bool run();
+
+private:
+  // A relation of the FROM clause.
+  struct Relation
+  {
+    const TableRef* ref;
+    JoinClause* clause;                 // NULL for the root
+    const NdbDictionary::Table* table;  // NULL for a CTE
+    const CteDefinition* cte;           // NULL for a stored table
+  };
+
+  void add_relation(const TableRef* ref, JoinClause* clause);
+  static bool has_column(const Relation& rel, const LexCString& name);
+  Uint32 owner(const ConditionalExpression* column) const;
+  bool names_only(const ConditionalExpression* ce, Uint32 r) const;
+  void add_key(Uint32 r, const ConditionalExpression* child,
+               const ConditionalExpression* parent, Uint32 parent_rel);
+  void link(Uint32 r);
+
+  RonSQLPreparer& m_preparer;
+  SelectStatement& m_stmt;
+  const CteDefinition* const m_visible_ctes;
+  Relation m_rels[MAX_SPJ_TREE_NODES];  // in the order written, the root first
+  Uint32 m_num_rels = 0;
+  bool m_linked = false;                // a join got a JoinCondition
+};
+
+RonSQLPreparer::OnConditionLinker::OnConditionLinker(
+    RonSQLPreparer& preparer, SelectStatement& stmt,
+    const CteDefinition* visible_ctes)
+  : m_preparer(preparer),
+    m_stmt(stmt),
+    m_visible_ctes(visible_ctes)
+{
+}
+
+bool
+RonSQLPreparer::OnConditionLinker::run()
+{
+  bool has_on_expression = false;
+  for (const JoinClause* clause = m_stmt.joins; clause != NULL;
+       clause = clause->next)
+  {
+    if (clause->on_expression != NULL) has_on_expression = true;
+  }
+  if (!has_on_expression) return false;
+  ronsql_require_bug(m_stmt.root_table != NULL,
+                     "A statement with joins has no root table.");
+  add_relation(m_stmt.root_table, NULL);
+  for (JoinClause* clause = m_stmt.joins; clause != NULL; clause = clause->next)
+  {
+    add_relation(&clause->table, clause);
+  }
+  for (Uint32 r = 1; r < m_num_rels; r++)
+  {
+    if (m_rels[r].clause->on_expression != NULL) link(r);
+  }
+  return m_linked;
+}
+
+void
+RonSQLPreparer::OnConditionLinker::add_relation(const TableRef* ref,
+                                                JoinClause* clause)
+{
+  std::basic_ostream<char>& err = *m_preparer.m_conf.err_stream;
+  if (m_num_rels == MAX_SPJ_TREE_NODES)
+  {
+    // As QueryPlanner::plan reports it.
+    err << "Too many joined tables (max " << MAX_SPJ_TREE_NODES << ")."
+        << std::endl;
+    throw RonSQLPermanentError("Too many joined tables.");
+  }
+  Relation& rel = m_rels[m_num_rels++];
+  rel.ref = ref;
+  rel.clause = clause;
+  rel.table = NULL;
+  rel.cte = NULL;
+  for (const CteDefinition* c = m_visible_ctes; c != NULL; c = c->next)
+  {
+    if (strcmp(c->name.c_str(), ref->name.c_str()) == 0)
+    {
+      rel.cte = c;
+      return;
+    }
+  }
+  const NdbDictionary::Dictionary* dict = m_preparer.m_dict;
+  rel.table = dict->getTable(ref->name.c_str());
+  if (rel.table == NULL)
+  {
+    // As QueryPlanner::plan reports it.
+    err << "Table '" << ref->name.c_str() << "' not found." << std::endl;
+    throw RonSQLDictionaryError("Table not found.", dict->getNdbError());
+  }
+}
+
+bool
+RonSQLPreparer::OnConditionLinker::has_column(const Relation& rel,
+                                              const LexCString& name)
+{
+  if (rel.table != NULL) return rel.table->getColumn(name.c_str()) != NULL;
+  for (const Outputs* o = rel.cte->stmt->outputs; o != NULL; o = o->next)
+  {
+    if (o->output_name.len == name.len &&
+        strncmp(o->output_name.str, name.str, name.len) == 0)
+      return true;
+  }
+  return false;
+}
+
+// The relation a column reference of an ON condition names: the one with
+// its qualifier, or the only one that has a column of its name.  Throws, as
+// resolve_columns_for_scope() does after planning, for a column that no
+// relation has and for a name without qualifier that two relations have.
+Uint32
+RonSQLPreparer::OnConditionLinker::owner(
+    const ConditionalExpression* column) const
+{
+  std::basic_ostream<char>& err = *m_preparer.m_conf.err_stream;
+  const LexCString& name = m_preparer.m_columns[column->col_idx];
+  const LexCString& qualifier =
+      m_preparer.m_column_qualifiers[column->col_idx];
+  if (qualifier.str != NULL)
+  {
+    for (Uint32 r = 0; r < m_num_rels; r++)
+    {
+      if (!(m_rels[r].ref->alias == qualifier)) continue;
+      if (has_column(m_rels[r], name)) return r;
+      err << "Column '" << qualifier.c_str() << "." << name.c_str()
+          << "' not found in table or CTE '" << qualifier.c_str() << "'."
+          << std::endl;
+      throw RonSQLPermanentError("Column not found.");
+    }
+    err << "Unknown table or CTE alias '" << qualifier.c_str()
+        << "' in column '" << qualifier.c_str() << "." << name.c_str()
+        << "'." << std::endl;
+    throw RonSQLPermanentError("Unknown table alias.");
+  }
+  Uint32 found = m_num_rels;
+  for (Uint32 r = 0; r < m_num_rels; r++)
+  {
+    if (!has_column(m_rels[r], name)) continue;
+    if (found != m_num_rels)
+    {
+      err << "Ambiguous column '" << name.c_str()
+          << "' found in multiple tables or CTEs. Use 'table.column' "
+          << "syntax." << std::endl;
+      throw RonSQLPermanentError("Ambiguous column.");
+    }
+    found = r;
+  }
+  if (found == m_num_rels)
+  {
+    err << "Column '" << name.c_str() << "' not found in any visible "
+        << "table or CTE." << std::endl;
+    throw RonSQLPermanentError("Column not found.");
+  }
+  return found;
+}
+
+// Whether every column that `ce` names is a column of relation r.
+bool
+RonSQLPreparer::OnConditionLinker::names_only(const ConditionalExpression* ce,
+                                              Uint32 r) const
+{
+  if (ce == NULL) return true;
+  if (ce->op == T_IDENTIFIER) return owner(ce) == r;
+  const ConditionChildren children = condition_children(*ce);
+  return names_only(children.first, r) && names_only(children.second, r);
+}
+
+// `child`, a column of the joined relation r, = `parent`, a column of the
+// relation parent_rel before it: a JoinCondition of r, after the ones it has.
+void
+RonSQLPreparer::OnConditionLinker::add_key(
+    Uint32 r, const ConditionalExpression* child,
+    const ConditionalExpression* parent, Uint32 parent_rel)
+{
+  JoinCondition* cond = m_preparer.m_amalloc->alloc_exc<JoinCondition>(1);
+  cond->child_table = m_rels[r].ref->alias;
+  cond->child_column = m_preparer.m_columns[child->col_idx];
+  cond->parent_table = m_rels[parent_rel].ref->alias;
+  cond->parent_column = m_preparer.m_columns[parent->col_idx];
+  cond->next = NULL;
+  JoinClause* clause = m_rels[r].clause;
+  if (clause->conditions == NULL)
+  {
+    clause->conditions = cond;
+  }
+  else
+  {
+    JoinCondition* last = clause->conditions;
+    while (last->next != NULL) last = last->next;
+    last->next = cond;
+  }
+  m_linked = true;
+}
+
+// Resolve on_expression of the join of relation r.
+void
+RonSQLPreparer::OnConditionLinker::link(Uint32 r)
+{
+  std::basic_ostream<char>& err = *m_preparer.m_conf.err_stream;
+  ArenaMalloc* amalloc = m_preparer.m_amalloc;
+  const Relation& rel = m_rels[r];
+  JoinClause* clause = rel.clause;
+  const char* alias = rel.ref->alias.c_str();
+  if (rel.cte != NULL)
+  {
+    // The rewrites of parse(), which run before the tables are known, read
+    // the conditions of a join with a CTE to tell how the CTE is used.
+    err << "The ON condition of the join with the CTE '" << alias
+        << "' has a column name without its table, or a condition that is"
+           " no equality of two columns. A join with a CTE takes equalities"
+           " written <CTE>.<column> = <table>.<column> only." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               "An ON condition of a join with a CTE other "
+                               "than qualified equalities is not supported.");
+  }
+  ConditionalExpression* conjuncts[MAX_WHERE_CONJUNCTS];
+  const BooleanTermCollection terms = collect_boolean_terms(
+      clause->on_expression, T_AND, conjuncts, MAX_WHERE_CONJUNCTS);
+  require_unsupported(terms.complete,
+                      "An ON condition has too many conditions joined by "
+                      "AND.");
+
+  // The equalities between the joined table and a table before it are its
+  // join key; `rest` gets the other conjuncts.
+  ConditionalExpression* rest = NULL;
+  for (Uint32 i = 0; i < terms.count; i++)
+  {
+    ConditionalExpression* ce = conjuncts[i];
+    if (ce->op == T_EQUALS &&
+        ce->args.left != NULL && ce->args.left->op == T_IDENTIFIER &&
+        ce->args.right != NULL && ce->args.right->op == T_IDENTIFIER)
+    {
+      const Uint32 left = owner(ce->args.left);
+      const Uint32 right = owner(ce->args.right);
+      if (left == r && right < r)
+      {
+        add_key(r, ce->args.left, ce->args.right, right);
+        continue;
+      }
+      if (right == r && left < r)
+      {
+        add_key(r, ce->args.right, ce->args.left, left);
+        continue;
+      }
+    }
+    rest = append_condition(amalloc, T_AND, rest, ce);
+  }
+
+  if (clause->join_type == JoinClause::INNER_JOIN)
+  {
+    // An INNER JOIN keeps the rows for which its ON condition is true, as
+    // the WHERE clause does.  A join left without a JoinCondition is a
+    // comma join, which link_comma_joins() joins by the WHERE.
+    m_stmt.where_expression = append_condition(
+        amalloc, T_AND, m_stmt.where_expression, rest);
+    clause->on_expression = NULL;
+    return;
+  }
+
+  if (clause->conditions == NULL)
+  {
+    err << "The ON condition of LEFT JOIN '" << alias << "' has no equality"
+           " between a column of '" << alias << "' and a column of a table"
+           " before it." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               "A LEFT JOIN without an equality between "
+                               "the joined table and a table before it is "
+                               "not supported.");
+  }
+  if (rest != NULL && !names_only(rest, r))
+  {
+    err << "The ON condition of LEFT JOIN '" << alias << "' has a condition"
+           " that names a column of another table and is no equality"
+           " between a column of '" << alias << "' and a column of a table"
+           " before it. Beside such equalities it takes conditions on"
+           " columns of '" << alias << "' only." << std::endl;
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               "An ON condition of a LEFT JOIN on columns "
+                               "of other tables is not supported.");
+  }
+  clause->on_expression = rest;
+}
+
+bool
+RonSQLPreparer::link_on_conditions(SelectStatement& stmt,
+                                   const CteDefinition* visible_ctes)
+{
+  OnConditionLinker linker(*this, stmt, visible_ctes);
+  return linker.run();
+}
+
+void
+RonSQLPreparer::attach_on_filters(QueryScope& scope,
+                                  const SelectStatement& stmt)
+{
+  const JoinPlan& plan = scope.join_plan;
+  for (const JoinClause* clause = stmt.joins; clause != NULL;
+       clause = clause->next)
+  {
+    if (clause->on_expression == NULL) continue;
+    Uint32 op_idx = 0;
+    for (Uint32 t = 1; t < plan.num_ops; t++)
+    {
+      if (plan.ops[t].alias == clause->table.alias)
+      {
+        op_idx = t;
+        break;
+      }
+    }
+    ronsql_require_bug(op_idx != 0 && plan.ops[op_idx].table != NULL,
+                       "A join with an ON filter has no operation on a "
+                       "stored table in the plan.");
+    // F-9, F-11, as for the WHERE clause.
+    ConditionalExpression* filter =
+        exact_constant_comparisons(scope, clause->on_expression);
+    scope.join_where_ce[op_idx] = append_condition(
+        m_amalloc, T_AND, scope.join_where_ce[op_idx], filter);
+  }
+}
+
 void
 RonSQLPreparer::load_join()
 {
+  // RONDB-1167: ON clauses with more than qualified equalities, now that
+  // the dictionary tells which table has a column.  Before the rewrites
+  // below, which read the join conditions.  A join condition rejects NULL,
+  // so it promotes the LEFT JOIN of the table it names, as in parse().
+  if (link_on_conditions(m_context.ast_root, m_context.ast_root.cte_list))
+    promote_left_joins(m_context.ast_root.joins);
+
   // No-op for non-aggregate queries — parse() already ran the rewrite
   // ahead of the projection-only gate; for aggregate queries this is
   // the original (byte-identical) timing.
@@ -4397,6 +5532,10 @@ RonSQLPreparer::load_join()
 
   // Convert cross-table WHERE filters to index range bounds where possible
   assign_child_index_bounds(m_main_scope);
+
+  // RONDB-1167: the ON filters of LEFT JOINs.  After the promotion above,
+  // for which a condition on a LEFT-joined table is a WHERE condition.
+  attach_on_filters(m_main_scope, m_context.ast_root);
 
   // Apply inner subquery filters to the corresponding leaf operations
   if (m_has_select_subqueries) {
@@ -7215,6 +8354,195 @@ append_non_correlation_where(ArenaSqlBuilder& sql,
 }
 }  // namespace
 
+bool
+RonSQLPreparer::exists_condition_names_inner(
+    const ConditionalExpression* ce, const LexCString& inner_alias,
+    const NdbDictionary::Table* inner_table) const
+{
+  if (ce == NULL)
+    return true;
+  if (ce->op == T_IDENTIFIER)
+  {
+    const LexCString& qualifier = m_column_qualifiers[ce->col_idx];
+    if (qualifier.c_str() != NULL && !(qualifier == inner_alias))
+      return false;
+    return inner_table->getColumn(m_columns[ce->col_idx].c_str()) != NULL;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  return exists_condition_names_inner(children.first, inner_alias,
+                                      inner_table) &&
+         exists_condition_names_inner(children.second, inner_alias,
+                                      inner_table);
+}
+
+void
+RonSQLPreparer::qualify_exists_condition(ConditionalExpression* ce,
+                                         const LexCString& inner_alias)
+{
+  if (ce == NULL)
+    return;
+  if (ce->op == T_IDENTIFIER)
+  {
+    // A copy: the registry can grow below.  A node that several
+    // comparisons share (the left operand of an IN list) gets the same
+    // entry each time.
+    const LexCString name = m_columns[ce->col_idx];
+    ce->col_idx = m_context.qualified_column_name_to_idx(inner_alias, name);
+    return;
+  }
+  const MutableConditionChildren children = condition_children(*ce);
+  qualify_exists_condition(children.first, inner_alias);
+  qualify_exists_condition(children.second, inner_alias);
+}
+
+bool
+RonSQLPreparer::not_exists_as_anti_join(
+    SelectStatement& inner_stmt, const NdbDictionary::Table* inner_table,
+    ConditionalExpression** inner_conjuncts, Uint32 num_inner)
+{
+  SelectStatement& ast = m_context.ast_root;
+
+  // ---- The statements that take this route.  Nothing is changed before
+  // the last check has passed.
+  if (!m_is_aggregate_query || m_has_select_subqueries ||
+      ast.cte_list != NULL || ast.joins != NULL || ast.root_table == NULL ||
+      m_anti_join_exists.c_str() != NULL)
+    return false;
+  if (inner_stmt.root_table == NULL ||
+      inner_stmt.root_table->hint_kind != TableRef::HintKind::HINT_NONE ||
+      inner_stmt.groupby_columns != NULL ||
+      inner_stmt.having_expression != NULL ||
+      inner_stmt.orderby_columns != NULL || inner_stmt.limit >= 0 ||
+      inner_stmt.agg != NULL)
+    return false;
+  if (!ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
+    return false;
+  const LexCString inner_alias = inner_stmt.root_table->alias;
+  const LexCString outer_alias = ast.root_table->alias;
+  if (inner_alias == outer_alias)
+    return false;
+  const NdbDictionary::Table* outer_table =
+      m_dict->getTable(ast.table.c_str());
+  if (outer_table == NULL)
+    return false;  // load_single_table() reports it
+
+  // ---- The conditions of the subquery: correlation equalities are the
+  // join key, the others the filter of the inner table.
+  Uint32 key_inner_idx[MAX_JOIN_KEY_COLS];
+  Uint32 key_outer_idx[MAX_JOIN_KEY_COLS];
+  const char* key_cols[MAX_JOIN_KEY_COLS];
+  Uint32 num_keys = 0;
+  ConditionalExpression* filters[MAX_WHERE_CONJUNCTS];
+  Uint32 num_filters = 0;
+  for (Uint32 j = 0; j < num_inner; j++)
+  {
+    ConditionalExpression* ic = inner_conjuncts[j];
+    if (ic->op == T_EQUALS &&
+        ic->args.left != NULL && ic->args.left->op == T_IDENTIFIER &&
+        ic->args.right != NULL && ic->args.right->op == T_IDENTIFIER)
+    {
+      // As decorrelate_exists() tells the sides apart: by the qualifier,
+      // else a name that the inner table has is the inner table's.
+      const bool left_is_inner = exists_condition_names_inner(
+          ic->args.left, inner_alias, inner_table);
+      const bool right_is_inner = exists_condition_names_inner(
+          ic->args.right, inner_alias, inner_table);
+      if (left_is_inner != right_is_inner)
+      {
+        const Uint32 inner_idx =
+            left_is_inner ? ic->args.left->col_idx : ic->args.right->col_idx;
+        const Uint32 outer_idx =
+            left_is_inner ? ic->args.right->col_idx : ic->args.left->col_idx;
+        const LexCString& outer_qualifier = m_column_qualifiers[outer_idx];
+        if (outer_qualifier.c_str() != NULL &&
+            !(outer_qualifier == outer_alias))
+          return false;
+        if (num_keys == MAX_JOIN_KEY_COLS ||
+            !QueryPlanner::linkableColumns(
+                inner_table->getColumn(m_columns[inner_idx].c_str()),
+                outer_table->getColumn(m_columns[outer_idx].c_str())))
+          return false;
+        key_inner_idx[num_keys] = inner_idx;
+        key_outer_idx[num_keys] = outer_idx;
+        key_cols[num_keys] = m_columns[inner_idx].c_str();
+        num_keys++;
+        continue;
+      }
+    }
+    if (ce_has_subquery(ic) ||
+        !exists_condition_names_inner(ic, inner_alias, inner_table))
+      return false;
+    filters[num_filters++] = ic;
+  }
+  if (num_keys == 0)
+    return false;
+
+  // ---- The key must make the inner table an index scan.
+  const char* db = m_conf.ndb->getDatabaseName();
+  DynamicArray<QueryPlanner::JoinIndex> indexes(m_amalloc);
+  QueryPlanner::collectJoinIndexes(m_dict, inner_table, m_conf.schema_cache,
+                                   db, indexes);
+  bool chosen[MAX_JOIN_KEY_COLS];
+  if (QueryPlanner::selectJoinKey(inner_table, indexes, 0, indexes.size(),
+                                  key_cols, num_keys, chosen) !=
+      QueryPlanner::KEY_ORDERED_INDEX)
+    return false;
+  for (Uint32 k = 0; k < num_keys; k++)
+  {
+    if (!chosen[k])
+      return false;
+  }
+
+  // ---- The columns of the main statement.  As a join it resolves a name
+  // without a table over both tables, and reads its columns as linked
+  // columns of the leaf.
+  const bool* used = collect_scope_column_refs(ast);
+  Uint32 num_used = 0;
+  for (Uint32 i = 0; i < m_columns.size(); i++)
+  {
+    if (!used[i])
+      continue;
+    if (m_col_is_alias.size() > i && m_col_is_alias[i])
+      continue;
+    num_used++;
+    if (m_column_qualifiers[i].c_str() == NULL &&
+        inner_table->getColumn(m_columns[i].c_str()) != NULL)
+      return false;
+  }
+  if (num_used > MAX_LINKED_PROJS)
+    return false;
+
+  // ---- The join.
+  JoinCondition* conditions = NULL;
+  JoinCondition* last = NULL;
+  for (Uint32 k = 0; k < num_keys; k++)
+  {
+    JoinCondition* cond = m_amalloc->alloc_exc<JoinCondition>(1);
+    cond->child_table = inner_alias;
+    cond->child_column = m_columns[key_inner_idx[k]];
+    cond->parent_table = outer_alias;
+    cond->parent_column = m_columns[key_outer_idx[k]];
+    cond->next = NULL;
+    if (last == NULL)
+      conditions = cond;
+    else
+      last->next = cond;
+    last = cond;
+  }
+  ConditionalExpression* filter = NULL;
+  for (Uint32 f = 0; f < num_filters; f++)
+  {
+    qualify_exists_condition(filters[f], inner_alias);
+    filter = append_condition(m_amalloc, T_AND, filter, filters[f]);
+  }
+  JoinClause* clause = m_context.make_join_clause(
+      JoinClause::ANTI_JOIN, *inner_stmt.root_table, conditions);
+  clause->on_expression = filter;
+  ast.joins = clause;
+  m_anti_join_exists = inner_alias;
+  return true;
+}
+
 void
 RonSQLPreparer::decorrelate_exists()
 {
@@ -7303,6 +8631,16 @@ RonSQLPreparer::decorrelate_exists()
     require_prm(num_inner > 0,
                 "EXISTS subquery must have a WHERE clause with "
                 "correlation predicates.");
+
+    // RONDB-1167: NOT EXISTS as an anti-join of the statement, which has
+    // no limit on the number of keys.  The conjunct is then the join and is
+    // not kept in the WHERE.
+    if (is_not_exists &&
+        not_exists_as_anti_join(*inner_stmt, inner_table, inner_conjuncts,
+                                num_inner))
+    {
+      continue;
+    }
 
     // Classify inner conjuncts: find correlation predicate and
     // collect non-correlation predicates
@@ -8909,6 +10247,9 @@ RonSQLPreparer::build_cte_scopes()
 
     QueryScope* scope = m_amalloc->alloc_exc<QueryScope>(1);
     new (scope) QueryScope(m_amalloc);
+    // RONDB-1167: ON clauses with more than qualified equalities, as in
+    // load_join().  The promotion below sees the join conditions it makes.
+    link_on_conditions(*cte->stmt, visible_head);
     // The body's "t LEFT JOIN c ... JOIN n ON n.k = c.k" is
     // "(t LEFT c) INNER n", as in the main query (E-8): without the
     // promotion the tree means "t LEFT (c INNER n)".
@@ -8938,6 +10279,8 @@ RonSQLPreparer::build_cte_scopes()
     // child_bounds: constant bounds on multi-op CTE-body child index
     // scans (no-op for single-op bodies — the loop starts at op 1).
     assign_child_index_bounds(*scope);
+    // RONDB-1167: the ON filters of LEFT JOINs, as in load_join().
+    attach_on_filters(*scope, *cte->stmt);
     // W1: an index hint on a joined table inside a CTE body is rejected;
     // only the body's root scan honors FORCE/USE/IGNORE INDEX.
     reject_index_hints_on_joins(cte->stmt->joins);
@@ -9748,6 +11091,10 @@ RonSQLPreparer::collect_scope_column_refs(const SelectStatement& stmt)
   }
   mark_scope_column_refs_ce(refs, stmt.where_expression);
   mark_scope_column_refs_ce(refs, stmt.having_expression);
+  // RONDB-1167: what link_on_conditions() left of the ON clauses, the
+  // filters of LEFT-joined tables.
+  for (const JoinClause* jc = stmt.joins; jc != NULL; jc = jc->next)
+    mark_scope_column_refs_ce(refs, jc->on_expression);
   if (stmt.agg != NULL)
   {
     stmt.agg->for_each_expr([&](const AggregationAPICompiler::Expr* expr) {
@@ -10522,6 +11869,7 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
     cond->next = NULL;
 
     JoinClause *jc = m_amalloc->alloc_exc<JoinClause>(1);
+    jc->on_expression = NULL;
     jc->join_type = base.use_inner_join
         ? JoinClause::INNER_JOIN : JoinClause::LEFT_OUTER_JOIN;
     jc->table = *base.inner_stmt->root_table;
@@ -24380,6 +25728,29 @@ RonSQLPreparer::print()
            " projection-only main over a non-aggregating single-table body"
            " with ORDER BY and LIMIT runs as that body.\n\n";
   }
+  // RONDB-1167: the derived table was folded into the statement
+  // (merge_derived_table).
+  if (m_merged_derived_table.c_str() != NULL) {
+    out << "Derived table '" << m_merged_derived_table.c_str()
+        << "' merged into the query: it only selects columns and filters"
+           " rows, so the query runs over its tables and WHERE.\n\n";
+  }
+  // RONDB-1167: the NOT EXISTS subquery became an anti-join
+  // (not_exists_as_anti_join).
+  if (m_anti_join_exists.c_str() != NULL) {
+    out << "NOT EXISTS on '" << m_anti_join_exists.c_str()
+        << "' runs as an anti-join: an index scan of '"
+        << m_anti_join_exists.c_str() << "' as the last joined table, which"
+           " gives the aggregation the rows without a match.\n\n";
+  }
+  // RONDB-1167: the derived table became a CTE (derived_table_to_cte).
+  if (m_derived_table_cte.c_str() != NULL) {
+    out << "Derived table '" << m_derived_table_cte.c_str()
+        << "' runs as a CTE of that name: it does more than select columns"
+           " and filter rows, so the query is WITH "
+        << m_derived_table_cte.c_str() << " AS (its SELECT) over that"
+           " CTE.\n\n";
+  }
   // RONDB-1124 C2: the single-group CTE ran as a single-table aggregate
   // (flatten_single_group_cte).
   if (m_flattened_cte.c_str() != NULL) {
@@ -25539,8 +26910,11 @@ RonSQLPreparer::Context::substring_key(
                      "A SUBSTRING key is not a SUBSTRING of a column.");
   // The outputs and the GROUP BY keys of a CTE body are the columns of the
   // CTE, typed from the columns they name, and the rewrites of subqueries
-  // and CTEs copy them as plain columns.
-  if (m_subquery_depth > 0)
+  // and CTEs copy them as plain columns.  The body of a derived table is
+  // folded into the query around it (merge_derived_table()), where a
+  // SUBSTRING output becomes an output or a key of that query; a body that
+  // becomes a CTE instead is checked then (derived_table_to_cte()).
+  if (m_subquery_depth > 0 && m_subquery_depth != m_derived_depth)
     throw RonSQLPermanentError(
         RonSQLErrorClass::UNSUPPORTED,
         "SUBSTRING in the SELECT list or in GROUP BY is only supported in "
@@ -25622,6 +26996,51 @@ RonSQLPreparer::Context::check_join_conditions(
   }
 }
 
+namespace {
+// Whether `ce` has an aggregate function, as a HAVING condition can.
+bool
+condition_has_aggregate(const ConditionalExpression* ce)
+{
+  if (ce == NULL)
+    return false;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    return true;
+  default:
+    break;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  return condition_has_aggregate(children.first) ||
+         condition_has_aggregate(children.second);
+}
+}  // namespace
+
+/*
+ * RONDB-1167: an ON clause is resolved when the tables are known
+ * (link_on_conditions()), after the passes that find the subqueries of the
+ * WHERE clause and run them, so a subquery here would never run.
+ */
+struct ConditionalExpression*
+RonSQLPreparer::Context::on_expression(struct ConditionalExpression* ce)
+{
+  if (ce == NULL)
+    return NULL;
+  if (RonSQLPreparer::ce_has_subquery(ce))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "A subquery in an ON condition is not supported.");
+  if (condition_has_aggregate(ce))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::SEMANTIC,
+        "An aggregate function in an ON condition is not valid.");
+  return ce;
+}
+
 AggregationAPICompiler*
 RonSQLPreparer::Context::get_agg()
 {
@@ -25654,9 +27073,31 @@ RonSQLPreparer::Context::enter_subquery(bool is_cte_body)
     Uint32 visible_ctes = is_cte_body ? m_access_ctes_done
                                       : scopes[m_access_scope].visible_ctes;
     Uint32 scope = scopes.size();
-    scopes.push(AccessScope{m_access_scope, is_cte_body, visible_ctes});
+    scopes.push(AccessScope{m_access_scope, is_cte_body, visible_ctes,
+                            /*is_derived_table=*/false});
     m_access_scope = scope;
   }
+}
+
+void
+RonSQLPreparer::Context::enter_derived_table()
+{
+  ronsql_require_bug(m_subquery_depth == 0 && m_derived_depth == 0,
+                     "The parser entered a derived table inside a subquery.");
+  enter_subquery(/*is_cte_body=*/true);
+  m_derived_depth = m_subquery_depth;
+  if (m_collect_access)
+    m_parser.m_access_scopes[m_access_scope].is_derived_table = true;
+}
+
+AggregationAPICompiler*
+RonSQLPreparer::Context::leave_derived_table()
+{
+  ronsql_require_bug(m_derived_depth != 0 &&
+                         m_subquery_depth == m_derived_depth,
+                     "The parser left a derived table it was not in.");
+  m_derived_depth = 0;
+  return leave_subquery();
 }
 
 AggregationAPICompiler*
@@ -25670,7 +27111,8 @@ RonSQLPreparer::Context::leave_subquery()
   if (m_collect_access)
   {
     const AccessScope& scope = m_parser.m_access_scopes[m_access_scope];
-    if (scope.is_cte_body) m_access_ctes_done++;
+    // The body of a derived table is no entry of the WITH list.
+    if (scope.is_cte_body && !scope.is_derived_table) m_access_ctes_done++;
     m_access_scope = scope.enclosing;
   }
   return out;
@@ -25713,6 +27155,39 @@ SelectStatement*
 RonSQLPreparer::Context::make_select_statement()
 {
   return new (get_allocator()->alloc_exc<SelectStatement>(1)) SelectStatement();
+}
+
+SelectStatement*
+RonSQLPreparer::Context::inner_select(
+    Outputs* outputs, LexString select_list_sql,
+    TableRef* table, JoinClause* joins,
+    struct ConditionalExpression* where,
+    struct GroupbyColumns* groupby,
+    struct ConditionalExpression* having,
+    struct OrderbyColumns* orderby,
+    Int64 limit, char* sql_begin, char* sql_end)
+{
+  ronsql_require_bug(table != NULL,
+                     "A subquery, CTE body or derived table has no table.");
+  SelectStatement* stmt = make_select_statement();
+  stmt->do_explain = false;
+  stmt->cte_list = NULL;
+  stmt->outputs = outputs;
+  stmt->select_list_sql = select_list_sql;
+  stmt->root_table = table;
+  stmt->table = table->name;
+  stmt->joins = joins;
+  stmt->where_expression = where;
+  stmt->groupby_columns = groupby;
+  stmt->having_expression = having;
+  stmt->orderby_columns = orderby;
+  stmt->limit = limit;
+  /* FRAGS_PER_WORKER is a main-statement-only hint. */
+  stmt->frags_per_worker = 0;
+  stmt->is_single_row_cte = false;
+  stmt->sql_begin = sql_begin;
+  stmt->sql_end = sql_end;
+  return stmt;
 }
 
 TableRef*
