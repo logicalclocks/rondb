@@ -1,0 +1,29 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== Root by its primary key, child scan by the partition or base key ===
+cnt	total
+40	820
+jp-1: fragment scans: 2
+cnt	total
+40	820
+jp-2: fragment scans: 5
+cnt	total
+40	820
+jp-3: fragment scans: 9
+
+=== Root scan by the partition or base key, child lookups ===
+cnt	total
+16	136
+jp-4: fragment scans: 4
+cnt	total
+16	136
+jp-5: fragment scans: 1
+cnt	total
+16	136
+jp-6: fragment scans: 8
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_join_prune_jit_fallback_delta;
+ronsql_join_prune_jit_fallback_delta
+0

@@ -179,6 +179,45 @@ CREATE TABLE tx (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
 COMMENT="NDB_TABLE=FULLY_REPLICATED=1,PARTITION_HASH=1:1:2";
 
 --echo #
+--echo # Negative create cases: column order of the base key. NDB orders the
+--echo # primary key columns by their position in the table, and the base
+--echo # key is the first of them: they must be the first columns of
+--echo # PRIMARY KEY (...), in its order.
+--echo #
+
+# the base key column after the detail key column in the table: the base
+# key would be b
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+# the same with fanout 1, where the base key alone places a row
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:1";
+# a non-key column between the key columns changes nothing
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE tx (b INT NOT NULL, x INT, a INT NOT NULL, PRIMARY KEY (a,b))
+ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+# the two base key columns in the other order in the table
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, c INT NOT NULL,
+                 PRIMARY KEY (a,b,c)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=2:1:2";
+# allowed: non-key columns before the key, and the detail key columns in
+# another order than in PRIMARY KEY (...)
+CREATE TABLE tx (x INT, a INT NOT NULL, c INT NOT NULL, b INT NOT NULL,
+                 PRIMARY KEY (a,b,c)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:2:2";
+DROP TABLE tx;
+# a copying ALTER that moves the base key column after the detail key
+# column
+CREATE TABLE tx (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+--error ER_ILLEGAL_HA_CREATE_OPTION
+ALTER TABLE tx MODIFY a INT NOT NULL AFTER b;
+DROP TABLE tx;
+
+--echo #
 --echo # Alter tests: PARTITION_HASH is preserved across unrelated alters
 --echo #
 
