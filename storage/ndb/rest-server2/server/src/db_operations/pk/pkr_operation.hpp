@@ -40,6 +40,23 @@ struct RS_BufferChain;
 class FilterNode;
 class BatchKeyOperations;
 
+/* How to size the row a read returned (the read window's byte cap,
+ * read_window.hpp) by looking only at its bytes: what the row returns
+ * whatever its values, and the columns whose size depends on them. */
+struct RowSizeColumn {
+  Uint32 offset;     // of the value in the row
+  Uint32 max_bytes;  // the value when it has no length prefix
+  Uint32 null_byte;  // its NULL flag, when null_mask != 0
+  Uint8 null_mask;
+  Uint8 len_bytes;   // 1 or 2: its length prefix; 0: max_bytes
+};
+struct RowSizeLayout {
+  Uint32 fixed_bytes;
+  Uint32 declared_bytes;
+  Uint32 num_columns;
+  const RowSizeColumn *columns;
+};
+
 struct KeyOperation {
   Uint32 m_num_pk_columns;
   Uint32 m_num_read_columns;
@@ -54,11 +71,13 @@ struct KeyOperation {
    * (one transaction per operation); m_ndbOperation is then nullptr. */
   NdbError m_op_error;
   /* The read window's byte cap (read_window.hpp): the declared maximum
-   * of the columns this read returns, what it is charged while in flight,
+   * of the columns this read returns, how to size its row once read,
+   * what it is charged while in flight,
    * the learned row size it is charged from and learns into (nullptr:
    * charged the declared size), and the batch whose bytes in flight it
    * counts in. */
   Uint32 m_declared_bytes;
+  const RowSizeLayout *m_row_size;
   Uint32 m_charge;
   RS_RowSizeHint *m_hint;
   BatchKeyOperations *m_owner;

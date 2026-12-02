@@ -100,6 +100,10 @@ BatchKeyOperations::~BatchKeyOperations() {
   }
 }
 
+static const RowSizeLayout *build_row_size(ArenaMalloc *amalloc,
+                                           const KeyOperation *key_op);
+static bool same_read_columns(const KeyOperation *a, const KeyOperation *b);
+
 RS_Status
 BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
                                           Uint32 numOps,
@@ -136,6 +140,8 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
   };
   static constexpr Uint32 kTableLookups = 8;
   TableLookup table_lookups[kTableLookups];
+  /* The last read sized: reads of the same columns share its layout. */
+  const KeyOperation *prev_sized = nullptr;
   Uint32 num_table_lookups = 0;
   std::string_view catalog;
   bool catalog_set = false;
@@ -148,6 +154,7 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     key_op->m_charge = 0;
     key_op->m_hint = nullptr;
     key_op->m_owner = this;
+    key_op->m_row_size = nullptr;
     new (&key_op->m_op_error) NdbError();
     key_op->m_interpreted_code = nullptr;
     key_op->m_filter = (m_op_filters != nullptr && m_op_filters[i] != nullptr)
@@ -449,7 +456,17 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       }
       key_op->m_num_read_columns = numColumns;
     }
-    key_op->m_declared_bytes = declared_bytes(key_op);
+    if (prev_sized != nullptr && same_read_columns(prev_sized, key_op)) {
+      key_op->m_row_size = prev_sized->m_row_size;
+    } else {
+      key_op->m_row_size = build_row_size(amalloc, key_op);
+      if (unlikely(key_op->m_row_size == nullptr)) {
+        return RS_SERVER_ERROR(
+          std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+      }
+    }
+    prev_sized = key_op;
+    key_op->m_declared_bytes = key_op->m_row_size->declared_bytes;
   }
   return status;
 }
@@ -457,58 +474,109 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
 /* What a read returns per column: an AttributeHeader word and the value,
  * NULL none. A BLOB/TEXT column returns its inline part with the row;
  * its parts are read in later executes, of which one part is counted.
- * `row` nullptr gives the declared maximum. */
-static Uint32 read_bytes(const KeyOperation *key_op, const Uint8 *row) {
-  Uint64 bytes = 0;
+ * Worked out once per table and read columns, so that sizing a row that
+ * was read only looks at its bytes. nullptr if out of memory. */
+static const RowSizeLayout *build_row_size(ArenaMalloc *amalloc,
+                                           const KeyOperation *key_op) {
+  RowSizeLayout *layout =
+    (RowSizeLayout *)amalloc->alloc_bytes(sizeof(RowSizeLayout), 8);
+  RowSizeColumn *columns = (RowSizeColumn *)amalloc->alloc_bytes(
+    std::max<Uint32>(1, key_op->m_num_read_columns) * sizeof(RowSizeColumn),
+    8);
+  if (unlikely(layout == nullptr || columns == nullptr)) return nullptr;
+  Uint64 fixed = 0;
+  Uint64 declared = 0;
+  Uint32 n = 0;
   for (Uint32 c = 0; c < key_op->m_num_read_columns; c++) {
     const NdbDictionary::Column *col = key_op->m_readColumns[c];
     if (unlikely(col == nullptr)) continue;
-    bytes += rdrs_read_window::kColumnHeaderBytes;
+    fixed += rdrs_read_window::kColumnHeaderBytes;
+    declared += rdrs_read_window::kColumnHeaderBytes;
     const NdbDictionary::Column::Type type = col->getType();
     if (unlikely(type == NdbDictionary::Column::Blob ||
                  type == NdbDictionary::Column::Text)) {
-      bytes += (Uint32)std::max(0, col->getInlineSize()) +
-               (Uint32)std::max(0, col->getPartSize());
+      const Uint32 blob = (Uint32)std::max(0, col->getInlineSize()) +
+                          (Uint32)std::max(0, col->getPartSize());
+      fixed += blob;
+      declared += blob;
       continue;
     }
     const Uint32 max_bytes = (Uint32)std::max(0, col->getSizeInBytes());
-    if (row == nullptr) {
-      bytes += max_bytes;
-      continue;
-    }
+    declared += max_bytes;
     const Uint32 attrId = (Uint32)col->getColumnNo();
+    RowSizeColumn rc{};
+    rc.max_bytes = max_bytes;
+    Uint32 null_byte = 0;
+    Uint32 null_bit = 0;
     if (col->getNullable() &&
-        NdbDictionary::isNull(key_op->m_ndb_record, (const char*)row,
-                              attrId)) {
-      continue;
+        NdbDictionary::getNullBitOffset(key_op->m_ndb_record, attrId,
+                                        null_byte, null_bit)) {
+      rc.null_byte = null_byte;
+      rc.null_mask = (Uint8)(1u << null_bit);
     }
     Uint32 offset = 0;
-    if (unlikely(!NdbDictionary::getOffset(key_op->m_ndb_record, attrId,
-                                           offset))) {
-      bytes += max_bytes;
+    if (likely(NdbDictionary::getOffset(key_op->m_ndb_record, attrId,
+                                        offset))) {
+      rc.offset = offset;
+      switch (col->getArrayType()) {
+      case NdbDictionary::Column::ArrayTypeShortVar: rc.len_bytes = 1; break;
+      case NdbDictionary::Column::ArrayTypeMediumVar: rc.len_bytes = 2; break;
+      default: break;
+      }
+    }
+    if (rc.null_mask == 0 && rc.len_bytes == 0) {
+      fixed += max_bytes;  // always its declared size
       continue;
     }
-    switch (col->getArrayType()) {
-    case NdbDictionary::Column::ArrayTypeShortVar:
-      bytes += 1 + row[offset];
+    columns[n++] = rc;
+  }
+  layout->fixed_bytes = (Uint32)std::min<Uint64>(fixed, 0xFFFFFFFF);
+  layout->declared_bytes = (Uint32)std::min<Uint64>(declared, 0xFFFFFFFF);
+  layout->num_columns = n;
+  layout->columns = columns;
+  return layout;
+}
+
+/* Whether two reads return the same columns of the same table. */
+static bool same_read_columns(const KeyOperation *a, const KeyOperation *b) {
+  if (a->m_ndb_record != b->m_ndb_record ||
+      a->m_num_read_columns != b->m_num_read_columns) {
+    return false;
+  }
+  for (Uint32 c = 0; c < a->m_num_read_columns; c++) {
+    if (a->m_readColumns[c] != b->m_readColumns[c]) return false;
+  }
+  return true;
+}
+
+Uint32 BatchKeyOperations::declared_bytes(const KeyOperation *key_op) {
+  return key_op->m_row_size == nullptr ? 0
+                                       : key_op->m_row_size->declared_bytes;
+}
+
+Uint32 BatchKeyOperations::actual_bytes(const KeyOperation *key_op) {
+  const RowSizeLayout *layout = key_op->m_row_size;
+  if (unlikely(layout == nullptr)) return 0;
+  const Uint8 *row = key_op->m_row;
+  Uint64 bytes = layout->fixed_bytes;
+  for (Uint32 c = 0; c < layout->num_columns; c++) {
+    const RowSizeColumn &rc = layout->columns[c];
+    if (rc.null_mask != 0 && (row[rc.null_byte] & rc.null_mask) != 0) {
+      continue;
+    }
+    switch (rc.len_bytes) {
+    case 1:
+      bytes += 1 + row[rc.offset];
       break;
-    case NdbDictionary::Column::ArrayTypeMediumVar:
-      bytes += 2 + row[offset] + 256 * (Uint32)row[offset + 1];
+    case 2:
+      bytes += 2 + row[rc.offset] + 256 * (Uint32)row[rc.offset + 1];
       break;
     default:
-      bytes += max_bytes;
+      bytes += rc.max_bytes;
       break;
     }
   }
   return (Uint32)std::min<Uint64>(bytes, 0xFFFFFFFF);
-}
-
-Uint32 BatchKeyOperations::declared_bytes(const KeyOperation *key_op) {
-  return read_bytes(key_op, nullptr);
-}
-
-Uint32 BatchKeyOperations::actual_bytes(const KeyOperation *key_op) {
-  return read_bytes(key_op, key_op->m_row);
 }
 
 void BatchKeyOperations::read_completed(KeyOperation *key_op) {
