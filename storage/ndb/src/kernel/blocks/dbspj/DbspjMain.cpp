@@ -14274,6 +14274,26 @@ Uint32 Dbspj::scanFrag_parallelism(Ptr<Request> requestPtr,
   }
   if (!data.m_recsPrKeyStat.isValid()) {
     jam();
+    if (treeNodePtr.p->m_bits & TreeNode::T_PRUNE_INTERVAL) {
+      /**
+       * RonDB: a scan pruned to the fragments of a partition hash fanout
+       * interval (T_PRUNE_INTERVAL) starts, without statistics, at least
+       * one whole interval. The rows of one base key are spread over the
+       * 'fanout' fragments of its interval so that they can be read in
+       * parallel. Starting fewer, as m_rootFragCnt gives when the root is
+       * a lookup or is pruned to one fragment, reads them one round after
+       * the other: two rounds of half the rows for a fanout of 2, which is
+       * slower than one fragment holding all of them. The statistics,
+       * valid after the first fragment completes, decide the later rounds
+       * as for any scan.
+       */
+      jam();
+      TableRecordPtr tablePtr;
+      tablePtr.i = treeNodePtr.p->m_tableOrIndexId;
+      ptrCheckGuard(tablePtr, c_tabrecFilesize, m_tableRecord);
+      const Uint32 fanout = tablePtr.p->m_partition_hash_fanout;
+      return MIN(MAX(minParallelism, fanout), maxParallelism);
+    }
     return minParallelism;
   }
 
