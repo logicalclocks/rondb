@@ -119,8 +119,18 @@ class EntryDecoder : public RS_BatchProgress {
 
   void ready(Uint32 done) override {
     if (m_failed) return;
-    RS_Status status = process_responses(m_amalloc, m_respChain, m_reqViews,
-                                         m_processed, done, m_responses);
+    /* This runs inside pk_batch_read: an exception (out of memory) must
+     * not unwind through it, or the NDB object and its transactions are
+     * never given back. finish() rethrows it. */
+    RS_Status status;
+    try {
+      status = process_responses(m_amalloc, m_respChain, m_reqViews,
+                                 m_processed, done, m_responses);
+    } catch (...) {
+      if (m_exception == nullptr) m_exception = std::current_exception();
+      m_failed = true;
+      return;
+    }
     if (unlikely(status.err_file_name[0] != '\0')) {
       m_failed = true;
       m_error = status;
@@ -136,8 +146,7 @@ class EntryDecoder : public RS_BatchProgress {
       decode(first + b, first + e);
       m_decoded.fetch_add(e - b, std::memory_order_relaxed);
     };
-    /* This runs inside pk_batch_read: an exception (out of memory) must
-     * not unwind through it. finish() rethrows it, after pk_batch_read
+    /* As above: finish() rethrows an exception, after pk_batch_read
      * returned, where decoding used to throw. The task's slot is allocated
      * before the task is submitted: a submitted task that is not in
      * m_tasks would run on after this decoder is gone. Every task shares
