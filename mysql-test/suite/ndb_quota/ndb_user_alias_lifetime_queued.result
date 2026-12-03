@@ -8,6 +8,9 @@ GRANT ALL PRIVILEGES ON lifeq.* TO 'quinn'@'%';
 BEGIN;
 SELECT a, c FROM lifeq.t WHERE a IN (1,2,3,4);
 # The alias is dropped while the reads are queued.
+USER ALIAS GET command failed: Error:
+*   709: Error
+*        No such user alias exists
 # The queued reads are re-sent and the batch returns its rows.
 a	c
 1	1
@@ -15,10 +18,6 @@ a	c
 3	3
 4	4
 COMMIT;
-# The drop has completed.
-USER ALIAS GET command failed: Error:
-*   709: Error
-*        No such user alias exists
 # Cleanup
 DROP USER 'quinn'@'%';
 DROP DATABASE lifeq;

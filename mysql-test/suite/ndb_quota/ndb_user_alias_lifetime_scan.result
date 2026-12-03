@@ -10,7 +10,12 @@ BEGIN;
 SELECT c FROM lifetime.t WHERE a = 1;
 c
 1
-# The alias is dropped while the transaction is open.
+# The alias is dropped while the transaction is open, and a new USER
+# takes its id.
+USER ALIAS GET command failed: Error:
+*   709: Error
+*        No such user alias exists
+lena_filler takes the alias lena's id
 # The open transaction reads again and commits.
 SELECT a FROM lifetime.t WHERE c > 0 ORDER BY a;
 a
@@ -18,10 +23,6 @@ a
 2
 3
 COMMIT;
-# The drop has completed.
-USER ALIAS GET command failed: Error:
-*   709: Error
-*        No such user alias exists
 # Cleanup
 DROP USER 'lena'@'%';
 DROP DATABASE lifetime;
