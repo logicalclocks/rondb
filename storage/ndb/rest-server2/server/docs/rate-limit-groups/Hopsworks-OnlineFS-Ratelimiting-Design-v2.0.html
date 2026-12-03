@@ -261,9 +261,9 @@ and authorized exactly as today (&#9318;). RDRS, the MySQL server and ClusterJ
 applications tag the transaction with the caller&rsquo;s account name, once per
 transaction (&#9319;); the same account is the same string on every entry point, and from
 phase 2 an OnlineFS ingestion write carries the account of the user who produced it
-(13.4). Dbtc resolves the tagged name at admission, and when
-the name is an alias, swaps it for the group&rsquo;s <code>USER</code>, one pointer
-dereference (&#9320;). Dblqh charges the work to that budget per row operation
+(13.4). Dbtc resolves the tagged name when the transaction starts, and when
+the name is an alias, the transaction runs on the group&rsquo;s <code>USER</code>
+(&#9320;). Dblqh charges the work to that budget per row operation
 (&#9321;); sustained excess queues and then rejects, 429 on REST and error 1297 on SQL
 (&#9322;). A name with no alias runs unmetered, which is today&rsquo;s behavior, so the
 feature is inert until groups are installed.</p>
@@ -743,8 +743,8 @@ name, not of the statement.</p>
 <p>Every entry point tags the transaction with the same kind of string, a project-scoped
 account name: REST and SQL tag the caller&rsquo;s project-user account, and a ClusterJ
 application tags the name it sets, which for OnlineFS ingestion (phase 2) is the
-producing user&rsquo;s project-user account. The data nodes resolve that name to a dictionary object at
-every admission point. So the one place a &ldquo;this person&rsquo;s work charges that group&rdquo;
+producing user&rsquo;s project-user account. The data nodes resolve that name to a dictionary object
+when the transaction starts. So the one place a &ldquo;this person&rsquo;s work charges that group&rdquo;
 mapping covers REST, SQL and ClusterJ at once is the dictionary itself: an object under
 the person&rsquo;s account name whose only job is to point at the group&rsquo;s <code>USER</code>.
 That is the <strong>alias</strong>, specified in <a href="#kernel">section 13</a>.</p>
@@ -765,7 +765,7 @@ mysql&gt; SELECT * FROM marketing.marketing_clicks_1 WHERE click_id = 42;</code>
   </tbody>
 </table></div>
 <p>Step 5 is the only new work on the request path, and only for names that are aliases:
-one indirection at admission, no rule evaluation, no table comparison. The same walk for
+one indirection when the transaction starts, no rule evaluation, no table comparison. The same walk for
 other sessions:</p>
 <div class="tablewrap"><table>
   <thead><tr><th scope="col">Session</th><th scope="col">Tag</th><th scope="col">Alias target</th><th scope="col">Charged to</th></tr></thead>
@@ -1279,15 +1279,27 @@ transaction runs unmetered, which is today&rsquo;s unknown-name behavior.</p>
 </table></div>
 
 <h3>13.2 Dbtc</h3>
-<p>At each admission point (<code>TCKEYREQ</code> <code>DbtcMain.cpp:3726</code>,
-<code>SCAN_TABREQ</code> <code>:16290</code>, <code>TCINDXREQ</code> <code>:22518</code>),
-after the tagged id is resolved to a record: if the record is an alias, its target
-<code>USER</code> replaces it as the sticky record and in what Dbtc forwards to Dblqh and
-Dbspj. One pointer dereference; Dblqh and Dbspj are unchanged; plain <code>USER</code>s
-pay nothing new. There is no per-table state in Dbtc for this feature, no attach or
-detach on DDL, and no precedence: whatever two-group arithmetic exists (a named-cluster
-group overriding an every-cluster group, 7.4) was already resolved by the installer
-before the alias was written.</p>
+<p>A transaction runs on one <code>USER</code>. The request that starts it resolves the
+tagged id (<code>Dbtc::resolve_user</code>): a <code>USER</code> stands for itself, an
+alias for its target, and the transaction keeps that <code>USER</code>&rsquo;s id and
+version, never the alias (<code>set_trans_user</code>). Every request of the transaction
+is charged to that <code>USER</code>, which is the sticky record and what Dbtc forwards
+to Dblqh and Dbspj (<code>TCKEYREQ</code> <code>DbtcMain.cpp:3766</code>,
+<code>SCAN_TABREQ</code> <code>:16338</code>, <code>TCINDXREQ</code> <code>:22573</code>),
+a request re-sent from the rate queue included. A later request&rsquo;s tagged id is
+checked: no id, an id that resolves to the same <code>USER</code> (also through another
+alias) and an id that no longer resolves are accepted; an id that resolves to another
+<code>USER</code> aborts the transaction with 2207, as before. Dropping an alias while a
+transaction tagged with it runs therefore changes nothing for the transaction. A
+<code>USER</code> dropped between two statements of a transaction (its completed
+committed reads release the reference that holds a drop back) is charged as an id that
+does not resolve: the table&rsquo;s database record, as an unknown name runs, also when
+its id has been reused. No id that fails to resolve stops a debug data node, a stale id
+from an API&rsquo;s cache included. Dblqh and Dbspj are unchanged; a request that names a
+user costs one more hash lookup, for the check. There is no per-table state in Dbtc for
+this feature, no attach or detach on DDL, and no precedence: whatever two-group
+arithmetic exists (a named-cluster group overriding an every-cluster group, 7.4) was
+already resolved by the installer before the alias was written.</p>
 <p>One adjacent gap: query threads hold no user records in 26.02, because
 <code>CREATE_DB_REQ</code> is routed only to the LDM workers
 (<code>DblqhProxy.cpp:2080</code>), so user-tagged reads executed by query threads

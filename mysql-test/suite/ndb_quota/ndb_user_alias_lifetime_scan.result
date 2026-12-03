@@ -1,0 +1,27 @@
+CREATE DATABASE lifetime;
+CREATE TABLE lifetime.t (a INT PRIMARY KEY, b INT NOT NULL, c INT NOT NULL,
+UNIQUE KEY ub (b))
+ENGINE ndb;
+INSERT INTO lifetime.t VALUES (1,1,1),(2,2,2),(3,3,3);
+CREATE USER 'lena'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON lifetime.* TO 'lena'@'%';
+# A transaction tagged with the alias lena reads by primary key.
+BEGIN;
+SELECT c FROM lifetime.t WHERE a = 1;
+c
+1
+# The alias is dropped while the transaction is open.
+# The open transaction reads again and commits.
+SELECT a FROM lifetime.t WHERE c > 0 ORDER BY a;
+a
+1
+2
+3
+COMMIT;
+# The drop has completed.
+USER ALIAS GET command failed: Error:
+*   709: Error
+*        No such user alias exists
+# Cleanup
+DROP USER 'lena'@'%';
+DROP DATABASE lifetime;

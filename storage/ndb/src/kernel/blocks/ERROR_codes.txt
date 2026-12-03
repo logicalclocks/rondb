@@ -204,7 +204,7 @@ Next DBLQH 5174 (5155-5172 are used in 26.10)
 Next DBDICT 6231
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
+Next DBTC 8320 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -783,6 +783,16 @@ DBTC query thread routing (RonDB)
 8322: Limit the operations in flight of a transaction to 4 instead of
       MaxParallelOperationsPerTransaction (stays set until cleared). The
       PARALLEL_OP_WAITS counter of ndbinfo.counters counts the waits.
+
+DBTC rate queue (RonDB)
+-----------------------
+8319: Put every TCKEYREQ of a started transaction that has a rate limit
+      database record into the rate queue, as under m_is_queueing_all,
+      and keep each one the queue handler re-sends in flight for 10 s.
+      The first read of a batch then completes and releases the
+      transaction's database reference while the rest wait
+      (ndb_quota.ndb_user_alias_lifetime_queued). Stays set until
+      cleared with error 0.
 
 
 TRPMAN
