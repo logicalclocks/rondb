@@ -1,0 +1,1180 @@
+set @save_optimizer_switch = @@session.optimizer_switch;
+SET optimizer_switch = 'engine_condition_pushdown=on';
+CREATE TABLE t_ai (
+id INT NOT NULL PRIMARY KEY,
+v VARCHAR(60),
+c CHAR(60),
+lv VARCHAR(300),
+vb VARBINARY(60)
+) ENGINE=NDB CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE TABLE t_bin (
+id INT NOT NULL PRIMARY KEY,
+v VARCHAR(60),
+c CHAR(60),
+lv VARCHAR(300)
+) ENGINE=NDB CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE TABLE t_latin1 (
+id INT NOT NULL PRIMARY KEY,
+v VARCHAR(60),
+c CHAR(60),
+lv VARCHAR(300)
+) ENGINE=NDB CHARACTER SET latin1 COLLATE latin1_swedish_ci;
+INSERT INTO t_ai (id, v) VALUES
+(1, 'special requests'),
+(2, 'Special Requests'),
+(3, 'SPECIAL REQUESTS'),
+(4, 'furiously special foxes; requests sleep blithely'),
+(5, 'requests special'),
+(6, 'specialrequests'),
+(7, 'special requests   '),
+(8, ''),
+(9, NULL),
+(10, 'special'),
+(11, 'requests'),
+(12, 'quickly. special, final requests!'),
+(13, 'speci al requests'),
+(14, 'xx special yy requests zz'),
+(15, 'Spécial requests'),
+(16, 'special réquests'),
+(17, 'naïve special requests'),
+(18, 'special%requests'),
+(19, 'special_requests'),
+(20, 'special\\requests'),
+(21, 'S P E C I A L'),
+(22, 'special\trequests'),
+(23, CONCAT('special', CHAR(1 USING utf8mb4), 'requests')),
+(24, CONCAT('special', CHAR(1 USING utf8mb4), ' requests')),
+(25, ' special requests'),
+(26, 'Straße special requests'),
+(27, 's'),
+(28, '%'),
+(29, 'zz top'),
+(30, 'ZZ Top');
+UPDATE t_ai SET c = v, lv = v, vb = v;
+INSERT INTO t_bin SELECT id, v, c, lv FROM t_ai;
+INSERT INTO t_latin1 SELECT id, v, c, lv FROM t_ai;
+CREATE TABLE like_cols (
+n INT NOT NULL PRIMARY KEY,
+tab VARCHAR(16) NOT NULL,
+col VARCHAR(8) NOT NULL
+) ENGINE=NDB;
+INSERT INTO like_cols VALUES
+(1, 't_ai', 'v'), (2, 't_ai', 'c'), (3, 't_ai', 'lv'), (4, 't_ai', 'vb'),
+(5, 't_bin', 'v'), (6, 't_bin', 'c'), (7, 't_bin', 'lv'),
+(8, 't_latin1', 'v'), (9, 't_latin1', 'c'), (10, 't_latin1', 'lv');
+# The LIKE conditions are pushed to the data nodes
+EXPLAIN SELECT id FROM t_ai WHERE v LIKE '%special%requests%';
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t_ai	#	ALL	NULL	NULL	NULL	NULL	#	#	Using pushed condition (`test`.`t_ai`.`v` like '%special%requests%')
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t_ai`.`id` AS `id` from `test`.`t_ai` where (`test`.`t_ai`.`v` like '%special%requests%')
+EXPLAIN SELECT id FROM t_ai WHERE c NOT LIKE '%special%requests%';
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t_ai	#	ALL	NULL	NULL	NULL	NULL	#	#	Using pushed condition (not((`test`.`t_ai`.`c` like '%special%requests%')))
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t_ai`.`id` AS `id` from `test`.`t_ai` where (not((`test`.`t_ai`.`c` like '%special%requests%')))
+EXPLAIN SELECT id FROM t_ai WHERE lv NOT LIKE '%special%requests%';
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t_ai	#	ALL	NULL	NULL	NULL	NULL	#	#	Using pushed condition (not((`test`.`t_ai`.`lv` like '%special%requests%')))
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t_ai`.`id` AS `id` from `test`.`t_ai` where (not((`test`.`t_ai`.`lv` like '%special%requests%')))
+EXPLAIN SELECT id FROM t_bin WHERE lv LIKE 'special%';
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t_bin	#	ALL	NULL	NULL	NULL	NULL	#	#	Using pushed condition (`test`.`t_bin`.`lv` like 'special%')
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t_bin`.`id` AS `id` from `test`.`t_bin` where (`test`.`t_bin`.`lv` like 'special%')
+EXPLAIN SELECT id FROM t_latin1 WHERE lv NOT LIKE 'zz%';
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t_latin1	#	ALL	NULL	NULL	NULL	NULL	#	#	Using pushed condition (not((`test`.`t_latin1`.`lv` like 'zz%')))
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t_latin1`.`id` AS `id` from `test`.`t_latin1` where (not((`test`.`t_latin1`.`lv` like 'zz%')))
+# Patterns the fast path takes
+SELECT 't_ai.v' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%special%requests%	1	1,4,6,7,12,14,17,18,19,20,22,23,24,25,26	2,3,5,8,10,11,13,15,16,21,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%special%requests%	1	1,4,6,7,12,14,17,18,19,20,22,23,24,25,26	2,3,5,8,10,11,13,15,16,21,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%special%requests%	1	1,4,6,7,12,14,17,18,19,20,22,23,24,25,26	2,3,5,8,10,11,13,15,16,21,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%special%requests%	1	1,4,6,7,12,14,17,18,19,20,22,23,24,25,26	2,3,5,8,10,11,13,15,16,21,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%special%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%special%requests%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.v' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_ai.c' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_ai.lv' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_ai.vb' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	zz%	1	29	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,30	1
+SELECT 't_bin.v' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	zz%	1	29	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,30	1
+SELECT 't_bin.c' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	zz%	1	29	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,30	1
+SELECT 't_bin.lv' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	zz%	1	29	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,30	1
+SELECT 't_latin1.v' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_latin1.c' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_latin1.lv' AS col, 'zz%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	zz%	1	29,30	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28	1
+SELECT 't_ai.v' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	special%	1	1,6,7,10,16,18,19,20,22,23,24	2,3,4,5,8,11,12,13,14,15,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	special%	1	1,6,7,10,16,18,19,20,22,23,24	2,3,4,5,8,11,12,13,14,15,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	special%	1	1,6,7,10,16,18,19,20,22,23,24	2,3,4,5,8,11,12,13,14,15,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	special%	1	1,6,7,10,16,18,19,20,22,23,24	2,3,4,5,8,11,12,13,14,15,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, 'special%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	special%	1	1,2,3,6,7,10,15,16,18,19,20,22,23,24	4,5,8,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%requests	1	1,2,3,6,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,7,8,10,12,14,21,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%requests	1	1,2,3,6,7,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,8,10,12,14,21,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%requests	1	1,2,3,6,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,7,8,10,12,14,21,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%requests	1	1,6,11,13,15,17,18,19,20,22,23,24,25,26	2,3,4,5,7,8,10,12,14,16,21,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%requests	1	1,6,11,13,15,17,18,19,20,22,23,24,25,26	2,3,4,5,7,8,10,12,14,16,21,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%requests	1	1,6,7,11,13,15,17,18,19,20,22,23,24,25,26	2,3,4,5,8,10,12,14,16,21,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%requests	1	1,6,11,13,15,17,18,19,20,22,23,24,25,26	2,3,4,5,7,8,10,12,14,16,21,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%requests	1	1,2,3,6,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,7,8,10,12,14,21,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%requests	1	1,2,3,6,7,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,8,10,12,14,21,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%requests	1	1,2,3,6,11,13,15,16,17,18,19,20,22,23,24,25,26	4,5,7,8,10,12,14,21,27,28,29,30	1
+SELECT 't_ai.v' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	Special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	Special requests	1	1,2,3,7,15,16	4,5,6,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	Special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	Special requests	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	Special requests	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	Special requests	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	Special requests	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	Special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	Special requests	1	1,2,3,7,15,16	4,5,6,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, 'Special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	Special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	special requests	1	1,2,3,7,15,16	4,5,6,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	special requests	1	1	2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	special requests	1	1	2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	special requests	1	1,7	2,3,4,5,6,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	special requests	1	1	2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	special requests	1	1,2,3,7,15,16	4,5,6,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, 'special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	special requests	1	1,2,3,15,16	4,5,6,7,8,10,11,12,13,14,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%SPECIAL%REQUESTS%	1	3	1,2,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%SPECIAL%REQUESTS%	1	3	1,2,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%SPECIAL%REQUESTS%	1	3	1,2,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%SPECIAL%REQUESTS%	1	3	1,2,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%SPECIAL%REQUESTS%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%SPECIAL%REQUESTS%	1	1,2,3,4,6,7,12,14,15,16,17,18,19,20,22,23,24,25,26	5,8,10,11,13,21,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%special requests	1	1,2,3,15,16,17,25,26	4,5,6,7,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%special requests	1	1,2,3,7,15,16,17,25,26	4,5,6,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%special requests	1	1,2,3,15,16,17,25,26	4,5,6,7,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%special requests	1	1,17,25,26	2,3,4,5,6,7,8,10,11,12,13,14,15,16,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%special requests	1	1,17,25,26	2,3,4,5,6,7,8,10,11,12,13,14,15,16,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%special requests	1	1,7,17,25,26	2,3,4,5,6,8,10,11,12,13,14,15,16,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%special requests	1	1,17,25,26	2,3,4,5,6,7,8,10,11,12,13,14,15,16,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%special requests	1	1,2,3,15,16,17,25,26	4,5,6,7,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%special requests	1	1,2,3,7,15,16,17,25,26	4,5,6,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%special requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%special requests	1	1,2,3,15,16,17,25,26	4,5,6,7,8,10,11,12,13,14,18,19,20,21,22,23,24,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%requests %	1	4,5,14	1,2,3,6,7,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%requests %	1	4,5,14	1,2,3,6,7,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%requests %	1	4,5,14	1,2,3,6,7,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%requests %' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%requests %	1	4,5,7,14	1,2,3,6,8,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	special%requests	1	1,2,3,6,15,16,18,19,20,22,23,24	4,5,7,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	special%requests	1	1,2,3,6,7,15,16,18,19,20,22,23,24	4,5,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	special%requests	1	1,2,3,6,15,16,18,19,20,22,23,24	4,5,7,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	special%requests	1	1,6,18,19,20,22,23,24	2,3,4,5,7,8,10,11,12,13,14,15,16,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	special%requests	1	1,6,18,19,20,22,23,24	2,3,4,5,7,8,10,11,12,13,14,15,16,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	special%requests	1	1,6,7,18,19,20,22,23,24	2,3,4,5,8,10,11,12,13,14,15,16,17,21,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	special%requests	1	1,6,18,19,20,22,23,24	2,3,4,5,7,8,10,11,12,13,14,15,16,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	special%requests	1	1,2,3,6,15,16,18,19,20,22,23,24	4,5,7,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	special%requests	1	1,2,3,6,7,15,16,18,19,20,22,23,24	4,5,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, 'special%requests' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	special%requests	1	1,2,3,6,15,16,18,19,20,22,23,24	4,5,7,8,10,11,12,13,14,17,21,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_ai.c' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_ai.lv' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_ai.vb' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%s%	1	1,2,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25,26,27	3,8,21,28,29,30	1
+SELECT 't_bin.v' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%s%	1	1,2,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25,26,27	3,8,21,28,29,30	1
+SELECT 't_bin.c' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%s%	1	1,2,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25,26,27	3,8,21,28,29,30	1
+SELECT 't_bin.lv' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%s%	1	1,2,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,22,23,24,25,26,27	3,8,21,28,29,30	1
+SELECT 't_latin1.v' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_latin1.c' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%s%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%s%	1	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27	8,28,29,30	1
+SELECT 't_ai.v' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_ai.c' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_ai.lv' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_ai.vb' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_bin.v' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_bin.c' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_bin.lv' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_latin1.v' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_latin1.c' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_latin1.lv' AS col, 's' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	s	1	27	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,28,29,30	1
+SELECT 't_ai.v' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.c' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.lv' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.vb' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.v' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.c' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.lv' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.v' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.c' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.lv' AS col, '%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.v' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.c' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.lv' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.vb' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.v' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.c' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_bin.lv' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.v' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.c' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_latin1.lv' AS col, '%%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%%	1	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	NULL	1
+SELECT 't_ai.v' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv		1	8	1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+# Patterns the fast path leaves to wildcmp
+SELECT 't_ai.v' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%special_requests%	1	1,7,17,18,19,20,22,23,25,26	2,3,4,5,6,8,10,11,12,13,14,15,16,21,24,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%special_requests%	1	1,7,17,18,19,20,22,23,25,26	2,3,4,5,6,8,10,11,12,13,14,15,16,21,24,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%special_requests%	1	1,7,17,18,19,20,22,23,25,26	2,3,4,5,6,8,10,11,12,13,14,15,16,21,24,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%special_requests%	1	1,7,17,18,19,20,22,23,25,26	2,3,4,5,6,8,10,11,12,13,14,15,16,21,24,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%special_requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%special_requests%	1	1,2,3,7,15,16,17,18,19,20,22,23,25,26	4,5,6,8,10,11,12,13,14,21,24,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.v' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.c' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_latin1.lv' AS col, '%special\%requests%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%special\%requests%	1	18	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_ai.v' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.v	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+SELECT 't_ai.c' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.c	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+SELECT 't_ai.lv' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.lv	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+SELECT 't_ai.vb' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_ai.vb	%spécial%	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.v' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.v	%spécial%	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.c' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.c	%spécial%	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+SELECT 't_bin.lv' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_bin.lv	%spécial%	1	NULL	1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	1
+Warnings:
+Warning	1300	Invalid utf8mb3 character string: 'E96369'
+SELECT 't_latin1.v' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.v	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+Warnings:
+Warning	1300	Invalid utf8mb3 character string: 'E96369'
+SELECT 't_latin1.c' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.c	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+Warnings:
+Warning	1300	Invalid utf8mb3 character string: 'E96369'
+SELECT 't_latin1.lv' AS col, '%spécial%' AS pattern,
+LOCATE('pushed_condition', @like_plan) > 0 AS pushed,
+@on_like AS like_ids, @on_not AS not_like_ids,
+(@on_like <=> @off_like) AND (@on_not <=> @off_not) AS same;
+col	pattern	pushed	like_ids	not_like_ids	same
+t_latin1.lv	%spécial%	1	1,2,3,4,5,6,7,10,12,14,15,16,17,18,19,20,22,23,24,25,26	8,11,13,21,27,28,29,30	1
+DROP TABLE t_ai, t_bin, t_latin1, like_cols;
+set @@session.optimizer_switch = @save_optimizer_switch;
