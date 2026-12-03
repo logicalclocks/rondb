@@ -655,10 +655,10 @@ batch from `x-ronsql-phases`):
 | before (main query joins `supplier` and `nation`) | 7.48 ms | 6.97 ms | 297 |
 | after | 7.14 ms (7.2 ms in a first run) | 6.64 ms | 99 |
 
-Both return 99 rows. The rows of the new form have not been compared with
-MySQL's yet (`.bench_tpch verify q2 rewritten`): `s_acctbal`, a DECIMAL,
-is now a GROUP BY column of two CTEs and the first sort key of the main
-query.
+Both return 99 rows, and `.bench_tpch verify q2 rewritten` reports the
+rows of the new form as MySQL's, in the same order (2026-12-03).
+`s_acctbal`, a DECIMAL, is now a GROUP BY column of two CTEs and the first
+sort key of the main query, and it prints and sorts as before.
 
 Where the time of the form before went, the same day, each statement run
 with `.bench_ronsql @<file> 1 100`:
