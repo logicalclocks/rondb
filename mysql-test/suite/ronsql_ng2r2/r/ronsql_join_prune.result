@@ -1,0 +1,27 @@
+SELECT COUNT(*) AS data_nodes FROM ndbinfo.nodes;
+data_nodes
+4
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== Root by its primary key, child scan by the partition or base key ===
+cnt	total
+40	820
+jp-1: fragment scans: 2
+cnt	total
+40	820
+jp-2: fragment scans: 5
+cnt	total
+40	820
+jp-3: fragment scans: 9
+
+=== Root scan by the partition or base key, child lookups ===
+cnt	total
+16	136
+jp-4: fragment scans: 4
+cnt	total
+16	136
+jp-5: fragment scans: 1
+cnt	total
+16	136
+jp-6: fragment scans: 8

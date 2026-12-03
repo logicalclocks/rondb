@@ -1,9 +1,11 @@
 # RONDB-1124 exec fixes: status and outstanding work
 
-Date: 2026-11-27. Branch `RONDB-1124-exec-fixes` on `origin`
-(https://github.com/mronstro/rondb), pushed at `2ef4f179545`. PR #1231 was
-merged into 26.10-main on 2026-11-18; PR #1241 (logicalclocks/rondb, base
-26.10-main, open) holds the work after it. The open analysis bugs 8, 9, 11
+Date: 2026-11-30. Branch `RONDB-1124-ronsql-fixes` on `origin`
+(https://github.com/mronstro/rondb), pushed at `23fbf1853b1`; it has no PR
+yet. It starts at `9ccc3cd1c7c`, the merge of PR #1241 (logicalclocks/rondb,
+base 26.10-main, branch `RONDB-1124-exec-fixes`) on 2026-11-27; PR #1231
+was merged on 2026-11-18. Do not commit to `RONDB-1124-exec-fixes` any
+more. The open analysis bugs 8, 9, 11
 and 12 and three gaps of §4.2 were fixed on 2026-11-24, one commit each
 (§2, §3). On 2026-11-25 most of what those fixes left open was fixed too
 (§3, §4), the JOIN_AGG and CTE signals got signal scopes (§3.5), and a
@@ -12,7 +14,12 @@ the `ronsql_join` Test 3 abort in the NDB API is fixed (§3.7). On
 2026-11-26 and 2026-11-27 a review of the executor closed most of the
 remaining raw-API gaps of §3.4, §4.1, §4.2 and §4.3, the other two
 candidates of §3.7, a race in the eviction of a join aggregation group, and
-four test bugs (§3.8); §4.4 lists what is still open.
+four test bugs (§3.8). After the merge of #1241, the new branch got tests
+for the untested paths of those fixes, T1 of testSpjMalformed created
+through mysqld, and three fixes for failures in test runs (§3.8). From
+2026-11-27 to 2026-11-30 it got star aggregation Phase 1a, the fanout plan
+and its phase F0, and two DBSPJ fixes for failures that F0's tests found
+(§3.9); §4.4 lists what is still open.
 
 This file is the starting point for whoever continues the work. It records:
 - what the analysis in `dblqh_ronsql_analysis.md` found;
@@ -50,8 +57,8 @@ continues both lists. Their status is in `../ronsql_executor/README.md`.
   - DBLQH 5165. A DBLQH number can also be taken by an entry outside
     the RONDB-1124 block of `ERROR_codes.txt`: check with
     `git grep -w <n> storage/ndb/src/kernel` before taking one;
-  - DBTC 8135 / 8321 (RonDB);
-  - DBSPJ 17542.
+  - DBTC 8135 / 8322 (RonDB);
+  - DBSPJ 17544.
 
   Update the "Next" line in the same commit as the new insert.
 - **Never commit** `debug_build/`.
@@ -64,13 +71,16 @@ continues both lists. Their status is in `../ronsql_executor/README.md`.
     that sources the original and pins the JIT fallback delta; see
     `mysql-test/suite/ronsql_jit/t/ronsql_cte_minmax_string_redist.test`.
   - Raw-signal hardening tests go in
-    `storage/ndb/test/ndbapi/testSpjMalformed.cpp` (cases P1..P60, Q1..Q5,
+    `storage/ndb/test/ndbapi/testSpjMalformed.cpp` (cases P1..P61, Q1..Q5,
     S1..S2), each with an MTR wrapper in `mysql-test/suite/ndb_spj/t/`
     (`test_spj_malformed_pNN.test`, `test_tc_queue_flag_qN.test`,
-    `test_signal_scope_sN.test`). A table a case needs besides T1 is
-    created by its MTR wrapper through mysqld (`CREATE TABLE ...
-    ENGINE=NDB`, as `test_spj_malformed_p53` does) and looked up by the
-    program, never created through the NDB API.
+    `test_signal_scope_sN.test`). The program creates no table: T1 is
+    `test.t1`, which `suite/ndb_spj/include/spj_malformed_case.inc`
+    creates through mysqld before the control and drops after the case
+    (P46 / P49 scan its ordered index PRIMARY), and a table a case needs
+    besides T1 is created by its MTR wrapper the same way, as
+    `test_spj_malformed_p53` does. The program looks them up
+    (`lookupMysqlTable`).
   - A test that runs `ndb_mgm` writes its output to its own
     `$MYSQLTEST_VARDIR/tmp/<test>_mgm.log` and removes it, never to the
     shared `$NDB_TOOLS_OUTPUT` (`ndb_testrun.log`): check-testcase fails
@@ -136,7 +146,15 @@ New error codes and inserts added by these fixes:
 - `JIT_BRIDGE_EMBEDDED_NO_OUTPUT` (10, `917434677ee`): an embedded block
   with a path that ends without output 0 runs on the interpreter;
 - a missing interpreter parameter fails with 876
-  (`ZOUTSIDE_OF_PROGRAM_ERROR`, `75b7d80d4ba`), where it gave 99.
+  (`ZOUTSIDE_OF_PROGRAM_ERROR`, `75b7d80d4ba`), where it gave 99;
+- error insert DBTC 8323 (8321 until the merge of 26.10-main, which
+  took 8321 and 8322): hold the end of the next main join
+  aggregation until the API's close of it, end the scan then, and hold
+  DBTC's "Confirming scan close" answer until the API's next SCAN_TABREQ
+  or TCRELEASEREQ on that ApiConnectRecord (testJoinAggNdbApi Test 27);
+- DBUG keyword `ndb_query_close_nodefail_at_end` (NDB API,
+  `NdbQueryImpl::closeTcCursor`): a close wait that made every worker
+  final reports a node failure (testJoinAggNdbApi Test 28).
 
 Bug 14 adds `AggInterpreterBase::checkProgram`, which runs:
 - in `DblqhProxy::execJOIN_AGG_SETUP_REQ` for every leaf, before the
@@ -410,6 +428,91 @@ Also on the branch, outside this list: `aa73f997980` (NdbReceiver calloc
 argument order, GCC 14), `d72c9437333` (aarch64 JIT veneer for a far
 helper), `0a84882d297` (TRPMAN state for CLOSE_COMREQ before READ_CONFIG).
 
+After the merge of #1241, on `RONDB-1124-ronsql-fixes`. Tests for the
+untested paths of the fixes above (details in §4.4):
+- `a7ed6e15f1c`, `2d2348f99c0`: testSpjMalformed no longer creates T1
+  through the NDB API. `spj_malformed_case.inc` creates `test.t1` through
+  mysqld, the program looks it up on database `test`, and P46 / P49 scan
+  its ordered index PRIMARY.
+- `ec7d6569aa1`: P61, the single-table paths of `b306c658e03` and
+  `9d013e4d714`.
+- `87e22a67135`: testCteNdbApiFilter Tests 36-39, the CTE_LOOKUP and CTE
+  ORDER BY paths of `e226cead16a`.
+- `78a8c325332`: testCteProtocol CK-1, a raw CTE_LOOKUP_REQ key entry
+  past the key.
+- `25a0544e76b`: DBTC error insert 8321 (now 8323) and testJoinAggNdbApi Test 27
+  (`2ce87f392be`). `completeJoinAggMainScan` is split out of the main
+  scan's end so that the insert can hold it.
+- `3790251ea75`: DBUG keyword `ndb_query_close_nodefail_at_end` in
+  `NdbQueryImpl::closeTcCursor` and testJoinAggNdbApi Test 28 (case (c)
+  of `81e0f764713`).
+- `20aec88d105`: testJoinAggNdbApi printed stale "OK" lines for Tests
+  23-29 that ran no test.
+
+Found by test runs:
+- `0bbb9ca0b8b`, `3538c2c0598`: the raw-signal collectors of
+  testJoinAggSpj (Test 8 lost groups), testStarJoinAggSpj,
+  testOuterJoinAgg, bench_q12_dbtc and bench_q9_dbtc stopped at the
+  aggregate SCAN_TABCONF with EndOfData. That conf comes from DBTC, while
+  the rows are TRANSID_AI signals from the LDM threads, so a row can
+  arrive after it: usually a group that a non-owner LDM thread evicted
+  late in the scan (error insert 4041). They now collect until the rows
+  announced in the conf's op area (`d[6]`) are in, as the NDB API and
+  testCteDbtc do. bench_q9_dbtc also adds each batch's groups to its
+  total.
+- `5a833c08c77` (ndbcluster): `ndb_quota.ndb_basic` got warning 1013
+  "index stats (RPK) for key PRIMARY: unexpected error 4721". After an
+  initial cluster start, the binlog thread's `ndb_index_stat_restart()`
+  clears the allow flag, but a stats round that is already reopening the
+  stats tables then set it to true again, so the startup wait in
+  `ha_ndbcluster.cc` saw the setup as complete while the restart was
+  still pending. The restart now also sets an atomic restart flag. The
+  stats thread clears it when it starts over, keeps the allow flag false
+  while the flag is set, and `is_setup_complete()` waits for it.
+
+### 3.9 Features and fixes of 2026-11-27 to 2026-11-30
+
+Features (§4.4 has their open phases):
+- `7edfdbcb1f2`: star aggregation Phase 1a, TPC-H Q9
+  (`star_schema_chain_plan.md`).
+- `fc76d6f812c`, `a30d4c37cfe`: the fanout plan
+  (`storage/ndb/docs/partition_hash_fanout_join_plan.md`) and phase F0,
+  its findings (plan §8) and tests: `ndb.ndb_partition_hash_fanout_spj`,
+  `ronsql_cte_dd_fanout_join` ×5 and
+  `ronsql_cte.ronsql_cte_dd_pruned_left_null`.
+- `23fbf1853b1`: the first recordings of those tests and of
+  `ronsql_cte_dd_star_agg` ×5.
+
+Found by F0's tests:
+- `415e660f4b5` (DBSPJ, N1 of plan §8.3): `scanFrag_parent_row`
+  returned on a NULL in the key built from a prune pattern before the
+  code that sends the NULL-extended row of an outer-joined aggregate
+  leaf, so a LEFT JOIN aggregation whose leaf is a child scan pruned per
+  parent row lost every parent row with a NULL join key (COUNT(*) too
+  low). Both NULL branches now share `scanFrag_nullKeyParentRow()`.
+  Exists on ordinary tables, not only fanout ones. Found by
+  `ronsql_cte_dd_pruned_left_null` pl-2.
+- `57d5ae5a34f` (DBSPJ, DBTC, DBDIH, NDB API), replacing the refusal of
+  `a1f49d313a5`: the first scan of a CTE body scanned, in each worker,
+  the fragment with the worker's fragment id of the main query's table,
+  on its own node. A CTE body table with fewer fragments stopped every
+  data node (`ndbrequire` in `Dbdih::getFragstore`), one with more was
+  partly not scanned, one with other node groups was refused by DBLQH
+  (1231). Now each worker scans a share: fragment f goes to the worker
+  holding main-table fragment f % R (R from the new
+  `Dbdih::dihGetPartitionCountCanFail`); the scan is prepared through
+  DIH like a child scan and can be empty. The NDB API no longer prunes
+  a query with CTEs, DBTC refuses a pruned one (290), and
+  `scanFrag_dropPruneKey` drops the prune key of the main query's first
+  scan and of a CTE body's first scan (with several fragments per
+  worker the main scan's key info was released after the first). The
+  design is in `cte_architecture.html` §13.4. Found by
+  `ronsql_cte_ng{1r3,2r2,2r3,4r2}.ronsql_cte_dd_fanout_join` fj-9;
+  fj-11 to fj-13 were added with the fix.
+- `a5a05d8c496`: the vm unit tests (CountingPool-t, Rope-t and others)
+  link `SimulatedBlock` without DBDIH and need a stub of the new DBDIH
+  function in `vm/test_context.cpp`.
+
 ## 4. Gaps left by the fixes
 
 ### 4.1 RonSQL (the next session's area)
@@ -557,9 +660,11 @@ helper), `0a84882d297` (TRPMAN state for CLOSE_COMREQ before READ_CONFIG).
   key and slots do not fit one 32 KB query memory chunk with the
   permanent error 1873 (`ZAGG_GROUP_TOO_LARGE`) instead of the temporary
   1870.
-- **`evictOneGroup` (JoinAggInterpreter.cpp:1992) pops the group before it
-  checks the size.** If the size check refuses the group, it is already off
-  the chunk list. This is minor.
+- **`evictOneGroup` popped the group before it checked the size: fixed
+  on 2026-11-27.** A group too long for a result record (a key or values
+  over 65535 bytes, which only string MIN / MAX payloads can reach) left
+  its chunk's list although it stayed in the table. The query fails then
+  either way; the group now leaves the list only once it fits.
 - **Mixed versions.** An API from before `9346d8ecc48` that gets fragmented
   join-aggregation records from an upgraded data node uses the old receive
   path, which mixes interleaved fragments. There is no version gate (alpha
@@ -589,39 +694,117 @@ Optional, performance only:
   refused filter is retranslated and counted on every scan. Caching refusals
   would change every fallback pin in the `_jit` suites.
 
-### 4.4 Open after 2026-11-27
+### 4.4 Open after 2026-11-30
 
-- **Next phase: F-fanout and TPC-H Q9** (`cte_fix_plan.md`, "Deferred
-  feature work"). An aggregation that reads columns of sibling branches
-  that are not ancestors of its leaf is refused at prepare
-  (`linked_source_is_leaf_ancestor`). Chain INNER-join PK / unique-key
-  lookup siblings into a line when the query aggregates, as the planner
-  does for sibling CTE_LOOKUPs, then clear Q9's skip in
-  `ronsqltpch/handler_test.go`.
+- **Star and snowflake aggregation, TPC-H Q9:** planned in
+  `star_schema_chain_plan.md` (replaces F-fanout in `cte_fix_plan.md`).
+  Phase 1a is committed (2026-11-27) and `ronsql_cte_dd_star_agg` ×5 is
+  recorded (`23fbf1853b1`): for an aggregating join,
+  `QueryPlanner::chainForAggregation` chains the INNER PK / unique-key
+  lookups in FROM order so the last table has them as tree ancestors;
+  Q9's skip in `ronsqltpch/handler_test.go` is cleared. DBSPJ's
+  execution of stars does not change (plan §4.1). On hold by the
+  maintainer's decision (no further change to the handling of star
+  schemas for now): Phase 1b (probes for index scans off the
+  last table's path, guard G1) and Phases 2-5.
+- **Fanout tables in pushed joins** (RONDB-1074 Phase 5, extended to the
+  NDB API and RonSQL): `storage/ndb/docs/partition_hash_fanout_join_plan.md`,
+  approved 2026-11-28 with decisions D1-D4. F0 is committed
+  (`a30d4c37cfe`) and its N1 is fixed (`415e660f4b5`, §3.9). F1 (DBSPJ,
+  a constant base key covers the z fragments of the base hash) is
+  committed and tested (plan §9, `testSpjMalformed` P-62 for its
+  refusals). F2 (a prune pattern with the interval flag: each parent
+  row's range goes to the fragments of its interval) is committed and
+  tested (P-62d for its per-row path). F3 (the NDB API: a pushed root
+  scan on the base key is pruned to its interval, and child scans send
+  the prune pattern with the interval flag, gated at 26.10.1) is
+  committed and tested (`ndb.ndb_partition_hash_fanout_spj`), with
+  the DBSPJ fault matrix, a node failure and a rolling upgrade on
+  interval scans (plan §9). F4 (pushed join aggregation over intervals)
+  needed no code change and is tested
+  (`ndb.ndb_partition_hash_fanout_spj_agg`). F5 (RonSQL: an EXPLAIN
+  `Pruning:` line on scans of fanout tables, and D4, the base-key index
+  for child scans) is committed and tested (`body_fanout_join.inc`
+  fj-14 to fj-16 and the pins); next: F7, the benchmark.
+- **CTE body scans, left by `57d5ae5a34f`:** an online reorganization
+  of the main query's table that commits between DBTC's and DBSPJ's
+  reads of its partition count makes the shares overlap or leave gaps;
+  not handled. A constant partition-key bound on a CTE body's first
+  scan is applied on every fragment of the share, not used to prune
+  (as before the fix).
 - **Untested paths of the 2026-11-26 fixes:**
-  - the CTE_LOOKUP probe and CTE ORDER BY paths of `e226cead16a`, and
-    the single-table paths of `b306c658e03` (a GROUP BY column id past
-    the table) and `9d013e4d714` (a TEXT GROUP BY column):
-    testSpjMalformed cannot build a CTE and its table has no TEXT
-    column;
-  - `2ce87f392be` and the reused-connection case of `81e0f764713`
-    (timing that no test can force).
-- **NdbAggregator follows no CASE arms:** a program in which a string
-  reaches arithmetic on one path only passes the builder; the data node
-  refuses it (`checkAggSlotKinds`).
-- **Tables created through the NDB API in tests:** every testSpjMalformed
-  MTR wrapper has the program create `TEST_DB.T1` (`--stop-on-error T1`),
-  and P46 / P49 create an ordered index on it, through the NDB API,
-  against the rule in §1. Move them to the wrappers (mysqld) as P53 does.
+  - the CTE_LOOKUP probe and CTE ORDER BY paths of `e226cead16a` are
+    tested now (`87e22a67135`, `78a8c325332`): testCteNdbApiFilter
+    Tests 36-38 (a BINARY parent column
+    as a VARCHAR / LONGVARCHAR key whose length prefix runs past it:
+    DBLQH 1265 on one data node, DBSPJ 20002 on more; 1265 with LIMIT
+    and for a single-row CTE), Test 39 (a NaN DOUBLE / FLOAT GROUP BY
+    value in a CTE ORDER BY / LIMIT: 1869) and testCteProtocol CK-1 (a
+    raw CTE_LOOKUP_REQ key entry past the key: 1265). Still untested,
+    since only a raw SPJ request with a CTE reaches them: DBSPJ refusing
+    a key entry past the key, and a VARCHAR prefix past its value in the
+    ORDER BY top-N. Tests 36-38 rely on `lookupCte` not comparing the
+    key with the CTE's GROUP BY type;
+  - the single-table paths of `b306c658e03` (a GROUP BY or kOpLoadCol
+    column id past the table, a pseudo column) and `9d013e4d714` (a TEXT
+    or BLOB GROUP BY column) are tested now (`ec7d6569aa1`): P61
+    changes one column id
+    of a finished NdbAggregator program for `test.p61_agg` and expects
+    879 or 1869. The JIT arm of P61 (c) and (d) is not tested;
+  - `2ce87f392be` and the reused-connection case (c) of `81e0f764713`
+    are tested now (`25a0544e76b`, `3790251ea75`): testJoinAggNdbApi
+    Test 27
+    (`ndb_push_agg.testJoinAggNdbApiCrossedClose`, error insert 8323) and
+    Test 28 (`ndb_push_agg.testJoinAggNdbApiCloseNodeFail`, DBUG keyword
+    `ndb_query_close_nodefail_at_end`), both debug only. Case (c) is
+    reachable only through a buddy transaction from `Ndb::hupp()`: the
+    4008 aborts the query's own transaction. Test 28's wait for
+    outstanding batches is checked, not forced (up to 5 tries). The
+    force-release of (c) stays: `ndb.ndb_scan_protocol_timeout` passed
+    with it on 2026-11-27, every "Leaks" line 0 (its SPJ "due to load"
+    cases now release the scan connection after the close, and the next
+    scans seize a new one).
+- **NdbAggregator follows no CASE arms (won't fix, 2026-11-27):** a
+  program in which a string reaches arithmetic on one path only passes
+  the builder, and the data node refuses it when the scan runs
+  (`checkAggSlotKinds`: 1868, or JOIN_AGG_SETUP_REF 20002). No
+  NdbAggregator user (RonSQL, ha_ndbcluster's pushed aggregation) writes
+  such a program, and following the arms in the builder would need the
+  kernel's walk of the embedded programs' skips (`embeddedSkips`), either
+  shared with the NDB API or copied. The maintainer chose to leave it;
+  `NdbAggregator.hpp` documents the limit at `Add`.
+- **GROUP BY of a CTE output of undefined type (closed, 2026-11-27):**
+  `publishGBTypes` (`9d013e4d714`) refuses a GROUP BY type without a
+  compare function, but no RonSQL query has one. Every join-aggregation
+  state, main or CTE, gets its GROUP BY types from the setup metadata
+  before any row (DblqhProxy, `initGBTypesFromMetadata`), typed from the
+  program's GROUP BY columns: for a CTE output the virtual column, which
+  `build_cte_virtual_tables` always types (source type, COUNT, or a fixed
+  widening), and NdbAggregator refuses TEXT and BLOB. The CTE markers of
+  the rows do not type the GROUP BY then. Type 0 remains only for an NDB
+  API column set to `Undefined` on purpose (JOIN_AGG_SETUP_REF 20002),
+  and for a CTE state without setup metadata (raw requests): a node that
+  got its groups only by redistribution has no GROUP BY types, and
+  `buildCteLinkedBuffer` writes type 0 for its GROUP BY columns.
+- **Tables created through the NDB API in tests: fixed** (`a7ed6e15f1c`,
+  `2d2348f99c0`). testSpjMalformed
+  created `TEST_DB.T1`, and P46 / P49 an ordered index on it, through the
+  NDB API. `spj_malformed_case.inc` now creates `test.t1` through mysqld,
+  the program looks it up, and P46 / P49 scan its PRIMARY ordered index;
+  `suite/ndb_spj/my.cnf` no longer needs `ndb_metadata_check = false`.
 - **Watch items:**
-  - a RonSQL CTE output column of undefined type used as an outer
-    GROUP BY key could now get 1869 from `publishGBTypes`
-    (`9d013e4d714`); the `ronsql_cte` suites would show it;
-  - `ndb_scan_protocol_timeout`: the "Leaks" lines of its results decide
-    whether the force-release on a close after a receive timeout
-    (`81e0f764713` (c)) stays;
-  - `evictOneGroup` still pops the group before it checks the size
-    (§4.2).
+  - `ndb_quota.ndb_basic` and warning 4721 (`5a833c08c77`): the race
+    needs an initial cluster start just before the test, so a clean
+    `--repeat` run is weak evidence. If the warning comes back, check the
+    order of three lines in the mysqld log: the binlog thread's
+    "Signalling the index stat thread to restart", the stats thread's
+    "Initial restart detected", and the startup wait's
+    "[wait_setup_completed] Done!". With the fix, "Done!" comes after
+    "Initial restart detected";
+  - a block test that reads raw aggregate results must wait for the rows
+    announced in the EndOfData SCAN_TABCONF, not stop at the conf
+    (`0bbb9ca0b8b`, `3538c2c0598`); a new collector should copy
+    `collectResults` from testJoinAggSpj.
 
 ## 5. Rest of the analysis report (not started)
 

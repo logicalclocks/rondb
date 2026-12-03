@@ -638,32 +638,40 @@ func (s *Shell) executeInternal(line string) error {
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run load_tpch (needed to create tables).")
 		}
-		// Parse scale factor, thread count, and batch size
+		// Parse scale factor, thread count, and batch size; --fanout Z
+		// may stand anywhere (tpchLoadArgs)
+		loadArgs, fanout, err := tpchLoadArgs(parts[1:])
+		if err != nil {
+			return err
+		}
 		scaleFactor := 1.0 // default: 1 dataset (fractions allowed, e.g. 0.1)
 		numThreads := 4    // default: 4 threads
 		batchSize := 100   // default: 100 rows per batch
-		if len(parts) > 1 {
-			sf, err := strconv.ParseFloat(parts[1], 64)
+		if len(loadArgs) > 0 {
+			sf, err := strconv.ParseFloat(loadArgs[0], 64)
 			if err != nil || sf <= 0 || math.IsInf(sf, 0) || math.IsNaN(sf) {
-				return fmt.Errorf("invalid scale factor: %s (use a positive number, e.g., 0.1, 1, 10)", parts[1])
+				return fmt.Errorf("invalid scale factor: %s (use a positive number, e.g., 0.1, 1, 10)", loadArgs[0])
 			}
 			scaleFactor = sf
 		}
-		if len(parts) > 2 {
-			t, err := strconv.Atoi(parts[2])
+		if len(loadArgs) > 1 {
+			t, err := strconv.Atoi(loadArgs[1])
 			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid thread count: %s (use a positive integer)", parts[2])
+				return fmt.Errorf("invalid thread count: %s (use a positive integer)", loadArgs[1])
 			}
 			numThreads = t
 		}
-		if len(parts) > 3 {
-			b, err := strconv.Atoi(parts[3])
+		if len(loadArgs) > 2 {
+			b, err := strconv.Atoi(loadArgs[2])
 			if err != nil || b <= 0 {
-				return fmt.Errorf("invalid batch size: %s (use a positive integer)", parts[3])
+				return fmt.Errorf("invalid batch size: %s (use a positive integer)", loadArgs[2])
 			}
 			batchSize = b
 		}
-		return s.runLoadTPCH(scaleFactor, numThreads, batchSize)
+		if len(loadArgs) > 3 {
+			return fmt.Errorf("too many arguments: %s (.load_tpch [SF] [T] [B] [%s Z])", loadArgs[3], tpchFanoutFlag)
+		}
+		return s.runLoadTPCH(scaleFactor, numThreads, batchSize, fanout)
 	case "drop_tpch":
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run drop_tpch.")
@@ -843,6 +851,16 @@ func (s *Shell) executeInternal(line string) error {
 				return fmt.Errorf("invalid number of requests: %s", parts[3])
 			}
 			numOps = n
+		}
+		// .bench_ronsql @<file> [T] [N] [database]: the statement of a file,
+		// in the database of the registered queries unless one is named.
+		if strings.HasPrefix(queryName, ronsqlBenchFilePrefix) {
+			database := tpchDatabase
+			if len(parts) > 4 {
+				database = parts[4]
+			}
+			return s.runBenchRonSQLFile(strings.TrimPrefix(queryName, ronsqlBenchFilePrefix),
+				database, numThreads, numOps)
 		}
 		return s.runBenchRonSQL(queryName, numThreads, numOps)
 	case "bench_tpch":
@@ -4270,6 +4288,8 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
 
   TPC-H data loading:
     .load_tpch [SF] [T] [B]              Load TPC-H data (SF=scale factor, fractions ok e.g. 0.1; T=threads, B=batch size)
+    .load_tpch ... --fanout Z            lineitem and partsupp as fanout tables: the rows of an order (a part) in Z
+                                         partitions (PARTITION_HASH=1:1:Z); 1 (default) = partitioned by the key
     .drop_tpch                           Drop all TPC-H tables and database
 
   Feature-store test framework (RONDB-1121, Hopsworks-shaped tables):
@@ -4302,6 +4322,7 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     .bench_ronsql                        List available RonSQL benchmark queries
     .bench_ronsql <name> [T] [N]         Run named query T threads × N requests (default 1×10)
     .bench_ronsql all [T] [N]            Run all RonSQL benchmark queries sequentially
+    .bench_ronsql @<file> [T] [N] [db]   Run the statement of a file the same way (database tpch unless named)
     .bench_ronsql fs_hw [T] [N]          Run the Hopsworks serving-shape benchmarks (database fs_bench: .fs_load first);
                                          .bench_sql fs_hw runs them, and the MySQL production twins, on the MySQL server
     .bench_sql <name> [T] [N]            Run the same named queries via the MySQL server
@@ -4322,6 +4343,8 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     .bench_tpch all [qN ...] [T] [N] [engine]  Phase 1, then phase 2 (engine: both | ronsql | mysql; default both, 1x3)
     .bench_tpch official [qN ...] [T] [N]  The official formulations on the MySQL server
     .bench_tpch <qN> [qN ...] [T] [N] [engine]  Every form of the named queries
+    .bench_tpch skew [layout ...] [query ...] [T] [N] [engine]  A scan of one nation's customers in each layout:
+                                         key, fanout z2 z4 ..., pk (the gain of fanout tables)
     qN names the queries to run (q4, q4 q18 or q4,q18); every query when none is named
     --show prints the SQL of each statement that check, verify or a run executes
     --straight makes the MySQL server join in the order of the statement (SELECT STRAIGHT_JOIN),
@@ -4399,6 +4422,8 @@ Common parameters:
      .bench_ronsql fs_point 4 100    Feature-vector point query, 4 threads x 100
      .bench_ronsql tpch_q15          TPC-H Q15 CTE rewrite (default 1 x 10)
      .bench_ronsql all 1 10          Run every query sequentially
+     .bench_ronsql @q2_try.sql 1 100 The statement of a file, 1 thread x 100: a
+                                     rewrite to try, measured as a named query is
      .bench_sql list                 List all SQL (MySQL-executed) queries
      .bench_sql fs_point 4 100       Same fs_point query via the MySQL server
      .bench_sql cte_tpch_q15         Q15 CTE rewrite via MySQL (same SQL as
@@ -4483,6 +4508,31 @@ Common parameters:
      .bench_tpch all 1 3 ronsql      Both phases on RonSQL only
      .bench_tpch official 1 1        Official formulations on MySQL
      .bench_tpch q5 4 10             Every form of Q5, 4 threads x 10
+
+   Fanout tables (RONDB-1074, phase F7 of partition_hash_fanout_join_plan.md):
+   .load_tpch --fanout Z makes lineitem and partsupp fanout tables, the
+   rows of an order (a part) in Z partitions, instead of partitioning them
+   by l_orderkey (ps_partkey).  A join from orders into lineitem then
+   reads Z partitions per order.  The summary names the layout and gives
+   the fragment scans the pushed joins started per request (frags), so a
+   run on each layout compares them; .load_tpch drops and creates again
+   the two tables when their layout changes.
+     .load_tpch 0.2                  Partitioned by the key column (fanout 1)
+     .bench_tpch all 1 3
+     .load_tpch 0.2 --fanout 4       The same data, lineitem and partsupp with fanout 4
+     .bench_tpch indexes
+     .bench_tpch all 1 3
+   TPC-H has no query that gains from a fanout table: its keys have few
+   rows.  .bench_tpch skew makes one: the customers of one nation (6000
+   at SF 1, about 550 of them kept by its filter), in a copy of customer
+   keyed by (c_nationkey, c_custkey) that it creates again in each layout:
+   key (a nation in one fragment), z2, z4 ... (a fanout table, a nation
+   in that many fragments, read in parallel) and pk (a nation in every
+   fragment).  The summary gives each query in each layout, and its
+   latency against the key layout.
+     .bench_tpch skew                Every layout up to the partition count, 1 x 100
+     .bench_tpch skew key z4 8 200   The key layout and fanout 4, 8 threads x 200
+     .bench_tpch skew join_rows ronsql  One query, on RonSQL only
 
    RonSQL joins in the order the statement gives, so each form names its
    tables in the order that reads the fewest rows.  MySQL chooses its own
@@ -4581,6 +4631,7 @@ func isSQLCommand(lower string) bool {
 	sqlKeywords := []string{
 		"select", "insert", "update", "delete", "create", "drop", "alter",
 		"show", "describe", "explain", "use", "grant", "revoke", "truncate",
+		"with",
 	}
 	for _, kw := range sqlKeywords {
 		if strings.HasPrefix(lower, kw) {

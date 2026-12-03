@@ -105,7 +105,9 @@ enum ViolationType : Uint32 {
   VT_SPJ_KEY_PARAM_COUNT_OUT_OF_BOUNDS = 29, // A: key-param cnt exceeds MAX_ATTRIBUTES_IN_TABLE
                                              //    (parseDA key params, or scanFrag_build prune params)
   VT_SPJ_SCAN_FRAG_FLAG_INCONSISTENCY = 30, // B: parseScanFrag SF_PRUNE_PATTERN cnt==0 disagrees
-                                            //    with SF_PRUNE_PARAMS/SFP_PRUNE_PARAMS flags
+                                            //    with SF_PRUNE_PARAMS/SFP_PRUNE_PARAMS flags, or
+                                            //    SF_PRUNE_INTERVAL without SF_PRUNE_PATTERN or
+                                            //    on a table without partition hash fanout
 
   // ---- Signal scope (checkSignalSender; see SignalScopes.hpp) ----
   VT_SIGNAL_SCOPE_LOCAL = 31,      // A: Local-scope signal received from another node

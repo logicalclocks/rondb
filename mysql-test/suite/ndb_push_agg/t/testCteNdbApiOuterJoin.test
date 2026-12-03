@@ -1,7 +1,12 @@
 --source include/have_ndb.inc
 # Test 7 (RONDB-1120 LK-2) arms DBLQH error insert 5132 and relies on the
 # leak-check DUMPs 2361 / 2362 / 2363 / 2560 / 2650, which crash a node
-# on a leak.
+# on a leak.  Tests 8-10 (RONDB-1124) cover batched CTE lookups
+# (CTE_LOOKUP_BATCH_REQ); Test 10 arms DBSPJ error insert 17543, which
+# sends a batch at 2 keys.  Tests 11-13 cover a batched CTE lookup in
+# the middle of an aggregation chain, whose rows come back in the
+# batch's CTE_LOOKUP_CONF (cte_lookup_batch_intermediate_plan.md);
+# Test 13 arms 17543 again.
 --source include/have_debug.inc
 --source include/have_ndb_debug.inc
 

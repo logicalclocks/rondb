@@ -1,0 +1,26 @@
+CREATE TABLE p62_fixed (
+A INT UNSIGNED NOT NULL,
+B INT UNSIGNED NOT NULL,
+C INT UNSIGNED NOT NULL,
+N INT UNSIGNED NOT NULL,
+PRIMARY KEY (A, B, C),
+KEY n_idx (N)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=2:1:4"
+PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE p62_var (
+S VARCHAR(8) CHARACTER SET latin1 NOT NULL,
+B INT UNSIGNED NOT NULL,
+N INT UNSIGNED NOT NULL,
+PRIMARY KEY (S, B),
+KEY n_idx (N)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:4"
+PARTITION BY KEY () PARTITIONS 8;
+# Positive control: well-formed raw SPJ scan, expect SCAN_TABCONF
+Running command
+Result of command: 0
+Test program success!
+# P-62: child scans with SF_PRUNE_INTERVAL without a prune pattern, on a table without fanout, with a prune key that is not the base key
+Running command
+Result of command: 0
+Test program success!
+DROP TABLE p62_fixed, p62_var;

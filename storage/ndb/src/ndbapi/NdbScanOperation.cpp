@@ -929,9 +929,9 @@ int NdbIndexScanOperation::getDistKeyFromRange(const NdbRecord *key_record,
   }
 }
 
-static bool index_has_base_partition_prefix(const NdbRecord *key_record,
-                                            const NdbRecord *result_record,
-                                            Uint32 base_key_count) {
+bool index_has_base_partition_prefix(const NdbRecord *key_record,
+                                     const NdbRecord *result_record,
+                                     Uint32 base_key_count) {
   if (key_record->key_index_length < base_key_count ||
       result_record->key_index_length < base_key_count) {
     return false;
@@ -947,10 +947,10 @@ static bool index_has_base_partition_prefix(const NdbRecord *key_record,
   return true;
 }
 
-static int compute_base_hash_from_key_parts(const NdbTableImpl *impl,
-                                            const Ndb::Key_part_ptr *keyData,
-                                            Uint32 parts, void *buf,
-                                            Uint32 bufLen, Uint32 *baseHash) {
+int compute_base_hash_from_key_parts(const NdbTableImpl *impl,
+                                     const Ndb::Key_part_ptr *keyData,
+                                     Uint32 parts, void *buf, Uint32 bufLen,
+                                     Uint32 *baseHash) {
   const NdbColumnImpl *const *cols = impl->m_columns.getBase();
   const Uint32 colcnt = impl->m_columns.size();
   const NdbColumnImpl *partcols[NDB_MAX_NO_OF_ATTRIBUTES_IN_KEY];

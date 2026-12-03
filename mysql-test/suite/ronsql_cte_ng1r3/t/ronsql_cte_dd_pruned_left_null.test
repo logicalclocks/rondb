@@ -1,0 +1,144 @@
+# Probe N1 (storage/ndb/docs/partition_hash_fanout_join_plan.md §8.3):
+# a LEFT JOIN aggregation whose aggregating table is a child index scan
+# that DBSPJ prunes by a prune pattern, with NULL join keys in the parent.
+#
+# Dbspj::scanFrag_parent_row returns on a NULL in the prune key before
+# the NULL handling of the key, which sends the NULL-extended row of an
+# outer-joined aggregate leaf.  So each parent with a NULL key may be
+# missing from the aggregation (COUNT(*) too low).  Suspected, not seen
+# yet.  If a compare below fails, the bug is confirmed.
+#
+#   pl_par  parents 1..20, p_ref NULL for every fourth row, else p_id
+#   pl_chk  child, PK (c_key, c_seq) ordered, PARTITION BY KEY(c_key):
+#           the child scan on c_key = p.p_ref is pruned per parent row
+#   pl_chf  the same as a fanout table (PARTITION_HASH=1:1:4): not pruned
+#           today, so it should give the right result; once the fanout
+#           plan prunes it (F2), it takes the same path as pl_chk
+#
+# Expected for both: COUNT(*) = 15 * 3 + 5 = 50, COUNT(c.c_seq) = 45.
+
+--source include/have_ndb.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+--let $strict_diff=yes
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE pl_nums (
+  n INT NOT NULL,
+  PRIMARY KEY USING HASH (n)
+) ENGINE=NDB;
+CREATE TABLE pl_par (
+  p_id  INT NOT NULL,
+  p_ref INT NULL,
+  p_grp INT NOT NULL,
+  PRIMARY KEY USING HASH (p_id)
+) ENGINE=NDB;
+CREATE TABLE pl_chk (
+  c_key INT NOT NULL,
+  c_seq INT NOT NULL,
+  c_val INT NOT NULL,
+  PRIMARY KEY (c_key, c_seq)
+) ENGINE=NDB
+PARTITION BY KEY (c_key) PARTITIONS 8;
+CREATE TABLE pl_chf (
+  c_key INT NOT NULL,
+  c_seq INT NOT NULL,
+  c_val INT NOT NULL,
+  PRIMARY KEY (c_key, c_seq)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:4"
+PARTITION BY KEY () PARTITIONS 8;
+INSERT INTO pl_nums VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+INSERT INTO pl_par
+  SELECT a.n * 10 + b.n + 1,
+         IF(MOD(a.n * 10 + b.n + 1, 4) = 0, NULL, a.n * 10 + b.n + 1),
+         MOD(a.n * 10 + b.n + 1, 3)
+  FROM pl_nums a, pl_nums b WHERE a.n < 2;
+INSERT INTO pl_chk
+  SELECT p.p_id, s.n, p.p_id * 3 + s.n
+  FROM pl_par p, pl_nums s WHERE s.n < 3;
+INSERT INTO pl_chf SELECT * FROM pl_chk;
+--enable_warnings
+--enable_query_log
+
+DELIMITER |;
+
+--echo
+--echo === pl-1: fanout child, not pruned today ===
+let $QUERY=
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+       SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chf AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+       SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chf AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp|
+
+--echo
+--echo === pl-2 (probe N1): child pruned by a prune pattern, NULL keys ===
+let $QUERY=
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+       SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched,
+       SUM(c.c_val) AS total
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp|
+
+DELIMITER ;|
+
+--echo
+--echo === pl-3 (probe N1): the same through mysqld's pushed aggregation ===
+SET ndb_join_pushdown_aggregate = ON;
+SET ndb_join_pushdown_aggregate_outer_join = ON;
+--replace_column 4 # 7 # 8 # 9 # 10 # 11 #
+EXPLAIN SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+--sorted_result
+SELECT p.p_grp, COUNT(*) AS cnt, COUNT(c.c_seq) AS matched
+FROM pl_par AS p
+LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref
+GROUP BY p.p_grp;
+let $pushed_cnt = query_get_value(SELECT COUNT(*) AS cnt FROM pl_par AS p LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref, cnt, 1);
+let $pushed_matched = query_get_value(SELECT COUNT(c.c_seq) AS matched FROM pl_par AS p LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref, matched, 1);
+SET ndb_join_pushdown_aggregate = OFF;
+SET ndb_join_pushdown_aggregate_outer_join = OFF;
+let $plain_cnt = query_get_value(SELECT COUNT(*) AS cnt FROM pl_par AS p LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref, cnt, 1);
+let $plain_matched = query_get_value(SELECT COUNT(c.c_seq) AS matched FROM pl_par AS p LEFT JOIN pl_chk AS c ON c.c_key = p.p_ref, matched, 1);
+--echo without aggregation pushdown: COUNT(*) $plain_cnt, COUNT(c.c_seq) $plain_matched
+if ($pushed_cnt != $plain_cnt)
+{
+  --echo with aggregation pushdown: COUNT(*) $pushed_cnt
+  --die N1: the pushed aggregation lost the NULL-extended rows of parents with a NULL key
+}
+if ($pushed_matched != $plain_matched)
+{
+  --echo with aggregation pushdown: COUNT(c.c_seq) $pushed_matched
+  --die The pushed aggregation counted a different number of matches
+}
+--echo with aggregation pushdown: the same counts
+
+--disable_query_log
+--disable_warnings
+DROP TABLE pl_chf;
+DROP TABLE pl_chk;
+DROP TABLE pl_par;
+DROP TABLE pl_nums;
+--enable_warnings
+--enable_query_log

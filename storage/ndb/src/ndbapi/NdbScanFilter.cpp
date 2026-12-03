@@ -998,9 +998,26 @@ int NdbScanFilter::cmp(BinaryCondition cond, int ColId, const void *val,
     case COND_NE:
       return m_impl.cond_col_const(Interpreter::NE, ColId, val, len);
     case COND_LIKE:
-      return m_impl.cond_col_const(Interpreter::LIKE, ColId, val, len);
-    case COND_NOT_LIKE:
-      return m_impl.cond_col_const(Interpreter::NOT_LIKE, ColId, val, len);
+    case COND_NOT_LIKE: {
+      /**
+       * An empty pattern.  The data nodes take a constant of length 0 as
+       * NULL, so 'col LIKE ""' ran as 'col LIKE NULL': neither LIKE nor
+       * NOT LIKE matched any row (RONDB-1124).  The empty pattern
+       * matches exactly the empty value (a CHAR value without its
+       * trailing spaces, as likeChar compares it), that is the values
+       * that do not match "_%", one character or more.  A NULL column
+       * matches neither LIKE "" nor NOT LIKE "", as in SQL.
+       */
+      if (len == 0) {
+        static const char nonEmpty[] = {'_', '%'};
+        return m_impl.cond_col_const(
+            (cond == COND_LIKE) ? Interpreter::NOT_LIKE : Interpreter::LIKE,
+            ColId, nonEmpty, sizeof(nonEmpty));
+      }
+      return m_impl.cond_col_const(
+          (cond == COND_LIKE) ? Interpreter::LIKE : Interpreter::NOT_LIKE,
+          ColId, val, len);
+    }
     case COND_AND_EQ_MASK:
       return m_impl.cond_col_const(Interpreter::AND_EQ_MASK, ColId, val, len);
     case COND_AND_NE_MASK:

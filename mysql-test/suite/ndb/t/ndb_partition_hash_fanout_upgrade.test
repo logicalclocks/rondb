@@ -7,10 +7,11 @@
 #
 # The cluster starts with all data nodes running ndbmtd_v2 (the old
 # binary). Requires an ndbmtd_v2 that predates partition hash fanout
-# support (before 25.10.15): old DICT silently ignores unknown table
-# properties, so creates must be refused while any old data node is
-# connected. Run with MTR_RONDB_V2=1 and an ndbmtd_v2 binary in the
-# bin directory.
+# support (before 25.10.15 or 26.02.6): old DICT silently ignores unknown
+# table properties, so creates must be refused while any old data node is
+# connected.  With a later ndbmtd_v2 the test is skipped
+# (ndb_partition_hash_fanout_spj_upgrade needs one with fanout tables).
+# Run with MTR_RONDB_V2=1 and an ndbmtd_v2 binary in the bin directory.
 #
 # Verifies:
 # - create with PARTITION_HASH rejected on an all-old cluster
@@ -29,6 +30,13 @@ connection mysqld2;
 --disable_query_log ONCE
 call mtr.add_suppression("cluster disconnect An incident event has been written");
 connection default;
+
+--let $old_version = `SELECT SUBSTRING_INDEX(node_version, '-', -1) FROM ndbinfo.processes WHERE node_type = 'NDB' ORDER BY node_id LIMIT 1`
+--let $old_has_fanout = `SELECT IF((maj = 25 AND (mnr > 10 OR (mnr = 10 AND bld >= 15))) OR (maj = 26 AND (mnr > 2 OR (mnr = 2 AND bld >= 6))) OR maj > 26, 1, 0) FROM (SELECT SUBSTRING_INDEX('$old_version', '.', 1) + 0 AS maj, SUBSTRING_INDEX(SUBSTRING_INDEX('$old_version', '.', 2), '.', -1) + 0 AS mnr, SUBSTRING_INDEX('$old_version', '.', -1) + 0 AS bld) AS v`
+if ($old_has_fanout)
+{
+  --skip Needs an ndbmtd_v2 without partition hash fanout (before 25.10.15 or 26.02.6), found $old_version
+}
 
 --echo -- All data nodes run the old version
 --echo -- Create with PARTITION_HASH is rejected

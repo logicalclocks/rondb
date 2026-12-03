@@ -1730,18 +1730,21 @@ static void test_load_const64_lowering(void) {
   mark_pass(name);
 }
 
-/* T47c: the reg-ops family stays REJECTED on the scan-filter path
- * (allow_reg_ops=0 there — NdbScanFilter never emits it and the
- * per-row fallback plumbing is aggregation-only today). */
+/* T47c: since RONDB-1124 the scan-filter path admits register ops
+ * (NdbScanFilter::cmp_typed emits them; DBTUP re-runs a row the JIT
+ * cannot finish on the interpreter). A compare of registers that no
+ * path loaded still rejects, as on the aggregation path: the JIT's
+ * registers would hold 0 where the interpreter fails the row. T78a
+ * covers the cmp_typed shape. */
 static void test_scan_filter_reg_ops_reject(void) {
   uint32_t filter_prog[2] = {
     enc_emb_branch_reg_reg(EMB_BRANCH_EQ_REG_REG, 0, 1, /*offset=*/1),
     enc_emb_op_word(EMB_EXIT_REFUSE, 0),
   };
-  assert_scan_filter_rejected("T47c scan_filter_reg_ops_reject",
+  assert_scan_filter_rejected("T47c scan_filter_reg_not_loaded_reject",
                               filter_prog, 2,
-                              JIT_BRIDGE_UNSUPPORTED_OP,
-                              /*want_word=*/UINT32_MAX,
+                              JIT_BRIDGE_REG_NOT_LOADED,
+                              /*want_word=*/1,
                               EMB_BRANCH_EQ_REG_REG);
 }
 
@@ -4657,19 +4660,34 @@ static void test_read_mem_bound_reject(void) {
                   JIT_BRIDGE_MALFORMED, 1, EMB_READ_INT64_MEM_TO_REG);
 }
 
-/* T75e: LOAD_DOUBLE_CONST is a reg op — rejected on the scan-filter
- * path like the rest of the register family. */
+/* T75e: LOAD_DOUBLE_CONST on the scan-filter path. Rejected with the
+ * rest of the register family until RONDB-1124 admitted register ops
+ * there; a constant load reads nothing, so it lowers as on the
+ * aggregation path (T75a): OP_LOAD_CONST_INT with the double's bit
+ * pattern into r9 (embedded r1), then the reject and the tail exit. */
 static void test_scan_filter_double_const_reject(void) {
+  const char *name = "T75e scan_filter_double_const_accept";
   uint32_t filter_prog[4] = {
     enc_emb_load_double_hdr(1),
     0x00000000u,
     0x40040000u,
     enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
   };
-  assert_scan_filter_rejected("T75e scan_filter_double_const_reject",
-                              filter_prog, 4,
-                              JIT_BRIDGE_UNSUPPORTED_OP,
-                              /*want_word=*/1, EMB_LOAD_DOUBLE_CONST);
+  Program p;
+  if (!assert_scan_filter_accepted(name, filter_prog, 4, &p,
+                                   /*expected_n_ops=*/3)) return;
+  if (!expect_op_field(name, &p, 0, "kind", p.ops[0].kind,
+                       OP_LOAD_CONST_INT)) return;
+  if (!expect_op_field(name, &p, 0, "a", p.ops[0].a, 9)) return;
+  if (p.ops[0].imm != (int64_t)0x4004000000000000LL) {
+    mark_fail(name, "imm=%llx, want 4004000000000000",
+              (unsigned long long)p.ops[0].imm);
+    return;
+  }
+  if (!expect_op_field(name, &p, 1, "kind", p.ops[1].kind,
+                       OP_FILTER_REJECT_EXIT)) return;
+  if (!expect_op_field(name, &p, 2, "kind", p.ops[2].kind, OP_EXIT)) return;
+  mark_pass(name);
 }
 
 
@@ -4781,16 +4799,86 @@ static void test_arith_f64_operand_reject(void) {
                   JIT_BRIDGE_TYPE_MISMATCH, 5, EMB_ADD_REG_REG);
 }
 
-/* T76e: rejected on the scan-filter path (reg ops). */
+/* T76e: on the scan-filter path, which admits register ops since
+ * RONDB-1124, arithmetic of registers that no path loaded rejects
+ * (REG_NOT_LOADED), as on the aggregation path. */
 static void test_scan_filter_arith_reject(void) {
   uint32_t filter_prog[2] = {
     enc_emb_arith(EMB_ADD_REG_REG, 3, 1, 2),
     enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
   };
-  assert_scan_filter_rejected("T76e scan_filter_arith_reject",
+  assert_scan_filter_rejected("T76e scan_filter_arith_not_loaded_reject",
                               filter_prog, 2,
-                              JIT_BRIDGE_UNSUPPORTED_OP,
+                              JIT_BRIDGE_REG_NOT_LOADED,
                               /*want_word=*/1, EMB_ADD_REG_REG);
+}
+
+/* T78a (RONDB-1124): the program NdbScanFilter::cmp_typed emits for
+ * `a < b` in an AND group, two numeric columns of different types
+ * (INT vs SMALLINT UNSIGNED): each column read into a register and
+ * guarded for NULL (the guard goes to the group's reject), then the
+ * negated compare to the reject.
+ *   0 READ_ATTR attr1 -> r6
+ *   1 BRANCH_REG_EQ_NULL r6, +5    (-> 6 EXIT_REFUSE)
+ *   2 READ_ATTR attr2 -> r7
+ *   3 BRANCH_REG_EQ_NULL r7, +3    (-> 6)
+ *   4 BRANCH_GE_REG_REG r6, r7, +2 (-> 6)
+ *   5 EXIT_OK
+ *   6 EXIT_REFUSE 626
+ * Each READ_ATTR + guard pair fuses into OP_LOAD_COL_NDB_NB, so a NULL
+ * takes the reject edge on the JIT and no row needs the interpreter.
+ * Expected ops (6): [0] NB r14 (b=1, c=4) [1] NB r15 (b=2, c=4)
+ *   [2] BRANCH_GE_INT_INT (c=4) [3] EXIT (EXIT_OK)
+ *   [4] FILTER_REJECT_EXIT [5] tail EXIT. */
+static void test_scan_filter_typed_cmp_accept(void) {
+  const char *name = "T78a scan_filter_typed_cmp_accept";
+  uint32_t filter_prog[7] = {
+    enc_emb_read_attr(/*attr_id=*/1, /*reg=*/6),
+    enc_emb_branch_reg_eq_null(/*reg=*/6, /*offset=*/5),
+    enc_emb_read_attr(/*attr_id=*/2, /*reg=*/7),
+    enc_emb_branch_reg_eq_null(/*reg=*/7, /*offset=*/3),
+    enc_emb_branch_reg_reg(EMB_BRANCH_GE_REG_REG, /*left=*/6, /*right=*/7,
+                           /*offset=*/2),
+    enc_emb_op_word(EMB_EXIT_OK, 0),
+    enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
+  };
+  Program p;
+  if (!assert_scan_filter_accepted(name, filter_prog, 7, &p,
+                                   /*expected_n_ops=*/6)) return;
+  if (!expect_op_field(name, &p, 0, "kind", p.ops[0].kind,
+                       OP_LOAD_COL_NDB_NB)) return;
+  if (!expect_op_field(name, &p, 0, "a", p.ops[0].a, 14)) return;
+  if (!expect_op_field(name, &p, 0, "b", p.ops[0].b, 1)) return;
+  if (!expect_op_field(name, &p, 0, "c", p.ops[0].c, 4)) return;
+  if (!expect_op_field(name, &p, 1, "kind", p.ops[1].kind,
+                       OP_LOAD_COL_NDB_NB)) return;
+  if (!expect_op_field(name, &p, 1, "a", p.ops[1].a, 15)) return;
+  if (!expect_op_field(name, &p, 1, "b", p.ops[1].b, 2)) return;
+  if (!expect_op_field(name, &p, 1, "c", p.ops[1].c, 4)) return;
+  if (!expect_op_field(name, &p, 2, "kind", p.ops[2].kind,
+                       OP_BRANCH_GE_INT_INT)) return;
+  if (!expect_op_field(name, &p, 2, "c", p.ops[2].c, 4)) return;
+  if (!expect_op_field(name, &p, 3, "kind", p.ops[3].kind, OP_EXIT)) return;
+  if (!expect_op_field(name, &p, 4, "kind", p.ops[4].kind,
+                       OP_FILTER_REJECT_EXIT)) return;
+  if (!expect_op_field(name, &p, 5, "kind", p.ops[5].kind, OP_EXIT)) return;
+  mark_pass(name);
+}
+
+/* T78b (RONDB-1124): a heap read stays refused on the scan-filter path.
+ * The register ops are admitted there, but a standalone scan filter has
+ * no linked reads, so the interpreter heap holds nothing the program
+ * wrote. */
+static void test_scan_filter_heap_read_reject(void) {
+  uint32_t filter_prog[3] = {
+    enc_emb_read_mem(EMB_READ_UINT32_MEM_TO_REG, /*reg=*/1, /*off=*/0),
+    enc_emb_branch_reg_reg(EMB_BRANCH_EQ_REG_REG, 1, 1, /*offset=*/1),
+    enc_emb_op_word(EMB_EXIT_REFUSE, (626u << 16)),
+  };
+  assert_scan_filter_rejected("T78b scan_filter_heap_read_reject",
+                              filter_prog, 3,
+                              JIT_BRIDGE_UNSUPPORTED_OP,
+                              /*want_word=*/1, EMB_READ_UINT32_MEM_TO_REG);
 }
 
 
@@ -6533,6 +6621,8 @@ int main(void) {
   test_arith_sub_mul_codes();
   test_arith_f64_operand_reject();
   test_scan_filter_arith_reject();
+  test_scan_filter_typed_cmp_accept();
+  test_scan_filter_heap_read_reject();
   test_case_stop_program_sentinel();
   test_f64_gl_fast_path();
   test_f64_gl_mixed_import();

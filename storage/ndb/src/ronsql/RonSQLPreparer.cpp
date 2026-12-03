@@ -5530,6 +5530,18 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
+  // star_schema_chain_plan.md Phase 1a: the aggregation leaf reads other
+  // tables only through its tree ancestors, so chain the lookups of a
+  // star.  After the promotion above, which fixes the match types the
+  // chain depends on, and before the linked projections are registered.
+  // Not for pass-through queries (the API joins sibling rows itself), nor
+  // with merged select-list subqueries: DBSPJ requires their leaves to
+  // share one parent.
+  if (m_is_aggregate_query && !m_has_select_subqueries)
+  {
+    QueryPlanner::chainForAggregation(m_main_scope.join_plan);
+  }
+
   // Convert cross-table WHERE filters to index range bounds where possible
   assign_child_index_bounds(m_main_scope);
 
@@ -6298,6 +6310,57 @@ RonSQLPreparer::score_child_index_bounds(QueryScope& scope, Uint32 op_idx,
   return score;
 }
 
+/**
+ * Partition hash fanout (RONDB-1074): whether the first columns of
+ * `idx` are the base-key columns of `tab`, the first
+ * getPartitionHashBaseKeyCount() primary key columns, in key order.
+ * Only a scan of such an index is pruned to the fanout interval of the
+ * base key (index_has_base_partition_prefix in the NDB API).
+ */
+static bool
+index_starts_with_base_key(const NdbDictionary::Table* tab,
+                           const NdbDictionary::Index* idx)
+{
+  const Uint32 base = tab->getPartitionHashBaseKeyCount();
+  if (idx == NULL || (Uint32)idx->getNoOfColumns() < base) return false;
+  for (Uint32 i = 0; i < base; i++)
+  {
+    const char* pk = tab->getPrimaryKey((int)i);
+    if (pk == NULL || strcmp(idx->getColumn(i)->getName(), pk) != 0)
+      return false;
+  }
+  return true;
+}
+
+/**
+ * Decision D4 (partition_hash_fanout_join_plan.md): whether the join
+ * keys of a child scan of a fanout table hold every base-key column, so
+ * that an index starting with the base key prunes the scan to the
+ * interval of each parent row.
+ */
+static bool
+join_keys_cover_base_key(const JoinOp& op)
+{
+  if (op.table == NULL || op.table->getPartitionHashFanout() <= 1)
+    return false;
+  const Uint32 base = op.table->getPartitionHashBaseKeyCount();
+  for (Uint32 i = 0; i < base; i++)
+  {
+    const char* pk = op.table->getPrimaryKey((int)i);
+    bool found = false;
+    for (Uint32 k = 0; pk != NULL && k < op.num_key_cols; k++)
+    {
+      if (strcmp(op.child_key_col_names[k], pk) == 0)
+      {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
 void
 RonSQLPreparer::assign_child_index_bounds(QueryScope& scope)
 {
@@ -6338,13 +6401,20 @@ RonSQLPreparer::assign_child_index_bounds(QueryScope& scope)
     // strictly more columns as bounds (e.g. idx(a) vs idx(a, b) with a
     // `b >= const` conjunct).  Ties keep the planner's choice, so
     // every existing plan is stable.
+    // D4 (partition_hash_fanout_join_plan.md): on a table with
+    // partition hash fanout whose base key the join keys hold, an index
+    // starting with the base key prunes the scan to the interval of each
+    // parent row, so it wins over one that does not, whatever the bounds.
     if (m_dict != NULL)
     {
       DynamicArray<const NdbDictionary::Index*> candidates(m_amalloc);
       QueryPlanner::collectOrderedIndexCandidates(
           m_dict, op.table, op.child_key_col_names, op.num_key_cols,
           m_conf.schema_cache, database, candidates);
+      const bool prefer_base_key = join_keys_cover_base_key(op);
       const NdbDictionary::Index* best = op.index;
+      bool best_prunes =
+          prefer_base_key && index_starts_with_base_key(op.table, op.index);
       Uint32 best_score = score_child_index_bounds(
           scope, op_idx, op.index, local_conjuncts, num_local,
           op.num_key_cols, op.table);
@@ -6353,13 +6423,17 @@ RonSQLPreparer::assign_child_index_bounds(QueryScope& scope)
         const NdbDictionary::Index* cand = candidates[c];
         if (strcmp(cand->getName(), op.index->getName()) == 0)
           continue;
+        const bool prunes =
+            prefer_base_key && index_starts_with_base_key(op.table, cand);
+        if (best_prunes && !prunes) continue;
         Uint32 s = score_child_index_bounds(
             scope, op_idx, cand, local_conjuncts, num_local,
             op.num_key_cols, op.table);
-        if (s > best_score)
+        if ((prunes && !best_prunes) || s > best_score)
         {
           best_score = s;
           best = cand;
+          best_prunes = prunes;
         }
       }
       if (best != op.index)
@@ -8183,17 +8257,24 @@ static const char* const FILTER_COLUMN_PAIR_UNSUPPORTED =
  * (column-vs-column).
  *
  * A col-vs-col comparison is accepted when both operands are stored
- * columns of the body's root op and filter_can_compare_columns takes
- * the pair: the same type (tier (a), NdbScanFilter::cmp ->
+ * columns of the same op of the body and filter_can_compare_columns
+ * takes the pair: the same type (tier (a), NdbScanFilter::cmp ->
  * BRANCH_ATTR_OP_ATTR), or since F-13 two numeric columns of any types
  * (tier (b), NdbScanFilter::cmp_typed -> typed registers).
  * apply_filter_cmp emits by the same test — sharing the predicate keeps
  * gate and emit from drifting (an emit-time 4557 would surface as a
  * retryable RonSQLMaybeStaleSchema and turn into a client retry storm).
  *
+ * RONDB-1124: the op need not be the body's root.  classify_where_by_table
+ * gives a comparison of two columns of one table to that table's op, and
+ * emit_child_ops builds a child's filter through apply_filter_cmp as the
+ * main query does, so a body may start where its bounds are (TPC-H Q4:
+ * the orders of a date range first, the comparison of two lineitem dates
+ * on the child) instead of at the table of the comparison.
+ *
  * Everything else throws a permanent error: other mixed-type pairs
- * (DECIMAL, strings, temporal types) and pairs not both on the body's
- * root op (child-op and cross-table compares in join bodies).
+ * (DECIMAL, strings, temporal types) and pairs of columns of two tables
+ * (cross-table compares in join bodies).
  * Column-vs-constant predicates are unaffected.  Main-query col-vs-col
  * does not flow through build_cte_scopes; apply_filter_cmp refuses its
  * unsupported pairs when it builds the filter.
@@ -8225,13 +8306,12 @@ RonSQLPreparer::check_cte_body_col_vs_col(
               QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
           right_ref.kind !=
               QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
-          left_ref.join_op_idx != 0 ||
-          right_ref.join_op_idx != 0)
+          left_ref.join_op_idx != right_ref.join_op_idx)
       {
         throw RonSQLPermanentError(
             "Column-vs-column comparison in a CTE body WHERE clause is "
-            "only supported between two stored columns of the body's first "
-            "FROM table. Compare a column to a constant instead.");
+            "only supported between two stored columns of the same FROM "
+            "table. Compare a column to a constant instead.");
       }
       require_run(left_ref.dict_column != NULL &&
                       right_ref.dict_column != NULL,
@@ -10264,9 +10344,9 @@ RonSQLPreparer::build_cte_scopes()
     cte->stmt->where_expression =
         exact_constant_comparisons(*scope, cte->stmt->where_expression);
     classify_where_by_table(*scope, cte->stmt->where_expression);
-    // Col-vs-col in a CTE-body WHERE: tier-(a) pairs (identical-type
-    // stored columns of the body root op) pass through to the
-    // NdbScanFilter attr-vs-attr emit; everything else is rejected
+    // Col-vs-col in a CTE-body WHERE: pairs of stored columns of one op
+    // of the body pass through to that op's NdbScanFilter attr-vs-attr
+    // (or typed-register) emit; everything else is rejected
     // permanently before scan-config selection and emit.  See
     // check_cte_body_col_vs_col (F-colvscol, cte_body_colvscol_plan.md).
     check_cte_body_col_vs_col(*scope, cte->stmt->where_expression);
@@ -20241,10 +20321,11 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     }
 
     // When the tree parent differs from the key-source parent (chained
-    // CTE_LOOKUPs — see QueryPlanner tree_parent_op_idx assignment),
-    // explicitly pin the tree parent. The implicit parent from linkedValue
-    // would otherwise point at the key source, yielding a sibling-CTE
-    // topology that the SPJ protocol rejects.
+    // CTE_LOOKUPs — see QueryPlanner tree_parent_op_idx assignment — and
+    // the lookups QueryPlanner::chainForAggregation chains for an
+    // aggregation), explicitly pin the tree parent. The implicit parent
+    // from linkedValue would otherwise point at the key source, yielding
+    // a sibling-CTE topology that the SPJ protocol rejects.
     if (op.tree_parent_op_idx != op.parent_op_idx) {
       require_run(opts.setParent(opDefs[op.tree_parent_op_idx]) == 0,
                   "Failed to set tree parent override.");
@@ -25601,6 +25682,14 @@ RonSQLPreparer::print_join_plan_ops(QueryScope& scope, const char* line_prefix)
       }
       out << '\n';
     }
+    // F5 (partition_hash_fanout_join_plan.md §3.5): whether the ranges
+    // of a child scan of a fanout table go to the fanout interval of
+    // each parent row's base key.
+    if (!op.is_root && op.type == JoinOp::INDEX_SCAN && op.table != NULL &&
+        op.table->getPartitionHashFanout() > 1 && m_conf.ndb != NULL) {
+      out << indent << "  ";
+      print_fanout_pruning(op.table, child_fanout_reason(op));
+    }
     // child_bounds: make the residual visible next to the bounds so
     // an EXPLAIN grep can pin bound-vs-filter routing per op (real
     // tables only — CTE ops route WHERE to the jump-table filter).
@@ -25708,6 +25797,112 @@ RonSQLPreparer::print_root_access(QueryScope& scope, const char* indent)
     out << ")";
   }
   out << '\n';
+
+  // F5 (partition_hash_fanout_join_plan.md §3.5): whether a root scan
+  // of a fanout table goes to the fanout interval of its base key
+  // (NdbQueryImpl::isPrunable).  A lookup reads one row.
+  const NdbDictionary::Table* rtab = plan.ops[0].table;
+  if (rtab != NULL && rtab->getPartitionHashFanout() > 1 &&
+      (ra.kind == RootAccess::Kind::TABLE_SCAN ||
+       ra.kind == RootAccess::Kind::INDEX_SCAN ||
+       ra.kind == RootAccess::Kind::PK_INDEX_SCAN)) {
+    const char* reason = NULL;
+    if (&scope != &m_main_scope) {
+      // Each DBSPJ worker scans a share of the fragments of the table,
+      // and DBSPJ drops its prune key (scanFrag_dropPruneKey).
+      reason = "the first scan of a CTE body";
+    } else if (m_cte_scopes.size() > 0) {
+      reason = "a query with CTEs is not pruned at its root";
+    } else if (ra.kind == RootAccess::Kind::PK_INDEX_SCAN) {
+      if (!ndbd_support_partition_hash_fanout(
+              m_conf.ndb->getMinDbNodeVersion())) {
+        reason = "a data node does not support it";
+      } else if (!index_starts_with_base_key(rtab, ra.index)) {
+        reason = "the index does not start with the base key";
+      }
+    } else {
+      const ScanConfig* sc =
+          (ra.kind == RootAccess::Kind::INDEX_SCAN) ? scope.body_scan_config
+                                                    : NULL;
+      reason = scan_config_fanout_reason(rtab, sc,
+                                         scope.body_toplevel_conditions);
+    }
+    out << indent << "  ";
+    print_fanout_pruning(rtab, reason);
+  }
+}
+
+void
+RonSQLPreparer::print_fanout_pruning(const NdbDictionary::Table* tab,
+                                     const char* none_reason)
+{
+  std::basic_ostream<char>& out = *m_conf.out_stream;
+  if (none_reason != NULL) {
+    out << "Pruning: none (" << none_reason << ")\n";
+    return;
+  }
+  out << "Pruning: fanout interval of " << tab->getPartitionHashFanout()
+      << " fragments on (";
+  const Uint32 base = tab->getPartitionHashBaseKeyCount();
+  for (Uint32 i = 0; i < base; i++) {
+    if (i > 0) out << ", ";
+    out << tab->getPrimaryKey((int)i);
+  }
+  out << ")\n";
+}
+
+const char*
+RonSQLPreparer::scan_config_fanout_reason(
+    const NdbDictionary::Table* tab, const ScanConfig* sc,
+    DynamicArray<ConditionalExpression*>& conds)
+{
+  // DBTC maps the interval of the grouped base hash
+  if (!ndbd_support_partition_hash_fanout(m_conf.ndb->getMinDbNodeVersion()))
+    return "a data node does not support it";
+  if (sc == NULL || sc->index == NULL) return "table scan";
+  if (!index_starts_with_base_key(tab, sc->index))
+    return "the index does not start with the base key";
+  // Every range is equal on every base-key column, with one base key
+  // for all ranges: an IN list on a base-key column gives one range per
+  // value, each in its own interval.
+  const Uint32 base = tab->getPartitionHashBaseKeyCount();
+  for (Uint32 k = 0; k < base; k++) {
+    bool equal = false;
+    for (Uint32 ci = 0; ci < conds.size(); ci++) {
+      if (sc->condition_handling_map[ci] != (int)k) continue;
+      if ((int)ci == sc->in_cond_idx) {
+        if (sc->in_count > 1) return "an IN list on the base key";
+        equal = true;
+      } else if (conds[ci] != NULL && conds[ci]->op == T_EQUALS) {
+        equal = true;
+      }
+    }
+    if (!equal) return "the base key is not bound by equality";
+  }
+  return NULL;
+}
+
+const char*
+RonSQLPreparer::child_fanout_reason(const JoinOp& op)
+{
+  // An older DBSPJ drops a prune key on a fanout table, so the API
+  // sends none (ndbd_support_spj_fanout_prune)
+  if (!ndbd_support_spj_fanout_prune(m_conf.ndb->getMinDbNodeVersion()))
+    return "a data node does not support it";
+  if (!index_starts_with_base_key(op.table, op.index))
+    return "the index does not start with the base key";
+  // Each base-key column is a join key (equal on a parent column), or a
+  // constant equality bound after them: emit_child_ops gives such a
+  // bound one operand on both sides, which the API takes as equal.
+  const Uint32 base = op.table->getPartitionHashBaseKeyCount();
+  for (Uint32 k = op.num_key_cols; k < base; k++) {
+    const Uint32 b = k - op.num_key_cols;
+    if (b >= op.num_low_bounds || b >= op.num_high_bounds ||
+        op.low_bounds[b].const_cond == NULL ||
+        op.low_bounds[b].const_cond != op.high_bounds[b].const_cond)
+      return "the base key is not bound by equality";
+  }
+  return NULL;
 }
 
 void
@@ -25872,6 +26067,17 @@ RonSQLPreparer::print()
             out << " [I.10 MAX_DESC maxRows=1]";
           }
           out << '\n';
+          // F5: a body of one scan prints no join plan, where
+          // print_root_access gives the pruning of a body root.
+          if (cte_scope->join_plan.num_ops == 1 && root_op.table != NULL &&
+              root_op.table->getPartitionHashFanout() > 1 &&
+              (root_op.type == JoinOp::TABLE_SCAN ||
+               root_op.type == JoinOp::INDEX_SCAN) &&
+              m_conf.ndb != NULL) {
+            out << "    ";
+            print_fanout_pruning(root_op.table,
+                                 "the first scan of a CTE body");
+          }
           if (cte_scope->join_plan.num_ops > 1) {
             out << "    Body join plan (" << cte_scope->join_plan.num_ops
                 << " operations):\n";
@@ -26166,8 +26372,18 @@ RonSQLPreparer::print()
     out << "Execute as fragment-stats COUNT(*) (no row scan).\n";
   } else {
     ScanConfig& sc = *m_scan_config;
+    // F5 (partition_hash_fanout_join_plan.md §3.5): a scan of a table
+    // with partition hash fanout prints whether NdbIndexScanOperation::
+    // setBound prunes it to the fanout interval of the base key.
+    const NdbDictionary::Table* stab = m_main_scope.table;
+    const bool fanout_table =
+        stab != NULL && stab->getPartitionHashFanout() > 1;
     if (sc.index == NULL) {
       out << "Execute as table scan.\n";
+      if (fanout_table) {
+        print_fanout_pruning(
+            stab, scan_config_fanout_reason(stab, &sc, m_toplevel_conditions));
+      }
       Uint32 cond_cnt = m_toplevel_conditions.size();
       out << (cond_cnt ?"FILTERS:\n" : "No filters.\n");
       for (Uint32 i = 0; i < cond_cnt; i++) {
@@ -26186,6 +26402,10 @@ RonSQLPreparer::print()
       }
       out << ")\nWith goodness " << sc.goodness << " it's the best of "
           << m_scan_config_candidates.size() << " options.\n";
+      if (fanout_table) {
+        print_fanout_pruning(
+            stab, scan_config_fanout_reason(stab, &sc, m_toplevel_conditions));
+      }
       if (sc.in_cond_idx >= 0) {
         // WP-F F2: the IN list is one index range per distinct value.
         out << "Ranges: " << sc.in_count << " (IN list on "

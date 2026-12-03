@@ -2448,26 +2448,44 @@ int NdbQueryIndexScanOperationDefImpl::appendConstRange(
 }
 
 int NdbQueryIndexScanOperationDefImpl::checkPrunable(
-    const Uint32Buffer &keyInfo, Uint32 shortestBound, bool &isPruned,
+    const Uint32Buffer &keyInfo, Uint32 shortestBound, bool intervalAllowed,
+    bool &isPruned, bool &isInterval,
     Uint32 &hashValue) const  // 'hashValue' only defined if 'isPruned'
 {
   /**
-   * Determine if scan may be pruned to a single partition:
+   * Determine if scan may be pruned to a single partition, or on a table
+   * with partition hash fanout to the fanout interval of one base key:
    */
   isPruned = false;
+  isInterval = false;
   const NdbRecord *const tableRecord = getTable().getDefaultRecord();
   const NdbRecord *const indexRecord = m_index.getDefaultRecord();
-  if (getTable().m_base_partition_fanout > 1) {
-    return 0;
-  }
+  const Uint32 fanout = getTable().m_base_partition_fanout;
+  const bool fanoutTable = (fanout > 1);
   /**
    * This is the prefix (in number of fields) of the index key that will contain
-   * all the distribution key fields.
+   * all the distribution key fields, or on a fanout table the base key.
    */
-  const Uint32 prefixLength = indexRecord->m_min_distkey_prefix_length;
+  Uint32 prefixLength = indexRecord->m_min_distkey_prefix_length;
 
-  if (indexRecord->m_no_of_distribution_keys !=
-      tableRecord->m_no_of_distribution_keys) {
+  if (fanoutTable) {
+    /**
+     * As NdbIndexScanOperation::setBound() does for a plain scan: the
+     * rows of one base key are in the fanout fragments of its grouped
+     * base hash, which DBTC scans with the interval flag. Only an index
+     * whose first columns are the base-key columns, in key order.
+     */
+    prefixLength = getTable().m_base_partition_key_count;
+    if (!intervalAllowed ||
+        !index_has_base_partition_prefix(indexRecord, tableRecord,
+                                         prefixLength)) {
+      return 0;
+    }
+    if (shortestBound < prefixLength) {
+      return 0;  // Bounds too short to contain the base key.
+    }
+  } else if (indexRecord->m_no_of_distribution_keys !=
+             tableRecord->m_no_of_distribution_keys) {
     return 0;  // Index does not contain all fields in the distribution key.
   } else if (shortestBound < prefixLength) {
     // Bounds set on query instance are to short to contain full dist key.
@@ -2576,9 +2594,15 @@ int NdbQueryIndexScanOperationDefImpl::checkPrunable(
           assert(false);
       }  // switch (type)
 
-      // If this field is part of the distribution key:
-      // Keep the key value for later use by Ndb::computeHash.
-      if (getTable().m_columns[column.m_keyInfoPos]->m_distributionKey) {
+      if (fanoutTable) {
+        // The base key is the index prefix, in key order: keep the value
+        // for compute_base_hash_from_key_parts().
+        assert(keyPartNo < prefixLength);
+        distKey[keyPartNo] = keyPart1;
+        distKeyPartNo++;
+      } else if (getTable().m_columns[column.m_keyInfoPos]->m_distributionKey) {
+        // If this field is part of the distribution key:
+        // Keep the key value for later use by Ndb::computeHash.
         /* Find the proper place for this field in the distribution key.*/
         Ndb::Key_part_ptr *distKeyPtr = distKey;
         for (Uint32 i = 0; i < column.m_keyInfoPos; i++) {
@@ -2602,13 +2626,22 @@ int NdbQueryIndexScanOperationDefImpl::checkPrunable(
       }
     }  // while (keyPos < keyEnd)
 
-    assert(distKeyPartNo == tableRecord->m_no_of_distribution_keys);
-
     // hi/low are equal and prunable bounds.
     Uint32 newHashValue = 0;
-    const int error =
-        Ndb::computeHash(&newHashValue, &getTable(), distKey, nullptr, 0);
-    if (unlikely(error)) return error;
+    if (fanoutTable) {
+      assert(distKeyPartNo == prefixLength);
+      Uint32 xfrmbuf[MAX_KEY_SIZE_IN_WORDS * MAX_XFRM_MULTIPLY];
+      const int error = compute_base_hash_from_key_parts(
+          &getTable(), distKey, prefixLength, xfrmbuf, sizeof(xfrmbuf),
+          &newHashValue);
+      if (unlikely(error)) return error;
+      newHashValue = (newHashValue / fanout) * fanout;  // Grouped base hash
+    } else {
+      assert(distKeyPartNo == tableRecord->m_no_of_distribution_keys);
+      const int error =
+          Ndb::computeHash(&newHashValue, &getTable(), distKey, nullptr, 0);
+      if (unlikely(error)) return error;
+    }
 
     if (boundNo == 0) {
       hashValue = newHashValue;
@@ -2625,6 +2658,7 @@ int NdbQueryIndexScanOperationDefImpl::checkPrunable(
   }  // while (keyPos < keyInfo.getSize())
 
   isPruned = true;
+  isInterval = fanoutTable;
   return 0;
 }  // NdbQueryIndexScanOperationDefImpl::checkPrunable
 
@@ -3083,8 +3117,65 @@ int NdbQueryCteSubtreeOperationDefImpl::serializeOperation(
   return 0;
 }
 
+/**
+ * The prune pattern item of the key value 'key': a P_COL of the parent's
+ * linked column (P_PARENT first if it is not the parent's), the constant
+ * as P_DATA, or a P_PARAM.
+ */
+Uint32 NdbQueryIndexScanOperationDefImpl::appendPruneValue(
+    Uint32Buffer &serializedDef, const NdbQueryOperandImpl *key,
+    int &paramCnt) {
+  Uint32 appendedPattern = 0;
+  switch (key->getKind()) {
+    case NdbQueryOperandImpl::Linked: {
+      appendedPattern |= QN_ScanFragNode::SF_PRUNE_LINKED;
+      const NdbLinkedOperandImpl &linkedOp =
+          *static_cast<const NdbLinkedOperandImpl *>(key);
+      const NdbQueryOperationDefImpl *parent = getParentOperation();
+      uint32 levels = 0;
+      while (parent != &linkedOp.getParentOperation()) {
+        if (parent->getType() ==
+            NdbQueryOperationDef::UniqueIndexAccess)  // Represented with
+                                                      // two nodes in
+                                                      // QueryTree
+          levels += 2;
+        else
+          levels += 1;
+        parent = parent->getParentOperation();
+        assert(parent != nullptr);
+      }
+      if (levels > 0) {
+        serializedDef.append(QueryPattern::parent(levels));
+      }
+      serializedDef.append(QueryPattern::col(linkedOp.getLinkedColumnIx()));
+      break;
+    }
+    case NdbQueryOperandImpl::Const: {
+      //          appendedPattern |= QN_ScanFragNode::SF_PRUNE_CONST;
+      const NdbConstOperandImpl &constOp =
+          *static_cast<const NdbConstOperandImpl *>(key);
+
+      // No of words needed for storing the constant data.
+      const Uint32 wordCount =
+          AttributeHeader::getDataSize(constOp.getSizeInBytes());
+      // Set type and length in words of key pattern field.
+      serializedDef.append(QueryPattern::data(wordCount));
+      serializedDef.appendBytes(constOp.getAddr(), constOp.getSizeInBytes());
+      break;
+    }
+    case NdbQueryOperandImpl::Param:
+      appendedPattern |= QN_ScanFragNode::SF_PRUNE_PARAMS;
+      m_paramInPruneKey = true;
+      serializedDef.append(QueryPattern::param(paramCnt++));
+      break;
+    default:
+      assert(false);
+  }
+  return appendedPattern;
+}
+
 Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
-    Uint32Buffer &serializedDef) {
+    Uint32Buffer &serializedDef, Uint32 minDbNodeVer) {
   Uint32 appendedPattern = 0;
 
   /**
@@ -3100,109 +3191,91 @@ Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
    */
   if (getNoOfRanges() > 1) return 0;
 
-  /*
-   * DBSPJ prune patterns currently map one prune key to one fragment.
-   * Partition-hash fanout needs one base-key prune key to scan a raw hash
-   * interval of fanout fragments. Until DBSPJ expands prune keys into that
-   * interval, do not push a prune pattern for fanout tables; the child scan
-   * remains correct by scanning all fragments with its normal index bounds.
-   */
+  if (m_bound.lowKeys == 0 && m_bound.highKeys == 0) return 0;
+
+  const NdbRecord *const tableRecord = getTable().getDefaultRecord();
+  const NdbRecord *const indexRecord = m_index.getDefaultRecord();
+
   if (getTable().m_base_partition_fanout > 1) {
-    return 0;
-  }
-
-  if (m_bound.lowKeys > 0 || m_bound.highKeys > 0) {
-    const NdbRecord *const tableRecord = getTable().getDefaultRecord();
-    const NdbRecord *const indexRecord = m_index.getDefaultRecord();
-
-    if (indexRecord->m_no_of_distribution_keys !=
-        tableRecord->m_no_of_distribution_keys) {
-      return 0;  // Index does not contain all fields in the distribution key.
-    }
-
-    /**
-     * This is the prefix (in number of fields) of the index key that will
-     * contain all the distribution key fields.
+    /*
+     * Partition hash fanout (RONDB-1074): the rows of one base key are in
+     * the fanout fragments of its grouped base hash. The prune pattern
+     * holds the base-key columns, in key order, and SF_PRUNE_INTERVAL has
+     * DBSPJ scan the fragments of that interval (DbspjMain.cpp,
+     * computeBasePartitionHash). As for a root scan (checkPrunable), only
+     * an index whose first columns are the base-key columns, bound equal
+     * on all of them. A data node without SF_PRUNE_INTERVAL drops a prune
+     * key on a fanout table, so the flag is sent only when every data
+     * node supports it; without it the child scans every fragment, which
+     * is correct.
      */
-    Uint32 distKeys = indexRecord->m_min_distkey_prefix_length;
-    if (m_bound.lowKeys < distKeys || m_bound.highKeys < distKeys) {
-      // Bounds set on query definition are to short to contain full dist key.
+    if (!ndbd_support_spj_fanout_prune(minDbNodeVer)) return 0;
+    const Uint32 baseKeys = getTable().m_base_partition_key_count;
+    if (!index_has_base_partition_prefix(indexRecord, tableRecord,
+                                         baseKeys)) {
       return 0;
     }
-
-    /* All low/high bounds should be defined equal within the 'distKey' */
-    for (unsigned keyNo = 0; keyNo < distKeys; keyNo++) {
+    if (m_bound.lowKeys < baseKeys || m_bound.highKeys < baseKeys) {
+      return 0;  // Bounds too short to contain the base key.
+    }
+    for (Uint32 keyNo = 0; keyNo < baseKeys; keyNo++) {
       if (m_bound.low[keyNo] != m_bound.high[keyNo]) return 0;
     }
 
-    {
-      int paramCnt = 0;
-      Uint32 startPos = serializedDef.getSize();
-      serializedDef.append(
-          0);  // Grab first word for length field, updated at end
-
-      for (unsigned i = 0; i < indexRecord->distkey_index_length; i++) {
-        const unsigned keyNo = indexRecord->distkey_indexes[i];
-        assert(keyNo < indexRecord->noOfColumns);
-        const NdbRecord::Attr &indexAttr = indexRecord->columns[keyNo];
-        assert(indexAttr.flags & NdbRecord::IsDistributionKey);
-        assert(indexAttr.index_attrId < m_bound.lowKeys);
-        const NdbQueryOperandImpl *key = m_bound.low[indexAttr.index_attrId];
-
-        switch (key->getKind()) {
-          case NdbQueryOperandImpl::Linked: {
-            appendedPattern |= QN_ScanFragNode::SF_PRUNE_LINKED;
-            const NdbLinkedOperandImpl &linkedOp =
-                *static_cast<const NdbLinkedOperandImpl *>(key);
-            const NdbQueryOperationDefImpl *parent = getParentOperation();
-            uint32 levels = 0;
-            while (parent != &linkedOp.getParentOperation()) {
-              if (parent->getType() ==
-                  NdbQueryOperationDef::UniqueIndexAccess)  // Represented with
-                                                            // two nodes in
-                                                            // QueryTree
-                levels += 2;
-              else
-                levels += 1;
-              parent = parent->getParentOperation();
-              assert(parent != nullptr);
-            }
-            if (levels > 0) {
-              serializedDef.append(QueryPattern::parent(levels));
-            }
-            serializedDef.append(
-                QueryPattern::col(linkedOp.getLinkedColumnIx()));
-            break;
-          }
-          case NdbQueryOperandImpl::Const: {
-            //          appendedPattern |= QN_ScanFragNode::SF_PRUNE_CONST;
-            const NdbConstOperandImpl &constOp =
-                *static_cast<const NdbConstOperandImpl *>(key);
-
-            // No of words needed for storing the constant data.
-            const Uint32 wordCount =
-                AttributeHeader::getDataSize(constOp.getSizeInBytes());
-            // Set type and length in words of key pattern field.
-            serializedDef.append(QueryPattern::data(wordCount));
-            serializedDef.appendBytes(constOp.getAddr(),
-                                      constOp.getSizeInBytes());
-            break;
-          }
-          case NdbQueryOperandImpl::Param:
-            appendedPattern |= QN_ScanFragNode::SF_PRUNE_PARAMS;
-            m_paramInPruneKey = true;
-            serializedDef.append(QueryPattern::param(paramCnt++));
-            break;
-          default:
-            assert(false);
-        }
-      }
-
-      // Set total length of bound pattern.
-      Uint32 len = serializedDef.getSize() - startPos - 1;
-      serializedDef.put(startPos, (paramCnt << 16) | (len));
-      appendedPattern |= QN_ScanFragNode::SF_PRUNE_PATTERN;
+    int paramCnt = 0;
+    const Uint32 startPos = serializedDef.getSize();
+    serializedDef.append(0);  // Grab first word for length field, set below
+    for (Uint32 keyNo = 0; keyNo < baseKeys; keyNo++) {
+      appendedPattern |=
+          appendPruneValue(serializedDef, m_bound.low[keyNo], paramCnt);
     }
+    const Uint32 len = serializedDef.getSize() - startPos - 1;
+    serializedDef.put(startPos, (paramCnt << 16) | (len));
+    appendedPattern |= QN_ScanFragNode::SF_PRUNE_PATTERN |
+                       QN_ScanFragNode::SF_PRUNE_INTERVAL;
+    return appendedPattern;
+  }
+
+  if (indexRecord->m_no_of_distribution_keys !=
+      tableRecord->m_no_of_distribution_keys) {
+    return 0;  // Index does not contain all fields in the distribution key.
+  }
+
+  /**
+   * This is the prefix (in number of fields) of the index key that will
+   * contain all the distribution key fields.
+   */
+  Uint32 distKeys = indexRecord->m_min_distkey_prefix_length;
+  if (m_bound.lowKeys < distKeys || m_bound.highKeys < distKeys) {
+    // Bounds set on query definition are to short to contain full dist key.
+    return 0;
+  }
+
+  /* All low/high bounds should be defined equal within the 'distKey' */
+  for (unsigned keyNo = 0; keyNo < distKeys; keyNo++) {
+    if (m_bound.low[keyNo] != m_bound.high[keyNo]) return 0;
+  }
+
+  {
+    int paramCnt = 0;
+    Uint32 startPos = serializedDef.getSize();
+    serializedDef.append(
+        0);  // Grab first word for length field, updated at end
+
+    for (unsigned i = 0; i < indexRecord->distkey_index_length; i++) {
+      const unsigned keyNo = indexRecord->distkey_indexes[i];
+      assert(keyNo < indexRecord->noOfColumns);
+      const NdbRecord::Attr &indexAttr = indexRecord->columns[keyNo];
+      assert(indexAttr.flags & NdbRecord::IsDistributionKey);
+      assert(indexAttr.index_attrId < m_bound.lowKeys);
+      const NdbQueryOperandImpl *key = m_bound.low[indexAttr.index_attrId];
+      appendedPattern |= appendPruneValue(serializedDef, key, paramCnt);
+    }
+
+    // Set total length of bound pattern.
+    Uint32 len = serializedDef.getSize() - startPos - 1;
+    serializedDef.put(startPos, (paramCnt << 16) | (len));
+    appendedPattern |= QN_ScanFragNode::SF_PRUNE_PATTERN;
   }
   return appendedPattern;
 }  // NdbQueryIndexScanOperationDefImpl::appendPrunePattern
@@ -3965,7 +4038,7 @@ int NdbQueryScanOperationDefImpl::serialize(const Ndb *ndb,
   requestInfo |= appendChildProjection(serializedDef);
 
   // Part5: Pattern to creating a prune key for range scan
-  requestInfo |= appendPrunePattern(serializedDef);
+  requestInfo |= appendPrunePattern(serializedDef, minDbNodeVer);
 
   const Uint32 length = serializedDef.getSize() - startPos;
   if (unlikely(length > 0xFFFF)) {

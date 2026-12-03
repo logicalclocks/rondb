@@ -98,7 +98,7 @@ var Expectations = []Expectation{
 	{Construct: "avg-temporal", Reject: true, Pattern: "AVG over temporal columns is not supported", Note: "AVG over a temporal column (F16, fixed: was the generic 'Failed writing aggregation program. Please report a bug.')"},
 	{Construct: "index-hint-joined", Reject: true, Pattern: "Index hints (FORCE/USE/IGNORE INDEX) are only supported on the", Note: "an index hint on a joined table"},
 	{Construct: "cross-table-where", Reject: true, Pattern: "Cross-table WHERE", Note: "a WHERE atom comparing columns of two tables outside the supported forms"},
-	{Construct: "syntax", Reject: true, Pattern: "Syntax error", Note: "implicit alias, DISTINCT, BETWEEN, OFFSET, UNION, RIGHT JOIN: outside the grammar"},
+	{Construct: "syntax", Reject: true, Pattern: "Syntax error", Note: "implicit alias, DISTINCT, WITH ROLLUP, OFFSET, UNION, RIGHT JOIN: outside the grammar"},
 	{Construct: "having", Reject: true, Pattern: "HAVING can only reference aggregate functions", TaggedOnly: true, Note: "HAVING on the alias of an aggregate output: HAVING supports aggregate functions (and SELECT-list subquery aliases) only, and rejects any other identifier before column resolution, whatever ORDER BY / LIMIT accompanies it (was 'Could not find column', or the F17 internal error with ORDER BY on the alias + LIMIT)"},
 	{Construct: "left-join-where-null", Reject: true, Pattern: "WHERE on a LEFT JOIN's right side that holds for NULL is not", Finding: "F32", Note: "a WHERE condition on the right side of a LEFT JOIN of real tables that RonSQL cannot prove NULL-rejecting (IS NULL, an OR with IS NULL): the table's operation could only apply it as part of the join condition"},
 	{Construct: "subquery-joined", Reject: true, Pattern: "A WHERE condition with a subquery", Finding: "F32b", Note: "IN (subquery) / EXISTS / a correlated subquery on a joined table's column: its result replaces the node only at execution time and is known to reach the root table's filter only"},
@@ -590,7 +590,10 @@ func (es *envSampler) probe() {
 		es.c.SQL = []string{
 			"SELECT COUNT(*) AS `n` FROM `transactions_1` t WHERE t.`customer_id` = " + k + ";",
 			"SELECT COUNT(DISTINCT `category`) AS `n` FROM `transactions_1` WHERE `customer_id` = " + k + ";",
-			"SELECT COUNT(*) AS `n` FROM `transactions_1` WHERE `customer_id` = " + k + " AND `amount` BETWEEN 100 AND 500;",
+			// BETWEEN was this probe until RonSQL learned it (RONDB-1167);
+			// GROUP BY ... WITH ROLLUP keeps the list at six, so the
+			// same draws give the same cases.
+			"SELECT `category`, COUNT(*) AS `n` FROM `transactions_1` WHERE `customer_id` = " + k + " GROUP BY `category` WITH ROLLUP;",
 			"SELECT `customer_id`, `amount` FROM `transactions_1` WHERE `customer_id` = " + k + " ORDER BY `event_time` DESC LIMIT 5 OFFSET 2;",
 			"SELECT COUNT(*) AS `n` FROM `transactions_1` WHERE `customer_id` = " + k + " UNION SELECT COUNT(*) AS `n` FROM `sessions_1` WHERE `customer_id` = " + k + ";",
 			"WITH `b` AS (SELECT `region_id`, COUNT(*) AS `hw_cnt` FROM `customers_1` WHERE `customer_id` = " + k + " GROUP BY `region_id`) SELECT `j2`.`region_name` AS `r` FROM `b` RIGHT JOIN `regions_1` AS `j2` ON `j2`.`region_id` = `b`.`region_id`;",

@@ -127,6 +127,14 @@ Validation:
   ignores declared distribution keys, and the serialized distribution key
   flags would mislead pre-fanout clients into pruning on them; declaring
   all primary key columns is equivalent to the default and is allowed
+* reject a table whose first `base_pk_columns` columns of `PRIMARY KEY(...)`
+  are not its first `base_pk_columns` primary key columns in column order,
+  in the same order (RONDB-1124, 2026-12-02): NDB orders the primary key by
+  column position, so the base key would be other columns than the ones
+  written, and the PRIMARY ordered index would not start with it, so no
+  scan would be pruned. A copying `ALTER` that moves a key column is
+  checked the same way. Only mysqld can get this wrong: an NDB API caller
+  has no key order other than the column order
 * reject use on fully replicated tables in the first implementation
 * reject changing these values through online alter in the first version
 * reject alters that would make `fanout > partition_count`
@@ -572,6 +580,8 @@ Exit criteria:
 Status: DEFERRED to a future RonDB version (decision 2026-07-02). Pushed-join
 pruning stays disabled for fanout tables (correct, unoptimized). Design notes
 and machinery study are preserved in `partition_hash_fanout_spj_worklog.md`.
+Resumed for 26.10 (2026-11-28) in `partition_hash_fanout_join_plan.md`,
+which extends it to the NDB API and RonSQL.
 
 The disable is enforced on both sides (July 2026):
 

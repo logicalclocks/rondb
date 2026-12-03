@@ -1,0 +1,413 @@
+#
+# DBSPJ robustness on a table with partition hash fanout
+# (storage/ndb/docs/partition_hash_fanout_join_plan.md, §5): the DBSPJ
+# error inserts (17xxx) against pushed joins whose scans of the fanout
+# table fe are pruned to fanout intervals, with the checks of
+# ndb_spj_robust_fault_matrix.test after each run, then scans closed
+# while interval handles are active.
+#
+# fe has PARTITION_HASH=1:2:4 over 8 partitions: the rows of one base key
+# (e) sit in the 4 fragments of its interval.  Shapes:
+#   0  range scan root (fp.a 6..7) -> scan of fe by the base key: a
+#      prune pattern with SF_PRUNE_INTERVAL, two parent rows with the
+#      same base key (one interval).  mysqld does not push a scan child
+#      under a lookup root, and with an equality on fp.b it would
+#      propagate the constant to fe.e, leaving fe no parent.
+#   1  scan root -> scan of fe by the base key, with a pushed condition
+#      on a parent column: 20 parent rows over 11 base keys (the same,
+#      overlapping and different intervals), and the parameters of the
+#      condition are copied to every handle of an interval
+#   2  scan of fe with base-key equality (the root interval, from DBTC)
+#      -> lookup child
+#   3  scan root -> scan of fe with a constant base key (a constant
+#      interval: the 4 handles share the ranges of the first)
+#   4  outer InnoDB table -> index scan of fp by an outer column -> scan
+#      of fe whose base key is a column of the outer table, a query
+#      parameter (a constant interval built from parameters)
+#   5  scan root -> scan of fe by the base key -> lookup grandchild
+#
+# The reference runs print the DBSPJ counters of each shape, so the
+# result shows which prune path it takes.  For each error insert and
+# shape the insert is set on all data nodes, the query is run once and
+# the insert is cleared.  Then:
+#  - a query that failed must have failed with one of the NDB errors
+#    listed for the insert (an insert that does not fire in a shape lets
+#    the query succeed);
+#  - a query that succeeded must return the reference result;
+#  - the DIH scan registrations must come back to their level before the
+#    query within 5 s, the open fragment scans within 15 s.
+# 17542 fails in the loop over the fragments of a parent row's interval,
+# after the range went to the first one.
+#
+# Then the shapes are run with LIMIT 1, so mysqld closes the scan after
+# the first row while child fragments of intervals still have rows to
+# send, with the same checks.  Shape 4 has no LIMIT 1 form: with LIMIT 1
+# mysqld treats fe as semi-joined and does not push it under fp, since
+# its key refers to fo outside the pushed join (its EXPLAIN is printed);
+# shape 3 closes a constant interval already.  At the end DUMP 2650 /
+# 2560 / 2361-2364 (mem_leak_dumps.inc) check that nothing was leaked by
+# any of the runs.
+#
+--source include/have_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+
+# The ndb_mgm output goes to a file of this test, removed at the end.
+--let $spj_mgm_log = $MYSQLTEST_VARDIR/tmp/ndb_spj_robust_fanout_fault_matrix_mgm.log
+
+--disable_query_log
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_query_log
+
+CREATE TABLE fp (a INT NOT NULL PRIMARY KEY, b INT NOT NULL, c INT NOT NULL,
+                 KEY ib (b))
+  ENGINE=NDB PARTITION BY KEY(a) PARTITIONS 8;
+CREATE TABLE fe (e INT NOT NULL, t INT NOT NULL, id INT NOT NULL,
+                 v INT NOT NULL, PRIMARY KEY (e, t, id))
+  ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:2:4"
+  PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE fl (a INT NOT NULL PRIMARY KEY, c INT NOT NULL) ENGINE=NDB;
+CREATE TABLE fo (k INT NOT NULL PRIMARY KEY, k2 INT NOT NULL)
+  ENGINE=InnoDB;
+INSERT INTO fp
+  WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20)
+  SELECT n, (n DIV 2) + 1, n % 5 FROM s;
+# Base keys 1..12, 300 rows each (t 0..4, id 0..59)
+INSERT INTO fe
+  WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 59)
+  SELECT e.n + 1, t.n, i.n, (e.n * 7 + t.n * 3 + i.n) % 50
+  FROM s AS e, s AS t, s AS i WHERE e.n < 12 AND t.n < 5;
+INSERT INTO fl
+  WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 49)
+  SELECT n, (n * 3) % 11 FROM s;
+INSERT INTO fo VALUES (3, 5), (8, 9);
+SELECT COUNT(*), COUNT(DISTINCT e), MIN(e), MAX(e) FROM fe;
+
+CREATE VIEW spj_robust_dih_scans AS
+  SELECT d.node_id, d.table_id,
+         d.current_scan_count + d.scan_count_wait AS scans
+  FROM ndbinfo.ndb$table_distribution_status_all AS d
+  JOIN ndbinfo.dict_obj_info AS o ON o.id = d.table_id AND o.type <= 6
+  LEFT JOIN ndbinfo.dict_obj_info AS p
+    ON p.id = o.parent_obj_id AND p.type = o.parent_obj_type
+  WHERE o.fq_name LIKE 'test/def/%' OR p.fq_name LIKE 'test/def/%';
+CREATE VIEW spj_robust_frag_scans AS
+  SELECT node_id, block_instance, fq_name, fragment_num, conc_frag_scans
+  FROM ndbinfo.operations_per_fragment
+  WHERE fq_name LIKE 'test/def/%' OR parent_fq_name LIKE 'test/def/%';
+
+# The shapes, their reference results, and their LIMIT 1 forms (lim)
+--disable_query_log
+CREATE TEMPORARY TABLE spj_shapes (s INT NOT NULL PRIMARY KEY,
+                                   q VARCHAR(512) NOT NULL,
+                                   lim VARCHAR(512) NOT NULL,
+                                   ref VARCHAR(64) NULL) ENGINE=MEMORY;
+INSERT INTO spj_shapes (s, q, lim) VALUES
+  (0, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.a BETWEEN 6 AND 7',
+      'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = x.b WHERE x.a BETWEEN 6 AND 7 LIMIT 1'),
+  (1, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b AND y.v >= x.c',
+      'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = x.b AND y.v >= x.c LIMIT 1'),
+  (2, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(y.v * 100 + z.c) AS chk FROM fe AS y JOIN fl AS z ON z.a = y.v WHERE y.e = 7',
+      'SELECT STRAIGHT_JOIN y.id, z.c FROM fe AS y JOIN fl AS z ON z.a = y.v WHERE y.e = 7 LIMIT 1'),
+  (3, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 100000 + y.v) AS chk FROM fp AS x JOIN fe AS y ON y.e = 7 AND y.t = x.c',
+      'SELECT STRAIGHT_JOIN x.a, y.id FROM fp AS x JOIN fe AS y ON y.e = 7 AND y.t = x.c LIMIT 1'),
+  (4, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(o.k * 100000 + x.c * 1000 + y.v) AS chk FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c',
+      ''),
+  (5, 'SELECT STRAIGHT_JOIN COUNT(*) AS cnt, SUM(x.c * 10000 + y.v * 100 + z.c) AS chk FROM fp AS x JOIN fe AS y ON y.e = x.b JOIN fl AS z ON z.a = y.v',
+      'SELECT STRAIGHT_JOIN x.a, y.id, z.c FROM fp AS x JOIN fe AS y ON y.e = x.b JOIN fl AS z ON z.a = y.v LIMIT 1');
+--enable_query_log
+--let $spj_nshapes = `SELECT COUNT(*) FROM spj_shapes`
+
+--echo #
+--echo # Reference results; every shape is executed as a pushed join
+--echo #
+--let $spj_s = 0
+while (`SELECT $spj_s < $spj_nshapes`)
+{
+  --let $spj_q = `SELECT q FROM spj_shapes WHERE s = $spj_s`
+  --echo # Shape $spj_s
+  --replace_column 10 # 11 #
+  --eval EXPLAIN $spj_q
+  --let $spj_pq0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+  --source suite/ndb/include/ndb_spj_init_counts.inc
+  --source suite/ndb_spj/include/spj_run_query.inc
+  --source suite/ndb/include/ndb_spj_counts.inc
+  --let $spj_pq1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+  if ($spj_errno)
+  {
+    --echo Shape $spj_s: $spj_q
+    --echo ERROR $spj_errno: $spj_w
+    --die Test setup: a shape failed without an error insert
+  }
+  if (`SELECT $spj_pq1 <= $spj_pq0`)
+  {
+    --echo Shape $spj_s: $spj_q
+    --die Test setup: a shape was not executed as a pushed join
+  }
+  --echo $spj_res
+  --disable_query_log
+  --eval UPDATE spj_shapes SET ref = '$spj_res' WHERE s = $spj_s
+  --enable_query_log
+  --inc $spj_s
+}
+--echo All shapes were pushed
+
+--echo #
+--echo # The same results without pushdown
+--echo #
+set ndb_join_pushdown = off;
+--let $spj_s = 0
+while (`SELECT $spj_s < $spj_nshapes`)
+{
+  --let $spj_q = `SELECT q FROM spj_shapes WHERE s = $spj_s`
+  --let $spj_ref = `SELECT ref FROM spj_shapes WHERE s = $spj_s`
+  --source suite/ndb_spj/include/spj_run_query.inc
+  if (`SELECT $spj_errno <> 0 OR "$spj_res" <> "$spj_ref"`)
+  {
+    --echo Shape $spj_s: $spj_q
+    --echo pushed: $spj_ref, not pushed: $spj_res (error $spj_errno: $spj_w)
+    --die A pushed join on the fanout table gave a different result
+  }
+  --inc $spj_s
+}
+set ndb_join_pushdown = on;
+--echo Every shape gives the same result without pushdown
+
+# Settled levels before the matrix (nothing registered, nothing open)
+--let $spj_i = 0
+--let $spj_dih_base = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+while ($spj_dih_base)
+{
+  if (`SELECT $spj_i >= 100`)
+  {
+    SELECT node_id, table_id, scans FROM spj_robust_dih_scans WHERE scans > 0;
+    --die Test setup: DIH scans are registered on an idle cluster
+  }
+  --sleep 0.2
+  --inc $spj_i
+  --let $spj_dih_base = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+}
+--let $spj_i = 0
+--let $spj_frag_base = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+while ($spj_frag_base)
+{
+  if (`SELECT $spj_i >= 300`)
+  {
+    SELECT * FROM spj_robust_frag_scans WHERE conc_frag_scans > 0;
+    --die Test setup: fragment scans are open on an idle cluster
+  }
+  --sleep 0.2
+  --inc $spj_i
+  --let $spj_frag_base = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+}
+
+--disable_query_log
+CREATE TEMPORARY TABLE spj_faults (seq INT NOT NULL PRIMARY KEY,
+                                   code INT NOT NULL,
+                                   allowed VARCHAR(64) NOT NULL)
+  ENGINE=MEMORY;
+# NDB errors the query may fail with when the insert fires, as in
+# ndb_spj_robust_fault_matrix.test: 20000 OutOfOperations, 20002
+# InvalidRequest, 20003 UnknowQueryOperation, 20006 OutOfSectionMemory,
+# 20008 OutOfQueryMemory, 20015 OutOfRowMemory, 20016 NodeFailure, 20019
+# NoSuchTable ('nosuchtable': mysqld reports ER_NO_SUCH_TABLE without the
+# NDB warning), 1227/241/20021 schema version, 311 the DBDIH error of
+# 17538 / 17539.  '' (17131): the insert only spreads DIGETNODESREQ over
+# CONTINUEB rounds, the query must succeed.
+INSERT INTO spj_faults VALUES
+  ( 1, 17001, '20008'), ( 2, 17002, '20008'), ( 3, 17003, '20015'),
+  ( 4, 17004, '20008'), ( 5, 17005, '20000'), ( 6, 17006, '20003'),
+  ( 7, 17008, '20008'), ( 8, 17009, '20008'), ( 9, 17010, '20008'),
+  (10, 17012, '20008'), (11, 17013, '20002'),
+  (12, 17020, '20016'), (13, 17021, '20016'), (14, 17022, '20016'),
+  (15, 17030, '1227,241,20021'), (16, 17031, '1227,241,20021'),
+  (17, 17032, '1227,241,20021'),
+  (18, 17040, '20008'), (19, 17041, '20008'), (20, 17042, '20008'),
+  (21, 17043, '20008'),
+  (22, 17050, '20006'), (23, 17051, '20006'), (24, 17052, '20006'),
+  (25, 17053, '20006'),
+  (26, 17060, '20006'), (27, 17061, '20006'), (28, 17062, '20006'),
+  (29, 17063, '20006'),
+  (30, 17070, '20006'), (31, 17071, '20006'), (32, 17072, '20006'),
+  (33, 17080, '20006'), (34, 17081, '20006'), (35, 17082, '20006'),
+  (36, 17090, '20006'), (37, 17091, '20006'), (38, 17092, '20006'),
+  (39, 17093, '20006'),
+  (40, 17110, '1227,241,20021'), (41, 17111, '1227,241,20021'),
+  (42, 17112, '1227,241,20021'),
+  (43, 17120, '20015'), (44, 17121, '20015'), (45, 17122, '20015'),
+  (46, 17130, '20006'), (47, 17131, ''),
+  (48, 17510, '20006,20008,20015'),
+  (49, 17520, '20019,nosuchtable'), (50, 17521, '20019,nosuchtable'),
+  (51, 17534, '20008'), (52, 17535, '20006'),
+  (53, 17538, '311'), (54, 17539, '311'), (55, 17542, '20006');
+CREATE TEMPORARY TABLE spj_fail (code INT NOT NULL, shape INT NOT NULL,
+                                 what VARCHAR(512) NOT NULL) ENGINE=MEMORY;
+CREATE TEMPORARY TABLE spj_fired (code INT NOT NULL, shape INT NOT NULL)
+  ENGINE=MEMORY;
+--enable_query_log
+
+--echo #
+--echo # Run the fault matrix
+--echo #
+--let $spj_nfaults = `SELECT COUNT(*) FROM spj_faults`
+--let $spj_f = 1
+while (`SELECT $spj_f <= $spj_nfaults`)
+{
+  --let $spj_code = `SELECT code FROM spj_faults WHERE seq = $spj_f`
+  --let $spj_allowed = `SELECT allowed FROM spj_faults WHERE seq = $spj_f`
+  --let $spj_s = 0
+  while (`SELECT $spj_s < $spj_nshapes`)
+  {
+    --let $spj_q = `SELECT q FROM spj_shapes WHERE s = $spj_s`
+    --let $spj_ref = `SELECT ref FROM spj_shapes WHERE s = $spj_s`
+
+    --exec $NDB_MGM -e "all error $spj_code" >> $spj_mgm_log
+    --source suite/ndb_spj/include/spj_run_query.inc
+    --disable_query_log
+    --exec $NDB_MGM -e "all error 0" >> $spj_mgm_log
+
+    if (!$spj_errno)
+    {
+      if (`SELECT "$spj_res" <> "$spj_ref"`)
+      {
+        --eval INSERT INTO spj_fail VALUES ($spj_code, $spj_s, CONCAT('wrong result: ', "$spj_res", ' expected: ', "$spj_ref"))
+      }
+    }
+    if ($spj_errno)
+    {
+      --eval INSERT INTO spj_fired VALUES ($spj_code, $spj_s)
+      --let $spj_err = `SELECT CASE WHEN LOCATE('error ', "$spj_w") > 0 THEN SUBSTRING_INDEX(SUBSTRING("$spj_w", LOCATE('error ', "$spj_w") + 6), ' ', 1) WHEN LOCATE("doesn't exist", "$spj_w") > 0 THEN 'nosuchtable' ELSE 'none' END`
+      if (`SELECT FIND_IN_SET('$spj_err', '$spj_allowed') = 0`)
+      {
+        --eval INSERT INTO spj_fail VALUES ($spj_code, $spj_s, CONCAT('unexpected failure: ERROR $spj_errno: ', "$spj_w"))
+      }
+    }
+
+    # DIH scan registrations back to their level within 5 s
+    --let $spj_i = 0
+    --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+    --let $spj_more = `SELECT $spj_now > $spj_dih_base`
+    while ($spj_more)
+    {
+      --inc $spj_i
+      if (`SELECT $spj_i > 25`)
+      {
+        --eval INSERT INTO spj_fail VALUES ($spj_code, $spj_s, 'DIH scans leaked: $spj_dih_base -> $spj_now registered')
+        --let $spj_dih_base = $spj_now
+      }
+      if (`SELECT $spj_i <= 25`)
+      {
+        --sleep 0.2
+        --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+      }
+      --let $spj_more = `SELECT $spj_now > $spj_dih_base`
+    }
+    --let $spj_dih_base = $spj_now
+
+    # Open fragment scans back to their level within 15 s
+    --let $spj_i = 0
+    --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+    --let $spj_more = `SELECT $spj_now > $spj_frag_base`
+    while ($spj_more)
+    {
+      --inc $spj_i
+      if (`SELECT $spj_i > 75`)
+      {
+        --eval INSERT INTO spj_fail VALUES ($spj_code, $spj_s, 'fragment scans left open: $spj_frag_base -> $spj_now')
+        --let $spj_frag_base = $spj_now
+      }
+      if (`SELECT $spj_i <= 75`)
+      {
+        --sleep 0.2
+        --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+      }
+      --let $spj_more = `SELECT $spj_now > $spj_frag_base`
+    }
+    --let $spj_frag_base = $spj_now
+    --enable_query_log
+    --inc $spj_s
+  }
+  --inc $spj_f
+}
+
+--echo #
+--echo # 17542 fires in the shapes with a prune pattern on fe (0, 1, 5)
+--echo #
+SELECT shape FROM spj_fired WHERE code = 17542 ORDER BY shape;
+
+--echo #
+--echo # Scans closed after the first row (LIMIT 1)
+--echo #
+--let $spj_s = 0
+while (`SELECT $spj_s < $spj_nshapes`)
+{
+  --let $spj_q = `SELECT lim FROM spj_shapes WHERE s = $spj_s`
+  if (`SELECT '$spj_q' <> ''`)
+  {
+    --let $spj_pq0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+    --disable_query_log
+    --disable_result_log
+    --eval $spj_q
+    --enable_result_log
+    --let $spj_pq1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+    if (`SELECT $spj_pq1 <= $spj_pq0`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: not executed as a pushed join')
+    }
+
+    --let $spj_i = 0
+    --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+    while (`SELECT $spj_now > $spj_dih_base AND $spj_i <= 25`)
+    {
+      --sleep 0.2
+      --inc $spj_i
+      --let $spj_now = `SELECT IFNULL(SUM(scans), 0) FROM spj_robust_dih_scans`
+    }
+    if (`SELECT $spj_now > $spj_dih_base`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: DIH scans leaked: $spj_dih_base -> $spj_now registered')
+      --let $spj_dih_base = $spj_now
+    }
+
+    --let $spj_i = 0
+    --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+    while (`SELECT $spj_now > $spj_frag_base AND $spj_i <= 75`)
+    {
+      --sleep 0.2
+      --inc $spj_i
+      --let $spj_now = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM spj_robust_frag_scans`
+    }
+    if (`SELECT $spj_now > $spj_frag_base`)
+    {
+      --eval INSERT INTO spj_fail VALUES (0, $spj_s, 'LIMIT 1: fragment scans left open: $spj_frag_base -> $spj_now')
+      --let $spj_frag_base = $spj_now
+    }
+    --enable_query_log
+  }
+  --inc $spj_s
+}
+--echo Every shape with a LIMIT 1 form was closed after its first row
+--echo # Shape 4 with LIMIT 1
+--replace_column 10 # 11 #
+EXPLAIN SELECT STRAIGHT_JOIN o.k, y.id FROM fo AS o JOIN fp AS x ON x.b = o.k JOIN fe AS y ON y.e = o.k2 AND y.t = x.c LIMIT 1;
+
+--let $spj_nfail = `SELECT COUNT(*) FROM spj_fail`
+if ($spj_nfail)
+{
+  --echo Failures (error insert or 0 for LIMIT 1, shape, what):
+  SELECT code, shape, what FROM spj_fail ORDER BY code, shape;
+}
+--echo #
+--echo # No DBSPJ request, DBTC scan or join-aggregation state was leaked
+--echo #
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+if ($spj_nfail)
+{
+  --die Fanout fault matrix: some runs failed, see the list above
+}
+--echo Fanout fault matrix: every run failed as expected or returned the reference result, nothing leaked
+
+DROP TEMPORARY TABLE spj_shapes, spj_faults, spj_fail, spj_fired;
+DROP VIEW spj_robust_dih_scans, spj_robust_frag_scans;
+DROP TABLE fp, fe, fl, fo;
+--remove_file $spj_mgm_log

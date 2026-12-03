@@ -1,0 +1,308 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== sa-1: star, GROUP BY a column of two dimensions ===
+== Query ==
+SELECT p.p_brand, o.o_orderstatus, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand, o.o_orderstatus;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT p.p_brand, o.o_orderstatus, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand, o.o_orderstatus|
+p_brand	o_orderstatus	cnt	qty
+BRAND#11	F	200	5000
+BRAND#11	O	200	5000
+BRAND#11	P	200	5000
+BRAND#22	F	200	5100
+BRAND#22	O	200	5100
+BRAND#22	P	200	5100
+BRAND#33	F	200	5200
+BRAND#33	O	200	5200
+BRAND#33	P	200	5200
+BRAND#44	F	200	5300
+BRAND#44	O	200	5300
+BRAND#44	P	200	5300
+BRAND#55	F	200	4900
+BRAND#55	O	200	4900
+BRAND#55	P	200	4900
+
+=== sa-2: TPC-H Q9 shape ===
+== Query ==
+SELECT n.n_name, o.o_orderstatus,
+SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
+JOIN sa_partsupp AS ps ON ps.ps_partkey = l.l_partkey
+AND ps.ps_suppkey = l.l_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus;
+
+Number of output lines, including header: 76
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT n.n_name, o.o_orderstatus,
+SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
+JOIN sa_partsupp AS ps ON ps.ps_partkey = l.l_partkey
+AND ps.ps_suppkey = l.l_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus|
+n_name	o_orderstatus	amount	cnt
+NATION0	F	17640	10
+NATION0	O	17640	10
+NATION0	P	17640	10
+NATION1	F	6120	10
+NATION1	O	6120	10
+NATION1	P	6120	10
+NATION10	F	16640	10
+NATION10	O	16640	10
+NATION10	P	16640	10
+NATION11	F	11270	10
+NATION11	O	11270	10
+NATION11	P	11270	10
+NATION12	F	20560	10
+NATION12	O	20560	10
+NATION12	P	20560	10
+NATION13	F	35310	10
+NATION13	O	35310	10
+NATION13	P	35310	10
+NATION14	F	15070	10
+NATION14	O	15070	10
+NATION14	P	15070	10
+NATION15	F	21440	10
+NATION15	O	21440	10
+NATION15	P	21440	10
+NATION16	F	25590	15
+NATION16	O	25590	15
+NATION16	P	25590	15
+NATION17	F	19660	10
+NATION17	O	19660	10
+NATION17	P	19660	10
+NATION18	F	14460	10
+NATION18	O	14460	10
+NATION18	P	14460	10
+NATION19	F	16140	15
+NATION19	O	16140	15
+NATION19	P	16140	15
+NATION2	F	11320	15
+NATION2	O	11320	15
+NATION2	P	11320	15
+NATION20	F	26510	15
+NATION20	O	26510	15
+NATION20	P	26510	15
+NATION21	F	6720	10
+NATION21	O	6720	10
+NATION21	P	6720	10
+NATION22	F	5260	10
+NATION22	O	5260	10
+NATION22	P	5260	10
+NATION23	F	12810	15
+NATION23	O	12810	15
+NATION23	P	12810	15
+NATION24	F	22170	15
+NATION24	O	22170	15
+NATION24	P	22170	15
+NATION3	F	12370	15
+NATION3	O	12370	15
+NATION3	P	12370	15
+NATION4	F	10220	10
+NATION4	O	10220	10
+NATION4	P	10220	10
+NATION5	F	4890	10
+NATION5	O	4890	10
+NATION5	P	4890	10
+NATION6	F	18670	15
+NATION6	O	18670	15
+NATION6	P	18670	15
+NATION7	F	14760	10
+NATION7	O	14760	10
+NATION7	P	14760	10
+NATION8	F	1510	10
+NATION8	O	1510	10
+NATION8	P	1510	10
+NATION9	F	4420	10
+NATION9	O	4420	10
+NATION9	P	4420	10
+
+=== sa-3: snowflake with an unrelated dimension in between ===
+== Query ==
+SELECT r.r_name, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+WHERE p.p_size > 10
+GROUP BY r.r_name;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT r.r_name, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+WHERE p.p_size > 10
+GROUP BY r.r_name|
+r_name	cnt	qty
+AFRICA	480	12300
+AMERICA	480	12660
+ASIA	480	12120
+EUROPE	480	13980
+MIDEAST	480	12840
+
+=== sa-4: dimension through a unique index ===
+== Query ==
+SELECT d.d_label, o.o_orderstatus, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN sa_dim AS d ON d.d_alt = l.l_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY d.d_label, o.o_orderstatus;
+
+Number of output lines, including header: 13
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT d.d_label, o.o_orderstatus, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN sa_dim AS d ON d.d_alt = l.l_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY d.d_label, o.o_orderstatus|
+d_label	o_orderstatus	cnt
+blue	F	200
+blue	O	200
+blue	P	200
+green	F	200
+green	O	200
+green	P	200
+grey	F	200
+grey	O	200
+grey	P	200
+red	F	200
+red	O	200
+red	P	200
+
+=== sa-5: LEFT JOIN dimension last, read by the aggregation ===
+== Query ==
+SELECT p.p_brand, d.d_label, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+GROUP BY p.p_brand, d.d_label;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT p.p_brand, d.d_label, COUNT(*) AS cnt
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+GROUP BY p.p_brand, d.d_label|
+p_brand	d_label	cnt
+BRAND#11	NULL	120
+BRAND#11	blue	120
+BRAND#11	green	120
+BRAND#11	grey	120
+BRAND#11	red	120
+BRAND#22	NULL	120
+BRAND#22	blue	120
+BRAND#22	green	120
+BRAND#22	grey	120
+BRAND#22	red	120
+BRAND#33	NULL	120
+BRAND#33	blue	120
+BRAND#33	green	120
+BRAND#33	grey	120
+BRAND#33	red	120
+BRAND#44	NULL	120
+BRAND#44	blue	120
+BRAND#44	green	120
+BRAND#44	grey	120
+BRAND#44	red	120
+BRAND#55	NULL	120
+BRAND#55	blue	120
+BRAND#55	green	120
+BRAND#55	grey	120
+BRAND#55	red	120
+
+=== sa-6: filtering INNER dimension the aggregation does not read ===
+== Query ==
+SELECT o.o_orderstatus, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 10
+GROUP BY o.o_orderstatus;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT o.o_orderstatus, COUNT(*) AS cnt, SUM(l.l_quantity) AS qty
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 10
+GROUP BY o.o_orderstatus|
+o_orderstatus	cnt	qty
+F	180	4060
+O	180	4060
+P	180	4060
+
+=== sa-7: EXPLAIN pins the sa-2 chain ===
+== Explain Query ==
+
+=== sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
+Error handling: RPE
+ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
+
+=== sa-P2 (rejection): lookup after an INDEX_SCAN child, until Phase 2 ===
+Error handling: RPE
+ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

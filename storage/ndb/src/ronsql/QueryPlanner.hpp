@@ -162,6 +162,12 @@ public:
       const char *database = nullptr,
       const CteDefinition *cte_list = nullptr);
 
+  // star_schema_chain_plan.md Phase 1a: for an aggregating join, move the
+  // PK and unique-key lookups of a star into one chain in declaration
+  // order, so that the aggregation leaf (the last op) has them as tree
+  // ancestors.  Changes only tree_parent_op_idx; key sources stay.
+  static void chainForAggregation(JoinPlan &plan);
+
   static const NdbDictionary::Index *
   findOrderedIndex(const NdbDictionary::Dictionary *dict,
                    const NdbDictionary::Table *table,

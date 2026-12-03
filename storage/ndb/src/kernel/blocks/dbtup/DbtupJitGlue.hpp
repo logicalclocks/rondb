@@ -339,22 +339,36 @@ bool dbtup_jit_platform_supported();
  * error space so it can never collide with a real error code. */
 constexpr Int32 NDB_JIT_ROW_FALLBACK = -7157;
 
+/* What dbtup_jit_invoke_scan_filter decided for the current row. */
+enum DbtupJitFilterVerdict {
+  /* Keep the row. */
+  DBTUP_JIT_FILTER_ACCEPT = 0,
+  /* Reject the row: the caller TUPKEY_aborts with the program's own
+   * refuse code, the interpreter's EXIT_REFUSE disposition for scans. */
+  DBTUP_JIT_FILTER_REJECT = 1,
+  /* RONDB-1124: the JIT could not finish the row (JitState::row_fallback:
+   * a value its register model cannot represent, such as a NULL load
+   * without a guard or a BIGINT UNSIGNED; or an unexpected
+   * row_overflowed). The run is discarded; the caller runs THIS ROW on
+   * the interpreter,
+   * which gives the exact semantics, as the aggregation path does
+   * (NDB_JIT_ROW_FALLBACK). A filter only reads the row, so nothing the
+   * JIT did needs undoing. */
+  DBTUP_JIT_FILTER_FALLBACK = 2,
+  /* A helper's kernel eval failed (ronsql_jit item 12): *out_error holds
+   * the code, and the caller must TUPKEY_abort(*out_error), exactly as
+   * interpreterNextLab does for a negative handler return. */
+  DBTUP_JIT_FILTER_ERROR = 3
+};
+
 /* dbtup_jit_invoke_scan_filter runs a compiled scan filter against the
- * current row. Returns true to keep the row, false to reject it. The
- * caller maps a rejected row to TUPKEY_abort with the program's own
- * refuse code, matching the interpreter's EXIT_REFUSE disposition for
- * scans. *out_error is 0 on a verdict; non-zero (ronsql_jit item 12)
- * when a helper's kernel eval failed with that error code — then the
- * verdict is meaningless and the caller must TUPKEY_abort(*out_error),
- * exactly as interpreterNextLab does for a negative handler return. No
- * aggregation accumulators are involved; ctx.agg / ctx.join_agg stay
- * null and column reads go through Dbtup::readSingleAttributeForJit. */
-bool dbtup_jit_invoke_scan_filter(Dbtup *block_tup,
-                                  Dbtup::KeyReqStruct *req_struct,
-                                  JitEntry             entry_fn,
-                                  const Uint32        *prog_buf,
-                                  const Uint32        *param_buf,
-                                  Uint32               param_len,
-                                  int                 *out_error);
+ * current row and returns the verdict. *out_error is non-zero only with
+ * DBTUP_JIT_FILTER_ERROR. No aggregation accumulators are involved;
+ * ctx.agg / ctx.join_agg stay null and column reads go through
+ * Dbtup::readSingleAttributeForJit. */
+DbtupJitFilterVerdict dbtup_jit_invoke_scan_filter(
+    Dbtup *block_tup, Dbtup::KeyReqStruct *req_struct, JitEntry entry_fn,
+    const Uint32 *prog_buf, const Uint32 *param_buf, Uint32 param_len,
+    int *out_error);
 
 #endif /* DBTUP_JIT_GLUE_HPP_ */

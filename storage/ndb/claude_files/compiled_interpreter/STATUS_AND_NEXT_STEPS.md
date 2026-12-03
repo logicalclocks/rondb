@@ -9,6 +9,50 @@
 > Phases 0–5.0, plus Phase 5.1a). Treat `plan.md` / `phase_*.md` as
 > *design intent*; treat the source tree as ground truth.
 
+**2026-12-02 (RONDB-1124) — register ops in standalone scan filters
+(written, NOT yet built or run).** `ndb_jit_bridge_translate_scan_filter`
+passed `allow_reg_ops=0` because "NdbScanFilter never emits it and the
+per-row fallback plumbing is aggregation-only" (T47c). Since F-13,
+`NdbScanFilter::cmp_typed` emits them for two numeric columns of different
+types (READ_ATTR + BRANCH_REG_EQ_NULL per column, BRANCH_*_REG_REG), so
+every such filter fell back (`ronsql_cte_jit.ronsql_cte_dd_filter` filter-49,
+INT vs SMALLINT UNSIGNED on a CTE body's child: pin 128). Now:
+- the bridge admits register ops in scan filters; READ_ATTR + guard fuse
+  to OP_LOAD_COL_NDB_NB as on the aggregation path, so cmp_typed's shape
+  runs with no fallback at all; heap reads (`READ_*_MEM_TO_REG`) stay
+  refused there (no linked reads write the heap), register imports and
+  linked ops were refused already, and arithmetic stays refused through
+  its pending case jump (fallback edge) — a follow-up;
+- `dbtup_jit_invoke_scan_filter` returns a verdict
+  (ACCEPT/REJECT/FALLBACK/ERROR): `row_fallback` without an error code
+  (a NULL load without a guard, BIGINT UNSIGNED, FLOAT/DOUBLE behind a
+  plain load) is FALLBACK instead of `abort()`, and DBTUP runs that row on
+  the interpreter (`DbtupExecQuery.cpp`, ERROR_INSERT 4060 aborts there as
+  on the aggregation path); `row_overflowed` is FALLBACK instead of reject;
+- bridge_tests: T47c and T76e now expect REG_NOT_LOADED, new T78a (the
+  cmp_typed shape, 6 ops, two NB loads) and T78b (heap read refused).
+The four 4060 tests run no typed compare in a scan filter. Expected pin
+changes: `ronsql_cte_dd_filter` 128 → 0 (set in the result); the other
+non-zero pins (`testInterpreterTypedRegs` 1458, `ronsql_fs_fuzz_spec` 136,
+`ronsql_in_list_ranges` 96, `ronsql_basic` 32, `ronsql_case_arm_types` 28,
+`ndb_push_agg_case_arm_types` 17, `ronsql_in_list_spj` 8,
+`ronsql_cte_dd_bigquery` 2) fall where their rejects are register ops in
+scan filters.
+**Run 2026-12-02 (debug build, `8d57e468df4` + `6749613917e`):**
+bridge_tests green after T75e (a scan filter that only loads a double
+constant, pinned as refused) became an acceptance test; the four JIT
+suites green. `ronsql_cte_dd_filter` passed at 0 as predicted; one other
+pin moved, `testInterpreterTypedRegs` 1458 → 1049 (re-recorded): 409
+programs of constant loads, column loads and register compares now
+compile. The node log's fallback families of the remaining 1049 are all
+scan-filter refusals this change keeps: reason 1 (opcodes the JIT has
+no lowering for: bitwise, shifts, DIV/MOD, heap reads and writes, NULL
+and 32-bit constants, special instructions), reason 8 (ADD/MUL of two
+LOAD_DOUBLE_CONST: no double arithmetic) and reason 9 (a compare and an
+ADD of registers no instruction wrote: the interpreter fails such rows).
+The other seven non-zero pins did not move: their rejects are not
+register ops in scan filters.
+
 ## Session 2026-09-04 — rebase onto latest CTE development + stable merges
 
 - **CompiledInterpreter is now runtime-settable via MGM SET**:

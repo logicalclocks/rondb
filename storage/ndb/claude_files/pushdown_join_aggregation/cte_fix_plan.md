@@ -453,6 +453,11 @@ Lower priority; some may be intentional scope limits — confirm before building
   and the 32-node tree budget.  Done when Q9's skip is cleared and it
   matches mysqld.
 
+  **Moved (2026-11-27) to `star_schema_chain_plan.md`.**  Its Phase 1a
+  chains the INNER PK / unique-key lookups of an aggregating join in FROM
+  order (`QueryPlanner::chainForAggregation`) and clears Q9's skip.  The
+  CTE shapes J16/J17 are its Phase 3.
+
 ---
 
 ## Working method

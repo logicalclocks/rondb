@@ -187,6 +187,34 @@ CREATE TABLE tx (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
 COMMENT="NDB_TABLE=FULLY_REPLICATED=1,PARTITION_HASH=1:1:2";
 ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH is not supported for fully replicated tables'
 #
+# Negative create cases: column order of the base key. NDB orders the
+# primary key columns by their position in the table, and the base
+# key is the first of them: they must be the first columns of
+# PRIMARY KEY (...), in its order.
+#
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:1";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
+CREATE TABLE tx (b INT NOT NULL, x INT, a INT NOT NULL, PRIMARY KEY (a,b))
+ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
+CREATE TABLE tx (b INT NOT NULL, a INT NOT NULL, c INT NOT NULL,
+PRIMARY KEY (a,b,c)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=2:1:2";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
+CREATE TABLE tx (x INT, a INT NOT NULL, c INT NOT NULL, b INT NOT NULL,
+PRIMARY KEY (a,b,c)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:2:2";
+DROP TABLE tx;
+CREATE TABLE tx (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b)) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_HASH=1:1:2";
+ALTER TABLE tx MODIFY a INT NOT NULL AFTER b;
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_HASH base key columns must lead the PK in table order'
+DROP TABLE tx;
+#
 # Alter tests: PARTITION_HASH is preserved across unrelated alters
 #
 ALTER TABLE t2 COMMENT="unrelated comment";

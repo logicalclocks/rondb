@@ -1,0 +1,901 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== cb-1: INNER, scalar, 3000 parent rows ===
+== Query ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, SUM(oc.sp) AS ssp, SUM(oc.n) AS sn
+FROM lineitem AS l JOIN oc ON oc.ok = l.l_orderkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, SUM(oc.sp) AS ssp, SUM(oc.n) AS sn
+FROM lineitem AS l JOIN oc ON oc.ok = l.l_orderkey|
+cnt	ssp	sn
+1200	600	1200
+
+=== cb-2: LEFT, scalar, NULL rows of the misses ===
+== Query ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oc.n) AS matched, SUM(oc.sp) AS ssp,
+MIN(oc.n) AS mn
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oc.n) AS matched, SUM(oc.sp) AS ssp,
+MIN(oc.n) AS mn
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey|
+cnt	matched	ssp	mn
+3000	1200	600	1
+
+=== cb-3: LEFT, GROUP BY a parent column (per-key AttrInfo) ===
+== Query ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, COUNT(oc.n) AS matched,
+SUM(oc.sp) AS ssp
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY l.l_linenumber;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, COUNT(oc.n) AS matched,
+SUM(oc.sp) AS ssp
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY l.l_linenumber|
+l_linenumber	cnt	matched	ssp
+1	1500	600	300
+2	1500	600	300
+
+=== cb-4: INNER, GROUP BY a parent column (50 groups) ===
+== Query ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, SUM(oc.sp) AS ssp, MAX(oc.n) AS mx
+FROM lineitem AS l JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY l.l_suppkey;
+
+Number of output lines, including header: 41
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, SUM(oc.sp) AS ssp, MAX(oc.n) AS mx
+FROM lineitem AS l JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY l.l_suppkey|
+l_suppkey	cnt	ssp	mx
+1	30	30	1
+10	30	30	1
+11	30	30	1
+12	30	0	1
+13	30	0	1
+15	30	30	1
+16	30	30	1
+17	30	0	1
+18	30	0	1
+2	30	0	1
+20	30	30	1
+21	30	30	1
+22	30	0	1
+23	30	0	1
+25	30	30	1
+26	30	30	1
+27	30	0	1
+28	30	0	1
+3	30	0	1
+30	30	30	1
+31	30	30	1
+32	30	0	1
+33	30	0	1
+35	30	30	1
+36	30	30	1
+37	30	0	1
+38	30	0	1
+40	30	30	1
+41	30	30	1
+42	30	0	1
+43	30	0	1
+45	30	30	1
+46	30	30	1
+47	30	0	1
+48	30	0	1
+5	30	30	1
+50	30	30	1
+6	30	30	1
+7	30	0	1
+8	30	0	1
+
+=== cb-5: LEFT, GROUP BY the join column, NULL-only groups ===
+== Query ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey)
+SELECT l.l_partkey, COUNT(*) AS cnt, COUNT(pc.n) AS matched,
+MAX(pc.sz) AS msz
+FROM lineitem AS l LEFT JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey;
+
+Number of output lines, including header: 101
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey)
+SELECT l.l_partkey, COUNT(*) AS cnt, COUNT(pc.n) AS matched,
+MAX(pc.sz) AS msz
+FROM lineitem AS l LEFT JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey|
+l_partkey	cnt	matched	msz
+1	30	30	2
+10	30	30	11
+100	30	30	1
+11	30	30	12
+12	30	30	13
+13	30	30	14
+14	30	30	15
+15	30	30	16
+16	30	30	17
+17	30	30	18
+18	30	30	19
+19	30	30	20
+2	30	30	3
+20	30	30	21
+21	30	30	22
+22	30	30	23
+23	30	30	24
+24	30	30	25
+25	30	0	NULL
+26	30	0	NULL
+27	30	0	NULL
+28	30	0	NULL
+29	30	0	NULL
+3	30	30	4
+30	30	0	NULL
+31	30	0	NULL
+32	30	0	NULL
+33	30	0	NULL
+34	30	0	NULL
+35	30	0	NULL
+36	30	0	NULL
+37	30	0	NULL
+38	30	0	NULL
+39	30	0	NULL
+4	30	30	5
+40	30	0	NULL
+41	30	0	NULL
+42	30	0	NULL
+43	30	0	NULL
+44	30	0	NULL
+45	30	0	NULL
+46	30	0	NULL
+47	30	0	NULL
+48	30	0	NULL
+49	30	0	NULL
+5	30	30	6
+50	30	30	1
+51	30	30	2
+52	30	30	3
+53	30	30	4
+54	30	30	5
+55	30	30	6
+56	30	30	7
+57	30	30	8
+58	30	30	9
+59	30	30	10
+6	30	30	7
+60	30	30	11
+61	30	30	12
+62	30	30	13
+63	30	30	14
+64	30	30	15
+65	30	30	16
+66	30	30	17
+67	30	30	18
+68	30	30	19
+69	30	30	20
+7	30	30	8
+70	30	30	21
+71	30	30	22
+72	30	30	23
+73	30	30	24
+74	30	30	25
+75	30	0	NULL
+76	30	0	NULL
+77	30	0	NULL
+78	30	0	NULL
+79	30	0	NULL
+8	30	30	9
+80	30	0	NULL
+81	30	0	NULL
+82	30	0	NULL
+83	30	0	NULL
+84	30	0	NULL
+85	30	0	NULL
+86	30	0	NULL
+87	30	0	NULL
+88	30	0	NULL
+89	30	0	NULL
+9	30	30	10
+90	30	0	NULL
+91	30	0	NULL
+92	30	0	NULL
+93	30	0	NULL
+94	30	0	NULL
+95	30	0	NULL
+96	30	0	NULL
+97	30	0	NULL
+98	30	0	NULL
+99	30	0	NULL
+
+=== cb-6: INNER twin of cb-5 ===
+== Query ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey)
+SELECT l.l_partkey, COUNT(*) AS cnt, SUM(pc.n) AS sn, MAX(pc.sz) AS msz
+FROM lineitem AS l JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey;
+
+Number of output lines, including header: 51
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey)
+SELECT l.l_partkey, COUNT(*) AS cnt, SUM(pc.n) AS sn, MAX(pc.sz) AS msz
+FROM lineitem AS l JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey|
+l_partkey	cnt	sn	msz
+1	30	30	2
+10	30	30	11
+100	30	30	1
+11	30	30	12
+12	30	30	13
+13	30	30	14
+14	30	30	15
+15	30	30	16
+16	30	30	17
+17	30	30	18
+18	30	30	19
+19	30	30	20
+2	30	30	3
+20	30	30	21
+21	30	30	22
+22	30	30	23
+23	30	30	24
+24	30	30	25
+3	30	30	4
+4	30	30	5
+5	30	30	6
+50	30	30	1
+51	30	30	2
+52	30	30	3
+53	30	30	4
+54	30	30	5
+55	30	30	6
+56	30	30	7
+57	30	30	8
+58	30	30	9
+59	30	30	10
+6	30	30	7
+60	30	30	11
+61	30	30	12
+62	30	30	13
+63	30	30	14
+64	30	30	15
+65	30	30	16
+66	30	30	17
+67	30	30	18
+68	30	30	19
+69	30	30	20
+7	30	30	8
+70	30	30	21
+71	30	30	22
+72	30	30	23
+73	30	30	24
+74	30	30	25
+8	30	30	9
+9	30	30	10
+
+=== cb-7: LEFT, GROUP BY a CTE column, a NULL group of misses ===
+== Query ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT oc.sp, COUNT(*) AS cnt
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY oc.sp;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (
+SELECT o_orderkey AS ok, SUM(o_shippriority) AS sp, COUNT(*) AS n
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey)
+SELECT oc.sp, COUNT(*) AS cnt
+FROM lineitem AS l LEFT JOIN oc ON oc.ok = l.l_orderkey
+GROUP BY oc.sp|
+sp	cnt
+0	600
+1	600
+NULL	1800
+
+=== cb-8: the TPC-H Q13 shape ===
+== Query ==
+WITH c_orders AS (
+SELECT o_custkey AS ck, COUNT(*) AS c_count
+FROM orders WHERE o_shippriority < 2 GROUP BY o_custkey)
+SELECT c_orders.c_count, COUNT(*) AS custdist
+FROM customer AS c LEFT JOIN c_orders ON c_orders.ck = c.c_custkey
+GROUP BY c_orders.c_count;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH c_orders AS (
+SELECT o_custkey AS ck, COUNT(*) AS c_count
+FROM orders WHERE o_shippriority < 2 GROUP BY o_custkey)
+SELECT c_orders.c_count, COUNT(*) AS custdist
+FROM customer AS c LEFT JOIN c_orders ON c_orders.ck = c.c_custkey
+GROUP BY c_orders.c_count|
+c_count	custdist
+5	120
+NULL	180
+
+=== cb-9: CTE lookup in a CTE body, INNER ===
+== Query ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey),
+ls AS (
+SELECT l.l_linenumber AS ln, COUNT(*) AS cnt, SUM(pc.n) AS sn,
+MAX(pc.sz) AS msz
+FROM lineitem AS l JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_linenumber)
+SELECT ln, cnt, sn, msz FROM ls;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey),
+ls AS (
+SELECT l.l_linenumber AS ln, COUNT(*) AS cnt, SUM(pc.n) AS sn,
+MAX(pc.sz) AS msz
+FROM lineitem AS l JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_linenumber)
+SELECT ln, cnt, sn, msz FROM ls|
+ln	cnt	sn	msz
+1	750	750	25
+2	750	750	25
+
+=== cb-10: CTE lookup in a CTE body, LEFT, NULL rows into the CTE ===
+== Query ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey),
+ls AS (
+SELECT l.l_partkey AS lp, COUNT(*) AS cnt, SUM(pc.n) AS sn,
+MAX(pc.sz) AS msz
+FROM lineitem AS l LEFT JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey)
+SELECT lp, cnt, sn, msz FROM ls;
+
+Number of output lines, including header: 101
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pc AS (
+SELECT p_partkey AS pk, COUNT(*) AS n, MAX(p_size) AS sz
+FROM part WHERE p_size <= 25 GROUP BY p_partkey),
+ls AS (
+SELECT l.l_partkey AS lp, COUNT(*) AS cnt, SUM(pc.n) AS sn,
+MAX(pc.sz) AS msz
+FROM lineitem AS l LEFT JOIN pc ON pc.pk = l.l_partkey
+GROUP BY l.l_partkey)
+SELECT lp, cnt, sn, msz FROM ls|
+lp	cnt	sn	msz
+1	30	30	2
+10	30	30	11
+100	30	30	1
+11	30	30	12
+12	30	30	13
+13	30	30	14
+14	30	30	15
+15	30	30	16
+16	30	30	17
+17	30	30	18
+18	30	30	19
+19	30	30	20
+2	30	30	3
+20	30	30	21
+21	30	30	22
+22	30	30	23
+23	30	30	24
+24	30	30	25
+25	30	NULL	NULL
+26	30	NULL	NULL
+27	30	NULL	NULL
+28	30	NULL	NULL
+29	30	NULL	NULL
+3	30	30	4
+30	30	NULL	NULL
+31	30	NULL	NULL
+32	30	NULL	NULL
+33	30	NULL	NULL
+34	30	NULL	NULL
+35	30	NULL	NULL
+36	30	NULL	NULL
+37	30	NULL	NULL
+38	30	NULL	NULL
+39	30	NULL	NULL
+4	30	30	5
+40	30	NULL	NULL
+41	30	NULL	NULL
+42	30	NULL	NULL
+43	30	NULL	NULL
+44	30	NULL	NULL
+45	30	NULL	NULL
+46	30	NULL	NULL
+47	30	NULL	NULL
+48	30	NULL	NULL
+49	30	NULL	NULL
+5	30	30	6
+50	30	30	1
+51	30	30	2
+52	30	30	3
+53	30	30	4
+54	30	30	5
+55	30	30	6
+56	30	30	7
+57	30	30	8
+58	30	30	9
+59	30	30	10
+6	30	30	7
+60	30	30	11
+61	30	30	12
+62	30	30	13
+63	30	30	14
+64	30	30	15
+65	30	30	16
+66	30	30	17
+67	30	30	18
+68	30	30	19
+69	30	30	20
+7	30	30	8
+70	30	30	21
+71	30	30	22
+72	30	30	23
+73	30	30	24
+74	30	30	25
+75	30	NULL	NULL
+76	30	NULL	NULL
+77	30	NULL	NULL
+78	30	NULL	NULL
+79	30	NULL	NULL
+8	30	30	9
+80	30	NULL	NULL
+81	30	NULL	NULL
+82	30	NULL	NULL
+83	30	NULL	NULL
+84	30	NULL	NULL
+85	30	NULL	NULL
+86	30	NULL	NULL
+87	30	NULL	NULL
+88	30	NULL	NULL
+89	30	NULL	NULL
+9	30	30	10
+90	30	NULL	NULL
+91	30	NULL	NULL
+92	30	NULL	NULL
+93	30	NULL	NULL
+94	30	NULL	NULL
+95	30	NULL	NULL
+96	30	NULL	NULL
+97	30	NULL	NULL
+98	30	NULL	NULL
+99	30	NULL	NULL
+
+=== cb-11: a real-table lookup before the CTE lookup ===
+== Query ==
+WITH cc AS (
+SELECT o_custkey AS ck, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, COUNT(cc.n) AS matched, SUM(cc.sp) AS ssp
+FROM lineitem AS l
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+LEFT JOIN cc ON cc.ck = o.o_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH cc AS (
+SELECT o_custkey AS ck, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, COUNT(cc.n) AS matched, SUM(cc.sp) AS ssp
+FROM lineitem AS l
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+LEFT JOIN cc ON cc.ck = o.o_custkey|
+cnt	matched	ssp
+3000	1200	3000
+
+=== cb-12: the offline_fs_multi shape, a batched middle CTE lookup ===
+== Query ==
+WITH order_stats AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt, SUM(o_shippriority) AS sp
+FROM orders GROUP BY o_custkey),
+recent_stats AS (
+SELECT o_custkey AS k2, COUNT(*) AS recent_cnt
+FROM orders WHERE o_orderkey > 1350 GROUP BY o_custkey)
+SELECT c.c_nationkey, COUNT(*) AS cnt, SUM(order_stats.cnt) AS so,
+SUM(order_stats.sp) AS ssp, SUM(recent_stats.recent_cnt) AS sr
+FROM customer AS c
+JOIN order_stats ON order_stats.k = c.c_custkey
+JOIN recent_stats ON recent_stats.k2 = c.c_custkey
+GROUP BY c.c_nationkey;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH order_stats AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt, SUM(o_shippriority) AS sp
+FROM orders GROUP BY o_custkey),
+recent_stats AS (
+SELECT o_custkey AS k2, COUNT(*) AS recent_cnt
+FROM orders WHERE o_orderkey > 1350 GROUP BY o_custkey)
+SELECT c.c_nationkey, COUNT(*) AS cnt, SUM(order_stats.cnt) AS so,
+SUM(order_stats.sp) AS ssp, SUM(recent_stats.recent_cnt) AS sr
+FROM customer AS c
+JOIN order_stats ON order_stats.k = c.c_custkey
+JOIN recent_stats ON recent_stats.k2 = c.c_custkey
+GROUP BY c.c_nationkey|
+c_nationkey	cnt	so	ssp	sr
+0	6	30	0	6
+1	6	30	30	6
+10	6	30	0	6
+11	6	30	30	6
+12	6	30	60	6
+13	6	30	90	6
+14	6	30	120	6
+15	6	30	0	6
+16	6	30	30	6
+17	6	30	60	6
+18	6	30	90	6
+19	6	30	120	6
+2	6	30	60	6
+20	6	30	0	6
+21	6	30	30	6
+22	6	30	60	6
+23	6	30	90	6
+24	6	30	120	6
+3	6	30	90	6
+4	6	30	120	6
+5	6	30	0	6
+6	6	30	30	6
+7	6	30	60	6
+8	6	30	90	6
+9	6	30	120	6
+
+=== cb-13: INNER middle, INNER leaf, both with misses ===
+== Query ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn, SUM(oa.sp) AS ssp,
+SUM(ob.mp) AS smp, SUM(ob.n2) AS sn2
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn, SUM(oa.sp) AS ssp,
+SUM(ob.mp) AS smp, SUM(ob.n2) AS sn2
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber|
+l_linenumber	cnt	sn	ssp	smp	sn2
+1	300	300	300	300	300
+2	300	300	300	300	300
+
+=== cb-14: LEFT middle, LEFT leaf, scalar ===
+== Query ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey|
+cnt	ma	ssp	mb	smp
+3000	1200	600	2400	6000
+
+=== cb-15: LEFT middle, INNER leaf keyed on the root ===
+== Query ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_suppkey;
+
+Number of output lines, including header: 51
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_suppkey|
+l_suppkey	cnt	ma	ssp	smp
+1	60	30	30	120
+10	60	30	30	150
+11	60	30	30	120
+12	30	0	NULL	90
+13	30	0	NULL	60
+14	60	0	NULL	180
+15	60	30	30	150
+16	60	30	30	120
+17	30	0	NULL	90
+18	30	0	NULL	60
+19	60	0	NULL	180
+2	30	0	NULL	90
+20	60	30	30	150
+21	60	30	30	120
+22	30	0	NULL	90
+23	30	0	NULL	60
+24	60	0	NULL	180
+25	60	30	30	150
+26	60	30	30	120
+27	30	0	NULL	90
+28	30	0	NULL	60
+29	60	0	NULL	180
+3	30	0	NULL	60
+30	60	30	30	150
+31	60	30	30	120
+32	30	0	NULL	90
+33	30	0	NULL	60
+34	60	0	NULL	180
+35	60	30	30	150
+36	60	30	30	120
+37	30	0	NULL	90
+38	30	0	NULL	60
+39	60	0	NULL	180
+4	60	0	NULL	180
+40	60	30	30	150
+41	60	30	30	120
+42	30	0	NULL	90
+43	30	0	NULL	60
+44	60	0	NULL	180
+45	60	30	30	150
+46	60	30	30	120
+47	30	0	NULL	90
+48	30	0	NULL	60
+49	60	0	NULL	180
+5	60	30	30	150
+50	60	30	30	150
+6	60	30	30	120
+7	30	0	NULL	90
+8	30	0	NULL	60
+9	60	0	NULL	180
+
+=== cb-16: INNER middle, LEFT leaf ===
+== Query ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn,
+COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oa AS (
+SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+ob AS (
+SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn,
+COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber|
+l_linenumber	cnt	sn	mb	smp
+1	600	600	300	300
+2	600	600	300	300
+
+=== cb-17: a wide VARCHAR GROUP BY key on the middle, fragmented reply ===
+== Query ==
+WITH wa AS (
+SELECT tag AS tg, COUNT(*) AS n, SUM(v) AS sv
+FROM cbw WHERE id <= 1200 GROUP BY tag),
+wb AS (
+SELECT tag AS tg2, MAX(v) AS mv, COUNT(*) AS n2
+FROM cbw WHERE id > 300 GROUP BY tag)
+SELECT wa.tg, COUNT(*) AS cnt, SUM(wa.n) AS sn, SUM(wa.sv) AS ssv,
+MAX(wb.mv) AS mmv, SUM(wb.n2) AS sn2
+FROM cbw AS p
+JOIN wa ON wa.tg = p.tag
+JOIN wb ON wb.tg2 = p.tag
+GROUP BY wa.tg;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH wa AS (
+SELECT tag AS tg, COUNT(*) AS n, SUM(v) AS sv
+FROM cbw WHERE id <= 1200 GROUP BY tag),
+wb AS (
+SELECT tag AS tg2, MAX(v) AS mv, COUNT(*) AS n2
+FROM cbw WHERE id > 300 GROUP BY tag)
+SELECT wa.tg, COUNT(*) AS cnt, SUM(wa.n) AS sn, SUM(wa.sv) AS ssv,
+MAX(wb.mv) AS mmv, SUM(wb.n2) AS sn2
+FROM cbw AS p
+JOIN wa ON wa.tg = p.tag
+JOIN wb ON wb.tg2 = p.tag
+GROUP BY wa.tg|
+tg	cnt	sn	ssv	mmv	sn2
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww002	150	22500	66600	6	22500
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww003	150	22500	67950	6	22500
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww004	150	22500	67200	6	22500
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww005	150	22500	67500	6	22500
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww006	150	22500	67800	6	22500
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww007	150	22500	67050	6	22500

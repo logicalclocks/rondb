@@ -28,6 +28,8 @@ package shell
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,6 +117,20 @@ type RonSQLBenchQuery struct {
 	// MySQLSession is system variables the MySQL connections of a run or an
 	// EXPLAIN set, name to value (.bench_tpch: tpchJoinAggVar).
 	MySQLSession map[string]string
+	// TimedRunProbe, when set, is called right before the timed requests
+	// of a run start, after the warmup; the function it returns is called
+	// right after they end, with the number of requests sent (.bench_tpch:
+	// the DBSPJ counters of the timed requests, tpchSPJProbe).
+	TimedRunProbe func() func(requests int64)
+}
+
+// startTimedRunProbe calls the query's TimedRunProbe and returns the
+// function to call when the timed requests end.
+func (q *RonSQLBenchQuery) startTimedRunProbe() func(requests int64) {
+	if q.TimedRunProbe == nil {
+		return func(int64) {}
+	}
+	return q.TimedRunProbe()
 }
 
 // sqlBenchName is the query's name in the .bench_sql namespace.
@@ -1003,6 +1019,7 @@ func (s *Shell) listRonSQLBenchQueries() {
 	printFSHWCategory(false)
 	fmt.Println()
 	fmt.Println("    all                  Run every RonSQL-capable query sequentially (fs_hw only when fs_bench is loaded)")
+	fmt.Println("    @<file>              Run the one statement a file holds: .bench_ronsql @<file> [T] [N] [database]")
 	fmt.Println()
 	fmt.Println("  Queries run against the tpch database - run .load_tpch first.")
 	fmt.Println("  Defaults: T=1 thread, N=10 requests per thread.")
@@ -1444,6 +1461,63 @@ func (s *Shell) runBenchRonSQL(name string, numThreads, numOps int) error {
 	return s.runBenchRonSQLQuery(q, numThreads, numOps)
 }
 
+// ronsqlBenchFilePrefix marks the argument of .bench_ronsql that names a
+// file holding the statement, where a registered query has its name.
+const ronsqlBenchFilePrefix = "@"
+
+// ronsqlBenchFileUsage is the form of .bench_ronsql that takes a file.
+const ronsqlBenchFileUsage = "usage: .bench_ronsql @<file> [T] [N] [database]"
+
+// ronsqlBenchFileQuery is the statement of a file as an entry the
+// .bench_ronsql runner takes.  It is for a statement that has no place in a
+// registry yet, a rewrite to try: the run has the warmup request, the loop
+// and the statistics of a named query, so its figures compare with theirs.
+//
+// The file holds one statement.  It is sent as written, with a semicolon
+// added when it ends without one (RonSQL wants one, executeRonSQL): no
+// placeholder is filled in.  A path may start with ~/ and has no blanks
+// (the shell splits a command at them).
+func ronsqlBenchFileQuery(path, database string) (*RonSQLBenchQuery, error) {
+	file := path
+	if strings.HasPrefix(file, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("cannot expand ~ in %s: %w", path, err)
+		}
+		file = filepath.Join(home, file[len("~/"):])
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the statement to run: %w", err)
+	}
+	sql := strings.TrimSpace(string(data))
+	if sql == "" {
+		return nil, fmt.Errorf("%s is empty: it must hold one RonSQL statement", path)
+	}
+	if !strings.HasSuffix(sql, ";") {
+		sql += ";"
+	}
+	return &RonSQLBenchQuery{
+		Name:        filepath.Base(file),
+		Description: fmt.Sprintf("The statement of %s, in database %s", path, database),
+		Database:    database,
+		SQL:         sql,
+	}, nil
+}
+
+// runBenchRonSQLFile runs the statement of a file as runBenchRonSQL runs a
+// named query.
+func (s *Shell) runBenchRonSQLFile(path, database string, numThreads, numOps int) error {
+	if path == "" || database == "" {
+		return fmt.Errorf("%s", ronsqlBenchFileUsage)
+	}
+	q, err := ronsqlBenchFileQuery(path, database)
+	if err != nil {
+		return err
+	}
+	return s.runBenchRonSQLQuery(q, numThreads, numOps)
+}
+
 // benchRunStats holds the figures of one benchmark run, for a caller that
 // prints a summary over several runs (.bench_tpch).
 type benchRunStats struct {
@@ -1572,6 +1646,7 @@ func (s *Shell) benchRonSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*
 	for t := range phaseParts {
 		phaseParts[t] = newPhaseSamples(numOps)
 	}
+	probeDone := q.startTimedRunProbe()
 	benchStart := time.Now()
 	stopProgress := benchProgressReporter(totalOps, &doneOps, errorCollector, benchStart)
 
@@ -1607,6 +1682,7 @@ func (s *Shell) benchRonSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*
 	wg.Wait()
 	stopProgress()
 	benchDuration := time.Since(benchStart)
+	probeDone(doneOps + errorCollector.Count())
 
 	printBenchResults("RonSQL", q.Name, doneOps, benchDuration, latencyCollector, errorCollector)
 	mergePhaseSamples(phaseParts).Print(doneOps)
@@ -1731,6 +1807,7 @@ func (s *Shell) benchSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*ben
 	var wg sync.WaitGroup
 	latencyCollector := NewLatencyCollector()
 	errorCollector := NewErrorCollector()
+	probeDone := q.startTimedRunProbe()
 	benchStart := time.Now()
 	stopProgress := benchProgressReporter(totalOps, &doneOps, errorCollector, benchStart)
 
@@ -1758,6 +1835,7 @@ func (s *Shell) benchSQLQuery(q *RonSQLBenchQuery, numThreads, numOps int) (*ben
 	wg.Wait()
 	stopProgress()
 	benchDuration := time.Since(benchStart)
+	probeDone(doneOps + errorCollector.Count())
 
 	printBenchResults("SQL", name, doneOps, benchDuration, latencyCollector, errorCollector)
 	return newBenchRunStats(doneOps, len(warmupRows), warmupDur, latencyCollector, errorCollector), nil

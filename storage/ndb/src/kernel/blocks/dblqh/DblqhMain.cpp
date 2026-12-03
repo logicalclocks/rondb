@@ -22053,6 +22053,49 @@ emitCteOutputAggSlot(const JoinAggInterpreter *interp,
 }
 
 /**
+ * appendCteParentLinked — the parent linked columns of a CTE probe: the
+ * subroutine region of its AttrInfo after the paramLen word, which
+ * DBSPJ expanded from the parent row.  Copied to outBuf at *linkedPos
+ * (step 1 of buildCteLinkedBuffer, and the start of the NULL-extended
+ * row of feedCteNullRow).  Nothing without an AttrInfo or with an
+ * empty subroutine region.  Returns false when the AttrInfo regions run
+ * past attrInfoLen or the columns do not fit in ZATTR_BUFFER_SIZE words.
+ */
+bool Dblqh::appendCteParentLinked(const Uint32 *attrInfoBuf,
+                                  Uint32 attrInfoLen,
+                                  Uint32 *outBuf,
+                                  Uint32 *linkedPos) {
+  if (attrInfoBuf == nullptr || attrInfoLen < 5) {
+    return true;
+  }
+  jam();
+  CteAttrInfoRegions regions;
+  if (unlikely(!parseCteAttrInfo(attrInfoBuf, attrInfoLen, regions))) {
+    jam();
+    return false;
+  }
+
+  if (regions.subLen > 1) {
+    jam();
+    /* Skip the paramLen word (same as prepareAndHandleJoinAggRow) */
+    const Uint32 *parentLinked = &attrInfoBuf[regions.subStart + 1];
+    const Uint32 parentLinkedLen = regions.subLen - 1;
+
+    /* Cannot fail while the section is at most ZATTR_BUFFER_SIZE
+     * words, as CTE_LOOKUP_REQ and CTE_SCAN_REQ require. */
+    if (unlikely(*linkedPos > ZATTR_BUFFER_SIZE ||
+                 parentLinkedLen > ZATTR_BUFFER_SIZE - *linkedPos)) {
+      jam();
+      return false;
+    }
+    memcpy(&outBuf[*linkedPos], parentLinked,
+           parentLinkedLen * sizeof(Uint32));
+    *linkedPos += parentLinkedLen;
+  }
+  return true;
+}
+
+/**
  * buildCteLinkedBuffer — assemble linked_attr_data for a CTE group row.
  *
  * Layout per entry (CTE virt-column inline encoding,
@@ -22100,30 +22143,10 @@ bool Dblqh::buildCteLinkedBuffer(const JoinAggInterpreter *interp,
   /* Step 1: Prepend parent linked columns from AttrInfo subroutine section.
    * These are expanded by DBSPJ from the parent row's linked projection
    * (same format as LQHKEYREQ interpreter subroutine section). */
-  if (attrInfoBuf != nullptr && attrInfoLen >= 5) {
+  if (unlikely(!appendCteParentLinked(attrInfoBuf, attrInfoLen, outBuf,
+                                      &linkedPos))) {
     jam();
-    CteAttrInfoRegions regions;
-    if (unlikely(!parseCteAttrInfo(attrInfoBuf, attrInfoLen, regions))) {
-      jam();
-      return false;
-    }
-
-    if (regions.subLen > 1) {
-      jam();
-      /* Skip the paramLen word (same as prepareAndHandleJoinAggRow) */
-      const Uint32 *parentLinked = &attrInfoBuf[regions.subStart + 1];
-      const Uint32 parentLinkedLen = regions.subLen - 1;
-
-      /* Cannot fail while the section is at most ZATTR_BUFFER_SIZE
-       * words, as CTE_LOOKUP_REQ and CTE_SCAN_REQ require. */
-      if (unlikely(parentLinkedLen > ZATTR_BUFFER_SIZE)) {
-        jam();
-        return false;
-      }
-      memcpy(&outBuf[linkedPos], parentLinked,
-             parentLinkedLen * sizeof(Uint32));
-      linkedPos += parentLinkedLen;
-    }
+    return false;
   }
 
   /* Resolve per-GB-column type info from the source aggregator.
@@ -23066,6 +23089,29 @@ singleRowCteProbe(JoinAggInterpreter *interp,
   return groupData;
 }
 
+/**
+ * Normalize each GB column's AttributeHeader attrId of a probe key to its
+ * position (0..N-1) so the key matches the normalized stored keys of a
+ * grouped CTE.  DBSPJ builds keys from constants (attrId=0) or
+ * linkedValues (source attrId), so incoming keys are inconsistent.
+ * Matches the insertion-time normalization in JoinAggInterpreter when
+ * m_cte_mode is set.  Preserves byteSize + NULL bit (low 16).  Shared by
+ * CTE_LOOKUP_REQ and CTE_LOOKUP_BATCH_REQ.
+ */
+static void
+normalizeCteLookupKey(const JoinAggInterpreter *interp, Uint32 *keyBuf,
+                      Uint32 keyLenBytes)
+{
+  const Uint32 n_gb_cols = interp->n_gb_cols();
+  const Uint32 keyWords = (keyLenBytes + 3) >> 2;
+  Uint32 kp = 0;
+  for (Uint32 i = 0; i < n_gb_cols && kp < keyWords; i++) {
+    const Uint32 dataSize = AttributeHeader::getDataSize(keyBuf[kp]);
+    keyBuf[kp] = (i << 16) | (keyBuf[kp] & 0x0000FFFF);
+    kp += 1 + dataSize;
+  }
+}
+
 void Dblqh::cteLookupReqImpl(Signal *signal) {
   /* Not const: keyLen is overridden below with the stored key length. */
   CteLookupReq req =
@@ -23084,70 +23130,10 @@ void Dblqh::cteLookupReqImpl(Signal *signal) {
   SectionHandle handle(this, signal);
 
 #ifdef ERROR_INSERT
-  /* Test-delayed lookups survive in our local timer queue after the
-   * original sender fails. Carry its connection generation in a local
-   * trailer so clearing the insert cannot send an old TreeNode pointer
-   * back to a restarted DBSPJ. This is not part of the wire protocol. */
-  const Uint32 requesterNode = refToNode(req.senderRef);
-  const NodeInfo &requester = getNodeInfo(requesterNode);
-  const Uint32 requesterConnectCount = requester.m_connectCount;
-  const Uint32 delayedLookupLength = CteLookupReq::SignalLength + 1;
-  Uint32 lookupSignalLength = signal->getLength();
-  const bool delayedLookup =
-      signal->getSendersBlockRef() == reference() &&
-      lookupSignalLength == delayedLookupLength;
-  if (delayedLookup || ERROR_INSERTED(5131) || ERROR_INSERTED(5141)) {
-    if (requesterNode != getOwnNodeId() &&
-        (!requester.m_connected ||
-         (delayedLookup &&
-          signal->theData[CteLookupReq::SignalLength] !=
-              requesterConnectCount))) {
-      jam();
-      // The requester is gone; drop its saved sections without a reply.
-      releaseSections(handle);
-      return;
-    }
-    if (!delayedLookup) {
-      jam();
-      ndbrequire(lookupSignalLength == CteLookupReq::SignalLength);
-      signal->theData[CteLookupReq::SignalLength] = requesterConnectCount;
-      lookupSignalLength = delayedLookupLength;
-    }
-  }
-
-  if (ERROR_INSERTED(5131)) {
+  if (cteLookupHeldByErrorInsert(signal, GSN_CTE_LOOKUP_REQ,
+                                 CteLookupReq::SignalLength, req.senderRef,
+                                 handle)) {
     jam();
-    /* Test hook: hold ONE lookup 50 ms so its reply is in flight when a
-     * test kills the target node or closes the request. */
-    CLEAR_ERROR_INSERT_VALUE;
-    sendSignalWithDelay(reference(), GSN_CTE_LOOKUP_REQ, signal, 50,
-                        lookupSignalLength, &handle);
-    return;
-  }
-  if (ERROR_INSERTED(5141)) {
-    jam();
-    /* Test hook (NF-3): hold EVERY inbound CTE lookup, 200 ms at a time,
-     * until the insert is cleared - the re-delivered copy is held again.
-     * The requesting DBSPJ workers keep their probes charged to this
-     * node (m_nodeOutstanding) for as long as the test needs to kill it.
-     * The first remote request seen by this instance emits the event the
-     * test waits for; the extra error-insert value carries the test
-     * iteration, and its top bit records that the event went out. */
-    constexpr Uint32 eventSent = 0x80000000;
-    /* LK-1: with this extra flag the first held request is reported
-     * even when its requester is this node. */
-    constexpr Uint32 reportLocal = 0x40000000;
-    if (signal->getSendersBlockRef() != reference() &&
-        (refToNode(req.senderRef) != getOwnNodeId() ||
-         (c_error_insert_extra & reportLocal) != 0) &&
-        (c_error_insert_extra & eventSent) == 0) {
-      infoEvent("[CTE_NF3_LOOKUP_HELD node=%u iteration=%u]",
-                getOwnNodeId(),
-                c_error_insert_extra & ~(eventSent | reportLocal));
-      c_error_insert_extra |= eventSent;
-    }
-    sendSignalWithDelay(reference(), GSN_CTE_LOOKUP_REQ, signal, 200,
-                        lookupSignalLength, &handle);
     return;
   }
 #endif
@@ -23244,14 +23230,7 @@ void Dblqh::cteLookupReqImpl(Signal *signal) {
 #endif
 
   if (!state->m_cte_single_row) {
-    const Uint32 n_gb_cols = interp->n_gb_cols();
-    const Uint32 keyWords = (req.keyLen + 3) >> 2;
-    Uint32 kp = 0;
-    for (Uint32 i = 0; i < n_gb_cols && kp < keyWords; i++) {
-      Uint32 dataSize = AttributeHeader::getDataSize(keyBuf[kp]);
-      keyBuf[kp] = (i << 16) | (keyBuf[kp] & 0x0000FFFF);
-      kp += 1 + dataSize;
-    }
+    normalizeCteLookupKey(interp, keyBuf, req.keyLen);
   }
   /* Single-row states: DBSPJ already stamped each key AttributeHeader
    * with the TRUE projected-column position it binds (subset keys,
@@ -23313,28 +23292,18 @@ void Dblqh::cteLookupReqImpl(Signal *signal) {
      * accumulators = groupData + 0 = m_agg_results correctly. */
     req.keyLen = 0;
   } else {
-    /* The key's values come from the API (constants of the query, or a
-     * parent row's columns typed as the CTE's GROUP BY columns): a
-     * VARCHAR length prefix past its value was hashed from past the key
-     * and stopped the node in the compare (cmpVarchar's require). */
-    const JoinGBHashTable *lookupMap = interp->gb_map();
-    if (unlikely(lookupMap != nullptr &&
-                 !lookupMap->checkKey(
-                     reinterpret_cast<const char *>(keyBuf), req.keyLen))) {
+    bool malformed = false;
+    Uint32 storedKeyLen = 0;
+    groupData = lookupCteGroup(interp, keyBuf, req.keyLen, &storedKeyLen,
+                               &malformed);
+    if (unlikely(malformed)) {
       jam();
       sendCteLookupRef(signal, req.senderRef, req.senderData,
                        ZCTE_LOOKUP_ATTRINFO_MALFORMED, req.correlation);
       return;
     }
-    groupData = interp->lookupGroup(
-        reinterpret_cast<const char *>(keyBuf), req.keyLen,
-        c_tup->getAggXfrmBuf(), c_tup->getAggXfrmBufLen());  // D26: per-thread buf
     if (groupData != nullptr) {
-      /* E-5: the stored key matches under the collation and can differ
-       * in length from the probe key; the accumulators and the emitted
-       * GROUP BY columns follow the stored key. */
-      req.keyLen =
-          JoinGBHashTable::dataKeyLen(groupData);
+      req.keyLen = storedKeyLen;
     }
   }
 
@@ -23462,6 +23431,673 @@ void Dblqh::cteLookupReqImpl(Signal *signal) {
   jam();
   cteLookupEmitResult(signal, req, state, interp, groupData,
                       cinBuf, attrInfoLen);
+}
+
+/**
+ * lookupCteGroup — probe a grouped CTE state with a normalized key.
+ * The key's values come from the API (constants of the query, or a
+ * parent row's columns typed as the CTE's GROUP BY columns): a VARCHAR
+ * length prefix past its value was hashed from past the key and stopped
+ * the node in the compare (cmpVarchar's require), so the key is checked
+ * first and *malformed set when it fails.  On a hit *storedKeyLenOut is
+ * the stored key's byte length (E-5: the stored key matches under the
+ * collation and can differ in length from the probe key; the
+ * accumulators and the emitted GROUP BY columns follow the stored key).
+ * Shared by CTE_LOOKUP_REQ and CTE_LOOKUP_BATCH_REQ.
+ */
+const char *Dblqh::lookupCteGroup(const JoinAggInterpreter *interp,
+                                  const Uint32 *keyBuf, Uint32 keyLenBytes,
+                                  Uint32 *storedKeyLenOut, bool *malformed) {
+  *malformed = false;
+  const JoinGBHashTable *lookupMap = interp->gb_map();
+  if (unlikely(lookupMap != nullptr &&
+               !lookupMap->checkKey(
+                   reinterpret_cast<const char *>(keyBuf), keyLenBytes))) {
+    jam();
+    *malformed = true;
+    return nullptr;
+  }
+  const char *groupData = interp->lookupGroup(
+      reinterpret_cast<const char *>(keyBuf), keyLenBytes,
+      c_tup->getAggXfrmBuf(), c_tup->getAggXfrmBufLen());  // D26: per-thread buf
+  if (groupData != nullptr) {
+    *storedKeyLenOut = JoinGBHashTable::dataKeyLen(groupData);
+  }
+  return groupData;
+}
+
+#ifdef ERROR_INSERT
+/**
+ * Error inserts 5131 and 5141 hold a CTE_LOOKUP_REQ or a
+ * CTE_LOOKUP_BATCH_REQ ('gsn', 'baseLength' words) by sending it to this
+ * instance with a delay.  Returns true when the request was held, or
+ * dropped since its requester is gone: the caller returns then.
+ *
+ * Test-delayed lookups survive in our local timer queue after the
+ * original sender fails. Carry its connection generation in a local
+ * trailer so clearing the insert cannot send an old TreeNode pointer
+ * back to a restarted DBSPJ. This is not part of the wire protocol.
+ */
+bool Dblqh::cteLookupHeldByErrorInsert(Signal *signal, Uint32 gsn,
+                                        Uint32 baseLength,
+                                        Uint32 senderRef,
+                                        SectionHandle &handle) {
+  const Uint32 requesterNode = refToNode(senderRef);
+  const NodeInfo &requester = getNodeInfo(requesterNode);
+  const Uint32 requesterConnectCount = requester.m_connectCount;
+  const Uint32 delayedLookupLength = baseLength + 1;
+  Uint32 lookupSignalLength = signal->getLength();
+  const bool delayedLookup =
+      signal->getSendersBlockRef() == reference() &&
+      lookupSignalLength == delayedLookupLength;
+  if (delayedLookup || ERROR_INSERTED(5131) || ERROR_INSERTED(5141)) {
+    if (requesterNode != getOwnNodeId() &&
+        (!requester.m_connected ||
+         (delayedLookup &&
+          signal->theData[baseLength] != requesterConnectCount))) {
+      jam();
+      // The requester is gone; drop its saved sections without a reply.
+      releaseSections(handle);
+      return true;
+    }
+    if (!delayedLookup) {
+      jam();
+      ndbrequire(lookupSignalLength == baseLength);
+      signal->theData[baseLength] = requesterConnectCount;
+      lookupSignalLength = delayedLookupLength;
+    }
+  }
+
+  if (ERROR_INSERTED(5131)) {
+    jam();
+    /* Test hook: hold ONE lookup 50 ms so its reply is in flight when a
+     * test kills the target node or closes the request. */
+    CLEAR_ERROR_INSERT_VALUE;
+    sendSignalWithDelay(reference(), gsn, signal, 50,
+                        lookupSignalLength, &handle);
+    return true;
+  }
+  if (ERROR_INSERTED(5141)) {
+    jam();
+    /* Test hook (NF-3): hold EVERY inbound CTE lookup, 200 ms at a time,
+     * until the insert is cleared - the re-delivered copy is held again.
+     * The requesting DBSPJ workers keep their probes charged to this
+     * node (m_nodeOutstanding) for as long as the test needs to kill it.
+     * The first remote request seen by this instance emits the event the
+     * test waits for; the extra error-insert value carries the test
+     * iteration, and its top bit records that the event went out. */
+    constexpr Uint32 eventSent = 0x80000000;
+    /* LK-1: with this extra flag the first held request is reported
+     * even when its requester is this node. */
+    constexpr Uint32 reportLocal = 0x40000000;
+    if (signal->getSendersBlockRef() != reference() &&
+        (requesterNode != getOwnNodeId() ||
+         (c_error_insert_extra & reportLocal) != 0) &&
+        (c_error_insert_extra & eventSent) == 0) {
+      infoEvent("[CTE_NF3_LOOKUP_HELD node=%u iteration=%u]",
+                getOwnNodeId(),
+                c_error_insert_extra & ~(eventSent | reportLocal));
+      c_error_insert_extra |= eventSent;
+    }
+    sendSignalWithDelay(reference(), gsn, signal, 200,
+                        lookupSignalLength, &handle);
+    return true;
+  }
+  return false;
+}
+#endif
+
+/**
+ * feedCteNullRow — feed the NULL-extended row of a LEFT JOIN CTE probe
+ * that missed, or whose group the filter rejected, into a leaf of the
+ * target aggregation (CTE_LOOKUP_BATCH_REQ).  The row is the one DBSPJ
+ * sends in JOIN_AGG_NULL_ROW_REQ for a CTE_LOOKUP_REF(GROUP_NOT_FOUND)
+ * (Dbspj::sendJoinAggNullRow): the probe's parent linked columns (the
+ * subroutine region of its AttrInfo, as for a hit), then numResultCols
+ * NULL entries [type word 0][type word 1][AttributeHeader(i, 0)] with
+ * the type words DBSPJ sent (CteLookupData::m_virtTypeInfo).  It goes
+ * through processNullExtendedRow as in joinAggNullRowReqImpl.  The row is
+ * built again before every try, since an eviction assembles the evicted
+ * group in cevictBuffer, which also holds the row (feedCteLinkedRow).
+ * Returns 0, or the error code for the caller's REF.
+ */
+Uint32 Dblqh::feedCteNullRow(Signal *signal,
+                             const Uint32 *attrInfoBuf,
+                             Uint32 attrInfoLen,
+                             const Uint32 *nullTypes,
+                             Uint32 numResultCols,
+                             JoinAggregationState *targetState,
+                             JoinAggInterpreter *targetInterp,
+                             const LeafProgram *leaf) {
+  Uint32 *const linkedBuf = cevictBuffer;
+  for (;;) {
+    Uint32 linkedPos = 0;
+    if (unlikely(!appendCteParentLinked(attrInfoBuf, attrInfoLen, linkedBuf,
+                                        &linkedPos))) {
+      jam();
+      return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+    }
+    if (unlikely(numResultCols > (ZATTR_BUFFER_SIZE - linkedPos) / 3)) {
+      jam();
+      return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+    }
+    for (Uint32 i = 0; i < numResultCols; i++) {
+      linkedBuf[linkedPos++] = nullTypes[i * 2];
+      linkedBuf[linkedPos++] = nullTypes[i * 2 + 1];
+      AttributeHeader::init(&linkedBuf[linkedPos], i, 0);  // byteSize 0: NULL
+      linkedPos++;
+    }
+    const Int32 ret = targetInterp->processNullExtendedRow(
+        c_tup->getAggAttrReadBuf(),
+        linkedBuf,
+        linkedPos,
+        getThreadId(),
+        jamBuffer(),
+        c_tup->getAggXfrmBuf(),  // D26
+        c_tup->getAggXfrmBufLen(),
+        c_tup,  // E-4
+        leaf);
+    if (likely(ret == 0)) {
+      return 0;
+    }
+    if (unlikely(ret != AGG_EVICT_NEEDED)) {
+      jam();
+      return joinAggFeedError(ret, ZJOIN_AGG_INTERPRETER_ERROR);
+    }
+    jam();
+    /* No eviction from a CTE materialization or an empty table: out of
+     * query memory, as for a JOIN_AGG_NULL_ROW_REQ. */
+    if (unlikely(targetState->m_cte_mode ||
+                 !sendEvictedAggGroup(signal, targetInterp, targetState))) {
+      jam();
+      return ZJOIN_AGG_ALLOC_MEM_FAILED;
+    }
+  }
+}
+
+/**
+ * CTE_LOOKUP_BATCH_REQ — probe a grouped CTE for the keys of a parent
+ * batch whose groups this node owns, and feed each outcome into the
+ * target aggregation (cte_lookup_batch_plan.md, CteLookup.hpp): a hit as
+ * CTE_LOOKUP_REQ feeds it (feedCteLinkedRow), a LEFT JOIN miss as its
+ * NULL-extended row (feedCteNullRow), an INNER JOIN miss not at all.
+ * With ROWS_TO_SENDER_FLAG (a lookup in the middle of an aggregation
+ * chain, cte_lookup_batch_intermediate_plan.md) each outcome is instead
+ * the row DBSPJ gets today in a TRANSID_AI (appendCteBatchRow), and the
+ * rows go back in the batch's CONF.
+ * One CTE_LOOKUP_CONF for the batch, or one CTE_LOOKUP_REF on the first
+ * error.  Same thread setup as CTE_LOOKUP_REQ.
+ */
+void Dblqh::execCTE_LOOKUP_BATCH_REQ(Signal *signal) {
+  jamEntry();
+  if (unlikely(!assembleFragments(signal))) {
+    jam();
+    return;
+  }
+  const bool is_query_thread = m_is_query_block;
+  if (is_query_thread) {
+    jamDebug();
+    setup_query_thread_for_cte_access();
+  }
+  cteLookupBatchReqImpl(signal);
+  if (is_query_thread) {
+    jamDebug();
+    reset_query_thread_access();
+  }
+}
+
+void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
+  SectionHandle handle(this, signal);
+  if (unlikely(signal->getLength() < CteLookupBatchReq::SignalLength)) {
+    /* No sender to answer: DBSPJ always sends the full fixed part. */
+    jam();
+    releaseSections(handle);
+    return;
+  }
+  const CteLookupBatchReq req =
+      *reinterpret_cast<const CteLookupBatchReq *>(signal->getDataPtr());
+  const Uint32 batchCorr = CteLookupBatchReq::BatchCorrelation;
+
+  DEB_CTE(("(%u) execCTE_LOOKUP_BATCH_REQ: aggStateKey=%u joinAgg=%u "
+           "senderRef=0x%x senderData=0x%x flags=0x%x numKeys=%u "
+           "numResultCols=%u",
+           instance(), req.aggStateKey, req.joinAggStateKey, req.senderRef,
+           req.senderData, req.flags, req.numKeys, req.numResultCols));
+
+#ifdef ERROR_INSERT
+  if (cteLookupHeldByErrorInsert(signal, GSN_CTE_LOOKUP_BATCH_REQ,
+                                 CteLookupBatchReq::SignalLength,
+                                 req.senderRef, handle)) {
+    jam();
+    return;
+  }
+#endif
+
+  /* Checks done once per batch, as CTE_LOOKUP_REQ does them per probe. */
+  // DBSPJ may still be alive after its DBTC coordinator fails.
+  if (unlikely(joinAggCoordinatorDown(req.routeRef))) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZNODEFAIL_BEFORE_COMMIT, batchCorr, &handle);
+    return;
+  }
+  JoinAggregationState *state = getJoinAggState(req.aggStateKey);
+  if (unlikely(state == nullptr)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZJOIN_AGG_STATE_NOT_FOUND, batchCorr, &handle);
+    return;
+  }
+  if (unlikely(state->m_state.load() != JoinAggregationState::CTE_READY)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZCTE_LOOKUP_STATE_NOT_READY, batchCorr, &handle);
+    return;
+  }
+
+  /* The fixed part and the sections come from another data node: a
+   * malformed request is refused with a REF, never a crash. */
+  const Uint32 flags = req.flags;
+  const bool leftJoin = (flags & CteLookupBatchReq::LEFT_JOIN_FLAG) != 0;
+  const bool sharedAttrInfo =
+      (flags & CteLookupBatchReq::SHARED_ATTRINFO_FLAG) != 0;
+  const bool perKeyAttrInfo =
+      (flags & CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG) != 0;
+  const bool hasAttrInfo = sharedAttrInfo || perKeyAttrInfo;
+  /* Rows back to DBSPJ (a lookup in the middle of an aggregation chain):
+   * no target state, an AttrInfo with the final read, and no LEFT_JOIN
+   * flag or NULL-row types, which are for aggregation leaves. */
+  const bool rowsToSender =
+      (flags & CteLookupBatchReq::ROWS_TO_SENDER_FLAG) != 0;
+  const bool outerChain =
+      (flags & CteLookupBatchReq::OUTER_CHAIN_FLAG) != 0;
+  const Uint32 corrWords = CteLookupBatchReq::keyEntryCorrWords(flags);
+  if (unlikely((flags & ~CteLookupBatchReq::KNOWN_FLAGS) != 0 ||
+               (sharedAttrInfo && perKeyAttrInfo) ||
+               (rowsToSender &&
+                (leftJoin || !hasAttrInfo || req.joinAggStateKey != RNIL)) ||
+               (outerChain && !rowsToSender) ||
+               req.numKeys == 0 ||
+               req.numKeys > CteLookupBatchReq::MaxKeys ||
+               req.numResultCols > MAX_ATTRIBUTES_IN_TABLE)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr, &handle);
+    return;
+  }
+  const Uint32 nullCols = leftJoin ? req.numResultCols : 0;
+  const Uint32 typeWords = 2 * nullCols;
+  const Uint32 expectedSections =
+      1 + (hasAttrInfo ? 1 : 0) + (typeWords > 0 ? 1 : 0);
+  if (unlikely(handle.m_cnt != expectedSections)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZJOIN_AGG_INVALID_SECTION_COUNT, batchCorr, &handle);
+    return;
+  }
+  SegmentedSectionPtr keySection;
+  ndbrequire(handle.getSection(keySection, CteLookupBatchReq::KeySectionNum));
+  const Uint32 keysLen = keySection.sz;
+  Uint32 attrLen = 0;
+  SegmentedSectionPtr attrSection;
+  if (hasAttrInfo) {
+    ndbrequire(handle.getSection(attrSection,
+                                 CteLookupBatchReq::AttrInfoSectionNum));
+    attrLen = attrSection.sz;
+  }
+  Uint32 typeLen = 0;
+  SegmentedSectionPtr typeSection;
+  if (typeWords > 0) {
+    ndbrequire(handle.getSection(
+        typeSection, CteLookupBatchReq::nullTypeSectionNum(flags)));
+    typeLen = typeSection.sz;
+  }
+  if (unlikely(typeLen != typeWords ||
+               Uint64(keysLen) + attrLen + typeLen > ZATTR_BUFFER_SIZE)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZATTRINFO_TOO_LARGE, batchCorr, &handle);
+    return;
+  }
+
+  /* All three sections side by side in cattrInfoBuffer, as CTE_LOOKUP_REQ
+   * keeps its AttrInfo there: the feeds below use cevictBuffer only. */
+  Uint32 *const keys = cattrInfoBuffer;
+  copy(keys, keySection);
+  Uint32 *const attrInfo = keys + keysLen;
+  if (hasAttrInfo) {
+    copy(attrInfo, attrSection);
+  }
+  Uint32 *const nullTypes = attrInfo + attrLen;
+  if (typeWords > 0) {
+    copy(nullTypes, typeSection);
+  }
+  releaseSections(handle);
+
+  /* Walk the entries once before any feed: numKeys key entries that
+   * fill the key section, and as many AttrInfo entries filling the
+   * AttrInfo section of a PER_KEY request.  A key entry of a
+   * ROWS_TO_SENDER request starts with the key's correlation, and each
+   * of its AttrInfos must have a final read for rows to DBSPJ. */
+  {
+    if (rowsToSender && sharedAttrInfo &&
+        unlikely(!cteBatchRowsAttrInfoValid(attrInfo, attrLen))) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+      return;
+    }
+    Uint32 kp = 0;
+    Uint32 ap = 0;
+    for (Uint32 k = 0; k < req.numKeys; k++) {
+      if (unlikely(kp + corrWords >= keysLen)) {
+        jam();
+        sendCteLookupRef(signal, req.senderRef, req.senderData,
+                         ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+        return;
+      }
+      const Uint32 keyLenBytes = keys[kp + corrWords];
+      if (unlikely(keyLenBytes == 0 ||
+                   keyLenBytes > MAX_KEY_SIZE_IN_WORDS * sizeof(Uint32) ||
+                   ((keyLenBytes + 3) >> 2) >
+                       keysLen - kp - corrWords - 1)) {
+        jam();
+        sendCteLookupRef(signal, req.senderRef, req.senderData,
+                         ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+        return;
+      }
+      kp += corrWords + 1 + ((keyLenBytes + 3) >> 2);
+      if (perKeyAttrInfo) {
+        if (unlikely(ap >= attrLen || attrInfo[ap] > attrLen - ap - 1)) {
+          jam();
+          sendCteLookupRef(signal, req.senderRef, req.senderData,
+                           ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+          return;
+        }
+        if (rowsToSender &&
+            unlikely(!cteBatchRowsAttrInfoValid(&attrInfo[ap + 1],
+                                                attrInfo[ap]))) {
+          jam();
+          sendCteLookupRef(signal, req.senderRef, req.senderData,
+                           ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+          return;
+        }
+        ap += 1 + attrInfo[ap];
+      }
+    }
+    if (unlikely(kp != keysLen || (perKeyAttrInfo && ap != attrLen))) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+      return;
+    }
+  }
+
+  /* The source: a grouped CTE whose groups are spread over the owners by
+   * key hash.  DBSPJ batches no other CTE (single-row, LIMIT,
+   * single-group and scalar CTEs have a constant owner). */
+  JoinAggInterpreter *interp = getJoinAggResultInterpreter(state);
+  if (unlikely(state->m_cte_single_row || state->m_cte_limit ||
+               state->m_cte_single_group || interp->n_gb_cols() == 0)) {
+    jam();
+    sendCteLookupRef(signal, req.senderRef, req.senderData,
+                     ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+    return;
+  }
+
+  /* The target, as cteLookupAggFeed resolves it for every probe.  Rows
+   * to the sender feed no aggregation here. */
+  JoinAggregationState *targetState = nullptr;
+  JoinAggInterpreter *targetInterp = nullptr;
+  const LeafProgram *leaf = nullptr;
+  if (!rowsToSender) {
+    targetState =
+        (req.joinAggStateKey != RNIL)
+            ? getJoinAggState(
+                  JoinAggregationState::decodeBaseKey(req.joinAggStateKey))
+            : nullptr;
+    if (unlikely(targetState == nullptr)) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_LOOKUP_STATE_NOT_READY, batchCorr);
+      return;
+    }
+    if (unlikely(targetState == state)) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_AGG_FEED_SELF_REFERENCE, batchCorr);
+      return;
+    }
+    targetInterp = getJoinAggInterpreter(targetState);
+    if (targetState->m_num_leaves > 1) {
+      jam();
+      const Uint32 targetLeafIndex =
+          JoinAggregationState::decodeLeafIndex(req.joinAggStateKey);
+      if (unlikely(targetLeafIndex >= targetState->m_num_leaves)) {
+        jam();
+        sendCteLookupRef(signal, req.senderRef, req.senderData,
+                         ZJOIN_AGG_OP_COUNT_MISMATCH, batchCorr);
+        return;
+      }
+      leaf = &targetState->m_leaf_programs[targetLeafIndex];
+    }
+  }
+
+  /* The rows section of a ROWS_TO_SENDER reply: [numRows], written at
+   * the end, then [rowWords][row] per row (CteLookupConf). */
+  Uint32 rowsPtrI = RNIL;
+  Uint32 numRows = 0;
+  if (rowsToSender) {
+    const Uint32 placeholder = 0;
+    if (unlikely(!appendToSection(rowsPtrI, &placeholder, 1))) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       DbspjErr::OutOfSectionMemory, batchCorr);
+      return;
+    }
+  }
+
+  Uint32 err = 0;
+  Uint32 kp = 0;
+  Uint32 ap = 0;
+  for (Uint32 k = 0; k < req.numKeys; k++) {
+    const Uint32 keyCorrelation = (corrWords > 0) ? keys[kp] : 0;
+    kp += corrWords;
+    const Uint32 keyLenBytes = keys[kp];
+    const Uint32 keyWords = (keyLenBytes + 3) >> 2;
+    Uint32 keyBuf[MAX_KEY_SIZE_IN_WORDS + 1];
+    memcpy(keyBuf, &keys[kp + 1], keyWords * sizeof(Uint32));
+    kp += 1 + keyWords;
+
+    const Uint32 *keyAttrInfo = nullptr;
+    Uint32 keyAttrInfoLen = 0;
+    if (sharedAttrInfo) {
+      keyAttrInfo = attrInfo;
+      keyAttrInfoLen = attrLen;
+    } else if (perKeyAttrInfo) {
+      keyAttrInfoLen = attrInfo[ap];
+      keyAttrInfo = &attrInfo[ap + 1];
+      ap += 1 + keyAttrInfoLen;
+    }
+    if (keyAttrInfoLen == 0) {
+      keyAttrInfo = nullptr;
+    }
+
+    /* The probe of CTE_LOOKUP_REQ's grouped arm. */
+    normalizeCteLookupKey(interp, keyBuf, keyLenBytes);
+    bool malformed = false;
+    Uint32 storedKeyLen = 0;
+    const char *groupData = lookupCteGroup(interp, keyBuf, keyLenBytes,
+                                           &storedKeyLen, &malformed);
+    if (unlikely(malformed)) {
+      jam();
+      err = ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+      break;
+    }
+    if (groupData != nullptr) {
+      /* Filter gate: a reject is a miss, as for CTE_LOOKUP_REQ. */
+      const CteFilterResult fr =
+          runCteFilter(signal, interp, groupData, storedKeyLen, keyAttrInfo,
+                       keyAttrInfoLen);
+      if (unlikely(fr == CTE_FILTER_ERROR)) {
+        jam();
+        err = ZCTE_LOOKUP_FILTER_ERROR;
+        break;
+      }
+      if (fr == CTE_FILTER_REJECT) {
+        jam();
+        groupData = nullptr;
+      }
+    }
+
+    if (rowsToSender) {
+      /* A hit, or the NULL-extended row of an OUTER_CHAIN miss; an
+       * INNER JOIN miss gives no row, as the REF of a single probe. */
+      if (groupData != nullptr || outerChain) {
+        jamDebug();
+        err = appendCteBatchRow(signal, state, interp, groupData,
+                                storedKeyLen, keyCorrelation, keyAttrInfo,
+                                keyAttrInfoLen, rowsPtrI);
+        if (likely(err == 0)) {
+          numRows++;
+        }
+      }
+    } else if (groupData != nullptr) {
+      jamDebug();
+      err = feedCteLinkedRow(signal, interp, groupData, storedKeyLen,
+                             keyAttrInfo, keyAttrInfoLen, targetState,
+                             targetInterp, leaf);
+    } else if (leftJoin) {
+      jamDebug();
+      err = feedCteNullRow(signal, keyAttrInfo, keyAttrInfoLen, nullTypes,
+                           nullCols, targetState, targetInterp, leaf);
+    }
+    /* An INNER JOIN miss feeds nothing. */
+    if (unlikely(err != 0)) {
+      jam();
+      break;
+    }
+  }
+
+  if (unlikely(err != 0)) {
+    jam();
+    if (rowsPtrI != RNIL) {
+      releaseSection(rowsPtrI);
+    }
+    sendCteLookupRef(signal, req.senderRef, req.senderData, err, batchCorr);
+    return;
+  }
+
+  CteLookupConf *conf = (CteLookupConf *)signal->getDataPtrSend();
+  conf->senderRef = reference();
+  conf->senderData = req.senderData;
+  conf->correlation = batchCorr;
+  if (rowsToSender) {
+    jam();
+    /* The rows go back in the CONF, fragmented when the section is
+     * larger than one message, as a long TRANSID_AI to DBSPJ is
+     * (sendTransIdAIRow); DBSPJ assembles the fragments. */
+    ndbrequire(writeToSection(rowsPtrI, 0, &numRows, 1));  // Placeholder
+    SectionHandle rowsHandle(this);
+    getSection(rowsHandle.m_ptr[CteLookupConf::RowSectionNum], rowsPtrI);
+    rowsHandle.m_cnt = 1;
+    DEB_CTE(("(%u) CTE_LOOKUP_BATCH_REQ rows: keys=%u rows=%u words=%u "
+             "-> 0x%x",
+             instance(), req.numKeys, numRows,
+             rowsHandle.m_ptr[CteLookupConf::RowSectionNum].sz,
+             req.senderRef));
+    sendBatchedFragmentedSignal(req.senderRef, GSN_CTE_LOOKUP_CONF, signal,
+                                CteLookupConf::SignalLength, JBB,
+                                &rowsHandle, false);
+    return;
+  }
+  sendSignal(req.senderRef, GSN_CTE_LOOKUP_CONF,
+             signal, CteLookupConf::SignalLength, JBB);
+}
+
+/* The AttrInfo of a key of a ROWS_TO_SENDER batch: interpreted, with a
+ * final read for rows to DBSPJ.  A FLUSH_AI or a CORR_FACTOR64 belongs to
+ * rows for the API, which a batch does not send (DBSPJ suppresses the
+ * user projection of a tree node whose rows it reads, parseDA's
+ * suppressFlushAI). */
+bool Dblqh::cteBatchRowsAttrInfoValid(const Uint32 *attrInfo,
+                                      Uint32 attrInfoLen) {
+  CteAttrInfoRegions regions;
+  if (unlikely(!parseCteAttrInfo(attrInfo, attrInfoLen, regions))) {
+    return false;
+  }
+  const Uint32 *finalR = &attrInfo[regions.finalReadStart];
+  for (Uint32 i = 0; i < regions.finalReadLen; i++) {
+    const Uint32 attrId = AttributeHeader::getAttributeId(finalR[i]);
+    if (unlikely(attrId == AttributeHeader::FLUSH_AI ||
+                 attrId == AttributeHeader::CORR_FACTOR64)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * appendCteBatchRow — the row of one key of a ROWS_TO_SENDER batch
+ * (cte_lookup_batch_intermediate_plan.md): the final read of the key's
+ * AttrInfo for the group, or with groupData == nullptr the NULL-extended
+ * row of an OUTER_CHAIN miss, with the key's correlation.  This is the
+ * row cteLookupEmitResult sends to DBSPJ in a TRANSID_AI for a
+ * CTE_LOOKUP_REQ: the final read has no FLUSH_AI
+ * (cteBatchRowsAttrInfoValid), so emitCteGroupOutput's residual output
+ * is the whole row.  It is built in cevictBuffer and appended to the
+ * rows section as [rowWords][row] before the next key's filter uses
+ * cevictBuffer again.  Returns 0, or the error code for the REF.
+ */
+Uint32 Dblqh::appendCteBatchRow(Signal *signal,
+                                const JoinAggregationState *state,
+                                const JoinAggInterpreter *interp,
+                                const char *groupData, Uint32 keyLen,
+                                Uint32 correlation,
+                                const Uint32 *attrInfo, Uint32 attrInfoLen,
+                                Uint32 &rowsPtrI) {
+  CteAttrInfoRegions regions;
+  if (unlikely(attrInfo == nullptr ||
+               !parseCteAttrInfo(attrInfo, attrInfoLen, regions))) {
+    jam();
+    return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+  }
+  CteOutputParams params;
+  params.transId[0] = state->m_transid[0];
+  params.transId[1] = state->m_transid[1];
+  params.flushRef = 0;
+  params.flushData = 0;
+  params.residualRef = 0;
+  params.residualData = 0;
+  params.correlation = correlation;
+  /* No CORR_FACTOR64 in the final read (cteBatchRowsAttrInfoValid). */
+  params.corrRootRcvr = 0;
+  params.useFlushAiFromFinalR = true;
+  const AggResItem *accumulators =
+      (groupData != nullptr)
+          ? reinterpret_cast<const AggResItem *>(groupData + keyLen)
+          : nullptr;
+  Uint32 *const outBuf = cevictBuffer;
+  const Int32 outPos = emitCteGroupOutput(
+      signal, params, interp, groupData, groupData != nullptr ? keyLen : 0,
+      &attrInfo[regions.finalReadStart], regions.finalReadLen,
+      interp->n_gb_cols(), interp->n_visible_results(), accumulators, outBuf);
+  if (unlikely(outPos < 0)) {
+    jam();
+    return ZCTE_LOOKUP_OUTPUT_OVERFLOW;
+  }
+  if (unlikely(outPos == 0)) {
+    /* DBSPJ reads at least the correlation of every row it gets. */
+    jam();
+    return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+  }
+  const Uint32 rowWords = Uint32(outPos);
+  if (unlikely(!appendToSection(rowsPtrI, &rowWords, 1) ||
+               !appendToSection(rowsPtrI, outBuf, rowWords))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  return 0;
 }
 
 static const Uint32 CTE_SCAN_AGG_FEED_BATCH = 256;

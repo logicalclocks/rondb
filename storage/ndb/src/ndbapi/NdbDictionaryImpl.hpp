@@ -425,6 +425,28 @@ class NdbTableImpl : public NdbDictionary::Table, public NdbDictObjectImpl {
   Uint32 m_ring_meta_col_no;
 };
 
+/**
+ * Partition hash fanout (RONDB-1074), shared by the scan and the query
+ * (pushed join) pruning; defined in NdbScanOperation.cpp.
+ *
+ * compute_base_hash_from_key_parts: the raw hash of the first 'parts'
+ * primary-key columns of 'impl', the base key, in keyData (in key order,
+ * each value as in a key: length bytes of a variable-size column
+ * included), using buf of bufLen bytes for xfrm. The grouped base hash is
+ * (*baseHash / fanout) * fanout. Returns 0, or an NDB API error code.
+ *
+ * index_has_base_partition_prefix: whether the first base_key_count
+ * columns of the index record key_record are the first base_key_count
+ * primary-key columns of the table record result_record, in key order.
+ */
+int compute_base_hash_from_key_parts(const NdbTableImpl *impl,
+                                     const Ndb::Key_part_ptr *keyData,
+                                     Uint32 parts, void *buf, Uint32 bufLen,
+                                     Uint32 *baseHash);
+bool index_has_base_partition_prefix(const NdbRecord *key_record,
+                                     const NdbRecord *result_record,
+                                     Uint32 base_key_count);
+
 class NdbIndexImpl : public NdbDictionary::Index, public NdbDictObjectImpl {
  public:
   NdbIndexImpl();

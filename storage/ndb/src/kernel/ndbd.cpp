@@ -33,6 +33,7 @@
 #include <NdbSleep.h>
 #include <portlib/NdbNuma.h>
 #include <NdbAutoPtr.hpp>
+#include <NdbSqlUtil.hpp>
 #include <portlib/NdbDir.hpp>
 
 #include "vm/Configuration.hpp"
@@ -1212,6 +1213,21 @@ void ndbd_run(bool foreground, int report_fd, const char *connect_str,
     they start they will be ready to communicate.
   */
   globalEmulatorData.theThreadConfig->init();
+
+  {
+    /**
+     * The tables of the ASCII fast path of LIKE (NdbSqlUtil, RONDB-1124)
+     * cost about 23,500 wildcmp calls per collation. Derive them here,
+     * before the block threads start, so that no signal executes them.
+     */
+    const NDB_TICKS likeStart = NdbTick_getCurrentTicks();
+    const Uint32 likeCollations = NdbSqlUtil::init_like_ascii_fast_path();
+    const Uint64 likeMicros =
+        NdbTick_Elapsed(likeStart, NdbTick_getCurrentTicks()).microSec();
+    g_eventLogger->info(
+        "LIKE ASCII fast path: %u collations ready in %llu microseconds",
+        likeCollations, static_cast<unsigned long long>(likeMicros));
+  }
 
   {
     /**

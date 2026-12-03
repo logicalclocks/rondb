@@ -395,6 +395,15 @@ struct QN_ScanFragNode  // Note: Same layout as old QN_ScanIndexNode_v1
     // Should it be parallel scan (can also be set as in parameters)
     SF_PARALLEL = 0x80000,
 
+    /**
+     * Only with SF_PRUNE_PATTERN, on a table with partition hash fanout
+     * (RONDB-1074): the prune pattern holds the base-key columns of the
+     * primary key, and the scan covers the fanout fragments of the grouped
+     * base hash instead of one fragment. Sent only to data nodes that
+     * support it (ndbd_support_spj_fanout_prune()).
+     */
+    SF_PRUNE_INTERVAL = 0x100000,
+
     SF_END = 0
   };
 

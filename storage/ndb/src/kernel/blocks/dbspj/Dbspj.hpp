@@ -55,6 +55,12 @@ class Dbspj : public SimulatedBlock {
   Dbspj(Block_context &ctx, Uint32 instanceNumber = 0);
   ~Dbspj() override;
 
+ protected:
+  /* A larger FragmentInfoPool: batch replies with rows
+   * (CTE_LOOKUP_CONF) come fragmented from many LDM and query threads. */
+  bool getParam(const char *name, Uint32 *count) override;
+
+ public:
   struct Request;
   struct TreeNode;
   struct ScanFragHandle;
@@ -685,6 +691,27 @@ class Dbspj : public SimulatedBlock {
     // CTE ownership even when no lookup currently awaits a reply.
     NdbNodeBitmask m_nodes;
     Uint32 m_nodeOutstanding[ABS_MAX_NDB_NODES];
+    /* Batched lookups (cte_lookup_batch_plan.md).  m_batching is decided
+     * once per request (cte_lookup_plan_batching): the node then appends
+     * the key (and per-key AttrInfo) of a parent row to the open buffer
+     * of the owner node instead of sending a CTE_LOOKUP_REQ, and sends
+     * one CTE_LOOKUP_BATCH_REQ per buffer at the key cap and when its
+     * parent batch is complete (cte_lookup_parent_batch_complete).
+     * m_batchOpen: the owner nodes with an open buffer.  An open buffer
+     * holds one outstanding count (request, node and
+     * m_nodeOutstanding[owner]) from its first key until its batch is
+     * answered, so the node cannot complete before the flush.  The
+     * arrays are valid for the nodes in m_batchOpen only. */
+    bool m_batching;
+    /* A batching node in the middle of an aggregation chain
+     * (cte_lookup_batch_intermediate_plan.md): its rows come back in the
+     * CONF of each batch (ROWS_TO_SENDER), and each key entry carries
+     * the probe's correlation.  False for an aggregation leaf. */
+    bool m_batchRows;
+    NdbNodeBitmask m_batchOpen;
+    Uint32 m_batchKeyPtrI[ABS_MAX_NDB_NODES];   // [keyLenBytes][key]...
+    Uint32 m_batchAttrPtrI[ABS_MAX_NDB_NODES];  // [len][AttrInfo]... or RNIL
+    Uint16 m_batchKeyCount[ABS_MAX_NDB_NODES];
   };
 
   /**
@@ -748,6 +775,12 @@ class Dbspj : public SimulatedBlock {
      * — see comment there. */
     Uint32 *m_virtTypeInfo;
   };
+
+  /* The batch buffers of a CTE lookup (CteLookupData) must not make the
+   * TreeNode union larger: CteScanData, with its node slots, is the
+   * largest member. */
+  static_assert(sizeof(CteLookupData) <= sizeof(CteScanData),
+                "CteLookupData grows the TreeNode union");
 
   /**
    * CTE materialization state tracked per CTE sub-tree in a compound query.
@@ -1058,6 +1091,9 @@ class Dbspj : public SimulatedBlock {
           ,m_scan_fragconf_len(0)
           ,m_lqhkeyconf_count(0)
           ,m_lqhkeyref_count(0)
+          ,m_trace_first_send_us(~Uint32(0))
+          ,m_trace_first_conf_us(~Uint32(0))
+          ,m_trace_last_conf_us(~Uint32(0))
 #endif
     {}
 
@@ -1086,6 +1122,9 @@ class Dbspj : public SimulatedBlock {
           ,m_scan_fragconf_len(0)
           ,m_lqhkeyconf_count(0)
           ,m_lqhkeyref_count(0)
+          ,m_trace_first_send_us(~Uint32(0))
+          ,m_trace_first_conf_us(~Uint32(0))
+          ,m_trace_last_conf_us(~Uint32(0))
 #endif
     {
       //    m_send.m_ref = 0;
@@ -1292,6 +1331,24 @@ class Dbspj : public SimulatedBlock {
       T_AGGREGATE_LEAF = 0x1000000,
 
       /**
+       * Set together with T_CONST_PRUNE or T_PRUNE_PATTERN on a scan of
+       * a table with partition hash fanout (SF_PRUNE_INTERVAL): the prune
+       * key holds the base-key columns, and it maps to the fanout
+       * fragments of the raw hashes [H, H + fanout), where H is the
+       * grouped base hash (computeBasePartitionHash).
+       * A const-pruned interval scan has one ScanFragHandle per fragment
+       * of the interval and keeps its ranges on the first handle, shared
+       * by all of them, as a scan without pruning does. Code that has to
+       * know whether each handle holds its own ranges tests
+       * T_PRUNE_PATTERN only.
+       * A pattern-pruned interval scan has a handle for every fragment,
+       * as any pattern-pruned scan, and scanFrag_parent_row appends the
+       * range of a parent row to the handle of each fragment of its
+       * interval, a copy each (scanFrag_appendRange).
+       */
+      T_PRUNE_INTERVAL = 0x2000000,
+
+      /**
        * Set on every TreeNode that is a proper ancestor of the
        * T_AGGREGATE_LEAF node. Used to detect intermediate outer join
        * nodes that need null row propagation for chained outer joins.
@@ -1325,6 +1382,17 @@ class Dbspj : public SimulatedBlock {
        * agg feed via joinAggStateKey.
        */
       T_CTE_INDIRECT_FEED = 0x20000000,
+
+      /**
+       * The first scan of a CTE body (no parent). It scans this
+       * worker's share of the fragments of its table: fragment f is
+       * scanned by the worker holding fragment (f % R) of the query's
+       * routing table, R being the routing table's fragment count
+       * (cteRootShareHolds). It is prepared like a child scan: DIH
+       * gives the fragments and their nodes, and execDIH_SCAN_TAB_CONF
+       * keeps the share, which can be empty.
+       */
+      T_CTE_ROOT_SHARE = 0x40000000,
 
       // End marker...
       T_END = 0
@@ -1476,6 +1544,15 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_scan_fragconf_len;
     Uint32 m_lqhkeyconf_count;
     Uint32 m_lqhkeyref_count;
+    /**
+     * Microseconds from the start of the request (Request::m_trace_start)
+     * to the first LQHKEYREQ / SCAN_FRAGREQ this node sent, and to the
+     * first and the last LQHKEYCONF / SCAN_FRAGCONF it received.
+     * ~0: none yet.
+     */
+    Uint32 m_trace_first_send_us;
+    Uint32 m_trace_first_conf_us;
+    Uint32 m_trace_last_conf_us;
 #endif
   };  // struct TreeNode
 
@@ -1537,6 +1614,18 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_rootResultData;
     Uint32 m_rootFragId;
     Uint32 m_rootFragCnt;
+    /**
+     * The fragments of the routing table this worker holds, which give
+     * its share of the fragments of each CTE body's first scan
+     * (T_CTE_ROOT_SHARE), set by cteRootShareInit at the first one:
+     * the routing table's fragment count, 0 before, and the fragment
+     * ids of a MultiFrag request modulo that count (m_cteRootFragCnt of
+     * them; nullptr when the request has the single fragment
+     * m_rootFragId).
+     */
+    Uint32 m_cteRootPartitionCount;
+    Uint32 m_cteRootFragCnt;
+    Uint32 *m_cteRootFragIds;
     Uint32 m_transId[2];
     Uint32 m_user_id;
     TreeNode_list::Head m_nodes;
@@ -1597,6 +1686,8 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_sum_running;
     Uint32 m_sum_waiting;
     NDB_TICKS m_save_time;
+    // When DBSPJ received the request; the per tree node times count from it
+    NDB_TICKS m_trace_start;
 #endif
 
     // Entire query may be either a 'scan' or 'lookup' type
@@ -1851,6 +1942,17 @@ class Dbspj : public SimulatedBlock {
   void removeMatchedKeys(Ptr<Request>, Ptr<TreeNode>, Ptr<ScanFragHandle>);
 
   /**
+   * The per-row part of execTRANSID_AI, for a row of tree node
+   * treeNodePtr in linear memory (m_buffer1): the scan ancestors' match
+   * bits, the row buffer or the congestion deferral, and the next tree
+   * nodes.  Also run for each row of a batch reply with rows
+   * (cte_lookup_batch_rows).  The caller counts the signal(s) that
+   * carried the row; senderRef is their sender (error insert 17122).
+   */
+  void handleReceivedRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                         LinearSectionPtr linearPtr, Uint32 senderRef);
+
+  /**
    * Row buffering
    */
   Uint32 storeRow(Ptr<TreeNode> treeNodePtr, const RowPtr &row);
@@ -1977,6 +2079,11 @@ class Dbspj : public SimulatedBlock {
 
   Uint32 checkTableError(Ptr<TreeNode> treeNodePtr) const;
   Uint32 getNodes(Signal *, BuildKeyReq &, Uint32 tableId);
+#ifdef SPJ_TRACE_TIME
+  Uint32 traceElapsedUs(Ptr<Request> requestPtr) const;
+  void traceSend(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr);
+  void traceConf(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr);
+#endif
 
   void startNextNodes(Signal *, Ptr<Request>, Ptr<TreeNode>, const RowPtr &);
 
@@ -2039,6 +2146,8 @@ class Dbspj : public SimulatedBlock {
 
   Uint32 computeHash(Signal*, BuildKeyReq&, Uint32 table, Uint32 keyInfoPtrI);
   Uint32 computePartitionHash(Signal*, BuildKeyReq&, Uint32 table, Uint32 keyInfoPtrI);
+  Uint32 computeBasePartitionHash(Signal *, BuildKeyReq &, Uint32 table,
+                                  Uint32 keyInfoPtrI);
   bool lookup_checkNode(const Ptr<Request> requestPtr, 
                         const Ptr<TreeNode> treeNodePtr);
   void lookup_dumpNode(const Ptr<Request> requestPtr,
@@ -2066,6 +2175,34 @@ class Dbspj : public SimulatedBlock {
                            Uint32, Uint32, Uint64 *);
   void cte_lookup_send(Signal *, Ptr<Request>, Ptr<TreeNode>,
                        const RowPtr &);
+  /* The target joinAggStateKey of an aggregation-leaf CTE lookup on
+   * owner node 'targetNodeId', RNIL for a node that is not a leaf. */
+  Uint32 cte_lookup_join_agg_key(Ptr<Request>, Ptr<TreeNode>,
+                                 Uint32 targetNodeId);
+  /* Expand the parent linked columns of a row into a copy of the
+   * node's AttrInfo (T_ATTRINFO_CONSTRUCTED); releases it on error. */
+  Uint32 cte_lookup_expand_attrinfo(Ptr<Request>, Ptr<TreeNode>,
+                                    const RowPtr &, Uint32 &attrInfoPtrI);
+  /* Batched CTE lookups (cte_lookup_batch_plan.md) */
+  Uint32 cte_lookup_batch_flags(Ptr<TreeNode>) const;
+  void cte_lookup_plan_batching(Ptr<Request>);
+  bool cte_lookup_cte_grouped(Ptr<Request>, Uint32 cteIdx);
+  Uint32 cte_lookup_append(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                           const RowPtr &, Uint32 keyInfoPtrI,
+                           Uint32 ownerNode, bool &appended);
+  Uint32 cte_lookup_flush(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                          Uint32 ownerNode);
+  Uint32 cte_lookup_flush_all(Signal *, Ptr<Request>, Ptr<TreeNode>);
+  void cte_lookup_release_batch(Ptr<TreeNode>, Uint32 ownerNode);
+  void cte_lookup_parent_batch_complete(Signal *, Ptr<Request>,
+                                        Ptr<TreeNode>);
+  /* Batched CTE lookups in the middle of an aggregation chain
+   * (cte_lookup_batch_intermediate_plan.md): run the rows of a batch
+   * reply (its CONF's rows section) through handleReceivedRow; a
+   * malformed section aborts the request. */
+  void cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                             SectionHandle &handle, Uint32 senderRef);
+  static bool cte_lookup_row_well_formed(LinearSectionPtr row);
   void execCTE_LOOKUP_CONF(Signal *);
   void execCTE_LOOKUP_REF(Signal *);
   void cte_lookup_cleanup(Ptr<Request>, Ptr<TreeNode>);
@@ -2174,6 +2311,14 @@ class Dbspj : public SimulatedBlock {
                                   Ptr<ScanFragHandle>);
   void scanFrag_parent_row(Signal *, Ptr<Request>, Ptr<TreeNode>,
                            const RowPtr &);
+  Uint32 scanFrag_appendRange(Ptr<Request>, Ptr<TreeNode>,
+                              Ptr<ScanFragHandle>, Uint32 keyPtrI,
+                              const RowPtr &);
+  Uint32 scanFrag_nullKeyParentRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                                   const RowPtr &);
+  Uint32 cteRootShareInit(Ptr<Request>, const Signal *startSignal);
+  bool cteRootShareHolds(const Request *, Uint32 fragId) const;
+  void scanFrag_dropPruneKey(Ptr<Request>, Ptr<TreeNode>);
   void scanFrag_fixupBound(Uint32 ptrI, Uint32);
   void scanFrag_send(Signal *, Ptr<Request>, Ptr<TreeNode>);
   Uint32 scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
@@ -2209,6 +2354,9 @@ class Dbspj : public SimulatedBlock {
   Uint32 scanFrag_getBatchSize(Ptr<TreeNode> treeNodePtr,
                                Uint32 &availableBatchBytes,
                                Uint32 &availableBatchRows);
+  /* The correlation ids a scan's rows may take in one batch, 0 for no
+   * limit (MaxCorrelationId, MaxLeafCorrelationId). */
+  Uint32 scanFrag_corrIdLimit(Ptr<TreeNode> treeNodePtr) const;
 
   Uint32 scanFrag_parallelism(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr, Uint32 batchRows);

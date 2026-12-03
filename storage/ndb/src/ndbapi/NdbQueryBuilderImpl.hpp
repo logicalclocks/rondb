@@ -531,10 +531,20 @@ class NdbQueryOperationDefImpl {
     return m_spjProjection;
   }
 
+  /**
+   * Whether the root scan reads one fragment (isPruned, hashValue the
+   * distribution hash) or, on a table with partition hash fanout, the
+   * fanout fragments of one base key (isPruned and isInterval,
+   * hashValue the grouped base hash). An interval only when
+   * intervalAllowed, that is, every data node supports the interval flag
+   * of SCAN_TABREQ.
+   */
   virtual int checkPrunable(const Uint32Buffer & /*keyInfo*/,
-                            Uint32 /*shortestBound*/, bool &isPruned,
-                            Uint32 & /*hashValue*/) const {
+                            Uint32 /*shortestBound*/,
+                            bool /*intervalAllowed*/, bool &isPruned,
+                            bool &isInterval, Uint32 & /*hashValue*/) const {
     isPruned = false;
+    isInterval = false;
     return 0;
   }
 
@@ -661,7 +671,10 @@ class NdbQueryScanOperationDefImpl : public NdbQueryOperationDefImpl {
     return 0;
   }
 
-  virtual Uint32 appendPrunePattern(Uint32Buffer & /*serializedDef*/) {
+  // minDbNodeVer: the lowest data node version, which decides whether a
+  // prune pattern may carry SF_PRUNE_INTERVAL
+  virtual Uint32 appendPrunePattern(Uint32Buffer & /*serializedDef*/,
+                                    Uint32 /*minDbNodeVer*/) {
     return 0;
   }
 
@@ -684,7 +697,8 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
   }
 
   int checkPrunable(const Uint32Buffer &keyInfo, Uint32 shortestBound,
-                    bool &isPruned, Uint32 &hashValue) const override;
+                    bool intervalAllowed, bool &isPruned, bool &isInterval,
+                    Uint32 &hashValue) const override;
 
   const IndexBound *getBounds() const override { return &m_bound; }
 
@@ -710,9 +724,15 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
   // Append pattern for creating complete range bounds to serialized code
   Uint32 appendBoundPattern(Uint32Buffer &serializedDef) const override;
 
-  Uint32 appendPrunePattern(Uint32Buffer &serializedDef) override;
+  Uint32 appendPrunePattern(Uint32Buffer &serializedDef,
+                            Uint32 minDbNodeVer) override;
 
  private:
+  // Append the prune pattern item of the key value 'key' (linked column,
+  // constant or parameter) to serialized code.
+  Uint32 appendPruneValue(Uint32Buffer &serializedDef,
+                          const NdbQueryOperandImpl *key, int &paramCnt);
+
   explicit NdbQueryIndexScanOperationDefImpl(
       const NdbIndexImpl &index, const NdbTableImpl &table,
       const NdbQueryIndexBound *const bounds[], Uint32 noOfBounds,
@@ -752,7 +772,7 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
 
   /**
    * True if scan is prunable and there are NdbQueryParamOperands in the
-   * distribution key.
+   * prune key (the distribution key, or the base key on a fanout table).
    */
   bool m_paramInPruneKey;
 };  // class NdbQueryIndexScanOperationDefImpl

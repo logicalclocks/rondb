@@ -42,12 +42,38 @@
  *   (84f15ad6454); the join-agg pools are clean afterwards and the
  *   control query succeeds again.
  *
+ * Batched CTE lookups (Tests 8-10, RONDB-1124, cte_lookup_batch_plan.md):
+ *   a CTE lookup that is the aggregation leaf, INNER or LEFT, over 3000
+ *   parent rows read in root batches of 64 rows, with hits and misses,
+ *   with and without a parent column in the GROUP BY (per-key AttrInfo).
+ *   DBSPJ sends the keys of a parent batch per owner node in
+ *   CTE_LOOKUP_BATCH_REQ and the owner feeds the NULL rows of the LEFT
+ *   misses.  Test 8 is the main query's aggregation, Test 9 a CTE lookup
+ *   in a CTE body feeding that CTE (not batched in v1, a later step: it
+ *   checks the per-row path), Test 10 both with DBSPJ error insert
+ *   17543, which sends a batch at 2 keys (several batches per owner per
+ *   parent batch).  Expected results are computed from the data.
+ *
+ * Batched CTE lookups in the middle of a chain (Tests 11-13, RONDB-1124,
+ *   cte_lookup_batch_intermediate_plan.md): oj_bt_parent -> cte0 (the
+ *   middle lookup) -> cte1 (the aggregation leaf), the shape RonSQL
+ *   gives two CTE joins.  The middle lookup's rows come back in the
+ *   CTE_LOOKUP_CONF of each batch and drive the leaf.  Test 11: INNER
+ *   and LEFT (OUTER_CHAIN NULL rows) middle, an INNER leaf that always
+ *   hits and a LEFT leaf that misses with the middle; Test 12 the same
+ *   with a filter on the middle that compares a parent column (per-key
+ *   AttrInfo); Test 13 both under DBSPJ error insert 17543.
+ *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
  *   oj_cte_virtual(grp INT PK, total BIGINT)           -- virtual table
  *                                                        for lookupCte/scanCte
  *   oj_rhs(id INT PK, label CHAR(8))                   -- outer-join RHS
  *   oj_rhs_nk(id INT PK, grp_ref INT NULL)             -- nullable join key
+ *   oj_bt_src(pk INT PK, grp INT, val BIGINT)          -- Tests 8-10 CTE
+ *   oj_bt_virtual(grp INT PK, total BIGINT)            -- its virtual table
+ *   oj_bt_parent(id INT PK, ref INT, cls INT)          -- 3000 parent rows
+ *   oj_bt_cte1_virtual(cls INT PK, s BIGINT NULL)      -- Test 9/10 CTE 1
  *
  * Test data:
  *   oj_cte_src: (1,1,10),(2,1,20),(3,2,30),(4,2,40),(5,3,50)
@@ -79,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 static bool verbose = false;
 #define V(...) do { if (verbose) printf(__VA_ARGS__); } while(0)
@@ -88,6 +115,10 @@ static const char *CTE_SRC_TABLE   = "oj_cte_src";
 static const char *CTE_VIRT_TABLE  = "oj_cte_virtual";
 static const char *RHS_TABLE       = "oj_rhs";
 static const char *RHS_NK_TABLE    = "oj_rhs_nk";
+static const char *BT_SRC_TABLE    = "oj_bt_src";
+static const char *BT_VIRT_TABLE   = "oj_bt_virtual";
+static const char *BT_PARENT_TABLE = "oj_bt_parent";
+static const char *BT_CTE1_VIRT_TABLE = "oj_bt_cte1_virtual";
 /* Test 7 needs the management server: set from -c in main. */
 static const char *g_connectString = "localhost:1186";
 static const Uint32 ZJOIN_AGG_INTERPRETER_ERROR = 1253;
@@ -132,6 +163,10 @@ createTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS oj_cte_virtual");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_rhs");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_rhs_nk");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_src");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_virtual");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_parent");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_cte1_virtual");
 
   if (sqlExec(conn,
       "CREATE TABLE oj_cte_src ("
@@ -158,6 +193,164 @@ createTestTables(MYSQL *conn)
       "  grp_ref INT NULL"
       ") ENGINE=NDB") != 0) return -1;
 
+  /* Tests 8-10: batched CTE lookups */
+  if (sqlExec(conn,
+      "CREATE TABLE oj_bt_src ("
+      "  pk INT NOT NULL PRIMARY KEY,"
+      "  grp INT NOT NULL,"
+      "  val BIGINT NOT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  if (sqlExec(conn,
+      "CREATE TABLE oj_bt_virtual ("
+      "  grp INT NOT NULL PRIMARY KEY,"
+      "  total BIGINT NOT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  if (sqlExec(conn,
+      "CREATE TABLE oj_bt_parent ("
+      "  id INT NOT NULL PRIMARY KEY,"
+      "  ref INT NOT NULL,"
+      "  cls INT NOT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  if (sqlExec(conn,
+      "CREATE TABLE oj_bt_cte1_virtual ("
+      "  cls INT NOT NULL PRIMARY KEY,"
+      "  s BIGINT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests 8-10 data: batched CTE lookups                                */
+/*                                                                     */
+/*   oj_bt_src:    pk 0..999, grp = pk % 500, val = pk                 */
+/*                 CTE 0 = SELECT grp, SUM(val) GROUP BY grp:           */
+/*                 500 groups, total(grp) = grp + (grp + 500)          */
+/*   oj_bt_parent: id 0..2999, cls = id % 8,                           */
+/*                 ref = id % 550 for cls 0..6 (refs 500..549 miss),   */
+/*                 ref = 600 + id % 50 for cls 7 (every row misses)    */
+/* ------------------------------------------------------------------ */
+
+static const Uint32 BT_SRC_ROWS = 1000;
+static const Uint32 BT_GROUPS = 500;
+static const Uint32 BT_PARENT_ROWS = 3000;
+static const Uint32 BT_CLASSES = 8;
+static const Uint32 BT_ROOT_BATCH = 64;
+/* DBSPJ: send a batch of CTE lookups at 2 keys (ERROR_codes.txt) */
+static const int ERR_CTE_BATCH_CAP_2 = 17543;
+
+static Int32
+btParentRef(Uint32 id)
+{
+  const Uint32 cls = id % BT_CLASSES;
+  if (cls == BT_CLASSES - 1) return Int32(600 + id % 50);
+  return Int32(id % 550);
+}
+
+static Int64
+btTotal(Int32 grp)
+{
+  return Int64(grp) + Int64(grp) + Int64(BT_GROUPS);
+}
+
+/* Per class of oj_bt_parent (all rows in [0] for a query without GROUP
+ * BY): COUNT(*), COUNT(c.total) and SUM(c.total) (sumNull: NULL). */
+struct BtResult {
+  Int64 rows;
+  Int64 hits;
+  Int64 sum;
+  bool sumNull;
+  bool seen;
+};
+
+static void
+btClear(BtResult res[BT_CLASSES])
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    res[c].rows = 0;
+    res[c].hits = 0;
+    res[c].sum = 0;
+    res[c].sumNull = true;
+    res[c].seen = false;
+  }
+}
+
+/* The expected result of [p.cls,] COUNT(*), COUNT(c.total), SUM(c.total)
+ * FROM oj_bt_parent p [LEFT] JOIN cte0 c ON c.grp = p.ref
+ * [GROUP BY p.cls]. */
+static void
+btExpected(bool leftJoin, bool groupByParent, BtResult exp[BT_CLASSES])
+{
+  btClear(exp);
+  for (Uint32 id = 0; id < BT_PARENT_ROWS; id++) {
+    const Int32 ref = btParentRef(id);
+    const bool hit = ref >= 0 && ref < Int32(BT_GROUPS);
+    if (!hit && !leftJoin) continue;
+    BtResult &r = exp[groupByParent ? id % BT_CLASSES : 0];
+    r.seen = true;
+    r.rows++;
+    if (hit) {
+      r.hits++;
+      r.sum += btTotal(ref);
+      r.sumNull = false;
+    }
+  }
+}
+
+static int
+btCompare(const char *what, const BtResult exp[BT_CLASSES],
+          const BtResult act[BT_CLASSES], bool compareCounts)
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    if (exp[c].seen != act[c].seen ||
+        (exp[c].seen &&
+         ((compareCounts &&
+           (exp[c].rows != act[c].rows || exp[c].hits != act[c].hits)) ||
+          exp[c].sumNull != act[c].sumNull ||
+          (!exp[c].sumNull && exp[c].sum != act[c].sum)))) {
+      printf("FAILED (%s: class %u: expected seen=%d rows=%lld hits=%lld "
+             "sum=%lld%s, got seen=%d rows=%lld hits=%lld sum=%lld%s)\n",
+             what, c, exp[c].seen ? 1 : 0, (long long)exp[c].rows,
+             (long long)exp[c].hits, (long long)exp[c].sum,
+             exp[c].sumNull ? "(NULL)" : "", act[c].seen ? 1 : 0,
+             (long long)act[c].rows, (long long)act[c].hits,
+             (long long)act[c].sum, act[c].sumNull ? "(NULL)" : "");
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+insertBatchTestData(MYSQL *conn)
+{
+  std::string sql;
+  for (Uint32 pk = 0; pk < BT_SRC_ROWS; pk++) {
+    if (sql.empty()) sql = "INSERT INTO oj_bt_src VALUES ";
+    else sql += ",";
+    char row[64];
+    snprintf(row, sizeof(row), "(%u,%u,%u)", pk, pk % BT_GROUPS, pk);
+    sql += row;
+    if ((pk + 1) % 250 == 0 || pk + 1 == BT_SRC_ROWS) {
+      if (sqlExec(conn, sql.c_str()) != 0) return -1;
+      sql.clear();
+    }
+  }
+  for (Uint32 id = 0; id < BT_PARENT_ROWS; id++) {
+    if (sql.empty()) sql = "INSERT INTO oj_bt_parent VALUES ";
+    else sql += ",";
+    char row[64];
+    snprintf(row, sizeof(row), "(%u,%d,%u)", id, btParentRef(id),
+             id % BT_CLASSES);
+    sql += row;
+    if ((id + 1) % 250 == 0 || id + 1 == BT_PARENT_ROWS) {
+      if (sqlExec(conn, sql.c_str()) != 0) return -1;
+      sql.clear();
+    }
+  }
   return 0;
 }
 
@@ -179,8 +372,11 @@ insertTestData(MYSQL *conn)
     return -1;
 
   /* Test 7: id=1,3 match CTE groups, id=2 has a NULL key, id=4 misses. */
-  return sqlExec(conn,
-      "INSERT INTO oj_rhs_nk VALUES (1,1),(2,NULL),(3,3),(4,7)");
+  if (sqlExec(conn,
+      "INSERT INTO oj_rhs_nk VALUES (1,1),(2,NULL),(3,3),(4,7)") != 0)
+    return -1;
+
+  return insertBatchTestData(conn);
 }
 
 static void
@@ -190,6 +386,10 @@ dropTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS oj_cte_virtual");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_rhs");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_rhs_nk");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_src");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_virtual");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_parent");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_cte1_virtual");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1136,6 +1336,867 @@ testNullRowRefAbort(Ndb *ndb, MYSQL * /*conn*/)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tests 8-10 (RONDB-1124, cte_lookup_batch_plan.md): batched CTE      */
+/* lookups as the aggregation leaf.                                    */
+/*                                                                     */
+/*   WITH cte0 AS (SELECT grp, SUM(val) AS total                       */
+/*                 FROM oj_bt_src GROUP BY grp)                        */
+/*   SELECT [p.cls,] COUNT(*), COUNT(c.total), SUM(c.total)            */
+/*     FROM oj_bt_parent p [LEFT] JOIN cte0 c ON c.grp = p.ref         */
+/*     [GROUP BY p.cls];                                               */
+/*                                                                     */
+/* The CTE lookup is the leaf of the main aggregation, so DBSPJ        */
+/* batches its probes per owner node; the owner feeds the hits and,    */
+/* for the LEFT JOIN, the NULL rows of the misses.  p.cls in the       */
+/* GROUP BY is a parent column of the lookup (linked projection at     */
+/* position 0), so every key of a batch carries its own AttrInfo; the  */
+/* CTE columns follow it (grp, total).  The NULL row of a miss must    */
+/* carry p.cls too: class 7, which never matches, is a group of the    */
+/* LEFT JOIN with COUNT(c.total) = 0 and SUM NULL, and absent from the */
+/* INNER JOIN.  The root scan reads 64 rows per batch, so the 3000     */
+/* parent rows take several root batches.                              */
+/* ------------------------------------------------------------------ */
+
+/* 0 = result in res, -1 = FAILED printed. */
+static int
+runBatchLeafQuery(Ndb *ndb, bool leftJoin, bool groupByParent,
+                  BtResult res[BT_CLASSES])
+{
+  btClear(res);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(BT_SRC_TABLE);
+  dict->invalidateTable(BT_VIRT_TABLE);
+  dict->invalidateTable(BT_PARENT_TABLE);
+  const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
+  const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
+  const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr) {
+    printf("FAILED (table lookup)\n");
+    return -1;
+  }
+
+  NdbAggregator cteAgg(srcTab);
+  if (!buildCteAgg(cteAgg)) {
+    printf("FAILED (cteAgg build)\n");
+    return -1;
+  }
+
+  /* Main aggregation on the CTE lookup leaf:
+   *   [GroupByLinked(0, p.cls)]       parent column, linked position 0
+   *   LoadUint64(1, reg 0)            constant 1: COUNT(*) counts NULL rows
+   *   LoadLinkedColumn(total, reg 1)  c.total, NULL in a NULL row
+   *   Count(agg 0, reg 0)             COUNT(*)
+   *   Count(agg 1, reg 1)             COUNT(c.total)
+   *   Sum(agg 2, reg 1)               SUM(c.total) */
+  const NdbDictionary::Column *totalCol = virtTab->getColumn("total");
+  const NdbDictionary::Column *clsCol = parentTab->getColumn("cls");
+  const Uint32 totalPos = groupByParent ? 2 : 1;
+  NdbAggregator mainAgg(virtTab);
+  if ((groupByParent && !mainAgg.GroupByLinked(0, clsCol)) ||
+      !mainAgg.LoadUint64(1, 0) ||
+      !mainAgg.LoadLinkedColumn(totalPos, 1, totalCol) ||
+      !mainAgg.Count(0, 0) ||
+      !mainAgg.Count(1, 1) ||
+      !mainAgg.Sum(2, 1) ||
+      !mainAgg.Finalize()) {
+    printf("FAILED (mainAgg: %s)\n", mainAgg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  qb->beginCteSubtree(0);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions leafOpts;
+    leafOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+    leafOpts.setAggregation(cteAgg);
+    qb->readTuple(srcTab, key, &leafOpts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(0, srcTab, cteAgg);
+
+  const NdbQueryTableScanOperationDef *mainScan = qb->scanTable(parentTab);
+  if (mainScan == nullptr) {
+    printf("FAILED (scanTable: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryOperand *cteKey[] = {
+      qb->linkedValue(mainScan, "ref"), nullptr
+  };
+  NdbQueryOptions cteLookupOpts;
+  if (!leftJoin) {
+    cteLookupOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  }
+  cteLookupOpts.setAggregation(mainAgg);
+  if (groupByParent) {
+    const NdbLinkedOperand *clsLink = qb->linkedValue(mainScan, "cls");
+    if (clsLink == nullptr) {
+      printf("FAILED (linkedValue cls: %s)\n", qb->getNdbError().message);
+      qb->destroy();
+      return -1;
+    }
+    cteLookupOpts.addLinkedProjection(clsLink);
+  }
+  if (qb->lookupCte(0, 2, virtTab, cteKey, &cteLookupOpts) == nullptr) {
+    printf("FAILED (lookupCte: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  NdbQuery *query = trans->createQuery(queryDef);
+  const Uint32 nOps = queryDef->getNoOfOperations();
+  NdbQueryOperation *rootOp = query->getQueryOperation(nOps - 2);
+  if (rootOp == nullptr || rootOp->setBatchSize(BT_ROOT_BATCH) != 0) {
+    printf("FAILED (setBatchSize: %s)\n", query->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {}
+  if (outcome == NdbQuery::NextResult_error) {
+    printf("FAILED (nextResult: %d %s)\n", query->getNdbError().code,
+           query->getNdbError().message);
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbAggregator *resultAgg = query->getAggregator();
+  if (resultAgg == nullptr) {
+    printf("FAILED (getAggregator)\n");
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  int rc = 0;
+  for (NdbAggregator::ResultRecord rec = resultAgg->FetchResultRecord();
+       !rec.end(); rec = resultAgg->FetchResultRecord()) {
+    Uint32 cls = 0;
+    if (groupByParent) {
+      const Int32 c = rec.FetchGroupbyColumn().data_int32();
+      if (c < 0 || c >= Int32(BT_CLASSES) || res[c].seen) {
+        printf("FAILED (unexpected group cls=%d)\n", c);
+        rc = -1;
+        break;
+      }
+      cls = Uint32(c);
+    }
+    BtResult &r = res[cls];
+    r.seen = true;
+    r.rows = rec.FetchAggregationResult().data_int64();
+    r.hits = rec.FetchAggregationResult().data_int64();
+    NdbAggregator::Result sumRes = rec.FetchAggregationResult();
+    r.sumNull = sumRes.is_null();
+    r.sum = r.sumNull ? 0 : sumRes.data_int64();
+    V("  cls=%u COUNT(*)=%lld COUNT(total)=%lld SUM=%lld%s\n", cls,
+      (long long)r.rows, (long long)r.hits, (long long)r.sum,
+      r.sumNull ? " (NULL)" : "");
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+/* The CTE lookup in a CTE body, feeding that CTE:
+ *   WITH cte0 AS (...),
+ *        cte1 AS (SELECT p.cls, SUM(c.total) AS s
+ *                 FROM oj_bt_parent p [LEFT] JOIN cte0 c ON c.grp = p.ref
+ *                 GROUP BY p.cls)
+ *   SELECT cls, s FROM cte1;
+ * The body's parent scan drives the lookup; the lookup is CTE 1's
+ * aggregation leaf. */
+static int
+runBatchCteBodyQuery(Ndb *ndb, bool leftJoin, BtResult res[BT_CLASSES])
+{
+  btClear(res);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(BT_SRC_TABLE);
+  dict->invalidateTable(BT_VIRT_TABLE);
+  dict->invalidateTable(BT_PARENT_TABLE);
+  dict->invalidateTable(BT_CTE1_VIRT_TABLE);
+  const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
+  const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
+  const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
+  const NdbDictionary::Table *cte1Tab   = dict->getTable(BT_CTE1_VIRT_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr ||
+      cte1Tab == nullptr) {
+    printf("FAILED (table lookup)\n");
+    return -1;
+  }
+
+  NdbAggregator cteAgg(srcTab);
+  if (!buildCteAgg(cteAgg)) {
+    printf("FAILED (cteAgg build)\n");
+    return -1;
+  }
+  /* CTE 1: GROUP BY p.cls (linked position 0), SUM(c.total) (CTE 0's
+   * total after grp, position 2). */
+  NdbAggregator cte1Agg(virtTab);
+  if (!cte1Agg.GroupByLinked(0, parentTab->getColumn("cls")) ||
+      !cte1Agg.LoadLinkedColumn(2, 0, virtTab->getColumn("total")) ||
+      !cte1Agg.Sum(0, 0) ||
+      !cte1Agg.Finalize()) {
+    printf("FAILED (cte1Agg: %s)\n", cte1Agg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  qb->beginCteSubtree(0);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions leafOpts;
+    leafOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+    leafOpts.setAggregation(cteAgg);
+    qb->readTuple(srcTab, key, &leafOpts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(0, srcTab, cteAgg, /*depMask=*/0);
+
+  qb->beginCteSubtree(1);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(parentTab);
+    if (scan == nullptr) {
+      printf("FAILED (CTE 1 scan: %s)\n", qb->getNdbError().message);
+      qb->destroy();
+      return -1;
+    }
+    const NdbQueryOperand *cte0Key[] = {
+        qb->linkedValue(scan, "ref"), nullptr
+    };
+    NdbQueryOptions opts;
+    if (!leftJoin) {
+      opts.setMatchType(NdbQueryOptions::MatchNonNull);
+    }
+    opts.setAggregation(cte1Agg);
+    opts.addLinkedProjection(qb->linkedValue(scan, "cls"));
+    if (qb->lookupCte(0, 2, virtTab, cte0Key, &opts) == nullptr) {
+      printf("FAILED (CTE 1 lookupCte: %s)\n", qb->getNdbError().message);
+      qb->destroy();
+      return -1;
+    }
+  }
+  qb->endCteSubtree();
+  if (qb->defineCte(1, virtTab, cte1Agg, /*depMask=*/1) != 0) {
+    printf("FAILED (defineCte 1: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  if (qb->scanCte(1, 2, cte1Tab, nullptr) == nullptr) {
+    printf("FAILED (scanCte 1: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  NdbQuery *query = trans->createQuery(queryDef);
+  NdbQueryOperation *mainOp =
+      query->getQueryOperation(queryDef->getNoOfOperations() - 1);
+  NdbRecAttr *raCls = mainOp ? mainOp->getValue("cls") : nullptr;
+  NdbRecAttr *raSum = mainOp ? mainOp->getValue("s") : nullptr;
+  if (raCls == nullptr || raSum == nullptr) {
+    printf("FAILED (getValue: %s)\n", query->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  int rc = 0;
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {
+    const Int32 c = raCls->int32_value();
+    if (c < 0 || c >= Int32(BT_CLASSES) || res[c].seen) {
+      printf("FAILED (unexpected CTE 1 row cls=%d)\n", c);
+      rc = -1;
+      break;
+    }
+    BtResult &r = res[c];
+    r.seen = true;
+    r.sumNull = raSum->isNULL() != 0;
+    r.sum = r.sumNull ? 0 : raSum->int64_value();
+    V("  cte1 cls=%d s=%lld%s\n", c, (long long)r.sum,
+      r.sumNull ? " (NULL)" : "");
+  }
+  if (rc == 0 && outcome == NdbQuery::NextResult_error) {
+    printf("FAILED (nextResult: %d %s)\n", query->getNdbError().code,
+           query->getNdbError().message);
+    rc = -1;
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+/* The four leaf shapes: INNER / LEFT, without and with p.cls in the
+ * GROUP BY. */
+static int
+runBatchLeafShapes(Ndb *ndb, const char *tag)
+{
+  for (Uint32 shape = 0; shape < 4; shape++) {
+    const bool leftJoin = (shape & 1) != 0;
+    const bool groupByParent = (shape & 2) != 0;
+    BtResult exp[BT_CLASSES];
+    BtResult act[BT_CLASSES];
+    btExpected(leftJoin, groupByParent, exp);
+    if (runBatchLeafQuery(ndb, leftJoin, groupByParent, act) != 0) {
+      return -1;
+    }
+    char what[96];
+    snprintf(what, sizeof(what), "%s %s JOIN%s", tag,
+             leftJoin ? "LEFT" : "INNER",
+             groupByParent ? " GROUP BY p.cls" : "");
+    if (btCompare(what, exp, act, /*compareCounts=*/true) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+runBatchCteBodyShapes(Ndb *ndb, const char *tag)
+{
+  for (Uint32 shape = 0; shape < 2; shape++) {
+    const bool leftJoin = shape == 1;
+    BtResult exp[BT_CLASSES];
+    BtResult act[BT_CLASSES];
+    btExpected(leftJoin, /*groupByParent=*/true, exp);
+    if (runBatchCteBodyQuery(ndb, leftJoin, act) != 0) {
+      return -1;
+    }
+    char what[96];
+    snprintf(what, sizeof(what), "%s CTE body %s JOIN", tag,
+             leftJoin ? "LEFT" : "INNER");
+    if (btCompare(what, exp, act, /*compareCounts=*/false) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+testBatchedCteLookupLeaf(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 8: batched CTE lookup as aggregation leaf ... ");
+  fflush(stdout);
+  if (runBatchLeafShapes(ndb, "Test 8") != 0) return -1;
+  printf("OK (INNER/LEFT, with and without p.cls in GROUP BY)\n");
+  return 0;
+}
+
+static int
+testBatchedCteLookupCteBody(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 9: CTE lookup in a CTE body (per row in v1) ... ");
+  fflush(stdout);
+  if (runBatchCteBodyShapes(ndb, "Test 9") != 0) return -1;
+  printf("OK (INNER/LEFT)\n");
+  return 0;
+}
+
+static int
+testBatchedCteLookupCap2(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 10: batched CTE lookups, 2 keys per batch (%d) ... ",
+         ERR_CTE_BATCH_CAP_2);
+  fflush(stdout);
+  NdbRestarter restarter(g_connectString);
+  if (restarter.insertErrorInAllNodes(ERR_CTE_BATCH_CAP_2) != 0) {
+    printf("FAILED (insertErrorInAllNodes %d)\n", ERR_CTE_BATCH_CAP_2);
+    return -1;
+  }
+  int rc = runBatchLeafShapes(ndb, "Test 10");
+  if (rc == 0) {
+    rc = runBatchCteBodyShapes(ndb, "Test 10");
+  }
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    printf("FAILED (clearing the error insert)\n");
+    return -1;
+  }
+  if (rc != 0) return -1;
+  printf("OK\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests 11-13 (RONDB-1124, cte_lookup_batch_intermediate_plan.md): a  */
+/* CTE lookup in the middle of an aggregation chain, batched, with its */
+/* rows coming back in the CTE_LOOKUP_CONF of each batch:              */
+/*                                                                     */
+/*   WITH cte0 AS (SELECT grp, SUM(val) AS total FROM oj_bt_src         */
+/*                 GROUP BY grp),                                      */
+/*        cte1 AS (the same)                                           */
+/*   SELECT p.cls, COUNT(*), COUNT(m.total), SUM(m.total),             */
+/*          COUNT(l.total), SUM(l.total)                               */
+/*   FROM oj_bt_parent p                                               */
+/*   [LEFT] JOIN cte0 m ON m.grp = p.ref [AND m.grp <> p.cls]          */
+/*   [LEFT] JOIN cte1 l ON l.grp = p.cls (INNER) or p.ref (LEFT)       */
+/*   GROUP BY p.cls;                                                   */
+/*                                                                     */
+/* The tree is p -> m -> l: l's parent is pinned to m and its key and  */
+/* p.cls are linked from p through m's rows, as RonSQL chains two CTE  */
+/* joins (offline_fs_multi).  m is the middle lookup, l the            */
+/* aggregation leaf.  m's rows carry m.total to l (a linked            */
+/* projection) and the probe's correlation, through which DBSPJ finds  */
+/* p's row for l's key and p.cls, also for the NULL row of a LEFT      */
+/* (OUTER_CHAIN) miss of m.  Keyed on p.cls the leaf always hits, so   */
+/* the NULL rows of the LEFT middle show in COUNT(*); keyed on p.ref   */
+/* the leaf is a LEFT JOIN that misses where m misses (its NULL row    */
+/* carries m's NULL m.total).  The filter variant (Test 12) rejects    */
+/* the groups with m.grp = p.cls, p.cls being a linked parent column   */
+/* of m: every key of m's batches then has its own AttrInfo.  Test 13  */
+/* runs both under DBSPJ error insert 17543 (2 keys per batch).        */
+/* Expected results are computed from the data.                        */
+/* ------------------------------------------------------------------ */
+
+struct BtChainShape {
+  bool middleLeft;    // LEFT JOIN cte0 m (OUTER_CHAIN rows)
+  bool leafOnRef;     // l keyed on p.ref, LEFT; else on p.cls, INNER
+  bool middleFilter;  // AND m.grp <> p.cls (per-key AttrInfo)
+};
+
+/* Per class of oj_bt_parent: COUNT(*), COUNT and SUM of m.total and of
+ * l.total. */
+struct BtChainResult {
+  Int64 rows;
+  Int64 mHits;
+  Int64 mSum;
+  bool mSumNull;
+  Int64 lHits;
+  Int64 lSum;
+  bool lSumNull;
+  bool seen;
+};
+
+static void
+btChainClear(BtChainResult res[BT_CLASSES])
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    res[c].rows = 0;
+    res[c].mHits = 0;
+    res[c].mSum = 0;
+    res[c].mSumNull = true;
+    res[c].lHits = 0;
+    res[c].lSum = 0;
+    res[c].lSumNull = true;
+    res[c].seen = false;
+  }
+}
+
+static void
+btChainExpected(const BtChainShape &shape, BtChainResult exp[BT_CLASSES])
+{
+  btChainClear(exp);
+  for (Uint32 id = 0; id < BT_PARENT_ROWS; id++) {
+    const Uint32 cls = id % BT_CLASSES;
+    const Int32 ref = btParentRef(id);
+    const bool mHit = ref >= 0 && ref < Int32(BT_GROUPS) &&
+                      !(shape.middleFilter && ref == Int32(cls));
+    if (!mHit && !shape.middleLeft) continue;
+    const Int32 leafKey = shape.leafOnRef ? ref : Int32(cls);
+    const bool lHit = leafKey >= 0 && leafKey < Int32(BT_GROUPS);
+    if (!lHit && !shape.leafOnRef) continue;  // INNER leaf
+    BtChainResult &r = exp[cls];
+    r.seen = true;
+    r.rows++;
+    if (mHit) {
+      r.mHits++;
+      r.mSum += btTotal(ref);
+      r.mSumNull = false;
+    }
+    if (lHit) {
+      r.lHits++;
+      r.lSum += btTotal(leafKey);
+      r.lSumNull = false;
+    }
+  }
+}
+
+static int
+btChainCompare(const char *what, const BtChainResult exp[BT_CLASSES],
+               const BtChainResult act[BT_CLASSES])
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    const BtChainResult &e = exp[c];
+    const BtChainResult &a = act[c];
+    if (e.seen != a.seen ||
+        (e.seen &&
+         (e.rows != a.rows || e.mHits != a.mHits || e.lHits != a.lHits ||
+          e.mSumNull != a.mSumNull || e.lSumNull != a.lSumNull ||
+          (!e.mSumNull && e.mSum != a.mSum) ||
+          (!e.lSumNull && e.lSum != a.lSum)))) {
+      printf("FAILED (%s: class %u: expected seen=%d rows=%lld "
+             "m=%lld/%lld%s l=%lld/%lld%s, got seen=%d rows=%lld "
+             "m=%lld/%lld%s l=%lld/%lld%s)\n",
+             what, c, e.seen ? 1 : 0, (long long)e.rows,
+             (long long)e.mHits, (long long)e.mSum,
+             e.mSumNull ? "(NULL)" : "", (long long)e.lHits,
+             (long long)e.lSum, e.lSumNull ? "(NULL)" : "",
+             a.seen ? 1 : 0, (long long)a.rows, (long long)a.mHits,
+             (long long)a.mSum, a.mSumNull ? "(NULL)" : "",
+             (long long)a.lHits, (long long)a.lSum,
+             a.lSumNull ? "(NULL)" : "");
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* The two CTEs (cte0 = cte1 = SELECT grp, SUM(val) FROM oj_bt_src GROUP
+ * BY grp) are added to qb.  false = FAILED printed. */
+static bool
+btDefineChainCtes(NdbQueryBuilder *qb, const NdbDictionary::Table *srcTab,
+                  const NdbAggregator &cteAgg0, const NdbAggregator &cteAgg1)
+{
+  const NdbAggregator *aggs[2] = { &cteAgg0, &cteAgg1 };
+  for (Uint32 cteId = 0; cteId < 2; cteId++) {
+    qb->beginCteSubtree(cteId);
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    if (scan == nullptr) {
+      printf("FAILED (CTE %u scan: %s)\n", cteId, qb->getNdbError().message);
+      return false;
+    }
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions leafOpts;
+    leafOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+    leafOpts.setAggregation(*aggs[cteId]);
+    if (qb->readTuple(srcTab, key, &leafOpts) == nullptr) {
+      printf("FAILED (CTE %u leaf: %s)\n", cteId, qb->getNdbError().message);
+      return false;
+    }
+    qb->endCteSubtree();
+    if (qb->defineCte(cteId, srcTab, *aggs[cteId], /*depMask=*/0) != 0) {
+      printf("FAILED (defineCte %u: %s)\n", cteId,
+             qb->getNdbError().message);
+      return false;
+    }
+  }
+  return true;
+}
+
+/* 0 = result in res, -1 = FAILED printed. */
+static int
+runBatchChainQuery(Ndb *ndb, const BtChainShape &shape,
+                   BtChainResult res[BT_CLASSES])
+{
+  btChainClear(res);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(BT_SRC_TABLE);
+  dict->invalidateTable(BT_VIRT_TABLE);
+  dict->invalidateTable(BT_PARENT_TABLE);
+  const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
+  const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
+  const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr) {
+    printf("FAILED (table lookup)\n");
+    return -1;
+  }
+
+  NdbAggregator cteAgg0(srcTab);
+  NdbAggregator cteAgg1(srcTab);
+  if (!buildCteAgg(cteAgg0) || !buildCteAgg(cteAgg1)) {
+    printf("FAILED (cteAgg build)\n");
+    return -1;
+  }
+
+  /* Main aggregation on the leaf l.  Its linked buffer: the parent
+   * columns in the order of addLinkedProjection, p.cls (0) and m.total
+   * (1), then l's own grp (2) and total (3).
+   *   GroupByLinked(0, p.cls)
+   *   LoadUint64(1, reg 0)            COUNT(*) counts NULL rows too
+   *   LoadLinkedColumn(1, reg 1)      m.total, NULL in m's NULL row
+   *   LoadLinkedColumn(3, reg 2)      l.total, NULL in l's NULL row
+   *   Count(0, 0) Count(1, 1) Sum(2, 1) Count(3, 2) Sum(4, 2) */
+  const NdbDictionary::Column *totalCol = virtTab->getColumn("total");
+  const NdbDictionary::Column *clsCol = parentTab->getColumn("cls");
+  NdbAggregator mainAgg(virtTab);
+  if (!mainAgg.GroupByLinked(0, clsCol) ||
+      !mainAgg.LoadUint64(1, 0) ||
+      !mainAgg.LoadLinkedColumn(1, 1, totalCol) ||
+      !mainAgg.LoadLinkedColumn(3, 2, totalCol) ||
+      !mainAgg.Count(0, 0) ||
+      !mainAgg.Count(1, 1) ||
+      !mainAgg.Sum(2, 1) ||
+      !mainAgg.Count(3, 2) ||
+      !mainAgg.Sum(4, 2) ||
+      !mainAgg.Finalize()) {
+    printf("FAILED (mainAgg: %s)\n", mainAgg.GetError().err_msg_);
+    return -1;
+  }
+
+  /* m's filter, m.grp <> p.cls: its linked buffer is p.cls (0, the
+   * linked parent column), then m's grp (1) and total (2).  Reject when
+   * equal (branch_eq is not inverted). */
+  Uint32 codeBuf[64];
+  NdbInterpretedCode filterCode(virtTab, codeBuf,
+                                sizeof(codeBuf) / sizeof(codeBuf[0]));
+  if (shape.middleFilter) {
+    const Uint32 REJECT = 0;
+    if (filterCode.read_linked_column_to_reg(
+            1, 0, Uint32(NdbDictionary::Column::Int)) != 0 ||
+        filterCode.read_linked_column_to_reg(
+            2, 1, Uint32(NdbDictionary::Column::Int)) != 0 ||
+        filterCode.branch_eq(1, 2, REJECT) != 0 ||
+        filterCode.interpret_exit_ok() != 0 ||
+        filterCode.def_label(REJECT) != 0 ||
+        filterCode.interpret_exit_nok() != 0 ||
+        filterCode.finalise() != 0) {
+      printf("FAILED (build filter: %s)\n",
+             filterCode.getNdbError().message);
+      return -1;
+    }
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (NdbQueryBuilder::create)\n");
+    return -1;
+  }
+  if (!btDefineChainCtes(qb, srcTab, cteAgg0, cteAgg1)) {
+    qb->destroy();
+    return -1;
+  }
+
+  const NdbQueryTableScanOperationDef *mainScan = qb->scanTable(parentTab);
+  if (mainScan == nullptr) {
+    printf("FAILED (scanTable: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  /* m: the middle lookup on cte0, keyed on p.ref */
+  const NdbQueryOperand *midKey[] = {
+      qb->linkedValue(mainScan, "ref"), nullptr
+  };
+  NdbQueryOptions midOpts;
+  if (!shape.middleLeft) {
+    midOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  }
+  if (shape.middleFilter) {
+    const NdbLinkedOperand *clsLink = qb->linkedValue(mainScan, "cls");
+    if (clsLink == nullptr ||
+        midOpts.addLinkedProjection(clsLink) != 0 ||
+        midOpts.setInterpretedCode(filterCode) != 0) {
+      printf("FAILED (middle filter: %s)\n", qb->getNdbError().message);
+      qb->destroy();
+      return -1;
+    }
+  }
+  const NdbQueryOperationDef *midOp =
+      qb->lookupCte(0, 2, virtTab, midKey, &midOpts);
+  if (midOp == nullptr) {
+    printf("FAILED (lookupCte m: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  /* l: the leaf on cte1, its parent pinned to m */
+  const NdbQueryOperand *leafKey[] = {
+      qb->linkedValue(mainScan, shape.leafOnRef ? "ref" : "cls"), nullptr
+  };
+  const NdbLinkedOperand *leafCls = qb->linkedValue(mainScan, "cls");
+  const NdbLinkedOperand *midTotal = qb->linkedValue(midOp, "total");
+  if (leafCls == nullptr || midTotal == nullptr) {
+    printf("FAILED (linkedValue: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  NdbQueryOptions leafOpts;
+  if (!shape.leafOnRef) {
+    leafOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  }
+  if (leafOpts.setParent(midOp) != 0 ||
+      leafOpts.addLinkedProjection(leafCls) != 0 ||
+      leafOpts.addLinkedProjection(midTotal) != 0 ||
+      leafOpts.setAggregation(mainAgg) != 0) {
+    printf("FAILED (leaf options)\n");
+    qb->destroy();
+    return -1;
+  }
+  if (qb->lookupCte(1, 2, virtTab, leafKey, &leafOpts) == nullptr) {
+    printf("FAILED (lookupCte l: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (startTransaction: %s)\n", ndb->getNdbError().message);
+    queryDef->destroy();
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (createQuery: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  const Uint32 nOps = queryDef->getNoOfOperations();
+  NdbQueryOperation *rootOp = query->getQueryOperation(nOps - 3);
+  if (rootOp == nullptr || rootOp->setBatchSize(BT_ROOT_BATCH) != 0) {
+    printf("FAILED (setBatchSize: %s)\n", query->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {}
+  if (outcome == NdbQuery::NextResult_error) {
+    printf("FAILED (nextResult: %d %s)\n", query->getNdbError().code,
+           query->getNdbError().message);
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbAggregator *resultAgg = query->getAggregator();
+  if (resultAgg == nullptr) {
+    printf("FAILED (getAggregator)\n");
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  int rc = 0;
+  for (NdbAggregator::ResultRecord rec = resultAgg->FetchResultRecord();
+       !rec.end(); rec = resultAgg->FetchResultRecord()) {
+    const Int32 c = rec.FetchGroupbyColumn().data_int32();
+    if (c < 0 || c >= Int32(BT_CLASSES) || res[c].seen) {
+      printf("FAILED (unexpected group cls=%d)\n", c);
+      rc = -1;
+      break;
+    }
+    BtChainResult &r = res[c];
+    r.seen = true;
+    r.rows = rec.FetchAggregationResult().data_int64();
+    r.mHits = rec.FetchAggregationResult().data_int64();
+    NdbAggregator::Result mSum = rec.FetchAggregationResult();
+    r.mSumNull = mSum.is_null();
+    r.mSum = r.mSumNull ? 0 : mSum.data_int64();
+    r.lHits = rec.FetchAggregationResult().data_int64();
+    NdbAggregator::Result lSum = rec.FetchAggregationResult();
+    r.lSumNull = lSum.is_null();
+    r.lSum = r.lSumNull ? 0 : lSum.data_int64();
+    V("  cls=%d COUNT(*)=%lld m=%lld/%lld%s l=%lld/%lld%s\n", c,
+      (long long)r.rows, (long long)r.mHits, (long long)r.mSum,
+      r.mSumNull ? "(NULL)" : "", (long long)r.lHits, (long long)r.lSum,
+      r.lSumNull ? "(NULL)" : "");
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+/* The chain shapes without (Test 11) or with (Test 12) the filter on m:
+ * m INNER / LEFT, l on p.cls (INNER) / on p.ref (LEFT). */
+static int
+runBatchChainShapes(Ndb *ndb, const char *tag, bool middleFilter)
+{
+  for (Uint32 s = 0; s < 4; s++) {
+    BtChainShape shape;
+    shape.middleLeft = (s & 1) != 0;
+    shape.leafOnRef = (s & 2) != 0;
+    shape.middleFilter = middleFilter;
+    BtChainResult exp[BT_CLASSES];
+    BtChainResult act[BT_CLASSES];
+    btChainExpected(shape, exp);
+    if (runBatchChainQuery(ndb, shape, act) != 0) {
+      return -1;
+    }
+    char what[128];
+    snprintf(what, sizeof(what), "%s %s middle, %s leaf%s", tag,
+             shape.middleLeft ? "LEFT" : "INNER",
+             shape.leafOnRef ? "LEFT p.ref" : "INNER p.cls",
+             middleFilter ? ", middle filter" : "");
+    if (btChainCompare(what, exp, act) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+testBatchedCteLookupMiddle(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 11: batched CTE lookup in the middle of a chain ... ");
+  fflush(stdout);
+  if (runBatchChainShapes(ndb, "Test 11", /*middleFilter=*/false) != 0) {
+    return -1;
+  }
+  printf("OK (INNER/LEFT middle, INNER/LEFT leaf)\n");
+  return 0;
+}
+
+static int
+testBatchedCteLookupMiddleFilter(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 12: batched middle CTE lookup, filter on a parent column "
+         "... ");
+  fflush(stdout);
+  if (runBatchChainShapes(ndb, "Test 12", /*middleFilter=*/true) != 0) {
+    return -1;
+  }
+  printf("OK (per-key AttrInfo, INNER/LEFT middle)\n");
+  return 0;
+}
+
+static int
+testBatchedCteLookupMiddleCap2(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 13: batched middle CTE lookups, 2 keys per batch (%d) ... ",
+         ERR_CTE_BATCH_CAP_2);
+  fflush(stdout);
+  NdbRestarter restarter(g_connectString);
+  if (restarter.insertErrorInAllNodes(ERR_CTE_BATCH_CAP_2) != 0) {
+    printf("FAILED (insertErrorInAllNodes %d)\n", ERR_CTE_BATCH_CAP_2);
+    return -1;
+  }
+  int rc = runBatchChainShapes(ndb, "Test 13", /*middleFilter=*/false);
+  if (rc == 0) {
+    rc = runBatchChainShapes(ndb, "Test 13", /*middleFilter=*/true);
+  }
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    printf("FAILED (clearing the error insert)\n");
+    return -1;
+  }
+  if (rc != 0) return -1;
+  printf("OK\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1152,6 +2213,12 @@ static const TestEntry g_tests[] = {
     { 5, testCteSubtreeLeftJoinAggFeed },
     { 6, testScanCteParentMainAgg },
     { 7, testNullRowRefAbort },
+    { 8, testBatchedCteLookupLeaf },
+    { 9, testBatchedCteLookupCteBody },
+    { 10, testBatchedCteLookupCap2 },
+    { 11, testBatchedCteLookupMiddle },
+    { 12, testBatchedCteLookupMiddleFilter },
+    { 13, testBatchedCteLookupMiddleCap2 },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 

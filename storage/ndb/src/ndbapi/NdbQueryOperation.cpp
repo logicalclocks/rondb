@@ -3939,9 +3939,16 @@ int NdbQueryImpl::prepareSend() {
 
     /**
      * A 'pruned scan' will only be sent to the single fragment identified
-     * by the partition key.
+     * by the partition key, or on a table with partition hash fanout to
+     * the fanout fragments of the base key's interval, which DBTC maps
+     * from the grouped base hash (one worker each).
      */
-    if (pruned) {
+    if (pruned && m_prunability == Prune_Interval) {
+      const Uint32 fanout =
+          NdbTableImpl::getImpl(rootTable).m_base_partition_fanout;
+      rootFragments = MIN(rootFragments, fanout);
+      m_fragsPerWorker = 1;
+    } else if (pruned) {
       // Scan pruned to single fragment
       rootFragments = 1;
       m_fragsPerWorker = 1;
@@ -4925,10 +4932,15 @@ int NdbQueryImpl::doSend(int nodeId, bool lastFlag) {
 
     //  m_keyInfo = (scan_flags & NdbScanOperation::SF_KeyInfo) ? 1 : 0;
 
-    // If scan is pruned, use optional 'distributionKey' to hold hashvalue
-    if (m_prunability == Prune_Yes) {
+    // If scan is pruned, use optional 'distributionKey' to hold hashvalue,
+    // for an interval the grouped base hash (storedProcId bit 31)
+    if (m_prunability == Prune_Yes || m_prunability == Prune_Interval) {
       //    printf("Build pruned SCANREQ, w/ hashValue:%d\n", hashValue);
       ScanTabReq::setDistributionKeyFlag(reqInfo, 1);
+      if (m_prunability == Prune_Interval) {
+        ScanTabReq::setDistributionKeyIntervalFlag(scanTabReq->storedProcId,
+                                                   1);
+      }
       scanTabReq->distributionKey = m_pruneHashVal;
       tSignal.setLength(ScanTabReq::StaticLength + 1);
     } else {
@@ -5286,11 +5298,17 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
   /* Wait for outstanding scan results from current batch fetch */
   while (m_pendingWorkers > 0)
   {
-    const FetchResult result = static_cast<FetchResult>
+    FetchResult result = static_cast<FetchResult>
         (poll_guard.wait_scan(3*timeout,
                               nodeId,
                               forceSend,
                               &ndb->m_start_time));
+    /* Test hook (testJoinAggNdbApi --only 28): the TC node fails in the
+     * poll that made every worker final. */
+    DBUG_EXECUTE_IF("ndb_query_close_nodefail_at_end", {
+      if (result == FetchResult_ok && m_finalWorkers == getWorkerCount())
+        result = FetchResult_nodeFail;
+    });
 
     /* The EndOfData that makes every worker final can come in the same
      * poll as the TC node's disconnect: setWaitFailed(). */
@@ -5349,11 +5367,16 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
     /* Wait for close to be confirmed: */
     while (m_pendingWorkers > 0)
     {
-      const FetchResult result = static_cast<FetchResult>
+      FetchResult result = static_cast<FetchResult>
           (poll_guard.wait_scan(3*timeout,
                                 nodeId,
                                 forceSend,
                                 &ndb->m_start_time));
+      /* Test hook, as in the wait above. */
+      DBUG_EXECUTE_IF("ndb_query_close_nodefail_at_end", {
+        if (result == FetchResult_ok && m_finalWorkers == getWorkerCount())
+          result = FetchResult_nodeFail;
+      });
 
       /* As in the wait above: setWaitFailed(). */
       if (unlikely(ndb->getNodeSequence(nodeId) != seq))
@@ -5417,16 +5440,38 @@ int NdbQueryImpl::sendClose(int nodeId) {
 
 int NdbQueryImpl::isPrunable(bool &prunable) {
   if (m_prunability == Prune_Unknown) {
+    /**
+     * A query with CTEs is never pruned: each DBSPJ worker scans a share
+     * of the fragments of every CTE body's table, given by the fragments
+     * of the routing table it holds, so DBTC must start a worker for
+     * every fragment (and refuses a pruned CTE query). The bound of the
+     * root still selects its rows on each fragment.
+     */
+    if (getQueryDef().getNumCtes() > 0) {
+      m_prunability = Prune_No;
+      prunable = false;
+      return 0;
+    }
+    /**
+     * DBTC reads the interval flag of SCAN_TABREQ since fanout tables
+     * exist; without it a pushed root on a fanout table scans every
+     * fragment.
+     */
+    const bool intervalAllowed = ndbd_support_partition_hash_fanout(
+        m_transaction.getNdb()->getMinDbNodeVersion());
+    bool interval = false;
     const int error = getRoot().getQueryOperationDef().checkPrunable(
-        m_keyInfo, m_shortestBound, prunable, m_pruneHashVal);
+        m_keyInfo, m_shortestBound, intervalAllowed, prunable, interval,
+        m_pruneHashVal);
     if (unlikely(error != 0)) {
       prunable = false;
       setErrorCode(error);
       return -1;
     }
-    m_prunability = prunable ? Prune_Yes : Prune_No;
+    m_prunability =
+        !prunable ? Prune_No : (interval ? Prune_Interval : Prune_Yes);
   }
-  prunable = (m_prunability == Prune_Yes);
+  prunable = (m_prunability == Prune_Yes || m_prunability == Prune_Interval);
   return 0;
 }
 
@@ -6811,7 +6856,7 @@ int NdbQueryOperationImpl::prepareKeyInfo(
     /**
      * RonDB: a multi-range bound on the query root, constants only.  Each
      * range is stamped with its length and range number; the pruning
-     * state stays Prune_No (only setBound() asks for a prune check).
+     * state stays Prune_No (a multi-range bound is never pruned).
      */
     const NdbQueryIndexScanOperationDefImpl &def =
         static_cast<const NdbQueryIndexScanOperationDefImpl &>(m_operationDef);
@@ -6829,6 +6874,17 @@ int NdbQueryOperationImpl::prepareKeyInfo(
   } else if (bounds) {
     const int error = prepareIndexKeyInfo(keyInfo, bounds, actualParam);
     if (unlikely(error)) return error;
+    /**
+     * RonDB: a bound in the query definition (RonSQL defines the bound of
+     * its root, from constants) prunes as one from setBound() does, so
+     * have isPrunable() check it. Without this a root bound on the whole
+     * distribution key scanned every fragment instead of one, and one on
+     * the base key of a fanout table every fragment instead of its
+     * interval.
+     */
+    if (bounds->lowKeys > 0 || bounds->highKeys > 0) {
+      m_queryImpl.m_prunability = NdbQueryImpl::Prune_Unknown;
+    }
   }
 
   const NdbQueryOperandImpl *const *keys = m_operationDef.getKeyOperands();

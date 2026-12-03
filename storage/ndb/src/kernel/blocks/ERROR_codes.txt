@@ -84,6 +84,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
 5131: Hold ONE CTE lookup 50 ms via a delayed signal to self (cleared after use).
       The local copy records the requester's connection generation and is
       discarded without a reply if the requester disconnects or reconnects.
+      A CTE_LOOKUP_BATCH_REQ is held the same way (one batch of probes).
 5132: REF ONE null-row injection (joinAggNullRowReqImpl, cleared after use)
 5133: Delay every inbound JOIN_AGG_REDISTRIBUTE_REQ 200 ms while set
 5134: Arm before a CTE query: queue all incoming redistribution rows,
@@ -112,7 +113,8 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       the coordinator, so the paused sender survives the kill.
       A matching local owner state also emits CTE_RONSQL_REDIST_HELD
       with node, cookie=extra, requester and coordinator for RonSQL MTR.
-5141: Hold EVERY inbound CTE_LOOKUP_REQ, 200 ms at a time, until cleared. The
+5141: Hold EVERY inbound CTE_LOOKUP_REQ and CTE_LOOKUP_BATCH_REQ, 200 ms at a
+      time, until cleared. The
       first remote request held by an instance emits InfoEvent
       "[CTE_NF3_LOOKUP_HELD node=<node> iteration=<extra>]" (once per
       instance; extra is the test iteration, its top bit marks the event
@@ -260,7 +262,7 @@ Next DBLQH 5165
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8323 (RonDB)
+Next DBTC 8324 (RonDB)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -271,7 +273,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17542 (17530-17541 RonDB)
+Next DBSPJ 17544 (17530-17543 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -852,6 +854,18 @@ DBTC node failure take over testing (RonDB)
       MaxParallelOperationsPerTransaction (stays set until cleared). The
       PARALLEL_OP_WAITS counter of ndbinfo.counters counts the waits.
 
+8323: Make an API scan close cross the end of a join aggregation, and
+      hold DBTC's answer to it. execJOIN_AGG_COMPLETE_CONF holds the end
+      of the next main join aggregation, with every COMPLETE_CONF in,
+      and clears the insert; the API ends its wait in its receive
+      timeout and closes the query. When that SCAN_NEXTREQ(close)
+      arrives, DBTC ends the scan (aggregate SCAN_TABCONF, pure
+      EndOfData, scan released) and then answers the close as it does
+      for a close that comes after the end ("Confirming scan close"),
+      with a second pure EndOfData, which it holds until the API's next
+      SCAN_TABREQ or TCRELEASEREQ on the same ApiConnectRecord and sends
+      before it handles that request (testJoinAggNdbApi --only 27).
+
 
 TRPMAN
 -----
@@ -1348,3 +1362,13 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
 17541: scanFrag_prepare: DIH_SCAN_TAB_REQ is refused as by DBDIH for a
        table not in TS_ACTIVE (senderData = 1, ErroneousTableState), no
        scan registered in DBDIH (cleared when it fires)
+17542: scanFrag_parent_row: OutOfSectionMemory in the loop over the
+       fragments of a parent row's prune interval (partition hash fanout),
+       after the range went to the first fragment of the interval
+       (cleared when it fires)
+17543: cte_lookup_append: a batch of CTE lookups (CTE_LOOKUP_BATCH_REQ,
+       cte_lookup_batch_plan.md) is sent at 2 keys instead of 64, so that
+       one parent batch needs several batches per owner node (while set);
+       also for a lookup in the middle of an aggregation chain, whose
+       rows come back in each batch's CONF
+       (cte_lookup_batch_intermediate_plan.md)

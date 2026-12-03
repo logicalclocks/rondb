@@ -1,0 +1,104 @@
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+# RONDB-1124: the fragment scans of RonSQL pushed joins (DBSPJ) whose root
+# is pruned: a root that reads one row by its primary key, and a root on a
+# fanout table (PARTITION_HASH) bound by its base key, and children reached
+# by their partition key or base key.
+#
+# A root that binds the whole primary key and has a scan child is, in
+# RonSQL, an index scan of PRIMARY with the key as a bound of the query
+# definition (a lookup root cannot have a scan child).  NdbQuery checked a
+# root for pruning only when its bound came from setBound(), as mysqld's
+# does, so such a root scanned every fragment of its table: 8 here, where
+# one holds the row.  A root on a fanout table bound by its base key
+# scanned every fragment instead of the interval of the key.
+# .bench_tpch skew of rondb-cli showed it as 4 fragment scans of supplier
+# per request on a table with 4 partitions.
+#
+# Every table has 8 partitions, in every topology:
+#   jp_par  parents: p_id 1..16 (the primary key), p_grp = p_id % 4
+#   jp_key  children: c_grp 0..3, c_id 1..40 (the primary key), c_val =
+#           c_id; PARTITION BY KEY (c_grp), so one c_grp is in one fragment
+#   jp_fan  jp_key with PARTITION_HASH=1:1:4: one c_grp in 4 fragments
+#   jp_all  jp_key partitioned by the whole primary key: one c_grp in
+#           every fragment
+#
+# The fragment scans of each case, root + child (before the fix):
+#   jp-1  root jp_par by p_id, child jp_key by c_grp   1 + 1 = 2   (9)
+#   jp-2  the same into jp_fan                          1 + 4 = 5  (12)
+#   jp-3  the same into jp_all                          1 + 8 = 9  (16)
+#   jp-4  root jp_fan by c_grp, lookups of jp_par           4       (8)
+#   jp-5  root jp_key by c_grp, lookups of jp_par           1       (8)
+#   jp-6  root jp_all by c_grp, which it cannot prune       8       (8)
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE jp_par (
+  p_id INT NOT NULL,
+  p_grp INT NOT NULL,
+  PRIMARY KEY (p_id)
+) ENGINE=NDB PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE jp_key (
+  c_grp INT NOT NULL,
+  c_id INT NOT NULL,
+  c_val INT NOT NULL,
+  PRIMARY KEY (c_grp, c_id)
+) ENGINE=NDB PARTITION BY KEY (c_grp) PARTITIONS 8;
+CREATE TABLE jp_fan (
+  c_grp INT NOT NULL,
+  c_id INT NOT NULL,
+  c_val INT NOT NULL,
+  PRIMARY KEY (c_grp, c_id)
+) ENGINE=NDB COMMENT="NDB_TABLE=PARTITION_HASH=1:1:4"
+PARTITION BY KEY () PARTITIONS 8;
+CREATE TABLE jp_all (
+  c_grp INT NOT NULL,
+  c_id INT NOT NULL,
+  c_val INT NOT NULL,
+  PRIMARY KEY (c_grp, c_id)
+) ENGINE=NDB PARTITION BY KEY () PARTITIONS 8;
+INSERT INTO jp_par
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 16)
+  SELECT n, n % 4 FROM seq;
+INSERT INTO jp_key
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 160)
+  SELECT (n - 1) % 4, (n + 3) DIV 4, (n + 3) DIV 4 FROM seq;
+INSERT INTO jp_fan SELECT * FROM jp_key;
+INSERT INTO jp_all SELECT * FROM jp_key;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === Root by its primary key, child scan by the partition or base key ===
+--let $CASE=jp-1
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_par AS p JOIN jp_key AS c ON c.c_grp = p.p_grp WHERE p.p_id = 5;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+--let $CASE=jp-2
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_par AS p JOIN jp_fan AS c ON c.c_grp = p.p_grp WHERE p.p_id = 5;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+--let $CASE=jp-3
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_par AS p JOIN jp_all AS c ON c.c_grp = p.p_grp WHERE p.p_id = 5;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+
+--echo
+--echo === Root scan by the partition or base key, child lookups ===
+--let $CASE=jp-4
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_fan AS c JOIN jp_par AS p ON p.p_id = c.c_id WHERE c.c_grp = 1;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+--let $CASE=jp-5
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_key AS c JOIN jp_par AS p ON p.p_id = c.c_id WHERE c.c_grp = 1;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+--let $CASE=jp-6
+--let $QUERY=SELECT COUNT(*) AS cnt, SUM(c.c_val) AS total FROM jp_all AS c JOIN jp_par AS p ON p.p_id = c.c_id WHERE c.c_grp = 1;
+--source suite/ronsql/include/ronsql_spj_frag_scans.inc
+
+--disable_query_log
+--disable_warnings
+DROP TABLE jp_par, jp_key, jp_fan, jp_all;
+--enable_warnings
+--enable_query_log

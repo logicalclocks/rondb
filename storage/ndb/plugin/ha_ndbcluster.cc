@@ -9970,9 +9970,9 @@ static bool parsePartitionHash(const NDB_Modifier *mod_partition_hash,
 
 static const char *validatePartitionHashCreate(
     const Partition_hash_modifier &partition_hash, Uint32 primary_key_count,
-    Uint32 partition_key_count, Uint32 partition_count,
-    bool partition_count_known, bool user_defined_partitioning,
-    bool fully_replicated) {
+    bool base_key_in_column_order, Uint32 partition_key_count,
+    Uint32 partition_count, bool partition_count_known,
+    bool user_defined_partitioning, bool fully_replicated) {
   if (!partition_hash.found) return nullptr;
 
   if (primary_key_count == 0)
@@ -9990,6 +9990,18 @@ static const char *validatePartitionHashCreate(
 
   if (partition_hash.fanout > 1 && partition_hash.detail_key_count == 0)
     return "PARTITION_HASH fanout > 1 requires detail key columns";
+
+  /*
+    NDB orders the primary key columns by their position in the table, not
+    by PRIMARY KEY (...), and the base key is the first base_count of them.
+    Unless they are also the first columns of PRIMARY KEY (...), in its
+    order, the base key is not the one the user wrote: rows of one value of
+    it are spread differently than intended, and no scan bound on it is
+    pruned, as the PRIMARY ordered index does not start with the base key.
+    ER_ILLEGAL_HA_CREATE_OPTION prints at most 64 characters of a reason.
+  */
+  if (!base_key_in_column_order)
+    return "PARTITION_HASH base key columns must lead the PK in table order";
 
   if (fully_replicated)
     return "PARTITION_HASH is not supported for fully replicated tables";
@@ -11138,9 +11150,25 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
 
   if (partition_hash.found) {
     Uint32 primary_key_count = 0;
+    // The first base_key_count primary key columns in table column order
+    // (the base key of NDB) are the first ones of PRIMARY KEY (...), in its
+    // order. The NDB column of a field is the one at its position.
+    bool base_key_in_column_order = true;
     if (table_share->primary_key != MAX_KEY) {
-      primary_key_count =
-          table->key_info[table_share->primary_key].user_defined_key_parts;
+      const KEY &pk = table->key_info[table_share->primary_key];
+      primary_key_count = pk.user_defined_key_parts;
+      Uint32 key_pos = 0;
+      for (int i = 0; i < tab.getNoOfColumns() &&
+                      key_pos < partition_hash.base_key_count &&
+                      key_pos < primary_key_count;
+           i++) {
+        if (!tab.getColumn(i)->getPrimaryKey()) continue;
+        if (static_cast<int>(pk.key_part[key_pos].fieldnr) - 1 != i) {
+          base_key_in_column_order = false;
+          break;
+        }
+        key_pos++;
+      }
     }
 
     // Explicit PARTITION BY KEY(...) columns were flagged on the NDB
@@ -11155,8 +11183,8 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
     const Uint32 partition_count = tab.getFragmentCount();
     const bool partition_count_known = partition_count != 0;
     const char *reason = validatePartitionHashCreate(
-        partition_hash, primary_key_count, partition_key_count,
-        partition_count, partition_count_known,
+        partition_hash, primary_key_count, base_key_in_column_order,
+        partition_key_count, partition_count, partition_count_known,
         tab.getFragmentType() == NDBTAB::UserDefined,
         tab.getFullyReplicated());
     if (reason != nullptr) {

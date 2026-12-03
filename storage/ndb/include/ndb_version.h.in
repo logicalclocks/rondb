@@ -1462,6 +1462,27 @@ ndbd_support_existence_join_agg(Uint32 x) {
 }
 
 /*
+ * Batched CTE lookups (RONDB-1124, cte_lookup_batch_plan.md): DBSPJ
+ * sends the keys of a parent batch that a CTE lookup feeding an
+ * aggregation probes on one owner node in CTE_LOOKUP_BATCH_REQ (GSN 987)
+ * rather than one CTE_LOOKUP_REQ per key, and the owner feeds the
+ * NULL-extended row of a LEFT JOIN miss itself.  DBSPJ batches only
+ * when every owner node of every CTE of the request supports it; an
+ * older owner would not know the signal.  The same gate covers CTE
+ * lookups in the middle of an aggregation chain
+ * (cte_lookup_batch_intermediate_plan.md: ROWS_TO_SENDER_FLAG, the rows
+ * in the batch's CTE_LOOKUP_CONF), as 26.10.1 was not yet released when
+ * they were added.
+ */
+#define NDBD_CTE_LOOKUP_BATCH_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_cte_lookup_batch(Uint32 x) {
+  return x >= NDBD_CTE_LOOKUP_BATCH_MIN_VERSION;
+}
+
+/*
  * Configurable fragsPerWorker for pushed-aggregation (JoinAgg) queries.
  * The API may bundle 2/4/8 root fragments per SPJ worker by encoding
  * log2(fragsPerWorker) in bits 16-17 of SCAN_TABREQ::storedProcId (see
@@ -1482,6 +1503,34 @@ ndbd_support_joinagg_frags_per_worker(Uint32 x) {
   }
   if ((major == 26) && (minor >= 10)) {
     return true;
+  }
+  return false;
+}
+
+/*
+ * DBSPJ prunes a scan of a table with partition hash fanout to the
+ * fanout fragments of its base key: SF_PRUNE_INTERVAL in QN_ScanFragNode
+ * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).
+ * Older data nodes with fanout tables drop the prune key of a fanout
+ * table and scan every fragment, which is correct; the API sends the flag
+ * only when every data node supports it.  First in 26.10.1.
+ */
+#define NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610 NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_spj_fanout_prune(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+
+  if (major > 26) {
+    return true;
+  }
+  if ((major == 26) && (minor > 10)) {
+    return true;
+  }
+  if ((major == 26) && (minor == 10)) {
+    return x >= NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610;
   }
   return false;
 }

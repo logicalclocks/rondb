@@ -577,6 +577,92 @@ QueryPlanner::plan(
   out.agg_leaf_idx = out.num_ops - 1;
 }
 
+static bool
+isChainableLookup(const JoinOp &op)
+{
+  return op.type == JoinOp::PK_LOOKUP || op.type == JoinOp::UNIQUE_LOOKUP;
+}
+
+/* True if anc is op_idx or one of its tree ancestors. */
+static bool
+isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
+{
+  Uint32 cur = op_idx;
+  for (Uint32 guard = 0; guard <= plan.num_ops; guard++)
+  {
+    if (cur == anc)
+      return true;
+    if (plan.ops[cur].is_root)
+      return false;
+    cur = plan.ops[cur].tree_parent_op_idx;
+  }
+  return false;
+}
+
+/*
+ * star_schema_chain_plan.md Phase 1a.  A pushed join aggregation has one
+ * aggregating table, the last op, and it reads the columns of other tables
+ * only through its tree ancestors.  In a star every dimension takes its key
+ * from the fact table, so the dimensions are siblings and the aggregation
+ * cannot read them (TPC-H Q9).  Walk the ops in declaration order and hang
+ * each lookup below the end of the chain built so far, instead of below its
+ * key source.
+ *
+ * The keys keep their sources (parent_op_idx, key_parent_op_idx[]); they
+ * are ancestors of the chain's end, so they stay ancestors of the op.  The
+ * join result does not change when an op is evaluated below ops it does
+ * not depend on, as long as those ops are INNER: one without a match
+ * removes the row both ways.  A LEFT OUTER or ANTI op must not get new
+ * descendants, since an op below it does not run when it is NULL-extended.
+ * Phase 1a moves only PK and unique-key lookups, and only below INNER PK
+ * and unique-key lookups (at most one row per parent row, so no op runs
+ * more often than before).  Everything else stays where plan() put it.
+ */
+void
+QueryPlanner::chainForAggregation(JoinPlan &plan)
+{
+  Uint32 tail = 0;
+  for (Uint32 i = 1; i < plan.num_ops; i++)
+  {
+    JoinOp &op = plan.ops[i];
+    if (op.tree_parent_op_idx == tail)
+    {
+      tail = i;
+      continue;
+    }
+    if (!isChainableLookup(op) || op.num_key_cols == 0)
+      continue;
+    /* Every key source must be the chain's end or above it. */
+    bool keys_on_chain = true;
+    for (Uint32 k = 0; k < op.num_key_cols && keys_on_chain; k++)
+    {
+      keys_on_chain =
+          isTreeAncestorOrSelf(plan, op.key_parent_op_idx[k], tail);
+    }
+    if (!keys_on_chain)
+      continue;
+    /* The new ancestors: the chain from its end up to, but not including,
+     * the deepest key source.  The walk stops there, since keys_on_chain
+     * put parent_op_idx above tail; the root check is a guard. */
+    bool transparent = true;
+    for (Uint32 a = tail; a != op.parent_op_idx;
+         a = plan.ops[a].tree_parent_op_idx)
+    {
+      const JoinOp &anc = plan.ops[a];
+      if (anc.is_root || anc.match_type != JoinOp::INNER ||
+          !isChainableLookup(anc))
+      {
+        transparent = false;
+        break;
+      }
+    }
+    if (!transparent)
+      continue;
+    op.tree_parent_op_idx = tail;
+    tail = i;
+  }
+}
+
 bool
 QueryPlanner::isPrimaryKey(const NdbDictionary::Table *table,
                            const char *col_names[], Uint32 num_cols)

@@ -371,6 +371,11 @@ Uint32 SimulatedBlock::getInstanceKeyCanFail(Uint32 tabId, Uint32 fragId) {
   return instanceKey;
 }
 
+Uint32 SimulatedBlock::getPartitionCountCanFail(Uint32 tabId) {
+  Dbdih *dbdih = (Dbdih *)globalData.getBlock(DBDIH);
+  return dbdih->dihGetPartitionCountCanFail(tabId);
+}
+
 Uint32 SimulatedBlock::getInstance(Uint32 tableId, Uint32 fragId) {
   Uint32 instanceKey = getInstanceKey(tableId, fragId);
   return getInstanceFromKey(instanceKey);

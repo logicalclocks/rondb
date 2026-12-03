@@ -2443,13 +2443,10 @@ void dbtup_jit_dump_programs() {
   jit1_registry_dump(jit_dump_emit_line, nullptr);
 }
 
-bool dbtup_jit_invoke_scan_filter(Dbtup *block_tup,
-                                  Dbtup::KeyReqStruct *req_struct,
-                                  JitEntry             entry_fn,
-                                  const Uint32        *prog_buf,
-                                  const Uint32        *param_buf,
-                                  Uint32               param_len,
-                                  int                 *out_error) {
+DbtupJitFilterVerdict dbtup_jit_invoke_scan_filter(
+    Dbtup *block_tup, Dbtup::KeyReqStruct *req_struct, JitEntry entry_fn,
+    const Uint32 *prog_buf, const Uint32 *param_buf, Uint32 param_len,
+    int *out_error) {
   *out_error = 0;
   /* Per-row context: no aggregation instance. The cold-call helpers
    * (ndb_jit_h_load_col / ndb_jit_h_branch_attr_null /
@@ -2492,25 +2489,24 @@ bool dbtup_jit_invoke_scan_filter(Dbtup *block_tup,
        * caller TUPKEY_aborts with the code — the interpreter's exact
        * disposition for the same program. */
       *out_error = ctx.error_code;
-      return false;
+      return DBTUP_JIT_FILTER_ERROR;
     }
-    /* No per-row fallback exists on the scan-filter path (fallback is
-     * per-program, at compile time), and the admitted helpers only set
-     * this flag for a null tablePtrP — impossible for a real scanned
-     * tuple. If it fires, a helper contract broke: fail fast rather
-     * than guess an accept/reject verdict (either guess silently
-     * corrupts results). */
-    g_eventLogger->error(
-        "dbtup_jit_invoke_scan_filter: unexpected row_fallback");
-    abort();
+    /* RONDB-1124: the register ops admitted since then hand a row the
+     * register model cannot represent to the interpreter (a NULL load
+     * without a guard, BIGINT UNSIGNED, FLOAT/DOUBLE behind a plain
+     * load, a read failure). The run is discarded; the caller re-runs
+     * the row on the interpreter. */
+    return DBTUP_JIT_FILTER_FALLBACK;
   }
   /* A scan filter keeps the row unless OP_FILTER_REJECT_EXIT set the
-   * reject flag. The admitted NULL-branch subset performs no
-   * arithmetic, so row_overflowed cannot legitimately be set here;
-   * treat any unexpected overflow defensively as "reject" so a
-   * miscompiled program can never leak a row past the filter. */
-  if (s.row_overflowed != 0) {
-    return false;
+   * reject flag. No admitted filter program does arithmetic, so
+   * row_overflowed cannot legitimately be set; should it be, the
+   * interpreter decides the row rather than a guess here (before
+   * RONDB-1124 such a row was rejected, which could drop a row the
+   * filter keeps). */
+  if (unlikely(s.row_overflowed != 0)) {
+    return DBTUP_JIT_FILTER_FALLBACK;
   }
-  return s.row_filter_rejected == 0;
+  return (s.row_filter_rejected == 0) ? DBTUP_JIT_FILTER_ACCEPT
+                                      : DBTUP_JIT_FILTER_REJECT;
 }

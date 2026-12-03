@@ -1,0 +1,1 @@
+!include suite/ndb/t/ndb_partition_hash_fanout_upgrade.cnf

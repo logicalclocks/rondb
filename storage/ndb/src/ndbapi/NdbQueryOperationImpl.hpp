@@ -636,11 +636,15 @@ class NdbQueryImpl {
     /** Call NdbQueryOperationDef::checkPrunable() to determine prunability.*/
     Prune_Unknown,
     Prune_Yes,  // The root is a prunable range scan.
-    Prune_No    // The root is not a prunable range scan.
+    Prune_No,   // The root is not a prunable range scan.
+    /** The root scans the fanout fragments of one base key of a table
+     * with partition hash fanout (the interval flag of SCAN_TABREQ).*/
+    Prune_Interval
   } m_prunability;
 
   /** If m_prunability==Prune_Yes, this is the hash value of the single
-   * fragment that should be scanned.*/
+   * fragment that should be scanned; if Prune_Interval, the grouped base
+   * hash of the interval.*/
   Uint32 m_pruneHashVal;
 
   /** Allocator for NdbQueryOperationImpl objects.*/

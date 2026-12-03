@@ -107,6 +107,20 @@
  * BRANCH_ATTR_OP_PARAM reads whose parameter section is missing or
  * shorter than its length word, which must fail the same way
  * (RONDB-1124).
+ * P-61 is an NDB API single-table aggregation scan, not through DBSPJ,
+ * whose NdbAggregator program has one column id changed: a GROUP BY or
+ * kOpLoadCol column past the table or a kOpLoadCol of a pseudo column,
+ * which DBTUP must fail with 879, and a GROUP BY TEXT or BLOB column,
+ * which it must fail with 1869 (RONDB-1124,
+ * AggInterpreterBase::initGBTypes and publishGBTypes,
+ * Dbtup::readSingleAttribute).
+ * P-62 sends child scans with SF_PRUNE_INTERVAL (RONDB-1074 phase F1, a
+ * constant base key on a table with partition hash fanout): the flag
+ * without a prune pattern or on a table without fanout, which DBSPJ
+ * must refuse with 20002 (parseScanFrag), and prune keys that are not
+ * the base-key columns of the table, constant or built from each parent
+ * row (phase F2), which it must refuse before it reads them
+ * (computeBasePartitionHash).
  * Q-1 .. Q-5 send DBTC requests that carry the mark of a rate queue
  * re-send (passQueue), which only DBTC itself may set (RONDB-1124).
  * S-1 and S-2 send join aggregation signals that only data nodes send
@@ -139,8 +153,10 @@
 #include <NDBT_Test.hpp>
 #include <NdbRestarter.hpp>
 #include <HugoTransactions.hpp>
+#include <UtilTransactions.hpp>
 #include <AttributeHeader.hpp>
 #include <CteLinkedAttr.hpp>
+#include <ndb_limits.h>
 /* ndb_opts.h, included through NDBT.hpp, defines NONE as an empty
  * macro; Interpreter.hpp has an enumerator of that name. */
 #ifdef NONE
@@ -158,6 +174,7 @@
 #include <ndbapi/NdbAggregationCommon.hpp>
 #include <algorithm>
 #include <cstring>
+#include <utility>
 #include <vector>
 #include "../../src/ndbapi/SignalSender.hpp"
 
@@ -3338,6 +3355,460 @@ class SpjMalformedChecker {
     return result;
   }
 
+  /* ---- P-61: a single-table aggregation program, one word changed ---- *
+   * NDB API scans, not through DBSPJ, of the table test.p61_agg, which
+   * the MTR test creates through MySQL with four rows: ID INT UNSIGNED
+   * (the key, 1 to 4), G INT UNSIGNED (10, 10, 20, 20), TNP TEXT
+   * utf8mb4_0900_ai_ci (a NO PAD collation), TPS TEXT latin1_swedish_ci
+   * (a PAD SPACE one) and B BLOB, attribute ids 0 to 4, with every TEXT
+   * and BLOB value set.  The aggregation program, SELECT G, COUNT(ID)
+   * GROUP BY G built with NdbAggregator, runs in DBTUP's AggInterpreter,
+   * which takes the type and collation of a GROUP BY column from the
+   * table (AggInterpreterBase::initGBTypes), where a join aggregation
+   * takes them from its request (P-54 (d), P-59):
+   *   0..7  the header
+   *   8     GROUP BY column G
+   *   9     kOpLoadCol of ID into register 0
+   *   10    kOpCount of register 0 into slot 0
+   * NdbAggregator refuses a column its table does not have and a GROUP
+   * BY column of type BLOB or TEXT, and setAggregationCode refuses a
+   * program built for another table (error 241).  So a case builds the
+   * program for p61_agg and changes the column id in word 8 or 9 of the
+   * finalized program, which the scan then sends as it is. */
+  static constexpr Uint32 kP61Unchanged = 0;  /* no word changed */
+  static constexpr Uint32 kP61GroupByWord = 8;
+  static constexpr Uint32 kP61LoadWord = 9;
+  static constexpr Uint32 kP61ProgramWords = 11;
+  static constexpr Uint32 kP61IdAttr = 0;
+  static constexpr Uint32 kP61GAttr = 1;
+  static constexpr Uint32 kP61NoPadTextAttr = 2;
+  static constexpr Uint32 kP61PadSpaceTextAttr = 3;
+  static constexpr Uint32 kP61BlobAttr = 4;
+  static constexpr Uint32 kP61Columns = 5;
+  static constexpr Uint32 kP61NoPadCharset = 255;   /* utf8mb4_0900_ai_ci */
+  static constexpr Uint32 kP61PadSpaceCharset = 8;  /* latin1_swedish_ci */
+  static constexpr Uint32 kAttributeIdError = 879;  /* ZATTRIBUTE_ID_ERROR */
+  static constexpr Uint32 kAggOtherError = 1869;    /* ZAGG_OTHER_ERROR */
+
+  /* One P-61 scan: the error code it failed with, 0 if it succeeded,
+   * and the groups it returned, as (G, COUNT(ID)) pairs. */
+  struct P61Outcome {
+    int errorCode{0};
+    std::vector<std::pair<Uint32, Uint64>> groups;
+  };
+
+  /* Scans tab with the P-61 program, in which word `word`
+   * (kP61GroupByWord or kP61LoadWord) gets the column id attrId, or
+   * which is sent as built (kP61Unchanged).  Returns false, after logging
+   * why, if the program could not be built or the scan defined. */
+  bool scanP61(Ndb *pNdb, const NdbDictionary::Table *tab, Uint32 word,
+               Uint32 attrId, P61Outcome &out) {
+    out = P61Outcome();
+    NdbAggregator agg(tab);
+    if (!agg.GroupBy(Int32(kP61GAttr)) ||
+        !agg.LoadColumn(Int32(kP61IdAttr), 0) || !agg.Count(0, 0) ||
+        !agg.Finalize()) {
+      g_err << "P-61: building the program failed: "
+            << agg.GetError().err_msg_ << endl;
+      return false;
+    }
+    /* buffer() holds the program that the scan sends.  The aggregator
+     * itself is not const, so its words may be written. */
+    Uint32 *const prog = const_cast<Uint32 *>(agg.buffer());
+    if (agg.instructions_length() != kP61ProgramWords ||
+        (prog[kP61GroupByWord] >> 16) != kP61GAttr ||
+        aggProgramOp(prog[kP61LoadWord]) != Uint32(kOpLoadCol) ||
+        (prog[kP61LoadWord] & 0xFFFF) != kP61IdAttr ||
+        aggProgramOp(prog[kP61LoadWord + 1]) != Uint32(kOpCount)) {
+      g_err << "P-61: NdbAggregator laid out the program otherwise than "
+               "this case expects (kP61GroupByWord, kP61LoadWord)"
+            << endl;
+      return false;
+    }
+    if (word == kP61GroupByWord) {
+      prog[word] = (attrId << 16) | (prog[word] & 0xFFFF);
+    } else if (word == kP61LoadWord) {
+      prog[word] = (prog[word] & 0xFFFF0000u) | attrId;
+    }
+
+    NdbTransaction *trans = pNdb->startTransaction();
+    if (trans == nullptr) {
+      g_err << "P-61: startTransaction failed: " << pNdb->getNdbError()
+            << endl;
+      return false;
+    }
+    NdbScanOperation *op = trans->getNdbScanOperation(tab);
+    if (op == nullptr ||
+        op->readTuples(NdbOperation::LM_CommittedRead) != 0 ||
+        op->setAggregationCode(&agg) != 0) {
+      g_err << "P-61: defining the scan failed: " << trans->getNdbError()
+            << endl;
+      trans->close();
+      return false;
+    }
+    if (op->DoAggregation() != 0) {
+      NdbError err = op->getNdbError();
+      if (err.code == 0) {
+        err = trans->getNdbError();
+      }
+      out.errorCode = (err.code != 0) ? err.code : -1;
+    } else {
+      NdbAggregator::ResultRecord record = agg.FetchResultRecord();
+      while (!record.end()) {
+        NdbAggregator::Column gCol = record.FetchGroupbyColumn();
+        NdbAggregator::Result countRes = record.FetchAggregationResult();
+        /* A key that is not one 4-byte value, which a changed GROUP BY
+         * column that was not refused returns, reads as ~0. */
+        const Uint32 g =
+            (!gCol.end() && !gCol.is_null() && gCol.byte_size() == 4)
+                ? gCol.data_uint32()
+                : ~Uint32(0);
+        const Uint64 count = (!countRes.end() && !countRes.is_null())
+                                 ? countRes.data_uint64()
+                                 : ~Uint64(0);
+        out.groups.push_back(std::make_pair(g, count));
+        record = agg.FetchResultRecord();
+      }
+    }
+    trans->close();
+    return true;
+  }
+
+  int runP61(Ndb *pNdb, const NdbDictionary::Table *tab) {
+    /* AggInterpreter::ProcessRec sets the GROUP BY types on the first
+     * row (initGBTypes, publishGBTypes) and then reads each GROUP BY
+     * column and each kOpLoadCol column with readSingleAttribute:
+     * - initGBTypes described a GROUP BY column from tabDescriptor at the
+     *   program's column id: an id past the table read the descriptor
+     *   array out of bounds, up to 256 KB past it for 0x7FFF, and where
+     *   the words read there had the charset flag set, a charset
+     *   position from them indexed charsetArray, and publishGBTypes
+     *   took what it read there for the collation (strnxfrm_hash_len).
+     *   readSingleAttribute then refused the id with 879, but first its
+     *   ndbassert stopped a debug data node, as it did for a kOpLoadCol
+     *   column past the table or a pseudo column.  Each now fails the
+     *   row with 879 (b306c658e03).
+     * - BLOB and TEXT have no compare function, which the group hash
+     *   table calls for a column with a collation.  A TEXT column has
+     *   one: no key matched a group, so each row became a group of its
+     *   own, and hashing a key of a NO PAD collation asserted a string
+     *   type in strnxfrm_hash, which stopped a debug data node.  A BLOB
+     *   key was grouped by its bytes.  publishGBTypes now refuses such a
+     *   column, which fails the first row with 1869 (9d013e4d714).
+     * The control, the program as built, must return G 10 and G 20 with
+     * a COUNT of 2 each: without it a harness whose program never
+     * reaches the rows would pass every case. */
+    const char *const findingId =
+        "P-61 single-table aggregation program with a changed column id";
+
+    P61Outcome control;
+    if (!scanP61(pNdb, tab, kP61Unchanged, 0, control)) {
+      return clusterHealthy() ? NDBT_FAILED : failNodeDown(findingId);
+    }
+    std::sort(control.groups.begin(), control.groups.end());
+    const std::vector<std::pair<Uint32, Uint64>> expected = {{10, 2},
+                                                            {20, 2}};
+    if (control.errorCode != 0 || control.groups != expected) {
+      g_err << "P-61 CONTROL (GROUP BY G, COUNT(ID)) did not return G 10 "
+               "and G 20 with a COUNT of 2 each (error "
+            << control.errorCode << ", "
+            << Uint32(control.groups.size())
+            << " groups).  The program does not reach the rows; fix this "
+               "before trusting the result of P-61." << endl;
+      return clusterHealthy() ? NDBT_FAILED : failNodeDown(findingId);
+    }
+    g_info << "CONTROL (GROUP BY G, COUNT(ID)): G 10 and G 20, COUNT 2 "
+              "each" << endl;
+
+    struct Case {
+      const char *id;
+      Uint32 word;
+      Uint32 attrId;
+      Uint32 error;
+    };
+    const Case cases[] = {
+        {"P-61a GROUP BY column 5, past the table", kP61GroupByWord,
+         kP61Columns, kAttributeIdError},
+        {"P-61b GROUP BY column 0x7FFF, the largest local column id",
+         kP61GroupByWord, 0x7FFFu, kAttributeIdError},
+        {"P-61c kOpLoadCol of column 5, past the table", kP61LoadWord,
+         kP61Columns, kAttributeIdError},
+        {"P-61d kOpLoadCol of the pseudo column FRAGMENT", kP61LoadWord,
+         AttributeHeader::FRAGMENT, kAttributeIdError},
+        {"P-61e GROUP BY a TEXT column of utf8mb4_0900_ai_ci (NO PAD)",
+         kP61GroupByWord, kP61NoPadTextAttr, kAggOtherError},
+        {"P-61f GROUP BY a TEXT column of latin1_swedish_ci (PAD SPACE)",
+         kP61GroupByWord, kP61PadSpaceTextAttr, kAggOtherError},
+        {"P-61g GROUP BY a BLOB column", kP61GroupByWord, kP61BlobAttr,
+         kAggOtherError},
+    };
+    std::vector<P61Outcome> outcomes;
+    for (const Case &c : cases) {
+      P61Outcome o;
+      if (!scanP61(pNdb, tab, c.word, c.attrId, o)) {
+        return clusterHealthy() ? NDBT_FAILED : failNodeDown(findingId);
+      }
+      g_info << c.id << ": error " << o.errorCode << ", "
+             << Uint32(o.groups.size()) << " groups" << endl;
+      outcomes.push_back(o);
+    }
+
+    /* Give a crash time to surface, then check status. */
+    NdbSleep_MilliSleep(SettleMillis);
+
+    if (!clusterHealthy()) {
+      return failNodeDown(findingId);
+    }
+    int result = NDBT_OK;
+    Uint32 i = 0;
+    for (const Case &c : cases) {
+      const P61Outcome &o = outcomes[i++];
+      if (o.errorCode != int(c.error)) {
+        g_err << c.id << ": FAIL -- expected error " << c.error
+              << ", got " << o.errorCode;
+        if (o.errorCode == 0) {
+          g_err << " (the scan returned " << Uint32(o.groups.size())
+                << " groups): the column was not refused";
+        }
+        g_err << endl;
+        result = NDBT_FAILED;
+      } else {
+        g_info << c.id << ": PASS (all data nodes started; error "
+               << o.errorCode << ")" << endl;
+      }
+    }
+    return result;
+  }
+
+  /* ---- P-62: SF_PRUNE_INTERVAL on a child scan ------------------------ *
+   * RONDB-1074 phase F1 (storage/ndb/docs/partition_hash_fanout_join_plan.md):
+   * a scan with SF_PRUNE_INTERVAL and a constant prune key on a table
+   * with partition hash fanout reads the fanout fragments of the key's
+   * grouped base hash.  No NDB API sends the flag before phase F3, so
+   * only raw signals reach what DBSPJ refuses:
+   *   a   the flag without SF_PRUNE_PATTERN (parseScanFrag, Tier B, 20002)
+   *   b   the flag with a prune key on T1, a table without fanout
+   *       (parseScanFrag, Tier B, 20002)
+   *   c1  to c4: a prune key that is not the base-key columns of the
+   *       table, which computeBasePartitionHash reads with the key
+   *       descriptor of the table: a fixed-size base key one word short
+   *       or one word long, a VARCHAR length byte past the key, a VARCHAR
+   *       key with a word more (20007)
+   *   c5  a key longer than MAX_KEY_SIZE_IN_WORDS, the stack copy it is
+   *       read into (20002)
+   *   d   phase F2: a prune pattern that builds the base key of each
+   *       parent row from its linked columns, with one column of the two
+   *       of p62_fixed's base key (20007, at the first parent row)
+   * The constant keys are checked when the child is prepared
+   * (execDIH_SCAN_TAB_CONF), before any row is read; the pattern of d is
+   * checked for each parent row (scanFrag_parent_row).  Each refused
+   * request has a control that differs from it only in the flag or in
+   * the key, which must get SCAN_TABCONF: without them a request refused
+   * for another reason, or a check that refuses every key, would pass.
+   * The controls of c scan the interval of a correct base key, the
+   * control of d the interval of each parent row's base key.  The
+   * controls run first. */
+
+  /* An ordered index that a P-62 child scan reads */
+  struct ScanIndex {
+    Uint32 id;
+    Uint32 version;
+  };
+
+  /* test_spj_malformed_p62 creates the tables p62_fixed and p62_var with
+   * this fanout and an ordered index of this name on their INT UNSIGNED
+   * column N. */
+  static constexpr Uint32 kP62Fanout = 4;
+  static constexpr const char *kP62IndexName = "n_idx";
+
+  /* The root scan of T1 of makeWellFormedScanLookup, which projects KOL2
+   * to its child, and a child QN_SCAN_FRAG on 'index', whose first column
+   * is INT UNSIGNED, bound EQ to KOL2, as NdbQueryBuilder serializes a
+   * scanIndex child (appendBoundPattern, appendPrunePattern).  With
+   * SF_PRUNE_PATTERN in pruneBits, the prune pattern is pruneKey as one
+   * P_DATA: a constant prune key.  With SF_PRUNE_LINKED as well, the
+   * root also projects KOL3 (its linked columns are 0 KOL2 and 1 KOL3),
+   * and the prune pattern is a P_COL of each linked column in pruneKey:
+   * a prune key built from each parent row. */
+  void makeScanChildScan(SpjReq &r, const ScanIndex &index, Uint32 pruneBits,
+                         const std::vector<Uint32> &pruneKey) {
+    makeWellFormedScanLookup(r);
+    /* Keep node 0 and its parameters, drop the child lookup */
+    r.tree.resize(m_childNodeTreeOffset);
+    r.params.resize(QueryNodeParameters::getLength(
+        ((const QueryNodeParameters *)&r.params[0])->len));
+    const bool linkedPrune =
+        (pruneBits & QN_ScanFragNode::SF_PRUNE_LINKED) != 0;
+    if (linkedPrune) {
+      /* Node 0's linked list {cnt=2, item0=attr 1 (KOL2)}, then item1 =
+       * attr 2 (KOL3) in the next word (unpackList) */
+      const Uint32 listAt = 1 + QN_ScanFragNode::NodeSize;
+      r.tree[listAt] = 2u | (1u << 16);
+      r.tree.push_back(2u);
+      QueryNode::setOpLen(((QueryNode *)&r.tree[1])->len,
+                          QueryNode::QN_SCAN_FRAG,
+                          QN_ScanFragNode::NodeSize + 2);
+    }
+
+    std::vector<Uint32> &t = r.tree;
+    const size_t at = t.size();
+    t.resize(at + QN_ScanFragNode::NodeSize);
+    QueryNode *n = (QueryNode *)&t[at];
+    n->requestInfo = DABits::NI_HAS_PARENT | DABits::NI_KEY_LINKED |
+                     DABits::NI_INNER_JOIN | DABits::NI_REPEAT_SCAN_RESULT |
+                     pruneBits;
+    n->tableId = index.id;
+    n->tableVersion = index.version;
+    t.push_back(1u | (0u << 16)); /* parent list: cnt=1, item0=node 0 */
+    /* Bound pattern, 0 params, length 3: BoundEQ on index column 0 with
+     * the parent's linked column 0 (KOL2) and its AttributeHeader */
+    t.push_back(3);
+    t.push_back(QueryPattern::data(1));
+    t.push_back(Uint32(NdbIndexScanOperation::BoundEQ));
+    t.push_back(QueryPattern::attrInfo(0));
+    if ((pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) && linkedPrune) {
+      /* Prune pattern, 0 params: a P_COL of each linked column */
+      t.push_back(Uint32(pruneKey.size()));
+      for (const Uint32 col : pruneKey) {
+        t.push_back(QueryPattern::col(col));
+      }
+    } else if (pruneBits & QN_ScanFragNode::SF_PRUNE_PATTERN) {
+      /* Prune pattern, 0 params: the key as one P_DATA */
+      t.push_back(Uint32(1 + pruneKey.size()));
+      t.push_back(QueryPattern::data(Uint32(pruneKey.size())));
+      t.insert(t.end(), pruneKey.begin(), pruneKey.end());
+    }
+    /* n may dangle after the push_backs reallocated; re-fetch. */
+    QueryNode::setOpLen(((QueryNode *)&t[at])->len, QueryNode::QN_SCAN_FRAG,
+                        Uint32(t.size() - at));
+    QueryTree::setCntLen(t[0], 2, (Uint32)t.size());
+
+    /* params node 1: scan params + projection {col0, CORR64} */
+    std::vector<Uint32> &p = r.params;
+    const size_t pat = p.size();
+    p.resize(pat + QN_ScanFragParameters::NodeSize);
+    QN_ScanFragParameters *pp = (QN_ScanFragParameters *)&p[pat];
+    pp->requestInfo = DABits::PI_ATTR_LIST;
+    pp->requestInfo |= QN_ScanFragParameters::SFP_PARALLEL;
+    pp->resultData = kReceiverId + 1;
+    pp->batch_size_rows = kBatchRows;
+    pp->batch_size_bytes = kBatchBytes;
+    pp->unused0 = 0;
+    pp->unused1 = 0;
+    pp->maxRows = 0;
+    p.push_back(2);
+    p.push_back(0 << 16);
+    p.push_back(AttributeHeader::CORR_FACTOR64 << 16);
+    QueryNodeParameters::setOpLen(((QueryNodeParameters *)&p[pat])->len,
+                                  QueryNodeParameters::QN_SCAN_FRAG,
+                                  (Uint32)(p.size() - pat));
+  }
+
+  /* t1Primary is T1's ordered index PRIMARY (KOL1).  fixedIndex and
+   * varIndex are the indexes n_idx of p62_fixed, whose base key (A, B) is
+   * two INT UNSIGNED, hashed as they are, and of p62_var, whose base key
+   * S is a latin1 VARCHAR(8) with a 1-byte length prefix, hashed as
+   * xfrm'ed characters. */
+  int runP62(const ScanIndex &t1Primary, const ScanIndex &fixedIndex,
+             const ScanIndex &varIndex) {
+    const Uint32 pattern = QN_ScanFragNode::SF_PRUNE_PATTERN;
+    const Uint32 interval = QN_ScanFragNode::SF_PRUNE_INTERVAL;
+    const Uint32 linked = QN_ScanFragNode::SF_PRUNE_LINKED;
+    const Uint32 invalidRequest = Uint32(DbspjErr::InvalidRequest);
+    const Uint32 invalidPattern = Uint32(DbspjErr::InvalidPattern);
+    const std::vector<Uint32> noKey;
+    const std::vector<Uint32> t1Key = {1u};          /* KOL1 = 1 */
+    const std::vector<Uint32> fixedKey = {1u, 2u};   /* A = 1, B = 2 */
+    const std::vector<Uint32> varKey = {0x63626103u}; /* [3]'abc' */
+    /* Linked columns of the parent row: A = KOL2, B = KOL3 */
+    const std::vector<Uint32> parentKey = {0u, 1u};
+    struct Case {
+      const char *id;
+      ScanIndex index;
+      Uint32 pruneBits;
+      std::vector<Uint32> key;
+      Uint32 error; /* the SCAN_TABREF error, 0 for a control */
+    };
+    const Case controls[] = {
+        {"CONTROL (P-62a child scan of p62_fixed without a prune key)",
+         fixedIndex, 0, noKey, 0},
+        {"CONTROL (P-62b child scan of T1 with the prune key KOL1 = 1)",
+         t1Primary, pattern, t1Key, 0},
+        {("CONTROL (P-62c child scan of p62_fixed over the interval of A = "
+          "1, B = 2)"),
+         fixedIndex, pattern | interval, fixedKey, 0},
+        {("CONTROL (P-62c child scan of p62_var over the interval of S = "
+          "'abc')"),
+         varIndex, pattern | interval, varKey, 0},
+        {("CONTROL (P-62d child scan of p62_fixed over the interval of each "
+          "parent row's A = KOL2, B = KOL3)"),
+         fixedIndex, pattern | linked | interval, parentKey, 0}};
+    const Case cases[] = {
+        {"P-62a SF_PRUNE_INTERVAL without SF_PRUNE_PATTERN", fixedIndex,
+         interval, noKey, invalidRequest},
+        {"P-62b SF_PRUNE_INTERVAL on T1, a table without fanout", t1Primary,
+         pattern | interval, t1Key, invalidRequest},
+        {"P-62c1 base key of p62_fixed one word short", fixedIndex,
+         pattern | interval, {1u}, invalidPattern},
+        {"P-62c2 base key of p62_fixed with a word more", fixedIndex,
+         pattern | interval, {1u, 2u, 3u}, invalidPattern},
+        /* [7]'abc': the length byte asks for 7 bytes, the key has 3 */
+        {"P-62c3 base key of p62_var whose length byte runs past it",
+         varIndex, pattern | interval, {0x63626107u}, invalidPattern},
+        {"P-62c4 base key of p62_var with a word more", varIndex,
+         pattern | interval, {0x63626103u, 0u}, invalidPattern},
+        {"P-62c5 base key longer than MAX_KEY_SIZE_IN_WORDS", fixedIndex,
+         pattern | interval,
+         std::vector<Uint32>(MAX_KEY_SIZE_IN_WORDS + 1, 1u), invalidRequest},
+        {("P-62d prune pattern of p62_fixed with one base-key column of "
+          "two"),
+         fixedIndex, pattern | linked | interval, {0u}, invalidPattern}};
+
+    for (const Case &c : controls) {
+      SpjReq r;
+      makeScanChildScan(r, c.index, c.pruneBits, c.key);
+      const Reply control = sendScanTabReq(r);
+      printReply(c.id, control);
+      if (control.gsn != GSN_SCAN_TABCONF) {
+        g_err << c.id << " did not get SCAN_TABCONF (got "
+              << gsnName(control.gsn) << ", err " << control.errorCode
+              << ").  The raw child scan is wrong; fix this before "
+                 "trusting the result of P-62." << endl;
+        return clusterHealthy() ? NDBT_FAILED : failNodeDown(c.id);
+      }
+    }
+
+    std::vector<Reply> reps;
+    for (const Case &c : cases) {
+      SpjReq r;
+      makeScanChildScan(r, c.index, c.pruneBits, c.key);
+      reps.push_back(sendScanTabReq(r));
+      printReply(c.id, reps.back());
+    }
+
+    /* Give a crash time to surface, then check status. */
+    NdbSleep_MilliSleep(SettleMillis);
+
+    if (!clusterHealthy()) {
+      return failNodeDown("P-62");
+    }
+    int result = NDBT_OK;
+    Uint32 i = 0;
+    for (const Case &c : cases) {
+      const Reply &rep = reps[i++];
+      if (rep.gsn != GSN_SCAN_TABREF || rep.errorCode != c.error) {
+        g_err << c.id << ": FAIL -- expected SCAN_TABREF " << c.error
+              << ", got " << gsnName(rep.gsn) << " " << rep.errorCode
+              << ": the request was not refused" << endl;
+        result = NDBT_FAILED;
+      } else {
+        g_info << c.id << ": PASS (all data nodes started; "
+               << "SCAN_TABREF " << rep.errorCode << ")" << endl;
+      }
+    }
+    return result;
+  }
+
   /* ---- Q cases: DBTC's rate queue re-send mark sent by the API -------- *
    * DBTC's rate queue handler re-sends a queued request to its own DBTC
    * instance with a mark: the passQueue flag of TCKEYREQ, TCINDXREQ and
@@ -3955,11 +4426,110 @@ class SpjMalformedChecker {
 
 /* ----- one STEP per finding, so NDBT runs them one by one (-n <name>) --- */
 
-SpjMalformedChecker *makeChecker(NDBT_Context *ctx, NDBT_Step *step,
-                                 Ndb *&pNdb, SignalSender *&ss,
+/* Tables are created through MySQL, never through the NDB API: mysqld
+ * does not know a table that the NDB API creates.  The cases read tables
+ * that their MTR test creates, in MySQL's database test, which is the NDB
+ * database "test", schema "def".  The program creates no table
+ * (setCreateTable(false) in main), and makeChecker sets the step's Ndb
+ * object, which NDBT opens on TEST_DB, to this database for the whole
+ * run: HugoTransactions and UtilTransactions look their table up again
+ * by name in the Ndb object's database (getNdbOperation(tab.getName())),
+ * so a table of another database is not found (723). */
+const char *const MysqlDbName = "test";
+
+/* T1, the table every case reads: test.t1 with the columns of NDBT's T1,
+ * KOL1 to KOL5 INT UNSIGNED NOT NULL, KOL1 the primary key.
+ * suite/ndb_spj/include/spj_malformed_case.inc creates it before the
+ * control and drops it after the case.  mysqld gives the primary key the
+ * ordered index PRIMARY, which P-46 and P-49 scan. */
+const char *const T1Name = "t1";
+const char *const T1OrderedIndexName = "PRIMARY";
+const int T1NumColumns = 5;
+
+/* Looks up test.<tabName>, and its index indexName unless that is
+ * nullptr, through pNdb, whose database makeChecker has set to "test".
+ * creator names the MTR test or include that creates the table.
+ * Returns 0, or -1 after logging why. */
+int lookupMysqlTable(Ndb *pNdb, const char *tabName, const char *indexName,
+                     const char *creator, const NdbDictionary::Table *&tab,
+                     const NdbDictionary::Index *&index) {
+  tab = nullptr;
+  index = nullptr;
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  int res = -1;
+  const NdbDictionary::Table *found = dict->getTable(tabName);
+  if (found == nullptr) {
+    g_err << "Table " << MysqlDbName << "." << tabName
+          << " not found: " << dict->getNdbError() << ".  " << creator
+          << " creates it through MySQL; run the case from there." << endl;
+  } else if (indexName == nullptr) {
+    tab = found;
+    res = 0;
+  } else {
+    const NdbDictionary::Index *foundIndex =
+        dict->getIndex(indexName, tabName);
+    if (foundIndex == nullptr) {
+      g_err << "Index " << indexName << " of " << MysqlDbName << "."
+            << tabName << " not found: " << dict->getNdbError() << endl;
+    } else {
+      tab = found;
+      index = foundIndex;
+      res = 0;
+    }
+  }
+  return res;
+}
+
+/* Looks up T1, and its index indexName unless that is nullptr, and checks
+ * that it has the columns of NDBT's T1. */
+int lookupT1(Ndb *pNdb, const char *indexName,
+             const NdbDictionary::Table *&tab,
+             const NdbDictionary::Index *&index) {
+  if (lookupMysqlTable(pNdb, T1Name, indexName,
+                       "suite/ndb_spj/include/spj_malformed_case.inc", tab,
+                       index) != 0) {
+    return -1;
+  }
+  bool columnsOk = (tab->getNoOfColumns() == T1NumColumns);
+  for (int i = 0; columnsOk && i < T1NumColumns; i++) {
+    const NdbDictionary::Column *col = tab->getColumn(i);
+    columnsOk = (col->getType() == NdbDictionary::Column::Unsigned &&
+                 !col->getNullable() && col->getPrimaryKey() == (i == 0));
+  }
+  if (!columnsOk) {
+    g_err << "Table " << MysqlDbName << "." << T1Name
+          << " does not have the columns that spj_malformed_case.inc "
+             "creates: KOL1 INT UNSIGNED PRIMARY KEY, KOL2 to KOL5 INT "
+             "UNSIGNED NOT NULL." << endl;
+    tab = nullptr;
+    index = nullptr;
+    return -1;
+  }
+  return 0;
+}
+
+/* Looks up T1 and loads its NumRows rows.  The control and the case of an
+ * MTR test are two runs of the program on one table, so each run empties
+ * it first and every case starts from the same rows. */
+SpjMalformedChecker *makeChecker(NDBT_Step *step, Ndb *&pNdb,
+                                 SignalSender *&ss,
                                  NdbRestarter *&restarter) {
   pNdb = GETNDB(step);
-  const NdbDictionary::Table *tab = ctx->getTab();
+  if (pNdb->setDatabaseName(MysqlDbName) != 0) {
+    g_err << "setDatabaseName(" << MysqlDbName
+          << ") failed: " << pNdb->getNdbError() << endl;
+    return nullptr;
+  }
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *noIndex = nullptr;
+  if (lookupT1(pNdb, nullptr, tab, noIndex) != 0) {
+    return nullptr;
+  }
+  UtilTransactions util(*tab);
+  if (util.clearTable(pNdb) != 0) {
+    g_err << "Failed to empty " << MysqlDbName << "." << T1Name << endl;
+    return nullptr;
+  }
   HugoTransactions hugo(*tab);
   if (hugo.loadTable(pNdb, NumRows) != 0) {
     g_err << "Failed to load " << NumRows << " rows" << endl;
@@ -3975,7 +4545,7 @@ SpjMalformedChecker *makeChecker(NDBT_Context *ctx, NDBT_Step *step,
     Ndb *pNdb = nullptr;                                           \
     SignalSender *ss = nullptr;                                    \
     NdbRestarter *restarter = nullptr;                             \
-    SpjMalformedChecker *c = makeChecker(ctx, step, pNdb, ss, restarter); \
+    SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter); \
     if (c == nullptr) return NDBT_FAILED;                          \
     const int res = c->method();                                   \
     delete c;                                                      \
@@ -4034,122 +4604,74 @@ CASE_STEP(runQ5, runQ5)
 CASE_STEP(runS1, runS1)
 CASE_STEP(runS2, runS2)
 
-/* Creates the ordered index indexName on column 0 of tab, after dropping
- * one that an earlier run left.  Returns it, or nullptr. */
-const NdbDictionary::Index *createOrderedIndexOnColumn0(
-    NdbDictionary::Dictionary *dict, const NdbDictionary::Table *tab,
-    const char *indexName, const char *caseId) {
-  (void)dict->dropIndex(indexName, tab->getName());  /* an earlier run's */
-  NdbDictionary::Index idx(indexName);
-  idx.setTable(tab->getName());
-  idx.setType(NdbDictionary::Index::OrderedIndex);
-  idx.setLogging(false);
-  idx.addColumnName(tab->getColumn(0)->getName());
-  if (dict->createIndex(idx) != 0) {
-    g_err << caseId << ": creating ordered index " << indexName
-          << " failed: " << dict->getNdbError() << endl;
-    return nullptr;
-  }
-  const NdbDictionary::Index *created =
-      dict->getIndex(indexName, tab->getName());
-  if (created == nullptr) {
-    g_err << caseId << ": ordered index " << indexName << " not found: "
-          << dict->getNdbError() << endl;
-  }
-  return created;
-}
-
-/* P-46 scans an ordered index on column 0 of the table, which the step
- * creates and drops after the case. */
+/* P-46 scans the ordered index PRIMARY that mysqld created on T1's KOL1. */
 int runP46(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = nullptr;
   SignalSender *ss = nullptr;
   NdbRestarter *restarter = nullptr;
-  SpjMalformedChecker *c = makeChecker(ctx, step, pNdb, ss, restarter);
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
   if (c == nullptr) return NDBT_FAILED;
-  const NdbDictionary::Table *tab = ctx->getTab();
-  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
-  const char *const indexName = "P46_ORDERED_COL0";
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *index = nullptr;
   int res = NDBT_FAILED;
-  const NdbDictionary::Index *created =
-      createOrderedIndexOnColumn0(dict, tab, indexName, "P-46");
-  if (created != nullptr) {
-    res = c->runP46(Uint32(created->getObjectId()),
-                    Uint32(created->getObjectVersion()));
+  if (lookupT1(pNdb, T1OrderedIndexName, tab, index) == 0) {
+    res = c->runP46(Uint32(index->getObjectId()),
+                    Uint32(index->getObjectVersion()));
   }
-  (void)dict->dropIndex(indexName, tab->getName());
   delete c;
   delete ss;
   delete restarter;
   return res;
 }
 
-/* P-49 scans an ordered index on column 0 of the table through the NDB
- * API; the step creates the index and drops it after the case. */
+/* P-49 scans the ordered index PRIMARY that mysqld created on T1's KOL1,
+ * through the NDB API. */
 int runP49(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = nullptr;
   SignalSender *ss = nullptr;
   NdbRestarter *restarter = nullptr;
-  SpjMalformedChecker *c = makeChecker(ctx, step, pNdb, ss, restarter);
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
   if (c == nullptr) return NDBT_FAILED;
-  const NdbDictionary::Table *tab = ctx->getTab();
-  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
-  const char *const indexName = "P49_ORDERED_COL0";
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *index = nullptr;
   int res = NDBT_FAILED;
-  const NdbDictionary::Index *created =
-      createOrderedIndexOnColumn0(dict, tab, indexName, "P-49");
-  if (created != nullptr) {
-    res = c->runP49(pNdb, tab, created);
+  if (lookupT1(pNdb, T1OrderedIndexName, tab, index) == 0) {
+    res = c->runP49(pNdb, tab, index);
   }
-  (void)dict->dropIndex(indexName, tab->getName());
   delete c;
   delete ss;
   delete restarter;
   return res;
 }
 
-/* P-53's table test.p53_cmp, with the row ID 1, VC 'abcd', F 1.5.
- * Tables are created through MySQL, never through the NDB API: the MTR
- * test test_spj_malformed_p53 creates and loads it before the case and
- * drops it after, and the step only looks it up.  MySQL's database test
- * is the NDB database "test", schema "def"; the step's Ndb object uses
- * TEST_DB (NDBT), so it uses "test" for the lookup and gets TEST_DB
- * back after it.  runP53 reads attribute ids 0, 1 and 2 as ID Unsigned
+/* P-53's table test.p53_cmp, with the row ID 1, VC 'abcd', F 1.5, which
+ * the MTR test test_spj_malformed_p53 creates and loads before the case
+ * and drops after.  runP53 reads attribute ids 0, 1 and 2 as ID Unsigned
  * (the key), VC Varchar(8) (a 1-byte length prefix) and F Float. */
 int lookupP53Table(Ndb *pNdb, Uint32 &tableId, Uint32 &tableVersion) {
-  const char *const dbName = "test";
   const char *const tabName = "p53_cmp";
-  const BaseString savedDb(pNdb->getDatabaseName());
-  if (pNdb->setDatabaseName(dbName) != 0) {
-    g_err << "P-53: setDatabaseName(" << dbName
-          << ") failed: " << pNdb->getNdbError() << endl;
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *noIndex = nullptr;
+  if (lookupMysqlTable(pNdb, tabName, nullptr,
+                       "The MTR test test_spj_malformed_p53", tab,
+                       noIndex) != 0) {
     return -1;
   }
-  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
-  const NdbDictionary::Table *tab = dict->getTable(tabName);
-  int res = -1;
-  if (tab == nullptr) {
-    g_err << "P-53: table " << dbName << "." << tabName
-          << " not found: " << dict->getNdbError()
-          << ".  The MTR test test_spj_malformed_p53 creates it through "
-             "MySQL; run P53 from there." << endl;
-  } else if (tab->getNoOfColumns() != 3 ||
-             tab->getColumn(0)->getType() != NdbDictionary::Column::Unsigned ||
-             !tab->getColumn(0)->getPrimaryKey() ||
-             tab->getColumn(1)->getType() != NdbDictionary::Column::Varchar ||
-             tab->getColumn(1)->getLength() != 8 ||
-             tab->getColumn(2)->getType() != NdbDictionary::Column::Float) {
-    g_err << "P-53: table " << dbName << "." << tabName
+  if (tab->getNoOfColumns() != 3 ||
+      tab->getColumn(0)->getType() != NdbDictionary::Column::Unsigned ||
+      !tab->getColumn(0)->getPrimaryKey() ||
+      tab->getColumn(1)->getType() != NdbDictionary::Column::Varchar ||
+      tab->getColumn(1)->getLength() != 8 ||
+      tab->getColumn(2)->getType() != NdbDictionary::Column::Float) {
+    g_err << "P-53: table " << MysqlDbName << "." << tabName
           << " does not have the columns that test_spj_malformed_p53 "
              "creates: ID INT UNSIGNED PRIMARY KEY, VC VARCHAR(8) "
              "CHARACTER SET latin1, F FLOAT." << endl;
-  } else {
-    tableId = Uint32(tab->getObjectId());
-    tableVersion = Uint32(tab->getObjectVersion());
-    res = 0;
+    return -1;
   }
-  (void)pNdb->setDatabaseName(savedDb.c_str());
-  return res;
+  tableId = Uint32(tab->getObjectId());
+  tableVersion = Uint32(tab->getObjectVersion());
+  return 0;
 }
 
 /* P-53 reads a table with a VARCHAR and a FLOAT column, which T1 does
@@ -4158,13 +4680,156 @@ int runP53(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = nullptr;
   SignalSender *ss = nullptr;
   NdbRestarter *restarter = nullptr;
-  SpjMalformedChecker *c = makeChecker(ctx, step, pNdb, ss, restarter);
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
   if (c == nullptr) return NDBT_FAILED;
   Uint32 tableId = 0;
   Uint32 tableVersion = 0;
   int res = NDBT_FAILED;
   if (lookupP53Table(pNdb, tableId, tableVersion) == 0) {
     res = c->runP53(tableId, tableVersion);
+  }
+  delete c;
+  delete ss;
+  delete restarter;
+  return res;
+}
+
+/* P-61's table test.p61_agg, with the columns and rows that
+ * SpjMalformedChecker::runP61 describes, which the MTR test
+ * test_spj_malformed_p61 creates and loads before the case and drops
+ * after. */
+int lookupP61Table(Ndb *pNdb, const NdbDictionary::Table *&tab) {
+  const char *const tabName = "p61_agg";
+  const NdbDictionary::Table *found = nullptr;
+  const NdbDictionary::Index *noIndex = nullptr;
+  tab = nullptr;
+  if (lookupMysqlTable(pNdb, tabName, nullptr,
+                       "The MTR test test_spj_malformed_p61", found,
+                       noIndex) != 0) {
+    return -1;
+  }
+  bool columnsOk =
+      (found->getNoOfColumns() == int(SpjMalformedChecker::kP61Columns));
+  if (columnsOk) {
+    const NdbDictionary::Column *const id =
+        found->getColumn(int(SpjMalformedChecker::kP61IdAttr));
+    const NdbDictionary::Column *const g =
+        found->getColumn(int(SpjMalformedChecker::kP61GAttr));
+    const NdbDictionary::Column *const noPad =
+        found->getColumn(int(SpjMalformedChecker::kP61NoPadTextAttr));
+    const NdbDictionary::Column *const padSpace =
+        found->getColumn(int(SpjMalformedChecker::kP61PadSpaceTextAttr));
+    const NdbDictionary::Column *const blob =
+        found->getColumn(int(SpjMalformedChecker::kP61BlobAttr));
+    columnsOk =
+        id->getType() == NdbDictionary::Column::Unsigned &&
+        id->getPrimaryKey() &&
+        g->getType() == NdbDictionary::Column::Unsigned &&
+        !g->getPrimaryKey() &&
+        noPad->getType() == NdbDictionary::Column::Text &&
+        noPad->getCharset() != nullptr &&
+        noPad->getCharsetNumber() ==
+            int(SpjMalformedChecker::kP61NoPadCharset) &&
+        padSpace->getType() == NdbDictionary::Column::Text &&
+        padSpace->getCharset() != nullptr &&
+        padSpace->getCharsetNumber() ==
+            int(SpjMalformedChecker::kP61PadSpaceCharset) &&
+        blob->getType() == NdbDictionary::Column::Blob;
+  }
+  if (!columnsOk) {
+    g_err << "P-61: table " << MysqlDbName << "." << tabName
+          << " does not have the columns that test_spj_malformed_p61 "
+             "creates: ID INT UNSIGNED PRIMARY KEY, G INT UNSIGNED, TNP "
+             "TEXT utf8mb4_0900_ai_ci, TPS TEXT latin1_swedish_ci, B BLOB."
+          << endl;
+    return -1;
+  }
+  tab = found;
+  return 0;
+}
+
+/* A P-62 table, test.p62_fixed or test.p62_var, which the MTR test
+ * test_spj_malformed_p62 creates before the case and drops after: its
+ * partition hash fanout has baseKeyCount base-key columns, the first
+ * primary-key columns, of type baseType, and fanout
+ * SpjMalformedChecker::kP62Fanout, and it has the ordered index n_idx on
+ * one INT UNSIGNED column.  Sets scanIndex to n_idx. */
+int lookupP62Table(Ndb *pNdb, const char *tabName, Uint32 baseKeyCount,
+                   NdbDictionary::Column::Type baseType,
+                   SpjMalformedChecker::ScanIndex &scanIndex) {
+  const NdbDictionary::Table *tab = nullptr;
+  const NdbDictionary::Index *index = nullptr;
+  if (lookupMysqlTable(pNdb, tabName, SpjMalformedChecker::kP62IndexName,
+                       "The MTR test test_spj_malformed_p62", tab,
+                       index) != 0) {
+    return -1;
+  }
+  bool ok = tab->getPartitionHashBaseKeyCount() == baseKeyCount &&
+            tab->getPartitionHashFanout() == SpjMalformedChecker::kP62Fanout &&
+            index->getNoOfColumns() == 1 &&
+            index->getColumn(0)->getType() ==
+                NdbDictionary::Column::Unsigned;
+  for (Uint32 i = 0; ok && i < baseKeyCount; i++) {
+    const NdbDictionary::Column *col = tab->getColumn(int(i));
+    ok = col->getPrimaryKey() && col->getType() == baseType;
+  }
+  if (!ok) {
+    g_err << "P-62: table " << MysqlDbName << "." << tabName
+          << " does not have what test_spj_malformed_p62 creates: "
+             "PARTITION_HASH with " << baseKeyCount
+          << " base-key columns and fanout "
+          << SpjMalformedChecker::kP62Fanout << ", and the ordered index "
+          << SpjMalformedChecker::kP62IndexName
+          << " on one INT UNSIGNED column." << endl;
+    return -1;
+  }
+  scanIndex.id = Uint32(index->getObjectId());
+  scanIndex.version = Uint32(index->getObjectVersion());
+  return 0;
+}
+
+/* P-62 scans T1's ordered index PRIMARY and the indexes n_idx of
+ * test.p62_fixed and test.p62_var, tables with partition hash fanout,
+ * which the MTR test creates through MySQL. */
+int runP62(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = nullptr;
+  SignalSender *ss = nullptr;
+  NdbRestarter *restarter = nullptr;
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
+  if (c == nullptr) return NDBT_FAILED;
+  const NdbDictionary::Table *t1 = nullptr;
+  const NdbDictionary::Index *t1Primary = nullptr;
+  SpjMalformedChecker::ScanIndex t1Index{0, 0};
+  SpjMalformedChecker::ScanIndex fixedIndex{0, 0};
+  SpjMalformedChecker::ScanIndex varIndex{0, 0};
+  int res = NDBT_FAILED;
+  if (lookupT1(pNdb, T1OrderedIndexName, t1, t1Primary) == 0 &&
+      lookupP62Table(pNdb, "p62_fixed", 2, NdbDictionary::Column::Unsigned,
+                     fixedIndex) == 0 &&
+      lookupP62Table(pNdb, "p62_var", 1, NdbDictionary::Column::Varchar,
+                     varIndex) == 0) {
+    t1Index.id = Uint32(t1Primary->getObjectId());
+    t1Index.version = Uint32(t1Primary->getObjectVersion());
+    res = c->runP62(t1Index, fixedIndex, varIndex);
+  }
+  delete c;
+  delete ss;
+  delete restarter;
+  return res;
+}
+
+/* P-61 scans a table with TEXT and BLOB columns, which T1 does not have:
+ * test.p61_agg, which the MTR test creates through MySQL. */
+int runP61(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = nullptr;
+  SignalSender *ss = nullptr;
+  NdbRestarter *restarter = nullptr;
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
+  if (c == nullptr) return NDBT_FAILED;
+  const NdbDictionary::Table *tab = nullptr;
+  int res = NDBT_FAILED;
+  if (lookupP61Table(pNdb, tab) == 0) {
+    res = c->runP61(pNdb, tab);
   }
   delete c;
   delete ss;
@@ -4367,6 +5032,20 @@ TESTCASE("P60",
          "program, a parameter section shorter than its length word") {
   STEP(runP60);
 }
+TESTCASE("P61",
+         "single-table aggregation: a GROUP BY or kOpLoadCol column past "
+         "the table, a kOpLoadCol pseudo column, a GROUP BY TEXT or BLOB "
+         "column (reads test.p61_agg, which the MTR test "
+         "test_spj_malformed_p61 creates through MySQL)") {
+  STEP(runP61);
+}
+TESTCASE("P62",
+         "child scan with SF_PRUNE_INTERVAL: without a prune pattern, on a "
+         "table without fanout, with a prune key that is not the base key "
+         "(reads test.p62_fixed and test.p62_var, which the MTR test "
+         "test_spj_malformed_p62 creates through MySQL)") {
+  STEP(runP62);
+}
 TESTCASE("Q1", "TCKEYREQ with the rate queue flag from the API") {
   STEP(runQ1);
 }
@@ -4401,5 +5080,9 @@ NDBT_TESTSUITE_END(testSpjMalformed)
 int main(int argc, const char **argv) {
   ndb_init();
   NDBT_TESTSUITE_INSTANCE(testSpjMalformed);
+  /* The cases read tables that MySQL creates (lookupT1): the program
+   * creates no table, takes no table argument and runs a case once. */
+  testSpjMalformed.setCreateTable(false);
+  testSpjMalformed.setRunAllTables(true);
   return testSpjMalformed.execute(argc, argv);
 }
