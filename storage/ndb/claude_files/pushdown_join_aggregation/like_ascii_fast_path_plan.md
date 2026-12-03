@@ -279,6 +279,31 @@ itself, which is what the fast path should shrink (estimate: ~15 ms
 down to a few ms at 300k rows).  The same pair without RONSQL shows the
 mysqld-pushed path, which goes through the same functions.
 
+## Measurements (2026-12-03)
+
+- **Startup:** the data node logs `LIKE ASCII fast path: 10 collations
+  ready in 7280 microseconds` (debug build, all ten collations passed
+  their check). A release build takes less.
+- **TPC-H Q13 at scale factor 0.2, `prod_build`, `.bench_tpch` (1 thread
+  x 3 requests), before and after d42ea9a989f:**
+
+  | Form | RonSQL | MySQL |
+  |------|--------|-------|
+  | rewritten (scan of orders with the NOT LIKE, CTE grouped again) | 42.97 → 35.40 ms (−18%) | 66.51 → 57.85 ms (−13%) |
+  | original (customer LEFT JOIN orders) | 83.48 → 80.70 ms (−3%) | 612.64 → 726.78 ms |
+
+  The rewritten form is essentially the scan with the NOT LIKE, so its
+  8-9 ms is the LIKE work saved, in both engines. The original form
+  reads orders through `idx_orders_custkey` per batch of customers and
+  is dominated by other work. MySQL's slower original form (+19%) ran
+  just after its mysqld was restarted, with 3 requests; not explained,
+  probably noise.
+- **Found by the MTR test:** a pushed `LIKE ''` matched no row, and
+  neither did `NOT LIKE ''`: the data nodes take a constant of length 0
+  as NULL. Not part of the fast path (the LIKE function is never called
+  for it). Fixed in NdbScanFilter::cmp (ddeacd1bc8a), which now sends an
+  empty pattern as `NOT LIKE '_%'` (and `NOT LIKE ''` as `LIKE '_%'`).
+
 ## Non-goals
 
 - '_' and the escape character in patterns (would need a per-byte class

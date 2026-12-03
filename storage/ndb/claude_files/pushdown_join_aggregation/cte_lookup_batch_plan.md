@@ -344,3 +344,32 @@ JOIN_AGG_NULL_ROW_REQ identity word.
 - The JIT mirror results (`ndb_push_agg_jit/testCteNdbApiOuterJoin`,
   `ronsql_cte_jit/ronsql_cte_dd_cte_batch`) record a fallback delta that
   the new programs may change.
+
+## 10. Measurements (2026-12-03, `prod_build`, TPC-H scale factor 0.2)
+
+Built and run on the maintainer's laptop (four data nodes). The test
+results are not reported yet; these are the first timings.
+
+| Statement | Before | After | Note |
+|-----------|--------|-------|------|
+| `customer LEFT JOIN` a CTE of order counts, grouped by the count (the Q13 rewrite before 713b9cb023e), 30,000 customers, 20,000 hits | 124.4 ms (`.bench_tpch` average) | about 76 ms (single requests through the CLI) | the LIKE fast path (d42ea9a989f) accounts for about 8 ms of the difference, batching for about 40 ms |
+| `.bench_ronsql tpch_q13` (same join, scalar aggregates, no LIKE) | not measured | 55.5 ms | |
+| `.bench_ronsql offline_fs_multi` (two CTE joins on the customer key) | not measured | 121 ms (MySQL 1,020 ms) | only the leaf batches in v1, see below |
+
+- **Per probe:** before batching the probes cost about 2 µs per customer
+  (about 59 ms for 30,000: the join form minus the CTE-only form). After
+  batching they cost about 0.6 µs. What is left is the per-key work in
+  DBSPJ (expanding and hashing the key) and at the owner (probe and
+  feed).
+- **`offline_fs_multi`:** its EXPLAIN chains the two CTE lookups,
+  `customer → order_stats → recent_stats`, and only `recent_stats` is the
+  aggregation leaf. `order_stats` is a middle node whose row goes back to
+  DBSPJ, so it still probes per row in v1; that accounts for an estimated
+  35-40 ms of the 121 ms. Batching such middle lookups is the next step,
+  `cte_lookup_batch_intermediate_plan.md` (design approved 2026-12-03).
+- **No effect expected** on the `.bench_tpch` forms of Q13 and Q22: none
+  of them probes a CTE per row (Q13's derived table and its rewrite are
+  CTE scans, Q22 is a NOT EXISTS anti-join on orders). `.bench_ronsql
+  tpch_q22` joins a CTE with `IS NULL`, an anti-join, which v1 does not
+  batch.
+

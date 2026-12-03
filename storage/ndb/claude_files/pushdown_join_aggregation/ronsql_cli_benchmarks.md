@@ -680,6 +680,17 @@ Queries" in `next_steps.md`) is what would cut that. The original form
 takes about 24 ms more than the present rewrite: it reads orders through
 `idx_orders_custkey` per batch of customers and builds 30,000 groups.
 
+Later the same day (`prod_build`, `.bench_tpch all q13`), with the ASCII
+fast path of LIKE (d42ea9a989f, `like_ascii_fast_path_plan.md`) and
+batched CTE lookups (274c2ff6757, `cte_lookup_batch_plan.md`): the
+rewritten form 35.40 ms against MySQL's 57.85 ms (1.63x faster; 42.97 and
+66.51 ms before the LIKE fast path), the original form 80.70 ms against
+726.78 ms. The rewrite before, customer LEFT JOIN the CTE, now takes about
+76 ms (single requests through the CLI): batching took about 40 ms off
+its per-customer probes. On a debug build MySQL's pushed join for the
+original form hit an assertion in the NDB API (a leaf scan's
+correlation ids past 0x7FFF), fixed in DBSPJ by 2efae51fc37.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
