@@ -351,6 +351,7 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 .bench_ronsql                    List available RonSQL benchmark queries
 .bench_ronsql <name> [T] [N]     Run a named query benchmark (default 1 thread x 10 requests)
 .bench_ronsql all [T] [N]        Run all RonSQL benchmark queries sequentially
+.bench_ronsql @<file> [T] [N] [db]  Run the statement of a file the same way (database tpch unless named)
 
 # TPC-H, all 22 queries, on RonSQL and the MySQL server
 .bench_tpch                      List the queries: which run as they are, which run rewritten

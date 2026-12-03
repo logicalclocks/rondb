@@ -852,6 +852,16 @@ func (s *Shell) executeInternal(line string) error {
 			}
 			numOps = n
 		}
+		// .bench_ronsql @<file> [T] [N] [database]: the statement of a file,
+		// in the database of the registered queries unless one is named.
+		if strings.HasPrefix(queryName, ronsqlBenchFilePrefix) {
+			database := tpchDatabase
+			if len(parts) > 4 {
+				database = parts[4]
+			}
+			return s.runBenchRonSQLFile(strings.TrimPrefix(queryName, ronsqlBenchFilePrefix),
+				database, numThreads, numOps)
+		}
 		return s.runBenchRonSQL(queryName, numThreads, numOps)
 	case "bench_tpch":
 		return s.runBenchTPCH(parts[1:])
@@ -4312,6 +4322,7 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     .bench_ronsql                        List available RonSQL benchmark queries
     .bench_ronsql <name> [T] [N]         Run named query T threads × N requests (default 1×10)
     .bench_ronsql all [T] [N]            Run all RonSQL benchmark queries sequentially
+    .bench_ronsql @<file> [T] [N] [db]   Run the statement of a file the same way (database tpch unless named)
     .bench_ronsql fs_hw [T] [N]          Run the Hopsworks serving-shape benchmarks (database fs_bench: .fs_load first);
                                          .bench_sql fs_hw runs them, and the MySQL production twins, on the MySQL server
     .bench_sql <name> [T] [N]            Run the same named queries via the MySQL server
@@ -4411,6 +4422,8 @@ Common parameters:
      .bench_ronsql fs_point 4 100    Feature-vector point query, 4 threads x 100
      .bench_ronsql tpch_q15          TPC-H Q15 CTE rewrite (default 1 x 10)
      .bench_ronsql all 1 10          Run every query sequentially
+     .bench_ronsql @q2_try.sql 1 100 The statement of a file, 1 thread x 100: a
+                                     rewrite to try, measured as a named query is
      .bench_sql list                 List all SQL (MySQL-executed) queries
      .bench_sql fs_point 4 100       Same fs_point query via the MySQL server
      .bench_sql cte_tpch_q15         Q15 CTE rewrite via MySQL (same SQL as

@@ -90,6 +90,17 @@ cd tools/rondb-cli && go build -o rondb .   # build
 named analytics form (`.bench_sql <name> [T] [N]`, default 1 thread x 10
 requests).
 
+`.bench_ronsql @<file> [T] [N] [database]` runs the one statement a file
+holds, for a rewrite that has no entry in a registry yet (added
+2026-12-03). The run is the run of a named query: the warmup request, the
+loop, the latency figures and the phase breakdown, so the figures compare
+with those of `.bench_ronsql <name>` and of the RonSQL side of
+`.bench_tpch`. A single statement typed into the shell or sent with
+`ronsql_cli` does not: it is one request, and it has the costs the warmup
+request takes here. The database is `tpch` unless the fourth argument
+names another; the statement is sent as written, no placeholder is filled
+in; the path may start with `~/` and has no blanks.
+
 Every benchmark starts with a **warmup request** that validates the query
 (unsupported RonSQL shapes fail immediately with the RonSQL error message),
 primes caches, and prints the warmup latency + result row count. The timed

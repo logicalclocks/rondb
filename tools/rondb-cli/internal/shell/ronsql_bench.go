@@ -28,6 +28,8 @@ package shell
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1017,6 +1019,7 @@ func (s *Shell) listRonSQLBenchQueries() {
 	printFSHWCategory(false)
 	fmt.Println()
 	fmt.Println("    all                  Run every RonSQL-capable query sequentially (fs_hw only when fs_bench is loaded)")
+	fmt.Println("    @<file>              Run the one statement a file holds: .bench_ronsql @<file> [T] [N] [database]")
 	fmt.Println()
 	fmt.Println("  Queries run against the tpch database - run .load_tpch first.")
 	fmt.Println("  Defaults: T=1 thread, N=10 requests per thread.")
@@ -1454,6 +1457,63 @@ func (s *Shell) runBenchRonSQL(name string, numThreads, numOps int) error {
 	if q.MySQLOnly {
 		return fmt.Errorf("%s uses ORDER BY/LIMIT outside the RonSQL envelope; run it with .bench_sql %s",
 			q.Name, q.sqlBenchName())
+	}
+	return s.runBenchRonSQLQuery(q, numThreads, numOps)
+}
+
+// ronsqlBenchFilePrefix marks the argument of .bench_ronsql that names a
+// file holding the statement, where a registered query has its name.
+const ronsqlBenchFilePrefix = "@"
+
+// ronsqlBenchFileUsage is the form of .bench_ronsql that takes a file.
+const ronsqlBenchFileUsage = "usage: .bench_ronsql @<file> [T] [N] [database]"
+
+// ronsqlBenchFileQuery is the statement of a file as an entry the
+// .bench_ronsql runner takes.  It is for a statement that has no place in a
+// registry yet, a rewrite to try: the run has the warmup request, the loop
+// and the statistics of a named query, so its figures compare with theirs.
+//
+// The file holds one statement.  It is sent as written, with a semicolon
+// added when it ends without one (RonSQL wants one, executeRonSQL): no
+// placeholder is filled in.  A path may start with ~/ and has no blanks
+// (the shell splits a command at them).
+func ronsqlBenchFileQuery(path, database string) (*RonSQLBenchQuery, error) {
+	file := path
+	if strings.HasPrefix(file, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("cannot expand ~ in %s: %w", path, err)
+		}
+		file = filepath.Join(home, file[len("~/"):])
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the statement to run: %w", err)
+	}
+	sql := strings.TrimSpace(string(data))
+	if sql == "" {
+		return nil, fmt.Errorf("%s is empty: it must hold one RonSQL statement", path)
+	}
+	if !strings.HasSuffix(sql, ";") {
+		sql += ";"
+	}
+	return &RonSQLBenchQuery{
+		Name:        filepath.Base(file),
+		Description: fmt.Sprintf("The statement of %s, in database %s", path, database),
+		Database:    database,
+		SQL:         sql,
+	}, nil
+}
+
+// runBenchRonSQLFile runs the statement of a file as runBenchRonSQL runs a
+// named query.
+func (s *Shell) runBenchRonSQLFile(path, database string, numThreads, numOps int) error {
+	if path == "" || database == "" {
+		return fmt.Errorf("%s", ronsqlBenchFileUsage)
+	}
+	q, err := ronsqlBenchFileQuery(path, database)
+	if err != nil {
+		return err
 	}
 	return s.runBenchRonSQLQuery(q, numThreads, numOps)
 }
