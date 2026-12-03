@@ -29,6 +29,7 @@
 using rdrs_read_window::charge;
 using rdrs_read_window::kColumnHeaderBytes;
 using rdrs_read_window::learn;
+using rdrs_read_window::note;
 
 namespace {
 
@@ -61,6 +62,19 @@ TEST(ReadWindow, LearnsUpFastAndDownSlowly) {
   for (int i = 0; i < 100; i++) learned = learn(learned, 3000);
   learned = learn(learned, 30000);
   EXPECT_GE(learned, 16500u);
+}
+
+TEST(ReadWindow, NoteUpdatesTheHintAndKeepsASettledOne) {
+  note(nullptr, 3000);  // no hint: nothing to update
+  RS_RowSizeHint hint;
+  note(&hint, 3000);
+  EXPECT_EQ(hint.bytes.load(), 3000u);
+  note(&hint, 3010);  // up halfway
+  EXPECT_EQ(hint.bytes.load(), 3005u);
+  note(&hint, 3000);  // within 16 bytes below: settled
+  EXPECT_EQ(hint.bytes.load(), 3005u);
+  note(&hint, 1405);  // a sixteenth down
+  EXPECT_EQ(hint.bytes.load(), 2905u);
 }
 
 TEST(ReadWindow, ConvergesOnASteadyRowSize) {

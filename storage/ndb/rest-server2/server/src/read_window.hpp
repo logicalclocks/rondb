@@ -80,7 +80,13 @@ inline Uint32 learn(Uint32 learned, Uint32 actual) {
 inline void note(RS_RowSizeHint *hint, Uint32 actual) {
   if (hint == nullptr) return;
   const Uint32 learned = hint->bytes.load(std::memory_order_relaxed);
-  hint->bytes.store(learn(learned, actual), std::memory_order_relaxed);
+  const Uint32 next = learn(learned, actual);
+  /* A feature group's hint is shared by every request on its feature
+   * view, and on a steady workload it stops changing: no store then, so
+   * the reads of concurrent requests do not pass its cache line around. */
+  if (next != learned) {
+    hint->bytes.store(next, std::memory_order_relaxed);
+  }
 }
 
 /* Times a batch read stopped adding reads to its window because the
