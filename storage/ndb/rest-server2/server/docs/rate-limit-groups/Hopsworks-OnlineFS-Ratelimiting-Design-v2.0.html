@@ -1018,7 +1018,13 @@ USER ALIAS SET Recommender2_rosa9e1f --target=recommender2_rl</code></pre>
   claim it, and the set of groups whose <code>USER</code> a cluster needs (step 2)
   depends only on the group definitions, never on who is in the projects. A group
   listing the project picks up the new member here, minutes before any periodic
-  pass.</li>
+  pass, with one exception read from the cluster&rsquo;s <code>USER LIST</code>: a group
+  naming the cluster whose <code>USER</code> is missing there, or below the rate its
+  budget asks for, takes no new account. The recompute narrows it as the pass narrows a
+  refused group, to the touched accounts already aliased to it, so a joiner falls back to
+  the every-cluster group listing the project; once the group&rsquo;s rate is in, the next
+  pass moves the joiner to it. A <code>USER</code> above its rate is not narrowed, since
+  the pass never refuses a decrease.</li>
   <li><strong>On a timer</strong>: the reconciler (TrinoReconciler pattern, primary-gated
   <code>@Singleton</code>, 5.4) replays the full pass on every cluster, repairing
   entries lost to a cluster restore, a manual drop, a missed event, a stale command or a
@@ -1335,10 +1341,11 @@ alias in the RonDB it is run against, in object-id order; there is no filter by 
 reconciles every group of the cluster in one pass and needs the whole set, including
 aliases whose target is no longer wanted and aliases whose stored target name does not
 currently resolve, which <code>LIST</code> and <code>GET</code> show with that stored
-name; a membership recompute (section 10) does not take the full list: it reads just
-the one account, one <code>GET</code>, and reconciles that observation against
-the desired state under the same ownership, dependency and failure rules as a full pass,
-deferring to the reconciler when a read fails. Over the management API the list is paged
+name; a membership recompute (section 10) never takes the alias list: it reads each
+account it touches with one <code>GET</code> and the cluster&rsquo;s <code>USER LIST</code>,
+a few rows per group, and reconciles that observation against the desired state under
+the same ownership, dependency and failure rules as a full pass, deferring to the
+reconciler when a read fails. Over the management API the list is paged
 one alias per round trip (<code>ndb_mgm_list_user_aliases(handle, &amp;nextAliasId,
 &amp;buf)</code> until <code>nextAliasId</code> is <code>RNIL</code>), so its cost grows
 with the alias count: 64&nbsp;ms for 306 objects on a debug build (13.5).
