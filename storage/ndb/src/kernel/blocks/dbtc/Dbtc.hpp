@@ -1310,11 +1310,13 @@ class Dbtc : public SimulatedBlock {
     QueueRecord *m_last_queued_req;
 
     /**
-     * The rate limit user of the transaction: the user id and version that
-     * the request starting the transaction named, m_user_id RNIL when it
-     * named none.  See set_trans_user.  Every request of the transaction
-     * is accounted to this user, also one that names none, and one that
-     * names another user aborts the transaction.
+     * The rate limit user of the transaction: the id and version of the
+     * USER that the id the request starting the transaction named
+     * resolves to, the target when it names a USER ALIAS, m_user_id RNIL
+     * when it named none or an id that does not resolve.  See
+     * set_trans_user.  Every request of the transaction is accounted to
+     * this USER, also one that names none, and one that names another
+     * USER aborts the transaction.
      * m_queuedDatabasePtrI cannot stand in for it: releaseDirtyRead
      * releases it when a dirty read completes with nothing else
      * outstanding, while later operations of the transaction may still
@@ -3270,8 +3272,13 @@ class Dbtc : public SimulatedBlock {
   typedef DatabaseRecord_hash::Iterator DatabaseRecordIterator;
   DatabaseRecord_pool m_databaseRecordPool;
   DatabaseRecord_hash m_databaseRecordHash;
-  void swapAliasForTarget(DatabaseRecordPtr &dbPtr,
-                          Uint64 tableDatabaseRecord);
+  bool resolve_user(Uint32 user_id,
+                    Uint32 user_id_version,
+                    DatabaseRecordPtr &userPtr);
+  void user_record(Uint32 user_id,
+                   Uint32 user_id_version,
+                   Uint64 tableDatabaseRecord,
+                   DatabaseRecordPtr &dbPtr);
   RSS_AP_SNAPSHOT(m_databaseRecordPool);
   NDB_TICKS m_last_database_check_time;
   Uint32 m_max_database_id;

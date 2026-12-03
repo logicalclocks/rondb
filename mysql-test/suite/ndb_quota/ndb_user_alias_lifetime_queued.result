@@ -1,0 +1,24 @@
+CREATE DATABASE lifeq;
+CREATE TABLE lifeq.t (a INT PRIMARY KEY, c INT NOT NULL) ENGINE ndb;
+INSERT INTO lifeq.t VALUES (1,1),(2,2),(3,3),(4,4);
+CREATE USER 'quinn'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON lifeq.* TO 'quinn'@'%';
+# A batch of primary key reads, the transaction's first statement:
+# its first read completes, the others wait in the rate queue.
+BEGIN;
+SELECT a, c FROM lifeq.t WHERE a IN (1,2,3,4);
+# The alias is dropped while the reads are queued.
+# The queued reads are re-sent and the batch returns its rows.
+a	c
+1	1
+2	2
+3	3
+4	4
+COMMIT;
+# The drop has completed.
+USER ALIAS GET command failed: Error:
+*   709: Error
+*        No such user alias exists
+# Cleanup
+DROP USER 'quinn'@'%';
+DROP DATABASE lifeq;
