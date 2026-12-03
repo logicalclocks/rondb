@@ -1450,9 +1450,11 @@ ndbd_support_user_rate_limits(Uint32 x) {
  * what an older line's latest release has and no single version works as
  * a threshold: management servers check every data node. The feature is
  * on the 26.02 line only; merging it into another line adds that line's
- * first release here.
+ * first release here. The threshold is the first release that ships the
+ * feature: 26.02.15 was released without it, so if 26.02.16 is too, this
+ * moves to the release that carries it.
  */
-#define NDBD_USER_ALIAS_V2_2602 NDB_MAKE_VERSION(26,2,15)
+#define NDBD_USER_ALIAS_V2_2602 NDB_MAKE_VERSION(26,2,16)
 static inline
 bool
 ndbd_support_user_alias_v2(Uint32 x) {
