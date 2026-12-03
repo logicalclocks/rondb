@@ -401,7 +401,8 @@ int NdbTransaction::init() {
    *
    * Untagged transactions are not an edge case. Every endpoint computes an
    * identity only inside its useHopsworksAPIKeys branch, some requests are
-   * unmetered by design (e.g. shared stores in RDRS username mode), RDRS's
+   * unmetered by design (in RDRS username mode, a database the key's user
+   * reaches by neither membership nor share), RDRS's
    * own metadata reads (the api key cache, feature store metadata) set none
    * at all, and Rondis traffic is never tagged - yet all of them draw from
    * the same pool as tagged REST requests.
