@@ -511,7 +511,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q10 returned items | yes (nation first) | | |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first | same |
 | Q12 shipping modes | yes | | |
-| Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, CTE and LEFT JOIN | the zero bucket has `c_count` NULL |
+| Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, a CTE over orders grouped again, without customer | the group `c_count` 0 is missing, the client adds it |
 | Q14 promotion effect | no | yes | two sums, the client divides |
 | Q15 top supplier | no | yes, `ORDER BY ... LIMIT 1` | one supplier also on a tie |
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
@@ -526,9 +526,10 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 Q22), four of them as the official text (Q1, Q3, Q5, Q22). The other 13
 have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16, Q18, Q20,
 Q21) and 7 with a result the client has to finish or read differently
-(Q7, Q8, Q9, Q14, Q15, Q17, Q19). Q13 keeps its rewrite beside the
-original form. Until 2026-12-02 (RONDB-1167 in the registry) 7 ran in
-their original form and no official text passed RonSQL's parser.
+(Q7, Q8, Q9, Q14, Q15, Q17, Q19). Q13 keeps a rewrite beside the
+original form because the rewrite is faster ("Q13" below). Until
+2026-12-02 (RONDB-1167 in the registry) 7 ran in their original form and
+no official text passed RonSQL's parser.
 
 ### What RonSQL lacks
 
@@ -645,6 +646,39 @@ Scale factor 0.2, release build, `.bench_tpch all q4 1 3`: RonSQL 24.2 ms,
 MySQL 66.5 ms on the same form, 2.7x faster. The join alone outside a CTE
 (it counts late lines, not orders) took 49.7 ms on RonSQL and 89.0 ms on
 MySQL, one request each through the CLI.
+
+### Q13: the CTE over orders, grouped again without customer
+
+Q13's rewritten form changed on 2026-12-03. The one before LEFT JOINed
+customer to the CTE of order counts. That gives the customers without a
+counted order (as `c_count` NULL), but it makes one CTE lookup per
+customer, each a signal round trip to the owner of the group, and once
+the original form ran (RONDB-1167) the rewrite was the slower of the two.
+The present rewrite groups the CTE again without customer; the group
+`c_count` 0 is missing, and the client adds it as the customer count
+(`SELECT COUNT(*) FROM customer`, which RonSQL answers from the row-count
+statistic) minus the sum of `custdist`.
+
+Scale factor 0.2 (30,000 customers, 20,000 with a counted order, 300,000
+orders), release build, 2026-12-03: steady values of single requests
+through the CLI, and the `.bench_tpch` averages for the two forms:
+
+| Statement | RonSQL | MySQL |
+|-----------|--------|-------|
+| `SELECT SUM(o_custkey) FROM orders` | 38-40 ms | 39-45 ms |
+| the same with `WHERE o_comment NOT LIKE '%special%requests%'` | 53-56 ms | 55-57 ms |
+| the present rewrite, without its ORDER BY | 65 ms | |
+| the rewrite before, customer LEFT JOIN the CTE | 124 ms | 80 ms |
+| the original form | 89 ms | 637 ms |
+
+The scan of orders with the NOT LIKE costs the same in both engines, about
+54 ms, two thirds of MySQL's best time. The CTE adds about 11 ms (20,000
+groups built, merged, redistributed and scanned). The LEFT JOIN of
+customer added about 59 ms, about 2 µs per customer: batching the CTE
+lookups per owner node ("Reduce Fixed Overhead for Small-Range CTE
+Queries" in `next_steps.md`) is what would cut that. The original form
+takes about 24 ms more than the present rewrite: it reads orders through
+`idx_orders_custkey` per batch of customers and builds 30,000 groups.
 
 ### Partitioning of lineitem and partsupp
 
@@ -895,7 +929,6 @@ as a difference from MySQL, not as an error:
 - a CTE scan joined to a CTE lookup inside a CTE body (none found by a
   text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
   output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);
-- GROUP BY on an aggregate output of a LEFT-joined CTE (Q13 rewritten);
 - CTEs of about 1.5M groups at SF 1 (Q18, Q21; `ronsql_large` proves 100k).
 
 ## Known risks / scaling notes
