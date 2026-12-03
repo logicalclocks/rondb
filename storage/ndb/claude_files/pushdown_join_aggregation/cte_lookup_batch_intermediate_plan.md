@@ -1,8 +1,10 @@
 # Batched CTE lookups in the middle of a chain
 
-**Status: DESIGN approved 2026-12-03 with the answers to §8: LEFT middle
-lookups (OUTER_CHAIN) are in this step; the gate stays 26.10.1; the
-rows travel in the batch's CTE_LOOKUP_CONF. Not yet implemented.**
+**Status: IMPLEMENTED, not built or tested (2026-12-03).** Design
+approved 2026-12-03 with the answers to §8: LEFT middle lookups
+(OUTER_CHAIN) are in this step; the gate stays 26.10.1; the rows travel
+in the batch's CTE_LOOKUP_CONF. §9 describes the implementation and
+where it departs from the design.
 
 Follow-up to `cte_lookup_batch_plan.md`. Its v1 batches a CTE lookup
 only when it is the aggregation leaf: the owner feeds the hits into the
@@ -152,3 +154,162 @@ The new flag and the rows in the reply are new protocol.
 1. Should LEFT middle lookups (OUTER_CHAIN NULL rows) be in this step? Proposed yes, as the owner side is the same call with no group.
 2. Should the gate stay 26.10.1 if that version is still unreleased when this lands?
 3. Is the rows-in-the-reply design acceptable, rather than per-row TRANSID_AI with a counted CONF (§2)?
+
+## 9. Implementation (2026-12-03, not built or tested)
+
+### 9.1 P0: the three checks hold
+
+1. **The residual output is the whole row.** The final read of a main-query
+   CTE lookup that is not an aggregation leaf has no FLUSH_AI:
+   - The NDB API sets NI_AGGREGATE on every main-query operation of an
+     aggregating query (`NdbQueryBuilder.cpp`, `hasMainAggLeaves`), and
+     parseDA handles NI_AGGREGATE (sets RT_AGGREGATE) before the AttrInfo
+     part of the same node. So `suppressFlushAI` holds when the node's
+     AttrInfo is built.
+   - With `suppressFlushAI` the PI_ATTR_LIST (the API's virtual columns
+     plus CORR_FACTOR64) is dropped, T_USER_PROJECTION stays clear, and no
+     FLUSH_AI is added (one is added only after a kept PI_ATTR_LIST).
+     `readListHasFlushAI` refuses one in the NI_LINKED_ATTR list.
+   - The final read is therefore the NI_LINKED_ATTR columns and a
+     CORR_FACTOR32 (or the CORR_FACTOR32 alone: INNER / FIRST_MATCH /
+     `cteAggOuterIntermediate`). There is no initial read (the 5-word
+     header DBSPJ writes has initReadLen 0), and the API always sends
+     PI_ATTR_INTERPRET for a CTE lookup, so the AttrInfo is always
+     interpreted.
+   - `emitCteGroupOutput` then never flushes. Its residual output, which
+     `cteLookupEmitResult` sends to DBSPJ with `sendTransIdAIRow`, is the
+     whole row: exactly the data `execTRANSID_AI` gets after the header.
+   - The planning test is the direct consequence: RT_AGGREGATE, not
+     T_AGGREGATE_LEAF, and T_USER_PROJECTION clear. DBLQH checks again
+     (no FLUSH_AI and no CORR_FACTOR64 in any final read of the batch).
+2. **The per-row part factors out unchanged.** `handleReceivedRow` is the
+   code of `execTRANSID_AI` from `buildRowHeader` to `startNextNodes`,
+   moved as it was. It touches:
+   - the row in `m_buffer1` (the caller's), and a stack row header;
+   - `buildRowHeader` and `getCorrelationData` (requires the last column
+     to be a CORR_FACTOR32 of one word);
+   - the matched bits of the scan ancestors (RT_MULTI_SCAN /
+     RT_AGG_ANCESTOR_MATCH, `getBufferedRow`);
+   - the congestion test (T_CHK_CONGESTION and `m_outstanding >=
+     HighlyCongestedLimit`), `storeRow` (T_BUFFER_ANY or congested) with
+     error inserts 17120 / 17121 / 17122, and the deferral
+     (`m_deferred.m_correlations`, `m_suspended_tree_nodes`);
+   - `startNextNodes`.
+   It does not count the signal (`m_countSignal`) and does not handle the
+   node's completion: both stay in `execTRANSID_AI`, in the same order
+   (count, row, completion, `checkBatchComplete`). The only textual change:
+   17122 takes the sender from an argument, which `execTRANSID_AI` reads
+   right after the count, as the old code read it after the count.
+3. **The OUTER_CHAIN miss row carries the probe's correlation.**
+   `cteLookupEmitResult` with no group calls `emitCteGroupOutput` with
+   `params.correlation = req.correlation`; every GROUP BY and aggregate
+   column is a NULL entry, the CORR_FACTOR32 holds the correlation. The
+   batch passes the key entry's correlation in the same field. A filter
+   reject is a miss under OUTER_CHAIN in both.
+
+### 9.2 Files and functions
+
+- `include/kernel/signaldata/CteLookup.hpp`: `CteLookupBatchReq`
+  `ROWS_TO_SENDER_FLAG` 0x8, `OUTER_CHAIN_FLAG` 0x10, `KNOWN_FLAGS`,
+  `keyEntryCorrWords(flags)`; the key entry and reply layout documented on
+  `CteLookupBatchReq` and `CteLookupConf` (section 0 of a rows reply).
+- `include/ndb_version.h.in`: comment only, the 26.10.1 gate covers it.
+- DBLQH (`Dblqh.hpp`, `DblqhMain.cpp`): `cteLookupBatchReqImpl` takes the
+  new flags (no target state with ROWS_TO_SENDER), the correlation word of
+  each key entry, and builds the rows; new `cteBatchRowsAttrInfoValid`
+  (refuses FLUSH_AI / CORR_FACTOR64, run in the validation walk for the
+  shared AttrInfo and for each per-key one) and `appendCteBatchRow`
+  (`emitCteGroupOutput` into `cevictBuffer`, appended as `[rowWords][row]`
+  to a segmented section before the next key's filter uses
+  `cevictBuffer`). The CONF goes with `sendBatchedFragmentedSignal`.
+- DBSPJ (`Dbspj.hpp`, `DbspjInit.cpp`, `DbspjMain.cpp`):
+  - `CteLookupData::m_batchRows`, set by `cte_lookup_plan_batching` for a
+    middle lookup (§3; the checks shared with leaves are now one block);
+  - `cte_lookup_batch_flags`: ROWS_TO_SENDER, OUTER_CHAIN for an outer
+    join, a SHARED AttrInfo whenever the node has one and no per-key one;
+  - `cte_lookup_append`: `[correlation][keyLenBytes][key]` entries, the
+    correlation from `m_send.m_correlation`;
+  - `handleReceivedRow` (the per-row part of `execTRANSID_AI`);
+  - `execCTE_LOOKUP_CONF`: `assembleFragments`, the CONF copied out of
+    the signal (the rows send signals with it), the rows of a rows batch
+    first (`cte_lookup_batch_rows`), then the one count;
+  - `cte_lookup_batch_rows`, `cte_lookup_row_well_formed`;
+  - `execSIGNAL_DROPPED_REP`: a dropped CTE_LOOKUP_CONF (see 9.3);
+  - `Dbspj::getParam`: a larger FragmentInfoPool (see 9.3).
+- `ERROR_codes.txt`: 17543 covers middle batches too.
+- Tests:
+  - `block_unit_test/testCteNdbApiOuterJoin.cpp` Tests 11-13: the chain
+    `oj_bt_parent -> cte0 (middle) -> cte1 (leaf)`; INNER and LEFT
+    middle, an INNER leaf on `p.cls` (always hits) and a LEFT leaf on
+    `p.ref` (misses with the middle); Test 12 with a filter on the middle
+    (`m.grp <> p.cls`, `read_linked_column_to_reg` + `branch_eq`, so every
+    key has its own AttrInfo); Test 13 both under 17543. Expected results
+    computed from the data. Comment of
+    `ndb_push_agg/t/testCteNdbApiOuterJoin.test`.
+  - `ronsql_cte/include/body_cte_batch.inc` cb-12..cb-17 (the
+    `offline_fs_multi` shape; INNER/INNER, LEFT/LEFT, LEFT/INNER,
+    INNER/LEFT over lineitem; a wide VARCHAR key on a local table `cbw`)
+    and `body_cte_batch_cap.inc` cbc-4, cbc-5. The ×5 wrappers and the
+    `ronsql_cte_jit` mirror source these files unchanged. Result files are
+    not recorded.
+
+### 9.3 Deviations from the design, and additions
+
+1. **CORR_FACTOR64 refused as well as FLUSH_AI.** Both belong to rows for
+   the API. The batch request does not carry `m_rootResultData`, which a
+   CORR_FACTOR64 needs; DBSPJ never puts one in a middle node's read list
+   (the API's PI_ATTR_LIST, its only source, is suppressed).
+2. **More refusals in DBLQH** (REF 1265, a malformed batch):
+   ROWS_TO_SENDER with LEFT_JOIN, with a joinAggStateKey, or without an
+   AttrInfo; OUTER_CHAIN without ROWS_TO_SENDER; a row of 0 words (the
+   single probe would leave DBSPJ waiting for a TRANSID_AI). A rows
+   section that cannot grow answers DbspjErr::OutOfSectionMemory (20006),
+   a row over ZATTR_BUFFER_SIZE 1266, as a single probe does.
+3. **DBSPJ's FragmentInfoPool is raised** (not in the design). The
+   default pool holds 10 trains in assembly per block instance; a train
+   that finds it full is dropped silently (`assembleFragmentsSlow`), its
+   batch is never answered and the query hangs. In debug builds
+   (VM_TRACE) fragments are 120 words, so nearly every batch reply of
+   more than about 180 words is fragmented, from every owner thread.
+   `Dbspj::getParam` sizes the pool as `(MAX_NDB_NODES - 1) * 8 + 10`
+   (1162 entries of 28 bytes, about 32 KB per DBSPJ instance), as DBLQH
+   and DBTC size theirs.
+4. **A dropped CTE_LOOKUP_CONF is handled** (not in the design).
+   `execSIGNAL_DROPPED_REP` (out of long-signal memory on receipt, also
+   of a fragment train) retires the reply's count as the CONF would and
+   aborts with OutOfSectionMemory. Before, it fell to the default
+   handler, which stops the node (NDBD_EXIT_OUT_OF_LONG_SIGNAL_MEMORY);
+   the G2b cache CONF with a section had the same gap.
+5. **Validation of the reply in DBSPJ**, two passes: the framing first
+   (`numRows <= MaxKeys`, each `rowWords` at least 2, at most
+   `m_buffer1`, inside the section, the section filled exactly), before
+   any row runs; then each row's columns as it is copied
+   (`cte_lookup_row_well_formed`: inside the row, at most
+   MAX_ATTRIBUTES_IN_TABLE + 1, the last a one-word CORR_FACTOR32, which
+   `buildRowHeader` and `getCorrelationData` require). Malformed: the
+   request is aborted with InvalidRequest (20002), no violation report to
+   QMGR (as v1). A row's correlation is trusted as a TRANSID_AI's is
+   (`getBufferedRow` of the scan ancestor).
+6. **Congestion sees one more outstanding.** The rows of a batch run while
+   the batch's count is still held, so the `HighlyCongestedLimit` test of
+   `handleReceivedRow` counts one more than for a TRANSID_AI, which is
+   counted before its row. The rows of a batch can be deferred as
+   TRANSID_AI rows are; `maybeResumeCongestedNodes` runs after the count.
+7. **Completion:** `execCTE_LOOKUP_CONF` does not call
+   `handleAggAncestorComplete` when a batch completes the node, as for
+   v1's CONF; for a main-query CTE lookup it returns at once (the
+   outer-chain exclusion), so this is the per-row behaviour.
+
+### 9.4 Open points and risks
+
+- Whether RonSQL accepts cb-17 (main GROUP BY on the middle CTE's
+  VARCHAR(1000) column, which `programAggregator` handles as a non-leaf
+  CTE GROUP BY column) is not verified; it is what makes the middle's rows
+  wide enough to fragment in release builds (64 keys × ~236 words; the
+  request cap of 7000 words gives ~30 keys per batch, ~7000 words of rows,
+  over the 5760-word threshold).
+- FragmentInfoPool: 8 sender threads per node is a heuristic.
+- Open buffers of two batching nodes (middle and leaf) hold up to two
+  counts per owner node; above about 64 owner nodes they could keep a
+  suspended request over MildlyCongestedLimit (the v1 risk, doubled).
+- Benchmarks (`offline_fs_multi`, `fs_freshness`) not run.

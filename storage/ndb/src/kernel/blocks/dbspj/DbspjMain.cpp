@@ -463,6 +463,30 @@ void Dbspj::execSIGNAL_DROPPED_REP(Signal *signal) {
       abort(signal, requestPtr, DbspjErr::OutOfSectionMemory);
       break;
     }
+    case GSN_CTE_LOOKUP_CONF:  // LQH -> SPJ, with a section
+    {
+      /* A CONF with a section: the rows of a batch of a CTE lookup in the
+       * middle of an aggregation chain (possibly fragmented,
+       * cte_lookup_batch_intermediate_plan.md), or a G2b cached payload.
+       * The reply is retired as execCTE_LOOKUP_CONF retires it, one
+       * count for the probe or the batch, and as its rows are lost the
+       * request is aborted.  The sender in the header is the DBLQH that
+       * sent the CONF. */
+      jam();
+      const CteLookupConf *const truncatedConf =
+          reinterpret_cast<const CteLookupConf *>(&rep->originalData[0]);
+      Ptr<TreeNode> treeNodePtr;
+      ndbrequire(
+          m_treenode_pool.getPtr(treeNodePtr, truncatedConf->senderData));
+      Ptr<Request> requestPtr;
+      ndbrequire(
+          m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
+      cte_lookup_countReplies(requestPtr, treeNodePtr,
+                              refToNode(signal->getSendersBlockRef()), 1);
+      abort(signal, requestPtr, DbspjErr::OutOfSectionMemory);
+      checkBatchComplete(signal, requestPtr);
+      break;
+    }
     default:
       jam();
       /* Don't expect dropped signals for other GSNs */
@@ -5654,6 +5678,51 @@ void Dbspj::execTRANSID_AI(Signal *signal) {
   (this->*(treeNodePtr.p->m_info->m_countSignal))(signal, requestPtr,
                                                   treeNodePtr, 1);
 
+  handleReceivedRow(signal, requestPtr, treeNodePtr, linearPtr,
+                    signal->getSendersBlockRef());
+
+  /**
+   * When TreeNode is completed we might have to reply, or
+   * resume other parts of the request.
+   */
+  if (requestPtr.p->m_completed_tree_nodes.get(treeNodePtr.p->m_node_no)) {
+    jam();
+    // Inject null rows for unmatched parents of aggregate ancestor nodes
+    if (treeNodePtr.p->isLookup()) {
+      Uint32 err = handleAggAncestorComplete(
+          signal, requestPtr, treeNodePtr);
+      if (unlikely(err != 0)) {
+        // This TRANSID_AI may have been the last outstanding signal (R-8)
+        abortAndCheckBatchComplete(signal, requestPtr, err);
+        return;
+      }
+    }
+    handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
+    if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) &&
+        treeNodePtr.p->isScan()) {
+      // The last row of a scan batch arrived after its SCAN_FRAGCONF (E-3)
+      Uint32 err = handleAggScanBatchComplete(signal, requestPtr,
+                                              treeNodePtr);
+      if (unlikely(err != 0)) {
+        abortAndCheckBatchComplete(signal, requestPtr, err);
+        return;
+      }
+    }
+  }
+
+  jam();
+  checkBatchComplete(signal, requestPtr);
+}
+
+/**
+ * The per-row part of execTRANSID_AI (Dbspj.hpp).  The row is in linear
+ * memory, m_buffer1, and its signal(s) are already counted, or, for the
+ * rows of a batch reply (cte_lookup_batch_rows), will be counted once
+ * after the last row.
+ */
+void Dbspj::handleReceivedRow(Signal *signal, Ptr<Request> requestPtr,
+                              Ptr<TreeNode> treeNodePtr,
+                              LinearSectionPtr linearPtr, Uint32 senderRef) {
   /**
    * build easy-access-array for row
    */
@@ -5679,11 +5748,11 @@ void Dbspj::execTRANSID_AI(Signal *signal) {
              row.m_src_correlation,
              treeNodePtr.p->isScan(),
              linearPtr.sz,
-             m_buffer1[0],
-             m_buffer1[1],
-             m_buffer1[2],
-             m_buffer1[3],
-             m_buffer1[4]));
+             linearPtr.p[0],
+             linearPtr.p[1],
+             linearPtr.p[2],
+             linearPtr.p[3],
+             linearPtr.p[4]));
 
   do  // Dummy loop to allow 'break' into error handling
   {
@@ -5741,8 +5810,7 @@ void Dbspj::execTRANSID_AI(Signal *signal) {
 
       if (ERROR_INSERTED(17120) ||
           (ERROR_INSERTED(17121) && treeNodePtr.p->m_parentPtrI != RNIL) ||
-          (ERROR_INSERTED(17122) &&
-           refToNode(signal->getSendersBlockRef()) != getOwnNodeId())) {
+          (ERROR_INSERTED(17122) && refToNode(senderRef) != getOwnNodeId())) {
         jam();
         CLEAR_ERROR_INSERT_VALUE;
         abort(signal, requestPtr, DbspjErr::OutOfRowMemory);
@@ -5790,38 +5858,6 @@ void Dbspj::execTRANSID_AI(Signal *signal) {
     // Submit operations to next-TreeNodes to be executed after 'this'
     startNextNodes(signal, requestPtr, treeNodePtr, row);
   } while (0);
-
-  /**
-   * When TreeNode is completed we might have to reply, or
-   * resume other parts of the request.
-   */
-  if (requestPtr.p->m_completed_tree_nodes.get(treeNodePtr.p->m_node_no)) {
-    jam();
-    // Inject null rows for unmatched parents of aggregate ancestor nodes
-    if (treeNodePtr.p->isLookup()) {
-      Uint32 err = handleAggAncestorComplete(
-          signal, requestPtr, treeNodePtr);
-      if (unlikely(err != 0)) {
-        // This TRANSID_AI may have been the last outstanding signal (R-8)
-        abortAndCheckBatchComplete(signal, requestPtr, err);
-        return;
-      }
-    }
-    handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
-    if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) &&
-        treeNodePtr.p->isScan()) {
-      // The last row of a scan batch arrived after its SCAN_FRAGCONF (E-3)
-      Uint32 err = handleAggScanBatchComplete(signal, requestPtr,
-                                              treeNodePtr);
-      if (unlikely(err != 0)) {
-        abortAndCheckBatchComplete(signal, requestPtr, err);
-        return;
-      }
-    }
-  }
-
-  jam();
-  checkBatchComplete(signal, requestPtr);
 }
 
 /**
@@ -6669,6 +6705,7 @@ Uint32 Dbspj::cte_lookup_build(Build_context &ctx, Ptr<Request> requestPtr,
     treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo = nullptr;
     /* cte_lookup_plan_batching decides batching after the build. */
     treeNodePtr.p->m_cteLookup_data.m_batching = false;
+    treeNodePtr.p->m_cteLookup_data.m_batchRows = false;
     treeNodePtr.p->m_cteLookup_data.m_batchOpen.clear();
     // T_EXPECT_TRANSID_AI is set by parseDA if it adds CORR_FACTOR32
     // to the AttrInfo (depends on INNER_JOIN / linked attributes).
@@ -7955,6 +7992,14 @@ Uint32 Dbspj::cte_lookup_expand_attrinfo(Ptr<Request> requestPtr,
  * LEFT JOIN, the NULL-extended rows of the misses itself, and answers
  * once per batch.
  *
+ * A CTE lookup in the middle of an aggregation chain, whose rows drive
+ * the next tree nodes, batches too (cte_lookup_batch_intermediate_plan.md,
+ * CteLookupData::m_batchRows).  Each key entry carries the probe's
+ * correlation; the owner builds the row a single probe sends in a
+ * TRANSID_AI (or the NULL-extended row of an outer-chain miss) and sends
+ * the rows of the batch in its CONF.  execCTE_LOOKUP_CONF runs each row
+ * through handleReceivedRow, then counts the batch reply once.
+ *
  * Accounting: opening a buffer raises the request's, the node's and
  * m_nodeOutstanding[owner]'s outstanding count by one, and the reply of
  * its batch lowers them (cte_lookup_countReplies).  The node and the
@@ -7964,17 +8009,28 @@ Uint32 Dbspj::cte_lookup_expand_attrinfo(Ptr<Request> requestPtr,
  */
 
 /* The flags of a batch of this node: LEFT for an outer join, and how the
- * AttrInfo goes, as cte_lookup_send sends it on the aggregation path. */
+ * AttrInfo goes, as cte_lookup_send sends it on the aggregation path.  A
+ * node in the middle of an aggregation chain (m_batchRows) asks for its
+ * rows (ROWS_TO_SENDER), OUTER_CHAIN for an outer join as cte_lookup_send
+ * sets CTE_LOOKUP_OUTER_CHAIN_FLAG, and always sends its AttrInfo, which
+ * holds its final read, as cte_lookup_send does for a row-returning
+ * probe. */
 Uint32 Dbspj::cte_lookup_batch_flags(Ptr<TreeNode> treeNodePtr) const {
   const Uint32 bits = treeNodePtr.p->m_bits;
+  const bool batchRows = treeNodePtr.p->m_cteLookup_data.m_batchRows;
   Uint32 flags = 0;
-  if ((bits & TreeNode::T_INNER_JOIN) == 0) {
+  if (batchRows) {
+    flags |= CteLookupBatchReq::ROWS_TO_SENDER_FLAG;
+    if ((bits & TreeNode::T_INNER_JOIN) == 0) {
+      flags |= CteLookupBatchReq::OUTER_CHAIN_FLAG;
+    }
+  } else if ((bits & TreeNode::T_INNER_JOIN) == 0) {
     flags |= CteLookupBatchReq::LEFT_JOIN_FLAG;
   }
   if (treeNodePtr.p->m_send.m_attrInfoPtrI != RNIL) {
     if (bits & TreeNode::T_ATTRINFO_CONSTRUCTED) {
       flags |= CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG;
-    } else if (bits & TreeNode::T_ATTR_INTERPRETED) {
+    } else if (batchRows || (bits & TreeNode::T_ATTR_INTERPRETED)) {
       flags |= CteLookupBatchReq::SHARED_ATTRINFO_FLAG;
     }
   }
@@ -7991,7 +8047,10 @@ Uint32 Dbspj::cte_lookup_batch_flags(Ptr<TreeNode> treeNodePtr) const {
  * step), with a parent row to probe for (a scan
  * ancestor), INNER (also a semi join) or LEFT, not anti, on a CTE
  * without a constant owner (single-row, LIMIT, single-group), with no
- * subset key positions and no rows of its own for DBSPJ.  Whether the
+ * subset key positions and no rows of its own for DBSPJ; or when it is
+ * an aggregation ancestor of the main query with those properties whose
+ * rows go only to DBSPJ (m_batchRows,
+ * cte_lookup_batch_intermediate_plan.md).  Whether the
  * CTE is grouped (not scalar) is only known from the CTE's state, so
  * cte_lookup_send checks that per probe.  Its parent batch completion
  * is reported to it (T_NEED_REPORT_BATCH_COMPLETED), to send its open
@@ -8059,28 +8118,57 @@ void Dbspj::cte_lookup_plan_batching(Ptr<Request> requestPtr) {
     const Uint32 constantOwner = QN_CteSubtreeNode::CTE_SINGLE_ROW |
                                  QN_CteSubtreeNode::CTE_LIMIT |
                                  QN_CteSubtreeNode::CTE_SINGLE_GROUP;
+    /* What both kinds of batching lookup share: a main-query lookup on a
+     * grouped CTE without a constant owner, with a parent row to probe
+     * for (a scan ancestor), INNER or LEFT but not anti, and not under or
+     * after a CTE scan. */
     if (!cteFound ||
-        (bits & TreeNode::T_AGGREGATE_LEAF) == 0 ||
         /* A lookup in a CTE body: per row in this first version */
         treeNodePtr.p->m_cteId != RNIL ||
-        (bits & (TreeNode::T_CTE_SCAN | TreeNode::T_EXPECT_TRANSID_AI)) != 0 ||
+        (bits & TreeNode::T_CTE_SCAN) != 0 ||
         antiJoin ||
         treeNodePtr.p->m_parentPtrI == RNIL ||
         treeNodePtr.p->m_scanAncestorPtrI == RNIL ||
         treeNodePtr.p->m_predecessors.overlaps(unreported) ||
         data.m_numKeyPositions != 0 ||
-        (cteFlags & constantOwner) != 0 ||
-        (leftJoin && data.m_numResultCols > 0 &&
-         data.m_virtTypeInfo == nullptr)) {
+        (cteFlags & constantOwner) != 0) {
       continue;
     }
-    jam();
+    if ((bits & TreeNode::T_AGGREGATE_LEAF) != 0) {
+      /* An aggregation leaf (cte_lookup_batch_plan.md): the owner feeds
+       * the hits and the NULL rows of a LEFT JOIN into the aggregation,
+       * and only the CONF comes back. */
+      if ((bits & TreeNode::T_EXPECT_TRANSID_AI) != 0 ||
+          (leftJoin && data.m_numResultCols > 0 &&
+           data.m_virtTypeInfo == nullptr)) {
+        continue;
+      }
+      jam();
+    } else {
+      /* In the middle of an aggregation chain
+       * (cte_lookup_batch_intermediate_plan.md): an aggregation ancestor
+       * of the main query, whose rows go only to DBSPJ (parseDA's
+       * suppressFlushAI holds: an aggregation request and not a leaf, so
+       * no user projection and no FLUSH_AI), read by its own final read
+       * (T_EXPECT_TRANSID_AI).  The rows come back in the CONF of each
+       * batch, and drive the next tree nodes as a TRANSID_AI does. */
+      if ((requestPtr.p->m_bits & Request::RT_AGGREGATE) == 0 ||
+          (bits & TreeNode::T_AGGREGATE_ANCESTOR) == 0 ||
+          (bits & TreeNode::T_EXPECT_TRANSID_AI) == 0 ||
+          (bits & TreeNode::T_USER_PROJECTION) != 0 ||
+          treeNodePtr.p->m_send.m_attrInfoPtrI == RNIL) {
+        continue;
+      }
+      jam();
+      data.m_batchRows = true;
+    }
     data.m_batching = true;
     treeNodePtr.p->m_bits |= TreeNode::T_NEED_REPORT_BATCH_COMPLETED;
     DEB_CTE(("(%u) cte_lookup_plan_batching: node %u batches (cteId=%u "
-             "%s)",
+             "%s%s)",
              instance(), treeNodePtr.p->m_node_no, data.m_cteId,
-             leftJoin ? "LEFT" : "INNER"));
+             leftJoin ? "LEFT" : "INNER",
+             data.m_batchRows ? ", rows to DBSPJ" : ""));
   }
 }
 
@@ -8123,17 +8211,24 @@ Uint32 Dbspj::cte_lookup_append(Signal *signal, Ptr<Request> requestPtr,
   CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
   const Uint32 batchFlags = cte_lookup_batch_flags(treeNodePtr);
 
-  /* The key entry: [keyLenBytes][key words] */
+  /* The key entry: [keyLenBytes][key words], for a node whose rows come
+   * back (ROWS_TO_SENDER) [correlation][keyLenBytes][key words]: the
+   * correlation cte_lookup_parent_row set for this parent row, which a
+   * single probe sends as CteLookupReq::correlation. */
   SegmentedSectionPtr keyPtr;
   getSection(keyPtr, keyInfoPtrI);
   if (unlikely(keyPtr.sz > MAX_KEY_SIZE_IN_WORDS)) {
     jam();
     return DbspjErr::CteKeyTooLong;
   }
-  Uint32 keyEntry[MAX_KEY_SIZE_IN_WORDS + 1];
-  keyEntry[0] = keyPtr.sz * sizeof(Uint32);
-  copy(&keyEntry[1], keyPtr);
-  const Uint32 keyEntryWords = 1 + keyPtr.sz;
+  const Uint32 corrWords = CteLookupBatchReq::keyEntryCorrWords(batchFlags);
+  Uint32 keyEntry[MAX_KEY_SIZE_IN_WORDS + 2];
+  if (corrWords > 0) {
+    keyEntry[0] = treeNodePtr.p->m_send.m_correlation;
+  }
+  keyEntry[corrWords] = keyPtr.sz * sizeof(Uint32);
+  copy(&keyEntry[corrWords + 1], keyPtr);
+  const Uint32 keyEntryWords = corrWords + 1 + keyPtr.sz;
 
   /* The AttrInfo entry: [lenWords][AttrInfo with the parent columns].
    * Built in m_buffer0: its only use on the probe path, the xfrm
@@ -8450,19 +8545,31 @@ void Dbspj::cte_lookup_parent_batch_complete(Signal *signal,
 /**
  * CTE_LOOKUP_CONF — DBLQH found the group in the CTE hash table.
  * Result row was already sent to API via TRANSID_AI (FLUSH_AI).
- * Just decrement outstanding and check batch complete.
+ * Just decrement outstanding and check batch complete.  The CONF of a
+ * batch of a node with m_batchRows carries the rows of the batch, which
+ * are run first (cte_lookup_batch_rows).
  */
 void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
+  /* The CONF of a batch with rows comes fragmented when the rows are
+   * larger than one message (cte_lookup_batch_intermediate_plan.md). */
+  if (unlikely(!assembleFragments(signal))) {
+    jam();
+    return;
+  }
   jamEntry();
-  const CteLookupConf *conf =
-      reinterpret_cast<const CteLookupConf *>(signal->getDataPtr());
+  /* Copied: the rows of a batch reply are run before anything else is
+   * done here, and they send signals with 'signal'. */
+  const CteLookupConf conf =
+      *reinterpret_cast<const CteLookupConf *>(signal->getDataPtr());
+  const Uint32 senderRef = signal->getSendersBlockRef();
   /* Optional section 0: the G2b dual-shipped API payload
    * ([fRef, fData, payload...]) — present only when the request
-   * carried CTE_LOOKUP_CACHE_FILL_FLAG and capture succeeded. */
+   * carried CTE_LOOKUP_CACHE_FILL_FLAG and capture succeeded; or the
+   * rows of a batch of a node with m_batchRows. */
   SectionHandle handle(this, signal);
 
   Ptr<TreeNode> treeNodePtr;
-  ndbrequire(m_treenode_pool.getPtr(treeNodePtr, conf->senderData));
+  ndbrequire(m_treenode_pool.getPtr(treeNodePtr, conf.senderData));
 
   Ptr<Request> requestPtr;
   ndbrequire(m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
@@ -8471,15 +8578,26 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
    * key of the batch was fed into the aggregation; one outstanding count
    * for the batch, no cache, no row for the API. */
   const bool batchReply =
-      conf->correlation == CteLookupBatchReq::BatchCorrelation;
+      conf.correlation == CteLookupBatchReq::BatchCorrelation;
 
   DEB_CTE(("(%u) execCTE_LOOKUP_CONF: node=%u outstanding=%u/%u batch=%u",
            instance(), treeNodePtr.p->m_node_no,
            treeNodePtr.p->m_cteLookup_data.m_outstanding,
            requestPtr.p->m_outstanding, Uint32(batchReply)));
 
-  cte_lookup_countReplies(requestPtr, treeNodePtr,
-                           refToNode(signal->getSendersBlockRef()), 1);
+  if (batchReply && treeNodePtr.p->m_cteLookup_data.m_batchRows) {
+    /* A batch in the middle of an aggregation chain
+     * (cte_lookup_batch_intermediate_plan.md): its rows first, then the
+     * count of the reply.  Counted first, the reply could complete this
+     * node, and the parent-batch hook of a batching child would send the
+     * child's open buffers before the child had seen these rows.  The
+     * sections are released (the rows are drained without running them
+     * when the request is aborting). */
+    jam();
+    cte_lookup_batch_rows(signal, requestPtr, treeNodePtr, handle, senderRef);
+  }
+
+  cte_lookup_countReplies(requestPtr, treeNodePtr, refToNode(senderRef), 1);
   if (requestPtr.p->m_state & Request::RS_ABORTING) {
     releaseSections(handle);
     checkBatchComplete(signal, requestPtr);
@@ -8498,7 +8616,7 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
       if (cctx.m_cteId == cacheCteId) {
         if (cctx.m_cacheKind == CteContext::CACHE_FILLING &&
             cctx.m_cacheFillTreeNodeI == treeNodePtr.i &&
-            cctx.m_cacheFillCorrelation == conf->correlation) {
+            cctx.m_cacheFillCorrelation == conf.correlation) {
           SegmentedSectionPtr rowPtr;
           if (handle.getSection(rowPtr, CteLookupConf::RowSectionNum) &&
               rowPtr.sz > 2 && rowPtr.sz <= NDB_ARRAY_SIZE(m_buffer0)) {
@@ -8580,6 +8698,116 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
   }
   maybeResumeCongestedNodes(signal, requestPtr, treeNodePtr);
   checkBatchComplete(signal, requestPtr);
+}
+
+/**
+ * The rows of the CONF of a batch of a CTE lookup in the middle of an
+ * aggregation chain (cte_lookup_batch_intermediate_plan.md): section 0
+ * is [numRows] and then [rowWords][row] per row (CteLookupConf).  Each
+ * row is copied to m_buffer1 and run through handleReceivedRow, as
+ * execTRANSID_AI runs the row of a single probe; the caller counts the
+ * reply once, after the last row.  The section comes from another data
+ * node: when its framing or a row is malformed the request is aborted
+ * with InvalidRequest (rows already run are discarded with it).  While
+ * the request is aborting the rows are drained without running them.
+ * The handle's sections are released.
+ */
+void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
+                                  Ptr<TreeNode> treeNodePtr,
+                                  SectionHandle &handle, Uint32 senderRef) {
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
+    jam();
+    releaseSections(handle);
+    return;
+  }
+  SegmentedSectionPtr rowsPtr;
+  if (unlikely(handle.m_cnt != 1 ||
+               !handle.getSection(rowsPtr, CteLookupConf::RowSectionNum))) {
+    jam();
+    releaseSections(handle);
+    abort(signal, requestPtr, DbspjErr::InvalidRequest);
+    return;
+  }
+
+  /* The framing: numRows rows of at least a correlation each, no wider
+   * than m_buffer1, that fill the section. */
+  Uint32 numRows = 0;
+  {
+    SectionReader reader(rowsPtr, getSectionSegmentPool());
+    bool ok = reader.getWord(&numRows) &&
+              numRows <= CteLookupBatchReq::MaxKeys;
+    Uint32 pos = 1;
+    for (Uint32 r = 0; ok && r < numRows; r++) {
+      Uint32 rowWords = 0;
+      if (!reader.getWord(&rowWords) || rowWords < 2 ||
+          rowWords > NDB_ARRAY_SIZE(m_buffer1) ||
+          rowWords > rowsPtr.sz - pos - 1) {
+        ok = false;
+        break;
+      }
+      ok = reader.step(rowWords);
+      pos += 1 + rowWords;
+    }
+    if (unlikely(!ok || pos != rowsPtr.sz)) {
+      jam();
+      DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u malformed rows section "
+               "(words=%u rows=%u)",
+               instance(), treeNodePtr.p->m_node_no, rowsPtr.sz, numRows));
+      releaseSections(handle);
+      abort(signal, requestPtr, DbspjErr::InvalidRequest);
+      return;
+    }
+  }
+  DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u rows=%u words=%u",
+           instance(), treeNodePtr.p->m_node_no, numRows, rowsPtr.sz));
+
+  SectionReader reader(rowsPtr, getSectionSegmentPool());
+  ndbrequire(reader.step(1));  // numRows, checked above
+  for (Uint32 r = 0; r < numRows; r++) {
+    if (unlikely((requestPtr.p->m_state & Request::RS_ABORTING) != 0)) {
+      jam();  // A row before aborted the request: drain the rest
+      break;
+    }
+    Uint32 rowWords = 0;
+    ndbrequire(reader.getWord(&rowWords));
+    ndbrequire(reader.getWords(m_buffer1, rowWords));
+    LinearSectionPtr linearPtr;
+    linearPtr.p = m_buffer1;
+    linearPtr.sz = rowWords;
+    if (unlikely(!cte_lookup_row_well_formed(linearPtr))) {
+      jam();
+      abort(signal, requestPtr, DbspjErr::InvalidRequest);
+      break;
+    }
+    jamDebug();
+    handleReceivedRow(signal, requestPtr, treeNodePtr, linearPtr, senderRef);
+  }
+  releaseSections(handle);
+}
+
+/* A row of a batch reply comes from another data node, where a
+ * TRANSID_AI row comes from a block that read it: its columns must lie
+ * inside it, be no more than the row header of handleReceivedRow holds,
+ * and end with the CORR_FACTOR32 that getCorrelationData requires. */
+bool Dbspj::cte_lookup_row_well_formed(LinearSectionPtr row) {
+  Uint32 cnt = 0;
+  Uint32 offset = 0;
+  Uint32 last = 0;
+  while (offset < row.sz) {
+    if (++cnt > MAX_ATTRIBUTES_IN_TABLE + 1) {
+      return false;
+    }
+    last = offset;
+    const Uint32 dataSize = AttributeHeader::getDataSize(row.p[offset]);
+    if (dataSize >= row.sz - offset) {
+      return false;  // 1 + dataSize words do not fit
+    }
+    offset += 1 + dataSize;
+  }
+  return cnt > 0 &&
+         AttributeHeader::getAttributeId(row.p[last]) ==
+             AttributeHeader::CORR_FACTOR32 &&
+         AttributeHeader::getDataSize(row.p[last]) == 1;
 }
 
 /**

@@ -104,6 +104,29 @@ Dbspj::Dbspj(Block_context &ctx, Uint32 instanceNumber)
 
 }  // Dbspj::Dbspj()
 
+bool Dbspj::getParam(const char *name, Uint32 *count) {
+  if (name != nullptr && count != nullptr) {
+    /* FragmentInfoPool
+     * The CTE_LOOKUP_CONF of a batch of CTE lookups in the middle of an
+     * aggregation chain carries the rows of the batch, and is sent as a
+     * batched fragmented signal when it is larger than one message
+     * (cte_lookup_batch_intermediate_plan.md), as a long TRANSID_AI is.
+     * Each sending LDM or query thread has at most one train of
+     * fragments in assembly here at a time, but the replies of many
+     * owner nodes and threads can be.  A train that finds the pool full
+     * is dropped, and its batch would never be answered: size the pool
+     * for several threads per data node, as DBLQH and DBTC size theirs
+     * for their senders.
+     */
+    if (strcmp(name, "FragmentInfoPool") == 0) {
+      const Uint32 SENDER_THREADS_PER_NODE = 8;
+      *count = ((MAX_NDB_NODES - 1) * SENDER_THREADS_PER_NODE) + 10;
+      return true;
+    }
+  }
+  return false;
+}
+
 Dbspj::~Dbspj() {
   m_page_pool.clear();
 

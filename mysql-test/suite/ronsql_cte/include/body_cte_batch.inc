@@ -41,6 +41,31 @@
 #   cb-11  a real-table lookup between the root scan and the CTE lookup
 #          (lineitem JOIN orders LEFT JOIN cc): the lookup's parent
 #          batch completes on the orders lookup
+#
+# Batched CTE lookups in the middle of an aggregation chain
+# (cte_lookup_batch_intermediate_plan.md): two grouped CTEs joined on
+# the same key are chained by RonSQL (root -> first CTE -> second CTE,
+# the second the aggregation leaf).  The first, the middle lookup, now
+# batches too: its rows come back in the CTE_LOOKUP_CONF of each batch
+# and drive the leaf, a LEFT miss as the NULL-extended row of the
+# outer-chain protocol.  Data facts: `o_shippriority < 2` keeps 600 of
+# 1500 orders (1200 of 3000 lineitem rows hit), `o_shippriority > 0`
+# keeps 1200 (2400 lineitem rows hit), `o_orderkey > 1350` keeps the
+# orders of customers 151..300.
+#   cb-12  the offline_fs_multi shape: customer JOIN order_stats JOIN
+#          recent_stats on the customer key, GROUP BY c_nationkey (the
+#          middle always hits, the leaf misses for half the customers)
+#   cb-13  INNER middle, INNER leaf, both with misses, 3000 parent rows
+#   cb-14  LEFT middle, LEFT leaf, scalar: NULL rows of the middle reach
+#          the leaf, which misses for some of them
+#   cb-15  LEFT middle, INNER leaf keyed on the root: the middle's NULL
+#          rows drive the leaf, which keeps those it matches
+#   cb-16  INNER middle, LEFT leaf
+#   cb-17  a middle CTE grouped by a wide VARCHAR (about 900 bytes, a
+#          local table cbw), the main query grouped by that column, so
+#          every row of the middle carries it: a batch reply is larger
+#          than one message and is sent fragmented (in release builds
+#          too)
 --source include/have_ndb.inc
 --disable_warnings
 call mtr.add_suppression("Schema dist coordinator detected timeout");
@@ -276,6 +301,215 @@ SELECT COUNT(*) AS cnt, COUNT(cc.n) AS matched, SUM(cc.sp) AS ssp
 FROM lineitem AS l
 JOIN orders AS o ON o.o_orderkey = l.l_orderkey
 LEFT JOIN cc ON cc.ck = o.o_custkey|
+
+--echo
+--echo === cb-12: the offline_fs_multi shape, a batched middle CTE lookup ===
+let $QUERY=
+WITH order_stats AS (
+  SELECT o_custkey AS k, COUNT(*) AS cnt, SUM(o_shippriority) AS sp
+  FROM orders GROUP BY o_custkey),
+     recent_stats AS (
+  SELECT o_custkey AS k2, COUNT(*) AS recent_cnt
+  FROM orders WHERE o_orderkey > 1350 GROUP BY o_custkey)
+SELECT c.c_nationkey, COUNT(*) AS cnt, SUM(order_stats.cnt) AS so,
+       SUM(order_stats.sp) AS ssp, SUM(recent_stats.recent_cnt) AS sr
+FROM customer AS c
+JOIN order_stats ON order_stats.k = c.c_custkey
+JOIN recent_stats ON recent_stats.k2 = c.c_custkey
+GROUP BY c.c_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH order_stats AS (
+  SELECT o_custkey AS k, COUNT(*) AS cnt, SUM(o_shippriority) AS sp
+  FROM orders GROUP BY o_custkey),
+     recent_stats AS (
+  SELECT o_custkey AS k2, COUNT(*) AS recent_cnt
+  FROM orders WHERE o_orderkey > 1350 GROUP BY o_custkey)
+SELECT c.c_nationkey, COUNT(*) AS cnt, SUM(order_stats.cnt) AS so,
+       SUM(order_stats.sp) AS ssp, SUM(recent_stats.recent_cnt) AS sr
+FROM customer AS c
+JOIN order_stats ON order_stats.k = c.c_custkey
+JOIN recent_stats ON recent_stats.k2 = c.c_custkey
+GROUP BY c.c_nationkey|
+
+--echo
+--echo === cb-13: INNER middle, INNER leaf, both with misses ===
+let $QUERY=
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn, SUM(oa.sp) AS ssp,
+       SUM(ob.mp) AS smp, SUM(ob.n2) AS sn2
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn, SUM(oa.sp) AS ssp,
+       SUM(ob.mp) AS smp, SUM(ob.n2) AS sn2
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber|
+
+--echo
+--echo === cb-14: LEFT middle, LEFT leaf, scalar ===
+let $QUERY=
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+       COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+       COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey|
+
+--echo
+--echo === cb-15: LEFT middle, INNER leaf keyed on the root ===
+let $QUERY=
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+       SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_suppkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_suppkey, COUNT(*) AS cnt, COUNT(oa.n) AS ma, SUM(oa.sp) AS ssp,
+       SUM(ob.mp) AS smp
+FROM lineitem AS l
+LEFT JOIN oa ON oa.ok = l.l_orderkey
+JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_suppkey|
+
+--echo
+--echo === cb-16: INNER middle, LEFT leaf ===
+let $QUERY=
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn,
+       COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oa AS (
+  SELECT o_orderkey AS ok, COUNT(*) AS n, SUM(o_shippriority) AS sp
+  FROM orders WHERE o_shippriority < 2 GROUP BY o_orderkey),
+     ob AS (
+  SELECT o_orderkey AS ok2, MAX(o_shippriority) AS mp, COUNT(*) AS n2
+  FROM orders WHERE o_shippriority > 0 GROUP BY o_orderkey)
+SELECT l.l_linenumber, COUNT(*) AS cnt, SUM(oa.n) AS sn,
+       COUNT(ob.mp) AS mb, SUM(ob.mp) AS smp
+FROM lineitem AS l
+JOIN oa ON oa.ok = l.l_orderkey
+LEFT JOIN ob ON ob.ok2 = l.l_orderkey
+GROUP BY l.l_linenumber|
+
+# cb-17: a local table with a wide VARCHAR column.  1500 rows; tag is
+# 900 'w' and the 3-digit (id - 1) DIV 150, so 10 tags of 150 rows;
+# v = MOD(id, 7).  wa (id <= 1200) has tags 000..007, wb (id > 300)
+# tags 002..009, so the parent rows of tags 008/009 miss the middle and
+# those of 000/001 the leaf.
+--disable_query_log
+--disable_warnings
+CREATE TABLE cbw (
+  id  INT NOT NULL,
+  tag VARCHAR(1000) NOT NULL,
+  v   INT NOT NULL,
+  PRIMARY KEY USING HASH (id)
+) ENGINE=NDB DEFAULT CHARSET=latin1|
+INSERT INTO cbw
+  SELECT o_orderkey,
+         CONCAT(REPEAT('w', 900), LPAD((o_orderkey - 1) DIV 150, 3, '0')),
+         MOD(o_orderkey, 7)
+  FROM orders|
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === cb-17: a wide VARCHAR GROUP BY key on the middle, fragmented reply ===
+let $QUERY=
+WITH wa AS (
+  SELECT tag AS tg, COUNT(*) AS n, SUM(v) AS sv
+  FROM cbw WHERE id <= 1200 GROUP BY tag),
+     wb AS (
+  SELECT tag AS tg2, MAX(v) AS mv, COUNT(*) AS n2
+  FROM cbw WHERE id > 300 GROUP BY tag)
+SELECT wa.tg, COUNT(*) AS cnt, SUM(wa.n) AS sn, SUM(wa.sv) AS ssv,
+       MAX(wb.mv) AS mmv, SUM(wb.n2) AS sn2
+FROM cbw AS p
+JOIN wa ON wa.tg = p.tag
+JOIN wb ON wb.tg2 = p.tag
+GROUP BY wa.tg;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH wa AS (
+  SELECT tag AS tg, COUNT(*) AS n, SUM(v) AS sv
+  FROM cbw WHERE id <= 1200 GROUP BY tag),
+     wb AS (
+  SELECT tag AS tg2, MAX(v) AS mv, COUNT(*) AS n2
+  FROM cbw WHERE id > 300 GROUP BY tag)
+SELECT wa.tg, COUNT(*) AS cnt, SUM(wa.n) AS sn, SUM(wa.sv) AS ssv,
+       MAX(wb.mv) AS mmv, SUM(wb.n2) AS sn2
+FROM cbw AS p
+JOIN wa ON wa.tg = p.tag
+JOIN wb ON wb.tg2 = p.tag
+GROUP BY wa.tg|
+
+--disable_query_log
+DROP TABLE cbw|
+--enable_query_log
 
 DELIMITER ;|
 

@@ -3634,6 +3634,19 @@ private:
    * aggregation, one CONF / REF per batch. */
   void execCTE_LOOKUP_BATCH_REQ(Signal* signal);
   void cteLookupBatchReqImpl(Signal* signal);
+  /* ROWS_TO_SENDER batches (cte_lookup_batch_intermediate_plan.md): the
+   * AttrInfo of a key reads rows for DBSPJ only (no FLUSH_AI, no
+   * CORR_FACTOR64), and the row of a key, the TRANSID_AI data of a
+   * CTE_LOOKUP_REQ, appended to the reply's rows section. */
+  static bool cteBatchRowsAttrInfoValid(const Uint32 *attrInfo,
+                                        Uint32 attrInfoLen);
+  Uint32 appendCteBatchRow(Signal* signal,
+                           const JoinAggregationState *state,
+                           const JoinAggInterpreter *interp,
+                           const char *groupData, Uint32 keyLen,
+                           Uint32 correlation,
+                           const Uint32 *attrInfo, Uint32 attrInfoLen,
+                           Uint32 &rowsPtrI);
   /* Probe a grouped CTE with a normalized key (checkKey + lookupGroup);
    * *storedKeyLenOut is the stored key length on a hit, *malformed is
    * set for a key that fails checkKey.  Shared by both requests. */

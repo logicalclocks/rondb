@@ -1368,4 +1368,7 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
        (cleared when it fires)
 17543: cte_lookup_append: a batch of CTE lookups (CTE_LOOKUP_BATCH_REQ,
        cte_lookup_batch_plan.md) is sent at 2 keys instead of 64, so that
-       one parent batch needs several batches per owner node (while set)
+       one parent batch needs several batches per owner node (while set);
+       also for a lookup in the middle of an aggregation chain, whose
+       rows come back in each batch's CONF
+       (cte_lookup_batch_intermediate_plan.md)

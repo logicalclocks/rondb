@@ -55,6 +55,12 @@ class Dbspj : public SimulatedBlock {
   Dbspj(Block_context &ctx, Uint32 instanceNumber = 0);
   ~Dbspj() override;
 
+ protected:
+  /* A larger FragmentInfoPool: batch replies with rows
+   * (CTE_LOOKUP_CONF) come fragmented from many LDM and query threads. */
+  bool getParam(const char *name, Uint32 *count) override;
+
+ public:
   struct Request;
   struct TreeNode;
   struct ScanFragHandle;
@@ -697,6 +703,11 @@ class Dbspj : public SimulatedBlock {
      * answered, so the node cannot complete before the flush.  The
      * arrays are valid for the nodes in m_batchOpen only. */
     bool m_batching;
+    /* A batching node in the middle of an aggregation chain
+     * (cte_lookup_batch_intermediate_plan.md): its rows come back in the
+     * CONF of each batch (ROWS_TO_SENDER), and each key entry carries
+     * the probe's correlation.  False for an aggregation leaf. */
+    bool m_batchRows;
     NdbNodeBitmask m_batchOpen;
     Uint32 m_batchKeyPtrI[ABS_MAX_NDB_NODES];   // [keyLenBytes][key]...
     Uint32 m_batchAttrPtrI[ABS_MAX_NDB_NODES];  // [len][AttrInfo]... or RNIL
@@ -1931,6 +1942,17 @@ class Dbspj : public SimulatedBlock {
   void removeMatchedKeys(Ptr<Request>, Ptr<TreeNode>, Ptr<ScanFragHandle>);
 
   /**
+   * The per-row part of execTRANSID_AI, for a row of tree node
+   * treeNodePtr in linear memory (m_buffer1): the scan ancestors' match
+   * bits, the row buffer or the congestion deferral, and the next tree
+   * nodes.  Also run for each row of a batch reply with rows
+   * (cte_lookup_batch_rows).  The caller counts the signal(s) that
+   * carried the row; senderRef is their sender (error insert 17122).
+   */
+  void handleReceivedRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                         LinearSectionPtr linearPtr, Uint32 senderRef);
+
+  /**
    * Row buffering
    */
   Uint32 storeRow(Ptr<TreeNode> treeNodePtr, const RowPtr &row);
@@ -2174,6 +2196,13 @@ class Dbspj : public SimulatedBlock {
   void cte_lookup_release_batch(Ptr<TreeNode>, Uint32 ownerNode);
   void cte_lookup_parent_batch_complete(Signal *, Ptr<Request>,
                                         Ptr<TreeNode>);
+  /* Batched CTE lookups in the middle of an aggregation chain
+   * (cte_lookup_batch_intermediate_plan.md): run the rows of a batch
+   * reply (its CONF's rows section) through handleReceivedRow; a
+   * malformed section aborts the request. */
+  void cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                             SectionHandle &handle, Uint32 senderRef);
+  static bool cte_lookup_row_well_formed(LinearSectionPtr row);
   void execCTE_LOOKUP_CONF(Signal *);
   void execCTE_LOOKUP_REF(Signal *);
   void cte_lookup_cleanup(Ptr<Request>, Ptr<TreeNode>);

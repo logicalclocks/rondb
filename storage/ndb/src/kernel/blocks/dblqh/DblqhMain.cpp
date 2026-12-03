@@ -23621,6 +23621,10 @@ Uint32 Dblqh::feedCteNullRow(Signal *signal,
  * target aggregation (cte_lookup_batch_plan.md, CteLookup.hpp): a hit as
  * CTE_LOOKUP_REQ feeds it (feedCteLinkedRow), a LEFT JOIN miss as its
  * NULL-extended row (feedCteNullRow), an INNER JOIN miss not at all.
+ * With ROWS_TO_SENDER_FLAG (a lookup in the middle of an aggregation
+ * chain, cte_lookup_batch_intermediate_plan.md) each outcome is instead
+ * the row DBSPJ gets today in a TRANSID_AI (appendCteBatchRow), and the
+ * rows go back in the batch's CONF.
  * One CTE_LOOKUP_CONF for the batch, or one CTE_LOOKUP_REF on the first
  * error.  Same thread setup as CTE_LOOKUP_REQ.
  */
@@ -23700,8 +23704,19 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
   const bool perKeyAttrInfo =
       (flags & CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG) != 0;
   const bool hasAttrInfo = sharedAttrInfo || perKeyAttrInfo;
+  /* Rows back to DBSPJ (a lookup in the middle of an aggregation chain):
+   * no target state, an AttrInfo with the final read, and no LEFT_JOIN
+   * flag or NULL-row types, which are for aggregation leaves. */
+  const bool rowsToSender =
+      (flags & CteLookupBatchReq::ROWS_TO_SENDER_FLAG) != 0;
+  const bool outerChain =
+      (flags & CteLookupBatchReq::OUTER_CHAIN_FLAG) != 0;
+  const Uint32 corrWords = CteLookupBatchReq::keyEntryCorrWords(flags);
   if (unlikely((flags & ~CteLookupBatchReq::KNOWN_FLAGS) != 0 ||
                (sharedAttrInfo && perKeyAttrInfo) ||
+               (rowsToSender &&
+                (leftJoin || !hasAttrInfo || req.joinAggStateKey != RNIL)) ||
+               (outerChain && !rowsToSender) ||
                req.numKeys == 0 ||
                req.numKeys > CteLookupBatchReq::MaxKeys ||
                req.numResultCols > MAX_ATTRIBUTES_IN_TABLE)) {
@@ -23761,29 +23776,47 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
 
   /* Walk the entries once before any feed: numKeys key entries that
    * fill the key section, and as many AttrInfo entries filling the
-   * AttrInfo section of a PER_KEY request. */
+   * AttrInfo section of a PER_KEY request.  A key entry of a
+   * ROWS_TO_SENDER request starts with the key's correlation, and each
+   * of its AttrInfos must have a final read for rows to DBSPJ. */
   {
+    if (rowsToSender && sharedAttrInfo &&
+        unlikely(!cteBatchRowsAttrInfoValid(attrInfo, attrLen))) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+      return;
+    }
     Uint32 kp = 0;
     Uint32 ap = 0;
     for (Uint32 k = 0; k < req.numKeys; k++) {
-      if (unlikely(kp >= keysLen)) {
+      if (unlikely(kp + corrWords >= keysLen)) {
         jam();
         sendCteLookupRef(signal, req.senderRef, req.senderData,
                          ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
         return;
       }
-      const Uint32 keyLenBytes = keys[kp];
+      const Uint32 keyLenBytes = keys[kp + corrWords];
       if (unlikely(keyLenBytes == 0 ||
                    keyLenBytes > MAX_KEY_SIZE_IN_WORDS * sizeof(Uint32) ||
-                   ((keyLenBytes + 3) >> 2) > keysLen - kp - 1)) {
+                   ((keyLenBytes + 3) >> 2) >
+                       keysLen - kp - corrWords - 1)) {
         jam();
         sendCteLookupRef(signal, req.senderRef, req.senderData,
                          ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
         return;
       }
-      kp += 1 + ((keyLenBytes + 3) >> 2);
+      kp += corrWords + 1 + ((keyLenBytes + 3) >> 2);
       if (perKeyAttrInfo) {
         if (unlikely(ap >= attrLen || attrInfo[ap] > attrLen - ap - 1)) {
+          jam();
+          sendCteLookupRef(signal, req.senderRef, req.senderData,
+                           ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+          return;
+        }
+        if (rowsToSender &&
+            unlikely(!cteBatchRowsAttrInfoValid(&attrInfo[ap + 1],
+                                                attrInfo[ap]))) {
           jam();
           sendCteLookupRef(signal, req.senderRef, req.senderData,
                            ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
@@ -23812,42 +23845,64 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
     return;
   }
 
-  /* The target, as cteLookupAggFeed resolves it for every probe. */
-  JoinAggregationState *targetState =
-      (req.joinAggStateKey != RNIL)
-          ? getJoinAggState(
-                JoinAggregationState::decodeBaseKey(req.joinAggStateKey))
-          : nullptr;
-  if (unlikely(targetState == nullptr)) {
-    jam();
-    sendCteLookupRef(signal, req.senderRef, req.senderData,
-                     ZCTE_LOOKUP_STATE_NOT_READY, batchCorr);
-    return;
-  }
-  if (unlikely(targetState == state)) {
-    jam();
-    sendCteLookupRef(signal, req.senderRef, req.senderData,
-                     ZCTE_AGG_FEED_SELF_REFERENCE, batchCorr);
-    return;
-  }
-  JoinAggInterpreter *targetInterp = getJoinAggInterpreter(targetState);
+  /* The target, as cteLookupAggFeed resolves it for every probe.  Rows
+   * to the sender feed no aggregation here. */
+  JoinAggregationState *targetState = nullptr;
+  JoinAggInterpreter *targetInterp = nullptr;
   const LeafProgram *leaf = nullptr;
-  if (targetState->m_num_leaves > 1) {
-    jam();
-    const Uint32 targetLeafIndex =
-        JoinAggregationState::decodeLeafIndex(req.joinAggStateKey);
-    if (unlikely(targetLeafIndex >= targetState->m_num_leaves)) {
+  if (!rowsToSender) {
+    targetState =
+        (req.joinAggStateKey != RNIL)
+            ? getJoinAggState(
+                  JoinAggregationState::decodeBaseKey(req.joinAggStateKey))
+            : nullptr;
+    if (unlikely(targetState == nullptr)) {
       jam();
       sendCteLookupRef(signal, req.senderRef, req.senderData,
-                       ZJOIN_AGG_OP_COUNT_MISMATCH, batchCorr);
+                       ZCTE_LOOKUP_STATE_NOT_READY, batchCorr);
       return;
     }
-    leaf = &targetState->m_leaf_programs[targetLeafIndex];
+    if (unlikely(targetState == state)) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       ZCTE_AGG_FEED_SELF_REFERENCE, batchCorr);
+      return;
+    }
+    targetInterp = getJoinAggInterpreter(targetState);
+    if (targetState->m_num_leaves > 1) {
+      jam();
+      const Uint32 targetLeafIndex =
+          JoinAggregationState::decodeLeafIndex(req.joinAggStateKey);
+      if (unlikely(targetLeafIndex >= targetState->m_num_leaves)) {
+        jam();
+        sendCteLookupRef(signal, req.senderRef, req.senderData,
+                         ZJOIN_AGG_OP_COUNT_MISMATCH, batchCorr);
+        return;
+      }
+      leaf = &targetState->m_leaf_programs[targetLeafIndex];
+    }
   }
 
+  /* The rows section of a ROWS_TO_SENDER reply: [numRows], written at
+   * the end, then [rowWords][row] per row (CteLookupConf). */
+  Uint32 rowsPtrI = RNIL;
+  Uint32 numRows = 0;
+  if (rowsToSender) {
+    const Uint32 placeholder = 0;
+    if (unlikely(!appendToSection(rowsPtrI, &placeholder, 1))) {
+      jam();
+      sendCteLookupRef(signal, req.senderRef, req.senderData,
+                       DbspjErr::OutOfSectionMemory, batchCorr);
+      return;
+    }
+  }
+
+  Uint32 err = 0;
   Uint32 kp = 0;
   Uint32 ap = 0;
   for (Uint32 k = 0; k < req.numKeys; k++) {
+    const Uint32 keyCorrelation = (corrWords > 0) ? keys[kp] : 0;
+    kp += corrWords;
     const Uint32 keyLenBytes = keys[kp];
     const Uint32 keyWords = (keyLenBytes + 3) >> 2;
     Uint32 keyBuf[MAX_KEY_SIZE_IN_WORDS + 1];
@@ -23876,9 +23931,8 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
                                            &storedKeyLen, &malformed);
     if (unlikely(malformed)) {
       jam();
-      sendCteLookupRef(signal, req.senderRef, req.senderData,
-                       ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
-      return;
+      err = ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+      break;
     }
     if (groupData != nullptr) {
       /* Filter gate: a reject is a miss, as for CTE_LOOKUP_REQ. */
@@ -23887,9 +23941,8 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
                        keyAttrInfoLen);
       if (unlikely(fr == CTE_FILTER_ERROR)) {
         jam();
-        sendCteLookupRef(signal, req.senderRef, req.senderData,
-                         ZCTE_LOOKUP_FILTER_ERROR, batchCorr);
-        return;
+        err = ZCTE_LOOKUP_FILTER_ERROR;
+        break;
       }
       if (fr == CTE_FILTER_REJECT) {
         jam();
@@ -23897,8 +23950,19 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
       }
     }
 
-    Uint32 err = 0;
-    if (groupData != nullptr) {
+    if (rowsToSender) {
+      /* A hit, or the NULL-extended row of an OUTER_CHAIN miss; an
+       * INNER JOIN miss gives no row, as the REF of a single probe. */
+      if (groupData != nullptr || outerChain) {
+        jamDebug();
+        err = appendCteBatchRow(signal, state, interp, groupData,
+                                storedKeyLen, keyCorrelation, keyAttrInfo,
+                                keyAttrInfoLen, rowsPtrI);
+        if (likely(err == 0)) {
+          numRows++;
+        }
+      }
+    } else if (groupData != nullptr) {
       jamDebug();
       err = feedCteLinkedRow(signal, interp, groupData, storedKeyLen,
                              keyAttrInfo, keyAttrInfoLen, targetState,
@@ -23911,18 +23975,129 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
     /* An INNER JOIN miss feeds nothing. */
     if (unlikely(err != 0)) {
       jam();
-      sendCteLookupRef(signal, req.senderRef, req.senderData, err,
-                       batchCorr);
-      return;
+      break;
     }
+  }
+
+  if (unlikely(err != 0)) {
+    jam();
+    if (rowsPtrI != RNIL) {
+      releaseSection(rowsPtrI);
+    }
+    sendCteLookupRef(signal, req.senderRef, req.senderData, err, batchCorr);
+    return;
   }
 
   CteLookupConf *conf = (CteLookupConf *)signal->getDataPtrSend();
   conf->senderRef = reference();
   conf->senderData = req.senderData;
   conf->correlation = batchCorr;
+  if (rowsToSender) {
+    jam();
+    /* The rows go back in the CONF, fragmented when the section is
+     * larger than one message, as a long TRANSID_AI to DBSPJ is
+     * (sendTransIdAIRow); DBSPJ assembles the fragments. */
+    ndbrequire(writeToSection(rowsPtrI, 0, &numRows, 1));  // Placeholder
+    SectionHandle rowsHandle(this);
+    getSection(rowsHandle.m_ptr[CteLookupConf::RowSectionNum], rowsPtrI);
+    rowsHandle.m_cnt = 1;
+    DEB_CTE(("(%u) CTE_LOOKUP_BATCH_REQ rows: keys=%u rows=%u words=%u "
+             "-> 0x%x",
+             instance(), req.numKeys, numRows,
+             rowsHandle.m_ptr[CteLookupConf::RowSectionNum].sz,
+             req.senderRef));
+    sendBatchedFragmentedSignal(req.senderRef, GSN_CTE_LOOKUP_CONF, signal,
+                                CteLookupConf::SignalLength, JBB,
+                                &rowsHandle, false);
+    return;
+  }
   sendSignal(req.senderRef, GSN_CTE_LOOKUP_CONF,
              signal, CteLookupConf::SignalLength, JBB);
+}
+
+/* The AttrInfo of a key of a ROWS_TO_SENDER batch: interpreted, with a
+ * final read for rows to DBSPJ.  A FLUSH_AI or a CORR_FACTOR64 belongs to
+ * rows for the API, which a batch does not send (DBSPJ suppresses the
+ * user projection of a tree node whose rows it reads, parseDA's
+ * suppressFlushAI). */
+bool Dblqh::cteBatchRowsAttrInfoValid(const Uint32 *attrInfo,
+                                      Uint32 attrInfoLen) {
+  CteAttrInfoRegions regions;
+  if (unlikely(!parseCteAttrInfo(attrInfo, attrInfoLen, regions))) {
+    return false;
+  }
+  const Uint32 *finalR = &attrInfo[regions.finalReadStart];
+  for (Uint32 i = 0; i < regions.finalReadLen; i++) {
+    const Uint32 attrId = AttributeHeader::getAttributeId(finalR[i]);
+    if (unlikely(attrId == AttributeHeader::FLUSH_AI ||
+                 attrId == AttributeHeader::CORR_FACTOR64)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * appendCteBatchRow — the row of one key of a ROWS_TO_SENDER batch
+ * (cte_lookup_batch_intermediate_plan.md): the final read of the key's
+ * AttrInfo for the group, or with groupData == nullptr the NULL-extended
+ * row of an OUTER_CHAIN miss, with the key's correlation.  This is the
+ * row cteLookupEmitResult sends to DBSPJ in a TRANSID_AI for a
+ * CTE_LOOKUP_REQ: the final read has no FLUSH_AI
+ * (cteBatchRowsAttrInfoValid), so emitCteGroupOutput's residual output
+ * is the whole row.  It is built in cevictBuffer and appended to the
+ * rows section as [rowWords][row] before the next key's filter uses
+ * cevictBuffer again.  Returns 0, or the error code for the REF.
+ */
+Uint32 Dblqh::appendCteBatchRow(Signal *signal,
+                                const JoinAggregationState *state,
+                                const JoinAggInterpreter *interp,
+                                const char *groupData, Uint32 keyLen,
+                                Uint32 correlation,
+                                const Uint32 *attrInfo, Uint32 attrInfoLen,
+                                Uint32 &rowsPtrI) {
+  CteAttrInfoRegions regions;
+  if (unlikely(attrInfo == nullptr ||
+               !parseCteAttrInfo(attrInfo, attrInfoLen, regions))) {
+    jam();
+    return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+  }
+  CteOutputParams params;
+  params.transId[0] = state->m_transid[0];
+  params.transId[1] = state->m_transid[1];
+  params.flushRef = 0;
+  params.flushData = 0;
+  params.residualRef = 0;
+  params.residualData = 0;
+  params.correlation = correlation;
+  /* No CORR_FACTOR64 in the final read (cteBatchRowsAttrInfoValid). */
+  params.corrRootRcvr = 0;
+  params.useFlushAiFromFinalR = true;
+  const AggResItem *accumulators =
+      (groupData != nullptr)
+          ? reinterpret_cast<const AggResItem *>(groupData + keyLen)
+          : nullptr;
+  Uint32 *const outBuf = cevictBuffer;
+  const Int32 outPos = emitCteGroupOutput(
+      signal, params, interp, groupData, groupData != nullptr ? keyLen : 0,
+      &attrInfo[regions.finalReadStart], regions.finalReadLen,
+      interp->n_gb_cols(), interp->n_visible_results(), accumulators, outBuf);
+  if (unlikely(outPos < 0)) {
+    jam();
+    return ZCTE_LOOKUP_OUTPUT_OVERFLOW;
+  }
+  if (unlikely(outPos == 0)) {
+    /* DBSPJ reads at least the correlation of every row it gets. */
+    jam();
+    return ZCTE_LOOKUP_ATTRINFO_MALFORMED;
+  }
+  const Uint32 rowWords = Uint32(outPos);
+  if (unlikely(!appendToSection(rowsPtrI, &rowWords, 1) ||
+               !appendToSection(rowsPtrI, outBuf, rowWords))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  return 0;
 }
 
 static const Uint32 CTE_SCAN_AGG_FEED_BATCH = 256;
