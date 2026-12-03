@@ -139,9 +139,8 @@ func tpchFeatureText(key string) string {
 //
 // TPC-H clause 1.5.7 allows an index on one primary key, one foreign key
 // (clauses 1.4.2.2 and 1.4.2.3) or one date column, and no index that
-// combines two of them.  Outside says why an index is not one of these; a
-// run that is to follow the specification leaves such an index out, so it
-// is never a required one.
+// combines two of them.  Every index of tpchExtraIndexes is one of these;
+// tpchIndexesOutsideRules has what is not, and Outside says why not.
 type tpchIndex struct {
 	Name     string
 	Table    string
@@ -168,11 +167,20 @@ var tpchExtraIndexes = []tpchIndex{
 		Why: "joining partsupp from supplier (Q11 rewritten)"},
 	{Name: "idx_nation_regionkey", Table: "nation", Columns: "n_regionkey", Required: true,
 		Why: "joining nation from region (Q5 rewritten, Q8)"},
+	{Name: "idx_lineitem_receiptdate", Table: "lineitem", Columns: "l_receiptdate",
+		Why: "the receipt-date range of Q12 as an index range instead of a scan of lineitem"},
+}
+
+// tpchIndexesOutsideRules are indexes that help a query and that TPC-H
+// clause 1.5.7 does not allow.  .bench_tpch indexes creates them only when
+// asked to (tpchOutsideFlag), to show what they give; no form lists one.
+// RonSQL and the MySQL server use an index that is there, so a database
+// that has one runs other plans than a run by the rules, and a run says so
+// (tpchWarnIndexesOutsideRules).
+var tpchIndexesOutsideRules = []tpchIndex{
 	{Name: "idx_orders_custkey_orderdate", Table: "orders", Columns: "o_custkey, o_orderdate",
 		Why:     "the order-date range as an index bound when orders is joined from customer (Q3, Q5, Q8, Q10)",
 		Outside: "a foreign key and a date column in one index, which TPC-H clause 1.5.7 does not allow"},
-	{Name: "idx_lineitem_receiptdate", Table: "lineitem", Columns: "l_receiptdate",
-		Why: "the receipt-date range of Q12 as an index range instead of a scan of lineitem"},
 }
 
 var tpchQueries = []tpchQuery{
@@ -287,9 +295,8 @@ ORDER BY cand.cacctbal DESC, cand.cnname, cand.csname, cand.cpk
 LIMIT 100;`,
 	},
 	{
-		Num:     3,
-		Title:   "Shipping priority",
-		Indexes: []string{"idx_orders_custkey_orderdate"},
+		Num:   3,
+		Title: "Shipping priority",
 		Note: "The official text runs as written: its FROM order is already the best chain, and RonSQL joins the " +
 			"comma tables in that order through their WHERE equalities: customer, orders through " +
 			"idx_orders_custkey, lineitem through its primary key prefix. All groups (one per order) reach RDRS " +
@@ -356,7 +363,7 @@ ORDER BY late.pri;`,
 	{
 		Num:     5,
 		Title:   "Local supplier volume",
-		Indexes: []string{"idx_nation_regionkey", "idx_orders_custkey_orderdate"},
+		Indexes: []string{"idx_nation_regionkey"},
 		Note: "c_nationkey = s_nationkey closes a cycle, so it stays in WHERE as a comparison of two tables, which " +
 			"RonSQL evaluates at the last table: it saves no join. The original form, the official text joined in " +
 			"its FROM order, therefore reads every customer's orders; the rewritten form starts at the region and " +
@@ -481,7 +488,7 @@ ORDER BY n1.n_name, n2.n_name;`,
 		},
 		Missing:   []string{"derived-table", "groupby-expr", "select-arith"},
 		Dialect:   []string{"alias-as"},
-		Indexes:   []string{"idx_nation_regionkey", "idx_orders_custkey_orderdate"},
+		Indexes:   []string{"idx_nation_regionkey"},
 		Deviation: "one row with four sums (BRAZIL and total, per year); the client divides to get mkt_share",
 		Note: "The eight tables form a star around lineitem, and the aggregation reads both sides of it (the order " +
 			"date and the supplier's nation). The chain goes from the region down to lineitem and on through part " +
@@ -595,7 +602,6 @@ ORDER BY n.n_name;`,
 		Num:     10,
 		Title:   "Returned item reporting",
 		Dialect: []string{"comma-join"},
-		Indexes: []string{"idx_orders_custkey_orderdate"},
 		Note: "Only one order puts the four tables on one chain: nation first. In the official order nation is " +
 			"joined from customer and becomes a branch beside orders and lineitem, and the aggregation is refused. " +
 			"Seven GROUP BY columns of customer and nation travel to every lineitem read.",

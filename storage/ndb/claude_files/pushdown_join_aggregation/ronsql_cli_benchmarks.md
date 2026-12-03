@@ -698,6 +698,42 @@ Tried the same day and not taken:
 - **An index on `p_size`:** not an index TPC-H allows (clause 1.5.7), so
   not created.
 
+### Q3: two thirds are the join to lineitem
+
+Q3 runs as the official text and has no rewritten form. Measured by the
+maintainer on 2026-12-03 at scale factor 0.2 on an idle machine
+(`.bench_ronsql @<file> 1 100` and `.bench_tpch original q3 1 100 ronsql`,
+average latency), with `orders(o_custkey, o_orderdate)` still in place:
+
+| Statement | Latency |
+|-----------|---------|
+| `customer` with the segment filter, counted | 2.26 ms |
+| `customer` and `orders`, counted | 13.93 ms |
+| the three tables, counted | 49.74 ms |
+| Q3 | 52.60 ms |
+
+After that index was dropped ("Indexes" below) Q3 took 55.5 ms: orders is
+then read through `idx_orders_custkey`, every order of a customer, with
+the date filtered on the rows.
+
+- **The join to lineitem:** 35.8 ms, about 30,000 orders that each probe
+  one partition of lineitem by the primary key prefix.
+- **The join to orders:** 11.7 ms with the index, about 3 ms more without.
+- **Grouping:** 2,295 groups reach RonSQL, 2.9 ms with the sort.
+- **DBSPJ per request:** 4 table scans of `customer` and 139 range scans
+  for the two joins, no key reads.
+
+No other form does better. Starting from orders by date reads about 49 %
+of orders with a customer lookup each, starting from lineitem by ship date
+about 54 % of lineitem; an index hint is taken on the first table only,
+and `customer` has no index on the segment. What is left is the cost of a
+range probe and how DBSPJ's rounds overlap (see "Partitioning of lineitem
+and partsupp" below).
+
+The same statements under load from other tests took 2.5 times as long
+(129 ms for Q3) and showed 30,000 key reads per request in the DBSPJ
+counters: the counters are those of the whole cluster.
+
 ### Q4: the CTE starts from the orders of the quarter
 
 Q4's rewritten form changed on 2026-12-02 (`64aeeab151d`). The first one
@@ -959,30 +995,45 @@ fix, that all tests passed.
 `.bench_tpch indexes` creates what the RonSQL forms use beyond the
 `.load_tpch` DDL. RonSQL joins a table only through its primary key, a
 unique key or an ordered-index prefix, so the first three are needed
-("No suitable index for join columns" without them); the last two only
-turn a filter into an index bound.
+("No suitable index for join columns" without them); the last one only
+turns a filter into an index bound.
 
-`orders(o_custkey, o_orderdate)` is outside the TPC-H rules and stays as an
-optional index (decided 2026-11-30). Clause 1.5.7 of the specification
-(revision 3.0.1) lets an index reference "one and only one" of: a primary
-key of clause 1.4.2.2, a foreign key of clause 1.4.2.3, a column of a date
-type; this one has a foreign key and a date column. That is a reading of
-the text, an auditor decides for a published result. The other four, and
-the indexes of the `.load_tpch` DDL, are each one listed key
-(`(l_partkey, l_suppkey)` is the compound foreign key to partsupp) or one
-date column. `.bench_tpch indexes` creates all five and says which one is
-outside the rules (`Outside` in `tpchExtraIndexes`); a run by the rules
-drops `idx_orders_custkey_orderdate` afterwards, and Q3, Q5, Q8 and Q10
-then filter the order date on the rows `idx_orders_custkey` returns. An
-index `lineitem(l_orderkey, l_shipdate)` was tried for Q3 (69 ms to 66 ms)
-and is outside the rules the same way; it was not added.
+`orders(o_custkey, o_orderdate)` is outside the TPC-H rules and is created
+only by `.bench_tpch indexes --outside`, to show what such an index gives
+(decided 2026-12-03; from 2026-11-30 `.bench_tpch indexes` created it as
+an optional index). Clause 1.5.7 of the specification (revision 3.0.1) lets an index
+reference "one and only one" of: a primary key of clause 1.4.2.2, a
+foreign key of clause 1.4.2.3, a column of a date type; this one has a
+foreign key and a date column. That is a reading of the text, an auditor
+decides for a published result. The four indexes below, and the indexes
+of the `.load_tpch` DDL, are each one listed key (`(l_partkey, l_suppkey)`
+is the compound foreign key to partsupp) or one date column. An index
+`lineitem(l_orderkey, l_shipdate)` was tried for Q3 (69 ms to 66 ms) and
+is outside the rules the same way; it was not added.
+
+Q3, Q5, Q8 and Q10 join orders from customer. By the rules they go through
+`idx_orders_custkey`, read every order of each customer and filter the
+order date on the rows; with the index above the date was an index bound
+and only the orders inside the range were read. The share of a customer's
+orders inside the range is 49 % for Q3, 30 % for Q8, 15 % for Q5 and 4 %
+for Q10, so Q10 loses the most.
+
+- **A database that has the index** (one that ran `.bench_tpch indexes`
+  before 2026-12-03, or `.bench_tpch indexes --outside`) runs the four
+  queries through it. A run warns about it and prints the DROP statement
+  (`tpchWarnIndexesOutsideRules`, list `tpchIndexesOutsideRules`); it
+  drops nothing itself.
+- **Timings in this document:** on 2026-12-03 Q3 took 52.6 ms with the
+  index (its EXPLAIN showed the index and the date as a bound), close to
+  the 51.9 ms of 2026-11-30 above, and 55.5 ms after the index was
+  dropped ("Q3" above). It is not recorded which earlier timings of the
+  four queries had it.
 
 | Index | For |
 |-------|-----|
 | `lineitem(l_partkey, l_suppkey)` | lineitem from part (Q9, Q17, Q19, Q20) |
 | `partsupp(ps_suppkey)` | partsupp from supplier (Q11 rewritten) |
 | `nation(n_regionkey)` | nation from region (Q5 rewritten, Q8) |
-| `orders(o_custkey, o_orderdate)` | the order-date range as a bound when orders is joined from customer (Q3, Q5, Q8, Q10) |
 | `lineitem(l_receiptdate)` | Q12's receipt-date range instead of a scan of lineitem |
 
 The official Q17 needs `lineitem(l_partkey, ...)` on the MySQL server too,

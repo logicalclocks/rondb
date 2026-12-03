@@ -358,6 +358,7 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 .bench_tpch missing              RonSQL features the official queries need
 .bench_tpch show <qN>            Print the official, original and rewritten SQL of a query
 .bench_tpch indexes              Create the secondary indexes the RonSQL forms use
+.bench_tpch indexes --outside    ... and the indexes that help a query but that the TPC-H rules do not allow
 .bench_tpch verify [qN ...]      Run each form once on both engines and compare the results
 .bench_tpch original [qN ...] [T] [N]   Phase 1: the queries RonSQL runs in their original form
 .bench_tpch rewritten [qN ...] [T] [N]  Phase 2: the rewritten queries

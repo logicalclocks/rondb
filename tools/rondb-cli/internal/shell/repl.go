@@ -4335,7 +4335,8 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
     .bench_tpch missing                  RonSQL features the official queries need, with the queries per feature
     .bench_tpch show <qN> [form]         Print the SQL of a query (form: official | original | rewritten)
     .bench_tpch explain <qN> [form] [engine]  EXPLAIN through RonSQL (default) or mysql
-    .bench_tpch indexes                  Create the secondary indexes the RonSQL forms join through
+    .bench_tpch indexes [--outside]      Create the secondary indexes the RonSQL forms join through
+                                         (--outside: also those the TPC-H rules do not allow)
     .bench_tpch check [qN ...]           Parse and plan the RonSQL forms (EXPLAIN; nothing executes)
     .bench_tpch verify [qN ...] [form]   Run once on both engines and compare the results
     .bench_tpch original [qN ...] [T] [N] [engine]   Phase 1: the queries RonSQL runs in their original form

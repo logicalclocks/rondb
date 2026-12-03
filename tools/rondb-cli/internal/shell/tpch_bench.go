@@ -377,7 +377,7 @@ func tpchBenchCompletions() []readline.PrefixCompleterInterface {
 		readline.PcItem("missing"),
 		readline.PcItem("show", queries...),
 		readline.PcItem("explain", queries...),
-		readline.PcItem("indexes"),
+		readline.PcItem("indexes", readline.PcItem(tpchOutsideFlag)),
 		readline.PcItem("check", run...),
 		readline.PcItem("verify", run...),
 		readline.PcItem("original", run...),
@@ -398,7 +398,7 @@ func tpchUsage() string {
   .bench_tpch missing                       RonSQL features the official queries need, by query
   .bench_tpch show <qN> [form]              Print the SQL of a query (official | original | rewritten)
   .bench_tpch explain <qN> [form] [engine]  EXPLAIN through RonSQL (default) or mysql
-  .bench_tpch indexes                       Create the secondary indexes the RonSQL forms join through
+  .bench_tpch indexes [--outside]           Create the secondary indexes the RonSQL forms join through
   .bench_tpch check [qN ...]                Parse and plan the RonSQL forms (EXPLAIN, nothing executes)
   .bench_tpch verify [qN ...] [original|rewritten]  Run once on both engines and compare the results
   .bench_tpch original [qN ...] [T] [N] [engine]   Phase 1: the queries RonSQL runs as they are
@@ -413,6 +413,9 @@ func tpchUsage() string {
                                             primary key (pk); default every layout, 1 x 100.
                                             Queries: scan_agg, scan_rows, join_agg, join_rows
   qN: the queries to run (q4, q4 q18 or q4,q18).  Every query when none is named.
+  --outside: with indexes, also create the indexes that help a query and that the TPC-H rules do
+              not allow (the order date as an index bound for Q3, Q5, Q8 and Q10).  A run warns
+              while one is there: its timings are not those of a run by the rules.
   --show: with check, verify or a run, print the SQL of each statement.
   --straight: with verify, a run or explain ... mysql, the MySQL server joins in the order
               of the statement (SELECT STRAIGHT_JOIN in every SELECT), as RonSQL does.
@@ -445,7 +448,14 @@ func (s *Shell) runBenchTPCH(args []string) error {
 	case "explain":
 		return s.explainTPCH(rest)
 	case "indexes":
-		return s.tpchCreateIndexes()
+		outside := false
+		for _, arg := range rest {
+			if !strings.EqualFold(arg, tpchOutsideFlag) {
+				return fmt.Errorf("%s", tpchIndexesUsage)
+			}
+			outside = true
+		}
+		return s.tpchCreateIndexes(outside)
 	case "check":
 		return s.tpchCheck(rest)
 	case "verify":
@@ -863,6 +873,30 @@ func (s *Shell) tpchWarnMissingIndexes() {
 	fmt.Println()
 }
 
+// tpchWarnIndexesOutsideRules tells, before a run, that the database has an
+// index TPC-H does not allow (tpchIndexesOutsideRules): the engines use it,
+// so the timings are not those of a run by the rules.  It never fails the
+// run and drops nothing.
+func (s *Shell) tpchWarnIndexesOutsideRules() {
+	if s.mysqlClient == nil {
+		return
+	}
+	existing, err := s.tpchIndexColumns()
+	if err != nil {
+		return
+	}
+	for _, idx := range tpchIndexesOutsideRules {
+		if !tpchIndexPresent(existing, idx) {
+			continue
+		}
+		fmt.Println(ui.Warning(fmt.Sprintf(
+			"An index outside the TPC-H rules is there: %s (%s), %s. RonSQL and the MySQL server use it (%s), so "+
+				"the timings are not those of a run by the rules. Drop it with: DROP INDEX %s ON %s.%s",
+			idx.Table, idx.Columns, idx.Outside, idx.Why, idx.Name, tpchDatabase, idx.Table)))
+		fmt.Println()
+	}
+}
+
 // tpchWarnNulFilledChars tells when the loaded data has CHAR values filled
 // with NUL bytes: what .load_tpch stored before it filled them with spaces
 // itself (tpchPadChars).  The MySQL server and RonSQL return such a value
@@ -1026,15 +1060,27 @@ func (s *Shell) tpchLayoutNote() string {
 
 // tpchPreflight warns, before a run, about what will make it fail or
 // change its timings: data that needs a reload, indexes that are missing,
-// tables with an older partitioning.  It never fails the run.
+// an index TPC-H does not allow, tables with an older partitioning.  It
+// never fails the run.
 func (s *Shell) tpchPreflight() {
 	s.tpchWarnNulFilledChars()
 	s.tpchWarnMissingIndexes()
+	s.tpchWarnIndexesOutsideRules()
 	s.tpchNotePartitioning()
 }
 
-// tpchCreateIndexes creates the extra indexes that are missing.
-func (s *Shell) tpchCreateIndexes() error {
+// tpchOutsideFlag is the argument of .bench_tpch indexes that also creates
+// the indexes TPC-H does not allow (tpchIndexesOutsideRules).
+const tpchOutsideFlag = "--outside"
+
+// tpchIndexesUsage is the form of .bench_tpch indexes.
+const tpchIndexesUsage = "usage: .bench_tpch indexes [" + tpchOutsideFlag + "]"
+
+// tpchCreateIndexes creates the extra indexes that are missing: those the
+// TPC-H rules allow, and with outside also those they do not allow
+// (tpchIndexesOutsideRules), for a run that shows what such an index gives.
+// Without outside it says which of those the database has.
+func (s *Shell) tpchCreateIndexes(outside bool) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Cannot create indexes.")
 	}
@@ -1042,27 +1088,43 @@ func (s *Shell) tpchCreateIndexes() error {
 	if err != nil {
 		return fmt.Errorf("cannot read the indexes of the %s database (run .load_tpch first?): %w", tpchDatabase, err)
 	}
+	wanted := len(tpchExtraIndexes)
+	if outside {
+		existing, err := s.tpchIndexColumns()
+		if err != nil {
+			return fmt.Errorf("cannot read the indexes of the %s database: %w", tpchDatabase, err)
+		}
+		for _, idx := range tpchIndexesOutsideRules {
+			wanted++
+			if !tpchIndexPresent(existing, idx) {
+				missing = append(missing, idx)
+			}
+		}
+	}
 	fmt.Println()
 	if len(missing) == 0 {
-		fmt.Println(ui.Success(fmt.Sprintf("All %d indexes of .bench_tpch are in place", len(tpchExtraIndexes))))
+		fmt.Println(ui.Success(fmt.Sprintf("All %d indexes of .bench_tpch are in place", wanted)))
 		fmt.Println()
-		return nil
-	}
-	for _, idx := range missing {
-		ddl := fmt.Sprintf("CREATE INDEX %s ON %s.%s (%s)", idx.Name, tpchDatabase, idx.Table, idx.Columns)
-		fmt.Printf("%s\n   for %s\n", ddl, idx.Why)
-		if idx.Outside != "" {
-			fmt.Printf("   outside the TPC-H rules: %s\n", idx.Outside)
+	} else {
+		for _, idx := range missing {
+			ddl := fmt.Sprintf("CREATE INDEX %s ON %s.%s (%s)", idx.Name, tpchDatabase, idx.Table, idx.Columns)
+			fmt.Printf("%s\n   for %s\n", ddl, idx.Why)
+			if idx.Outside != "" {
+				fmt.Printf("   outside the TPC-H rules: %s\n", idx.Outside)
+			}
+			_, duration, err := s.mysqlClient.Execute(ddl)
+			if err != nil {
+				return fmt.Errorf("%s failed: %w", ddl, err)
+			}
+			fmt.Printf("   done in %v\n", duration.Round(time.Millisecond))
 		}
-		_, duration, err := s.mysqlClient.Execute(ddl)
-		if err != nil {
-			return fmt.Errorf("%s failed: %w", ddl, err)
-		}
-		fmt.Printf("   done in %v\n", duration.Round(time.Millisecond))
+		fmt.Println()
+		fmt.Println(ui.Success(fmt.Sprintf("Created %d indexes", len(missing))))
+		fmt.Println()
 	}
-	fmt.Println()
-	fmt.Println(ui.Success(fmt.Sprintf("Created %d indexes", len(missing))))
-	fmt.Println()
+	if !outside {
+		s.tpchWarnIndexesOutsideRules()
+	}
 	return nil
 }
 

@@ -196,10 +196,18 @@ func TestTPCHRegistry(t *testing.T) {
 		if indexes[idx.Name] || idx.Table == "" || len(idx.columnList()) == 0 || idx.Why == "" {
 			t.Errorf("index %q: incomplete or registered twice", idx.Name)
 		}
-		if idx.Required && idx.Outside != "" {
-			t.Errorf("index %q is required and outside the TPC-H rules: no form could run by the rules", idx.Name)
+		if idx.Outside != "" {
+			t.Errorf("index %q is outside the TPC-H rules: it belongs in tpchIndexesOutsideRules", idx.Name)
 		}
 		indexes[idx.Name] = true
+	}
+	// An index outside the TPC-H rules is created only when asked for: no
+	// form may list it (the check of q.Indexes below), and none may need it.
+	for _, idx := range tpchIndexesOutsideRules {
+		if indexes[idx.Name] || idx.Required || idx.Table == "" || len(idx.columnList()) == 0 ||
+			idx.Why == "" || idx.Outside == "" {
+			t.Errorf("index %q outside the TPC-H rules: incomplete, required, or also in tpchExtraIndexes", idx.Name)
+		}
 	}
 	implemented, mysql, _ := tpchKeywordLists(t)
 	usedIndexes := map[string]bool{}
@@ -870,6 +878,9 @@ func TestTPCHCommandArguments(t *testing.T) {
 		{[]string{"all", "q4", "x"}, "invalid argument: x"},
 		{[]string{"q23"}, "no such TPC-H query: q23"},
 		{[]string{"q4", "q23"}, "no such TPC-H query: q23"},
+		{[]string{"indexes"}, "MySQL not connected"},
+		{[]string{"indexes", "--outside"}, "MySQL not connected"},
+		{[]string{"indexes", "--all"}, "usage: .bench_tpch indexes [--outside]"},
 		{[]string{"bogus"}, "unknown .bench_tpch argument: bogus"},
 	} {
 		if err := s.runBenchTPCH(c.args); err == nil || !strings.Contains(err.Error(), c.want) {
