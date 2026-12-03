@@ -1,0 +1,6 @@
+--source include/have_ndb.inc
+# RONDB-1158: the alias of an open transaction is dropped and its id taken
+# by a new USER; the transaction's next scan (SCAN_TABREQ, accounted to the
+# transaction's user) must succeed. See include/alias_lifetime.inc.
+let $second_read = SELECT a FROM lifetime.t WHERE c > 0 ORDER BY a;
+--source suite/ndb_quota/include/alias_lifetime.inc

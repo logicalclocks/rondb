@@ -3740,7 +3740,9 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
      * Requests that DBTC sends itself (is_immediate) name no user and are
      * not queued.  A request that the queue handler re-sends (passQueue)
      * was checked when it arrived and was queued, so it takes the
-     * transaction's user as it is.
+     * transaction's user as it is: the USER it runs on, never an alias,
+     * so a dropped alias cannot send it to another record than the one
+     * it was queued on.
      */
     if (likely(!(passQueueingFlag && handle.m_cnt != 0)) &&
         unlikely(!set_trans_user(regApiPtr,
@@ -3761,27 +3763,8 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     user_id = regApiPtr->m_user_id;
     user_id_version = regApiPtr->m_user_id_version;
   }
-  if (user_id != RNIL) {
-    DatabaseRecord key(*this, user_id);
-    if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                        databaseRecordPtr.p->m_database_version !=
-                          user_id_version)) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-      g_eventLogger->info("(%u) Sending incorrect user id: %u",
-        instance(), user_id);
-      ndbassert(false);
-    } else if (unlikely(databaseRecordPtr.p->m_is_alias)) {
-      jam();
-      swapAliasForTarget(databaseRecordPtr, localTabptr.p->databaseRecord);
-    }
-  } else {
-    databaseRecordPtr.i = localTabptr.p->databaseRecord;
-    databaseRecordPtr.p = nullptr;
-  }
+  user_record(user_id, user_id_version, localTabptr.p->databaseRecord,
+              databaseRecordPtr);
 
   passQueueingFlag = passQueueingFlag &&
                      handle.m_cnt > 0;
@@ -16352,27 +16335,8 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
       user_id = transOwnerPtr.p->m_user_id;
       user_id_version = transOwnerPtr.p->m_user_id_version;
     }
-    if (user_id != RNIL) {
-      DatabaseRecord key(*this, user_id);
-      if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-        databaseRecordPtr.i = tabptr.p->databaseRecord;
-        databaseRecordPtr.p = nullptr;
-      } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                          databaseRecordPtr.p->m_database_version !=
-                            user_id_version)) {
-        databaseRecordPtr.i = tabptr.p->databaseRecord;
-        databaseRecordPtr.p = nullptr;
-        g_eventLogger->info("(%u) Sending incorrect user id for scan: %u",
-          instance(), user_id);
-        ndbassert(false);
-      } else if (unlikely(databaseRecordPtr.p->m_is_alias)) {
-        jam();
-        swapAliasForTarget(databaseRecordPtr, tabptr.p->databaseRecord);
-      }
-    } else {
-      databaseRecordPtr.i = tabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    }
+    user_record(user_id, user_id_version, tabptr.p->databaseRecord,
+                databaseRecordPtr);
 
     if (unlikely(passQueueingFlag ||
                  databaseRecordPtr.i != RNIL64 ||
@@ -22606,29 +22570,8 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
                       ZRATE_LIMIT_USER_MISMATCH);
     return;
   }
-  user_id = regApiPtr->m_user_id;
-  user_id_version = regApiPtr->m_user_id_version;
-  if (user_id != RNIL) {
-    DatabaseRecord key(*this, user_id);
-    if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                        databaseRecordPtr.p->m_database_version !=
-                          user_id_version)) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-      g_eventLogger->info("(%u) Sending incorrect user id: %u",
-        instance(), user_id);
-      ndbassert(false);
-    } else if (unlikely(databaseRecordPtr.p->m_is_alias)) {
-      jam();
-      swapAliasForTarget(databaseRecordPtr, localTabptr.p->databaseRecord);
-    }
-  } else {
-    databaseRecordPtr.i = localTabptr.p->databaseRecord;
-    databaseRecordPtr.p = nullptr;
-  }
+  user_record(regApiPtr->m_user_id, regApiPtr->m_user_id_version,
+              localTabptr.p->databaseRecord, databaseRecordPtr);
 
   passQueueingFlag = passQueueingFlag &&
                      handle.m_cnt > 0;
@@ -27118,6 +27061,16 @@ Dbtc::send_queued_query(Signal *signal, QueueRecord *queue_record) {
                           signal_length, &handle);
       return;
     }
+    if (unlikely(ERROR_INSERTED(8319))) {
+      /* RONDB-1158 test: keep the re-sent operation in flight for 10 s,
+       * time for the test to drop the alias the transaction carries. */
+      jam();
+      SectionHandle handle(this);
+      ndbrequire(import(&handle, ptr, num_sections));
+      sendSignalWithDelay(reference(), queue_record->m_gsn, signal, 10000,
+                          signal_length, &handle);
+      return;
+    }
 #endif
     sendSignal(reference(), queue_record->m_gsn, signal,
                signal_length, JBB, ptr, num_sections);
@@ -27696,27 +27649,63 @@ Dbtc::handleBackgroundRateLimits(Signal *signal, Uint32 nextDatabaseId) {
 }
 
 /**
- * A transaction tagged with a USER ALIAS is charged to the alias's target
- * USER: the target replaces the alias as the record the transaction pins
- * and forwards to DBLQH and DBSPJ. An alias whose target is not known here
- * runs unmetered, as an unknown name does. DBDICT refuses to drop a USER
- * that aliases resolve to, so a resolved id never names another object.
+ * The USER that user_id and user_id_version name, directly or through a
+ * USER ALIAS: a transaction tagged with an alias runs on the alias's
+ * target, which the transaction pins and forwards to DBLQH and DBSPJ, and
+ * keeps nothing of the alias (set_trans_user). DBDICT refuses to drop a
+ * USER that aliases resolve to, so a live alias's target is the USER it
+ * names. Returns false when the id does not resolve: no record has it,
+ * the record is another incarnation of the id, or it is not a user, or an
+ * alias whose target is not known here.
  */
-void Dbtc::swapAliasForTarget(DatabaseRecordPtr &dbPtr,
-                              Uint64 tableDatabaseRecord) {
-  DatabaseRecordPtr targetPtr;
-  DatabaseRecord key(*this, dbPtr.p->m_alias_target_id);
-  if (dbPtr.p->m_alias_target_id != RNIL &&
-      m_databaseRecordHash.find(targetPtr, key) &&
-      targetPtr.p->m_is_user &&
-      !targetPtr.p->m_is_alias) {
+bool Dbtc::resolve_user(Uint32 user_id,
+                        Uint32 user_id_version,
+                        DatabaseRecordPtr &userPtr) {
+  if (user_id == RNIL) {
+    return false;
+  }
+  DatabaseRecord key(*this, user_id);
+  if (unlikely(!m_databaseRecordHash.find(userPtr, key) ||
+               !userPtr.p->m_is_user ||
+               userPtr.p->m_database_version != user_id_version)) {
     jam();
-    dbPtr = targetPtr;
-    return;
+    return false;
+  }
+  if (likely(!userPtr.p->m_is_alias)) {
+    return true;
   }
   jam();
-  dbPtr.i = tableDatabaseRecord;
-  dbPtr.p = nullptr;
+  DatabaseRecordPtr targetPtr;
+  DatabaseRecord targetKey(*this, userPtr.p->m_alias_target_id);
+  if (userPtr.p->m_alias_target_id == RNIL ||
+      !m_databaseRecordHash.find(targetPtr, targetKey) ||
+      !targetPtr.p->m_is_user ||
+      targetPtr.p->m_is_alias) {
+    jam();
+    return false;
+  }
+  userPtr = targetPtr;
+  return true;
+}
+
+/**
+ * The record a request is charged to: the USER that user_id resolves to
+ * (resolve_user), or the table's database record when it names none or
+ * one that does not resolve, as an unknown name runs. An id that does not
+ * resolve is no error: an API whose user id cache has not yet seen a drop
+ * sends one, and a transaction runs on its USER across a USER DROP
+ * between its statements, whose completed dirty reads release the
+ * reference that holds a drop back (releaseDirtyRead), also when the id
+ * is then reused.
+ */
+void Dbtc::user_record(Uint32 user_id,
+                       Uint32 user_id_version,
+                       Uint64 tableDatabaseRecord,
+                       DatabaseRecordPtr &dbPtr) {
+  if (!resolve_user(user_id, user_id_version, dbPtr)) {
+    dbPtr.i = tableDatabaseRecord;
+    dbPtr.p = nullptr;
+  }
 }
 
 Dbtc::DatabaseRecord*
@@ -28304,13 +28293,23 @@ bool Dbtc::is_transaction_to_start(ApiConnectRecord *transPtrP,
  * user_id and user_id_version are what the request names, user_id RNIL
  * when it names no user.
  *
- * Every request of a transaction is accounted to one user, or none: the
- * one that the request starting the transaction names (to_start).  It is
- * kept in the transaction record, since the database record the rate
- * queue uses (m_queuedDatabasePtrI) can be released between operations of
- * the transaction.  A later request that names no user is accounted to
- * the transaction's; one that names another user, also in a transaction
- * started without one, is refused: the caller aborts the transaction.
+ * Every request of a transaction is accounted to one USER, or none: the
+ * USER that the id the request starting the transaction names resolves to
+ * (to_start), directly or through a USER ALIAS (resolve_user).  The
+ * transaction keeps that USER, never the alias, so dropping the alias
+ * while the transaction runs changes nothing for it.  The USER is kept in
+ * the transaction record, since the database record the rate queue uses
+ * (m_queuedDatabasePtrI) can be released between operations of the
+ * transaction.  A starting request whose id does not resolve starts the
+ * transaction without one.
+ *
+ * A later request is accounted to the transaction's USER.  The id it
+ * names is checked: no user, an id that no longer resolves (an alias or
+ * USER dropped meanwhile, or an API whose cache has not seen a drop yet)
+ * or an id that resolves to the transaction's USER, also through another
+ * alias, is accepted.  An id that resolves to another USER, also in a
+ * transaction started without one, is refused: the caller aborts the
+ * transaction.
  *
  * This is called when a request arrives, before it can be queued, so the
  * request that starts a transaction sets the user before any other
@@ -28326,18 +28325,22 @@ bool Dbtc::set_trans_user(ApiConnectRecord *regApiPtr,
                           bool to_start,
                           Uint32 user_id,
                           Uint32 user_id_version) {
+  DatabaseRecordPtr userPtr;
+  const bool resolved = resolve_user(user_id, user_id_version, userPtr);
   if (to_start) {
     jamDebug();
-    regApiPtr->m_user_id = user_id;
-    regApiPtr->m_user_id_version = (user_id == RNIL) ? 0 : user_id_version;
+    regApiPtr->m_user_id = resolved ? userPtr.p->m_database_id : RNIL;
+    regApiPtr->m_user_id_version =
+      resolved ? userPtr.p->m_database_version : 0;
     return true;
   }
-  if (likely(user_id == RNIL)) {
+  if (!resolved) {
     jamDebug();
     return true;
   }
-  if (likely(user_id == regApiPtr->m_user_id &&
-             user_id_version == regApiPtr->m_user_id_version)) {
+  if (likely(userPtr.p->m_database_id == regApiPtr->m_user_id &&
+             userPtr.p->m_database_version ==
+               regApiPtr->m_user_id_version)) {
     jamDebug();
     return true;
   }
@@ -28913,6 +28916,18 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
                           TcKeyRef::ReadRateOverflowError);
         return false;
       }
+      ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
+                                apiConnectptr));
+      releaseSections(handle);
+      return false;
+    }
+    if (unlikely(ERROR_INSERTED(8319)) && TstartFlag == 0) {
+      /**
+       * RONDB-1158 test (ndb_user_alias_lifetime_queued): every operation
+       * of a started transaction is queued, so the first read of a batch
+       * completes while the rest wait in the queue.
+       */
+      jam();
       ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
                                 apiConnectptr));
       releaseSections(handle);
