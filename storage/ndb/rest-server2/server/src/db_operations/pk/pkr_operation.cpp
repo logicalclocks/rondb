@@ -35,6 +35,7 @@
 #include "src/mystring.hpp"
 #include "my_compiler.h"
 #include "src/rdrs_dal.h"
+#include "src/rdrs_rondb_connection.hpp"
 #include "encoding.hpp"
 
 #include <memory>
@@ -120,6 +121,17 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     return error;
   }
   Uint32 num_groups = std::max(1u, m_identities->num);
+  /* RONDB-1158: in single-transaction mode each identity keeps its own
+   * transaction open until the batch ends, and the Ndb object can have
+   * MAX_PARALLEL_KEY_OPS open, so more identities would fail part way
+   * through the batch with NDB error 4006. */
+  const Uint32 max_groups = RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS;
+  if (unlikely(m_single_transaction && num_groups > max_groups)) {
+    return RS_CLIENT_ERROR(
+      std::string(rdrsErrorMessage(ERROR_TOO_MANY_BATCH_IDENTITIES)) +
+      " Got: " + std::to_string(num_groups) +
+      ", max: " + std::to_string(max_groups));
+  }
   m_groups = amalloc->alloc<IdentityGroup>(num_groups);
   if (unlikely(m_groups == nullptr)) {
     RS_Status error = RS_SERVER_ERROR(
