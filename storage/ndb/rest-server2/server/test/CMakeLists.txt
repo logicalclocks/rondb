@@ -183,3 +183,46 @@ add_test(NAME error_handling_test COMMAND error_handling_test)
 add_test(NAME reconnect_test COMMAND reconnect_test)
 add_test(NAME probe_server_http_test COMMAND probe_server_http_test)
 add_test(NAME probe_server_cluster_test COMMAND probe_server_cluster_test)
+
+# Native Avro -> JSON transcoder: against the Go layer and the Apache Avro
+# library, and its fallback to the Go layer. Cluster-free.
+NDB_ADD_EXECUTABLE(avro_json_test avro_json_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  avro_json_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+# Where the checked-in Apache Avro cases (avro_json_hopsworks_cases.jsonl)
+# are, when AVRO_JSON_HOPSWORKS_CASES does not say.
+target_compile_definitions(avro_json_test PRIVATE
+  AVRO_JSON_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME avro_json_test COMMAND avro_json_test)
+
+# Helper pool that decodes the rows of a batch feature or feature store
+# scan request in parallel.
+NDB_ADD_EXECUTABLE(parallel_for_test parallel_for_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  parallel_for_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME parallel_for_test COMMAND parallel_for_test)
+
+# The estimate behind the read window's byte cap (MaxBytesPerNdbExecute).
+NDB_ADD_EXECUTABLE(read_window_test read_window_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  read_window_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME read_window_test COMMAND read_window_test)

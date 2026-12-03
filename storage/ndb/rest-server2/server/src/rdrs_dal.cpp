@@ -191,7 +191,9 @@ RS_Status pk_batch_read(void *amalloc_void,
                         unsigned int threadIndex,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
-                        const void *op_filters) {
+                        const void *op_filters,
+                        RS_BatchProgress *progress,
+                        RS_RowSizeHint *const *row_size_hints) {
   ArenaMalloc *amalloc = (ArenaMalloc*)amalloc_void;
   Ndb *ndb_object  = nullptr;
   RS_Status status = rdrsRonDBConnectionPool->GetNdbObject(&ndb_object,
@@ -205,6 +207,10 @@ RS_Status pk_batch_read(void *amalloc_void,
      * buffer mutations (addReadColumns) between attempts. Hoisting this
      * out of the macro would corrupt retried batches. */
     BatchKeyOperations pkread;
+    if (unlikely(progress != nullptr && orc == 0 &&
+                 rdrs_test_fail_batch_while_decoding())) {
+      pkread.fail_while_decoding();
+    }
     status = pkread.perform_operation(amalloc,
                                       no_req,
                                       is_batch,
@@ -213,7 +219,9 @@ RS_Status pk_batch_read(void *amalloc_void,
                                       ndb_object,
                                       rate_limit_identity,
                                       rate_limit_identity_len,
-                                      op_filters);
+                                      op_filters,
+                                      progress,
+                                      row_size_hints);
   )
   rdrsRonDBConnectionPool->ReturnNdbObject(ndb_object,
                                            &status,

@@ -1,0 +1,15 @@
+# Config for feature_store_batch_retry: the suite's config, with
+# - the fault injection RDRS_TEST_FAIL_BATCH_WHILE_DECODING on: mtr sets
+#   [ENV] before it starts the servers, which inherit it,
+# - no delay before a retry on rdrs.2.1, the server the Go test talks to:
+#   with the default (500 ms, doubled for the first retry) the decoding
+#   would always be done before the retry starts.
+!include suite/rdrs2-golang/my.cnf
+
+[rdrs.2.1]
+OpRetryInitialDelayInMS=0
+OpRetryJitterInMS=0
+
+[ENV]
+RDRS_TEST_FAIL_BATCH_WHILE_DECODING= 1
+RDRS_2_1_LOG=                  @rdrs.2.1.#log-output

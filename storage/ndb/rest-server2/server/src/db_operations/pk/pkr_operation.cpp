@@ -19,6 +19,7 @@
 
 #include "pkr_operation.hpp"
 #include "NdbBlob.hpp"
+#include <cstdlib>
 #include "NdbOperation.hpp"
 #include "NdbRecAttr.hpp"
 #include "NdbTransaction.hpp"
@@ -78,7 +79,11 @@ BatchKeyOperations::BatchKeyOperations()
   : m_numOperations(0),
     m_key_ops(nullptr),
     m_isSuccess(false),
-    m_op_filters(nullptr) {
+    m_op_filters(nullptr),
+    m_progress(nullptr),
+    m_resp_chain(nullptr),
+    m_written(0),
+    m_found(true) {
 }
 
 BatchKeyOperations::~BatchKeyOperations() {
@@ -94,6 +99,10 @@ BatchKeyOperations::~BatchKeyOperations() {
     }
   }
 }
+
+static const RowSizeLayout *build_row_size(ArenaMalloc *amalloc,
+                                           const KeyOperation *key_op);
+static bool same_read_columns(const KeyOperation *a, const KeyOperation *b);
 
 RS_Status
 BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
@@ -119,50 +128,105 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
   }
   DEB_NDB_BE("m_key_ops: %p, sizeof(KeyOperation): %u",
              m_key_ops, (Uint32)sizeof(KeyOperation));
+  /* The operations of a batch read few distinct tables (a batch feature
+   * request: one per feature group). Look each up in the dictionary once,
+   * and set the catalog only when the database changes. The names point
+   * into the request buffers, which outlive this batch. */
+  struct TableLookup {
+    std::string_view db;
+    std::string_view table;
+    const NdbDictionary::Table *dict;
+  };
+  static constexpr Uint32 kTableLookups = 8;
+  TableLookup table_lookups[kTableLookups];
+  /* The distinct sets of columns read so far (the first kColumnSetHints): the
+   * reads of each share one row layout and, unless the caller gave them a
+   * hint, one learned row size. The size learned for some columns of a
+   * table says nothing about others, so it is not shared beyond them. */
+  struct ColumnSet {
+    const KeyOperation *first;
+    RS_RowSizeHint *hint;
+  };
+  ColumnSet column_sets[kColumnSetHints];
+  Uint32 num_column_sets = 0;
+  /* The last read sized and the hint of its columns: consecutive reads
+   * mostly read the same ones. */
+  const KeyOperation *prev_sized = nullptr;
+  RS_RowSizeHint *prev_set_hint = nullptr;
+  Uint32 num_table_lookups = 0;
+  std::string_view catalog;
+  bool catalog_set = false;
   for (Uint32 i = 0; i < numOps; i++) {
     KeyOperation *key_op = &m_key_ops[i];
     key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
+    key_op->m_done = false;
+    key_op->m_declared_bytes = 0;
+    key_op->m_charge = 0;
+    key_op->m_hint = nullptr;
+    key_op->m_owner = this;
+    key_op->m_row_size = nullptr;
+    new (&key_op->m_op_error) NdbError();
     key_op->m_interpreted_code = nullptr;
     key_op->m_filter = (m_op_filters != nullptr && m_op_filters[i] != nullptr)
       ? &m_op_filters[i] : nullptr;
     PKRRequest *req = new (&key_op->m_req) PKRRequest(&reqBuffer[i]);
     m_numOperations = i + 1;
-    if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
-      RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
-        std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
-        std::string(" Database: ") +
-        std::string(req->DB()) + " Table: " + req->Table());
-      if (m_isBatch) {
-        req->MarkInvalidOp(err);
-        continue;
+    const std::string_view req_db(req->DB());
+    const std::string_view req_table(req->Table());
+    const NdbDictionary::Table *tableDict = nullptr;
+    for (Uint32 k = 0; k < num_table_lookups; k++) {
+      if (table_lookups[k].db == req_db && table_lookups[k].table == req_table) {
+        tableDict = table_lookups[k].dict;
+        break;
       }
-      return err;
     }
-    const NdbDictionary::Dictionary *dict = ndb_object->getDictionary();
-    ndb_dict_clear_error(dict);
-    const NdbDictionary::Table *tableDict = dict->getTable(req->Table());
-    DEB_NDB_BE("Request on DB: %s, Table: %s, op: %u, reqBuffer: %p",
-      req->DB(), req->Table(), i, reqBuffer[i].buffer);
-    if (unlikely(tableDict == nullptr)) {
-      if (unlikely(!ndb_dict_object_missing(dict->getNdbError().code))) {
-        /* The dictionary lookup itself failed (e.g. no data node was
-         * available to answer). Reporting 404 here would make a cluster
-         * outage indistinguishable from a missing row, so fail the whole
-         * batch with the real NDB error. */
-        return RS_RONDB_SERVER_ERROR(dict->getNdbError(),
-          std::string(rdrsErrorMessage(ERROR_TABLE_METADATA_READ_FAILED)) +
+    if (tableDict == nullptr) {
+      if (!catalog_set || catalog != req_db) {
+        catalog_set = false;
+        if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
+          RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
+            std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
+            std::string(" Database: ") +
+            std::string(req->DB()) + " Table: " + req->Table());
+          if (m_isBatch) {
+            req->MarkInvalidOp(err);
+            continue;
+          }
+          return err;
+        }
+        catalog = req_db;
+        catalog_set = true;
+      }
+      const NdbDictionary::Dictionary *dict = ndb_object->getDictionary();
+      ndb_dict_clear_error(dict);
+      tableDict = dict->getTable(req->Table());
+      DEB_NDB_BE("Request on DB: %s, Table: %s, op: %u, reqBuffer: %p",
+        req->DB(), req->Table(), i, reqBuffer[i].buffer);
+      if (unlikely(tableDict == nullptr)) {
+        if (unlikely(!ndb_dict_object_missing(dict->getNdbError().code))) {
+          /* The dictionary lookup itself failed (e.g. no data node was
+           * available to answer). Reporting 404 here would make a cluster
+           * outage indistinguishable from a missing row, so fail the whole
+           * batch with the real NDB error. */
+          return RS_RONDB_SERVER_ERROR(dict->getNdbError(),
+            std::string(rdrsErrorMessage(ERROR_TABLE_METADATA_READ_FAILED)) +
+            std::string(" Database: ") + std::string(req->DB()) +
+            std::string(" Table: ") + req->Table());
+        }
+        RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
+          std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
           std::string(" Database: ") + std::string(req->DB()) +
           std::string(" Table: ") + req->Table());
+        if (m_isBatch) {
+          req->MarkInvalidOp(err);
+          continue;
+        }
+        return err;
       }
-      RS_Status err = RS_CLIENT_404_WITH_MSG_ERROR(
-        std::string(rdrsErrorMessage(ERROR_DB_TABLE_NOT_EXIST)) +
-        std::string(" Database: ") + std::string(req->DB()) +
-        std::string(" Table: ") + req->Table());
-      if (m_isBatch) {
-        req->MarkInvalidOp(err);
-        continue;
+      if (num_table_lookups < kTableLookups) {
+        table_lookups[num_table_lookups++] = {req_db, req_table, tableDict};
       }
-      return err;
     }
     key_op->m_tableDict = tableDict;
     Uint32 numPrimaryKeys = (Uint32)tableDict->getNoOfPrimaryKeys();
@@ -201,8 +265,24 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     Uint32 row_len = NdbDictionary::getRecordRowLength(ndb_record);
     Uint32 row_len_aligned = ((row_len + 7) / 8) * 8;
     Uint8* row = (Uint8*)amalloc->alloc_bytes(row_len_aligned, 8);
-    /* Ensure no halfwritten words distort the rows for pk and reading */
-    memset(row, 0, row_len_aligned);
+    /* Zero what is read before NDB writes it: the key columns (set below
+     * and sent as the key) and the null bits. Not the whole row: its
+     * length is the maximum of every column (a varbinary(20000) feature
+     * makes it 20 KB) while a read fills only the actual values, and
+     * zeroing it was most of the time spent setting up a large batch. */
+    if (likely(row != nullptr)) {
+      for (Uint32 c = 0; c < numColumns; c++) {
+        const NdbDictionary::Column *col = tableDict->getColumn((int)c);
+        if (col->getNullable()) {
+          Uint32 null_byte;
+          Uint32 null_bit;
+          if (NdbDictionary::getNullBitOffset(ndb_record, c, null_byte,
+                                              null_bit)) {
+            row[null_byte] = 0;
+          }
+        }
+      }
+    }
     key_op->m_row = row;
     const NdbDictionary::Column **pkCols = (const NdbDictionary::Column**)
       amalloc->alloc_bytes(numPrimaryKeys * sizeof(NdbDictionary::Column*), 8);
@@ -252,6 +332,10 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       word |= bit_value;
       pk_bitmap_words[col_word] = word;
       key_op->m_pkColumns[j] = pk_col;
+      Uint32 pk_offset;
+      if (likely(NdbDictionary::getOffset(ndb_record, col_id, pk_offset))) {
+        memset(row + pk_offset, 0, pk_col->getSizeInBytesForRecord());
+      }
     }
     if (unlikely(failed != 0)) {
       RS_Status err;
@@ -355,8 +439,9 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
           if (use_blob_values == false) {
             use_blob_values = true;
             m_single_transaction = true;
+            /* One per column read: all of them (numReadColumns is 0). */
             key_op->m_blob_handles = (NdbBlob**)
-              amalloc->alloc_bytes(sizeof(NdbBlob*) * numReadColumns, 8);
+              amalloc->alloc_bytes(sizeof(NdbBlob*) * numColumns, 8);
             if (unlikely(key_op->m_blob_handles == nullptr)) {
               return RS_SERVER_ERROR(
                   std::string(
@@ -374,8 +459,184 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
       }
       key_op->m_num_read_columns = numColumns;
     }
+    /* Without a hint from the caller, a read learns into the hint of its
+     * set of columns, kept for this batch only; none once column_sets is
+     * full: it is charged its declared size. */
+    RS_RowSizeHint *set_hint = nullptr;
+    const KeyOperation *same = nullptr;
+    if (prev_sized != nullptr && same_read_columns(prev_sized, key_op)) {
+      same = prev_sized;
+      set_hint = prev_set_hint;
+    } else {
+      for (Uint32 k = 0; k < num_column_sets; k++) {
+        if (same_read_columns(column_sets[k].first, key_op)) {
+          same = column_sets[k].first;
+          set_hint = column_sets[k].hint;
+          break;
+        }
+      }
+    }
+    if (same != nullptr) {
+      key_op->m_row_size = same->m_row_size;
+    } else {
+      key_op->m_row_size = build_row_size(amalloc, key_op);
+      if (unlikely(key_op->m_row_size == nullptr)) {
+        return RS_SERVER_ERROR(
+          std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+      }
+      if (num_column_sets < kColumnSetHints) {
+        set_hint = &m_column_set_hints[num_column_sets];
+        set_hint->bytes.store(0, std::memory_order_relaxed);
+        column_sets[num_column_sets++] = {key_op, set_hint};
+      }
+    }
+    prev_sized = key_op;
+    prev_set_hint = set_hint;
+    key_op->m_hint = (m_op_hints != nullptr && m_op_hints[i] != nullptr)
+                       ? m_op_hints[i] : set_hint;
+    key_op->m_declared_bytes = key_op->m_row_size->declared_bytes;
   }
   return status;
+}
+
+/* What a read returns per column: an AttributeHeader word and the value,
+ * NULL none. A BLOB/TEXT column returns its inline part with the row;
+ * its parts are read in later executes, of which one part is counted.
+ * Worked out once per table and read columns, so that sizing a row that
+ * was read only looks at its bytes. nullptr if out of memory. */
+static const RowSizeLayout *build_row_size(ArenaMalloc *amalloc,
+                                           const KeyOperation *key_op) {
+  RowSizeLayout *layout =
+    (RowSizeLayout *)amalloc->alloc_bytes(sizeof(RowSizeLayout), 8);
+  RowSizeColumn *columns = (RowSizeColumn *)amalloc->alloc_bytes(
+    std::max<Uint32>(1, key_op->m_num_read_columns) * sizeof(RowSizeColumn),
+    8);
+  if (unlikely(layout == nullptr || columns == nullptr)) return nullptr;
+  Uint64 fixed = 0;
+  Uint64 declared = 0;
+  Uint32 n = 0;
+  for (Uint32 c = 0; c < key_op->m_num_read_columns; c++) {
+    const NdbDictionary::Column *col = key_op->m_readColumns[c];
+    if (unlikely(col == nullptr)) continue;
+    fixed += rdrs_read_window::kColumnHeaderBytes;
+    declared += rdrs_read_window::kColumnHeaderBytes;
+    const NdbDictionary::Column::Type type = col->getType();
+    if (unlikely(type == NdbDictionary::Column::Blob ||
+                 type == NdbDictionary::Column::Text)) {
+      const Uint32 blob = (Uint32)std::max(0, col->getInlineSize()) +
+                          (Uint32)std::max(0, col->getPartSize());
+      fixed += blob;
+      declared += blob;
+      continue;
+    }
+    const Uint32 max_bytes = (Uint32)std::max(0, col->getSizeInBytes());
+    declared += max_bytes;
+    const Uint32 attrId = (Uint32)col->getColumnNo();
+    RowSizeColumn rc{};
+    rc.max_bytes = max_bytes;
+    Uint32 null_byte = 0;
+    Uint32 null_bit = 0;
+    if (col->getNullable() &&
+        NdbDictionary::getNullBitOffset(key_op->m_ndb_record, attrId,
+                                        null_byte, null_bit)) {
+      rc.null_byte = null_byte;
+      rc.null_mask = (Uint8)(1u << null_bit);
+    }
+    Uint32 offset = 0;
+    if (likely(NdbDictionary::getOffset(key_op->m_ndb_record, attrId,
+                                        offset))) {
+      rc.offset = offset;
+      switch (col->getArrayType()) {
+      case NdbDictionary::Column::ArrayTypeShortVar: rc.len_bytes = 1; break;
+      case NdbDictionary::Column::ArrayTypeMediumVar: rc.len_bytes = 2; break;
+      default: break;
+      }
+    }
+    if (rc.null_mask == 0 && rc.len_bytes == 0) {
+      fixed += max_bytes;  // always its declared size
+      continue;
+    }
+    columns[n++] = rc;
+  }
+  layout->fixed_bytes = (Uint32)std::min<Uint64>(fixed, 0xFFFFFFFF);
+  layout->declared_bytes = (Uint32)std::min<Uint64>(declared, 0xFFFFFFFF);
+  layout->num_columns = n;
+  layout->columns = columns;
+  return layout;
+}
+
+/* Whether two reads return the same columns of the same table. */
+static bool same_read_columns(const KeyOperation *a, const KeyOperation *b) {
+  if (a->m_ndb_record != b->m_ndb_record ||
+      a->m_num_read_columns != b->m_num_read_columns) {
+    return false;
+  }
+  for (Uint32 c = 0; c < a->m_num_read_columns; c++) {
+    if (a->m_readColumns[c] != b->m_readColumns[c]) return false;
+  }
+  return true;
+}
+
+Uint32 BatchKeyOperations::declared_bytes(const KeyOperation *key_op) {
+  return key_op->m_row_size == nullptr ? 0
+                                       : key_op->m_row_size->declared_bytes;
+}
+
+Uint32 BatchKeyOperations::actual_bytes(const KeyOperation *key_op) {
+  const RowSizeLayout *layout = key_op->m_row_size;
+  if (unlikely(layout == nullptr)) return 0;
+  const Uint8 *row = key_op->m_row;
+  Uint64 bytes = layout->fixed_bytes;
+  for (Uint32 c = 0; c < layout->num_columns; c++) {
+    const RowSizeColumn &rc = layout->columns[c];
+    if (rc.null_mask != 0 && (row[rc.null_byte] & rc.null_mask) != 0) {
+      continue;
+    }
+    switch (rc.len_bytes) {
+    case 1:
+      bytes += 1 + row[rc.offset];
+      break;
+    case 2:
+      bytes += 2 + row[rc.offset] + 256 * (Uint32)row[rc.offset + 1];
+      break;
+    default:
+      bytes += rc.max_bytes;
+      break;
+    }
+  }
+  return (Uint32)std::min<Uint64>(bytes, 0xFFFFFFFF);
+}
+
+void BatchKeyOperations::read_completed(KeyOperation *key_op) {
+  m_bytes_in_flight -= std::min<Uint64>(m_bytes_in_flight, key_op->m_charge);
+  key_op->m_charge = 0;
+  /* A read that found no row (or failed) says nothing about row sizes. */
+  if (key_op->m_hint != nullptr && key_op->m_ndbOperation != nullptr &&
+      key_op->m_ndbOperation->getNdbError().code == 0) {
+    rdrs_read_window::note(key_op->m_hint, actual_bytes(key_op));
+  }
+}
+
+Uint32 BatchKeyOperations::take_reads(Uint32 first, Uint32 limit,
+                                      Uint64 budget, bool must_send) {
+  bool sent_one = false;
+  for (Uint32 i = first; i < limit; i++) {
+    KeyOperation *key_op = &m_key_ops[i];
+    if (unlikely(key_op->m_req.IsInvalidOp())) continue;
+    const Uint32 learned = key_op->m_hint == nullptr ? 0 :
+      key_op->m_hint->bytes.load(std::memory_order_relaxed);
+    const Uint32 charge =
+      rdrs_read_window::charge(key_op->m_declared_bytes, learned);
+    if (m_bytes_in_flight + charge > budget && !(must_send && !sent_one)) {
+      rdrs_read_window::g_byte_cap_holds.fetch_add(
+        1, std::memory_order_relaxed);
+      return i;
+    }
+    key_op->m_charge = charge;
+    m_bytes_in_flight += charge;
+    sent_one = true;
+  }
+  return limit;
 }
 
 RS_Status BatchKeyOperations::setup_primary_keys() {
@@ -489,6 +750,16 @@ RS_Status BatchKeyOperations::setup_transactions() {
   return RS_OK;
 }
 
+std::atomic<Uint64> rdrs_read_window::g_byte_cap_holds{0};
+
+/* Called from sendPollNdb on the request thread when the transaction of
+ * one operation has completed, successfully or not. */
+static void operation_completed(int, NdbTransaction *, void *op) {
+  KeyOperation *key_op = static_cast<KeyOperation *>(op);
+  key_op->m_done = true;
+  key_op->m_owner->read_completed(key_op);
+}
+
 /**
  * Set up read operation
  *
@@ -578,7 +849,7 @@ RS_Status BatchKeyOperations::setup_read_operations() {
     }
     if (likely(!m_single_transaction)) {
       trans->executeAsynchPrepare(NdbTransaction::Commit,
-                                  nullptr,
+                                  &operation_completed,
                                   (void*)key_op);
     }
     m_num_sent_operations++;
@@ -607,14 +878,156 @@ RS_Status BatchKeyOperations::execute() {
   return RS_OK;
 }
 
+/**
+ * Read the operations of a batch, one transaction each, keeping up to
+ * MaxOperationsPerNdbExecute of them and MaxBytesPerNdbExecute of their
+ * rows (estimated, see read_window.hpp) in flight: when half of those
+ * have completed, the next ones are sent. The data nodes and the network then
+ * stay busy, instead of idling while each round of reads completes before
+ * the next one is sent. All on this thread and its Ndb object.
+ *
+ * An Ndb object has at most 1024 transactions, fewer than a batch can
+ * have operations. So the batch is read in chunks of at most
+ * kMaxOpenTransactions: once a chunk's reads have completed, each keeps
+ * its outcome and the chunk's transactions are closed.
+ */
+RS_Status BatchKeyOperations::read_windowed() {
+  /* Half of the 1024 transactions an Ndb object is initialised with
+   * (RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS), and no less than the
+   * largest MaxOperationsPerNdbExecute. */
+  static constexpr Uint32 kMaxOpenTransactions = 512;
+  const Uint32 window = std::min<Uint32>(
+    kMaxOpenTransactions,
+    std::max<Uint32>(2, globalConfigs.internal.maxOperationsPerNdbExecute));
+  const Uint64 budget = globalConfigs.internal.maxBytesPerNdbExecute;
+  m_bytes_in_flight = 0;
+  for (Uint32 chunk_first = 0; chunk_first < m_numOperations;
+       chunk_first += kMaxOpenTransactions) {
+    const Uint32 chunk_last =
+      std::min(m_numOperations, chunk_first + kMaxOpenTransactions);
+    /* Start the chunk's transactions before any read is in flight:
+     * startTransaction() can wait for the data node (to seize a
+     * transaction record), and the Ndb object must not wait synchronously
+     * while asynchronous transactions are outstanding. */
+    m_first_key = chunk_first;
+    m_last_key = chunk_last;
+    RS_Status status = setup_transactions();
+    if (unlikely(status.http_code != SUCCESS)) return status;
+    m_last_key = chunk_first;
+    Uint32 in_flight = 0;
+    /* An error while reads are in flight: let them complete before the
+     * caller closes their transactions. Closing a transaction with an
+     * outstanding asynchronous read frees its receivers while the data
+     * nodes still send it rows: "Received TRANSID_AI with wrong magic
+     * number", then a crash. Prepared but unsent reads (setup_read_
+     * operations() failed part way) are sent and waited for too. A poll
+     * that times out with nothing done gives up. */
+    auto fail = [&](RS_Status error) {
+      Uint32 outstanding = in_flight + m_num_sent_operations;
+      while (outstanding > 0) {
+        const int completed = m_ndb_object->sendPollNdb(
+          WAITFOR_RESPONSE_TIMEOUT, (int)outstanding);
+        if (completed <= 0) break;
+        outstanding -= std::min<Uint32>(outstanding, (Uint32)completed);
+      }
+      m_num_sent_operations = 0;
+      return error;
+    };
+    while (m_last_key < chunk_last || in_flight > 0) {
+      if (m_last_key < chunk_last && in_flight <= window / 2 &&
+          m_bytes_in_flight <= budget / 2) {
+        m_first_key = m_last_key;
+        m_last_key = take_reads(
+          m_first_key,
+          std::min(chunk_last, m_first_key + (window - in_flight)),
+          budget, in_flight == 0);
+        m_num_sent_operations = 0;
+        status = setup_read_operations();
+        if (unlikely(status.http_code != SUCCESS)) return fail(status);
+        in_flight += m_num_sent_operations;
+        m_num_sent_operations = 0;
+        if (in_flight == 0) continue;  // only invalid operations so far
+      }
+      /* Wait until at most half the window is in flight, or for the rest
+       * once the chunk is sent. sendPollNdb() first sends the prepared
+       * operations. One poll can return fewer than asked for: it only
+       * waits for transactions still in its sent list, not for those that
+       * already completed but were not collected yet. So poll until the
+       * target is reached; only a poll that times out with nothing done
+       * is an error. */
+      const Uint32 target = m_last_key < chunk_last
+                              ? std::min(in_flight - 1, window / 2)
+                              : 0;
+      /* Also until at most half the bytes are in flight, while there are
+       * reads left to send. */
+      while (in_flight > target ||
+             (in_flight > 0 && m_last_key < chunk_last &&
+              m_bytes_in_flight > budget / 2)) {
+        const int completed = m_ndb_object->sendPollNdb(
+          WAITFOR_RESPONSE_TIMEOUT,
+          (int)std::max<Uint32>(1, in_flight > target ? in_flight - target
+                                                      : 1));
+        if (unlikely(completed <= 0)) {
+          return RS_RONDB_SERVER_ERROR(
+            m_ndb_object->getNdbError(),
+            std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+        }
+        in_flight -= std::min<Uint32>(in_flight, (Uint32)completed);
+      }
+      /* While the reads still in flight arrive, write the responses of
+       * those that completed, so that the caller can start on them. */
+      if (m_progress != nullptr) {
+        status = write_ready_responses(false);
+        if (unlikely(status.http_code != SUCCESS)) return fail(status);
+      }
+    }
+    /* Every read of the chunk has completed. Keep each outcome and close
+     * the transactions, newest first (see close_transaction()). The rows
+     * are in m_row, which the transaction does not own. A transaction
+     * that failed without an error on its operation (an abort reported
+     * for the transaction only) fails the read. */
+    for (Uint32 i = chunk_last; i-- > chunk_first;) {
+      KeyOperation *key_op = &m_key_ops[i];
+      if (key_op->m_ndbTransaction == nullptr) continue;
+      if (likely(key_op->m_ndbOperation != nullptr)) {
+        key_op->m_op_error = key_op->m_ndbOperation->getNdbError();
+      }
+      if (unlikely(key_op->m_op_error.code == 0 &&
+                   key_op->m_ndbTransaction->getNdbError().code != 0)) {
+        key_op->m_op_error = key_op->m_ndbTransaction->getNdbError();
+      }
+      m_ndb_object->closeTransaction(key_op->m_ndbTransaction);
+      key_op->m_ndbTransaction = nullptr;
+      key_op->m_ndbOperation = nullptr;
+    }
+  }
+  m_num_sent_operations = 0;
+  return RS_OK;
+}
+
 RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
-  bool found = true;
+  RS_Status status = create_responses(chain, 0, m_numOperations);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  if (unlikely(!m_found && !m_isBatch)) {
+    return RS_CLIENT_404_ERROR();
+  }
+  return RS_OK;
+}
+
+/* Write the responses of operations [first, last) into the chain, in
+ * order: first is 0 or where the previous call stopped. */
+RS_Status BatchKeyOperations::create_responses(RS_BufferChain &chain,
+                                               Uint32 first, Uint32 last) {
   /* A retried attempt (DATA_OP_RETRY_HANDLER) rebuilds every response from
    * scratch: give back the buffers the previous attempt grew the chain by
    * and start again at the first one. */
-  chain.reset_to_first_buffer();
+  if (first == 0) {
+    chain.reset_to_first_buffer();
+  }
   Uint32 response_length = 0;
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+  for (Uint32 i = first; i < last; i++) {
     if (i > 0) {
       RS_Status status = chain.next_op_view(i);
       if (unlikely(status.http_code != SUCCESS)) {
@@ -629,7 +1042,7 @@ RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
     for (Uint32 attempt = 0;; attempt++) {
       PKRResponse *resp =
         new (&key_op->m_resp) PKRResponse(chain.view(i), &chain, i);
-      RS_Status status = write_response(i, resp, found, response_length);
+      RS_Status status = write_response(i, resp, m_found, response_length);
       if (likely(!resp->Overflowed())) {
         if (unlikely(status.http_code != SUCCESS)) {
           return status;
@@ -650,8 +1063,50 @@ RS_Status BatchKeyOperations::create_response(RS_BufferChain &chain) {
       }
     }
   }
-  if (unlikely(!found && !m_isBatch)) {
-    return RS_CLIENT_404_ERROR();
+  return RS_OK;
+}
+
+bool rdrs_test_fail_batch_while_decoding() {
+  static const bool on =
+    std::getenv("RDRS_TEST_FAIL_BATCH_WHILE_DECODING") != nullptr;
+  return on;
+}
+
+RS_Status BatchKeyOperations::write_ready_responses(bool all) {
+  Uint32 ready = m_written;
+  while (ready < m_numOperations &&
+         (all || m_key_ops[ready].m_done ||
+          m_key_ops[ready].m_req.IsInvalidOp())) {
+    ready++;
+  }
+  if (ready == m_written) {
+    return RS_OK;
+  }
+  RS_Status status = create_responses(*m_resp_chain, m_written, ready);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  m_written = ready;
+  m_progress->ready(ready);
+  if (unlikely(m_fail_while_decoding) && ready < m_numOperations) {
+    const Uint32 pending = m_progress->pending();
+    if (pending > 0) {
+      m_fail_while_decoding = false;
+      rdrs_logger::warn("RDRS_TEST_FAIL_BATCH_WHILE_DECODING: failing the "
+                        "read at " +
+                        std::to_string(ready) + "/" +
+                        std::to_string(m_numOperations) +
+                        " operations, " + std::to_string(pending) +
+                        " entries still decoding");
+      NdbError error;
+      error.status = NdbError::TemporaryError;
+      error.classification = NdbError::TimeoutExpired;
+      error.code = 266;
+      error.mysql_code = -1;
+      error.message = "Injected by RDRS_TEST_FAIL_BATCH_WHILE_DECODING";
+      return RS_RONDB_SERVER_ERROR(
+        error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+    }
   }
   return RS_OK;
 }
@@ -697,8 +1152,20 @@ RS_Status BatchKeyOperations::write_response(Uint32 i, PKRResponse *resp,
       }
     }
   }
+  /* With one transaction per operation the transaction is closed once
+   * its chunk of reads completed, and its outcome is kept in m_op_error.
+   * A response written before that (as reads complete) takes the same
+   * outcome from the open transaction: an abort reported on the
+   * transaction only (a rate limited read, among others) fails the read. */
+  NdbError op_error =
+    op != nullptr ? op->getNdbError() : key_op->m_op_error;
+  if (op != nullptr && !m_single_transaction && op_error.code == 0 &&
+      key_op->m_ndbTransaction != nullptr &&
+      key_op->m_ndbTransaction->getNdbError().code != 0) {
+    op_error = key_op->m_ndbTransaction->getNdbError();
+  }
   found = true;
-  if (likely(op->getNdbError().classification == NdbError::NoError)) {
+  if (likely(op_error.classification == NdbError::NoError)) {
     /* A BLOB or TEXT value above MaxBlobTextValueBytes fails this
      * operation alone, before any of its columns is written. */
     RS_Status size_status = key_op->check_value_sizes();
@@ -711,15 +1178,15 @@ RS_Status BatchKeyOperations::write_response(Uint32 i, PKRResponse *resp,
       return m_isBatch ? RS_OK : size_status;
     }
     status = resp->SetStatus(SUCCESS, "OK");
-  } else if (op->getNdbError().classification == NdbError::NoDataFound) {
+  } else if (op_error.classification == NdbError::NoDataFound) {
     found = false;
     status = resp->SetStatus(NOT_FOUND, "NOT Found");
   } else {
     //  immediately fail the entire batch
-    resp->SetStatus(SERVER_ERROR, op->getNdbError().message);
+    resp->SetStatus(SERVER_ERROR, op_error.message);
     resp->Close(response_length);
     return RS_RONDB_SERVER_ERROR(
-      op->getNdbError(), std::string("SubOperation ") +
+      op_error, std::string("SubOperation ") +
       std::string(req->OperationId()
                   ? req->OperationId()
                   : "(Unidentified Operation)") +
@@ -1399,7 +1866,10 @@ void BatchKeyOperations::close_transaction() {
       m_ndb_object->closeTransaction(m_key_ops[0].m_ndbTransaction);
     }
   } else {
-    for (Uint32 i = 0; i < m_numOperations; i++) {
+    /* Newest first: Ndb keeps its open transactions in a list with the
+     * newest at the head, and closeTransaction() searches that list from
+     * the head. Closing in start order made closing a batch O(n^2). */
+    for (Uint32 i = m_numOperations; i-- > 0;) {
       if (m_key_ops[i].m_ndbTransaction != nullptr) {
         m_ndb_object->closeTransaction(m_key_ops[i].m_ndbTransaction);
       }
@@ -1416,8 +1886,18 @@ RS_Status BatchKeyOperations::perform_operation(
   Ndb *ndb_object,
   const char *rate_limit_identity,
   Uint32 rate_limit_identity_len,
-  const void *op_filters) {
+  const void *op_filters,
+  RS_BatchProgress *progress,
+  RS_RowSizeHint *const *op_hints) {
 
+  m_progress = progress;
+  m_op_hints = op_hints;
+  m_resp_chain = &resp_chain;
+  m_written = 0;
+  m_found = true;
+  if (progress != nullptr) {
+    progress->restart();
+  }
   m_rate_limit_identity = rate_limit_identity;
   m_rate_limit_identity_len = rate_limit_identity_len;
   m_op_filters =
@@ -1441,9 +1921,18 @@ RS_Status BatchKeyOperations::perform_operation(
   }
   m_first_key = 0;
   m_last_key = 0;
+  if (likely(!m_single_transaction)) {
+    DEB_NDB_BE("read_windowed");
+    status = read_windowed();
+    if (unlikely(status.http_code != SUCCESS)) {
+      handle_ndb_error(status);
+      return status;
+    }
+  }
   Uint32 last_key = 0;
   static const Uint32 min_keys_for_last_loop = 50;
-  while (m_last_key < m_numOperations) {
+  /* One transaction for the whole batch: execute it in rounds. */
+  while (m_single_transaction && m_last_key < m_numOperations) {
     /**
      * Handle loop of operations.
      * 1. Use MaxOperationsPerNdbExecute as a suggested maximum batch size
@@ -1471,6 +1960,11 @@ RS_Status BatchKeyOperations::perform_operation(
         remaining_keys < min_keys_for_last_loop) {
       last_key += remaining_keys;
     }
+    /* No more of the rows than MaxBytesPerNdbExecute in one round. */
+    m_bytes_in_flight = 0;
+    last_key = take_reads(start, last_key,
+                          globalConfigs.internal.maxBytesPerNdbExecute,
+                          true);
     m_last_key = last_key;
 
     DEB_NDB_BE("setup_transactions");
@@ -1491,11 +1985,24 @@ RS_Status BatchKeyOperations::perform_operation(
       handle_ndb_error(status);
       return status;
     }
+    for (Uint32 i = m_first_key; i < m_last_key; i++) {
+      if (likely(!m_key_ops[i].m_req.IsInvalidOp())) {
+        read_completed(&m_key_ops[i]);
+      }
+    }
     m_first_key = m_last_key;
     m_num_sent_operations = 0;
   }
   DEB_NDB_BE("create_response");
-  status = create_response(resp_chain);
+  if (m_progress != nullptr) {
+    status = write_ready_responses(true);
+    if (likely(status.http_code == SUCCESS) &&
+        unlikely(!m_found && !m_isBatch)) {
+      status = RS_CLIENT_404_ERROR();
+    }
+  } else {
+    status = create_response(resp_chain);
+  }
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;

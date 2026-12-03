@@ -87,6 +87,9 @@ class PKReadParams {
   std::vector<PKReadFilter> filters;
   std::vector<PKReadReadColumn> readColumns;
   std::string operationId;
+  /* The learned row size the read is charged from (read_window.hpp);
+   * set for a feature group's read, else nullptr. */
+  struct RS_RowSizeHint *rowSizeHint = nullptr;
   std::string to_string();
   RS_Status validate();
   RS_Status validate_columns();
@@ -339,6 +342,14 @@ class PKReadResponseJSON : public PKReadResponse {
     }
   }
 
+  /* A NULL column is stored as the unquoted text null (see encoding.cpp),
+   * every value of a binary or string column is quoted. */
+  bool isNullValue(Uint32 index) const {
+    return !result_view[index].quoted_flag &&
+           result_view[index].data_type == RDRS_STRING_DATATYPE &&
+           result_view[index].value_len == 4;
+  }
+
   std::vector<Uint8> getComplexValue(Uint32 index) {
     assert(result_view[index].quoted_flag);
     Uint32 len = result_view[index].value_len;
@@ -391,6 +402,10 @@ class PKReadResponseWithCodeJSON {
     body = other.body;
     return *this;
   }
+
+  PKReadResponseWithCodeJSON(PKReadResponseWithCodeJSON &&) = default;
+  PKReadResponseWithCodeJSON &operator=(PKReadResponseWithCodeJSON &&) =
+    default;
 
   void setMessage(std::string &msg) {
     message = msg;
@@ -454,6 +469,16 @@ class BatchResponseJSON {
   static PKReadResponseWithCodeJSON CreateNewSubResponse() {
     PKReadResponseWithCodeJSON subResponse;
     return subResponse;
+  }
+
+  /* The sub-response of operation `index`, for a caller that consumes
+   * them in place. */
+  PKReadResponseWithCodeJSON &SubResponse(unsigned long index) {
+    return result[index];
+  }
+
+  size_t NumSubResponses() const {
+    return result.size();
   }
 
   void AddSubResponse(unsigned long index,

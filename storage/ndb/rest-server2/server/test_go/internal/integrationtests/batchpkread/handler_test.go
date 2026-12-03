@@ -737,8 +737,9 @@ func TestMaxOpID(t *testing.T) {
 
 func TestLargeBatch(t *testing.T) {
 
-	// MaxOperationsPerNdbExecute is the number of operations sent to NDB per
-	// execute round, not a cap, so a batch larger than it must succeed. The
+	// MaxOperationsPerNdbExecute is the most operations in flight to NDB at
+	// a time (with one transaction per batch, the operations of one execute
+	// round), not a cap, so a batch larger than it must succeed. The
 	// real cap is Internal.MaxOperationsPerBatchRequest (RONDB-1144),
 	// exercised by batch_limit_test.go; this size must stay below it.
 	// Both numbers come from the server's rdrs_limits.

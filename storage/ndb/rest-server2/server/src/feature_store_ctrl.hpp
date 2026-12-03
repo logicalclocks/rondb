@@ -94,11 +94,46 @@ GetFeatureValues(
   bool includeDetailedStatus,
   bool & use_compressed);
 
+/* Entries per chunk when the feature values of many entries are decoded
+ * on the rdrs_parallel helpers. */
+constexpr std::size_t kFeatureDecodeGrain = 8;
+
+/* How many rdrs_parallel helpers may decode (GetFeatureValues) the feature
+ * values of `entries` entries of `featureView` at once; 0 = decode them on
+ * the request thread. */
+std::size_t FeatureDecodeHelpers(
+  std::size_t entries,
+  const metadata::FeatureViewMetadata &featureView);
+
 std::vector<PKReadParams>
 GetBatchPkReadParams(
   const metadata::FeatureViewMetadata &metadata,
   const std::unordered_map<std::string,
   std::vector<char>> &entries);
+
+/* The parts of a feature group's PK read that do not depend on the entry:
+ * built once per request, then GetPkReadParams adds an entry's key
+ * filters. GetBatchPkReadParams is the two together. */
+struct PKReadTemplate {
+  const metadata::FeatureGroupFeatures *fgFeature;
+  std::string_view db;
+  std::string table;
+  std::vector<PKReadReadColumn> columns;
+  std::string operationId;
+};
+
+std::vector<PKReadTemplate>
+GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata);
+
+/* The learned row size of each read's feature group, for pk_batch_read:
+ * the read window's byte cap charges each read from it. */
+std::vector<RS_RowSizeHint *>
+GetRowSizeHints(const std::vector<PKReadParams> &readParams);
+
+PKReadParams
+GetPkReadParams(
+  const PKReadTemplate &t,
+  const std::unordered_map<std::string, std::vector<char>> &entries);
 
 void FillPassedFeatures(
   std::vector<std::vector<char>> &features,
@@ -115,6 +150,13 @@ RS_Status process_responses(
   RS_Buffer *req_views,
   Uint32 noOps,
   BatchResponseJSON &response);
+/* The same for operations [first, last) only. */
+RS_Status process_responses(ArenaMalloc *amalloc,
+                            const RS_BufferChain &resp_chain,
+                            RS_Buffer *req_views,
+                            Uint32 first,
+                            Uint32 last,
+                            BatchResponseJSON &response);
 
 void FillPrimaryKey(
   const metadata::FeatureViewMetadata &featureView,

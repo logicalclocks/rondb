@@ -1,0 +1,70 @@
+#
+# A short closed-loop load of /batch_feature_store: a feature view with a
+# 512-element Avro array feature (fsdb002.sample_complex_type_512, 10240
+# keys) at batch sizes 1, 128 and 512, about 15 s each: the Go test
+# TestBatchFeatureStoreLoad (batchfeaturestore/batch_load_test.go).
+#
+# Mainly for the PGO training build of a release (run_training.sh runs this
+# suite there): the other tests send few, small requests, so without this
+# test the profile has almost nothing of the per-op transactions, the Avro
+# decoding on the decode helpers or the response assembly of a large
+# batch, the hot paths of production. It also fails on any request error
+# or row that is not COMPLETE under concurrent load.
+#
+# Throughput and latency are logged to
+# var/log/rdrs2-golang_feature_store_batch_load.output.log but not
+# checked: they depend on the machine.
+#
+
+--source include/have_ndb.inc
+
+perl END_OF_PERL;
+
+use strict;
+use warnings;
+use File::Spec;
+
+my $TEST_GO_DIR = File::Spec->catdir($ENV{'MYSQL_BASEDIR'}, 'storage', 'ndb',
+                                     'rest-server2', 'server', 'test_go');
+chdir $TEST_GO_DIR or die "Cannot change directory to $TEST_GO_DIR: $!";
+my $pkg = 'hopsworks.ai/rdrs2/internal/integrationtests/batchfeaturestore';
+
+my $log_dir = $ENV{'MYSQLTEST_VARDIR'} ? "$ENV{'MYSQLTEST_VARDIR'}/log"
+                                       : $ENV{'MYSQL_TMP_DIR'};
+my $log = "$log_dir/rdrs2-golang_feature_store_batch_load.output.log";
+if (open(my $trunc, '>', $log)) { close($trunc); }
+
+$ENV{'RDRS_CONFIG_FILE'} = $ENV{'RDRS_CONFIG_FILE_TLS'};
+
+# Runs one Go test with the given environment; fails the MTR test, with the
+# Go output, unless it passed. `go test -run` matching no test passes too,
+# so the test must also have printed its PASS line.
+sub go_test {
+    my ($test, %env) = @_;
+    local %ENV = (%ENV, %env);
+    my $desc = join(' ', map { "$_=$env{$_}" } sort keys %env);
+    if (open(my $fh, '>>', $log)) { print $fh "### $test $desc\n"; close($fh); }
+    system("go test -v -count 1 -timeout 15m -run '^${test}\$' $pkg " .
+           ">> \"$log\" 2>&1");
+    my $exit_code = $? >> 8;
+    my $out = '';
+    if (open(my $fh, '<', $log)) { local $/; $out = <$fh>; close($fh); }
+    my ($last) = $out =~ /.*### \Q$test $desc\E\n(.*)\z/s;
+    $last //= '';
+    if ($exit_code != 0 || $last !~ /^--- PASS: \Q$test\E /m) {
+        print "FAIL: $test $desc (exit code $exit_code)\n";
+        print "Full log: $log\n";
+        print $last;
+        exit 1;
+    }
+}
+
+# Seeds the test databases (the first Go test of this MTR test does), copies
+# the fixture rows to 10240 keys and runs the load.
+go_test('TestBatchFeatureStoreLoad', FS_LOAD => 1);
+
+print "PASS\n";
+exit 0;
+END_OF_PERL
+
+--source suite/rdrs2-golang/include/cleanup_testdbs.inc

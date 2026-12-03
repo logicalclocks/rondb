@@ -33,6 +33,7 @@
 #include "metadata.hpp"
 #include "error_strings.h"
 #include "metrics.hpp"
+#include "parallel_for.hpp"
 
 #include <cstddef>
 #include <cstring>
@@ -45,6 +46,7 @@
 #include <unordered_map>
 #include <vector>
 #include <EventLogger.hpp>
+#include <algorithm>
 #include <ArenaMalloc.hpp>
 #include <util/require.h>
 
@@ -277,6 +279,29 @@ std::shared_ptr<RestErrorCode>
   return fsError;
 }
 
+/* Below this many entries feature values are decoded on the request
+ * thread: waking helpers costs more than it saves. */
+static constexpr std::size_t kParallelMinEntries = 4;
+/* At most one decode helper per this many entries (16 rows of 512-element
+ * arrays are about 0.2 ms of Avro decoding), so a helper is woken only
+ * when it has enough work to pay for the wakeup. */
+static constexpr std::size_t kRowsPerHelper = 16;
+
+std::size_t FeatureDecodeHelpers(
+  std::size_t entries,
+  const metadata::FeatureViewMetadata &featureView) {
+  /* At most one helper per kRowsPerHelper entries, so a medium batch
+   * leaves helpers to other requests. A feature view without complex
+   * features has too little work per entry to gain, and would only take
+   * CPU from other requests under load. */
+  if (entries < kParallelMinEntries || featureView.complexFeatures.empty()) {
+    return 0;
+  }
+  return std::min<std::size_t>(
+    rdrs_parallel::helpers(),
+    std::max<std::size_t>(1, entries / kRowsPerHelper));
+}
+
 std::tuple<std::vector<std::vector<char>>,
  feature_store_data_structs::FeatureStatus,
    std::vector<feature_store_data_structs::DetailedStatus>,
@@ -335,8 +360,11 @@ std::tuple<std::vector<std::vector<char>>,
           operationId, featureName);
         if (auto it = featureView.featureIndexLookup.find(featureIndexKey);
           it != featureView.featureIndexLookup.end()) {
-          if (auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
-            decoderIt != featureView.complexFeatures.end()) {
+          auto decoderIt = featureView.complexFeatures.find(featureIndexKey);
+          /* A NULL complex feature is null, not an Avro value: decoding the
+           * text null failed the whole entry. */
+          if (decoderIt != featureView.complexFeatures.end() &&
+              !response.getBody().isNullValue(i)) {
             std::vector<Uint8> value = response.getBody().getComplexValue(i);
             auto deserResult =
               DeserialiseComplexFeature(value, decoderIt->second);
@@ -347,12 +375,12 @@ std::tuple<std::vector<std::vector<char>>,
               std::get<0>(deserResult)->Error());
             } else {
               use_compressed = false;
-              (featureValues)[it->second] = std::get<1>(deserResult);
+              (featureValues)[it->second] =
+                std::move(std::get<1>(deserResult));
             }
           } else {
-            std::vector<char> value =
+            (featureValues)[it->second] =
               response.getBody().getValueArray(i);
-            (featureValues)[it->second] = value;
           }
         }
       }
@@ -412,7 +440,7 @@ std::tuple<std::vector<std::vector<char>>,
                      value);
     }
   }
-  return {featureValues, status, arrDetailedStatus, err};
+  return {std::move(featureValues), status, std::move(arrDetailedStatus), err};
 }
 
 void FillPrimaryKey(
@@ -438,79 +466,93 @@ void FillPrimaryKey(
   }
 }
 
-std::vector<PKReadParams>
-GetBatchPkReadParams(
-  const metadata::FeatureViewMetadata &metadata,
-  const std::unordered_map<std::string, std::vector<char>> &entries) {
-  auto batchReadParams = std::vector<PKReadParams>();
+std::vector<PKReadTemplate>
+GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata) {
+  std::vector<PKReadTemplate> templates;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    std::string_view testDb = fgFeature.featureStoreName;
-    std::string testTable =
-        fgFeature.featureGroupName + "_" +
-        std::to_string(fgFeature.featureGroupVersion);
-
     if (fgFeature.isSpine()) {
       continue;
     }
-
-    std::vector<PKReadFilter> filters;
-    std::vector<PKReadReadColumn> columns;
-
+    PKReadTemplate t;
+    t.fgFeature = &fgFeature;
+    t.db = fgFeature.featureStoreName;
+    t.table = fgFeature.featureGroupName + "_" +
+              std::to_string(fgFeature.featureGroupVersion);
     for (const auto &feature : fgFeature.features) {
       if (metadata.primaryKeyMap.find(
             metadata::GetServingKey(feature.joinIndex, feature.name)) ==
           metadata.primaryKeyMap.end()) {
         PKReadReadColumn readCol;
         readCol.column = feature.name;
-        columns.push_back(readCol);
+        t.columns.push_back(readCol);
       }
     }
-    for (const auto &servingKey : fgFeature.primaryKeyMap) {
-      // Fill in value of required entry as original entry may not be required.
-      std::string_view pkCol = servingKey.featureName;
-      DEB_FS_CTRL("servingKey.featureName: %s, servingKey.requiredEntry: %s"
-                  ", servingKey.prefix: %s",
-                  servingKey.featureName.c_str(),
-                  servingKey.requiredEntry.c_str(),
-                  servingKey.prefix.c_str());
-      if (entries.find(servingKey.requiredEntry) != entries.end()) {
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.requiredEntry);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else if (entries.find(servingKey.prefix + servingKey.featureName) !=
-                 entries.end()) {
-        // Also Fallback and use feature name with prefix.
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.prefix + servingKey.featureName);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else if (entries.find(servingKey.featureName) != entries.end()) {
-        // Fallback and use the raw feature name so as to be consistent
-        // with python client. Also add feature name with prefix.
-        PKReadFilter filter;
-        filter.column = pkCol;
-        filter.value  = entries.at(servingKey.featureName);
-        filters.push_back(filter);
-        DEB_FS_CTRL("Add filter on column %s, line: %u",
-                    std::string(filter.column).c_str(), __LINE__);
-      } else {
-        DEB_FS_CTRL("No filter added");
-      }
+    t.operationId = metadata::GetFeatureGroupKeyByTDFeature(fgFeature);
+    templates.push_back(std::move(t));
+  }
+  return templates;
+}
+
+PKReadParams
+GetPkReadParams(
+  const PKReadTemplate &t,
+  const std::unordered_map<std::string, std::vector<char>> &entries) {
+  const auto &fgFeature = *t.fgFeature;
+  std::vector<PKReadFilter> filters;
+  filters.reserve(fgFeature.primaryKeyMap.size());
+  for (const auto &servingKey : fgFeature.primaryKeyMap) {
+    DEB_FS_CTRL("servingKey.featureName: %s, servingKey.requiredEntry: %s"
+                ", servingKey.prefix: %s",
+                servingKey.featureName.c_str(),
+                servingKey.requiredEntry.c_str(),
+                servingKey.prefix.c_str());
+    // Fill in value of required entry as original entry may not be required.
+    // Then fall back to the feature name with prefix, and then to the raw
+    // feature name so as to be consistent with the python client.
+    auto it = entries.find(servingKey.requiredEntry);
+    if (it == entries.end()) {
+      it = entries.find(servingKey.prefix + servingKey.featureName);
     }
-    std::string opId = metadata::GetFeatureGroupKeyByTDFeature(fgFeature);
-    auto param = PKReadParams();
-    param.path.db = testDb;
-    param.path.table = testTable;
-    param.filters = filters;
-    param.readColumns = columns;
-    param.operationId = opId;
-    batchReadParams.push_back(param);
-    DEB_FS_CTRL("Add PKReadParams: %s", param.to_string().c_str());
+    if (it == entries.end()) {
+      it = entries.find(servingKey.featureName);
+    }
+    if (it == entries.end()) {
+      DEB_FS_CTRL("No filter added");
+      continue;
+    }
+    PKReadFilter &filter = filters.emplace_back();
+    filter.column = servingKey.featureName;
+    filter.value = it->second;
+    DEB_FS_CTRL("Add filter on column %s", std::string(filter.column).c_str());
+  }
+  auto param = PKReadParams();
+  param.path.db = t.db;
+  param.path.table = t.table;
+  param.filters = std::move(filters);
+  param.readColumns = t.columns;
+  param.operationId = t.operationId;
+  param.rowSizeHint = fgFeature.rowSizeHint.get();
+  DEB_FS_CTRL("Add PKReadParams: %s", param.to_string().c_str());
+  return param;
+}
+
+std::vector<RS_RowSizeHint *>
+GetRowSizeHints(const std::vector<PKReadParams> &readParams) {
+  std::vector<RS_RowSizeHint *> hints;
+  hints.reserve(readParams.size());
+  for (const PKReadParams &param : readParams) {
+    hints.push_back(param.rowSizeHint);
+  }
+  return hints;
+}
+
+std::vector<PKReadParams>
+GetBatchPkReadParams(
+  const metadata::FeatureViewMetadata &metadata,
+  const std::unordered_map<std::string, std::vector<char>> &entries) {
+  auto batchReadParams = std::vector<PKReadParams>();
+  for (const auto &t : GetPkReadTemplates(metadata)) {
+    batchReadParams.push_back(GetPkReadParams(t, entries));
   }
   return batchReadParams;
 }
@@ -553,7 +595,17 @@ RS_Status process_responses(ArenaMalloc *amalloc,
                             RS_Buffer *req_views,
                             Uint32 noOps,
                             BatchResponseJSON &response) {
-  for (unsigned int i = 0; i < noOps; i++) {
+  return process_responses(amalloc, resp_chain, req_views, 0, noOps,
+                           response);
+}
+
+RS_Status process_responses(ArenaMalloc *amalloc,
+                            const RS_BufferChain &resp_chain,
+                            RS_Buffer *req_views,
+                            Uint32 first,
+                            Uint32 last,
+                            BatchResponseJSON &response) {
+  for (unsigned int i = first; i < last; i++) {
     auto pkReadResponseWithCode = BatchResponseJSON::CreateNewSubResponse();
     auto pkReadResponse = pkReadResponseWithCode.getBody();
 
@@ -724,7 +776,7 @@ void FeatureStoreCtrl::featureStore(
     }
     // Validate
     DEB_FS_CTRL("Validate Batch PK Read Params for Feature Store request");
-    for (auto readParam : readParams) {
+    for (auto &readParam : readParams) {
 
       RS_Status status = readParam.validate();
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
@@ -786,6 +838,8 @@ void FeatureStoreCtrl::featureStore(
     // pk_batch_read
     {
       DEB_FS_CTRL("Perform Batch PK Read for Feature Store request");
+      const std::vector<RS_RowSizeHint *> rowSizeHints =
+        GetRowSizeHints(readParams);
       RS_Status status = pk_batch_read((void*)&amalloc,
                                        noOps,
                                        true,
@@ -794,7 +848,10 @@ void FeatureStoreCtrl::featureStore(
                                        currentThreadIndex,
                                        rl_identity.empty() ? nullptr
                                                            : rl_identity.c_str(),
-                                       (unsigned int)rl_identity.size());
+                                       (unsigned int)rl_identity.size(),
+                                       nullptr,
+                                       nullptr,
+                                       rowSizeHints.data());
       if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
         DEB_FS_CTRL("pk_batch_read failed: http_code: %u, message: %s",

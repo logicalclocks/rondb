@@ -17,7 +17,9 @@
   },
   "RonDB": {
       "Mgmds": [ { "IP": "@cluster_config.ndb_mgmd.1.1.HostName",
-                   "Port": @cluster_config.ndb_mgmd.1.1.PortNumber } ]
+                   "Port": @cluster_config.ndb_mgmd.1.1.PortNumber } ],
+      "OpRetryInitialDelayInMS": @OpRetryInitialDelayInMS,
+      "OpRetryJitterInMS": @OpRetryJitterInMS
   },
   "Security": {
     "InsecureAllowAll": @InsecureAllowAll,

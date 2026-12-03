@@ -1,0 +1,13 @@
+# Config for batch_node_restart: the suite's config, with the data-node ids
+# pinned and exported, so the test can restart ONE node.
+!include suite/rdrs2-golang/my.cnf
+
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+[ENV]
+NDB_NDBD_1_NODEID=             @cluster_config.ndbd.1.1.NodeId
+NDB_NDBD_2_NODEID=             @cluster_config.ndbd.2.1.NodeId
