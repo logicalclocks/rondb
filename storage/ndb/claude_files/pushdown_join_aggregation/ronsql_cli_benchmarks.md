@@ -511,7 +511,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Query | Original | Rewritten | Result of the rewrite |
 |-------|----------|-----------|-----------------------|
 | Q1 pricing summary | yes, the official text | yes (table scan asked for with `USE INDEX ()`) | same |
-| Q2 minimum cost supplier | no | yes, three CTEs and a projection, part read once | same |
+| Q2 minimum cost supplier | no | yes, three CTEs, part read once; the main query filters and sorts the last one | same |
 | Q3 shipping priority | yes, the official text | | |
 | Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
@@ -640,6 +640,63 @@ optimiser's part is to make the choice without being told: replace a chain
 of lookups into small tables that ends in a filter by the list of keys
 that pass, when the list is short. That needs the row counts RonSQL does
 not have (see "no selectivity estimate" above).
+
+**2026-12-03: the supplier's columns travel through the CTEs.** `eu`
+reads `supplier` and `nation` for every row, so it now carries the columns
+of the result (`s_acctbal`, `s_name`, `s_address`, `s_phone`, `s_comment`,
+`n_name`) as GROUP BY columns, `cand` carries them on, and the main query
+filters and sorts `cand` without a join. Measured by the maintainer at
+scale factor 0.2 with `.bench_tpch rewritten q2 1 100 ronsql` and
+`.bench_ronsql @<file> 1 100` (average latency of 100 requests, first
+batch from `x-ronsql-phases`):
+
+| Form | Latency | First batch | Rows RonSQL receives |
+|------|---------|-------------|----------------------|
+| before (main query joins `supplier` and `nation`) | 7.48 ms | 6.97 ms | 297 |
+| after | 7.14 ms (7.2 ms in a first run) | 6.64 ms | 99 |
+
+Both return 99 rows. The rows of the new form have not been compared with
+MySQL's yet (`.bench_tpch verify q2 rewritten`): `s_acctbal`, a DECIMAL,
+is now a GROUP BY column of two CTEs and the first sort key of the main
+query.
+
+Where the time of the form before went, the same day, each statement run
+with `.bench_ronsql @<file> 1 100`:
+
+| Statement | Latency |
+|-----------|---------|
+| `part` with both conditions, counted | 2.44 ms |
+| `part` with `p_size = 15` only, counted | 2.46 ms |
+| `part` and `partsupp`, counted | 3.12 ms |
+| `part`, `partsupp` and `supplier`, counted | 4.06 ms |
+| the five tables of `eu`, counted | 5.65 ms |
+| the body of `eu` as a query (121 groups) | 5.88 ms |
+| `eu` as a CTE, read back | 6.07 ms |
+| the whole statement | 7.48 ms |
+
+- **The scan:** the LIKE costs nothing; the 2.4 ms are the 40,000 rows.
+- **`nation` and `region`:** 1.6 ms for 656 lookups each (5.65 against
+  4.06 ms).
+- **What follows `eu`:** 1.4 ms for `min_cost`, `cand` and the main query.
+- **DBSPJ per request:** 2,166 reads (656 each of `supplier`, `nation` and
+  `region` in `eu`, 99 each of `supplier` and `nation` in the main query),
+  535 not found (the regions that are not EUROPE), 8 fragment scans.
+
+Tried the same day and not taken:
+
+- **The European nation keys as a CTE**, joined to `supplier` by a CTE
+  lookup in place of the `nation` and `region` joins: 7.5 ms against
+  7.5 ms. Its 656 lookups are in a CTE body, which the batching of
+  274c2ff6757 and 11250a065b4 does not cover.
+- **A CTE keyed on (part, minimum cost)**, joined from `eu` in the main
+  query in place of `cand`: 7.74 ms against 7.48 ms.
+- **The five nation keys typed in**, the IN list of the note above: the
+  body of `eu` alone takes 4.26 ms against 5.88 ms, and the statement
+  6.14 ms against 7.74 ms (both with the CTE of the item before). That
+  confirms the note's estimate. Decided 2026-12-03: not to be built, a
+  list of constants does not scale.
+- **An index on `p_size`:** not an index TPC-H allows (clause 1.5.7), so
+  not created.
 
 ### Q4: the CTE starts from the orders of the quarter
 

@@ -232,9 +232,11 @@ ORDER BY l_returnflag, l_linestatus;`,
 		Missing: []string{"subquery-joined", "subquery-correlation", "subquery-cap"},
 		Note: "The rewrite reads part once: the first CTE has a row per part and European supplier, the second takes " +
 			"the minimum per part from it, the third puts the two costs beside each other (DOUBLE outputs of one CTE, " +
-			"so they can be compared), and the main query projects from that without joining region again. No MTR " +
-			"test covers a CTE scan joined to a CTE lookup inside a CTE body, MIN over a looked-up CTE output or " +
-			"DOUBLE = DOUBLE between two outputs of a CTE.",
+			"so they can be compared), and the main query filters and sorts the third, with no join. The first CTE " +
+			"reads supplier and nation for every row, so it carries the columns of the result as GROUP BY columns " +
+			"and the third carries them on: reading the two tables again in the main query took 0.3 of 7.5 ms more " +
+			"at scale factor 0.2. No MTR test covers a CTE scan joined to a CTE lookup inside a CTE body, MIN over a " +
+			"looked-up CTE output or DOUBLE = DOUBLE between two outputs of a CTE.",
 		Official: `SELECT s.s_acctbal, s.s_name, n.n_name, p.p_partkey, p.p_mfgr,
        s.s_address, s.s_phone, s.s_comment
 FROM part AS p, supplier AS s, partsupp AS ps, nation AS n, region AS r
@@ -252,6 +254,8 @@ ORDER BY s.s_acctbal DESC, n.n_name, s.s_name, p.p_partkey
 LIMIT 100;`,
 		Rewritten: `WITH eu AS (
   SELECT ps1.ps_partkey AS pk, ps1.ps_suppkey AS sk, pt.p_mfgr AS mfgr,
+         s1.s_acctbal AS acctbal, s1.s_name AS sname, s1.s_address AS addr,
+         s1.s_phone AS phone, s1.s_comment AS scomment, n1.n_name AS nname,
          MIN(ps1.ps_supplycost) AS cost
   FROM part AS pt
   JOIN partsupp AS ps1 ON ps1.ps_partkey = pt.p_partkey
@@ -259,24 +263,27 @@ LIMIT 100;`,
   JOIN nation AS n1 ON n1.n_nationkey = s1.s_nationkey
   JOIN region AS r1 ON r1.r_regionkey = n1.n_regionkey
   WHERE pt.p_size = 15 AND pt.p_type LIKE '%BRASS' AND r1.r_name = 'EUROPE'
-  GROUP BY ps1.ps_partkey, ps1.ps_suppkey, pt.p_mfgr),
+  GROUP BY ps1.ps_partkey, ps1.ps_suppkey, pt.p_mfgr, s1.s_acctbal, s1.s_name,
+           s1.s_address, s1.s_phone, s1.s_comment, n1.n_name),
 min_cost AS (
   SELECT eu.pk AS mpk, MIN(eu.cost) AS mc
   FROM eu
   GROUP BY eu.pk),
 cand AS (
   SELECT eu.pk AS cpk, eu.sk AS csk, eu.mfgr AS cmfgr,
+         eu.acctbal AS cacctbal, eu.sname AS csname, eu.addr AS caddr,
+         eu.phone AS cphone, eu.scomment AS ccomment, eu.nname AS cnname,
          MIN(eu.cost) AS cost, MIN(min_cost.mc) AS mincost
   FROM eu
   JOIN min_cost ON min_cost.mpk = eu.pk
-  GROUP BY eu.pk, eu.sk, eu.mfgr)
-SELECT s.s_acctbal, s.s_name, n.n_name, cand.cpk AS p_partkey,
-       cand.cmfgr AS p_mfgr, s.s_address, s.s_phone, s.s_comment
+  GROUP BY eu.pk, eu.sk, eu.mfgr, eu.acctbal, eu.sname, eu.addr,
+           eu.phone, eu.scomment, eu.nname)
+SELECT cand.cacctbal AS s_acctbal, cand.csname AS s_name, cand.cnname AS n_name,
+       cand.cpk AS p_partkey, cand.cmfgr AS p_mfgr, cand.caddr AS s_address,
+       cand.cphone AS s_phone, cand.ccomment AS s_comment
 FROM cand
-JOIN supplier AS s ON s.s_suppkey = cand.csk
-JOIN nation AS n ON n.n_nationkey = s.s_nationkey
 WHERE cand.cost = cand.mincost
-ORDER BY s.s_acctbal DESC, n.n_name, s.s_name, cand.cpk
+ORDER BY cand.cacctbal DESC, cand.cnname, cand.csname, cand.cpk
 LIMIT 100;`,
 	},
 	{
