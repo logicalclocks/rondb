@@ -1,6 +1,7 @@
 # Batched CTE lookups per owner node (CTE_LOOKUP_BATCH_REQ)
 
-**Status: IMPLEMENTED, not built or tested (2026-12-03).** Design
+**Status: IMPLEMENTED and tested (2026-12-03; results recorded in
+08ae782fe59, measurements in §10).** Design
 approved 2026-12-03 with the proposals of §8 (gate 26.10.1; 64 keys per
 signal, no slicing in v1; batched LEFT leaves keep T_BUFFER_ROW), except
 that, at the implementation's approval, CTE lookups in CTE bodies were
@@ -195,7 +196,7 @@ end, as for the hits, which already go to the owner's state today.
 3. Should v1 include CTE lookups inside CTE bodies (feeding a CTE's aggregation)? The proposal included them, since the owner path is the same; at the implementation's approval (2026-12-03) they were moved to a later step, and `cte_lookup_plan_batching` leaves a lookup with an enclosing CTE (`m_cteId != RNIL`) per row.
 4. Should T_BUFFER_ROW stay on batched LEFT leaves in v1? The proposal keeps it and drops it later.
 
-## 9. Implementation (2026-12-03, not built or tested)
+## 9. Implementation (2026-12-03)
 
 ### 9.1 P0: the owner's NULL row is today's
 
@@ -367,6 +368,8 @@ results are not reported yet; these are the first timings.
   DBSPJ, so it still probes per row in v1; that accounts for an estimated
   35-40 ms of the 121 ms. Batching such middle lookups is the next step,
   `cte_lookup_batch_intermediate_plan.md` (design approved 2026-12-03).
+  With it (11250a065b4, 8cbbc5a7dd8) the query takes 63 ms; see that
+  document's §5.
 - **No effect expected** on the `.bench_tpch` forms of Q13 and Q22: none
   of them probes a CTE per row (Q13's derived table and its rewrite are
   CTE scans, Q22 is a NOT EXISTS anti-join on orders). `.bench_ronsql
