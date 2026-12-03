@@ -274,6 +274,17 @@ static constexpr Uint32 ZCORRUPT_KEY_UNABLE_TO_XFRM = 290;
 static constexpr Uint32 MaxCorrelationId = (1 << 12);
 
 /**
+ * The correlation ids of the rows a leaf scan sends to the API stay
+ * below 0x8000.  A leaf's ids are not parent ids, so they are not held
+ * to MaxCorrelationId, but the API keeps the top bit of a 16-bit tuple
+ * id for its firstMatch skip flag (skipTupleFlag in
+ * NdbQueryOperation.cpp, which asserts that it is clear), and DBLQH
+ * forms a row's id as corrIdStart plus the row's number in its batch,
+ * so an id of 0x10000 would also carry into the parent id above it.
+ */
+static constexpr Uint32 MaxLeafCorrelationId = (1 << 15);
+
+/**
  * Limits for job-buffer congestion control, counted in number of
  * outstanding signal in a SPJ-request:
  *
@@ -14881,16 +14892,25 @@ Uint32 Dbspj::scanFrag_getBatchSize(Ptr<TreeNode> treeNodePtr,
   const ScanFragReq *org =
       reinterpret_cast<const ScanFragReq *>(data.m_scanFragReq);
 
-  const Uint32 availableCorrIds = MaxCorrelationId - data.m_corrIdStart;
   /**
    * Available 'Batch Rows' is limited both by the max specified
-   * batch size, and for any node being a parent node, also the
-   * max number of 12-bit parent correlation ids
+   * batch size, and by the correlation ids left in this batch
+   * (scanFrag_corrIdLimit): for any node being a parent node the
+   * 12-bit parent correlation ids, for a leaf whose rows go to the API
+   * the ids below MaxLeafCorrelationId.  Every fragment request of a
+   * batch takes its quota of ids however few rows it returns, so a leaf
+   * that started its fragments over several rounds of one batch could
+   * hand the API ids of 0x8000 and more (TPC-H Q13 pushed by MySQL:
+   * the NdbResultStream::buildResultCorrelations assert).
    */
-  availableBatchRows =
-      (treeNodePtr.p->isLeaf())
-          ? (org->batch_size_rows - data.m_totalRows)
-          : MIN((org->batch_size_rows - data.m_totalRows), availableCorrIds);
+  availableBatchRows = org->batch_size_rows - data.m_totalRows;
+  const Uint32 corrIdLimit = scanFrag_corrIdLimit(treeNodePtr);
+  if (corrIdLimit != 0) {
+    const Uint32 availableCorrIds = (data.m_corrIdStart < corrIdLimit)
+                                        ? (corrIdLimit - data.m_corrIdStart)
+                                        : 0;
+    availableBatchRows = MIN(availableBatchRows, availableCorrIds);
+  }
   availableBatchBytes = org->batch_size_bytes - data.m_totalBytes;
 
   /**
@@ -14905,6 +14925,26 @@ Uint32 Dbspj::scanFrag_getBatchSize(Ptr<TreeNode> treeNodePtr,
       batchSizeRows = batchLimitedByBytes;
   }
   return batchSizeRows;
+}
+
+/**
+ * The correlation ids the rows of a scan may take in one batch, from
+ * corrIdStart 0: MaxCorrelationId for a parent node (its ids are the
+ * 12-bit parent ids of its children's rows), MaxLeafCorrelationId for a
+ * leaf whose rows go to the API.  0, no limit, for a leaf whose rows
+ * stay in the data node: an aggregation leaf (fed to its aggregation in
+ * DBLQH) and a CTE materialization scan (fed to the CTE's state); no
+ * API receives their ids.
+ */
+Uint32 Dbspj::scanFrag_corrIdLimit(Ptr<TreeNode> treeNodePtr) const {
+  if (!treeNodePtr.p->isLeaf()) {
+    return MaxCorrelationId;
+  }
+  if (treeNodePtr.p->m_bits &
+      (TreeNode::T_AGGREGATE_LEAF | TreeNode::T_CTE_SCAN)) {
+    return 0;
+  }
+  return MaxLeafCorrelationId;
 }
 
 /**
@@ -15363,10 +15403,13 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
        * the 'parent-row-correlation-id' may be. Thus, if rows
        * from this scan may be 'parents', number of rows in batch
        * should not exceed what could be represented in 12 bits.
-       * See also Dbspj::scanFrag_fixupBound()
+       * See also Dbspj::scanFrag_fixupBound().  The rows of a leaf
+       * that go to the API stay below MaxLeafCorrelationId
+       * (scanFrag_corrIdLimit, scanFrag_getBatchSize).
        */
-      ndbassert(treeNodePtr.p->isLeaf() ||
-                data.m_corrIdStart + bs_rows <= MaxCorrelationId);
+      ndbassert(scanFrag_corrIdLimit(treeNodePtr) == 0 ||
+                data.m_corrIdStart + bs_rows <=
+                    scanFrag_corrIdLimit(treeNodePtr));
 
       if (fragPtr.p->m_state != ScanFragHandle::SFH_NOT_STARTED) {
         // Skip forward to the frags that we should send.
@@ -16597,6 +16640,14 @@ void Dbspj::scanFrag_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
   Uint32 bs_rows =
       MIN(org->batch_size_rows / data.m_parallelism,
           MAX_PARALLEL_OP_PER_SCAN_SPJ);
+  /* The correlation ids of the batch start at 0 here: keep the quotas of
+   * all its fragments within them (scanFrag_corrIdLimit).  A leaf's
+   * batch_size_rows is the API's rows per fragment times its fragments
+   * per worker, which can pass MaxLeafCorrelationId. */
+  const Uint32 corrIdLimit = scanFrag_corrIdLimit(treeNodePtr);
+  if (corrIdLimit != 0) {
+    bs_rows = MIN(bs_rows, corrIdLimit / data.m_parallelism);
+  }
   const Uint32 bs_bytes = org->batch_size_bytes / data.m_parallelism;
   ndbassert(bs_rows > 0);
 

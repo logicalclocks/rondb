@@ -2325,6 +2325,9 @@ class Dbspj : public SimulatedBlock {
   Uint32 scanFrag_getBatchSize(Ptr<TreeNode> treeNodePtr,
                                Uint32 &availableBatchBytes,
                                Uint32 &availableBatchRows);
+  /* The correlation ids a scan's rows may take in one batch, 0 for no
+   * limit (MaxCorrelationId, MaxLeafCorrelationId). */
+  Uint32 scanFrag_corrIdLimit(Ptr<TreeNode> treeNodePtr) const;
 
   Uint32 scanFrag_parallelism(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr, Uint32 batchRows);
