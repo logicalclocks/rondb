@@ -27,7 +27,9 @@
 #include "my_config.h"
 #include "util/require.h"
 
+#include <atomic>
 #include <cmath>
+#include <mutex>
 
 #include "my_byteorder.h"
 #include "my_sys.h"
@@ -668,6 +670,275 @@ static const int ndb_wild_prefix = '\\';
 static const int ndb_wild_one = '_';
 static const int ndb_wild_many = '%';
 
+/*
+ * The ASCII fast path of LIKE (RONDB-1124, see
+ * storage/ndb/claude_files/pushdown_join_aggregation/
+ * like_ascii_fast_path_plan.md).
+ *
+ * The wildcmp of each collation listed below reads the value and the
+ * pattern one character at a time, and whether a character of the
+ * value matches a character of the pattern depends on those two
+ * characters only (strings/):
+ *   latin1_swedish_ci          my_wildcmp_8bit: sort_order[] of the bytes
+ *   latin1_bin, binary         my_wildcmp_bin: the bytes
+ *   utf8mb3_general_ci,        my_wildcmp_unicode: the caseinfo sort
+ *   utf8mb4_general_ci           weights of the characters
+ *   utf8mb3_bin, utf8mb4_bin,  my_wildcmp_mb_bin: the bytes
+ *   utf8mb4_0900_bin
+ *   utf8mb4_0900_ai_ci,        my_wildcmp_uca: my_uca_charcmp_900, the
+ *   utf8mb4_0900_as_cs           weights of the characters
+ * In each of them a byte below 0x80 is one character, the ASCII one.
+ * For an ASCII value and a pattern without '_' and without the escape,
+ * LIKE is then: split the pattern at '%' into pieces; the piece before
+ * the first '%' must be at the start of the value, the piece after the
+ * last '%' at its end, after the first one, and the pieces between in
+ * that order in between, a character of a piece matching the character
+ * of the value under it.  wildcmp searches every place of each piece
+ * (and stops when a later piece is nowhere in the rest of the value);
+ * taking the first place of each piece between gives the same answer,
+ * as a piece placed earlier leaves more of the value to the ones after
+ * it.  like_ascii_match does that.
+ *
+ * Which bytes match is a table per collation, fold[128]: value byte v
+ * matches pattern byte p when fold[v] == fold[p].  The table is derived
+ * from the collation's own wildcmp, from the one-character value v and
+ * the one-character pattern p, for every v below 0x80 and every p that
+ * the fast path takes in a pattern, and then checked against wildcmp
+ * for all of them, with the pattern p and with the pattern '%p' (the
+ * search after a '%' compares there).  A collation that fails the check
+ * gets no fast path.  In utf8mb4_0900_ai_ci a control character such as
+ * 0x01 has no weights: it matches another such character but no
+ * printable one, so its fold is that of no pattern byte.
+ *
+ * The collation numbers are fixed (they are stored in table
+ * definitions), and the name is compared as well before a table is
+ * derived.  A tailored UCA collation such as utf8mb4_es_trad_0900_ai_ci
+ * and the ucs2, utf16 and utf32 ones (a byte below 0x80 is not a
+ * character there) are not on the list.
+ *
+ * init_like_ascii_fast_path derives the tables of all collations on the
+ * list once, into like_ascii_storage (static, never freed), and
+ * publishes each with a release store into like_ascii_tables, which
+ * LIKE reads with an acquire load.  The data node calls it in
+ * ndbd_run() before its block threads start, so the derivation (about
+ * 23,500 one-character wildcmp calls per collation) never runs in a
+ * signal.  LIKE never derives a table: in a process that did not call
+ * init_like_ascii_fast_path (mysqld, an API program) every collation
+ * uses wildcmp.
+ */
+namespace {
+
+struct LikeAsciiCollation {
+  Uint32 number;
+  const char *name;
+};
+
+constexpr LikeAsciiCollation like_ascii_collations[] = {
+    {8, "latin1_swedish_ci"},   {33, "utf8mb3_general_ci"},
+    {45, "utf8mb4_general_ci"}, {46, "utf8mb4_bin"},
+    {47, "latin1_bin"},         {63, "binary"},
+    {83, "utf8mb3_bin"},        {255, "utf8mb4_0900_ai_ci"},
+    {278, "utf8mb4_0900_as_cs"}, {309, "utf8mb4_0900_bin"}};
+
+constexpr Uint32 like_ascii_collation_count =
+    sizeof(like_ascii_collations) / sizeof(like_ascii_collations[0]);
+
+constexpr Uint32 like_ascii_fold_size = 0x80;
+
+/* The fold of a value byte that matches no pattern byte */
+constexpr Uint8 like_ascii_no_class = 0xFF;
+
+/* The table of each collation on the list, written once */
+Uint8 like_ascii_storage[like_ascii_collation_count][like_ascii_fold_size];
+
+/* By collation number: the table in like_ascii_storage of a collation
+ * that has the fast path, nullptr for every other one */
+std::atomic<const Uint8 *> like_ascii_tables[MY_ALL_CHARSETS_SIZE];
+
+std::once_flag like_ascii_once;
+
+/* The number of collations init_like_ascii_fast_path published */
+Uint32 like_ascii_published = 0;
+
+/* A byte the fast path takes as a character of a pattern */
+inline bool like_ascii_literal(int b) {
+  return b >= 0x20 && b <= 0x7E && b != ndb_wild_many && b != ndb_wild_one &&
+         b != ndb_wild_prefix;
+}
+
+/* Whether cs's wildcmp matches the one-character value v to pattern */
+bool like_ascii_wildcmp_match(const CHARSET_INFO *cs, int v,
+                              const char *pattern, size_t patternLen) {
+  const char value = static_cast<char>(v);
+  return (*cs->coll->wildcmp)(cs, &value, &value + 1, pattern,
+                              pattern + patternLen, ndb_wild_prefix,
+                              ndb_wild_one, ndb_wild_many) == 0;
+}
+
+/*
+ * Derive the table of cs into fold from its wildcmp and check it.
+ * Returns false when cs is not ASCII-compatible or its LIKE does not
+ * fit a table.
+ */
+bool like_ascii_derive(const CHARSET_INFO *cs, Uint8 *fold) {
+  /* A byte below 0x80 is one character, the ASCII one */
+  if (cs->mbminlen != 1) return false;
+  for (int b = 0; b < 0x80; b++) {
+    const uint8_t ch = static_cast<uint8_t>(b);
+    my_wc_t wc = 0;
+    if ((*cs->cset->mb_wc)(cs, &wc, &ch, &ch + 1) != 1 ||
+        wc != static_cast<my_wc_t>(b)) {
+      return false;
+    }
+  }
+  /* The fold of v is the first pattern byte that v matches */
+  for (int v = 0; v < 0x80; v++) {
+    fold[v] = like_ascii_no_class;
+    for (int p = 0x20; p <= 0x7E; p++) {
+      if (!like_ascii_literal(p)) continue;
+      const char single = static_cast<char>(p);
+      if (like_ascii_wildcmp_match(cs, v, &single, 1)) {
+        fold[v] = static_cast<Uint8>(p);
+        break;
+      }
+    }
+  }
+  /* v matches p exactly when their folds are equal, at the start of a
+   * pattern and after a '%' */
+  for (int v = 0; v < 0x80; v++) {
+    for (int p = 0x20; p <= 0x7E; p++) {
+      if (!like_ascii_literal(p)) continue;
+      const bool same = (fold[v] == fold[p]);
+      const char anchored[1] = {static_cast<char>(p)};
+      const char floating[2] = {static_cast<char>(ndb_wild_many),
+                                static_cast<char>(p)};
+      if (like_ascii_wildcmp_match(cs, v, anchored, 1) != same ||
+          like_ascii_wildcmp_match(cs, v, floating, 2) != same) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/*
+ * Derive and publish the table of every collation on the list that this
+ * process has, whose name is the listed one and whose LIKE fits a
+ * table.
+ */
+void like_ascii_init_once() {
+  for (Uint32 i = 0; i < like_ascii_collation_count; i++) {
+    const Uint32 number = like_ascii_collations[i].number;
+    const CHARSET_INFO *cs = get_charset(number, MYF(0));
+    if (cs == nullptr || cs->number != number || cs->m_coll_name == nullptr ||
+        strcmp(cs->m_coll_name, like_ascii_collations[i].name) != 0) {
+      continue;
+    }
+    if (!like_ascii_derive(cs, like_ascii_storage[i])) continue;
+    like_ascii_tables[number].store(like_ascii_storage[i],
+                                    std::memory_order_release);
+    like_ascii_published++;
+  }
+}
+
+/* The table of cs, or nullptr when cs has no fast path */
+inline const Uint8 *like_ascii_fold(const CHARSET_INFO *cs) {
+  if (unlikely(cs->number >= MY_ALL_CHARSETS_SIZE)) return nullptr;
+  return like_ascii_tables[cs->number].load(std::memory_order_acquire);
+}
+
+/*
+ * LIKE of an ASCII value and a pattern of '%' and characters, fold
+ * telling which bytes match: 0 for a match, 1 for none.
+ */
+int like_ascii_match(const Uint8 *fold, const uchar *value, unsigned valueLen,
+                     const uchar *pattern, unsigned patternLen) {
+  /* The piece before the first '%' is at the start of the value */
+  unsigned pi = 0;
+  unsigned vi = 0;
+  while (pi < patternLen && pattern[pi] != ndb_wild_many) {
+    if (vi == valueLen || fold[value[vi]] != fold[pattern[pi]]) return 1;
+    pi++;
+    vi++;
+  }
+  if (pi == patternLen) {
+    /* No '%': the pattern is the whole value */
+    return (vi == valueLen) ? 0 : 1;
+  }
+  /* The piece after the last '%' is at the end, after the first piece */
+  unsigned pe = patternLen;
+  while (pattern[pe - 1] != ndb_wild_many) pe--;
+  const unsigned lastLen = patternLen - pe;
+  if (valueLen - vi < lastLen) return 1;
+  const unsigned ve = valueLen - lastLen;
+  for (unsigned k = 0; k < lastLen; k++) {
+    if (fold[value[ve + k]] != fold[pattern[pe + k]]) return 1;
+  }
+  /* Each piece between, in order, at its first place in value[vi, ve);
+   * pattern[pe - 1] is the last '%' */
+  while (pi < pe) {
+    if (pattern[pi] == ndb_wild_many) {
+      pi++;
+      continue;
+    }
+    unsigned pieceEnd = pi + 1;
+    while (pattern[pieceEnd] != ndb_wild_many) pieceEnd++;
+    const unsigned pieceLen = pieceEnd - pi;
+    const Uint8 first = fold[pattern[pi]];
+    for (;;) {
+      if (ve - vi < pieceLen) return 1;
+      if (fold[value[vi]] == first) {
+        unsigned k = 1;
+        while (k < pieceLen && fold[value[vi + k]] == fold[pattern[pi + k]]) {
+          k++;
+        }
+        if (k == pieceLen) break;
+      }
+      vi++;
+    }
+    vi += pieceLen;
+    pi = pieceEnd;
+  }
+  return 0;
+}
+
+}  // namespace
+
+int NdbSqlUtil::like_ascii_fast_path(const CHARSET_INFO *cs,
+                                     const uchar *value, unsigned valueLen,
+                                     const uchar *pattern,
+                                     unsigned patternLen) {
+  const Uint8 *fold = like_ascii_fold(cs);
+  if (fold == nullptr) return LikeAsciiNotApplicable;
+  /* The pattern comes with the row: '%' and characters only */
+  for (unsigned i = 0; i < patternLen; i++) {
+    const int b = pattern[i];
+    if (b != ndb_wild_many && !like_ascii_literal(b)) {
+      return LikeAsciiNotApplicable;
+    }
+  }
+  /* The value: no byte of 0x80 or more, 8 bytes at a time */
+  Uint64 bits = 0;
+  unsigned pos = 0;
+  for (; pos + 8 <= valueLen; pos += 8) {
+    Uint64 word;
+    memcpy(&word, value + pos, 8);
+    bits |= word;
+  }
+  for (; pos < valueLen; pos++) bits |= value[pos];
+  if ((bits & 0x8080808080808080ULL) != 0) return LikeAsciiNotApplicable;
+  return like_ascii_match(fold, value, valueLen, pattern, patternLen);
+}
+
+bool NdbSqlUtil::has_like_ascii_fast_path(const CHARSET_INFO *cs) {
+  return like_ascii_fold(cs) != nullptr;
+}
+
+Uint32 NdbSqlUtil::init_like_ascii_fast_path() {
+  std::call_once(like_ascii_once, like_ascii_init_once);
+  return like_ascii_published;
+}
+
 int NdbSqlUtil::likeChar(const void *info, const void *p1, unsigned n1,
                          const void *p2, unsigned n2) {
   const char *v1 = (const char *)p1;
@@ -675,6 +946,9 @@ int NdbSqlUtil::likeChar(const void *info, const void *p1, unsigned n1,
   const CHARSET_INFO *cs = (const CHARSET_INFO *)(info);
   // strip end spaces to match (incorrect) MySQL behaviour
   n1 = (unsigned)(*cs->cset->lengthsp)(cs, v1, n1);
+  const int fast = like_ascii_fast_path(cs, (const uchar *)v1, n1,
+                                        (const uchar *)v2, n2);
+  if (fast != LikeAsciiNotApplicable) return fast;
   int k = (*cs->coll->wildcmp)(cs, v1, v1 + n1, v2, v2 + n2, ndb_wild_prefix,
                                ndb_wild_one, ndb_wild_many);
   return k == 0 ? 0 : +1;
@@ -698,6 +972,8 @@ int NdbSqlUtil::likeVarchar(const void *info, const void *p1, unsigned n1,
       const char *w1 = (const char *)v1 + lb;
       const char *w2 = (const char *)v2;
       const CHARSET_INFO *cs = (const CHARSET_INFO *)(info);
+      const int fast = like_ascii_fast_path(cs, v1 + lb, m1, v2, m2);
+      if (fast != LikeAsciiNotApplicable) return fast;
       int k =
           (*cs->coll->wildcmp)(cs, w1, w1 + m1, w2, w2 + m2, ndb_wild_prefix,
                                ndb_wild_one, ndb_wild_many);
@@ -725,6 +1001,8 @@ int NdbSqlUtil::likeLongvarchar(const void *info, const void *p1, unsigned n1,
       const char *w1 = (const char *)v1 + lb;
       const char *w2 = (const char *)v2;
       const CHARSET_INFO *cs = (const CHARSET_INFO *)(info);
+      const int fast = like_ascii_fast_path(cs, v1 + lb, m1, v2, m2);
+      if (fast != LikeAsciiNotApplicable) return fast;
       int k =
           (*cs->coll->wildcmp)(cs, w1, w1 + m1, w2, w2 + m2, ndb_wild_prefix,
                                ndb_wild_one, ndb_wild_many);
@@ -2255,6 +2533,455 @@ static void testsubstr() {
                                 sizeof(out)) == -1);
 }
 
+/*
+ * like_ascii_fast_path (RONDB-1124): the ASCII fast path of LIKE must
+ * answer as the collation's wildcmp does.  For each collation on its
+ * list: edge cases with known answers, values and patterns the fast
+ * path must leave to wildcmp, and random cases from a fixed seed.  A
+ * random value is 0-100 bytes of letters of both cases, digits,
+ * punctuation, spaces, '%', '_', '\' and control characters, now and
+ * then with a byte of 0x80 or more; a pattern is pieces of the value
+ * in order (some with the case changed) or random pieces, joined by
+ * one or more '%', with or without a '%' first and last, or a pattern
+ * without '%', now and then with a '_', '\', control or non-ASCII
+ * byte.  Each case is compared with wildcmp through the helper and
+ * through the LIKE functions of VARCHAR, LONGVARCHAR and CHAR (CHAR
+ * without its trailing spaces), and the helper must take the fast path
+ * exactly when it applies.  Collations not on the list must not take
+ * it.
+ */
+
+static const unsigned like_max_value = 100;
+static const unsigned like_max_pattern = 128;
+
+/* Generator with a fixed seed: the same cases and counts in every run */
+class LikeRand {
+ public:
+  explicit LikeRand(Uint64 state) : m_state(state) {}
+  /* 0 .. m - 1 */
+  Uint32 next(Uint32 m) {
+    m_state += 0x9E3779B97F4A7C15ULL;
+    Uint64 z = m_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return static_cast<Uint32>(z % m);
+  }
+
+ private:
+  Uint64 m_state;
+};
+
+struct LikeCounts {
+  Uint32 cases;
+  Uint32 matches;
+  Uint32 fast;
+};
+
+static const char like_letters[] =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const char like_common[] = "aAbBcCeEsS";
+static const char like_punct[] = "0123456789.,;:!?-'\"()[]{}<>/@#&*+=~^`|$%_\\";
+static const uchar like_controls[] = {0x00, 0x01, 0x09, 0x0A,
+                                      0x0D, 0x1F, 0x7F};
+
+/* What the LIKE functions return from wildcmp */
+static int like_oracle(const CHARSET_INFO *cs, const uchar *v, unsigned vn,
+                       const uchar *p, unsigned pn) {
+  const char *value = (const char *)v;
+  const char *pattern = (const char *)p;
+  const int k =
+      (*cs->coll->wildcmp)(cs, value, value + vn, pattern, pattern + pn,
+                           ndb_wild_prefix, ndb_wild_one, ndb_wild_many);
+  return k == 0 ? 0 : 1;
+}
+
+/* The gate of the fast path, written out again */
+static bool like_value_ascii(const uchar *v, unsigned vn) {
+  for (unsigned i = 0; i < vn; i++) {
+    if (v[i] >= 0x80) return false;
+  }
+  return true;
+}
+
+static bool like_pattern_ascii(const uchar *p, unsigned pn) {
+  for (unsigned i = 0; i < pn; i++) {
+    const int b = p[i];
+    if (b == '%') continue;
+    if (b < 0x20 || b > 0x7E || b == '_' || b == '\\') return false;
+  }
+  return true;
+}
+
+/*
+ * One case: value v, pattern p, collation cs.  binary: cs is
+ * my_charset_bin and the binary types are called.  listed: cs is on the
+ * list of the fast path.  pad: bytes after the value in the column.
+ */
+static void like_check(const CHARSET_INFO *cs, bool binary, bool listed,
+                       const uchar *v, unsigned vn, const uchar *p,
+                       unsigned pn, unsigned pad, LikeCounts *counts) {
+  typedef NdbSqlUtil::Type T;
+  const void *info = binary ? nullptr : cs;
+  const int expected = like_oracle(cs, v, vn, p, pn);
+  const int fast = NdbSqlUtil::like_ascii_fast_path(cs, v, vn, p, pn);
+  const bool applies =
+      listed && like_pattern_ascii(p, pn) && like_value_ascii(v, vn);
+  chk1((fast != NdbSqlUtil::LikeAsciiNotApplicable) == applies);
+  if (applies) chk1(fast == expected);
+
+  uchar buf[2 + like_max_value + 8];
+  require(vn <= like_max_value && pad <= 8);
+
+  /* VARCHAR: a 1-byte length, the value, the rest of the column */
+  buf[0] = (uchar)vn;
+  memcpy(buf + 1, v, vn);
+  memset(buf + 1 + vn, 'x', pad);
+  NdbSqlUtil::Like *const likeVar =
+      NdbSqlUtil::getType(binary ? T::Varbinary : T::Varchar).m_like;
+  chk1((*likeVar)(info, buf, 1 + vn + pad, p, pn) == expected);
+
+  /* LONGVARCHAR: a 2-byte length */
+  buf[0] = (uchar)(vn & 0xFF);
+  buf[1] = (uchar)(vn >> 8);
+  memcpy(buf + 2, v, vn);
+  memset(buf + 2 + vn, 'x', pad);
+  NdbSqlUtil::Like *const likeLong =
+      NdbSqlUtil::getType(binary ? T::Longvarbinary : T::Longvarchar).m_like;
+  chk1((*likeLong)(info, buf, 2 + vn + pad, p, pn) == expected);
+
+  /* CHAR: the value padded with spaces, which LIKE does not see */
+  memcpy(buf, v, vn);
+  memset(buf + vn, ' ', pad);
+  const unsigned stripped =
+      (unsigned)(*cs->cset->lengthsp)(cs, (const char *)buf, vn + pad);
+  const int expectedChar = like_oracle(cs, buf, stripped, p, pn);
+  NdbSqlUtil::Like *const likeFixed =
+      NdbSqlUtil::getType(binary ? T::Binary : T::Char).m_like;
+  chk1((*likeFixed)(info, buf, vn + pad, p, pn) == expectedChar);
+
+  counts->cases++;
+  if (expected == 0) counts->matches++;
+  if (applies) counts->fast++;
+}
+
+static uchar like_random_char(LikeRand &rnd) {
+  const Uint32 r = rnd.next(100);
+  if (r < 40) {
+    return (uchar)like_common[rnd.next((Uint32)sizeof(like_common) - 1)];
+  }
+  if (r < 65) {
+    return (uchar)like_letters[rnd.next((Uint32)sizeof(like_letters) - 1)];
+  }
+  if (r < 80) return ' ';
+  if (r < 94) {
+    return (uchar)like_punct[rnd.next((Uint32)sizeof(like_punct) - 1)];
+  }
+  return like_controls[rnd.next((Uint32)sizeof(like_controls))];
+}
+
+static unsigned like_random_value(LikeRand &rnd, uchar *v) {
+  const unsigned vn = rnd.next(like_max_value + 1);
+  for (unsigned i = 0; i < vn; i++) v[i] = like_random_char(rnd);
+  /* Now and then a byte of 0x80 or more */
+  if (vn > 0 && rnd.next(10) == 0) {
+    v[rnd.next(vn)] = (uchar)(0x80 + rnd.next(0x80));
+  }
+  return vn;
+}
+
+static void like_put(uchar *p, unsigned *pn, uchar b) {
+  require(*pn < like_max_pattern);
+  p[(*pn)++] = b;
+}
+
+/* A byte of the value taken into the pattern: perhaps with the other
+ * case, and mostly not a byte the fast path leaves to wildcmp */
+static uchar like_pattern_char(LikeRand &rnd, uchar b, bool flip) {
+  if (flip && rnd.next(2) == 0) {
+    if (b >= 'a' && b <= 'z') return (uchar)(b - 'a' + 'A');
+    if (b >= 'A' && b <= 'Z') return (uchar)(b - 'A' + 'a');
+  }
+  const bool literal =
+      b >= 0x20 && b <= 0x7E && b != '%' && b != '_' && b != '\\';
+  if (!literal && rnd.next(10) != 0) return 'q';
+  return b;
+}
+
+static void like_percents(LikeRand &rnd, uchar *p, unsigned *pn) {
+  const Uint32 n = (rnd.next(5) == 0) ? 2 + rnd.next(2) : 1;
+  for (Uint32 i = 0; i < n; i++) like_put(p, pn, '%');
+}
+
+/*
+ * A piece of the pattern: a piece of the value from *from on (where 0:
+ * anywhere after it, 1: at it, 2: at the end of the value), or random
+ * characters, perhaps none.
+ */
+static void like_piece(LikeRand &rnd, const uchar *v, unsigned vn,
+                       unsigned *from, int where, bool flip, uchar *p,
+                       unsigned *pn) {
+  if (*from >= vn || rnd.next(5) == 0) {
+    const unsigned len = rnd.next(5);
+    for (unsigned i = 0; i < len; i++) {
+      like_put(p, pn,
+               (uchar)like_common[rnd.next((Uint32)sizeof(like_common) - 1)]);
+    }
+    return;
+  }
+  const unsigned left = vn - *from;
+  const unsigned len = 1 + rnd.next(left < 8 ? left : 8);
+  unsigned start = *from;
+  if (where == 2) {
+    start = vn - len;
+  } else if (where == 0) {
+    start += rnd.next(left - len + 1);
+  }
+  for (unsigned i = start; i < start + len; i++) {
+    like_put(p, pn, like_pattern_char(rnd, v[i], flip));
+  }
+  *from = start + len;
+}
+
+static unsigned like_random_pattern(LikeRand &rnd, const uchar *v,
+                                    unsigned vn, uchar *p) {
+  unsigned pn = 0;
+  unsigned from = 0;
+  const bool flip = (rnd.next(4) == 0);
+  if (rnd.next(8) == 0) {
+    /* No '%': the whole value or a piece of it */
+    if (rnd.next(2) == 0) {
+      for (unsigned i = 0; i < vn; i++) {
+        like_put(p, &pn, like_pattern_char(rnd, v[i], flip));
+      }
+    } else {
+      like_piece(rnd, v, vn, &from, 0, flip, p, &pn);
+    }
+  } else {
+    const bool lead = (rnd.next(2) == 0);
+    const bool trail = (rnd.next(2) == 0);
+    const Uint32 pieces = 1 + rnd.next(3);
+    if (lead) like_percents(rnd, p, &pn);
+    for (Uint32 i = 0; i < pieces; i++) {
+      if (i > 0) like_percents(rnd, p, &pn);
+      int where = 0;
+      if (i == 0 && !lead && rnd.next(4) != 0) where = 1;
+      if (i + 1 == pieces && !trail && rnd.next(4) != 0) where = 2;
+      like_piece(rnd, v, vn, &from, where, flip, p, &pn);
+    }
+    if (trail) like_percents(rnd, p, &pn);
+  }
+  /* Now and then a byte the fast path leaves to wildcmp */
+  if (rnd.next(10) == 0) {
+    static const uchar odd[] = {'_', '\\', 0x01, 0x7F, 0xC3, 0xE9, 0x80};
+    const unsigned at = rnd.next(pn + 1);
+    like_put(p, &pn, 0);
+    memmove(p + at + 1, p + at, pn - 1 - at);
+    p[at] = odd[rnd.next((Uint32)sizeof(odd))];
+  }
+  return pn;
+}
+
+struct LikeEdgeCase {
+  const char *value;
+  const char *pattern;
+  int insensitive;  // the answer of a case-insensitive collation
+  int sensitive;    // the answer of a case-sensitive or binary one
+};
+
+static const LikeEdgeCase like_edge_cases[] = {
+    {"", "", 0, 0},
+    {"", "%", 0, 0},
+    {"", "%%", 0, 0},
+    {"", "a", 1, 1},
+    {"a", "", 1, 1},
+    {"abc", "abc", 0, 0},
+    {"ABC", "abc", 0, 1},
+    {"abc", "ab", 1, 1},
+    {"ab", "abc", 1, 1},
+    {"abc", "a%c", 0, 0},
+    {"ac", "a%c", 0, 0},
+    {"ab", "a%%b", 0, 0},
+    {"abc", "%c", 0, 0},
+    {"abcabc", "%abc", 0, 0},
+    {"abcab", "%abc", 1, 1},
+    {"aaab", "%aab", 0, 0},
+    {"aXbXc", "%x%x%", 0, 1},
+    {"ab", "ab%b", 1, 1},
+    {"aba", "ab%ba", 1, 1},
+    {"abba", "ab%ba", 0, 0},
+    {"abab", "%ab%ab%", 0, 0},
+    {"aab", "%ab%ab%", 1, 1},
+    {"special requests", "%special%requests%", 0, 0},
+    {"Special Requests", "%special%requests%", 0, 1},
+    {"requests special", "%special%requests%", 1, 1},
+    {"furiously special foxes; requests sleep", "%special%requests%", 0, 0},
+    {"x\001y", "xy", 1, 1},
+    {"x\001y", "x%y", 0, 0},
+    {"a\001", "a", 1, 1},
+    {"a\001", "a%", 0, 0},
+    {"ab ", "ab", 1, 1},
+    {"ab", "ab ", 1, 1},
+    {"a%b", "a%b", 0, 0},
+    {"a_b", "a%", 0, 0},
+    {"a\\b", "a%b", 0, 0},
+    {"special", "zz%", 1, 1},
+    {"zz top", "zz%", 0, 0},
+    {"Zz top", "zz%", 0, 1},
+};
+
+/* Values and patterns that the fast path must leave to wildcmp */
+static const char *const like_odd_values[] = {
+    "sp\xC3\xA9"
+    "cial requests",
+    "sp\xE9"
+    "cial requests",
+    "special requests\x80"};
+static const char *const like_odd_patterns[] = {
+    "%sp_cial%",      "%special\\%",
+    "%spe\001cial%",  "%spe\177cial%",
+    "%sp\xC3\xA9"
+    "cial%",
+    "%sp\xE9"
+    "cial%",          "special requests_"};
+
+static void like_collation(const CHARSET_INFO *cs, const char *name,
+                           bool binary, bool listed, bool ci,
+                           Uint32 randomCases) {
+  LikeCounts counts = {0, 0, 0};
+  chk1(NdbSqlUtil::has_like_ascii_fast_path(cs) == listed);
+
+  const unsigned edgeCount =
+      sizeof(like_edge_cases) / sizeof(like_edge_cases[0]);
+  for (unsigned i = 0; i < edgeCount; i++) {
+    const LikeEdgeCase &e = like_edge_cases[i];
+    const uchar *v = (const uchar *)e.value;
+    const uchar *p = (const uchar *)e.pattern;
+    const unsigned vn = (unsigned)strlen(e.value);
+    const unsigned pn = (unsigned)strlen(e.pattern);
+    if (listed) {
+      const int answer = ci ? e.insensitive : e.sensitive;
+      chk1(like_oracle(cs, v, vn, p, pn) == answer);
+      chk1(NdbSqlUtil::like_ascii_fast_path(cs, v, vn, p, pn) == answer);
+    }
+    like_check(cs, binary, listed, v, vn, p, pn, i % 4, &counts);
+  }
+
+  const unsigned oddValues =
+      sizeof(like_odd_values) / sizeof(like_odd_values[0]);
+  const unsigned oddPatterns =
+      sizeof(like_odd_patterns) / sizeof(like_odd_patterns[0]);
+  static const char *const plainPatterns[] = {"%special%", "%requests"};
+  static const char *const plainValues[] = {"special requests",
+                                            "Special requests!"};
+  for (unsigned i = 0; i < oddValues; i++) {
+    const uchar *v = (const uchar *)like_odd_values[i];
+    const unsigned vn = (unsigned)strlen(like_odd_values[i]);
+    for (unsigned j = 0; j < 2; j++) {
+      const uchar *p = (const uchar *)plainPatterns[j];
+      const unsigned pn = (unsigned)strlen(plainPatterns[j]);
+      chk1(NdbSqlUtil::like_ascii_fast_path(cs, v, vn, p, pn) ==
+           NdbSqlUtil::LikeAsciiNotApplicable);
+      like_check(cs, binary, listed, v, vn, p, pn, j, &counts);
+    }
+  }
+  for (unsigned i = 0; i < oddPatterns; i++) {
+    const uchar *p = (const uchar *)like_odd_patterns[i];
+    const unsigned pn = (unsigned)strlen(like_odd_patterns[i]);
+    for (unsigned j = 0; j < 2; j++) {
+      const uchar *v = (const uchar *)plainValues[j];
+      const unsigned vn = (unsigned)strlen(plainValues[j]);
+      chk1(NdbSqlUtil::like_ascii_fast_path(cs, v, vn, p, pn) ==
+           NdbSqlUtil::LikeAsciiNotApplicable);
+      like_check(cs, binary, listed, v, vn, p, pn, j, &counts);
+    }
+  }
+
+  LikeRand rnd(0x5EEDBA5EULL + cs->number);
+  uchar v[like_max_value];
+  uchar p[like_max_pattern];
+  for (Uint32 i = 0; i < randomCases; i++) {
+    const unsigned vn = like_random_value(rnd, v);
+    const unsigned pn = like_random_pattern(rnd, v, vn, p);
+    like_check(cs, binary, listed, v, vn, p, pn, rnd.next(4), &counts);
+  }
+
+  ll0("testlikeascii " << name << ": " << counts.cases << " cases, "
+                       << counts.matches << " matches, " << counts.fast
+                       << " took the fast path");
+  /* The cases are not all one answer, and on the list most are fast */
+  chk1(counts.matches > 0 && counts.matches < counts.cases);
+  if (listed) {
+    chk1(counts.fast * 4 >= counts.cases);
+  } else {
+    chk1(counts.fast == 0);
+  }
+}
+
+static void testlikeascii() {
+  ll0("testlikeascii");
+  /* As ndbd_run() does: every collation on the list gets its table, and
+   * a second call derives nothing again */
+  chk1(NdbSqlUtil::init_like_ascii_fast_path() == 10);
+  chk1(NdbSqlUtil::init_like_ascii_fast_path() == 10);
+  struct Listed {
+    Uint32 number;
+    const char *name;
+    bool ci;
+  };
+  static const Listed listed[] = {{8, "latin1_swedish_ci", true},
+                                  {33, "utf8mb3_general_ci", true},
+                                  {45, "utf8mb4_general_ci", true},
+                                  {46, "utf8mb4_bin", false},
+                                  {47, "latin1_bin", false},
+                                  {63, "binary", false},
+                                  {83, "utf8mb3_bin", false},
+                                  {255, "utf8mb4_0900_ai_ci", true},
+                                  {278, "utf8mb4_0900_as_cs", false},
+                                  {309, "utf8mb4_0900_bin", false}};
+  for (const Listed &c : listed) {
+    /* The binary types use my_charset_bin, the others a collation as
+     * DBTUP has it */
+    const bool binary = (c.number == 63);
+    const CHARSET_INFO *cs =
+        binary ? &my_charset_bin : NdbSqlUtil::get_collation(c.number);
+    chk1(cs != nullptr && cs->number == c.number);
+    chk1(strcmp(cs->m_coll_name, c.name) == 0);
+    like_collation(cs, c.name, binary, true, c.ci, 20000);
+  }
+
+  /* é is two bytes in UTF-8, and matches e in utf8mb4_0900_ai_ci: an
+   * ASCII-only comparison would say no match */
+  const CHARSET_INFO *ai = NdbSqlUtil::get_collation(255);
+  const char *accented = like_odd_values[0];
+  const uchar *special = (const uchar *)"%special%";
+  chk1(like_oracle(ai, (const uchar *)accented, (unsigned)strlen(accented),
+                   special, 9) == 0);
+
+  /* Not on the list: a byte below 0x80 is one character, but LIKE
+   * differs (tailored UCA, other UCA versions, ascii) */
+  static const char *const notListed[] = {
+      "utf8mb4_unicode_ci", "utf8mb4_unicode_520_ci", "utf8mb4_0900_as_ci",
+      "utf8mb4_es_trad_0900_ai_ci", "latin1_german2_ci", "ascii_general_ci"};
+  for (const char *name : notListed) {
+    const CHARSET_INFO *cs = get_charset_by_name(name, MYF(0));
+    chk1(cs != nullptr);
+    like_collation(cs, name, false, false, false, 3000);
+  }
+  /* Not on the list: a byte below 0x80 is not a character */
+  static const char *const wide[] = {"ucs2_general_ci", "utf16_general_ci",
+                                     "utf32_general_ci"};
+  const uchar *abc = (const uchar *)"abc";
+  const uchar *anyB = (const uchar *)"%b%";
+  for (const char *name : wide) {
+    const CHARSET_INFO *cs = get_charset_by_name(name, MYF(0));
+    chk1(cs != nullptr);
+    chk1(!NdbSqlUtil::has_like_ascii_fast_path(cs));
+    chk1(NdbSqlUtil::like_ascii_fast_path(cs, abc, 3, anyB, 3) ==
+         NdbSqlUtil::LikeAsciiNotApplicable);
+  }
+}
+
 static int testmain() {
   ndb_init();
 #ifdef NDB_USE_GET_ENV
@@ -2276,6 +3003,7 @@ static int testmain() {
   testcollation();  // once: it checks first-time initialisation
   testcomparevalues();
   testsubstr();
+  testlikeascii();
   if (seed == 0)
     ll0("random seed: loop number");
   else {

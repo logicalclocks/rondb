@@ -239,6 +239,48 @@ class NdbSqlUtil {
                                     const CHARSET_INFO **cs);
 
   /**
+   * like_ascii_fast_path returns this when it does not apply.
+   */
+  static constexpr int LikeAsciiNotApplicable = -2;
+
+  /**
+   * LIKE without the collation's wildcmp, for an ASCII value and a
+   * pattern whose only wildcard is '%' (RONDB-1124).  value is the
+   * value without its length prefix (a CHAR value already without its
+   * trailing spaces), pattern the pattern, both valueLen / patternLen
+   * bytes.  Returns 0 when value matches pattern, 1 when it does not,
+   * as cs->coll->wildcmp with the escape '\', the wildcards '_' and '%'
+   * would answer, or LikeAsciiNotApplicable, and the caller asks
+   * wildcmp: when cs is not one of the collations whose LIKE compares
+   * one character with one character (has_like_ascii_fast_path), when
+   * the pattern has a byte other than '%' and printable ASCII
+   * (0x20-0x7E) or has '_' or '\', or when the value has a byte of
+   * 0x80 or more.  likeChar, likeVarchar, likeLongvarchar and the
+   * binary ones call it first.
+   */
+  static int like_ascii_fast_path(const CHARSET_INFO *cs, const uchar *value,
+                                  unsigned valueLen, const uchar *pattern,
+                                  unsigned patternLen);
+
+  /**
+   * True when like_ascii_fast_path applies to collation cs:
+   * init_like_ascii_fast_path ran, cs is on its list and its table,
+   * derived from cs->coll->wildcmp, passed the check.
+   */
+  static bool has_like_ascii_fast_path(const CHARSET_INFO *cs);
+
+  /**
+   * Derive the tables of like_ascii_fast_path for every collation on its
+   * list (about 23,500 one-character wildcmp calls each) and publish
+   * them; returns how many collations have the fast path.  Runs once
+   * per process, later calls return the same number.  The data node
+   * calls it in ndbd_run() before its block threads start, so no signal
+   * pays for it.  Without this call like_ascii_fast_path never applies
+   * and LIKE uses wildcmp.
+   */
+  static Uint32 init_like_ascii_fast_path();
+
+  /**
    * Convert attribute data to/from network byte order
    * This method converts the passed data of the passed type
    * between host and network byte order.

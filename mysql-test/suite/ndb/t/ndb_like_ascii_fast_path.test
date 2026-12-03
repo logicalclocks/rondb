@@ -1,0 +1,158 @@
+--source include/have_ndb.inc
+
+# RONDB-1124: the ASCII fast path of LIKE in the data nodes
+# (NdbSqlUtil::like_ascii_fast_path, see storage/ndb/claude_files/
+# pushdown_join_aggregation/like_ascii_fast_path_plan.md).
+#
+# A LIKE condition pushed to the data nodes is evaluated by
+# NdbSqlUtil::likeChar / likeVarchar / likeLongvarchar (and the binary
+# ones).  They now answer without the collation's wildcmp when the
+# collation is on the fast path's list, the value is ASCII and the
+# pattern has no wildcard but '%' and no escape.  The answer must be
+# the one wildcmp gives, so every LIKE and NOT LIKE below runs with the
+# condition pushed and again with engine_condition_pushdown=off, where
+# mysqld evaluates it, and the rows must be the same.
+#
+#   t_ai      utf8mb4_0900_ai_ci (on the list)
+#   t_bin     utf8mb4_bin (on the list)
+#   t_latin1  latin1_swedish_ci (on the list)
+#
+# Columns: v VARCHAR(60) has a 1-byte length (likeVarchar), c CHAR(60)
+# loses its trailing spaces before LIKE (likeChar), lv VARCHAR(300) has
+# a 2-byte length in both character sets (likeLongvarchar, as TPC-H's
+# o_comment VARCHAR(79) in utf8mb4), vb VARBINARY(60) uses the binary
+# collation (likeVarbinary).  The rows are mostly ASCII, with mixed
+# case, punctuation, a tab, a backslash, '%' and '_' in values, a
+# control character that UCA ignores in sorting but not in LIKE, and
+# some non-ASCII rows (which take wildcmp; in utf8mb4_0900_ai_ci and
+# latin1_swedish_ci 'é' matches 'e').  The patterns include the TPC-H
+# Q13 pattern, patterns the fast path takes and patterns it leaves to
+# wildcmp ('_', the escape, non-ASCII).
+
+set @save_optimizer_switch = @@session.optimizer_switch;
+SET optimizer_switch = 'engine_condition_pushdown=on';
+
+CREATE TABLE t_ai (
+  id INT NOT NULL PRIMARY KEY,
+  v VARCHAR(60),
+  c CHAR(60),
+  lv VARCHAR(300),
+  vb VARBINARY(60)
+) ENGINE=NDB CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE TABLE t_bin (
+  id INT NOT NULL PRIMARY KEY,
+  v VARCHAR(60),
+  c CHAR(60),
+  lv VARCHAR(300)
+) ENGINE=NDB CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+
+CREATE TABLE t_latin1 (
+  id INT NOT NULL PRIMARY KEY,
+  v VARCHAR(60),
+  c CHAR(60),
+  lv VARCHAR(300)
+) ENGINE=NDB CHARACTER SET latin1 COLLATE latin1_swedish_ci;
+
+INSERT INTO t_ai (id, v) VALUES
+  (1, 'special requests'),
+  (2, 'Special Requests'),
+  (3, 'SPECIAL REQUESTS'),
+  (4, 'furiously special foxes; requests sleep blithely'),
+  (5, 'requests special'),
+  (6, 'specialrequests'),
+  (7, 'special requests   '),
+  (8, ''),
+  (9, NULL),
+  (10, 'special'),
+  (11, 'requests'),
+  (12, 'quickly. special, final requests!'),
+  (13, 'speci al requests'),
+  (14, 'xx special yy requests zz'),
+  (15, 'Spécial requests'),
+  (16, 'special réquests'),
+  (17, 'naïve special requests'),
+  (18, 'special%requests'),
+  (19, 'special_requests'),
+  (20, 'special\\requests'),
+  (21, 'S P E C I A L'),
+  (22, 'special\trequests'),
+  (23, CONCAT('special', CHAR(1 USING utf8mb4), 'requests')),
+  (24, CONCAT('special', CHAR(1 USING utf8mb4), ' requests')),
+  (25, ' special requests'),
+  (26, 'Straße special requests'),
+  (27, 's'),
+  (28, '%'),
+  (29, 'zz top'),
+  (30, 'ZZ Top');
+UPDATE t_ai SET c = v, lv = v, vb = v;
+INSERT INTO t_bin SELECT id, v, c, lv FROM t_ai;
+INSERT INTO t_latin1 SELECT id, v, c, lv FROM t_ai;
+
+# The columns the include runs LIKE on
+CREATE TABLE like_cols (
+  n INT NOT NULL PRIMARY KEY,
+  tab VARCHAR(16) NOT NULL,
+  col VARCHAR(8) NOT NULL
+) ENGINE=NDB;
+INSERT INTO like_cols VALUES
+  (1, 't_ai', 'v'), (2, 't_ai', 'c'), (3, 't_ai', 'lv'), (4, 't_ai', 'vb'),
+  (5, 't_bin', 'v'), (6, 't_bin', 'c'), (7, 't_bin', 'lv'),
+  (8, 't_latin1', 'v'), (9, 't_latin1', 'c'), (10, 't_latin1', 'lv');
+
+--echo # The LIKE conditions are pushed to the data nodes
+--replace_column 4 # 10 # 11 #
+EXPLAIN SELECT id FROM t_ai WHERE v LIKE '%special%requests%';
+--replace_column 4 # 10 # 11 #
+EXPLAIN SELECT id FROM t_ai WHERE c NOT LIKE '%special%requests%';
+--replace_column 4 # 10 # 11 #
+EXPLAIN SELECT id FROM t_ai WHERE lv NOT LIKE '%special%requests%';
+--replace_column 4 # 10 # 11 #
+EXPLAIN SELECT id FROM t_bin WHERE lv LIKE 'special%';
+--replace_column 4 # 10 # 11 #
+EXPLAIN SELECT id FROM t_latin1 WHERE lv NOT LIKE 'zz%';
+
+--echo # Patterns the fast path takes
+--let $like_must_push = 1
+--let $pat = '%special%requests%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = 'zz%'
+--source ndb_like_ascii_fast_path.inc
+--let $like_must_push = 0
+--let $pat = 'special%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%requests'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = 'Special requests'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = 'special requests'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%SPECIAL%REQUESTS%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%special requests'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%requests %'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = 'special%requests'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%s%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = 's'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = ''
+--source ndb_like_ascii_fast_path.inc
+
+--echo # Patterns the fast path leaves to wildcmp
+--let $pat = '%special_requests%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%special\\%requests%'
+--source ndb_like_ascii_fast_path.inc
+--let $pat = '%spécial%'
+--source ndb_like_ascii_fast_path.inc
+
+DROP TABLE t_ai, t_bin, t_latin1, like_cols;
+set @@session.optimizer_switch = @save_optimizer_switch;
