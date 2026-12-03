@@ -370,7 +370,10 @@ spellings would need new macro machinery.</p>
     batch, in per-operation mode each transaction is tagged with its operation's identity. A
     batch over one identity, the common case, runs exactly as before; a mixed batch costs one
     transaction per extra identity. An operation whose database has no identity runs untagged
-    while the others are metered.</dd>
+    while the others are metered. A pooled <code>Ndb</code> object holds 1024 open
+    transactions, so in single-transaction mode a batch over more than 1024 identities is
+    refused with 400 before any transaction starts, instead of failing part way with NDB
+    error 4006.</dd>
 </dl>
 
 <h3>6.4 feature-store <span class="tag">POST /0.1.0/feature_store</span></h3>
