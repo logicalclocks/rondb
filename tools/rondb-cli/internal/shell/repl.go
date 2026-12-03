@@ -4618,6 +4618,7 @@ func isSQLCommand(lower string) bool {
 	sqlKeywords := []string{
 		"select", "insert", "update", "delete", "create", "drop", "alter",
 		"show", "describe", "explain", "use", "grant", "revoke", "truncate",
+		"with",
 	}
 	for _, kw := range sqlKeywords {
 		if strings.HasPrefix(lower, kw) {
