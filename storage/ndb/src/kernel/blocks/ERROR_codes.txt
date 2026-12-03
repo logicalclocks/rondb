@@ -84,6 +84,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
 5131: Hold ONE CTE lookup 50 ms via a delayed signal to self (cleared after use).
       The local copy records the requester's connection generation and is
       discarded without a reply if the requester disconnects or reconnects.
+      A CTE_LOOKUP_BATCH_REQ is held the same way (one batch of probes).
 5132: REF ONE null-row injection (joinAggNullRowReqImpl, cleared after use)
 5133: Delay every inbound JOIN_AGG_REDISTRIBUTE_REQ 200 ms while set
 5134: Arm before a CTE query: queue all incoming redistribution rows,
@@ -112,7 +113,8 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       the coordinator, so the paused sender survives the kill.
       A matching local owner state also emits CTE_RONSQL_REDIST_HELD
       with node, cookie=extra, requester and coordinator for RonSQL MTR.
-5141: Hold EVERY inbound CTE_LOOKUP_REQ, 200 ms at a time, until cleared. The
+5141: Hold EVERY inbound CTE_LOOKUP_REQ and CTE_LOOKUP_BATCH_REQ, 200 ms at a
+      time, until cleared. The
       first remote request held by an instance emits InfoEvent
       "[CTE_NF3_LOOKUP_HELD node=<node> iteration=<extra>]" (once per
       instance; extra is the test iteration, its top bit marks the event
@@ -271,7 +273,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17543 (17530-17542 RonDB)
+Next DBSPJ 17544 (17530-17543 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1364,3 +1366,6 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
        fragments of a parent row's prune interval (partition hash fanout),
        after the range went to the first fragment of the interval
        (cleared when it fires)
+17543: cte_lookup_append: a batch of CTE lookups (CTE_LOOKUP_BATCH_REQ,
+       cte_lookup_batch_plan.md) is sent at 2 keys instead of 64, so that
+       one parent batch needs several batches per owner node (while set)

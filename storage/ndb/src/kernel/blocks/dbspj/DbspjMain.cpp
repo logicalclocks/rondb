@@ -1830,6 +1830,10 @@ void Dbspj::execSCAN_FRAGREQ(Signal *signal) {
         }
       }
 
+      /* With the CTE flags known: which CTE lookups send their probes
+       * in CTE_LOOKUP_BATCH_REQ (cte_lookup_batch_plan.md). */
+      cte_lookup_plan_batching(requestPtr);
+
       /**
        * Root TreeNode in Request takes ownership of keyPtr
        * section when build has completed.
@@ -6607,7 +6611,7 @@ const Dbspj::OpInfo Dbspj::g_CteLookupOpInfo = {
     0,                          // execSCAN_FRAGREF
     0,                          // execSCAN_FRAGCONF
     &Dbspj::cte_lookup_parent_row,
-    0,                          // parent_batch_complete
+    &Dbspj::cte_lookup_parent_batch_complete,  // batched lookups only
     0,                          // parent_batch_repeat
     0,                          // parent_batch_cleanup
     0,                          // execSCAN_NEXTREQ
@@ -6652,6 +6656,9 @@ Uint32 Dbspj::cte_lookup_build(Build_context &ctx, Ptr<Request> requestPtr,
     treeNodePtr.p->m_info = &g_CteLookupOpInfo;
     /* cleanup_common() can run after any subsequent build failure. */
     treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo = nullptr;
+    /* cte_lookup_plan_batching decides batching after the build. */
+    treeNodePtr.p->m_cteLookup_data.m_batching = false;
+    treeNodePtr.p->m_cteLookup_data.m_batchOpen.clear();
     // T_EXPECT_TRANSID_AI is set by parseDA if it adds CORR_FACTOR32
     // to the AttrInfo (depends on INNER_JOIN / linked attributes).
     // Do NOT set it unconditionally here.
@@ -6994,7 +7001,17 @@ void Dbspj::cte_lookup_checkComplete(Ptr<Request> requestPtr,
 void Dbspj::cte_lookup_abort(Signal *, Ptr<Request> requestPtr,
                                Ptr<TreeNode> treeNodePtr) {
   jam();
-  treeNodePtr.p->m_cteLookup_data.m_pendingCount = 0;
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  data.m_pendingCount = 0;
+  /* A batch that is not sent yet gets no reply: release it and retire
+   * the outstanding count it holds (cte_lookup_batch_plan.md). */
+  Uint32 owner = 0;
+  while ((owner = data.m_batchOpen.find(owner + 1)) !=
+         NdbNodeBitmask::NotFound) {
+    jam();
+    cte_lookup_release_batch(treeNodePtr, owner);
+    cte_lookup_countReplies(requestPtr, treeNodePtr, owner, 1);
+  }
   // Replies from live nodes must still drain before completion.
   cte_lookup_checkComplete(requestPtr, treeNodePtr);
 }
@@ -7010,6 +7027,13 @@ Uint32 Dbspj::cte_lookup_execNODE_FAILREP(Signal *,
   Uint32 drained = 0;
   Uint32 node = 0;
   while ((node = mask.find(node + 1)) != NdbNodeBitmask::NotFound) {
+    if (data.m_batchOpen.get(node)) {
+      jam();
+      /* A batch for the failed node that is not sent yet: release it.
+       * Its outstanding count is in m_nodeOutstanding[node], drained
+       * below with those of the sent ones. */
+      cte_lookup_release_batch(treeNodePtr, node);
+    }
     const Uint32 cnt = data.m_nodeOutstanding[node];
     if (cnt != 0) {
       jam();
@@ -7344,6 +7368,7 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
     }
 
     Uint32 targetNodeId = getOwnNodeId();
+    bool hashRoute = false;  // owner = key hash % numOwners
     if (singleRowCte) {
       jam();
       /* Single-row CTE: the row lives at the constant DBTC-node owner
@@ -7437,6 +7462,7 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
           }
           const Uint32 ownerIdx = static_cast<Uint32>(h) % numOwners;
           targetNodeId = cteOwnerNode(requestPtr.p, cteIdx, ownerIdx);
+          hashRoute = true;
         }
       } else {
         jam();
@@ -7457,6 +7483,33 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
       err = DbspjErr::NodeFailure;
       break;
     }
+
+    /* Batched lookups (cte_lookup_batch_plan.md): the key of a grouped
+     * CTE, routed by its hash (or to the only owner), goes to the open
+     * buffer of its owner node.  The buffer is sent at the key cap or
+     * when the parent batch is complete (cte_lookup_parent_batch_complete).
+     * The rest of this function is the probe of a single key. */
+    if (treeNodePtr.p->m_cteLookup_data.m_batching && !keylessProbe &&
+        (hashRoute ||
+         (numOwners <= 1 && !singleRowCte && !limitCte && !singleGroupCte &&
+          cte_lookup_cte_grouped(requestPtr, cteIdx)))) {
+      jam();
+      bool appended = false;
+      err = cte_lookup_append(signal, requestPtr, treeNodePtr, rowRef,
+                              keyInfoPtrI, targetNodeId, appended);
+      if (unlikely(err != 0)) {
+        jam();
+        break;
+      }
+      if (appended) {
+        jam();
+        releaseSection(keyInfoPtrI);
+        return;
+      }
+      /* Too large for a batch: this key is probed alone. */
+      jam();
+    }
+
     Uint32 targetAggKey =
         requestPtr.p->m_cteAggStateKeys[cteIdx * max_nodes + targetNodeId];
     Uint32 targetOwnerInstance =
@@ -7671,35 +7724,8 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
 
     // Determine joinAggStateKey: when CTE_LOOKUP is an aggregate leaf,
     // the result feeds into a JoinAggInterpreter instead of going to API.
-    Uint32 joinAggStateKey = RNIL;
-    if (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) {
-      jam();
-      Uint32 baseKey;
-      if (treeNodePtr.p->m_cteId != RNIL) {
-        // Inside a CTE subtree: feed into enclosing CTE's aggregation
-        Uint32 encCteIdx = RNIL;
-        for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
-          if (requestPtr.p->m_cteContexts[i].m_cteId ==
-              treeNodePtr.p->m_cteId) {
-            encCteIdx = i;
-            break;
-          }
-        }
-        ndbrequire(encCteIdx != RNIL);
-        baseKey = requestPtr.p->m_cteAggStateKeys[
-            encCteIdx * MAX_NDB_NODES + targetNodeId];
-      } else {
-        // Main query: feed into main aggregation
-        baseKey = requestPtr.p->m_aggStateKeys[targetNodeId];
-      }
-      /* P2c: this path runs post-READY / post-START_MAIN, after the
-       * P2b carriers installed real keys — RNIL here means a carrier
-       * bug (encode would mangle it into a live-looking key). */
-      ndbrequire(baseKey != RNIL);
-      Uint32 leafIdx = treeNodePtr.p->m_agg_leaf_index;
-      joinAggStateKey =
-          JoinAggregationState::encodeAggStateKey(baseKey, leafIdx);
-    }
+    const Uint32 joinAggStateKey =
+        cte_lookup_join_agg_key(requestPtr, treeNodePtr, targetNodeId);
 
     // Build and send CTE_LOOKUP_REQ with correlation + result routing
     CteLookupReq *req =
@@ -7720,58 +7746,15 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
     handle.m_cnt = 1;
     if ((treeNodePtr.p->m_bits & TreeNode::T_ATTRINFO_CONSTRUCTED) &&
         attrInfoPtrI != RNIL) {
-      /**
-       * Linked parent columns present: expand m_attrParamPattern with
-       * the parent row data, same mechanism as lookup_parent_row.
-       * The expanded AttrInfo carries the parent's linked columns in
-       * the interpreter subroutine section so DBLQH can prepend them
-       * to the CTE result columns in linked_attr_data — consumed by
-       * cteLookupAggFeed on the agg-feed path, and by runCteFilter /
-       * buildCteLinkedBuffer on the non-agg (row emit) path too
-       * (cte_filter_phase_i26.md: real-column-vs-CTE-output filter
-       * atoms reference parent linked columns; the row-emit path
-       * previously never expanded, which was the single kernel gap).
-       */
+      /* Linked parent columns present: expand m_attrParamPattern with
+       * the parent row data (cte_lookup_expand_attrinfo). */
       jam();
-
-      Uint32 org_size;
-      {
-        SegmentedSectionPtr ptr;
-        getSection(ptr, attrInfoPtrI);
-        org_size = ptr.sz;
-      }
-      Uint32 paramLen = 0;
-      if (unlikely(!appendToSection(attrInfoPtrI, &paramLen, 1))) {
-        jam();
-        releaseSection(attrInfoPtrI);
-        err = DbspjErr::OutOfSectionMemory;
-        break;
-      }
-      bool hasNull;
-      LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
-                                                 m_dependency_map_pool);
-      Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
-      err = expand(attrInfoPtrI, pattern, rowRef, hasNull,
-                   true /* addTableMeta */);
+      err = cte_lookup_expand_attrinfo(requestPtr, treeNodePtr, rowRef,
+                                       attrInfoPtrI);
       if (unlikely(err != 0)) {
         jam();
-        releaseSection(attrInfoPtrI);
         break;
       }
-
-      SegmentedSectionPtr ptr;
-      getSection(ptr, attrInfoPtrI);
-      Uint32 new_size = ptr.sz;
-      paramLen = new_size - org_size;
-      writeToSection(attrInfoPtrI, org_size, &paramLen, 1);
-
-      Uint32 *sectionptrs = ptr.p->theData;
-      sectionptrs[4] = paramLen;
-
-      DEB_CTE(("(%u) cte_lookup_send: expanded linked attrs: "
-               "org_size=%u new_size=%u paramLen=%u",
-               instance(), org_size, new_size, paramLen));
-
       getSection(handle.m_ptr[CteLookupReq::AttrInfoSectionNum], attrInfoPtrI);
       handle.m_cnt = 2;
     } else if (attrInfoPtrI != RNIL &&
@@ -7850,6 +7833,610 @@ void Dbspj::cte_lookup_send(Signal *signal, Ptr<Request> requestPtr,
 }
 
 /**
+ * The joinAggStateKey of a CTE lookup that is an aggregation leaf: the
+ * state on owner node 'targetNodeId' of the aggregation the lookup
+ * feeds (the main query's, or that of the CTE whose body holds the
+ * lookup) and the lookup's leaf index.  RNIL for a lookup that is not a
+ * leaf: its rows go to the API or to DBSPJ.
+ */
+Uint32 Dbspj::cte_lookup_join_agg_key(Ptr<Request> requestPtr,
+                                      Ptr<TreeNode> treeNodePtr,
+                                      Uint32 targetNodeId) {
+  if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0) {
+    return RNIL;
+  }
+  jam();
+  Uint32 baseKey;
+  if (treeNodePtr.p->m_cteId != RNIL) {
+    // Inside a CTE subtree: feed into enclosing CTE's aggregation
+    Uint32 encCteIdx = RNIL;
+    for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+      if (requestPtr.p->m_cteContexts[i].m_cteId == treeNodePtr.p->m_cteId) {
+        encCteIdx = i;
+        break;
+      }
+    }
+    ndbrequire(encCteIdx != RNIL);
+    baseKey =
+        requestPtr.p->m_cteAggStateKeys[encCteIdx * MAX_NDB_NODES +
+                                        targetNodeId];
+  } else {
+    // Main query: feed into main aggregation
+    baseKey = requestPtr.p->m_aggStateKeys[targetNodeId];
+  }
+  /* P2c: this path runs post-READY / post-START_MAIN, after the
+   * P2b carriers installed real keys — RNIL here means a carrier
+   * bug (encode would mangle it into a live-looking key). */
+  ndbrequire(baseKey != RNIL);
+  const Uint32 leafIdx = treeNodePtr.p->m_agg_leaf_index;
+  return JoinAggregationState::encodeAggStateKey(baseKey, leafIdx);
+}
+
+/**
+ * Linked parent columns present (T_ATTRINFO_CONSTRUCTED): expand
+ * m_attrParamPattern with the parent row data into attrInfoPtrI, a copy
+ * of the node's AttrInfo, same mechanism as lookup_parent_row.  The
+ * expanded AttrInfo carries the parent's linked columns in the
+ * interpreter subroutine section so DBLQH can prepend them to the CTE
+ * result columns in linked_attr_data — consumed by cteLookupAggFeed on
+ * the agg-feed path, and by runCteFilter / buildCteLinkedBuffer on the
+ * non-agg (row emit) path too (cte_filter_phase_i26.md: real-column-vs-
+ * CTE-output filter atoms reference parent linked columns; the row-emit
+ * path previously never expanded, which was the single kernel gap).
+ * A batched lookup carries one such AttrInfo per key.  On an error the
+ * section is released and attrInfoPtrI is RNIL.
+ */
+Uint32 Dbspj::cte_lookup_expand_attrinfo(Ptr<Request> requestPtr,
+                                         Ptr<TreeNode> treeNodePtr,
+                                         const RowPtr &rowRef,
+                                         Uint32 &attrInfoPtrI) {
+  Uint32 org_size;
+  {
+    SegmentedSectionPtr ptr;
+    getSection(ptr, attrInfoPtrI);
+    org_size = ptr.sz;
+  }
+  Uint32 paramLen = 0;
+  if (unlikely(!appendToSection(attrInfoPtrI, &paramLen, 1))) {
+    jam();
+    releaseSection(attrInfoPtrI);
+    attrInfoPtrI = RNIL;
+    return DbspjErr::OutOfSectionMemory;
+  }
+  bool hasNull;
+  LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
+                                             m_dependency_map_pool);
+  Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
+  const Uint32 err = expand(attrInfoPtrI, pattern, rowRef, hasNull,
+                            true /* addTableMeta */);
+  if (unlikely(err != 0)) {
+    jam();
+    releaseSection(attrInfoPtrI);
+    attrInfoPtrI = RNIL;
+    return err;
+  }
+
+  SegmentedSectionPtr ptr;
+  getSection(ptr, attrInfoPtrI);
+  const Uint32 new_size = ptr.sz;
+  paramLen = new_size - org_size;
+  writeToSection(attrInfoPtrI, org_size, &paramLen, 1);
+
+  Uint32 *sectionptrs = ptr.p->theData;
+  sectionptrs[4] = paramLen;
+
+  DEB_CTE(("(%u) cte_lookup_send: expanded linked attrs: "
+           "org_size=%u new_size=%u paramLen=%u",
+           instance(), org_size, new_size, paramLen));
+  return 0;
+}
+
+/**
+ * MODULE CTE LOOKUP BATCH (cte_lookup_batch_plan.md)
+ *
+ * A CTE lookup that feeds an aggregation (T_AGGREGATE_LEAF) probes a
+ * grouped CTE once per parent row.  Rather than a CTE_LOOKUP_REQ per
+ * row, such a lookup appends the key of each parent row (and the row's
+ * AttrInfo, when it carries parent columns) to an open buffer of the
+ * owner node, and sends a buffer as one CTE_LOOKUP_BATCH_REQ when it
+ * holds MaxKeys keys or MaxSectionWords words, and when the parent batch
+ * is complete.  The owner probes every key, feeds the hits and, for a
+ * LEFT JOIN, the NULL-extended rows of the misses itself, and answers
+ * once per batch.
+ *
+ * Accounting: opening a buffer raises the request's, the node's and
+ * m_nodeOutstanding[owner]'s outstanding count by one, and the reply of
+ * its batch lowers them (cte_lookup_countReplies).  The node and the
+ * request therefore cannot complete while a buffer is open, and a
+ * buffer that will never be sent (abort, node failure) is released with
+ * its count.
+ */
+
+/* The flags of a batch of this node: LEFT for an outer join, and how the
+ * AttrInfo goes, as cte_lookup_send sends it on the aggregation path. */
+Uint32 Dbspj::cte_lookup_batch_flags(Ptr<TreeNode> treeNodePtr) const {
+  const Uint32 bits = treeNodePtr.p->m_bits;
+  Uint32 flags = 0;
+  if ((bits & TreeNode::T_INNER_JOIN) == 0) {
+    flags |= CteLookupBatchReq::LEFT_JOIN_FLAG;
+  }
+  if (treeNodePtr.p->m_send.m_attrInfoPtrI != RNIL) {
+    if (bits & TreeNode::T_ATTRINFO_CONSTRUCTED) {
+      flags |= CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG;
+    } else if (bits & TreeNode::T_ATTR_INTERPRETED) {
+      flags |= CteLookupBatchReq::SHARED_ATTRINFO_FLAG;
+    }
+  }
+  return flags;
+}
+
+/**
+ * Decide, once the request is built and the CTE flags are known, which
+ * CTE lookups batch their probes (cte_lookup_batch_plan.md section 3).
+ * All or nothing per request: no lookup batches unless every owner node
+ * of every CTE supports CTE_LOOKUP_BATCH_REQ.  A lookup batches when
+ * it is an aggregation leaf of the main query (a lookup in a CTE body,
+ * feeding that CTE, stays per row in this first version: a later
+ * step), with a parent row to probe for (a scan
+ * ancestor), INNER (also a semi join) or LEFT, not anti, on a CTE
+ * without a constant owner (single-row, LIMIT, single-group), with no
+ * subset key positions and no rows of its own for DBSPJ.  Whether the
+ * CTE is grouped (not scalar) is only known from the CTE's state, so
+ * cte_lookup_send checks that per probe.  Its parent batch completion
+ * is reported to it (T_NEED_REPORT_BATCH_COMPLETED), to send its open
+ * buffers.
+ */
+void Dbspj::cte_lookup_plan_batching(Ptr<Request> requestPtr) {
+  if (!requestPtr.p->isScan() || requestPtr.p->m_numCtes == 0 ||
+      requestPtr.p->m_cteOwnerCount == nullptr ||
+      requestPtr.p->m_cteAggStateKeys == nullptr) {
+    return;
+  }
+  for (Uint32 c = 0; c < requestPtr.p->m_numCteKeyBlocks; c++) {
+    const Uint32 numOwners = cteOwnerCount(requestPtr.p, c);
+    for (Uint32 k = 0; k < numOwners; k++) {
+      const Uint32 nodeId = cteOwnerNode(requestPtr.p, c, k);
+      if (!ndbd_support_cte_lookup_batch(getNodeInfo(nodeId).m_version)) {
+        jam();
+        DEB_CTE(("(%u) cte_lookup_plan_batching: node %u is too old",
+                 instance(), nodeId));
+        return;
+      }
+    }
+  }
+
+  /* The tree nodes that do not report the completion of each of their
+   * batches.  A CTE scan sets its completed bit only when the whole scan
+   * has ended (cte_scan_checkComplete), so a lookup after it would hear
+   * of its parent batch only at the end of the scan: its open buffers
+   * would hold the request's batch forever.  Such lookups stay per row.
+   * Fragment scans and lookups report every batch (handleTreeNodeComplete
+   * after their last row of the batch). */
+  TreeNodeBitMask unreported;
+  {
+    Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+    Ptr<TreeNode> nodePtr;
+    for (list.first(nodePtr); !nodePtr.isNull(); list.next(nodePtr)) {
+      if (nodePtr.p->m_info != &g_ScanFragOpInfo &&
+          nodePtr.p->m_info != &g_LookupOpInfo &&
+          nodePtr.p->m_info != &g_CteLookupOpInfo) {
+        unreported.set(nodePtr.p->m_node_no);
+      }
+    }
+  }
+
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> treeNodePtr;
+  for (list.first(treeNodePtr); !treeNodePtr.isNull(); list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_info != &g_CteLookupOpInfo) {
+      continue;
+    }
+    CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+    const Uint32 bits = treeNodePtr.p->m_bits;
+    Uint32 cteFlags = 0;
+    bool cteFound = false;
+    for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+      if (requestPtr.p->m_cteContexts[i].m_cteId == data.m_cteId) {
+        cteFlags = requestPtr.p->m_cteContexts[i].m_flags;
+        cteFound = true;
+        break;
+      }
+    }
+    const bool antiJoin = (bits & TreeNode::T_FIRST_MATCH) != 0 &&
+                          (bits & TreeNode::T_INNER_JOIN) == 0;
+    const bool leftJoin = (bits & TreeNode::T_INNER_JOIN) == 0;
+    const Uint32 constantOwner = QN_CteSubtreeNode::CTE_SINGLE_ROW |
+                                 QN_CteSubtreeNode::CTE_LIMIT |
+                                 QN_CteSubtreeNode::CTE_SINGLE_GROUP;
+    if (!cteFound ||
+        (bits & TreeNode::T_AGGREGATE_LEAF) == 0 ||
+        /* A lookup in a CTE body: per row in this first version */
+        treeNodePtr.p->m_cteId != RNIL ||
+        (bits & (TreeNode::T_CTE_SCAN | TreeNode::T_EXPECT_TRANSID_AI)) != 0 ||
+        antiJoin ||
+        treeNodePtr.p->m_parentPtrI == RNIL ||
+        treeNodePtr.p->m_scanAncestorPtrI == RNIL ||
+        treeNodePtr.p->m_predecessors.overlaps(unreported) ||
+        data.m_numKeyPositions != 0 ||
+        (cteFlags & constantOwner) != 0 ||
+        (leftJoin && data.m_numResultCols > 0 &&
+         data.m_virtTypeInfo == nullptr)) {
+      continue;
+    }
+    jam();
+    data.m_batching = true;
+    treeNodePtr.p->m_bits |= TreeNode::T_NEED_REPORT_BATCH_COMPLETED;
+    DEB_CTE(("(%u) cte_lookup_plan_batching: node %u batches (cteId=%u "
+             "%s)",
+             instance(), treeNodePtr.p->m_node_no, data.m_cteId,
+             leftJoin ? "LEFT" : "INNER"));
+  }
+}
+
+/* Whether CTE 'cteIdx' is grouped (not scalar), from its state on this
+ * node.  False when this node has no state for it: the probe then goes
+ * alone, as without batching. */
+bool Dbspj::cte_lookup_cte_grouped(Ptr<Request> requestPtr, Uint32 cteIdx) {
+  if (requestPtr.p->m_cteAggStateKeys == nullptr) {
+    return false;
+  }
+  const Uint32 localCteAggKey =
+      requestPtr.p->m_cteAggStateKeys[cteIdx * MAX_NDB_NODES + getOwnNodeId()];
+  JoinAggregationState *localCteState = getJoinAggState(localCteAggKey);
+  if (localCteState == nullptr) {
+    jam();
+    return false;
+  }
+  const JoinAggInterpreter *localCteInterp =
+      (localCteState->m_strategy == JoinAggregationState::MUTEX_FREE)
+          ? localCteState->m_per_thread_interpreters[0]
+          : localCteState->m_agg_interpreter;
+  return localCteInterp != nullptr && localCteInterp->n_gb_cols() > 0;
+}
+
+/**
+ * Append the key of the parent row rowRef (keyInfoPtrI, kept by the
+ * caller) to the open batch of owner node 'ownerNode', opening one when
+ * there is none, and send the batch at the key cap.  With
+ * T_ATTRINFO_CONSTRUCTED the key's AttrInfo goes with it, expanded from
+ * the parent row as for a single probe.  'appended' stays false, with
+ * no error, when this key's entry cannot fit in any batch: the caller
+ * probes it alone.  On an error a buffer that is already open stays
+ * open; the caller aborts the request, and cte_lookup_abort releases it.
+ */
+Uint32 Dbspj::cte_lookup_append(Signal *signal, Ptr<Request> requestPtr,
+                                Ptr<TreeNode> treeNodePtr,
+                                const RowPtr &rowRef, Uint32 keyInfoPtrI,
+                                Uint32 ownerNode, bool &appended) {
+  appended = false;
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  const Uint32 batchFlags = cte_lookup_batch_flags(treeNodePtr);
+
+  /* The key entry: [keyLenBytes][key words] */
+  SegmentedSectionPtr keyPtr;
+  getSection(keyPtr, keyInfoPtrI);
+  if (unlikely(keyPtr.sz > MAX_KEY_SIZE_IN_WORDS)) {
+    jam();
+    return DbspjErr::CteKeyTooLong;
+  }
+  Uint32 keyEntry[MAX_KEY_SIZE_IN_WORDS + 1];
+  keyEntry[0] = keyPtr.sz * sizeof(Uint32);
+  copy(&keyEntry[1], keyPtr);
+  const Uint32 keyEntryWords = 1 + keyPtr.sz;
+
+  /* The AttrInfo entry: [lenWords][AttrInfo with the parent columns].
+   * Built in m_buffer0: its only use on the probe path, the xfrm
+   * scratch of cte_lookup_hash_key, is over. */
+  Uint32 attrEntryWords = 0;
+  if (batchFlags & CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG) {
+    jam();
+    Uint32 attrInfoPtrI = RNIL;
+    if (unlikely(!dupSection(attrInfoPtrI,
+                             treeNodePtr.p->m_send.m_attrInfoPtrI))) {
+      jam();
+      return DbspjErr::OutOfSectionMemory;
+    }
+    const Uint32 err = cte_lookup_expand_attrinfo(requestPtr, treeNodePtr,
+                                                  rowRef, attrInfoPtrI);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+    SegmentedSectionPtr attrPtr;
+    getSection(attrPtr, attrInfoPtrI);
+    if (unlikely(attrPtr.sz >= CteLookupBatchReq::MaxSectionWords)) {
+      jam();
+      releaseSection(attrInfoPtrI);
+      return 0;  // Probed alone
+    }
+    m_buffer0[0] = attrPtr.sz;
+    copy(&m_buffer0[1], attrPtr);
+    attrEntryWords = 1 + attrPtr.sz;
+    releaseSection(attrInfoPtrI);
+  }
+
+  /* The words of a batch besides its entries: a shared AttrInfo and the
+   * NULL-row type words. */
+  Uint32 fixedWords = 0;
+  if (batchFlags & CteLookupBatchReq::SHARED_ATTRINFO_FLAG) {
+    SegmentedSectionPtr sharedPtr;
+    getSection(sharedPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+    fixedWords += sharedPtr.sz;
+  }
+  if (batchFlags & CteLookupBatchReq::LEFT_JOIN_FLAG) {
+    fixedWords += 2 * data.m_numResultCols;
+  }
+  const Uint32 entryWords = keyEntryWords + attrEntryWords;
+  if (unlikely(fixedWords + entryWords > CteLookupBatchReq::MaxSectionWords)) {
+    jam();
+    return 0;  // Probed alone
+  }
+
+  /* An entry that would overflow the open batch: send that first. */
+  if (data.m_batchOpen.get(ownerNode)) {
+    Uint32 usedWords = 0;
+    SegmentedSectionPtr usedPtr;
+    getSection(usedPtr, data.m_batchKeyPtrI[ownerNode]);
+    usedWords += usedPtr.sz;
+    if (data.m_batchAttrPtrI[ownerNode] != RNIL) {
+      getSection(usedPtr, data.m_batchAttrPtrI[ownerNode]);
+      usedWords += usedPtr.sz;
+    }
+    if (fixedWords + usedWords + entryWords >
+        CteLookupBatchReq::MaxSectionWords) {
+      jam();
+      const Uint32 err =
+          cte_lookup_flush(signal, requestPtr, treeNodePtr, ownerNode);
+      if (unlikely(err != 0)) {
+        jam();
+        return err;
+      }
+    }
+  }
+
+  if (!data.m_batchOpen.get(ownerNode)) {
+    jam();
+    /* A new buffer: one outstanding count until its batch is answered,
+     * so that neither this node nor the request completes before the
+     * flush (handleTreeNodeComplete, handleJoinAggNextBatch). */
+    data.m_batchOpen.set(ownerNode);
+    data.m_batchKeyPtrI[ownerNode] = RNIL;
+    data.m_batchAttrPtrI[ownerNode] = RNIL;
+    data.m_batchKeyCount[ownerNode] = 0;
+    requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
+    requestPtr.p->m_outstanding++;
+    data.m_outstanding++;
+    data.m_nodeOutstanding[ownerNode]++;
+  }
+
+  if (unlikely(!appendToSection(data.m_batchKeyPtrI[ownerNode], keyEntry,
+                                keyEntryWords))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  if (attrEntryWords > 0 &&
+      unlikely(!appendToSection(data.m_batchAttrPtrI[ownerNode], m_buffer0,
+                                attrEntryWords))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  data.m_batchKeyCount[ownerNode]++;
+  appended = true;
+
+  const Uint32 maxKeys =
+      ERROR_INSERTED(17543) ? Uint32(2) : CteLookupBatchReq::MaxKeys;
+  if (data.m_batchKeyCount[ownerNode] >= maxKeys) {
+    jam();
+    return cte_lookup_flush(signal, requestPtr, treeNodePtr, ownerNode);
+  }
+  /* An open buffer drains only by its flush.  Once the request is near
+   * congestion, send them all: otherwise the buffers of many owner
+   * nodes could hold the request above MildlyCongestedLimit while the
+   * parent scan is suspended, and nothing would resume it. */
+  if (requestPtr.p->m_outstanding >= MildlyCongestedLimit) {
+    jam();
+    return cte_lookup_flush_all(signal, requestPtr, treeNodePtr);
+  }
+  return 0;
+}
+
+/**
+ * Send the open batch of owner node 'ownerNode' as one
+ * CTE_LOOKUP_BATCH_REQ, to the owner's DBLQH as a single probe goes
+ * (a local worker by get_lqhkeyreq_ref, V_QUERY remotely), so that
+ * consecutive batches to one owner spread over its threads.  The
+ * outstanding count the buffer holds is now the batch's.  On an error
+ * the buffer is released and its count retired; the caller aborts.
+ */
+Uint32 Dbspj::cte_lookup_flush(Signal *signal, Ptr<Request> requestPtr,
+                               Ptr<TreeNode> treeNodePtr, Uint32 ownerNode) {
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  ndbrequire(data.m_batchOpen.get(ownerNode));
+  const Uint32 keyPtrI = data.m_batchKeyPtrI[ownerNode];
+  const Uint32 attrPtrI = data.m_batchAttrPtrI[ownerNode];
+  const Uint32 numKeys = data.m_batchKeyCount[ownerNode];
+  /* The sections are this function's from here on. */
+  data.m_batchOpen.clear(ownerNode);
+  data.m_batchKeyPtrI[ownerNode] = RNIL;
+  data.m_batchAttrPtrI[ownerNode] = RNIL;
+  data.m_batchKeyCount[ownerNode] = 0;
+  ndbrequire(numKeys > 0 && keyPtrI != RNIL);
+
+  const Uint32 batchFlags = cte_lookup_batch_flags(treeNodePtr);
+  Uint32 sharedPtrI = RNIL;
+  Uint32 typePtrI = RNIL;
+  Uint32 err = 0;
+  do {
+    Uint32 cteIdx = RNIL;
+    for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+      if (requestPtr.p->m_cteContexts[i].m_cteId == data.m_cteId) {
+        cteIdx = i;
+        break;
+      }
+    }
+    ndbrequire(cteIdx != RNIL);
+    /* The owner may have failed since the buffer was opened: as a single
+     * probe, abort rather than send. */
+    if (unlikely(!getNodeInfo(ownerNode).m_connected)) {
+      jam();
+      err = DbspjErr::NodeFailure;
+      break;
+    }
+    if (batchFlags & CteLookupBatchReq::SHARED_ATTRINFO_FLAG) {
+      jam();
+      if (unlikely(!dupSection(sharedPtrI,
+                               treeNodePtr.p->m_send.m_attrInfoPtrI))) {
+        jam();
+        err = DbspjErr::OutOfSectionMemory;
+        break;
+      }
+    }
+    const Uint32 nullCols = (batchFlags & CteLookupBatchReq::LEFT_JOIN_FLAG)
+                                ? data.m_numResultCols
+                                : 0;
+    if (nullCols > 0) {
+      jam();
+      ndbrequire(data.m_virtTypeInfo != nullptr);
+      if (unlikely(!appendToSection(typePtrI, data.m_virtTypeInfo,
+                                    2 * nullCols))) {
+        jam();
+        err = DbspjErr::OutOfSectionMemory;
+        break;
+      }
+    }
+
+    const Uint32 targetAggKey =
+        requestPtr.p->m_cteAggStateKeys[cteIdx * MAX_NDB_NODES + ownerNode];
+    const Uint32 targetOwnerInstance =
+        requestPtr.p->m_cteAggOwnerInstances[cteIdx * MAX_NDB_NODES +
+                                             ownerNode];
+    ndbrequire(targetOwnerInstance > 0);
+
+    CteLookupBatchReq *req =
+        reinterpret_cast<CteLookupBatchReq *>(signal->getDataPtrSend());
+    req->senderRef = reference();
+    req->senderData = treeNodePtr.i;
+    req->aggStateKey = targetAggKey;
+    req->joinAggStateKey =
+        cte_lookup_join_agg_key(requestPtr, treeNodePtr, ownerNode);
+    req->routeRef = requestPtr.p->m_senderRef;
+    req->flags = batchFlags;
+    req->numKeys = numKeys;
+    req->numResultCols = data.m_numResultCols;
+
+    SectionHandle handle(this);
+    getSection(handle.m_ptr[CteLookupBatchReq::KeySectionNum], keyPtrI);
+    handle.m_cnt = 1;
+    const Uint32 attrSectionPtrI =
+        (batchFlags & CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG) ? attrPtrI
+                                                                : sharedPtrI;
+    if (attrSectionPtrI != RNIL) {
+      getSection(handle.m_ptr[handle.m_cnt], attrSectionPtrI);
+      handle.m_cnt++;
+    }
+    if (typePtrI != RNIL) {
+      ndbassert(handle.m_cnt == CteLookupBatchReq::nullTypeSectionNum(
+                                    batchFlags));
+      getSection(handle.m_ptr[handle.m_cnt], typePtrI);
+      handle.m_cnt++;
+    }
+
+    Uint32 ref;
+    if (ownerNode == getOwnNodeId()) {
+      jam();
+      ref = get_lqhkeyreq_ref(&c_tc->m_distribution_handle,
+                              targetOwnerInstance);
+    } else {
+      jam();
+      ref = numberToRef(V_QUERY, targetOwnerInstance, ownerNode);
+    }
+    DEB_CTE(("(%u) cte_lookup_flush: node=%u owner=%u keys=%u flags=0x%x "
+             "aggStateKey=%u joinAgg=%u ref=0x%x",
+             instance(), treeNodePtr.p->m_node_no, ownerNode, numKeys,
+             batchFlags, targetAggKey, req->joinAggStateKey, ref));
+    sendSignal(ref, GSN_CTE_LOOKUP_BATCH_REQ, signal,
+               CteLookupBatchReq::SignalLength, JBB, &handle);
+    return 0;
+  } while (0);
+
+  releaseSection(keyPtrI);
+  if (attrPtrI != RNIL) {
+    releaseSection(attrPtrI);
+  }
+  if (sharedPtrI != RNIL) {
+    releaseSection(sharedPtrI);
+  }
+  if (typePtrI != RNIL) {
+    releaseSection(typePtrI);
+  }
+  // No reply will come for this batch
+  cte_lookup_countReplies(requestPtr, treeNodePtr, ownerNode, 1);
+  return err;
+}
+
+/* Send every open batch of the node.  Stops at the first error, which
+ * the caller aborts the request with: cte_lookup_abort releases the
+ * remaining buffers. */
+Uint32 Dbspj::cte_lookup_flush_all(Signal *signal, Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr) {
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  Uint32 owner = 0;
+  while ((owner = data.m_batchOpen.find(owner + 1)) !=
+         NdbNodeBitmask::NotFound) {
+    jam();
+    const Uint32 err = cte_lookup_flush(signal, requestPtr, treeNodePtr, owner);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+  return 0;
+}
+
+/* Release the open buffer of owner node 'ownerNode' without sending it.
+ * The caller retires its outstanding count. */
+void Dbspj::cte_lookup_release_batch(Ptr<TreeNode> treeNodePtr,
+                                     Uint32 ownerNode) {
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  ndbrequire(data.m_batchOpen.get(ownerNode));
+  if (data.m_batchKeyPtrI[ownerNode] != RNIL) {
+    releaseSection(data.m_batchKeyPtrI[ownerNode]);
+  }
+  if (data.m_batchAttrPtrI[ownerNode] != RNIL) {
+    releaseSection(data.m_batchAttrPtrI[ownerNode]);
+  }
+  data.m_batchKeyPtrI[ownerNode] = RNIL;
+  data.m_batchAttrPtrI[ownerNode] = RNIL;
+  data.m_batchKeyCount[ownerNode] = 0;
+  data.m_batchOpen.clear(ownerNode);
+}
+
+/**
+ * The predecessors of a batched CTE lookup have completed their batch:
+ * every parent row of it has been appended (rows deferred by congestion
+ * control included, as a suspended predecessor does not report), so
+ * send the open buffers.  Set up through T_NEED_REPORT_BATCH_COMPLETED
+ * by cte_lookup_plan_batching, as scanFrag_parent_batch_complete is.  It
+ * can be called more than once per parent batch; with no open buffer
+ * it does nothing.
+ */
+void Dbspj::cte_lookup_parent_batch_complete(Signal *signal,
+                                             Ptr<Request> requestPtr,
+                                             Ptr<TreeNode> treeNodePtr) {
+  jam();
+  if (!treeNodePtr.p->m_cteLookup_data.m_batching ||
+      (requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
+    return;
+  }
+  const Uint32 err = cte_lookup_flush_all(signal, requestPtr, treeNodePtr);
+  if (unlikely(err != 0)) {
+    jam();
+    // The caller's ::exec<FOO> calls checkBatchComplete
+    abort(signal, requestPtr, err);
+  }
+}
+
+/**
  * CTE_LOOKUP_CONF — DBLQH found the group in the CTE hash table.
  * Result row was already sent to API via TRANSID_AI (FLUSH_AI).
  * Just decrement outstanding and check batch complete.
@@ -7869,10 +8456,16 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
   Ptr<Request> requestPtr;
   ndbrequire(m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
 
-  DEB_CTE(("(%u) execCTE_LOOKUP_CONF: node=%u outstanding=%u/%u",
+  /* The CONF of a CTE_LOOKUP_BATCH_REQ (cte_lookup_batch_plan.md): every
+   * key of the batch was fed into the aggregation; one outstanding count
+   * for the batch, no cache, no row for the API. */
+  const bool batchReply =
+      conf->correlation == CteLookupBatchReq::BatchCorrelation;
+
+  DEB_CTE(("(%u) execCTE_LOOKUP_CONF: node=%u outstanding=%u/%u batch=%u",
            instance(), treeNodePtr.p->m_node_no,
            treeNodePtr.p->m_cteLookup_data.m_outstanding,
-           requestPtr.p->m_outstanding));
+           requestPtr.p->m_outstanding, Uint32(batchReply)));
 
   cte_lookup_countReplies(requestPtr, treeNodePtr,
                            refToNode(signal->getSendersBlockRef()), 1);
@@ -7887,7 +8480,7 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
    * slot becomes CACHE_ROW (key kept — later byte-identical keys are
    * served locally); without one it parks as ROW_EXISTS (terminal).
    * A CONF for a DIFFERENT probe leaves the fill in flight. */
-  {
+  if (!batchReply) {
     const Uint32 cacheCteId = treeNodePtr.p->m_cteLookup_data.m_cteId;
     for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
       CteContext &cctx = requestPtr.p->m_cteContexts[i];
@@ -7951,7 +8544,7 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
   //
   // Also skip for nodes inside CTE subtrees (result feeds the
   // enclosing CTE's aggregator, not the API).
-  if (requestPtr.p->m_aggNodes.isclear() &&
+  if (!batchReply && requestPtr.p->m_aggNodes.isclear() &&
       treeNodePtr.p->m_cteId == RNIL) {
     requestPtr.p->m_rows++;
   }
@@ -8000,10 +8593,17 @@ void Dbspj::execCTE_LOOKUP_REF(Signal *signal) {
 
   const Uint32 errorCode = ref->errorCode;
 
+  /* The REF of a CTE_LOOKUP_BATCH_REQ (cte_lookup_batch_plan.md): one
+   * outstanding count for the batch, and never GROUP_NOT_FOUND, as the
+   * owner fed the NULL rows of the misses itself — any error aborts. */
+  const bool batchReply =
+      refCorrelation == CteLookupBatchReq::BatchCorrelation;
+
   // A REF means no TRANSID_AI will follow — account for both the
   // REF and the non-arriving TRANSID_AI, same as lookup_execLQHKEYREF.
   const Uint32 cnt =
-      (treeNodePtr.p->m_bits & TreeNode::T_EXPECT_TRANSID_AI) ? 2 : 1;
+      (!batchReply &&
+       (treeNodePtr.p->m_bits & TreeNode::T_EXPECT_TRANSID_AI)) ? 2 : 1;
 
   DEB_CTE(("(%u) execCTE_LOOKUP_REF: node=%u errorCode=%u outstanding=%u/%u "
            "cnt=%u innerJoin=%u aggFeed=%u corr=0x%x",
@@ -8017,7 +8617,7 @@ void Dbspj::execCTE_LOOKUP_REF(Signal *signal) {
   cte_lookup_countReplies(requestPtr, treeNodePtr,
                            refToNode(signal->getSendersBlockRef()), cnt);
 
-  if (errorCode != CteLookupRef::GROUP_NOT_FOUND ||
+  if (batchReply || errorCode != CteLookupRef::GROUP_NOT_FOUND ||
       (requestPtr.p->m_state & Request::RS_ABORTING)) {
     jam();
     // Drain live-node replies during abort without injecting NULL rows.
@@ -8119,6 +8719,15 @@ void Dbspj::execCTE_LOOKUP_REF(Signal *signal) {
 void Dbspj::cte_lookup_cleanup(Ptr<Request> requestPtr,
                          Ptr<TreeNode> treeNodePtr) {
   jam();
+  /* Every batch was sent or released by an abort before the request
+   * completed; release what may remain all the same. */
+  CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+  Uint32 owner = 0;
+  while ((owner = data.m_batchOpen.find(owner + 1)) !=
+         NdbNodeBitmask::NotFound) {
+    jam();
+    cte_lookup_release_batch(treeNodePtr, owner);
+  }
   // Release any key/attr sections that were constructed during build
   cleanup_common(requestPtr, treeNodePtr);
 }

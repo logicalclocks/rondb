@@ -1,9 +1,12 @@
 # Batched CTE lookups per owner node (CTE_LOOKUP_BATCH_REQ)
 
-**Status: DESIGN approved 2026-12-03 with the four proposals of §8
-(gate 26.10.1; 64 keys per signal, no slicing in v1; CTE lookups in
-CTE bodies included; batched LEFT leaves keep T_BUFFER_ROW). Not yet
-implemented.**
+**Status: IMPLEMENTED, not built or tested (2026-12-03).** Design
+approved 2026-12-03 with the proposals of §8 (gate 26.10.1; 64 keys per
+signal, no slicing in v1; batched LEFT leaves keep T_BUFFER_ROW), except
+that, at the implementation's approval, CTE lookups in CTE bodies were
+moved to a later step: v1 batches main-query aggregation leaves only,
+and not those under or after a CTE scan (§9.3). §9 describes the
+implementation and where it departs from the design.
 
 The "Batch CTE_LOOKUPs per owner node" candidate of `next_steps.md`
 ("Reduce Fixed Overhead for Small-Range CTE Queries"). Line numbers
@@ -59,7 +62,7 @@ end, as for the hits, which already go to the owner's state today.
 ## 3. Scope
 
 **Batched (v1):** CTE lookup tree nodes that meet all of these:
-- They feed an aggregation: `joinAggStateKey != RNIL`. That means the main query's aggregation leaf, or a lookup inside a CTE body that feeds that CTE.
+- They feed an aggregation: `joinAggStateKey != RNIL`. That means the main query's aggregation leaf. (A lookup inside a CTE body that feeds that CTE is the same on the owner, but stays per row in v1: a later step.)
 - The CTE is grouped, so the owner is the key's hash.
 - The join is INNER or LEFT without OUTER_CHAIN.
 - Single-leaf and multi-leaf aggregation are both covered.
@@ -189,5 +192,155 @@ end, as for the hits, which already go to the owner's state today.
 
 1. Is 26.10.1 the right gate version?
 2. Is 64 keys per signal, without slicing in v1, acceptable?
-3. Should v1 include CTE lookups inside CTE bodies (feeding a CTE's aggregation)? The proposal includes them, since the owner path is the same.
+3. Should v1 include CTE lookups inside CTE bodies (feeding a CTE's aggregation)? The proposal included them, since the owner path is the same; at the implementation's approval (2026-12-03) they were moved to a later step, and `cte_lookup_plan_batching` leaves a lookup with an enclosing CTE (`m_cteId != RNIL`) per row.
 4. Should T_BUFFER_ROW stay on batched LEFT leaves in v1? The proposal keeps it and drops it later.
+
+## 9. Implementation (2026-12-03, not built or tested)
+
+### 9.1 P0: the owner's NULL row is today's
+
+The owner builds the NULL row of a miss from the key's AttrInfo, so it
+equals today's row only if the parent region of that AttrInfo is what
+`sendJoinAggNullRow` expands for the `CTE_LOOKUP_REF(1263)` arm. It is:
+
+- **Hit:** `buildCteLinkedBuffer` step 1 copies the AttrInfo's
+  subroutine region after its paramLen word, which `cte_lookup_send`
+  filled with `expand(m_attrParamPattern, rowRef, hasNull,
+  addTableMeta = true)` (`parentLevelAdjust` 0, `nullNodes` 0).
+- **Miss today:** `execCTE_LOOKUP_REF` calls `sendJoinAggNullRow` with
+  the direct parent's buffered row (`getBufferedRow(parent, corr >>
+  16)`), `parentLevelAdjust` 0 and `nullNodes` = the lookup's own node.
+  `expand` consults `nullNodes` only when `parentLevelAdjust > 0` (the
+  P_ATTRINFO arm) and `appendFromParent` only when `levels <
+  parentLevelAdjust`, so with 0 it is the same expansion as at the
+  send.
+- **Same row:** `startNextNodes` hands `cte_lookup_parent_row` the
+  direct parent's row (`getBufferedRow` when the parent is not the
+  executing predecessor), the REF arm the same buffered row; `P_PARENT`
+  walks the same ancestor maps; buffered rows do not change before
+  `cleanupBatch`, which needs the reply first.
+- **No per-row AttrInfo:** `m_attrParamPattern` is filled only for
+  `NI_ATTR_LINKED`, which also sets `T_ATTRINFO_CONSTRUCTED`; without
+  it both regions are empty (a shared filter AttrInfo has an empty
+  subroutine region), and both rows are the `numResultCols` NULL entries
+  only.
+- **NULL entries:** `[m_virtTypeInfo[2i]][m_virtTypeInfo[2i+1]][AH(i,0)]`
+  in both; DBSPJ sends the type words in the batch.
+- **Where `nullNodes` matters:** only `propagateNullToAggLeaf`
+  (`parentLevelAdjust > 0`, an unmatched outer-joined ancestor), which
+  stays in DBSPJ: no parent row reaches a batched lookup then.
+
+So no fallback was needed: a batch carries no per-key NULL-row region.
+What does change, by design: the NULL row goes into the owner's target
+state (as the hits always did) instead of the state on DBSPJ's node, and
+it is resolved by the target key rather than by the
+JOIN_AGG_NULL_ROW_REQ identity word.
+
+### 9.2 Files and functions
+
+- `include/kernel/GlobalSignalNumbers.h`, `SignalNames.cpp`:
+  `GSN_CTE_LOOKUP_BATCH_REQ` 987, `MAX_GSN` 987.
+- `include/kernel/signaldata/CteLookup.hpp`: `CteLookupBatchReq` (8
+  words, see 9.3), flags `LEFT_JOIN_FLAG` / `SHARED_ATTRINFO_FLAG` /
+  `PER_KEY_ATTRINFO_FLAG`, `MaxKeys` 64, `MaxSectionWords` 7000,
+  `nullTypeSectionNum(flags)`, `BatchCorrelation`.
+- `include/kernel/signaldata/SignalScopes.hpp`: the GSN is
+  `NDB_SCOPE_REMOTE_EXCEPT_DEBUG`. Audit (gsn-signal-scope-audit): sent
+  by DBSPJ (`cte_lookup_flush`, data node, local or remote) and by DBLQH
+  to itself (`sendSignalWithDelay`, error inserts 5131 / 5141); no API
+  or MGM sender, no older versions: Remote. The debug exception is kept
+  as for CTE_LOOKUP_REQ, so that a raw-signal block test can drive the
+  malformed-request REFs.
+- `include/ndb_version.h.in`: `NDBD_CTE_LOOKUP_BATCH_MIN_VERSION` =
+  26.10.1, `ndbd_support_cte_lookup_batch`.
+- `src/kernel/blocks/trpman.cpp`: `distribute_signal` routes the GSN
+  sent to V_QUERY as CTE_LOOKUP_REQ (without it the receiver drops the
+  signal as TE_INVALID_SIGNAL).
+- DBLQH (`Dblqh.hpp`, `DblqhInit.cpp`, `DblqhMain.cpp`):
+  `execCTE_LOOKUP_BATCH_REQ` registered for DBLQH and DBQLQH;
+  `cteLookupBatchReqImpl`; `feedCteNullRow`. Shared with the single
+  probe (whose behaviour is unchanged): `normalizeCteLookupKey`,
+  `lookupCteGroup` (checkKey + lookupGroup + stored key length),
+  `appendCteParentLinked` (step 1 of `buildCteLinkedBuffer`, now a
+  call), `cteLookupHeldByErrorInsert` (5131 / 5141, now for both
+  GSNs); `runCteFilter` and `feedCteLinkedRow` as they were.
+- DBSPJ (`Dbspj.hpp`, `DbspjMain.cpp`): `CteLookupData` gains
+  `m_batching`, `m_batchOpen` and per-owner key / AttrInfo section
+  i-values and key counts (a `static_assert` checks that the union does
+  not grow: about 2.2 KB against CteScanData's 2.4 KB);
+  `cte_lookup_plan_batching` (called in `execSCAN_FRAGREQ` once the CTE
+  flags are applied), `cte_lookup_batch_flags`, `cte_lookup_cte_grouped`,
+  `cte_lookup_append`, `cte_lookup_flush`, `cte_lookup_flush_all`,
+  `cte_lookup_release_batch`, `cte_lookup_parent_batch_complete` (the
+  new `m_parent_batch_complete` of `g_CteLookupOpInfo`). Factored out of
+  `cte_lookup_send`: `cte_lookup_join_agg_key`,
+  `cte_lookup_expand_attrinfo`. Batch replies in `execCTE_LOOKUP_CONF`
+  / `execCTE_LOOKUP_REF`; open buffers in `cte_lookup_abort`,
+  `cte_lookup_execNODE_FAILREP`, `cte_lookup_cleanup`.
+- `ERROR_codes.txt`: 5131 / 5141 also hold the batch; new DBSPJ 17543.
+- Tests: `block_unit_test/testCteNdbApiOuterJoin.cpp` Tests 8-10 (and
+  the comment of `ndb_push_agg/t/testCteNdbApiOuterJoin.test`);
+  `ronsql_cte/include/body_cte_batch.inc` (cb-1..cb-11) and
+  `body_cte_batch_cap.inc` (cbc-1..cbc-3, under 17543) with the
+  `ronsql_cte_dd_cte_batch[_cap].test` wrappers in `ronsql_cte`,
+  `_ng1r3`, `_ng2r2`, `_ng2r3`, `_ng4r2`, and a `ronsql_cte_jit` mirror
+  of `ronsql_cte_dd_cte_batch` only; empty `.result` files.
+
+### 9.3 Deviations from the design
+
+1. **8 fixed words, not 7:** `routeRef` (the DBTC coordinator) is in
+   the request, as in CTE_LOOKUP_REQ, for `joinAggCoordinatorDown`
+   before DBLQH touches the CTE state.
+2. **Cap 7,000 section words, not about 8,000:** the request is one
+   unfragmented signal, also to V_QUERY; 7,000 keeps it under
+   MAX_SIZE_SINGLE_SIGNAL (7,400). A key whose entry (key, per-key
+   AttrInfo) does not fit in a batch on its own is probed alone with
+   CTE_LOOKUP_REQ; the batching node keeps the single-probe paths
+   (REF 1263, NULL row, T_BUFFER_ROW) for that.
+3. **The NULL-row type section is the last section:** section 1 when
+   the batch has no AttrInfo, else 2 (`nullTypeSectionNum`), rather than
+   an empty section 1.
+4. **Batch replies are marked:** CONF and REF of a batch carry
+   `correlation == BatchCorrelation` (0xFFFF0000, whose halves differ,
+   while a probe's correlation repeats the parent row id in both
+   halves), so DBSPJ retires one count and never takes a batch REF for
+   a miss.
+5. **Scope, more conservative:** a lookup batches only when none of its
+   predecessors is a CTE scan (or any other node type than fragment
+   scan, lookup and CTE lookup). A CTE scan sets its completed bit only
+   at the end of the whole scan (`cte_scan_checkComplete`), so the
+   parent-batch-complete hook would come once per scan, and the open
+   buffers would hold the first batch forever. Lookups under a `scanCte`
+   root or after one stay per row.
+6. **Congestion:** when the request reaches `MildlyCongestedLimit`
+   (128) outstanding after an append, the node flushes all its open
+   buffers. Open buffers drain only by their flush, and a suspended
+   parent does not report its batch complete, so without this the
+   buffers of many owner nodes could keep the request above the resume
+   threshold.
+7. **Scalar CTEs** are recognized at send time from the CTE's state on
+   DBSPJ's node (`n_gb_cols() == 0`), as `cte_lookup_send` already does
+   for routing; their probes stay per row. The other constant-owner
+   CTEs (single-row, LIMIT, single-group) are excluded at planning.
+8. **Error inserts:** 5131 and 5141 hold the batch request too (no
+   mirrors); the 2-key cap is DBSPJ 17543 (while set).
+9. **Malformed batches** are answered with a REF
+   (`ZCTE_LOOKUP_ATTRINFO_MALFORMED`, `ZJOIN_AGG_INVALID_SECTION_COUNT`,
+   `ZATTRINFO_TOO_LARGE`, `ZJOIN_AGG_OP_COUNT_MISMATCH`) after a
+   validation walk over all entries before the first feed; no violation
+   is reported to QMGR, as for CTE_LOOKUP_REQ. A request shorter than
+   its fixed part is dropped (no sender to answer).
+10. **Multi-leaf block test:** no existing block test has a CTE lookup
+    as one leaf of a multi-leaf aggregation, so Tests 8-10 do not cover
+    it; the owner resolves the leaf as `cteLookupAggFeed` does.
+
+### 9.4 Open points
+
+- A NULL row of a LEFT miss that runs out of query memory fails with
+  1870 (`ZJOIN_AGG_ALLOC_MEM_FAILED`, as JOIN_AGG_NULL_ROW_REQ does), a
+  hit with OutOfQueryMemory (as today).
+- No counter shows whether a query batched; Test 10 and cbc-* only show
+  that the results do not change with 2-key batches.
+- The JIT mirror results (`ndb_push_agg_jit/testCteNdbApiOuterJoin`,
+  `ronsql_cte_jit/ronsql_cte_dd_cte_batch`) record a fallback delta that
+  the new programs may change.

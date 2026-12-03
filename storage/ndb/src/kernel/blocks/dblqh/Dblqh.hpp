@@ -3629,6 +3629,24 @@ private:
   void execJOIN_AGG_SEND_CONF(Signal* signal);
   void execCTE_LOOKUP_REQ(Signal* signal);
   void cteLookupReqImpl(Signal* signal);
+  /* CTE_LOOKUP_BATCH_REQ (cte_lookup_batch_plan.md): the keys of a parent
+   * batch that this node owns, probed and fed into the target
+   * aggregation, one CONF / REF per batch. */
+  void execCTE_LOOKUP_BATCH_REQ(Signal* signal);
+  void cteLookupBatchReqImpl(Signal* signal);
+  /* Probe a grouped CTE with a normalized key (checkKey + lookupGroup);
+   * *storedKeyLenOut is the stored key length on a hit, *malformed is
+   * set for a key that fails checkKey.  Shared by both requests. */
+  const char* lookupCteGroup(const JoinAggInterpreter *interp,
+                             const Uint32 *keyBuf, Uint32 keyLenBytes,
+                             Uint32 *storedKeyLenOut, bool *malformed);
+#ifdef ERROR_INSERT
+  /* Error inserts 5131 / 5141 for both CTE lookup requests: true when
+   * the request was held (delayed to self) or dropped. */
+  bool cteLookupHeldByErrorInsert(Signal* signal, Uint32 gsn,
+                                  Uint32 baseLength, Uint32 senderRef,
+                                  SectionHandle &handle);
+#endif
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
   bool routeCteLookup(Signal* signal,
                       const JoinAggregationState *state,
@@ -3684,6 +3702,12 @@ private:
                             const char *groupData, Uint32 keyLen,
                             const Uint32 *attrInfoBuf, Uint32 attrInfoLen,
                             Uint32 *outBuf, Uint32 *lenOut);
+  /* The parent linked columns of a CTE probe (the AttrInfo subroutine
+   * region after its paramLen word) appended to outBuf at *linkedPos:
+   * step 1 of buildCteLinkedBuffer and of feedCteNullRow.  False when
+   * the regions run past attrInfoLen or the columns do not fit. */
+  bool appendCteParentLinked(const Uint32 *attrInfoBuf, Uint32 attrInfoLen,
+                             Uint32 *outBuf, Uint32 *linkedPos);
 
   /* Outcome of a CTE filter program applied to one virtual group. */
   enum CteFilterResult {
@@ -3717,6 +3741,17 @@ private:
                           JoinAggregationState *targetState,
                           JoinAggInterpreter *targetInterp,
                           const struct LeafProgram *leaf);
+  /* Feed the NULL-extended row of a LEFT JOIN CTE probe without a group
+   * (CTE_LOOKUP_BATCH_REQ): the parent linked columns of attrInfoBuf
+   * and numResultCols NULL entries typed by nullTypes (2 words per
+   * column), the row of DBSPJ's sendJoinAggNullRow.  Returns 0, or the
+   * error code for the caller's REF. */
+  Uint32 feedCteNullRow(Signal *signal,
+                        const Uint32 *attrInfoBuf, Uint32 attrInfoLen,
+                        const Uint32 *nullTypes, Uint32 numResultCols,
+                        JoinAggregationState *targetState,
+                        JoinAggInterpreter *targetInterp,
+                        const struct LeafProgram *leaf);
 
   void cteLookupAggFeed(Signal* signal, const CteLookupReq &req,
                         const JoinAggInterpreter *interp,

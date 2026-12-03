@@ -123,4 +123,78 @@ struct CteLookupRef {
   static constexpr Uint32 AGG_FEED_SELF_REFERENCE = 1269;
 };
 
+/**
+ * CTE_LOOKUP_BATCH_REQ — probe a grouped CTE for several keys at once
+ * and feed the results into an aggregation (cte_lookup_batch_plan.md).
+ *
+ * Sent from DBSPJ to the DBLQH / DBQLQH of the node that owns the
+ * groups of all the keys (owner = key hash % CTE owner count), for a
+ * CTE lookup that is an aggregation leaf (joinAggStateKey != RNIL),
+ * INNER or LEFT, on a grouped CTE.  Only to data nodes that support it
+ * (ndbd_support_cte_lookup_batch).
+ *
+ * For every key the owner probes the CTE as a CTE_LOOKUP_REQ does and
+ * feeds a hit into the target aggregation.  For a LEFT JOIN a miss, or
+ * a group the filter rejects, feeds the NULL-extended row instead: the
+ * parent linked columns of the key's AttrInfo followed by numResultCols
+ * NULL entries typed by the NULL-row type section, the row DBSPJ sends
+ * in a JOIN_AGG_NULL_ROW_REQ for a CTE_LOOKUP_REF(GROUP_NOT_FOUND).
+ *
+ * Reply: one CTE_LOOKUP_CONF for the whole batch, or one
+ * CTE_LOOKUP_REF on the first error (the rest of the batch is
+ * skipped).  Both carry correlation == BatchCorrelation; a batch never
+ * answers GROUP_NOT_FOUND.
+ *
+ * Sections:
+ *   KeySectionNum (0): numKeys entries [keyLenBytes][key words].
+ *   AttrInfoSectionNum (1), present with SHARED_ATTRINFO_FLAG or
+ *     PER_KEY_ATTRINFO_FLAG:
+ *       SHARED_ATTRINFO_FLAG: one AttrInfo (5-word interpreted header)
+ *         that every key uses;
+ *       PER_KEY_ATTRINFO_FLAG: numKeys entries [lenWords][AttrInfo],
+ *         each with the key's parent linked columns in its subroutine
+ *         region.
+ *   nullTypeSectionNum(flags), LEFT_JOIN_FLAG with numResultCols > 0
+ *     only: 2 * numResultCols type words, one CteLinkedAttr pair per
+ *     CTE result column.  It follows the AttrInfo section, or the key
+ *     section when the batch has no AttrInfo.
+ */
+struct CteLookupBatchReq {
+  Uint32 senderRef;       // DBSPJ block reference
+  Uint32 senderData;      // TreeNode pointer (echoed in CONF/REF)
+  Uint32 aggStateKey;     // Source CTE state on the receiving node
+  Uint32 joinAggStateKey; // Encoded target state and leaf index
+  Uint32 routeRef;        // DBTC coordinator of the DBSPJ request
+  Uint32 flags;
+  Uint32 numKeys;
+  Uint32 numResultCols;   // CTE result columns (NULL row width)
+
+  static constexpr Uint32 SignalLength = 8;
+  enum { KeySectionNum = 0, AttrInfoSectionNum = 1 };
+
+  static constexpr Uint32 LEFT_JOIN_FLAG = 0x1;
+  static constexpr Uint32 SHARED_ATTRINFO_FLAG = 0x2;
+  static constexpr Uint32 PER_KEY_ATTRINFO_FLAG = 0x4;
+  static constexpr Uint32 KNOWN_FLAGS =
+      LEFT_JOIN_FLAG | SHARED_ATTRINFO_FLAG | PER_KEY_ATTRINFO_FLAG;
+
+  static Uint32 nullTypeSectionNum(Uint32 flags) {
+    return (flags & (SHARED_ATTRINFO_FLAG | PER_KEY_ATTRINFO_FLAG)) != 0
+               ? 2
+               : 1;
+  }
+
+  /* At most MaxKeys keys and MaxSectionWords words in all sections of
+   * one request.  The request is sent as one signal (not fragmented,
+   * also to V_QUERY): 7400 words is the single-signal limit
+   * (MAX_SIZE_SINGLE_SIGNAL), well under the 32 KB message limit. */
+  static constexpr Uint32 MaxKeys = 64;
+  static constexpr Uint32 MaxSectionWords = 7000;
+
+  /* The correlation of the CONF and REF of a batch.  Its halves differ,
+   * while a probe's correlation repeats the parent row id in both
+   * halves, so a batch reply cannot be taken for a probe's. */
+  static constexpr Uint32 BatchCorrelation = 0xFFFF0000;
+};
+
 #endif  // NDB_CTE_LOOKUP_HPP

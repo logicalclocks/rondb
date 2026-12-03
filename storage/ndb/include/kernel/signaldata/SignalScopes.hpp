@@ -168,6 +168,9 @@
   X(GSN_JOIN_AGG_REDISTRIBUTE_REF, NDB_SCOPE_REMOTE_EXCEPT_DEBUG)              \
   X(GSN_JOIN_AGG_FINAL_REP, NDB_SCOPE_REMOTE_EXCEPT_DEBUG)                     \
   X(GSN_CTE_LOOKUP_REQ, NDB_SCOPE_REMOTE_EXCEPT_DEBUG)                         \
+  /* DBSPJ -> the CTE owner DBLQH (and DBLQH to itself, delayed, for     */   \
+  /* error inserts 5131 / 5141): data nodes only                          */  \
+  X(GSN_CTE_LOOKUP_BATCH_REQ, NDB_SCOPE_REMOTE_EXCEPT_DEBUG)                   \
   X(GSN_CTE_SCAN_REQ, NDB_SCOPE_REMOTE_EXCEPT_DEBUG)                           \
   X(GSN_GCP_PREPARE, Remote)                                                   \
   X(GSN_LCP_FRAG_ORD, Remote)                                                  \

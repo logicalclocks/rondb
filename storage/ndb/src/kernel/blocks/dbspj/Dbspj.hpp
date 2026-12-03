@@ -685,6 +685,22 @@ class Dbspj : public SimulatedBlock {
     // CTE ownership even when no lookup currently awaits a reply.
     NdbNodeBitmask m_nodes;
     Uint32 m_nodeOutstanding[ABS_MAX_NDB_NODES];
+    /* Batched lookups (cte_lookup_batch_plan.md).  m_batching is decided
+     * once per request (cte_lookup_plan_batching): the node then appends
+     * the key (and per-key AttrInfo) of a parent row to the open buffer
+     * of the owner node instead of sending a CTE_LOOKUP_REQ, and sends
+     * one CTE_LOOKUP_BATCH_REQ per buffer at the key cap and when its
+     * parent batch is complete (cte_lookup_parent_batch_complete).
+     * m_batchOpen: the owner nodes with an open buffer.  An open buffer
+     * holds one outstanding count (request, node and
+     * m_nodeOutstanding[owner]) from its first key until its batch is
+     * answered, so the node cannot complete before the flush.  The
+     * arrays are valid for the nodes in m_batchOpen only. */
+    bool m_batching;
+    NdbNodeBitmask m_batchOpen;
+    Uint32 m_batchKeyPtrI[ABS_MAX_NDB_NODES];   // [keyLenBytes][key]...
+    Uint32 m_batchAttrPtrI[ABS_MAX_NDB_NODES];  // [len][AttrInfo]... or RNIL
+    Uint16 m_batchKeyCount[ABS_MAX_NDB_NODES];
   };
 
   /**
@@ -748,6 +764,12 @@ class Dbspj : public SimulatedBlock {
      * — see comment there. */
     Uint32 *m_virtTypeInfo;
   };
+
+  /* The batch buffers of a CTE lookup (CteLookupData) must not make the
+   * TreeNode union larger: CteScanData, with its node slots, is the
+   * largest member. */
+  static_assert(sizeof(CteLookupData) <= sizeof(CteScanData),
+                "CteLookupData grows the TreeNode union");
 
   /**
    * CTE materialization state tracked per CTE sub-tree in a compound query.
@@ -2131,6 +2153,27 @@ class Dbspj : public SimulatedBlock {
                            Uint32, Uint32, Uint64 *);
   void cte_lookup_send(Signal *, Ptr<Request>, Ptr<TreeNode>,
                        const RowPtr &);
+  /* The target joinAggStateKey of an aggregation-leaf CTE lookup on
+   * owner node 'targetNodeId', RNIL for a node that is not a leaf. */
+  Uint32 cte_lookup_join_agg_key(Ptr<Request>, Ptr<TreeNode>,
+                                 Uint32 targetNodeId);
+  /* Expand the parent linked columns of a row into a copy of the
+   * node's AttrInfo (T_ATTRINFO_CONSTRUCTED); releases it on error. */
+  Uint32 cte_lookup_expand_attrinfo(Ptr<Request>, Ptr<TreeNode>,
+                                    const RowPtr &, Uint32 &attrInfoPtrI);
+  /* Batched CTE lookups (cte_lookup_batch_plan.md) */
+  Uint32 cte_lookup_batch_flags(Ptr<TreeNode>) const;
+  void cte_lookup_plan_batching(Ptr<Request>);
+  bool cte_lookup_cte_grouped(Ptr<Request>, Uint32 cteIdx);
+  Uint32 cte_lookup_append(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                           const RowPtr &, Uint32 keyInfoPtrI,
+                           Uint32 ownerNode, bool &appended);
+  Uint32 cte_lookup_flush(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                          Uint32 ownerNode);
+  Uint32 cte_lookup_flush_all(Signal *, Ptr<Request>, Ptr<TreeNode>);
+  void cte_lookup_release_batch(Ptr<TreeNode>, Uint32 ownerNode);
+  void cte_lookup_parent_batch_complete(Signal *, Ptr<Request>,
+                                        Ptr<TreeNode>);
   void execCTE_LOOKUP_CONF(Signal *);
   void execCTE_LOOKUP_REF(Signal *);
   void cte_lookup_cleanup(Ptr<Request>, Ptr<TreeNode>);

@@ -58,7 +58,7 @@ continues both lists. Their status is in `../ronsql_executor/README.md`.
     the RONDB-1124 block of `ERROR_codes.txt`: check with
     `git grep -w <n> storage/ndb/src/kernel` before taking one;
   - DBTC 8135 / 8322 (RonDB);
-  - DBSPJ 17542.
+  - DBSPJ 17544.
 
   Update the "Next" line in the same commit as the new insert.
 - **Never commit** `debug_build/`.

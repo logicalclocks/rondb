@@ -1462,6 +1462,23 @@ ndbd_support_existence_join_agg(Uint32 x) {
 }
 
 /*
+ * Batched CTE lookups (RONDB-1124, cte_lookup_batch_plan.md): DBSPJ
+ * sends the keys of a parent batch that a CTE lookup feeding an
+ * aggregation probes on one owner node in CTE_LOOKUP_BATCH_REQ (GSN 987)
+ * rather than one CTE_LOOKUP_REQ per key, and the owner feeds the
+ * NULL-extended row of a LEFT JOIN miss itself.  DBSPJ batches only
+ * when every owner node of every CTE of the request supports it; an
+ * older owner would not know the signal.
+ */
+#define NDBD_CTE_LOOKUP_BATCH_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_cte_lookup_batch(Uint32 x) {
+  return x >= NDBD_CTE_LOOKUP_BATCH_MIN_VERSION;
+}
+
+/*
  * Configurable fragsPerWorker for pushed-aggregation (JoinAgg) queries.
  * The API may bundle 2/4/8 root fragments per SPJ worker by encoding
  * log2(fragsPerWorker) in bits 16-17 of SCAN_TABREQ::storedProcId (see
