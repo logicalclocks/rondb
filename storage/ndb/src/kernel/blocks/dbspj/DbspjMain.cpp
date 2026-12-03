@@ -8745,7 +8745,12 @@ void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
         ok = false;
         break;
       }
-      ok = reader.step(rowWords);
+      /* SectionReader::step() returns false when it lands exactly on
+       * the end of the section, as the last row does: step only past a
+       * row that is followed by more words. */
+      if (rowWords < rowsPtr.sz - pos - 1) {
+        ok = reader.step(rowWords);
+      }
       pos += 1 + rowWords;
     }
     if (unlikely(!ok || pos != rowsPtr.sz)) {
@@ -8762,7 +8767,10 @@ void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
            instance(), treeNodePtr.p->m_node_no, numRows, rowsPtr.sz));
 
   SectionReader reader(rowsPtr, getSectionSegmentPool());
-  ndbrequire(reader.step(1));  // numRows, checked above
+  /* numRows, checked above.  getWord, not step(1): step() fails when it
+   * reaches the end, which a reply with no rows ([0]) does. */
+  Uint32 numRowsAgain = 0;
+  ndbrequire(reader.getWord(&numRowsAgain));
   for (Uint32 r = 0; r < numRows; r++) {
     if (unlikely((requestPtr.p->m_state & Request::RS_ABORTING) != 0)) {
       jam();  // A row before aborted the request: drain the rest
