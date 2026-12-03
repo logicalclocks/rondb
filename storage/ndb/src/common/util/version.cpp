@@ -430,12 +430,14 @@ TAPTEST(ndb_version) {
 
   /**
    * User alias support starts per release line, so it does not follow
-   * version order: 26.04.2 sorts above 26.02.15 and lacks it.
+   * version order: 26.04.2 sorts above 26.02.16 and lacks it. 26.02.15
+   * was released without it.
    */
   printf("Testing ndbd_support_user_alias_v2\n");
   OK(ndbd_support_user_alias_v2(NDB_VERSION));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 14)));
-  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 15)));
+  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 15)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 16)));
   OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 99)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(25, 10, 99)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 4, 2)));

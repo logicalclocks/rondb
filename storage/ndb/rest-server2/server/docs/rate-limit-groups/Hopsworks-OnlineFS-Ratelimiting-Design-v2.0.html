@@ -1407,8 +1407,11 @@ mgmd socket the other commands use, with no per-cluster database credentials, an
 gated like the alias commands (below): a cluster with a data node on a release without
 it stays <em>pending</em>.</p>
 <p><strong>Capability gate.</strong> <code>ndbd_support_user_alias_v2</code>
-(<code>ndb_version.h.in</code>) is true on the 26.02 line from 26.02.15 and on no other
+(<code>ndb_version.h.in</code>) is true on the 26.02 line from 26.02.16 and on no other
 line until the feature is merged into it; each merge adds that line&rsquo;s first release.
+The threshold must equal the first release that ships the feature: 26.02.15 was released
+without it, and if 26.02.16 is released without it as well, the threshold moves again
+to the release that carries it.
 A newer line&rsquo;s release can therefore lack what an older line&rsquo;s has, so the
 cluster&rsquo;s minimum version cannot decide: the management server checks each connected
 data node&rsquo;s own version on every <code>USER ALIAS</code> command, on the alias part
