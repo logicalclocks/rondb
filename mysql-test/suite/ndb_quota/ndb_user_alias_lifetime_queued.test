@@ -16,10 +16,10 @@
 # completes, the rest wait, and the alias is dropped in that window. The
 # database has a quota, so its tables have a database record.
 #
-# Whatever the fix, the batch must return its rows, the data node must stay
-# up and the drop must have completed by the end. The drop runs in the
-# background, since a drop that waits for the open transaction finishes
-# after COMMIT.
+# The test dies unless the drop finishes while the re-sent reads are held,
+# so it cannot pass without a re-send after the drop. The drop runs in the
+# background, so that a drop that waits for the transaction fails the test
+# here instead of hanging it.
 
 CREATE DATABASE lifeq;
 CREATE TABLE lifeq.t (a INT PRIMARY KEY, c INT NOT NULL) ENGINE ndb;
@@ -50,6 +50,12 @@ connection default;
 --exec_in_background $NDB_MGM -e "USER ALIAS DROP quinn" > $MYSQLTEST_VARDIR/tmp/alias_drop.txt 2>&1
 let ALIAS_DROP_WAIT = 5;
 --source suite/ndb_quota/include/alias_drop_wait.inc
+if (!$drop_done)
+{
+  --die USER ALIAS DROP quinn did not finish while the reads were held
+}
+--error 255,65280
+--exec $NDB_MGM -e "USER ALIAS GET quinn"
 
 --echo # The queued reads are re-sent and the batch returns its rows.
 connection quinn;
@@ -57,19 +63,9 @@ connection quinn;
 reap;
 COMMIT;
 
---echo # The drop has completed.
+--echo # Cleanup
 connection default;
 --exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
-let ALIAS_DROP_WAIT = 60;
---source suite/ndb_quota/include/alias_drop_wait.inc
-if (!$drop_done)
-{
-  --die USER ALIAS DROP quinn did not finish after the transaction committed
-}
---error 255,65280
---exec $NDB_MGM -e "USER ALIAS GET quinn"
-
---echo # Cleanup
 disconnect quinn;
 --disable_result_log
 --exec $NDB_MGM -e "USER DROP quinn_rl"
