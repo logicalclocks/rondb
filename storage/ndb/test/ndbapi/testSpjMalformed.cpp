@@ -370,7 +370,7 @@ class SpjMalformedChecker {
     p->resultData = kReceiverId;
     p->batch_size_rows = kBatchRows;
     p->batch_size_bytes = kBatchBytes;
-    p->unused0 = 0;
+    p->parallelScans = 0;
     p->unused1 = 0;
     p->maxRows = 0;
     /* user projection: [n][AH(col0)][AH(CORR_FACTOR64)] */
@@ -438,7 +438,7 @@ class SpjMalformedChecker {
       pp->resultData = kReceiverId;
       pp->batch_size_rows = kBatchRows;
       pp->batch_size_bytes = kBatchBytes;
-      pp->unused0 = 0;
+      pp->parallelScans = 0;
       pp->unused1 = 0;
       pp->maxRows = 0;
       p.push_back(2);
@@ -3693,7 +3693,7 @@ class SpjMalformedChecker {
     pp->resultData = kReceiverId + 1;
     pp->batch_size_rows = kBatchRows;
     pp->batch_size_bytes = kBatchBytes;
-    pp->unused0 = 0;
+    pp->parallelScans = 0;
     pp->unused1 = 0;
     pp->maxRows = 0;
     p.push_back(2);

@@ -1508,6 +1508,30 @@ ndbd_support_joinagg_frags_per_worker(Uint32 x) {
 }
 
 /*
+ * Parallel scans of a pushed query (RONDB-1124): the query has a number of
+ * fragment scans it may run at once, DBTC decides how many DBSPJ requests
+ * the query gets and gives each its share of the number.
+ *
+ * A DBSPJ with this support reads the share from bits 24-31 of
+ * fragmentNoKeyLen in the SCAN_FRAGREQ from DBTC
+ * (ScanFragReq::getParallelScansShare); an older one takes the whole word
+ * as the fragment id, so DBTC sets the share only for a node with the
+ * support. DBTC also puts root fragments into fewer DBSPJ requests than
+ * the API prepared only when every data node has the support.
+ *
+ * The NDB API needs no gate: an older DBTC ignores the flag and the
+ * optional word of SCAN_TABREQ that ask (ScanTabReq::setParallelScansFlag),
+ * and an older DBSPJ the word of QN_ScanFragParameters.
+ */
+#define NDBD_SUPPORT_PARALLEL_SCANS NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_parallel_scans(Uint32 x) {
+  return x >= NDBD_SUPPORT_PARALLEL_SCANS;
+}
+
+/*
  * DBSPJ prunes a scan of a table with partition hash fanout to the
  * fanout fragments of its base key: SF_PRUNE_INTERVAL in QN_ScanFragNode
  * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).

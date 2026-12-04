@@ -124,6 +124,11 @@ class DumpStateOrd {
     // QUERY_MEMORY and TRANSACTION_MEMORY, so idle levels measured
     // afterwards include the cache (memory-leak tests)
     PrimeLcSegmentCache = 104005,
+    // RONDB-1124: the parallel scans number THRMAN keeps from the CPU
+    // usage of the block threads.  DUMP 104006 prints the CPU usage, the
+    // level and the number in the node log; DUMP 104006 <0..3> also
+    // forces that level, any other value goes back to the CPU usage
+    ParallelScansLevel = 104006,
     _THRMANMax = 104999,
 
     _TRIXMin = 105000,

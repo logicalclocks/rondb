@@ -638,14 +638,28 @@ int NdbQueryOptions::setFragsPerWorker(Uint32 frags) {
       return Err_MemoryAlloc;
     }
   }
-  // Normalize to what the 2-bit log2 wire encoding can carry: round
-  // down to a power of two, cap at 8 (see ScanTabReq::setFragsPerWorker).
+  // Normalize: round down to a power of two. NdbQueryImpl::prepareSend
+  // clamps it: to 8 and to the fragments of one data node, or for a
+  // query that asks for parallel scans (setParallelScans) to the root's
+  // fragments.
   Uint32 pow2 = 0;
   if (frags > 0) {
     pow2 = 1;
-    while (pow2 * 2 <= frags && pow2 < 8) pow2 *= 2;
+    while (pow2 * 2 <= frags && pow2 < 32768) pow2 *= 2;
   }
   m_pimpl->m_fragsPerWorker = pow2;
+  return 0;
+}
+
+int NdbQueryOptions::setParallelScans(Uint32 scans) {
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_hasParallelScans = true;
+  m_pimpl->m_parallelScans = scans;
   return 0;
 }
 
@@ -726,6 +740,8 @@ NdbQueryOptionsImpl::NdbQueryOptionsImpl(const NdbQueryOptionsImpl &src)
       m_linkedProjection(src.m_linkedProjection),
       m_maxRows(src.m_maxRows),
       m_fragsPerWorker(src.m_fragsPerWorker),
+      m_hasParallelScans(src.m_hasParallelScans),
+      m_parallelScans(src.m_parallelScans),
       m_hasCteKeyPositions(src.m_hasCteKeyPositions),
       m_numCteKeyPositions(src.m_numCteKeyPositions) {
   memcpy(m_cteKeyPositions, src.m_cteKeyPositions,

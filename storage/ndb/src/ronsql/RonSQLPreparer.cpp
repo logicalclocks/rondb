@@ -1852,6 +1852,9 @@ RonSQLPreparer::throw_parse_error(int parse_result)
   case ErrState::INVALID_FRAGS_PER_WORKER:
     msg = "FRAGS_PER_WORKER must be a positive integer.";
     break;
+  case ErrState::INVALID_PARALLEL_SCANS:
+    msg = "PARALLEL_SCANS must be an integer from 1 to 65535.";
+    break;
   case ErrState::UNKNOWN_FUNCTION:
     msg = "Unknown function. The only non-aggregate function RonSQL supports in the SELECT list is AVRO(column).";
     break;
@@ -17514,9 +17517,12 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   // SPJ worker for aggregate pushed queries.  Applied to the main-query
   // root options only (rootOpts is shared with emit_index_scan_root);
   // CTE-body emission is deliberately untouched — the value is
-  // query-global, carried in SCAN_TABREQ.  The NDB API normalizes
-  // (power of two, cap 8), clamps to the per-node fragment count, and
-  // ignores it for non-aggregate queries, ordered/pruned scans and
+  // query-global, carried in SCAN_TABREQ.  The NDB API normalizes it to
+  // a power of two and clamps it to a divisor of the first table's
+  // fragments (RonSQL always asks for parallel scans, so a worker may
+  // hold fragments of several data nodes, up to all of them, which puts
+  // the DBSPJ work of the statement on fewer data nodes), and ignores it
+  // for non-aggregate queries, ordered/pruned scans and
   // scanCte-containing queries (see frags_per_worker_plan.md).
   if (m_context.ast_root.frags_per_worker > 0)
   {
@@ -17532,6 +17538,20 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   RootAccess ra;
   decide_root_access(scope, singleAgg != NULL || scope.agg != NULL, cte_vt,
                      &lookup_residual_code, ra);
+
+  // Parallel scans (the comment above emit_child_ops): a table that is
+  // scanned as the first table shares the statement's number with the
+  // scanned joined tables.  On the main-query root a number below the
+  // table's fragments also makes DBTC put the fragments into no more
+  // workers than the number.
+  if (ra.kind == RootAccess::Kind::INDEX_SCAN ||
+      ra.kind == RootAccess::Kind::PK_INDEX_SCAN ||
+      ra.kind == RootAccess::Kind::TABLE_SCAN)
+  {
+    require_run(rootOpts.setParallelScans(
+                    Uint32(m_context.ast_root.parallel_scans)) == 0,
+                "Failed to ask for parallel scans of the first table.");
+  }
 
   // The aggregator goes on the root when the root is the aggregation
   // leaf.  scope.agg is the per-scope aggregator (main scope OR per-CTE
@@ -20292,6 +20312,52 @@ RonSQLPreparer::check_cte_join_key_types(
   }
 }
 
+/*
+ * Parallel scans of a pushed join (RONDB-1124).
+ *
+ * DBSPJ runs a pushed join with one worker per fragment of the first table
+ * (an aggregating join; FRAGS_PER_WORKER bundles them), and a worker scans
+ * one table at a time: the first table for a batch of rows, then a joined
+ * table for that batch, and the scans of one joined table and those of the
+ * next never run at the same time.  When the NDB API asks for nothing, a
+ * worker starts all its fragments of the first table, and the scan of a
+ * joined table is "adaptive": DBSPJ starts with as many fragments as the
+ * worker has root fragments, one, and then follows its estimate of the
+ * rows the batch can take, which keeps a scan whose rows go on to another
+ * table at one fragment (TPC-H Q3: orders, about 990 rows a batch, about
+ * eight batches a worker; 55 ms, and 41 ms with four fragments at once).
+ *
+ * RonSQL asks for parallel scans of every table it scans, the first table
+ * (emit_root_op) and each scanned joined table
+ * (NdbQueryOptions::setParallelScans()): the statement may run a number
+ * of fragment scans at once, counted over all its workers.  The number
+ * is PARALLEL_SCANS = n of the statement, a hint, or without the hint the
+ * data nodes' own: two per CPU of a data node times the data nodes
+ * (Dbtc::parallelScansBudget).
+ *
+ * DBTC, in the data node, decides the workers: no more than the number,
+ * so that each can scan one fragment at least.  With a number below the
+ * fragments of the first table it puts those fragments into fewer workers
+ * (an aggregating join), and the NDB API workers it does not use end with
+ * an empty result.  Each worker then scans number / workers fragments at
+ * once, on the first table and on each scanned joined table.  A first
+ * table that needs one worker (pruned to one fragment, or read by key)
+ * leaves the whole number to the joined tables.
+ *
+ * With a number below the data nodes that hold the first table, a worker
+ * holds fragments of several nodes, so PARALLEL_SCANS = 1 is one worker
+ * that scans one fragment at a time; each fragment is still scanned on a
+ * node that holds it.  The workers are not reduced for a statement whose
+ * main query scans a CTE.
+ *
+ * FRAGS_PER_WORKER, when given, is a lower bound on the fragments of the
+ * first table per worker.  It is the way to have few workers that each
+ * scan several fragments at once, and, with more fragments than one data
+ * node holds, to have the DBSPJ work of the statement on fewer data
+ * nodes: with all the fragments in one worker, on the node that
+ * coordinates the transaction when it holds one of them.
+ */
+
 // Emit every non-root op in scope.join_plan: linked keys from the parent,
 // optional WHERE filter, optional aggregator attachment (multi-leaf if
 // leafAggs[i] is non-null, else single-leaf at plan.agg_leaf_idx), and
@@ -20329,6 +20395,15 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     if (op.tree_parent_op_idx != op.parent_op_idx) {
       require_run(opts.setParent(opDefs[op.tree_parent_op_idx]) == 0,
                   "Failed to set tree parent override.");
+    }
+
+    // Parallel scans of a scanned joined table (the comment above this
+    // function): PARALLEL_SCANS = n of the statement, or 0, which leaves
+    // the number to the data nodes.
+    if (op.type == JoinOp::INDEX_SCAN) {
+      require_run(opts.setParallelScans(
+                      Uint32(m_context.ast_root.parallel_scans)) == 0,
+                  "Failed to ask for parallel scans of a joined table.");
     }
 
     // Per-key parent sources (non_aggregate_phase_6.md): each key links
@@ -25912,8 +25987,18 @@ RonSQLPreparer::print()
 
   if (m_context.ast_root.frags_per_worker > 0) {
     out << "FRAGS_PER_WORKER = " << m_context.ast_root.frags_per_worker
-        << " (requested; the NDB API normalizes to a power of two <= 8 and"
-           " may clamp or ignore it)\n\n";
+        << " (requested; the NDB API normalizes to a power of two that"
+           " divides the fragments of the first table and may ignore it;"
+           " with more fragments than one data node holds, a worker runs"
+           " on one node for fragments of several)\n\n";
+  }
+  if (m_context.ast_root.parallel_scans > 0) {
+    out << "PARALLEL_SCANS = " << m_context.ast_root.parallel_scans
+        << " (the fragment scans the statement may run at once; its workers"
+           " share them for each table that is scanned, and below the"
+           " fragments of the first table the data node puts those into"
+           " fewer workers. Without the hint the data nodes take two per"
+           " CPU times their number)\n\n";
   }
 
   // RONDB-1124 M1.3: the collect form ran as its body (collapse_collect_cte).
@@ -27402,8 +27487,9 @@ RonSQLPreparer::Context::inner_select(
   stmt->having_expression = having;
   stmt->orderby_columns = orderby;
   stmt->limit = limit;
-  /* FRAGS_PER_WORKER is a main-statement-only hint. */
+  /* FRAGS_PER_WORKER and PARALLEL_SCANS are main-statement-only hints. */
   stmt->frags_per_worker = 0;
+  stmt->parallel_scans = 0;
   stmt->is_single_row_cte = false;
   stmt->sql_begin = sql_begin;
   stmt->sql_end = sql_end;

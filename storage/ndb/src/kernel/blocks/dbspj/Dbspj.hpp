@@ -1003,6 +1003,15 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_maxRows;
 
     /**
+     * Fragments to scan at once in this request, when the API asked for
+     * parallel scans of this scan, the root scan or a scan with a parent:
+     * the request's share of the parallel scans of its query
+     * (scanFrag_build).
+     * 0: not asked for, scanFrag_parallelism() decides.
+     */
+    Uint32 m_fixedParallelism;
+
+    /**
      * Non-pruned firstMatch may save their original range and param's
      * before removeMatchedKeys()
      */
@@ -1040,6 +1049,7 @@ class Dbspj : public SimulatedBlock {
           m_totalRows(0),
           m_totalBytes(0),
           m_maxRows(0),
+          m_fixedParallelism(0),
           m_rangeCntSave(0),
           m_rangePtrISave(RNIL),
           m_paramPtrISave(RNIL),
@@ -1614,6 +1624,12 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_rootResultData;
     Uint32 m_rootFragId;
     Uint32 m_rootFragCnt;
+    /**
+     * RONDB-1124: this request's share of the parallel scans of its
+     * query, from DBTC (ScanFragReq::getParallelScansShare): the fragments
+     * it scans at once on each of its scans. 0: none given.
+     */
+    Uint32 m_parallelScansShare;
     /**
      * The fragments of the routing table this worker holds, which give
      * its share of the fragments of each CTE body's first scan

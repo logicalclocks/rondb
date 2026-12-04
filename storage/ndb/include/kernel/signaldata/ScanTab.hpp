@@ -115,6 +115,10 @@ class ScanTabReq {
     setPartitionId()), which also makes TTL purge scans work on tables
     with partition hash fanout. Only valid together with the distribution
     key flag, and never together with the interval flag.
+
+    storedProcId bit 29 carries the parallel scans flag: a pushed query
+    asks for parallel scans and the parallel scans word follows the
+    optional words in use (see getParallelScansPos()).
   */
   UintR storedProcId;        // DATA 5
   UintR transId1;            // DATA 6
@@ -131,6 +135,8 @@ class ScanTabReq {
   Uint32 userId;
   Uint32 userIdVersion;
   Uint32 scanParallelism;   // Optional: when JoinAgg flag is set
+  /* The parallel scans word, when its flag is set, follows the optional
+   * words above that are in use: see getParallelScansPos(). */
 
   /**
    * Get:ers for requestInfo
@@ -207,6 +213,56 @@ class ScanTabReq {
    */
   static Uint32 getFragsPerWorker(const UintR &storedProcId);
   static void setFragsPerWorker(UintR &storedProcId, Uint32 frags);
+
+  /**
+   * Parallel scans of a pushed query (ViaSPJ), RONDB-1124.
+   *
+   * storedProcId bit 29 (SCAN_PARALLEL_SCANS_FLAG_SHIFT) is the flag:
+   * the query asks for parallel scans, and the signal carries the
+   * parallel scans word.  The flags of storedProcId are allocated
+   * downwards from bit 31 (see the member), and bits 31 and 30 are
+   * taken.  A query that does not ask sends neither the flag nor the
+   * word, and its signal is what it always was.  An older DBTC ignores
+   * both.
+   *
+   * The word is in the optional part of the signal, after the optional
+   * words that are in use, so its place depends on the other flags and
+   * the signal is one word longer than it is without it
+   * (getParallelScansPos()).  The optional words before it keep their
+   * places as members above, where a word that is not in use is padding
+   * when a later one is; the last one in use decides:
+   *   JoinAgg flag (scanParallelism)          StaticLength + 5
+   *   else UserId flag (userId, version)      StaticLength + 4
+   *   else TTLOnlyExpired flag                StaticLength + 2
+   *   else DistributionKey flag               StaticLength + 1
+   *   else                                    StaticLength
+   *
+   * The word, allocated from bit 0 upwards:
+   *   bits 0-15 (SCAN_PARALLEL_SCANS_NUMBER_MASK): the fragment scans
+   *     the query may run at once, counted over all its DBSPJ requests.
+   *     0: the data nodes' own number.
+   *   bit 16 (SCAN_PARALLEL_SCANS_REQUESTS_FIXED_SHIFT): the DBSPJ
+   *     requests of the query are fixed.  DBTC must not put the root
+   *     fragments into fewer requests than the API prepared (a sorted
+   *     root scan is merged from one stream per fragment; a query that
+   *     scans a CTE has one request per CTE partition).  The requests
+   *     still get their share.
+   *   bits 17-31: not used, sent as zero.
+   *
+   * When asked, DBTC decides how many DBSPJ requests the query gets, no
+   * more than the number and no more than the API prepared, and gives
+   * each its share (ScanFragReq::setParallelScansShare).
+   */
+  static constexpr Uint32 MaxParallelScans = 0xFFFF;
+
+  /* The place of the parallel scans word in the signal, from the flags
+   * of the optional words before it.  The signal is one word longer. */
+  static Uint32 getParallelScansPos(const UintR &requestInfo);
+  static Uint32 getParallelScansFlag(const UintR &storedProcId);
+  static void setParallelScansFlag(UintR &storedProcId, Uint32 flag);
+  static Uint32 makeParallelScans(Uint32 scans, bool requestsFixed);
+  static Uint32 getParallelScansNumber(Uint32 parallelScans);
+  static bool getParallelScansRequestsFixed(Uint32 parallelScans);
 };
 
 /**
@@ -317,6 +373,11 @@ class ScanTabReq {
 /* storedProcId extended flags (see class comment on setFragsPerWorker) */
 #define SCAN_FRAGS_PER_WORKER_SHIFT (16)
 #define SCAN_FRAGS_PER_WORKER_MASK (3)
+/* In storedProcId: the optional word parallelScans is present */
+#define SCAN_PARALLEL_SCANS_FLAG_SHIFT (29)
+/* In the optional word parallelScans */
+#define SCAN_PARALLEL_SCANS_NUMBER_MASK (0xFFFF)
+#define SCAN_PARALLEL_SCANS_REQUESTS_FIXED_SHIFT (16)
 
 inline Uint8 ScanTabReq::getReadCommittedBaseFlag(const UintR &requestInfo) {
   return (Uint8)((requestInfo >> SCAN_READ_COMMITTED_BASE_SHIFT) & 1);
@@ -642,6 +703,52 @@ inline void ScanTabReq::setFragsPerWorker(UintR &storedProcId, Uint32 frags) {
       (storedProcId &
        ~(Uint32(SCAN_FRAGS_PER_WORKER_MASK) << SCAN_FRAGS_PER_WORKER_SHIFT)) |
       (log2frags << SCAN_FRAGS_PER_WORKER_SHIFT);
+}
+
+inline Uint32 ScanTabReq::getParallelScansFlag(const UintR &storedProcId) {
+  return (storedProcId >> SCAN_PARALLEL_SCANS_FLAG_SHIFT) & 1;
+}
+
+inline void ScanTabReq::setParallelScansFlag(UintR &storedProcId,
+                                             Uint32 flag) {
+  ASSERT_BOOL(flag, "ScanTabReq::setParallelScansFlag");
+  storedProcId =
+      (storedProcId & ~(Uint32(1) << SCAN_PARALLEL_SCANS_FLAG_SHIFT)) |
+      (flag << SCAN_PARALLEL_SCANS_FLAG_SHIFT);
+}
+
+inline Uint32 ScanTabReq::getParallelScansPos(const UintR &requestInfo) {
+  if (getJoinAggFlag(requestInfo)) {
+    return StaticLength + 5;  // after scanParallelism
+  }
+  if (getUserIdFlag(requestInfo)) {
+    return StaticLength + 4;  // after userId and userIdVersion
+  }
+  if (getTTLOnlyExpiredFlag(requestInfo)) {
+    return StaticLength + 2;  // after ttlPurgeWindowSize
+  }
+  if (getDistributionKeyFlag(requestInfo)) {
+    return StaticLength + 1;  // after distributionKey
+  }
+  return StaticLength;
+}
+
+inline Uint32 ScanTabReq::makeParallelScans(Uint32 scans, bool requestsFixed) {
+  if (scans > MaxParallelScans) {
+    scans = MaxParallelScans;
+  }
+  return (scans & SCAN_PARALLEL_SCANS_NUMBER_MASK) |
+         ((requestsFixed ? Uint32(1) : Uint32(0))
+          << SCAN_PARALLEL_SCANS_REQUESTS_FIXED_SHIFT);
+}
+
+inline Uint32 ScanTabReq::getParallelScansNumber(Uint32 parallelScans) {
+  return parallelScans & SCAN_PARALLEL_SCANS_NUMBER_MASK;
+}
+
+inline bool ScanTabReq::getParallelScansRequestsFixed(Uint32 parallelScans) {
+  return ((parallelScans >> SCAN_PARALLEL_SCANS_REQUESTS_FIXED_SHIFT) & 1) !=
+         0;
 }
 
 inline void

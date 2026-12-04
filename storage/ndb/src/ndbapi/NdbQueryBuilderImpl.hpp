@@ -294,6 +294,8 @@ class NdbQueryOptionsImpl {
         m_linkedProjection(0),
         m_maxRows(0),
         m_fragsPerWorker(0),
+        m_hasParallelScans(false),
+        m_parallelScans(0),
         m_hasCteKeyPositions(false),
         m_numCteKeyPositions(0) {}
   NdbQueryOptionsImpl(const NdbQueryOptionsImpl &);
@@ -302,6 +304,8 @@ class NdbQueryOptionsImpl {
   NdbQueryOptions::ScanOrdering getOrdering() const { return m_scanOrder; }
   Uint32 getMaxRows() const { return m_maxRows; }
   Uint32 getFragsPerWorker() const { return m_fragsPerWorker; }
+  bool hasParallelScans() const { return m_hasParallelScans; }
+  Uint32 getParallelScans() const { return m_parallelScans; }
 
   bool hasCteKeyPositions() const { return m_hasCteKeyPositions; }
   Uint32 getNumCteKeyPositions() const { return m_numCteKeyPositions; }
@@ -355,6 +359,12 @@ class NdbQueryOptionsImpl {
   // (0 = unset => 1). Power of two, max 8 (2-bit log2 wire encoding in
   // SCAN_TABREQ storedProcId bits 16-17); normalized by the setter.
   Uint32 m_fragsPerWorker;
+
+  // Parallel scans asked for a scan operation, and the fragment scans the
+  // query may then run at once (0 = the data nodes' number).  See
+  // NdbQueryOptions::setParallelScans().
+  bool m_hasParallelScans;
+  Uint32 m_parallelScans;
 
   // Single-row CTE subset keys (cte_single_row_kernel_plan.md):
   // projected-column position bound by each lookupCte key operand,

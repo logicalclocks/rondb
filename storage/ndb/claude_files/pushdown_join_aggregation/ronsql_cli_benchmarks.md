@@ -740,6 +740,138 @@ The same statements under load from other tests took 2.5 times as long
 (129 ms for Q3) and showed 30,000 key reads per request in the DBSPJ
 counters: the counters are those of the whole cluster.
 
+**Parallel scans of a joined table (2026-12-03).** Within a DBSPJ worker
+the join runs one step at a time. A joined table's scan was "adaptive":
+it starts with as many fragments as the worker has root fragments (one,
+for an aggregating join) and then follows the estimate of the rows a
+batch can take, which kept orders at one fragment at a time (about 990
+rows a batch, about eight batches a worker, 139 range scans a request).
+Lineitem, the aggregation leaf, returns no rows and scanned its four
+fragments at once after its first round. The statement hint
+`PARALLEL_SCANS = n` gives the statement n fragment scans to run at once;
+its workers share them, each scanning n / workers fragments of a scanned
+joined table at once. Measured on Q3 (two data nodes with `NumCPUs=4`,
+four workers, tables of four fragments, the index outside the rules
+dropped, `.bench_ronsql @<file> 1 100`):
+
+| `PARALLEL_SCANS` | orders, per worker | lineitem, per worker | Latency |
+|------------------|--------------------|----------------------|---------|
+| none (adaptive) | 1 | 4 | 55.5 ms |
+| 4 | 1 | 1 | 57.7 ms |
+| 8 | 2 | 2 | 46.1 ms |
+| 16 | 4 | 4 | 40.9 ms |
+| 32 | 4 | 4 | 40.9 ms |
+
+- **Orders was held back:** four fragments at once instead of one is
+  worth about 15 ms.
+- **Lineitem's parallelism matters little:** one fragment at a time
+  instead of four costs 2 ms.
+- **The rule (decided 2026-12-03):** RonSQL asks for parallel scans of
+  every scanned joined table (`NdbQueryOptions::setParallelScans()`).
+  Without the hint the number is the data nodes'; how they set it is in
+  the next point. The MySQL server's pushed joins ask for nothing and
+  stay adaptive.
+- **One limit for the whole statement (2026-12-04, steps 1 to 3
+  implemented and run):** in the table above `PARALLEL_SCANS = 4` and
+  anything below it still ran four fragment scans at once, one worker per
+  fragment of the first table. `PARALLEL_SCANS` is now the number of
+  fragment scans the statement may run at once, counted over all its
+  workers (DBSPJ requests), and DBTC applies it when it starts the scan:
+  - **Request:** a statement that asks sets one flag in SCAN_TABREQ
+    (`storedProcId` bit 29) and sends the number in a word of its own,
+    after the optional words in use, so its place follows from their
+    flags (`ScanTabReq::getParallelScansPos`). A query that does not ask
+    sends the signal it always did.
+  - **Workers:** no more than the number. With a number below the
+    fragments of the first table, DBTC puts those fragments into fewer
+    workers (`Dbtc::startParallelScans`, the chunks in
+    `sendDihGetNodesLab`). The NDB API still prepares one worker per
+    fragment; those DBTC does not use end with an empty result.
+  - **Share:** each worker scans number / workers fragments at once, on
+    the first table and on each scanned joined table. DBTC sends the
+    share with the worker's request (bits 24-31 of `fragmentNoKeyLen`).
+    A first table that needs one worker (pruned to one fragment, or read
+    by key) leaves the whole number to the joined tables.
+  - **Without the hint** the number is two per CPU of a data node times
+    the data nodes (`Dbtc::parallelScansBudget`), 16 on this cluster, and
+    it now limits the first table too. Following the CPU usage is step 3.
+  - **`FRAGS_PER_WORKER`** stays: a lower bound on the fragments of the
+    first table per worker.
+  - **Step 1 was run on 2026-12-04:** Q3 gave the expected times for
+    each `PARALLEL_SCANS`.
+  - **Workers over several data nodes (step 2, implemented
+    2026-12-04):** with a number below the data nodes that
+    hold the first table, a worker holds fragments of several nodes, so
+    `PARALLEL_SCANS = 1` is one worker that scans one fragment at a time.
+    DBTC sends each fragment's node with its id in the worker's fragment
+    list (`ScanFragReq::makeMultiFragEntry`), and the DBSPJ first-table
+    scan uses it where it took its own node. Each fragment is still
+    scanned on a node that holds it. The worker runs in the DBSPJ of the
+    DBTC's node when one of its fragments is scanned there.
+  - **`FRAGS_PER_WORKER` above one node's fragments** uses the same
+    workers: with all fragments of the first table in one worker
+    (`FRAGS_PER_WORKER = 4` here) the DBSPJ work of the statement runs
+    on one data node. The NDB API no longer caps it at 8 and at one
+    node's fragments for a statement that asks for parallel scans; DBTC
+    takes the size from the workers the API prepared.
+  - **Still not reduced:** the workers of a statement that scans a CTE
+    and of a sorted first-table scan; a join that returns rows has one
+    worker per data node, fewer with a number below the data nodes.
+  - **Step 2 was run on 2026-12-04** (reported without the numbers):
+    - Q3 with `PARALLEL_SCANS = 1` is a lot slower than with 2, close to
+      half the speed.
+    - One worker is slower than two at the same number: Q3 with
+      `FRAGS_PER_WORKER = 4` and `PARALLEL_SCANS = 2` (one worker, two
+      fragments at once) is slower than `PARALLEL_SCANS = 2` alone (two
+      workers, one fragment each). A worker reads its tables one after
+      the other and waits at each for its slowest fragment; two workers
+      keep two scans going. So DBTC's rule, as many workers as the number
+      allows, is the faster one on Q3, and `FRAGS_PER_WORKER` is for
+      placement.
+    - With one worker both data nodes still show CPU load: the fragments
+      of the first table are scanned on their primary nodes (DBTC does
+      not prefer a local replica for an aggregating join), and
+      statements start in either node's DBTC.
+    - Q2: no difference between `PARALLEL_SCANS` 1 and 8. Its main query
+      scans a CTE, so it keeps its four workers, and its one scanned
+      joined table (`partsupp` in `eu`) is pruned and small.
+    - Q17: 3 times slower with `PARALLEL_SCANS = 1`: one worker over
+      both nodes, one fragment at a time, on two `lineitem` scans by
+      `l_partkey` that visit every fragment for each key. It gains up to
+      `PARALLEL_SCANS = 4` and not beyond: to 4 each step adds a worker
+      (the first table has four fragments), above 4 the number goes into
+      fragments at once per worker on the `lineitem` scans, which does
+      not help it, where Q3 gained up to 16. Not yet checked: whether
+      the block threads are already busy at 4 on Q17 (`DUMP 104006`
+      shows their CPU usage).
+  - **The number from the CPU usage (step 3, implemented 2026-12-04,
+    built; the forced levels run in the regression test, the evaluation
+    is not done):** without the hint the number is this node's
+    number times the data nodes that are up. The rep thread's THRMAN
+    keeps the node's number from the total CPU usage of the block
+    threads over the last 100 ms (`Thrman::calculate_parallel_scans`):
+    two per CPU up to 45 % usage, then half above 45 %, a quarter above
+    70 % and an eighth above 90 % (16, 8, 4 and 2 for the statement on
+    this cluster). It goes to the DBTC instances with
+    `UPD_QUERY_DIST_ORD` every 100 ms, and DBTC reads it once, when the
+    statement starts, on the node whose DBTC starts it. `DUMP 104006`
+    prints the usage, the level and the number in the node log;
+    `DUMP 104006 <0..3>` forces a level, any other value returns to the
+    CPU usage.
+  - **Regression test (recorded 2026-12-04, with its mirrors in
+    `ronsql_cte_jit` and the four node group suites):**
+    `ronsql_cte.ronsql_cte_dd_parallel_scans`
+    (`suite/ronsql_cte/include/body_parallel_scans.inc`): the same rows
+    for `PARALLEL_SCANS` 1, 2, 16 and the data nodes' number over joins,
+    a CTE lookup, a root lookup, a CTE scan, `FRAGS_PER_WORKER` above one
+    node's fragments and forced levels of CPU usage; one worker with
+    `PARALLEL_SCANS = 1` from the DBSPJ counters. A join that returns
+    rows is not in it. The EXPLAIN line of `FRAGS_PER_WORKER` changed
+    with step 2, which `ronsql.ronsql_parser_cte` and its `ronsql_jit`
+    mirror record.
+  - The plan, with the later steps (evaluation, CTEs), was approved on
+    2026-12-04.
+
 ### Q4: the CTE starts from the orders of the quarter
 
 Q4's rewritten form changed on 2026-12-02 (`64aeeab151d`). The first one

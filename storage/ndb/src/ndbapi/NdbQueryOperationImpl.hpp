@@ -535,6 +535,17 @@ class NdbQueryImpl {
   Uint32 m_fragsPerWorker;
 
   /**
+   * NdbQueryOptions::setParallelScans of a scan query, set by
+   * prepareSend(): the number a scan operation of the query asked for
+   * (0: the data nodes' own), whether one asked at all, and whether the
+   * query has a CTE scan operation. When asked, DBTC may put the root
+   * fragments into fewer DBSPJ requests than the workers prepared here.
+   */
+  Uint32 m_parallelScans;
+  bool m_parallelScansAsked;
+  bool m_hasCteScanOp;
+
+  /**
    * This is an array with one element for each worker (SPJ requests)
    * involved in the query.
    * ( <= #fragment that the root operation accesses, one for a lookup)

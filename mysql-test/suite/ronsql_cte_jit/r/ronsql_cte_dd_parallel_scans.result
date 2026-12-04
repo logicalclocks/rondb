@@ -1,0 +1,265 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== ps-1: two scanned joined tables, the data nodes' number ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-2: two scanned joined tables, PARALLEL_SCANS = 1 ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-3: two scanned joined tables, PARALLEL_SCANS = 2 ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 2
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-4: two scanned joined tables, PARALLEL_SCANS = 16 ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 16
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-5: fs_batch shape, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH cust_features AS (
+SELECT o_custkey AS k, COUNT(*) AS order_cnt, SUM(o_shippriority) AS prio_sum,
+MAX(o_orderdate) AS last_order
+FROM orders WHERE o_custkey >= 100 AND o_custkey < 200
+GROUP BY o_custkey)
+SELECT c.c_custkey, COUNT(*), SUM(cust_features.order_cnt),
+SUM(cust_features.prio_sum), MAX(cust_features.last_order)
+FROM customer AS c JOIN cust_features ON cust_features.k = c.c_custkey
+WHERE c.c_custkey >= 100 AND c.c_custkey < 200
+GROUP BY c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 101
+
+== Diff ==
+==========
+
+
+
+
+=== ps-6: root-lookup CTE query (WHERE pk = const), PARALLEL_SCANS = 1 ===
+== Query ==
+WITH sums AS (
+SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders GROUP BY o_custkey)
+SELECT c.c_custkey, SUM(sums.t)
+FROM customer AS c JOIN sums ON sums.k = c.c_custkey
+WHERE c.c_custkey = 42
+GROUP BY c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== ps-7: scanCte main root (workers stay per fragment), PARALLEL_SCANS = 1 ===
+== Query ==
+WITH sums AS (
+SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders WHERE o_custkey >= 100 AND o_custkey < 200
+GROUP BY o_custkey)
+SELECT MAX(sums.t), COUNT(*)
+FROM sums;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== ps-8: first table read by key, scanned joined table, the data nodes' number ===
+== Query ==
+SELECT c.c_custkey, COUNT(*), SUM(o.o_shippriority)
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE c.c_custkey = 42
+GROUP BY c.c_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== ps-9: first table read by key, scanned joined table, PARALLEL_SCANS = 1 ===
+== Query ==
+SELECT c.c_custkey, COUNT(*), SUM(o.o_shippriority)
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE c.c_custkey = 42
+GROUP BY c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== ps-10: all fragments in one worker, FRAGS_PER_WORKER = 64 ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: FRAGS_PER_WORKER = 64
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-11: all fragments in one worker, two at once ===
+== Query ==
+SELECT c.c_nationkey, COUNT(*), SUM(o.o_shippriority)
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey;
+RonSQL-side prefix: FRAGS_PER_WORKER = 64 PARALLEL_SCANS = 2
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+
+=== ps-12: the data nodes' number at the highest level of CPU usage ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-13: the data nodes' number at the lowest level of CPU usage ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== ps-14: back to the measured CPU usage ===
+== Query ==
+SELECT c.c_nationkey, COUNT(*), SUM(o.o_shippriority)
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+
+=== ps-15: one worker with PARALLEL_SCANS = 1, more without the option ===
+SET @spj0 = (SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'));
+SELECT CAST((SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'))
+- @spj0 AS SIGNED) AS workers_with_parallel_scans_1;
+workers_with_parallel_scans_1
+1
+SET @spj0 = (SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'));
+SELECT CAST((SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'))
+- @spj0 AS SIGNED) > 1 AS more_than_one_worker_without_the_option;
+more_than_one_worker_without_the_option
+1
+
+=== ps-16: EXPLAIN prints the requested value ===
+== Explain Query ==
+PARALLEL_SCANS = 2 (the fragment scans
+
+=== ps-17: PARALLEL_SCANS = 0 is a parse error ===
+PARALLEL_SCANS must be an integer from 1 to 65535
+
+=== ps-18: PARALLEL_SCANS = 65536 is a parse error ===
+PARALLEL_SCANS must be an integer from 1 to 65535
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_cte_dd_parallel_scans_jit_fallback_delta;
+ronsql_cte_dd_parallel_scans_jit_fallback_delta
+0

@@ -89,6 +89,7 @@ static const struct { const char* text; const TokenKind value; } keywords_implem
   kwdef(OR),
   kwdef(ORDER),
   { "OUTER", T_KW_OUTER },
+  kwdef(PARALLEL_SCANS),
   kwdef(QUARTER),
   kwdef(SECOND),
   kwdef(SECOND_MICROSECOND),

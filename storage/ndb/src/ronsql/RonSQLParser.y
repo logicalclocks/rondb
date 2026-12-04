@@ -224,6 +224,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_KW_LEFT T_KW_OUTER
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
+%token T_PARALLEL_SCANS
 %token T_DATE
 /* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
  * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
@@ -288,7 +289,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_COMMA
 
 %type<bval> explain_opt sort_direction_opt
-%type<bival> frags_per_worker_opt
+%type<bival> frags_per_worker_opt parallel_scans_opt
 %type<str> identifier
 %type<str_c> identifier_c
 %type<column_ref_value> column_ref
@@ -325,29 +326,30 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %%
 
 selectstatement:
-  explain_opt frags_per_worker_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
+  explain_opt frags_per_worker_opt parallel_scans_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
   {
     context->ast_root.do_explain = $1;
     context->ast_root.frags_per_worker = $2;
-    context->ast_root.cte_list = $3.head;
-    context->ast_root.outputs = $5.head;
+    context->ast_root.parallel_scans = $3;
+    context->ast_root.cte_list = $4.head;
+    context->ast_root.outputs = $6.head;
     context->ast_root.select_list_sql =
-        LexString{(@5).begin, size_t((@5).end - (@5).begin)};
-    context->ast_root.root_table = $6.root_table;
-    if ($6.root_table != NULL) {
-      context->ast_root.table = $6.root_table->name;
+        LexString{(@6).begin, size_t((@6).end - (@6).begin)};
+    context->ast_root.root_table = $7.root_table;
+    if ($7.root_table != NULL) {
+      context->ast_root.table = $7.root_table->name;
     }
-    if ($6.joins != NULL) {
-      context->ast_root.joins = $6.joins;
+    if ($7.joins != NULL) {
+      context->ast_root.joins = $7.joins;
     }
-    context->ast_root.derived_table = $6.derived;
-    context->ast_root.derived_alias = $6.derived_alias;
-    context->ast_root.derived_columns = $6.derived_columns;
-    context->ast_root.where_expression = $7;
-    context->ast_root.groupby_columns = $8;
-    context->ast_root.having_expression = $9;
-    context->ast_root.orderby_columns = $10;
-    context->ast_root.limit = $11;
+    context->ast_root.derived_table = $7.derived;
+    context->ast_root.derived_alias = $7.derived_alias;
+    context->ast_root.derived_columns = $7.derived_columns;
+    context->ast_root.where_expression = $8;
+    context->ast_root.groupby_columns = $9;
+    context->ast_root.having_expression = $10;
+    context->ast_root.orderby_columns = $11;
+    context->ast_root.limit = $12;
     /*
      * These asserts make sure the definition of TokenKind matches both the
      * yychar variable in RonSQLzparser.y.cpp:rsqlp_parse() and the underlying
@@ -468,8 +470,10 @@ explain_opt:
 
 /* Statement-level execution hint: bundle N root fragments per SPJ worker
  * for aggregate pushed queries (frags_per_worker_plan.md).  0 = unset.
- * The NDB API normalizes (power of two, cap 8) and clamps the value;
- * non-aggregate queries and scanCte-containing queries ignore it. */
+ * The NDB API normalizes (power of two) and clamps the value to a divisor
+ * of the first table's fragments; above the fragments of one data node a
+ * worker holds fragments of several nodes (RONDB-1124).
+ * Non-aggregate queries and scanCte-containing queries ignore it. */
 frags_per_worker_opt:
   %empty                                { $$ = 0; }
 | T_FRAGS_PER_WORKER T_EQUALS T_INT
@@ -478,6 +482,31 @@ frags_per_worker_opt:
     {
       context->set_err_state(
         RonSQLPreparer::ErrState::INVALID_FRAGS_PER_WORKER,
+        (@$).begin,
+        (@$).end - (@$).begin
+      );
+      YYERROR;
+    }
+    $$ = $3;
+  }
+
+/* Statement-level execution hint (RONDB-1124): the number of fragment
+ * scans the statement may run at once, counted over all its workers.
+ * Each table that is scanned, the first table or a joined one, then scans
+ * that many fragments at once, divided by the workers of the query, and a
+ * number below the fragments of the first table puts those into fewer
+ * workers.  At most 65535, what the request carries
+ * (ScanTabReq::MaxParallelScans).
+ * 0 = unset: the data nodes take their own number, two per CPU of a data
+ * node times the data nodes (see RonSQLPreparer::emit_child_ops()). */
+parallel_scans_opt:
+  %empty                                { $$ = 0; }
+| T_PARALLEL_SCANS T_EQUALS T_INT
+  {
+    if ($3 < 1 || $3 > 65535)
+    {
+      context->set_err_state(
+        RonSQLPreparer::ErrState::INVALID_PARALLEL_SCANS,
         (@$).begin,
         (@$).end - (@$).begin
       );

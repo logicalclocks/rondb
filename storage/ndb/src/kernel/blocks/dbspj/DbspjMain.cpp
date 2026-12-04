@@ -1475,6 +1475,7 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_transId[1] = req->transId2;
   requestP->m_rootFragId = LqhKeyReq::getFragmentId(req->fragmentData);
   requestP->m_rootFragCnt = 1;
+  requestP->m_parallelScansShare = 0;
   requestP->m_cteRootPartitionCount = 0;
   requestP->m_cteRootFragCnt = 0;
   requestP->m_cteRootFragIds = nullptr;
@@ -1664,6 +1665,22 @@ void Dbspj::execSCAN_FRAGREQ(Signal *signal) {
     ndbrequire(refToNode(signal->getSendersBlockRef()) == getOwnNodeId());
   }
 
+  /**
+   * RONDB-1124: DBTC sends this request's share of the parallel scans of
+   * its query in bits 24-31 of fragmentNoKeyLen
+   * (ScanFragReq::setParallelScansShare). Take it out here, so that the
+   * word is the fragment id for all the code below and in the copies of
+   * the request that are kept.
+   */
+  Uint32 parallelScansShare = 0;
+  {
+    ScanFragReq *const reqRW = (ScanFragReq *)&signal->theData[0];
+    parallelScansShare =
+        ScanFragReq::getParallelScansShare(reqRW->fragmentNoKeyLen);
+    reqRW->fragmentNoKeyLen =
+        ScanFragReq::getFragmentNo(reqRW->fragmentNoKeyLen);
+  }
+
   const ScanFragReq *req = (ScanFragReq *)&signal->theData[0];
 
 #ifdef DEBUG_SCAN_FRAGREQ
@@ -1723,6 +1740,7 @@ void Dbspj::execSCAN_FRAGREQ(Signal *signal) {
       err = DbspjErr::OutOfQueryMemory;
       break;
     }
+    requestPtr.p->m_parallelScansShare = parallelScansShare;
 
     Uint32 len_cnt;
     {
@@ -1953,6 +1971,7 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_rootResultData = req->resultData;
   requestP->m_rootFragId = req->fragmentNoKeyLen;
   requestP->m_rootFragCnt = 0;  // Filled in later
+  requestP->m_parallelScansShare = 0;  // Set by execSCAN_FRAGREQ
   requestP->m_cteRootPartitionCount = 0;
   requestP->m_cteRootFragCnt = 0;
   requestP->m_cteRootFragIds = nullptr;
@@ -2385,7 +2404,7 @@ Dbspj::build(Build_context& ctx,
       const ScanFragReq *req = (const ScanFragReq *)(signal->getDataPtr());
       param->batch_size_rows = req->batch_size_rows;
       param->batch_size_bytes = req->batch_size_bytes;
-      param->unused0 = 0;
+      param->parallelScans = 0;
       param->unused1 = 0;
       param->maxRows = 0;
 
@@ -2432,7 +2451,7 @@ Dbspj::build(Build_context& ctx,
           batchSize & ~(0xFFFFFFFF << QN_ScanIndexParameters_v1::BatchRowBits);
       param->batch_size_bytes =
           batchSize >> QN_ScanIndexParameters_v1::BatchRowBits;
-      param->unused0 = 0;
+      param->parallelScans = 0;
       param->unused1 = 0;
       param->maxRows = 0;
 
@@ -13158,7 +13177,10 @@ Uint32 Dbspj::cteRootShareInit(Ptr<Request> requestPtr,
       return DbspjErr::OutOfQueryMemory;
     }
     for (Uint32 i = 0; i < fragCnt; i++) {
-      fragIds[i] = startSignal->theData[26 + i] % partitionCount;
+      /* The entry can carry the fragment's node (RONDB-1124) */
+      fragIds[i] = ScanFragReq::getMultiFragEntryFragId(
+                       startSignal->theData[26 + i]) %
+                   partitionCount;
     }
     requestPtr.p->m_cteRootFragIds = fragIds;
     requestPtr.p->m_cteRootFragCnt = fragCnt;
@@ -13343,6 +13365,40 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
 
     ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
     data.m_maxRows = param->maxRows;
+    /**
+     * RONDB-1124: the parallel scans the API asks for hold for every scan
+     * of the request: a scan with a parent, the first scan of a CTE body
+     * and the root scan. The query may run a number of fragment scans at
+     * once, counted over all its requests, and this request scans its
+     * share of them at once on each of its scans. Only one scan of a
+     * request runs at a time: the root scan fills a batch, the scan of a
+     * child starts when the batch of its parent is complete, and the root
+     * scan goes on when its children are done with the batch. So the same
+     * share holds for each of them, whatever their number.
+     *
+     * A request that DBTC started with a SCAN_FRAGREQ got its share from
+     * DBTC, which knows how many requests the query has and put the root
+     * fragments into no more requests than the number allows; a request
+     * with several root fragments scans them a share at a time instead of
+     * all at once (SFP_PARALLEL). Without a share, from a DBTC that does
+     * not know of it, the scan goes on as if not asked.
+     *
+     * A request that came as a key lookup is the only one of its query
+     * and has the whole number: the one the API named, or the data nodes'
+     * own (Dbtc::parallelScansBudget).
+     */
+    data.m_fixedParallelism = 0;
+    if (param->parallelScans & QN_ScanFragParameters::ParallelScansAsked) {
+      jam();
+      if (requestPtr.p->isLookup()) {
+        jam();
+        data.m_fixedParallelism = c_tc->parallelScansBudget(
+            QN_ScanFragParameters::getParallelScansBudget(
+                param->parallelScans));
+      } else {
+        data.m_fixedParallelism = requestPtr.p->m_parallelScansShare;
+      }
+    }
     ScanFragReq *const dst =
         reinterpret_cast<ScanFragReq *>(data.m_scanFragReq);
 
@@ -13417,10 +13473,49 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
           for (Uint32 i = 0; i < data.m_fragCount; i++) {
             jam();
             Ptr<ScanFragHandle> fragPtr;
-            const Uint32 fragId = signal->theData[variableLen++];
-            const Uint32 ref =
-                numberToRef(get_query_block_no(getOwnNodeId()),
-                            getInstance(req->tableId, fragId), getOwnNodeId());
+            /**
+             * RONDB-1124: an entry is the fragment id and, when DBTC put
+             * root fragments of several data nodes into this request, the
+             * node to scan the fragment on (0: this node, as always
+             * before). The scan of a fragment on another node goes the
+             * way of a child scan's from here on: scanFrag_send picks the
+             * receiver from the node of m_ref, and a failure of that node
+             * fails the request (scanFrag_execNODE_FAILREP). A node that
+             * failed before this request arrived would never answer, so
+             * it is refused here.
+             */
+            const Uint32 entry = signal->theData[variableLen++];
+            const Uint32 fragId = ScanFragReq::getMultiFragEntryFragId(entry);
+            const Uint32 fragNodeId =
+                ScanFragReq::getMultiFragEntryNodeId(entry);
+            Uint32 ref;
+            if (fragNodeId == 0 || fragNodeId == getOwnNodeId()) {
+              ref = numberToRef(get_query_block_no(getOwnNodeId()),
+                                getInstance(req->tableId, fragId),
+                                getOwnNodeId());
+            } else {
+              jam();
+              if (unlikely(fragNodeId >= MAX_NDB_NODES)) {
+                jam();
+                err = DbspjErr::InvalidRequest;
+                return err;
+              }
+              if (unlikely(!c_alive_nodes.get(fragNodeId))) {
+                jam();
+                err = DbspjErr::NodeFailure;
+                return err;
+              }
+              const Uint32 instanceKey =
+                  getInstanceKeyCanFail(req->tableId, fragId);
+              if (unlikely(instanceKey == RNIL)) {
+                jam();
+                err = DbspjErr::InvalidRequest;
+                return err;
+              }
+              ref = numberToRef(get_query_block_no(fragNodeId),
+                                getInstanceNo(fragNodeId, instanceKey),
+                                fragNodeId);
+            }
 
             DEBUG("Scan build, fragId: " << fragId << ", ref: " << ref);
 
@@ -15209,6 +15304,25 @@ Uint32 Dbspj::scanFrag_parallelism(Ptr<Request> requestPtr,
   const Uint32 minParallelism =
       MIN(requestPtr.p->m_rootFragCnt, maxParallelism);
 
+  if (data.m_fixedParallelism != 0) {
+    /**
+     * RonDB: the API asked for parallel scans, and this is the request's
+     * share of them (scanFrag_build). It goes before T_SCAN_PARALLEL: a
+     * root scan with more fragments than the share scans them a share at
+     * a time.
+     * The estimate below keeps a scan whose rows go on to a child at one
+     * fragment when the keys of a batch select more rows than the batch
+     * takes, and its children then wait for one fragment at a time.
+     *
+     * The share is a limit, and nothing goes above it: a scan pruned to a
+     * partition hash fanout interval (T_PRUNE_INTERVAL), which without
+     * the parallel scans asked for starts at least one whole interval
+     * (below), reads the interval a share at a time when the share is
+     * smaller than the fanout.
+     */
+    jam();
+    return MIN(data.m_fixedParallelism, maxParallelism);
+  }
   if (treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) {
     jam();
     return maxParallelism;
@@ -16672,8 +16786,16 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
          * Check if it is worthwhile to scan more fragments given the
          * remaining available batch size. We should be able to complete
          * the remaining fragments.
+         *
+         * RonDB: with a parallelism the API asked for, the next
+         * 'parallelism' fragments are started in this batch also when more
+         * remain: the limit is on the fragments scanned at once, not on
+         * those of a batch. Ending the batch here would make a scan that
+         * returns no rows (an aggregation leaf) take a batch per group of
+         * fragments.
          */
-        if (parallelism >= data.m_frags_not_started) {
+        if (parallelism >= data.m_frags_not_started ||
+            data.m_fixedParallelism != 0) {
           jam();
           Uint32 bs_rows = availableBatchRows / parallelism;
           Uint32 bs_bytes = availableBatchBytes / parallelism;

@@ -93,6 +93,33 @@ class ScanFragReq {
    */
   // Uint32 ttl_purge_window_size;
 
+  /**
+   * RonDB: fragmentNoKeyLen of a SCAN_FRAGREQ from DBTC to DBSPJ. The
+   * fragment id is in the low 16 bits. Bits 24-31 carry the request's
+   * share of the parallel scans of its query: the fragments the request
+   * scans at once, on its root scan and on every scan after it
+   * (ScanTabReq::makeParallelScans). 0: no share given, which is what an
+   * older DBTC sends. DBTC sets it only for a DBSPJ that knows it
+   * (ndbd_support_parallel_scans).
+   */
+  static constexpr Uint32 MaxParallelScansShare = 255;
+  static Uint32 getFragmentNo(const Uint32 &fragmentNoKeyLen);
+  static Uint32 getParallelScansShare(const Uint32 &fragmentNoKeyLen);
+  static void setParallelScansShare(Uint32 &fragmentNoKeyLen, Uint32 share);
+
+  /**
+   * RonDB: an entry of the MultiFrag fragment list of a SCAN_FRAGREQ from
+   * DBTC to DBSPJ. The fragment id is in the low 16 bits. Bits 16-31
+   * carry the data node to scan the fragment on, when that is not the
+   * node of the DBSPJ: DBTC may put root fragments of several data nodes
+   * into one request (Dbtc::sendDihGetNodesLab). 0: the node of the DBSPJ,
+   * which is what an older DBTC sends. DBTC names another node only when
+   * every data node knows it (ndbd_support_parallel_scans).
+   */
+  static Uint32 makeMultiFragEntry(Uint32 fragId, Uint32 nodeId);
+  static Uint32 getMultiFragEntryFragId(Uint32 entry);
+  static Uint32 getMultiFragEntryNodeId(Uint32 entry);
+
   static Uint32 getLockMode(const Uint32 &requestInfo);
   static Uint32 getHoldLockFlag(const Uint32 &requestInfo);
   static Uint32 getKeyinfoFlag(const Uint32 &requestInfo);
@@ -762,6 +789,35 @@ inline void ScanFragReq::setJoinAggIdentityFlag(Uint32 &requestInfo,
 
 inline Uint32 ScanFragReq::getJoinAggIdentityFlag(const Uint32 &requestInfo) {
   return (requestInfo >> SF_JOIN_AGG_IDENTITY_SHIFT) & 1;
+}
+
+inline Uint32 ScanFragReq::getFragmentNo(const Uint32 &fragmentNoKeyLen) {
+  return fragmentNoKeyLen & 0xFFFF;
+}
+
+inline Uint32 ScanFragReq::getParallelScansShare(
+    const Uint32 &fragmentNoKeyLen) {
+  return fragmentNoKeyLen >> 24;
+}
+
+inline void ScanFragReq::setParallelScansShare(Uint32 &fragmentNoKeyLen,
+                                               Uint32 share) {
+  if (share > MaxParallelScansShare) {
+    share = MaxParallelScansShare;
+  }
+  fragmentNoKeyLen = (fragmentNoKeyLen & 0x00FFFFFF) | (share << 24);
+}
+
+inline Uint32 ScanFragReq::makeMultiFragEntry(Uint32 fragId, Uint32 nodeId) {
+  return (fragId & 0xFFFF) | (nodeId << 16);
+}
+
+inline Uint32 ScanFragReq::getMultiFragEntryFragId(Uint32 entry) {
+  return entry & 0xFFFF;
+}
+
+inline Uint32 ScanFragReq::getMultiFragEntryNodeId(Uint32 entry) {
+  return entry >> 16;
 }
 
 inline

@@ -2305,6 +2305,36 @@ class Dbtc : public SimulatedBlock {
     Uint32 m_fragsPerWorker;
 
     /**
+     * Parallel scans of a pushed query (RONDB-1124), all 0 when the API
+     * did not ask (ScanTabReq::getParallelScansFlag).
+     *
+     * m_parallelScansAsked: the API asked, with the parallel scans word
+     * of SCAN_TABREQ (ScanTabReq::getParallelScansPos).
+     * m_parallelScansHint: the number of fragment scans the query may
+     * run at once as the API named it, 0 for the data nodes' own.
+     * m_parallelScansBudget: that number as DBTC took it when the scan
+     * started (parallelScansBudget()).
+     * m_requestsFixed: DBTC must not put the root fragments into fewer
+     * DBSPJ requests than the API prepared.
+     * m_dbtcBundles: DBTC may decide on its own how the root fragments go
+     * into DBSPJ requests, over several data nodes too
+     * (startParallelScans).
+     * m_spjRequestsTarget: the DBSPJ requests DBTC wants for the query,
+     * no more than the budget; 0 when it leaves them as the API prepared
+     * them. sendDihGetNodesLab sizes its chunks of root fragments for it.
+     * m_parallelScansShare: budget / the requests the query got, at least
+     * one: what each request scans at once, sent with its SCAN_FRAGREQ
+     * (ScanFragReq::setParallelScansShare).
+     */
+    Uint32 m_parallelScansHint;
+    Uint32 m_parallelScansBudget;
+    Uint32 m_spjRequestsTarget;
+    Uint32 m_parallelScansShare;
+    bool m_parallelScansAsked;
+    bool m_requestsFixed;
+    bool m_dbtcBundles;
+
+    /**
      * Per-node join agg state, dynamically allocated via
      * lc_ndbd_pool_malloc only for JoinAgg queries to avoid ~620
      * bytes overhead in every ScanRecord. Sized to MAX_NDB_NODES
@@ -2813,7 +2843,8 @@ class Dbtc : public SimulatedBlock {
   void initScanTcrec(Signal *signal);
   Uint32 initScanrec(ScanRecordPtr, const class ScanTabReq *,
                      const UintR scanParallel, const Uint32 apiPtr[],
-                     Uint32 numReceiverIds, Uint32 apiConnectPtr);
+                     Uint32 numReceiverIds, Uint32 apiConnectPtr,
+                     bool parallelScansAsked, Uint32 parallelScansWord);
   void initScanfragrec(Signal *signal);
   void releaseScanResources(Signal *, ScanRecordPtr,
                             ApiConnectRecordPtr apiConnectptr,
@@ -4272,6 +4303,30 @@ class Dbtc : public SimulatedBlock {
 
 public:
   DistributionHandler m_distribution_handle;
+
+  /**
+   * RONDB-1124: the fragment scans a pushed query may run at once, counted
+   * over all its DBSPJ requests. 'hint' is the number the API named, or 0
+   * for the data nodes' own number. Also called by the DBSPJ instance of
+   * this thread, for a query that starts with a key lookup and so never
+   * passes a scan in DBTC.
+   */
+  Uint32 parallelScansBudget(Uint32 hint) const;
+
+private:
+  /* NumCPUs of this data node's configuration, 0 when not set. */
+  Uint32 c_numCpus;
+  /* This node's parallel scans number as THRMAN last sent it
+   * (UPD_QUERY_DIST_ORD), 0 before the first. */
+  Uint32 c_nodeParallelScans;
+  /* Whether every data node that is up can take a share of parallel scans
+   * with its SCAN_FRAGREQ (ndbd_support_parallel_scans). */
+  bool allNodesSupportParallelScans() const;
+  /* Take the budget of a scan that asked for parallel scans, and decide
+   * whether its root fragments go into fewer DBSPJ requests. */
+  void startParallelScans(ScanRecordPtr scanptr, Uint32 fragCount);
+
+public:
 
   static size_t getTableRecordSize()
   {

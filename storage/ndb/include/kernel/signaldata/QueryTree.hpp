@@ -424,11 +424,42 @@ struct QN_ScanFragParameters {
   Uint32 batch_size_rows;
   Uint32 batch_size_bytes;
 
-  Uint32 unused0;  // Future
-  Uint32 unused1;
+  /**
+   * The parallel fragment scans of this scan (was 'unused0').
+   *
+   * 0: not asked for. The scan starts all its fragments with SFP_PARALLEL
+   * and is adaptive without it. This is what an API that does not know the
+   * word sends, and a data node that does not know it scans that way.
+   *
+   * With ParallelScansAsked: the query may run a number of fragment scans
+   * at once, counted over all its DBSPJ requests, and the request scans
+   * its share of them at once on this scan, at least one. It holds for the
+   * root scan too, SFP_PARALLEL or not: a request with more root fragments
+   * than its share scans them a share at a time.
+   *
+   * The share of a request that DBTC started with a SCAN_FRAGREQ comes
+   * from DBTC, which knows the requests of the query
+   * (ScanFragReq::getParallelScansShare). A request that came as a key
+   * lookup is the only one of its query, and its share is the whole
+   * number: the low bits of this word, or with 0 there the data nodes' own
+   * number (Dbtc::parallelScansBudget).
+   */
+  Uint32 parallelScans;
+  Uint32 unused1;  // Future
   Uint32 maxRows;  // Per-fragment row limit (0 = unlimited)
 
   static constexpr Uint32 NodeSize = 8;
+
+  static constexpr Uint32 ParallelScansAsked = 0x80000000;
+  static constexpr Uint32 ParallelScansBudgetMask = 0xFFFF;
+
+  static Uint32 makeParallelScans(Uint32 budget) {
+    if (budget > ParallelScansBudgetMask) budget = ParallelScansBudgetMask;
+    return ParallelScansAsked | budget;
+  }
+  static Uint32 getParallelScansBudget(Uint32 parallelScans) {
+    return parallelScans & ParallelScansBudgetMask;
+  }
 
   enum ScanFragParamBits {
     /**
