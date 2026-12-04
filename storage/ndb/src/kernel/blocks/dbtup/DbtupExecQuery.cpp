@@ -6561,7 +6561,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
 	  if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 0))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 0) ||
+                       memoryOffset < 0)) {
             jam();
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
@@ -6580,7 +6581,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
 	  if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 1))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 1) ||
+                       memoryOffset < 0)) {
             jam();
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
@@ -6598,7 +6600,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
 	  if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 3))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 3) ||
+                       memoryOffset < 0)) {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
           memcpy(&value, &TheapMemoryChar[memoryOffset], 4);
@@ -6615,7 +6618,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
 	  if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                       memoryOffset < 0)) {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
           memcpy(&value, &TheapMemoryChar[memoryOffset], 8);
@@ -6694,7 +6698,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
                        memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                       memoryOffset < 0)) {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
           memcpy(&TheapMemoryChar[memoryOffset], &val, 1);
@@ -6712,7 +6717,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
                        memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7)))
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                       memoryOffset < 0))
           {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
@@ -6731,7 +6737,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
                        memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                       memoryOffset < 0)) {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
           memcpy(&TheapMemoryChar[memoryOffset], &val, 4);
@@ -6748,7 +6755,8 @@ int Dbtup::interpreterNextLab(Signal* signal,
                        memoryOffsetType == NULL_INDICATOR)) {
 	    return TUPKEY_abort(req_struct, ZREGISTER_INIT_ERROR);
           }
-          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+          if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                       memoryOffset < 0)) {
             return TUPKEY_abort(req_struct, ZMEMORY_OFFSET_ERROR);
           }
           memcpy(&TheapMemoryChar[memoryOffset], &Tvalue, 8);
