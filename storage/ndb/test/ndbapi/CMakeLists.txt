@@ -51,6 +51,7 @@ NDB_ADD_EXECUTABLE(testOperations testOperations.cpp NDBTEST NDBCLIENT)
 NDB_ADD_EXECUTABLE(testRestartGci testRestartGci.cpp NDBTEST NDBCLIENT)
 NDB_ADD_EXECUTABLE(testScan testScan.cpp ScanFunctions.hpp NDBTEST NDBCLIENT)
 NDB_ADD_EXECUTABLE(testInterpreter testInterpreter.cpp NDBTEST NDBCLIENT)
+NDB_ADD_EXECUTABLE(testInterpreterBounds testInterpreterBounds.cpp NDBTEST NDBCLIENT)
 NDB_ADD_EXECUTABLE(testScanFilter testScanFilter.cpp NDBTEST NDBCLIENT)
 NDB_ADD_EXECUTABLE(testScanInterpreter
   testScanInterpreter.cpp
