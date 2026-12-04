@@ -17816,6 +17816,31 @@ void Dblqh::scanLockReleasedLab(Signal* signal,
        * Seems there's no need to do something for pushdown
        * aggregation
        */
+      if (scanPtr->m_continous_scan_state ==
+          ScanRecord::CONTINOUS_SCAN_ACTIVE) {
+        /**
+         * The interpreted program ended the fragment scan at this row
+         * (interpret_exit_last_row) while we were scanning ahead in a
+         * continous scan. DBTC is not expecting anything from us, closing
+         * the scan here would send the SCAN_FRAGCONF that reports the
+         * fragment as completed before SCAN_NEXTREQ has arrived. We halt as
+         * we do when the scan reaches the end of the fragment in
+         * nextScanConfScanLab: the rows of this batch are reported and the
+         * scan is closed when SCAN_NEXTREQ arrives.
+         */
+        jam();
+        if (scanPtr->scanBlock == c_tux) {
+          jam();
+          c_tux->relinkScan(__LINE__);
+        }
+        scanPtr->m_continous_scan_state = ScanRecord::CONTINOUS_SCAN_CLOSE;
+        scanPtr->scanState = ScanRecord::WAIT_SCAN_NEXTREQ;
+        scanPtr->scan_lastSeen = __LINE__;
+        DEB_CONT_SCAN(("(%u) LQH scanPtrI: %u, last row,"
+                       " CONT_SCAN_ACTIVE -> CONT_SCAN_CLOSE",
+          instance(), scanptr.i));
+        return;
+      }
       closeScanLab(signal, regTcPtr);
     } else if (scanPtr->check_scan_batch_completed() &&
                scanPtr->scanLockHold != ZTRUE) {

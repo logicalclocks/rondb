@@ -2742,7 +2742,8 @@ Dbtup::handle_append_write(KeyReqStruct *req_struct,
     Uint32 tot_dataLen = 0;
     thrjamDebug(req_struct->jamBuffer);
     tot_dataLen = ((*size_in_bytes) + old_real_dataLen) - length_bytes;
-    if (tot_dataLen > max_var_size) {
+    /* tot_dataLen is without the length bytes, max_var_size is with them */
+    if ((tot_dataLen + length_bytes) > max_var_size) {
       thrjam(req_struct->jamBuffer);
       req_struct->errorCode = ZAI_INCONSISTENCY_ERROR;
       return false;
