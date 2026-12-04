@@ -4339,6 +4339,7 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
                                          (--outside: also those the TPC-H rules do not allow)
     .bench_tpch check [qN ...]           Parse and plan the RonSQL forms (EXPLAIN; nothing executes)
     .bench_tpch verify [qN ...] [form]   Run once on both engines and compare the results
+    .bench_tpch @<file> [T] [N] [engine] Run the one statement of a file as a form is run (a rewrite to try)
     .bench_tpch original [qN ...] [T] [N] [engine]   Phase 1: the queries RonSQL runs in their original form
     .bench_tpch rewritten [qN ...] [T] [N] [engine]  Phase 2: the rewritten queries
     .bench_tpch all [qN ...] [T] [N] [engine]  Phase 1, then phase 2 (engine: both | ronsql | mysql; default both, 1x3)

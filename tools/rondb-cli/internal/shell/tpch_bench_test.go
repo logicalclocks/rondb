@@ -845,6 +845,22 @@ func TestTPCHSelection(t *testing.T) {
 
 // The commands read their arguments before they need a connection, so a
 // Shell without one tells a bad argument from a good one.
+func TestTPCHSplitRonSQLHints(t *testing.T) {
+	for _, c := range []struct{ sql, hints, statement string }{
+		{"SELECT COUNT(*) FROM part;", "", "SELECT COUNT(*) FROM part;"},
+		{"PARALLEL_SCANS = 8 SELECT COUNT(*) FROM part;",
+			"PARALLEL_SCANS = 8", "SELECT COUNT(*) FROM part;"},
+		{"frags_per_worker=2\n  PARALLEL_SCANS = 16\nWITH c AS (SELECT 1) SELECT 2;",
+			"frags_per_worker=2\n  PARALLEL_SCANS = 16", "WITH c AS (SELECT 1) SELECT 2;"},
+		{"SELECT 'PARALLEL_SCANS = 8 x' FROM part;", "", "SELECT 'PARALLEL_SCANS = 8 x' FROM part;"},
+	} {
+		hints, statement := tpchSplitRonSQLHints(c.sql)
+		if hints != c.hints || statement != c.statement {
+			t.Errorf("tpchSplitRonSQLHints(%q) = %q, %q; want %q, %q", c.sql, hints, statement, c.hints, c.statement)
+		}
+	}
+}
+
 func TestTPCHCommandArguments(t *testing.T) {
 	s := &Shell{}
 	for _, c := range []struct {
@@ -878,6 +894,9 @@ func TestTPCHCommandArguments(t *testing.T) {
 		{[]string{"all", "q4", "x"}, "invalid argument: x"},
 		{[]string{"q23"}, "no such TPC-H query: q23"},
 		{[]string{"q4", "q23"}, "no such TPC-H query: q23"},
+		{[]string{"@"}, "usage: .bench_tpch @<file>"},
+		{[]string{"@nofile.sql", "x"}, "invalid argument: x"},
+		{[]string{"@nofile.sql"}, "connected"},
 		{[]string{"indexes"}, "MySQL not connected"},
 		{[]string{"indexes", "--outside"}, "MySQL not connected"},
 		{[]string{"indexes", "--all"}, "usage: .bench_tpch indexes [--outside]"},

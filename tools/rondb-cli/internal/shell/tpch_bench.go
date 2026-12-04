@@ -412,6 +412,11 @@ func tpchUsage() string {
                                             table on it (z2, z4 ...) and one partitioned by its whole
                                             primary key (pk); default every layout, 1 x 100.
                                             Queries: scan_agg, scan_rows, join_agg, join_rows
+  .bench_tpch @<file> [T] [N] [engine]             The one statement of a file, run as a form is: a
+                                            rewrite to try.  RonSQL hints the statement starts with
+                                            (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n) stay
+                                            off the MySQL side.  RonSQL only, in a database of
+                                            choice: .bench_ronsql @<file> [T] [N] [database]
   qN: the queries to run (q4, q4 q18 or q4,q18).  Every query when none is named.
   --outside: with indexes, also create the indexes that help a query and that the TPC-H rules do
               not allow (the order date as an index bound for Q3, Q5, Q8 and Q10).  A run warns
@@ -433,6 +438,9 @@ func (s *Shell) runBenchTPCH(args []string) error {
 	}
 	sub := strings.ToLower(args[0])
 	rest := args[1:]
+	if strings.HasPrefix(args[0], ronsqlBenchFilePrefix) {
+		return s.tpchBenchFile(strings.TrimPrefix(args[0], ronsqlBenchFilePrefix), rest)
+	}
 	switch sub {
 	case "list":
 		s.listTPCH()
@@ -2106,6 +2114,73 @@ func (s *Shell) tpchBenchPhases(phase string, o tpchRunOpts) error {
 
 // tpchBenchQueries implements .bench_tpch <qN> ...: every form of the
 // selected queries, the official one on the MySQL server.
+// tpchFileUsage is the form of .bench_tpch that takes a file.
+const tpchFileUsage = "usage: .bench_tpch @<file> [T] [N] [engine]"
+
+// tpchRonSQLHints matches the RonSQL statement hints a statement starts
+// with, which the MySQL server does not parse.
+var tpchRonSQLHints = regexp.MustCompile(
+	`(?is)^((?:\s*(?:FRAGS_PER_WORKER|PARALLEL_SCANS)\s*=\s*\d+)+)\s+(.*)$`)
+
+// tpchSplitRonSQLHints returns the RonSQL statement hints a statement
+// starts with (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n) and the
+// statement without them, which is what the MySQL server takes.
+func tpchSplitRonSQLHints(sql string) (hints, statement string) {
+	m := tpchRonSQLHints.FindStringSubmatch(sql)
+	if m == nil {
+		return "", sql
+	}
+	return strings.TrimSpace(m[1]), m[2]
+}
+
+// tpchBenchFile runs the one statement a file holds as a form of a query is
+// run: on RonSQL and on the MySQL server, with the warmup request, the
+// loop, the figures and the DBSPJ counters of a run.  It is for a statement
+// that is no form of the registry, a rewrite to try.  RonSQL gets the
+// statement as written; the MySQL server gets it without the RonSQL hints
+// it starts with.  (.bench_ronsql @<file> runs a file on RonSQL only, in a
+// database of choice.)
+func (s *Shell) tpchBenchFile(path string, args []string) error {
+	if path == "" {
+		return fmt.Errorf("%s", tpchFileUsage)
+	}
+	o, err := s.parseTPCHRunOpts(args, false)
+	if err != nil {
+		return err
+	}
+	if len(o.queries) > 0 {
+		return fmt.Errorf("a file runs alone, without %s\n%s", o.queries.labels(), tpchFileUsage)
+	}
+	entry, err := ronsqlBenchFileQuery(path, tpchDatabase)
+	if err != nil {
+		return err
+	}
+	fmt.Println()
+	fmt.Println(strings.TrimSpace(entry.SQL))
+	entry.RonSQLPrefix, entry.SQL = tpchSplitRonSQLHints(entry.SQL)
+	entry.QuietSQL = true
+	if o.ronsql {
+		s.tpchPreflight()
+	}
+	sides := s.tpchRunSides(entry, o.ronsql, o)
+
+	fmt.Println(ui.Info(fmt.Sprintf("%s: %d threads x %d requests, average and p95 latency",
+		entry.Name, o.threads, o.requests)))
+	if sides.ronsql != nil {
+		fmt.Printf("  RonSQL  %10s  %10s  %d rows\n", formatLatency(sides.ronsql.Avg),
+			formatLatency(sides.ronsql.P95), sides.ronsql.WarmupRows)
+	}
+	if sides.mysql != nil {
+		fmt.Printf("  MySQL   %10s  %10s  %d rows\n", formatLatency(sides.mysql.Avg),
+			formatLatency(sides.mysql.P95), sides.mysql.WarmupRows)
+	}
+	fmt.Println()
+	if sides.ronsqlErr != nil || sides.mysqlErr != nil {
+		return fmt.Errorf("the run of %s failed", path)
+	}
+	return nil
+}
+
 func (s *Shell) tpchBenchQueries(o tpchRunOpts) error {
 	if o.ronsql {
 		s.tpchPreflight()

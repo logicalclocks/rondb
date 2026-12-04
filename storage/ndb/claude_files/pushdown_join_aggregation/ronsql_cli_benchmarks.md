@@ -101,6 +101,12 @@ request takes here. The database is `tpch` unless the fourth argument
 names another; the statement is sent as written, no placeholder is filled
 in; the path may start with `~/` and has no blanks.
 
+`.bench_tpch @<file> [T] [N] [engine]` runs the same file as a form of a
+query is run: on RonSQL and on the MySQL server (or the one engine
+named), in `tpch`, with the DBSPJ counters of each. RonSQL statement
+hints the statement starts with (`FRAGS_PER_WORKER = n`,
+`PARALLEL_SCANS = n`) go to RonSQL only.
+
 Every benchmark starts with a **warmup request** that validates the query
 (unsupported RonSQL shapes fail immediately with the RonSQL error message),
 primes caches, and prints the warmup latency + result row count. The timed
