@@ -30,10 +30,13 @@
 #include <util/require.h>
 
 class RDRSRonDBConnection {
+ public:
+  /* Transactions each pooled Ndb object can have open at once. */
   static constexpr int MAX_PARALLEL_KEY_OPS = 1024;
-  static constexpr Uint32 expectedMagic = 0x52b5cb03;
 
  private:
+  static constexpr Uint32 expectedMagic = 0x52b5cb03;
+
   Uint32 magic = 0;
   /* connectionMutex protects everything except stats. connectionInfoMutex
    * serializes stats WRITERS (multi-field transitions such as the

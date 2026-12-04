@@ -189,8 +189,7 @@ RS_Status pk_batch_read(void *amalloc_void,
                         RS_Buffer *req_buffs,
                         struct RS_BufferChain *resp_chain,
                         unsigned int threadIndex,
-                        const char *rate_limit_identity,
-                        unsigned int rate_limit_identity_len,
+                        const RS_RateLimitIdentities *identities,
                         const void *op_filters) {
   ArenaMalloc *amalloc = (ArenaMalloc*)amalloc_void;
   Ndb *ndb_object  = nullptr;
@@ -211,8 +210,7 @@ RS_Status pk_batch_read(void *amalloc_void,
                                       req_buffs,
                                       *resp_chain,
                                       ndb_object,
-                                      rate_limit_identity,
-                                      rate_limit_identity_len,
+                                      identities,
                                       op_filters);
   )
   rdrsRonDBConnectionPool->ReturnNdbObject(ndb_object,

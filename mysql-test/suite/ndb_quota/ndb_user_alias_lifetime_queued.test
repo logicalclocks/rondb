@@ -1,0 +1,76 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+# RONDB-1158: a USER ALIAS dropped while reads of a transaction tagged with
+# it wait in the DBTC rate queue. A transaction references its rate limit
+# record (the alias's target) from its first request; a completed dirty
+# read releases that reference (releaseDirtyRead) although later reads of
+# the same batch still wait in the queue. The queue handler counts each
+# re-sent read as outstanding on the record it was queued on, the target,
+# and the re-sent read must be charged there. Before, the re-sent read
+# looked the transaction's alias up again on arrival, found the table's
+# database record once the alias was dropped, and failed the ndbrequire on
+# that record's outstanding count, which also stops a release build.
+#
+# DBTC error insert 8319 queues every read of a started transaction and
+# keeps each re-sent read in flight for 10 s: the batch's first read
+# completes, the rest wait, and the alias is dropped in that window. The
+# database has a quota, so its tables have a database record.
+#
+# The test dies unless the drop finishes while the re-sent reads are held,
+# so it cannot pass without a re-send after the drop. The drop runs in the
+# background, so that a drop that waits for the transaction fails the test
+# here instead of hanging it.
+
+CREATE DATABASE lifeq;
+CREATE TABLE lifeq.t (a INT PRIMARY KEY, c INT NOT NULL) ENGINE ndb;
+INSERT INTO lifeq.t VALUES (1,1),(2,2),(3,3),(4,4);
+CREATE USER 'quinn'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON lifeq.* TO 'quinn'@'%';
+
+--disable_result_log
+--exec $NDB_MGM -e "DATABASE QUOTA SET lifeq --rate-per-sec=1000"
+--exec $NDB_MGM -e "USER SET quinn_rl --rate-per-sec=1000"
+--exec $NDB_MGM -e "USER ALIAS SET quinn --target=quinn_rl"
+--enable_result_log
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp alias_drop*
+
+connect (quinn, 127.0.0.1, quinn, pw, lifeq, $MASTER_MYPORT);
+
+--echo # A batch of primary key reads, the transaction's first statement:
+--echo # its first read completes, the others wait in the rate queue.
+connection default;
+--exec $NDB_MGM -e "ALL ERROR 8319" > /dev/null
+connection quinn;
+BEGIN;
+send SELECT a, c FROM lifeq.t WHERE a IN (1,2,3,4);
+
+--echo # The alias is dropped while the reads are queued.
+connection default;
+--sleep 1
+--exec_in_background $NDB_MGM -e "USER ALIAS DROP quinn" > $MYSQLTEST_VARDIR/tmp/alias_drop.txt 2>&1
+let ALIAS_DROP_WAIT = 5;
+--source suite/ndb_quota/include/alias_drop_wait.inc
+if (!$drop_done)
+{
+  --die USER ALIAS DROP quinn did not finish while the reads were held
+}
+--error 255,65280
+--exec $NDB_MGM -e "USER ALIAS GET quinn"
+
+--echo # The queued reads are re-sent and the batch returns its rows.
+connection quinn;
+--sorted_result
+reap;
+COMMIT;
+
+--echo # Cleanup
+connection default;
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+disconnect quinn;
+--disable_result_log
+--exec $NDB_MGM -e "USER DROP quinn_rl"
+--exec $NDB_MGM -e "DATABASE QUOTA DROP lifeq"
+--enable_result_log
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp alias_drop*
+DROP USER 'quinn'@'%';
+DROP DATABASE lifeq;

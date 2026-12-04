@@ -541,7 +541,7 @@ class PkBatchRun {
         break;
       }
     }
-    status = pk_batch_read(
+    status = pk_batch_read_one_identity(
       (void*)&m_amalloc,
       static_cast<unsigned int>(m_noOps),
       true,
@@ -994,14 +994,19 @@ void FeatureStoreScanCtrl::featureStoreScan(
   std::string rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
     const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    status = authenticate(api_key, *metadata);
+    RateLimitIdentities rlIdentities;
+    status = authenticate(api_key, *metadata, &rlIdentities);
     if (unlikely(status.http_code != SUCCESS)) {
       sendError(resp, callback,
                 static_cast<drogon::HttpStatusCode>(status.http_code),
                 status.message);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key);
+    // Billed to the feature view's own project (its store), as the
+    // feature store read is, even when constituent feature groups live
+    // in shared stores.
+    rl_identity = get_rate_limit_identity(api_key, rlIdentities,
+                                          metadata->featureStoreName);
   }
 
   fsds::ScanOptions options = reqStruct.GetOptions();

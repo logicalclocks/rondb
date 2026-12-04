@@ -176,7 +176,8 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     }
     // Validate access to the FV's store and to every constituent feature
     // group's table/columns (shared and restricted grants included)
-    auto status = authenticate(api_key, *metadata);
+    RateLimitIdentities rlIdentities;
+    auto status = authenticate(api_key, *metadata, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
       resp->setBody(std::string(status.message));
@@ -184,7 +185,9 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       callback(resp);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key);
+    // Billed to the feature view's own project - see feature_store_ctrl
+    rl_identity = get_rate_limit_identity(api_key, rlIdentities,
+                                          metadata->featureStoreName);
   }
 
   // Execute
@@ -268,7 +271,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     }
     metricsUpdater.set_key_requests(noOps);
     // pk_batch_read
-    status = pk_batch_read((void*)&amalloc,
+    status = pk_batch_read_one_identity((void*)&amalloc,
                            noOps,
                            true,
                            req_chain.views(),

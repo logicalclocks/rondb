@@ -45,6 +45,18 @@
 #include <Vector.hpp>
 #include <signaldata/DictTabInfo.hpp>
 #include <signaldata/DumpStateOrd.hpp>
+#include <NdbSleep.h>
+#include <SimpleProperties.hpp>
+#include <UtilBuffer.hpp>
+#include <signaldata/AlterDatabase.hpp>
+#include <signaldata/CreateDatabase.hpp>
+#include <signaldata/CreateTable.hpp>
+#include <signaldata/DropDatabase.hpp>
+#include <signaldata/DropTable.hpp>
+#include <signaldata/GetTabInfo.hpp>
+#include <signaldata/QueryDatabase.hpp>
+#include <signaldata/SchemaTrans.hpp>
+#include "../../src/ndbapi/SignalSender.hpp"
 #include "util/require.h"
 
 #define ERR_INSERT_MASTER_FAILURE1 6013
@@ -11245,6 +11257,515 @@ done:
   return result;
 }
 
+/**
+ * Signal-level client for the DICT database and user operations
+ * (RONDB-1158). The management server sends one operation per schema
+ * transaction (MgmtSrvr::set_quotas and friends), so the cases that need
+ * several operations in one transaction, or an abort after a successful
+ * parse, drive the DICT signals here. Every call returns 0 or the error
+ * code of the REF.
+ */
+class DictDatabaseClient {
+ public:
+  explicit DictDatabaseClient(Ndb_cluster_connection *conn)
+      : m_ss(conn), m_nodeId(0), m_transId(0), m_transKey(0) {
+    m_ss.lock();
+  }
+  ~DictDatabaseClient() { m_ss.unlock(); }
+
+  int beginTrans() {
+    m_transId = (Uint32)rand();
+    SimpleSignal ssig;
+    ssig.set(m_ss, 0, DBDICT, GSN_SCHEMA_TRANS_BEGIN_REQ,
+             SchemaTransBeginReq::SignalLength);
+    SchemaTransBeginReq *req =
+        CAST_PTR(SchemaTransBeginReq, ssig.getDataPtrSend());
+    req->clientRef = m_ss.getOwnRef();
+    req->transId = m_transId;
+    req->requestInfo = 0;
+    m_nodeId = m_ss.get_an_alive_node();
+    for (int attempt = 0; attempt < 1200; attempt++) {
+      if (m_ss.sendSignal(m_nodeId, &ssig) != SEND_OK) return -1;
+      SimpleSignal *reply = waitReply();
+      if (reply == nullptr) return -1;
+      const int gsn = reply->readSignalNumber();
+      if (gsn == GSN_SCHEMA_TRANS_BEGIN_CONF) {
+        m_transKey = CAST_CONSTPTR(SchemaTransBeginConf, reply->getDataPtr())
+                         ->transKey;
+        return 0;
+      }
+      if (gsn != GSN_SCHEMA_TRANS_BEGIN_REF) return -1;
+      const SchemaTransBeginRef *ref =
+          CAST_CONSTPTR(SchemaTransBeginRef, reply->getDataPtr());
+      if (ref->errorCode == SchemaTransBeginRef::NotMaster) {
+        m_nodeId = ref->masterNodeId;
+      } else if (ref->errorCode == SchemaTransBeginRef::Busy ||
+                 ref->errorCode == SchemaTransBeginRef::BusyWithNR) {
+        NdbSleep_MilliSleep(100);
+      } else {
+        return ref->errorCode;
+      }
+    }
+    return SchemaTransBeginRef::Busy;
+  }
+
+  int endTrans(bool abort) {
+    SimpleSignal ssig;
+    ssig.set(m_ss, 0, DBDICT, GSN_SCHEMA_TRANS_END_REQ,
+             SchemaTransEndReq::SignalLength);
+    SchemaTransEndReq *req = CAST_PTR(SchemaTransEndReq, ssig.getDataPtrSend());
+    req->clientRef = m_ss.getOwnRef();
+    req->transId = m_transId;
+    req->requestInfo = 0;
+    req->transKey = m_transKey;
+    req->flags = abort ? SchemaTransEndReq::SchemaTransAbort : 0;
+    if (m_ss.sendSignal(m_nodeId, &ssig) != SEND_OK) return -1;
+    SimpleSignal *reply = waitReply();
+    if (reply == nullptr) return -1;
+    const int gsn = reply->readSignalNumber();
+    if (gsn == GSN_SCHEMA_TRANS_END_CONF) return 0;
+    if (gsn == GSN_SCHEMA_TRANS_END_REF)
+      return CAST_CONSTPTR(SchemaTransEndRef, reply->getDataPtr())->errorCode;
+    return -1;
+  }
+
+  /* A USER when isUser, else a DATABASE quota object. */
+  int createDatabase(const char *name, bool isUser, Uint32 ratePerSec) {
+    DictDatabaseInfo::Database db;
+    initDatabaseInfo(db, name, isUser);
+    db.RatePerSec = ratePerSec;
+    return sendOp<CreateDatabaseReq>(GSN_CREATE_DATABASE_REQ, db,
+                                     GSN_CREATE_DATABASE_CONF,
+                                     GSN_CREATE_DATABASE_REF);
+  }
+
+  int dropDatabase(const char *name, bool isUser) {
+    DictDatabaseInfo::Database db;
+    initDatabaseInfo(db, name, isUser);
+    return sendOp<DropDatabaseReq>(GSN_DROP_DATABASE_REQ, db,
+                                   GSN_DROP_DATABASE_CONF,
+                                   GSN_DROP_DATABASE_REF);
+  }
+
+  int createAlias(const char *name, const char *target) {
+    DictDatabaseInfo::Database db;
+    initAliasInfo(db, name, target);
+    return sendOp<CreateDatabaseReq>(GSN_CREATE_DATABASE_REQ, db,
+                                     GSN_CREATE_DATABASE_CONF,
+                                     GSN_CREATE_DATABASE_REF);
+  }
+
+  /* The ALTER the management server sends when an alias SET finds it. */
+  int alterAlias(const char *name, const char *target) {
+    DictDatabaseInfo::Database db;
+    initAliasInfo(db, name, target);
+    db.InMemorySize = RNIL;
+    db.DiskSpaceSize = RNIL;
+    db.RatePerSec = RNIL;
+    db.MaxTransactionSize = RNIL;
+    db.MaxParallelTransactions = RNIL;
+    db.MaxParallelComplexQueries = RNIL;
+    return sendOp<AlterDatabaseReq>(GSN_ALTER_DATABASE_REQ, db,
+                                    GSN_ALTER_DATABASE_CONF,
+                                    GSN_ALTER_DATABASE_REF);
+  }
+
+  int dropAlias(const char *name) {
+    DictDatabaseInfo::Database db;
+    initAliasInfo(db, name, "");
+    return sendOp<DropDatabaseReq>(GSN_DROP_DATABASE_REQ, db,
+                                   GSN_DROP_DATABASE_CONF,
+                                   GSN_DROP_DATABASE_REF);
+  }
+
+  /* Looks the object up by name, outside any schema transaction. */
+  int getDatabase(const char *name, bool isUser) {
+    Uint32 nameWords[MAX_DB_NAME_SIZE / 4 + 1];
+    std::memset(nameWords, 0, sizeof(nameWords));
+    strncpy((char *)nameWords, name, MAX_DB_NAME_SIZE);
+    SimpleSignal ssig;
+    ssig.set(m_ss, 0, DBDICT, GSN_GET_DATABASE_REQ,
+             GetDatabaseReq::SignalLength);
+    GetDatabaseReq *req = CAST_PTR(GetDatabaseReq, ssig.getDataPtrSend());
+    req->senderRef = m_ss.getOwnRef();
+    req->senderData = 0;
+    req->requestInfo = isUser ? 1 : 0;
+    ssig.header.m_noOfSections = 1;
+    ssig.ptr[0].p = nameWords;
+    ssig.ptr[0].sz = Uint32(strlen(name) + 4) / 4;
+    if (m_ss.sendSignal(m_ss.get_an_alive_node(), &ssig) != SEND_OK)
+      return -1;
+    SimpleSignal *reply = waitReply();
+    if (reply == nullptr) return -1;
+    const int gsn = reply->readSignalNumber();
+    if (gsn == GSN_GET_DATABASE_CONF) return 0;
+    if (gsn == GSN_GET_DATABASE_REF)
+      return CAST_CONSTPTR(GetDatabaseRef, reply->getDataPtr())->errorCode;
+    return -1;
+  }
+
+ private:
+  static void initDatabaseInfo(DictDatabaseInfo::Database &db,
+                               const char *name, bool isUser) {
+    db.init();
+    strncpy(db.DatabaseName, name, MAX_DB_NAME_SIZE - 1);
+    db.DatabaseType = DictTabInfo::Database;
+    db.IsUser = isUser;
+    db.DatabaseId = 0;
+    db.DatabaseVersion = 0;
+  }
+
+  static void initAliasInfo(DictDatabaseInfo::Database &db, const char *name,
+                            const char *target) {
+    initDatabaseInfo(db, name, true);
+    db.IsAlias = 1;
+    strncpy(db.AliasTarget, target, MAX_DB_NAME_SIZE - 1);
+  }
+
+  /**
+   * One database operation in the open transaction, filled as the
+   * management server fills it: the packed DictDatabaseInfo in section 0.
+   */
+  template <class Req>
+  int sendOp(Uint32 gsn, DictDatabaseInfo::Database &db, Uint32 confGsn,
+             Uint32 refGsn) {
+    UtilBuffer buf;
+    UtilBufferWriter w(buf);
+    if (SimpleProperties::pack(w, &db, DictDatabaseInfo::Mapping,
+                               DictDatabaseInfo::MappingSize) !=
+        SimpleProperties::Eof)
+      return -1;
+    SimpleSignal ssig;
+    Req *req = CAST_PTR(Req, ssig.getDataPtrSend());
+    req->senderRef = m_ss.getOwnRef();
+    req->senderData = 0;
+    req->requestInfo = db.IsUser ? 1 : 0;
+    req->transId = m_transId;
+    req->transKey = m_transKey;
+    req->requestType = DictTabInfo::Database;
+    req->databaseId = 0;
+    req->databaseVersion = 0;
+    ssig.header.m_noOfSections = 1;
+    ssig.ptr[0].p = (const Uint32 *)buf.get_data();
+    ssig.ptr[0].sz = buf.length() / 4;
+    if (m_ss.sendFragmentedSignal(m_nodeId, ssig, DBDICT, gsn,
+                                  Req::SignalLength) != SEND_OK)
+      return -1;
+    SimpleSignal *reply = waitReply();
+    if (reply == nullptr) return -1;
+    const Uint32 replyGsn = reply->readSignalNumber();
+    if (replyGsn == confGsn) return 0;
+    if (replyGsn != refGsn) return -1;
+    /* The three REFs keep errorCode at the same offset. */
+    return CAST_CONSTPTR(CreateDatabaseRef, reply->getDataPtr())->errorCode;
+  }
+
+  /* The next reply to this client, skipping cluster membership noise. */
+  SimpleSignal *waitReply() {
+    while (true) {
+      SimpleSignal *signal = m_ss.waitFor(30000);
+      if (signal == nullptr) {
+        g_err << "DictDatabaseClient: timed out waiting for DICT" << endl;
+        return nullptr;
+      }
+      switch (signal->readSignalNumber()) {
+        case GSN_NF_COMPLETEREP:
+        case GSN_NODE_FAILREP:
+        case GSN_API_REGCONF:
+        case GSN_TAKE_OVERTCCONF:
+        case GSN_CONNECT_REP:
+          continue;
+        default:
+          return signal;
+      }
+    }
+  }
+
+  SignalSender m_ss;
+  NodeId m_nodeId;
+  Uint32 m_transId;
+  Uint32 m_transKey;
+};
+
+#define DICTDB_CHECK(expr, expected)                                   \
+  do {                                                                 \
+    const int res_ = (expr);                                           \
+    if (res_ != (expected)) {                                          \
+      g_err << "line " << __LINE__ << ": " #expr " returned " << res_ \
+            << ", expected " << (expected) << endl;                    \
+      return NDBT_FAILED;                                              \
+    }                                                                  \
+  } while (0)
+
+/**
+ * A USER whose create was parsed and then aborted must leave nothing
+ * behind: GET finds no such user, and creating the same name again in a
+ * new transaction succeeds instead of failing with 721.
+ */
+int runUserCreateAbortedInParse(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+  const char *name = "rl_aborted_user";
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createDatabase(name, true, 1000), 0);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase(name, true), DropTableRef::NoSuchTable);
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createDatabase(name, true, 1000), 0);
+  DICTDB_CHECK(dict.endTrans(false), 0);
+  DICTDB_CHECK(dict.getDatabase(name, true), 0);
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.dropDatabase(name, true), 0);
+  DICTDB_CHECK(dict.endTrans(false), 0);
+  DICTDB_CHECK(dict.getDatabase(name, true), DropTableRef::NoSuchTable);
+  return NDBT_OK;
+}
+
+/* One operation in its own committed transaction, as ndb_mgm sends it. */
+#define DICTDB_ONE(op, expected)                     \
+  do {                                               \
+    DICTDB_CHECK(dict.beginTrans(), 0);              \
+    const int one_res_ = (op);                       \
+    DICTDB_CHECK(one_res_, (expected));              \
+    DICTDB_CHECK(dict.endTrans(one_res_ != 0), 0);   \
+  } while (0)
+
+/**
+ * A USER that a USER ALIAS resolves to cannot be dropped until the alias
+ * is dropped; an alias SET repeated through ALTER confirms the target and
+ * refuses another one; USER and alias operations do not cross kinds.
+ */
+int runUserAliasDropProtection(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+
+  DICTDB_ONE(dict.createDatabase("rl_target", true, 1000), 0);
+  DICTDB_ONE(dict.createDatabase("rl_other", true, 1000), 0);
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_target"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_target", true),
+             CreateTableRef::UserHasAliases);
+
+  DICTDB_ONE(dict.alterAlias("rl_alias", "rl_target"), 0);
+  DICTDB_ONE(dict.alterAlias("rl_alias", "rl_other"),
+             CreateTableRef::AliasTargetConflict);
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_target"),
+             CreateTableRef::TableAlreadyExist);
+
+  /* USER commands never act on an alias, alias commands never on a USER. */
+  DICTDB_ONE(dict.dropDatabase("rl_alias", true),
+             GetTabInfoRef::TableNotDefined);
+  DICTDB_ONE(dict.dropAlias("rl_target"), GetTabInfoRef::TableNotDefined);
+  DICTDB_ONE(dict.alterAlias("rl_target", "rl_other"),
+             GetTabInfoRef::TableNotDefined);
+
+  /* Two aliases on one target: the USER drops after the second goes. */
+  DICTDB_ONE(dict.createAlias("rl_alias2", "rl_target"), 0);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_target", true),
+             CreateTableRef::UserHasAliases);
+  DICTDB_ONE(dict.dropAlias("rl_alias2"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_target", true), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_other", true), 0);
+  return NDBT_OK;
+}
+
+/**
+ * The target is checked against the dictionary when the alias is set: it
+ * may be absent, but it may not be the alias itself, another alias, or a
+ * name a USER cannot have.
+ */
+int runUserAliasTargetValidation(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+
+  DICTDB_ONE(dict.createDatabase("rl_target", true, 1000), 0);
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_target"), 0);
+  DICTDB_ONE(dict.createAlias("rl_self", "rl_self"),
+             CreateTableRef::AliasTargetNotUser);
+  DICTDB_ONE(dict.createAlias("rl_chain", "rl_alias"),
+             CreateTableRef::AliasTargetNotUser);
+  DICTDB_ONE(dict.createAlias("rl_dollar", "$rl_target"),
+             CreateTableRef::AliasTargetNotUser);
+  DICTDB_ONE(dict.createAlias("rl_empty", ""), CreateTableRef::InvalidFormat);
+  DICTDB_CHECK(dict.getDatabase("rl_self", true), DropTableRef::NoSuchTable);
+  DICTDB_CHECK(dict.getDatabase("rl_chain", true), DropTableRef::NoSuchTable);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_target", true), 0);
+  return NDBT_OK;
+}
+
+/**
+ * An alias set before its target waits for it: creating the USER later,
+ * in its own transaction or after the alias in the same one, binds the
+ * alias and the USER can then not be dropped under it.
+ */
+int runUserAliasDanglingTarget(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_late"), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_alias", true), 0);
+  DICTDB_ONE(dict.createDatabase("rl_late", true, 1000), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_late", true),
+             CreateTableRef::UserHasAliases);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_late", true), 0);
+
+  /* A dangling alias can also be dropped before any target appears. */
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_never"), 0);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_same_trans"), 0);
+  DICTDB_CHECK(dict.createDatabase("rl_same_trans", true, 1000), 0);
+  DICTDB_CHECK(dict.endTrans(false), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_same_trans", true),
+             CreateTableRef::UserHasAliases);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_same_trans", true), 0);
+  return NDBT_OK;
+}
+
+/**
+ * Within one schema transaction an alias counts on its target only at
+ * commit, so both orders of an alias create and its target's drop are
+ * refused at parse, and the abort leaves neither the alias nor a count.
+ */
+int runUserAliasPendingOps(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+
+  DICTDB_ONE(dict.createDatabase("rl_target", true, 1000), 0);
+
+  /* Alias create, then the target's drop. */
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_target"), 0);
+  DICTDB_CHECK(dict.dropDatabase("rl_target", true),
+               CreateTableRef::UserHasAliases);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_alias", true), DropTableRef::NoSuchTable);
+
+  /* The target's drop, then an alias create naming it. */
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.dropDatabase("rl_target", true), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_target"),
+               CreateTableRef::AliasTargetDropPending);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_target", true), 0);
+
+  /* The same alias name is free, and no count survived the aborts. */
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_target"), 0);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_target", true), 0);
+  return NDBT_OK;
+}
+
+/**
+ * A schema transaction may change the allocated rate once: the cap is
+ * checked at parse against the committed total, which moves only at
+ * commit. Operations that leave the allocation alone (an alias) do not
+ * count; a drop of a USER with a rate does.
+ */
+int runUserRateChangeOncePerTrans(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createDatabase("rl_first", true, 1000), 0);
+  DICTDB_CHECK(dict.createDatabase("rl_second", true, 1000),
+               CreateTableRef::RateChangedInSchemaTrans);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_first", true), DropTableRef::NoSuchTable);
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.createDatabase("rl_first", true, 1000), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_first"), 0);
+  DICTDB_CHECK(dict.endTrans(false), 0);
+
+  DICTDB_ONE(dict.createDatabase("rl_plain", true, 1000), 0);
+  DICTDB_CHECK(dict.beginTrans(), 0);
+  DICTDB_CHECK(dict.dropDatabase("rl_plain", true), 0);
+  DICTDB_CHECK(dict.createDatabase("rl_second", true, 1000),
+               CreateTableRef::RateChangedInSchemaTrans);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_plain", true), 0);
+
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_first", true), 0);
+  DICTDB_ONE(dict.dropDatabase("rl_plain", true), 0);
+  return NDBT_OK;
+}
+
+/* Friend of NdbTransaction: the rate limit name a transaction holds. */
+struct ReleasedTransactionRateLimitName {
+  static bool held(const NdbTransaction *trans) {
+    return trans->m_current_username != nullptr || trans->m_user_id != RNIL;
+  }
+};
+
+/**
+ * setUserId keeps the caller's pointer to the name, and a caller may free
+ * the name once it has closed the transaction. The closed transaction
+ * goes back to the Ndb object's pool, where it must not keep the pointer.
+ */
+int runTransactionReleaseClearsUser(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  static const char name[] = "rl_released";
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    g_err << "startTransaction: " << ndb->getNdbError() << endl;
+    return NDBT_FAILED;
+  }
+  if (trans->setUserId(name, Uint32(strlen(name))) != 0) {
+    g_err << "setUserId: " << trans->getNdbError() << endl;
+    ndb->closeTransaction(trans);
+    return NDBT_FAILED;
+  }
+  if (!ReleasedTransactionRateLimitName::held(trans)) {
+    g_err << "the open transaction does not hold the name" << endl;
+    ndb->closeTransaction(trans);
+    return NDBT_FAILED;
+  }
+  ndb->closeTransaction(trans);
+  /* The Ndb object keeps the released transaction in its free list. */
+  if (ReleasedTransactionRateLimitName::held(trans)) {
+    g_err << "the released transaction still holds the name" << endl;
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+/**
+ * A user or alias name is stored as "$name" in MAX_DB_NAME_SIZE bytes with
+ * its NUL, so DBDICT itself refuses a client name longer than
+ * MAX_DB_NAME_SIZE - 2 or one that begins with '$', whatever the
+ * management server checks first.
+ */
+int runUserNameLimits(NDBT_Context *ctx, NDBT_Step *step) {
+  DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
+  char longest[MAX_DB_NAME_SIZE];
+  std::memset(longest, 'u', MAX_DB_NAME_SIZE - 2);
+  longest[MAX_DB_NAME_SIZE - 2] = 0;
+  char too_long[MAX_DB_NAME_SIZE];
+  std::memset(too_long, 'u', MAX_DB_NAME_SIZE - 1);
+  too_long[MAX_DB_NAME_SIZE - 1] = 0;
+
+  DICTDB_ONE(dict.createDatabase(longest, true, 1000), 0);
+  DICTDB_CHECK(dict.getDatabase(longest, true), 0);
+  DICTDB_ONE(dict.createAlias(too_long, longest),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.createAlias("rl_alias", too_long),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.createAlias("rl_alias", longest), 0);
+  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.dropDatabase(longest, true), 0);
+
+  DICTDB_ONE(dict.createDatabase(too_long, true, 1000),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.createDatabase("$rl_user", true, 1000),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.createAlias("$rl_alias", longest),
+             CreateTableRef::InvalidFormat);
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -11698,6 +12219,46 @@ TESTCASE("InvalidateParkedByPointer",
          "parked (RONDB-1092) dictionary object releases exactly its own "
          "reference and leaves the current incarnation cached") {
   INITIALIZER(runInvalidateParkedByPointer);
+}
+TESTCASE("UserCreateAbortedInParse",
+         "RONDB-1158: a USER create aborted after a successful parse "
+         "leaves no dictionary object behind") {
+  INITIALIZER(runUserCreateAbortedInParse);
+}
+TESTCASE("UserAliasDropProtection",
+         "RONDB-1158: a USER with aliases cannot be dropped, an alias keeps "
+         "its target, USER and alias operations do not cross kinds") {
+  INITIALIZER(runUserAliasDropProtection);
+}
+TESTCASE("UserAliasTargetValidation",
+         "RONDB-1158: an alias target may be absent but not the alias "
+         "itself, another alias or a '$' name") {
+  INITIALIZER(runUserAliasTargetValidation);
+}
+TESTCASE("UserAliasDanglingTarget",
+         "RONDB-1158: an alias set before its target binds when the USER "
+         "is created, also later in the same transaction") {
+  INITIALIZER(runUserAliasDanglingTarget);
+}
+TESTCASE("UserAliasPendingOps",
+         "RONDB-1158: an alias create and its target's drop in one schema "
+         "transaction are refused in both orders and abort cleanly") {
+  INITIALIZER(runUserAliasPendingOps);
+}
+TESTCASE("UserNameLimits",
+         "RONDB-1158: DBDICT refuses user and alias names longer than 126 "
+         "bytes or beginning with '$'") {
+  INITIALIZER(runUserNameLimits);
+}
+TESTCASE("UserRateChangeOncePerTrans",
+         "RONDB-1158: a schema transaction changes the allocated rate at "
+         "most once") {
+  INITIALIZER(runUserRateChangeOncePerTrans);
+}
+TESTCASE("TransactionReleaseClearsUser",
+         "RONDB-1158: a closed transaction keeps no pointer to the rate "
+         "limit name its caller passed to setUserId") {
+  INITIALIZER(runTransactionReleaseClearsUser);
 }
 NDBT_TESTSUITE_END(testDict)
 
