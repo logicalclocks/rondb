@@ -850,9 +850,18 @@ dropped, `.bench_ronsql @<file> 1 100`):
     number times the data nodes that are up. The rep thread's THRMAN
     keeps the node's number from the total CPU usage of the block
     threads over the last 100 ms (`Thrman::calculate_parallel_scans`):
-    two per CPU up to 45 % usage, then half above 45 %, a quarter above
-    70 % and an eighth above 90 % (16, 8, 4 and 2 for the statement on
-    this cluster). It goes to the DBTC instances with
+    two per CPU at low usage, then half, a quarter and an eighth as the
+    usage passes three thresholds (16, 8, 4 and 2 for the statement on
+    this cluster). The thresholds were 45, 70 and 90 % at first. Since
+    2026-12-05 they are 65, 78 and 90 %,
+    and the level comes down only when the usage is 10 points or more
+    below the threshold of the level it is at: runs of Q3 with 3 clients
+    showed the full number to be the fastest at 80 to 90 % usage, and
+    the level changing 4 to 5 times a second. With the new function
+    the level no longer flips; 3 clients settle at level 2 (10 % fewer
+    statements per second than the full number) and one client alone
+    is at level 1 on one of the two nodes
+    (`parallel_scans_eval/README.md`, under E2). It goes to the DBTC instances with
     `UPD_QUERY_DIST_ORD` every 100 ms, and DBTC reads it once, when the
     statement starts, on the node whose DBTC starts it. `DUMP 104006`
     prints the usage, the level and the number in the node log;
