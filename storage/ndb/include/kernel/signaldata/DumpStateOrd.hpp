@@ -129,6 +129,11 @@ class DumpStateOrd {
     // level and the number in the node log; DUMP 104006 <0..3> also
     // forces that level, any other value goes back to the CPU usage
     ParallelScansLevel = 104006,
+    // DUMP 104007 1 makes THRMAN print each change of that level in the
+    // node log, with the CPU usage that caused it; DUMP 104007 0 stops
+    // it.  For finding out how the level moves under a load; the level
+    // can change every 100 ms, so it is off unless asked for
+    ParallelScansLogChanges = 104007,
     _THRMANMax = 104999,
 
     _TRIXMin = 105000,

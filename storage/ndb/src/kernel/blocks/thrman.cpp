@@ -336,6 +336,8 @@ void Thrman::execREAD_CONFIG_REQ(Signal *signal) {
       m_num_cpus = 1;
     }
     m_parallel_scans_forced_level = RNIL;
+    m_parallel_scans_log_changes = false;
+    m_parallel_scans_level = 0;
     calculate_parallel_scans(0);
   }
 
@@ -2213,11 +2215,13 @@ void Thrman::check_weights(Uint32 *weights)
  * that are up (Dbtc::parallelScansBudget) and takes it when a query
  * starts. The rep thread's THRMAN keeps it and sends it to the DBTC
  * instances with each UPD_QUERY_DIST_ORD (send_query_distribution), every
- * 100 ms. DUMP 104006 prints it and can force the level.
+ * 100 ms. DUMP 104006 prints it and can force the level. DUMP 104007 1
+ * makes each change of the level print a line in the node log.
  */
 void
 Thrman::calculate_parallel_scans(Uint32 cpu_usage)
 {
+  const Uint32 old_level = m_parallel_scans_level;
   m_parallel_scans_cpu_usage = cpu_usage;
   Uint32 level = m_parallel_scans_forced_level;
   if (level == RNIL)
@@ -2243,6 +2247,15 @@ Thrman::calculate_parallel_scans(Uint32 cpu_usage)
     scans = 1;
   }
   m_parallel_scans = scans;
+  if (m_parallel_scans_log_changes && level != old_level)
+  {
+    g_eventLogger->info(
+        "PARALLEL_SCANS: level %u -> %u%s, CPU usage of the block threads"
+        " %u%%, %u fragment scans per query for this node",
+        old_level, level,
+        (m_parallel_scans_forced_level == RNIL) ? "" : " (forced)",
+        cpu_usage, scans);
+  }
 }
 
 void
@@ -5297,6 +5310,25 @@ void Thrman::execDUMP_STATE_ORD(Signal *signal) {
         m_parallel_scans_cpu_usage, m_parallel_scans_level,
         (m_parallel_scans_forced_level == RNIL) ? "" : " (forced)",
         m_num_cpus, m_parallel_scans);
+  } else if (arg == DumpStateOrd::ParallelScansLogChanges) {
+    /**
+     * RONDB-1124: DUMP 104007 <0|1>. With 1 the rep thread's THRMAN
+     * prints each change of the parallel scans level in the node log
+     * (calculate_parallel_scans), with 0 it stops. Without a value
+     * nothing changes. The setting is printed.
+     */
+    if (instance() != m_rep_thrman_instance) {
+      return;
+    }
+    jam();
+    if (signal->length() >= 2) {
+      m_parallel_scans_log_changes = (val1 != 0);
+    }
+    g_eventLogger->info(
+        "PARALLEL_SCANS: changes of the level are %s; level %u now,"
+        " CPU usage of the block threads %u%%",
+        m_parallel_scans_log_changes ? "printed" : "not printed",
+        m_parallel_scans_level, m_parallel_scans_cpu_usage);
   }
   return;
 }

@@ -444,6 +444,7 @@ public:
   Uint32 m_parallel_scans_level;         // 0 (low CPU usage) to 3
   Uint32 m_parallel_scans_cpu_usage;     // Last CPU usage used, percent
   Uint32 m_parallel_scans_forced_level;  // RNIL: from the CPU usage
+  bool m_parallel_scans_log_changes;     // DUMP 104007: print level changes
   void calculate_parallel_scans(Uint32 cpu_usage);
 };
 
