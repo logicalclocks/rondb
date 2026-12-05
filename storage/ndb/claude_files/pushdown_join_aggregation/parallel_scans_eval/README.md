@@ -176,12 +176,24 @@ share (239 and 238, 154, 153): they depend on the share only.
 
 The fragment scans started fall with the share: 407 with 4 fragments at
 once, 238 with 2, about 154 with 1, and the same with 2 requests as with
-4. A request divides its batch over the fragments it scans at once, so
-with 4 at once a batch ends when one fragment has filled its quarter,
-and the batches of `orders` carry about a third of the rows they carry
-with one fragment at a time (25, 15 and 9 batches per request, from the
-counts). More fragments at once is still faster, but it pays for it in
-rounds. Input for the batch size work.
+4. The batch statistics (`DUMP 2651`, 2026-12-05) show why, and it is
+not what was first written here (fewer rows a round with more fragments
+at once; that was derived from the counts and was wrong):
+
+- The rounds are the same for every share: 94 rounds of `orders` per
+  statement, about 312 rows each. A round ends on the bytes of the
+  batch: the API sends 12 bytes a row for a joined table and a row of
+  `orders` on its way to DBSPJ is 36, so 990 rows become about 330.
+- What grows with the share is the fragment requests a round needs.
+  `lineitem` is partitioned as `orders`, so the keys of a round go only
+  to the fragments of `lineitem` that the round's rows of `orders` came
+  from: 1.3, 2.1 and 3.9 fragment requests a round with 1, 2 and 4
+  fragments at once (118, 202 and 370 per statement). Add the 4 scans
+  of `customer` and the 32 of `orders` and it is the 154, 238 and 406.
+
+So more fragments at once does not cost rounds; it costs one fragment
+request per fragment and round, for rows that are read either way. The
+figures with the batch DBSPJ chooses are in `ronsql_cli_benchmarks.md`.
 
 ## E1: one client, back to back
 

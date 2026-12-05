@@ -964,6 +964,80 @@ dropped, `.bench_ronsql @<file> 1 100`):
     far.
   - The plan, with the later steps (evaluation, CTEs), was approved on
     2026-12-04.
+- **The batch of a scan whose rows stay in the data nodes (plan
+  approved 2026-12-05; steps 1 and 2 implemented and first run that
+  day).** A worker scans one table at a time, the next table with all
+  keys of a batch as ranges, so the rows in a batch decide how many
+  times each joined table is scanned.
+  - **Before:** the NDB API decides the batch of every scan from its
+    own `BatchSize` (384 by default, 990 on the bench cluster), although
+    no row of an aggregating statement or a CTE body goes to the API. A
+    joined scan also gets only 12 bytes a row, since the API reads no
+    column of it.
+  - **Step 2, the batch DBSPJ chooses** (`Dbspj::setLocalBatchSizes`,
+    run when the tree is built): for the table scans of an aggregating
+    main query that send no column to the API, and for every table scan
+    in a CTE body. Rows: 990, or what the API sent if more, and at most
+    4096 divided by the tables the join scans (decided: the 4096 are a
+    budget of the join, so five scanned tables have 819 rows each).
+    Bytes: 131072, or what the API sent if more. `DUMP 2652 0` goes
+    back to the batch the API sent, `DUMP 2652 1` (the default) turns it
+    on again.
+  - **With `FRAGS_PER_WORKER`** the API sends the batch times the
+    fragments per worker (up to 3960 rows), and the budget now cuts
+    that: 1365 rows a table for a join of three scanned tables.
+  - **Step 1, the batch statistics** (`DUMP 2651 1`, off with `0`): when
+    a request ends, each of its table scans prints one line in the node
+    log (`SPJ batch stats`): its batch, the fragment requests and
+    continuations sent, its rounds, its rows, and what stopped the
+    fragment scans that had more rows (rows, bytes or neither).
+  - **Measured, Q3, one client, 3 statements a run (2026-12-05).** Per
+    statement: 4 workers, 6030 rows of `customer` in 8 rounds, 29355
+    rows of `orders` at 36 bytes a row.
+
+    | Batch of `orders` | Fragments at once | Rounds of `orders` | Rows a round | A round ends on | Fragment requests on `lineitem` | Fragment scans started | Average |
+    |---|---|---|---|---|---|---|---|
+    | API: 990 rows, 11880 bytes | 1 | 94 | 312 | bytes | 118 | 154 | 60.2 ms |
+    | | 2 | 94 | 312 | bytes | 202 | 238 | 49.2 ms |
+    | | 4 | 95 | 309 | bytes | 370 | 406 | 43.6 ms |
+    | DBSPJ: 990 rows, 131072 bytes | 1 | 33 | 890 | rows | 57 | 93 | 61.2 ms |
+    | | 2 | 33 | 890 | rows | 82 | 118 | 49.1 ms |
+    | | 4 | 34 | 863 | rows | 133 | 169 | 44.5 ms |
+
+    - **The API's batch ended on bytes, at a third of its rows.** 12
+      bytes a row against the 36 of a row of `orders`, so about 330 rows
+      a round, the same for every number of fragments at once.
+    - **The rounds never depended on the fragments at once.** An earlier
+      note here said 9, 15 and 25 batches per worker; that was derived
+      from the scan counts and was wrong. The scan counts grow because
+      `lineitem` is partitioned as `orders`: the keys of a round go only
+      to the fragments of `lineitem` its rows of `orders` came from, so
+      a round costs about as many fragment requests on `lineitem` as
+      fragments of `orders` are scanned at once.
+    - **With DBSPJ's batch the rounds are at their floor.** 8 rounds of
+      `customer` with about 3670 rows of `orders` each need 32 rounds at
+      990 rows; it takes 33 or 34, also with 4 fragments at once. Step 3
+      of the plan (make a round return the batch with several fragments
+      at once) has nothing to do and is dropped.
+    - **The time did not change.** 2.8 times fewer rounds and 40 to 58 %
+      fewer fragment requests, and the averages are within 2 % of each
+      other, which is what 3 statements can show. For Q3 the time is in
+      the rows (6030 ranges into `orders` and 29355 into `lineitem` per
+      statement), not in the rounds. Longer runs and runs with several
+      clients are not done.
+    - Each line of the statistics adds up: the fragment requests of the
+      three tables are the "fragment scans started" of the CLI in all
+      six runs.
+  - **A scan of a CTE keeps its 256 rows a batch for now.** DBLQH sends
+    all rows of such a batch from one signal
+    (`Dblqh::cteScanEmitResults`), and the scheduler counts on a signal
+    sending few; 990 needs that loop to yield first. Decided: a scanned
+    CTE behaves as a table; this is what is left of it.
+  - **Later phase, decided:** a smaller batch when the load is high.
+  - Test: `ronsql_cte.ronsql_cte_dd_batch_size` (`body_batch_size.inc`,
+    `batch_size_cases.inc`), bs-1 to bs-9, each statement with the
+    API's batch and with DBSPJ's; recorded 2026-12-05, mirrors
+    generated.
 
 ### Q4: the CTE starts from the orders of the quarter
 
