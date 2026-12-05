@@ -895,8 +895,23 @@ dropped, `.bench_ronsql @<file> 1 100`):
       scalar MIN/MAX body (an ordered one-row scan) still does not ask.
       After the fix csp-11 records 1 and 2 workers on every topology,
       and the test run passed (reported 2026-12-05).
-    - Not done: the share in the main query of a statement that starts
-      with a CTE scan (6b), one CTE body at a time in a worker (6c).
+    - **Several CTEs at the same time (6c, 2026-12-05; the tests were
+      reported passed that day).** A worker starts every CTE that depends on no
+      other at once, and each body had the worker's whole share, so two
+      bodies ran twice the number. The CTEs still run at the same time,
+      but a worker now divides its share over the bodies it runs
+      (`Dbspj::cteBodyParallelScansShare`), at least one scan each. The
+      part is taken each time a scan starts a round of fragments, so a
+      body gets more when another has finished. With more bodies than
+      the share each runs one scan at a time, so the number is then
+      exceeded by design. Cases csp-11 and csp-12 of
+      `ronsql_cte_dd_cte_scan_parts` check the rows; the share a body
+      gets is not visible to a test, and no timing has been measured.
+    - Dropped (6b): another share in the main query for a statement
+      that starts with a CTE scan. Its case cannot occur: RonSQL rejects
+      a scan below a CTE scan, so such a main query has only key reads
+      below the CTE. It belongs with the work that makes that scan
+      possible.
   - **E0, the forced levels (run 2026-12-05):** the cluster now runs
     without `NumCPUs=4`, so a data node counts 18 CPUs and its number is
     36, 18, 9 and 4 at levels 0 to 3 (72, 36, 18 and 8 for a statement).

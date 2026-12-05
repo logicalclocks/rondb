@@ -180,7 +180,55 @@ Number of output lines, including header: 2
 
 
 
-=== csp-11: one worker with PARALLEL_SCANS = 1, two with 2 ===
+=== csp-11: two CTEs with joined scans at the same time, PARALLEL_SCANS = 8 ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey),
+b AS (
+SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 8
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-12: two CTEs with joined scans at the same time, PARALLEL_SCANS = 2 ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey),
+b AS (
+SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 2
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-13: one worker with PARALLEL_SCANS = 1, two with 2 ===
 SET @spj0 = (SELECT SUM(val) FROM ndbinfo.counters
 WHERE block_name = 'DBSPJ' AND
 counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'));

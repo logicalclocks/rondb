@@ -25,7 +25,12 @@
 #             groups, 256 a batch), csp-8 an aggregate, csp-9 a CTE that
 #             reads a CTE.
 #   csp-10    two CTEs without a dependency, PARALLEL_SCANS = 1.
-#   csp-11    the workers of a statement that scans a CTE: one with
+#   csp-11..12 two CTEs without a dependency whose bodies each scan a
+#             joined table, PARALLEL_SCANS = 8 and 2.  A worker runs both
+#             bodies at the same time and divides its share of the number
+#             between them (Dbspj::cteBodyParallelScansShare); with 2 the
+#             share is 1 and each body still scans one fragment at a time.
+#   csp-13    the workers of a statement that scans a CTE: one with
 #             PARALLEL_SCANS = 1, two with 2 (DBSPJ counters; the same on
 #             every topology).
 #
@@ -191,10 +196,48 @@ JOIN a ON a.k = cu.c_custkey
 JOIN b ON b.bk = cu.c_custkey;|
 --source suite/ronsql/include/ronsql_compare.inc
 
+--echo
+--echo === csp-11: two CTEs with joined scans at the same time, PARALLEL_SCANS = 8 ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 8
+let $QUERY=
+WITH a AS (
+  SELECT c.c_nationkey AS k, COUNT(*) AS n
+  FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+  GROUP BY c.c_nationkey),
+     b AS (
+  SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+  FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+  GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo
+--echo === csp-12: two CTEs with joined scans at the same time, PARALLEL_SCANS = 2 ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 2
+let $QUERY=
+WITH a AS (
+  SELECT c.c_nationkey AS k, COUNT(*) AS n
+  FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+  GROUP BY c.c_nationkey),
+     b AS (
+  SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+  FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+  GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+
 DELIMITER ;|
 
 --echo
---echo === csp-11: one worker with PARALLEL_SCANS = 1, two with 2 ===
+--echo === csp-13: one worker with PARALLEL_SCANS = 1, two with 2 ===
 
 # The scans DBSPJ receives count its requests: one per worker.  Only the
 # RonSQL statement runs between the two readings.  The routing table is

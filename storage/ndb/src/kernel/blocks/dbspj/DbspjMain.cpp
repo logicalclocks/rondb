@@ -3880,8 +3880,15 @@ void Dbspj::checkPrepareComplete(Signal *signal, Ptr<Request> requestPtr) {
       // broadcast (execCTE_PHASE_START_REQ) once their full depMask
       // is satisfied.  Child nodes (lookups) are started by
       // parent_row() when the root scan produces rows.
+      //
+      // RONDB-1124: the CTEs that start are all marked before the first
+      // of them starts. The scans of a CTE body divide the request's
+      // share of the parallel scans over the bodies it runs
+      // (cteBodyParallelScansShare), and the first body started must
+      // count the others too.
       Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
       Ptr<TreeNode> treeNodePtr;
+      Uint64 startMask = 0;
       for (list.first(treeNodePtr); !treeNodePtr.isNull();
            list.next(treeNodePtr)) {
         if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
@@ -3898,20 +3905,35 @@ void Dbspj::checkPrepareComplete(Signal *signal, Ptr<Request> requestPtr) {
           if (cctx.m_cteId == treeNodePtr.p->m_cteId &&
               cctx.m_depMask == 0 &&
               cctx.m_state == CteContext::CTE_NOT_STARTED) {
-            DEB_CTE(("(%u) checkPrepareComplete: "
-                     "START CTE root node %u "
-                     "(cteId=%u, no deps)",
-                     instance(),
-                     treeNodePtr.p->m_node_no,
-                     treeNodePtr.p->m_cteId));
+            ndbrequire(cctx.m_cteId < 64);
             cctx.m_state = CteContext::CTE_MATERIALIZING;
-            ndbrequire(treeNodePtr.p->m_info != 0 &&
-                       treeNodePtr.p->m_info->m_start != 0);
-            (this->*(treeNodePtr.p->m_info->m_start))(
-                signal, requestPtr, treeNodePtr);
+            startMask |= (Uint64(1) << cctx.m_cteId);
             break;
           }
         }
+      }
+      for (list.first(treeNodePtr); !treeNodePtr.isNull();
+           list.next(treeNodePtr)) {
+        if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
+        if (treeNodePtr.p->m_parentPtrI != RNIL) continue;
+        const Uint32 startCteId = treeNodePtr.p->m_cteId;
+        if (startCteId >= 64 ||
+            (startMask & (Uint64(1) << startCteId)) == 0) {
+          continue;
+        }
+        jam();
+        /* One root for each CTE, as the search above found it */
+        startMask &= ~(Uint64(1) << startCteId);
+        DEB_CTE(("(%u) checkPrepareComplete: "
+                 "START CTE root node %u "
+                 "(cteId=%u, no deps)",
+                 instance(),
+                 treeNodePtr.p->m_node_no,
+                 treeNodePtr.p->m_cteId));
+        ndbrequire(treeNodePtr.p->m_info != 0 &&
+                   treeNodePtr.p->m_info->m_start != 0);
+        (this->*(treeNodePtr.p->m_info->m_start))(
+            signal, requestPtr, treeNodePtr);
       }
     } else {
       jam();
@@ -9726,9 +9748,51 @@ Uint32 Dbspj::cte_scan_partsAtOnce(const Request *requestP,
     return 1;
   }
   if (requestP->m_parallelScansShare != 0) {
+    if (treeNodeP->m_cteId != RNIL) {
+      /* A scanCte in a CTE body (CTE reads CTE): the bodies the request
+       * runs now divide the share. */
+      return cteBodyParallelScansShare(requestP,
+                                       requestP->m_parallelScansShare);
+    }
     return requestP->m_parallelScansShare;
   }
   return data.m_numNodeSlots;
+}
+
+/**
+ * RONDB-1124: the part of this request's share of the parallel scans
+ * that a scan of one CTE body takes.
+ *
+ * DBTC starts every CTE that depends on no other at once, and each
+ * dependent CTE when those it reads are ready, so a request can run the
+ * bodies of several CTEs at the same time. Each body scans one table at
+ * a time, as the main query does. With the whole share for each of
+ * them, the request would run the share times the bodies.
+ *
+ * The share is divided by the bodies the request runs now, those it has
+ * started and not yet finished locally (CTE_MATERIALIZING), at least
+ * one scan for each. It is taken each time a scan starts a round of
+ * fragments (scanFrag_parallelism), so a body gets more when another has
+ * finished, and less from its next round on when another has started;
+ * the rounds already running are not changed. With more bodies than the
+ * share each still runs one scan at a time: the CTEs are not run one
+ * after the other.
+ */
+Uint32 Dbspj::cteBodyParallelScansShare(const Request *requestP,
+                                        Uint32 share) const {
+  Uint32 running = 0;
+  for (Uint32 i = 0; i < requestP->m_numCtes; i++) {
+    if (requestP->m_cteContexts[i].m_state == CteContext::CTE_MATERIALIZING) {
+      running++;
+    }
+  }
+  if (running > 1) {
+    share /= running;
+    if (share == 0) {
+      share = 1;
+    }
+  }
+  return share;
 }
 
 /**
@@ -10298,9 +10362,13 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
     }
   }
 
-  /* Start every not-yet-started CTE whose dependencies are all READY. */
+  /* Start every not-yet-started CTE whose dependencies are all READY.
+   * They are all marked before the first of them starts, so that its
+   * scans count the others when they take their part of the request's
+   * parallel scans (RONDB-1124, cteBodyParallelScansShare). */
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
   Ptr<TreeNode> treeNodePtr;
+  Uint64 startMask = 0;
   for (list.first(treeNodePtr); !treeNodePtr.isNull();
        list.next(treeNodePtr)) {
     if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
@@ -10312,19 +10380,32 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
           ctx.m_state == CteContext::CTE_NOT_STARTED &&
           (ctx.m_depMask & ~readyMask) == 0) {
         jam();
-        DEB_CTE(("(%u) execCTE_PHASE_START_REQ: START CTE root "
-                 "node %u (cteId=%u, depMask=0x%llx satisfied)",
-                 instance(), treeNodePtr.p->m_node_no,
-                 treeNodePtr.p->m_cteId,
-                 (unsigned long long)ctx.m_depMask));
+        ndbrequire(ctx.m_cteId < 64);
         ctx.m_state = CteContext::CTE_MATERIALIZING;
-        ndbrequire(treeNodePtr.p->m_info != 0 &&
-                   treeNodePtr.p->m_info->m_start != 0);
-        (this->*(treeNodePtr.p->m_info->m_start))(
-            signal, requestPtr, treeNodePtr);
+        startMask |= (Uint64(1) << ctx.m_cteId);
         break;
       }
     }
+  }
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
+    if (treeNodePtr.p->m_parentPtrI != RNIL) continue;
+    const Uint32 startCteId = treeNodePtr.p->m_cteId;
+    if (startCteId >= 64 || (startMask & (Uint64(1) << startCteId)) == 0) {
+      continue;
+    }
+    jam();
+    /* One root for each CTE, as the search above found it */
+    startMask &= ~(Uint64(1) << startCteId);
+    DEB_CTE(("(%u) execCTE_PHASE_START_REQ: START CTE root "
+             "node %u (cteId=%u, dependencies satisfied)",
+             instance(), treeNodePtr.p->m_node_no,
+             treeNodePtr.p->m_cteId));
+    ndbrequire(treeNodePtr.p->m_info != 0 &&
+               treeNodePtr.p->m_info->m_start != 0);
+    (this->*(treeNodePtr.p->m_info->m_start))(
+        signal, requestPtr, treeNodePtr);
   }
 
   checkBatchComplete(signal, requestPtr);
@@ -15443,7 +15524,14 @@ Uint32 Dbspj::scanFrag_parallelism(Ptr<Request> requestPtr,
      * smaller than the fanout.
      */
     jam();
-    return MIN(data.m_fixedParallelism, maxParallelism);
+    Uint32 share = data.m_fixedParallelism;
+    if (treeNodePtr.p->m_cteId != RNIL) {
+      /* A scan of a CTE body: the bodies the request runs now divide
+       * the share. */
+      jam();
+      share = cteBodyParallelScansShare(requestPtr.p, share);
+    }
+    return MIN(share, maxParallelism);
   }
   if (treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) {
     jam();

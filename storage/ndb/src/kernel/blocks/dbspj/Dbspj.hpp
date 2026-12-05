@@ -2304,6 +2304,7 @@ class Dbspj : public SimulatedBlock {
   Uint32 cte_scan_partsAtOnce(const Request *, const TreeNode *) const;
   Uint32 cte_scan_sendBatch(Signal *, Ptr<Request>, Ptr<TreeNode>,
                             Uint32 cteIdx);
+  Uint32 cteBodyParallelScansShare(const Request *, Uint32 share) const;
 
   /* Return the NodeSlot for sourceNodeId, allocating a new one if
    * none exists.  Returns nullptr if all slots are in use (should
