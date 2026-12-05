@@ -4003,11 +4003,15 @@ int NdbQueryImpl::prepareSend() {
        * ndbd_support_joinagg_frags_per_worker().
        *
        * Queries containing a CTE_SCAN (scanCte) operation stay pinned
-       * to 1: DBSPJ's cte_scan_start maps each request's single
-       * m_rootFragId onto a data-node CTE partition (virtual
-       * fragments), and a bundled fragment set would leave partitions
-       * unscanned. CTE bodies probed only via CTE_LOOKUP bundle fine —
-       * the DBSPJ CTE-root scan handles the MultiFrag fragId list.
+       * to 1 while a data node is older than
+       * ndbd_support_parallel_scans(): its DBSPJ maps each request's
+       * single m_rootFragId onto a data-node CTE partition, and a
+       * bundled fragment set would leave partitions unscanned. From
+       * that version DBSPJ's cte_scan_start gives every part of a CTE
+       * to the request that holds the matching fragment of the routing
+       * table, whatever the fragments of a request. CTE bodies probed
+       * only via CTE_LOOKUP bundle fine — the DBSPJ CTE-root scan
+       * handles the MultiFrag fragId list.
        *
        * NdbQueryOptions::setParallelScans on the root operation does not
        * change the workers prepared here: the query may run that many
@@ -4021,7 +4025,9 @@ int NdbQueryImpl::prepareSend() {
           rootOp.getQueryOperationDef().getOptions();
       const Uint32 optFrags = rootOptions.getFragsPerWorker();
       const bool hasCteScanOp =
-          m_hasCteScanOp && getQueryDef().getNumCtes() > 0;
+          m_hasCteScanOp && getQueryDef().getNumCtes() > 0 &&
+          !ndbd_support_parallel_scans(
+              m_transaction.getNdb()->getMinDbNodeVersion());
       if (optFrags > 1 && !hasCteScanOp &&
           ndbd_support_joinagg_frags_per_worker(
               m_transaction.getNdb()->getMinDbNodeVersion())) {
@@ -5060,13 +5066,14 @@ int NdbQueryImpl::doSend(int nodeId, bool lastFlag) {
      *
      * The requests are fixed (a bit of the word) when the workers
      * prepared here must each get their fragments: a sorted root scan is
-     * merged from one stream per fragment, and with a CTE scan in the
-     * query each request maps its single root fragment to a CTE partition
-     * (prepareSend).
+     * merged from one stream per fragment. A query with a CTE scan is
+     * not fixed: DBTC puts fragments together only when every data node
+     * knows parallel scans, and from that version DBSPJ gives each part
+     * of a CTE to the request that holds the matching fragment
+     * (Dbspj::cte_scan_start).
      */
     if (m_parallelScansAsked) {
       const bool requestsFixed =
-          m_hasCteScanOp ||
           root.getOrdering() != NdbQueryOptions::ScanOrdering_unordered;
       /* All the flags of the optional words are in reqInfo by now, and
        * the length set above is that of the words in use. */

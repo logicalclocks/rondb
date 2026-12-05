@@ -25,9 +25,9 @@
 #   ps-6      root-lookup CTE query (WHERE pk = const), n = 1 — the lookup
 #             fires once, on the worker whose first fragment is 0, which
 #             DBTC keeps first in a worker that spans data nodes.
-#   ps-7      scanCte main root (FROM cte), n = 1 — the workers stay one
-#             per fragment (cte_scan_start virtual-fragment mapping); must
-#             still return correct results.
+#   ps-7      scanCte main root (FROM cte), n = 1 — one worker, which reads
+#             the parts of the CTE one at a time (more cases in
+#             body_cte_scan_parts.inc).
 #   ps-8..9   first table read by key (WHERE pk = const) with a scanned
 #             joined table; no option and n = 1.  One worker, which has
 #             the whole number.
@@ -134,7 +134,7 @@ GROUP BY c.c_custkey;|
 --source suite/ronsql/include/ronsql_compare.inc
 
 --echo
---echo === ps-7: scanCte main root (workers stay per fragment), PARALLEL_SCANS = 1 ===
+--echo === ps-7: scanCte main root, PARALLEL_SCANS = 1 ===
 
 --let $RONSQL_PREFIX=PARALLEL_SCANS = 1
 let $QUERY=

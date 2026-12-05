@@ -740,9 +740,11 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_joinAggStateKey; // RNIL for non-agg-feed scans (rows go to
                               // API/DBSPJ via TRANSID_AI); else encoded
                               // [baseKey,leafIdx] for the target
-                              // JoinAggInterpreter (CTE-2-reads-CTE-1).
-                              // Computed once in cte_scan_start, reused
-                              // by continuation REQs in execCTE_SCAN_CONF.
+                              // JoinAggInterpreter (CTE-2-reads-CTE-1)
+                              // on the node of the first part.  Tells
+                              // the two cases apart; each request sent
+                              // takes the key of its part's node
+                              // (cte_scan_joinAggStateKey).
 
     /* Per-source-node scan iterator state for multi-batch continuation.
      * Each DBLQH node that participates in this CTE_SCAN gets a slot
@@ -762,9 +764,12 @@ class Dbspj : public SimulatedBlock {
       bool m_confPending;     // Awaiting CONF/REF for this batch
       bool m_batchPending;    // One request obligation until reply AND rows
     };
-    /* Single-node scans use slot[0]; m_cteScanAllNodes fan-out uses
-     * one slot per participating node.  Sized to cover every possible
-     * data node in the cluster (ABS_MAX_NDB_NODES = 145). */
+    /* One slot for each part of the CTE that this request reads
+     * (cte_scan_start): a part is on one data node.  Sized to cover every
+     * possible data node in the cluster (ABS_MAX_NDB_NODES = 145).  A
+     * slot whose part is not yet started has no m_scanIterI, is not at
+     * m_endOfData and has no batch pending (cte_scan_sendBatch); there is
+     * no flag for it, which would grow every TreeNode by a word a slot. */
     static constexpr Uint32 MAX_CTE_SCAN_NODE_SLOTS = ABS_MAX_NDB_NODES;
     NodeSlot m_nodeSlots[MAX_CTE_SCAN_NODE_SLOTS];
     Uint32 m_numNodeSlots;
@@ -1672,7 +1677,6 @@ class Dbspj : public SimulatedBlock {
      * resolves the state by identity (transid, queryTag, cteId).
      * RNIL when the aggKeys section carried no tag. */
     Uint32 m_joinAggQueryTag;
-    bool m_cteScanAllNodes;    // CTE_SCAN must send to all nodes (instances < nodes)
     /**
      * Per-CTE per-node aggStateKeys.  Flat array indexed as
      * [cteIndex * MAX_NDB_NODES + nodeId].  Dynamically allocated
@@ -2291,6 +2295,15 @@ class Dbspj : public SimulatedBlock {
 
   CteScanData::NodeSlot *cte_scan_findNodeSlot(
       CteScanData &data, Uint32 sourceNodeId);
+
+  /* The parts of a CTE this request reads, how many at once, and the
+   * requests of one batch (RONDB-1124, comments at the definitions). */
+  bool cteScanHoldsPart(const Request *, Uint32 part) const;
+  Uint32 cte_scan_joinAggStateKey(const Request *, const TreeNode *,
+                                  Uint32 nodeId) const;
+  Uint32 cte_scan_partsAtOnce(const Request *, const TreeNode *) const;
+  Uint32 cte_scan_sendBatch(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                            Uint32 cteIdx);
 
   /* Return the NodeSlot for sourceNodeId, allocating a new one if
    * none exists.  Returns nullptr if all slots are in use (should

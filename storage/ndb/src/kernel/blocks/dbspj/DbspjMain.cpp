@@ -1460,7 +1460,6 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_ctesReady = 0;
   requestP->m_cteScansComplete = 0;
   requestP->m_joinAggQueryTag = RNIL;
-  requestP->m_cteScanAllNodes = false;
   requestP->m_cteContexts = nullptr;
   requestP->m_cteAggStateKeys = nullptr;
   requestP->m_cteAggOwnerInstances = nullptr;
@@ -1953,7 +1952,6 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_ctesReady = 0;
   requestP->m_cteScansComplete = 0;
   requestP->m_joinAggQueryTag = RNIL;
-  requestP->m_cteScanAllNodes = false;
   requestP->m_cteContexts = nullptr;
   requestP->m_cteAggStateKeys = nullptr;
   requestP->m_cteAggOwnerInstances = nullptr;
@@ -2113,7 +2111,14 @@ Uint32 Dbspj::parseJoinAggKeys(Ptr<Request> requestPtr, Uint32 ptrI,
     jam();
     return DbspjErr::InvalidRequest;
   }
-  requestPtr.p->m_cteScanAllNodes = (cteFlags & 0x1) != 0;
+  /**
+   * Bit 0 of cteFlags asked a scanCte to read all nodes, for a query with
+   * fewer requests than the CTE has nodes. It is not used any more: every
+   * request then read every node, so with more than one request the
+   * groups came once per request. A request now reads the parts that
+   * follow from its fragments of the routing table (cte_scan_start).
+   */
+  (void)cteFlags;
 
   const Uint32 max_nodes = MAX_NDB_NODES;
   /* keys | owner instances | owner node lists | owner counts */
@@ -9276,6 +9281,21 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
       if (batch == 0 || batch > 256) batch = 256;
       data.m_batchSize = batch;
     }
+    /**
+     * The parts of the CTE that this request reads follow from its
+     * fragments of the routing table (cte_scan_start, cteScanHoldsPart).
+     * They are in the start signal, which is here for a scanCte that is
+     * the root of a CTE subtree or of the main query: CTE subtrees are
+     * built before the main-query root, which consumes it.
+     */
+    if (ctx.m_start_signal != NULL && requestPtr.p->isScan()) {
+      jam();
+      err = cteRootShareInit(requestPtr, ctx.m_start_signal);
+      if (unlikely(err != 0)) {
+        jam();
+        break;
+      }
+    }
     /* Consume m_start_signal when CTE_SCAN is the main-query root so that
      * child lookups built after this don't mistake the SCAN_FRAGREQ for
      * an LqhKeyReq and set T_ONE_SHOT on themselves.  CTE scans as
@@ -9288,6 +9308,21 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
       jam();
       DEB_CTE(("(%u) cte_scan_build: main root node %u consuming "
                "m_start_signal", instance(), treeNodePtr.p->m_node_no));
+      if (requestPtr.p->isScan()) {
+        /**
+         * Count the request as scanFrag_build counts one whose main query
+         * starts with the scan of a table, so that the scans received
+         * tell the requests of a query also when it starts with a CTE.
+         */
+        jam();
+        const ScanFragReq *startReq = reinterpret_cast<const ScanFragReq *>(
+            ctx.m_start_signal->getDataPtr());
+        if (ScanFragReq::getRangeScanFlag(startReq->requestInfo)) {
+          c_Counters.incr_counter(CI_RANGE_SCANS_RECEIVED, 1);
+        } else {
+          c_Counters.incr_counter(CI_TABLE_SCANS_RECEIVED, 1);
+        }
+      }
       ctx.m_start_signal = NULL;
     }
     data.m_endOfData = false;
@@ -9496,11 +9531,6 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
   /* Resolve aggStateKey for this CTE from the Request's CTE key table */
   const Uint32 cteId = data.m_cteId;
   const Uint32 max_nodes = MAX_NDB_NODES;
-  /* targetNodeId is computed from rootFragId below, after the skip check;
-   * it must NOT default to getOwnNodeId() because TC may concentrate all
-   * virtual-table fragments on a single DBSPJ node — using the local node
-   * would read the wrong CTE partition for every fragment. */
-  Uint32 targetNodeId = 0;
 
   /* Find CTE index by cteId */
   Uint32 cteIdx = RNIL;
@@ -9541,44 +9571,57 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
    * reply and its rows arrive. The API then paces the next batch
    * through SCAN_NEXTREQ. */
 
-  /* Treat data nodes as fragments for scanCte: with N data nodes,
-   * only rootFragId 0..N-1 are "valid" and actually scan their local
-   * CTE partition.  rootFragId >= N means TC dispatched a virtual-table
-   * fragment that doesn't correspond to any node's CTE state — mark
-   * the tree node complete immediately without sending CTE_SCAN_REQ to
-   * DBLQH.  checkBatchComplete (called by the caller right after this
-   * function returns) then sends SCAN_FRAGCONF(completedOps=0) for the
-   * skipped fragment.
+  /**
+   * A finished CTE is held as one part on each of its owner nodes, part K
+   * on the K-th owner, or as one part for a CTE with a constant owner.
+   * The owner list is DBTC's SETUP target set in ascending node order
+   * (aggKeys section); DBLQH builds the same list from
+   * JoinAggSetupReq::setupNodes, so part K is on the same node for every
+   * request. The groups are in hash tables kept per data node (shared by
+   * the LDM threads through DblqhProxy), so a part is read through one
+   * DBLQH instance of its node. The scan of a table is different: each
+   * LDM instance scans its own fragments.
    *
-   * Applies to BOTH the main query root scanCte AND scanCte nodes
-   * inside CTE subtrees (CTE-reads-CTE).  CTE hash tables are
-   * per-data-node (shared across LDM threads via DblqhProxy), so
-   * only one LDM instance per node should read from them.  Real
-   * table scans (scanFrag_start) are different: each LDM instance
-   * scans its own local fragment partition. */
-  /* The CTE's owner list is DBTC's SETUP target set in ascending node
-   * order (aggKeys section); DBLQH builds the same list from
-   * JoinAggSetupReq::setupNodes, so virtual fragment K is the K-th
-   * owner on every node. */
+   * Over all the requests of the query each part must be read exactly
+   * once: part K belongs to the request that holds fragment (K % R) of
+   * the query's routing table (cteScanHoldsPart). A request holds no
+   * part, one, or several: several with requests of more than one root
+   * fragment (FRAGS_PER_WORKER, PARALLEL_SCANS below the fragments) and
+   * with a routing table of fewer fragments than the CTE has parts.
+   *
+   * Applies to the scanCte of the main query and to one that is the root
+   * of a CTE subtree (CTE reads CTE). The part's node may be another one
+   * than this: it must not default to getOwnNodeId().
+   */
   const Uint32 numOwners = cteOwnerCount(requestPtr.p, cteIdx);
   ndbrequire(numOwners > 0);
-  /* This virtual-fragment -> data-node mapping keys on the request's
-   * single m_rootFragId and assumes exactly one root fragment per
-   * request: a fragsPerWorker > 1 bundle would make the set of
-   * m_rootFragId values (first fragId of each chunk) fail to cover
-   * 0..numDataNodes-1, silently skipping CTE partitions.  The API
-   * therefore pins fragsPerWorker = 1 for any query containing a
-   * CTE_SCAN (scanCte) operation — only CTE_LOOKUP-probed CTEs may
-   * bundle.  Tripwire: */
-  ndbassert(requestPtr.p->m_rootFragCnt <= 1);
-  if (requestPtr.p->m_rootFragId >= numOwners) {
+  for (Uint32 part = 0; part < numOwners; part++) {
+    if (!cteScanHoldsPart(requestPtr.p, part)) {
+      continue;
+    }
     jam();
-    DEB_CTE(("(%u) cte_scan_start: skip non-node fragment rootFragId=%u "
+    const Uint32 partNodeId = cteOwnerNode(requestPtr.p, cteIdx, part);
+    CteScanData::NodeSlot *slot =
+        cte_scan_findOrAddNodeSlot(data, partNodeId);
+    ndbrequire(slot != nullptr);
+    slot->m_ownerInstance =
+        requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + partNodeId];
+  }
+
+  if (data.m_numNodeSlots == 0) {
+    jam();
+    /**
+     * No part for this request: the scan completes without a
+     * CTE_SCAN_REQ. checkBatchComplete (called by the caller right after
+     * this function returns) then sends SCAN_FRAGCONF(completedOps=0) for
+     * a main-query scanCte.
+     */
+    DEB_CTE(("(%u) cte_scan_start: no part for rootFragId=%u "
              "numOwners=%u node=%u",
              instance(), requestPtr.p->m_rootFragId, numOwners,
              treeNodePtr.p->m_node_no));
-    /* Force completion without sending any REQ.  No per-REQ bump was
-     * made, so nothing to decrement from requestPtr.m_outstanding. */
+    /* No per-REQ bump was made, so nothing to decrement from
+     * requestPtr.m_outstanding. */
     data.m_endOfData = true;
     treeNodePtr.p->m_state = TreeNode::TN_INACTIVE;
     ndbrequire(requestPtr.p->m_cnt_active > 0);
@@ -9592,87 +9635,153 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
     return;
   }
 
-  /* rootFragId < numOwners: the fragment maps to the data node whose
-   * local CTE partition we must scan, the rootFragId-th owner. */
-  targetNodeId = cteOwnerNode(requestPtr.p, cteIdx, requestPtr.p->m_rootFragId);
+  /**
+   * RNIL when the groups go to the API or to DBSPJ as rows. When the
+   * scanCte is an aggregate leaf they feed an aggregation in DBLQH on
+   * the node of each part, whose key cte_scan_joinAggStateKey gives for
+   * every request sent; here it only tells the two cases apart.
+   */
+  data.m_joinAggStateKey = cte_scan_joinAggStateKey(
+      requestPtr.p, treeNodePtr.p, data.m_nodeSlots[0].m_sourceNodeId);
 
-  /* Determine joinAggStateKey: when scanCte is an aggregate leaf,
-   * the scanned groups feed into a JoinAggInterpreter (typically the
-   * enclosing CTE's aggregator for CTE-2-reads-CTE-1) instead of
-   * going to API/DBSPJ. Cached on data so continuation REQs reuse it. */
-  Uint32 joinAggStateKey = RNIL;
-  if (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) {
-    jam();
-    Uint32 baseKey;
-    if (treeNodePtr.p->m_cteId != RNIL) {
-      jam();
-      // Inside a CTE subtree: feed into enclosing CTE's local aggregation.
-      Uint32 encCteIdx = RNIL;
-      for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
-        if (requestPtr.p->m_cteContexts[i].m_cteId ==
-            treeNodePtr.p->m_cteId) {
-          encCteIdx = i;
-          break;
-        }
+  cte_scan_sendBatch(signal, requestPtr, treeNodePtr, cteIdx);
+}
+
+/**
+ * Whether this request reads part 'part' of a CTE: the request that holds
+ * fragment (part % R) of the query's routing table, R being the routing
+ * table's fragment count. It is the rule of the first scan of a CTE body
+ * (cteRootShareHolds), from the fragments cteRootShareInit kept when the
+ * scanCte, or a CTE body scan before it, was built. DBTC gives every
+ * fragment of the routing table to exactly one request, so every part is
+ * read by exactly one.
+ *
+ * Without those fragments (a scanCte built after the start signal was
+ * consumed, in a query without a CTE body scan) the request is taken to
+ * have its one root fragment, as it did before requests could hold
+ * several: part K is read by the request of fragment K.
+ */
+bool Dbspj::cteScanHoldsPart(const Request *requestP, Uint32 part) const {
+  if (unlikely(requestP->m_cteRootPartitionCount == 0)) {
+    return part == requestP->m_rootFragId;
+  }
+  return cteRootShareHolds(requestP, part);
+}
+
+/**
+ * The aggregation that the groups of a scanCte feed on the node of the
+ * part read, when the scanCte is an aggregate leaf: the enclosing CTE's
+ * for a scanCte in a CTE subtree (CTE-2 reads CTE-1), else the main
+ * query's. The groups go into its JoinAggInterpreter in DBLQH on that
+ * node, not to the API or to DBSPJ. RNIL for a scanCte that is no
+ * aggregate leaf.
+ */
+Uint32 Dbspj::cte_scan_joinAggStateKey(const Request *requestP,
+                                       const TreeNode *treeNodeP,
+                                       Uint32 nodeId) const {
+  if ((treeNodeP->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0) {
+    return RNIL;
+  }
+  Uint32 baseKey;
+  if (treeNodeP->m_cteId != RNIL) {
+    // Inside a CTE subtree: feed into enclosing CTE's local aggregation.
+    Uint32 encCteIdx = RNIL;
+    for (Uint32 i = 0; i < requestP->m_numCtes; i++) {
+      if (requestP->m_cteContexts[i].m_cteId == treeNodeP->m_cteId) {
+        encCteIdx = i;
+        break;
       }
-      ndbrequire(encCteIdx != RNIL);
-      baseKey = requestPtr.p->m_cteAggStateKeys[
-          encCteIdx * MAX_NDB_NODES + targetNodeId];
-    } else {
-      jam();
-      // Main query aggregate leaf: feed into main aggregation.
-      baseKey = requestPtr.p->m_aggStateKeys[targetNodeId];
     }
-    /* P2c: post-READY path — see the cte_lookup_send twin. */
-    ndbrequire(baseKey != RNIL);
-    Uint32 leafIdx = treeNodePtr.p->m_agg_leaf_index;
-    joinAggStateKey =
-        JoinAggregationState::encodeAggStateKey(baseKey, leafIdx);
-  }
-  data.m_joinAggStateKey = joinAggStateKey;
-
-  if (!requestPtr.p->m_cteScanAllNodes) {
-    jam();
-    /* Common case: per-fragment scan (instances >= nodes).
-     * Send one CTE_SCAN_REQ to the DBLQH owning rootFragId's partition
-     * (targetNodeId = the rootFragId-th owner); may be remote. */
-    data.m_aggStateKey =
-        requestPtr.p->m_cteAggStateKeys[cteIdx * max_nodes + targetNodeId];
-    const Uint32 ownerInstance =
-        requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + targetNodeId];
-
-    CteScanData::NodeSlot *slot =
-        cte_scan_findOrAddNodeSlot(data, targetNodeId);
-    ndbrequire(slot != nullptr);
-    slot->m_ownerInstance = ownerInstance;
-
-    cte_scan_sendReq(signal, requestPtr, treeNodePtr, targetNodeId,
-                     data.m_aggStateKey, ownerInstance, joinAggStateKey,
-                     /*scanIterI=*/ RNIL);
+    ndbrequire(encCteIdx != RNIL);
+    baseKey =
+        requestP->m_cteAggStateKeys[encCteIdx * MAX_NDB_NODES + nodeId];
   } else {
-    jam();
-    /* Uncommon case: instances < nodes.  Send CTE_SCAN_REQ to ALL
-     * nodes that have CTE state.  The m_cteScan_active guard in DBLQH
-     * ensures each node's partition is scanned at most once. */
-    for (Uint32 k = 0; k < numOwners; k++) {
-      const Uint32 nodeId = cteOwnerNode(requestPtr.p, cteIdx, k);
+    // Main query aggregate leaf: feed into main aggregation.
+    baseKey = requestP->m_aggStateKeys[nodeId];
+  }
+  /* P2c: post-READY path — see the cte_lookup_send twin. */
+  ndbrequire(baseKey != RNIL);
+  return JoinAggregationState::encodeAggStateKey(
+      baseKey, treeNodeP->m_agg_leaf_index);
+}
+
+/**
+ * The parts of a CTE that a request reads at once.
+ *
+ * Groups that feed an aggregation in DBLQH: the request's share of the
+ * fragment scans the query may run at once (PARALLEL_SCANS,
+ * Request::m_parallelScansShare), a part counting as a fragment; all of
+ * them when the query did not ask.
+ *
+ * Groups that go to the API or to DBSPJ as rows: one. DBLQH numbers the
+ * rows of each CTE_SCAN_REQ from 0, and that number is the row's
+ * correlation id in the batch, so two parts in one batch would give two
+ * rows the same id. One part a batch also keeps the batch within the
+ * rows the API's buffer was sized for.
+ */
+Uint32 Dbspj::cte_scan_partsAtOnce(const Request *requestP,
+                                   const TreeNode *treeNodeP) const {
+  const CteScanData &data = treeNodeP->m_cteScan_data;
+  if (data.m_joinAggStateKey == RNIL) {
+    return 1;
+  }
+  if (requestP->m_parallelScansShare != 0) {
+    return requestP->m_parallelScansShare;
+  }
+  return data.m_numNodeSlots;
+}
+
+/**
+ * Send the CTE_SCAN_REQs of a batch of a scanCte: go on with the parts
+ * that are open, then open parts not yet started while fewer than
+ * cte_scan_partsAtOnce are read. Called when no request of the scan is
+ * outstanding: from cte_scan_start, and for each later batch from
+ * cte_scan_execSCAN_NEXTREQ. Returns the number sent.
+ *
+ * A part is open when DBLQH gave a position to go on from (m_scanIterI),
+ * and not started when it has none and is not at its end: a reply without
+ * EndOfData always has the position (execCTE_SCAN_CONF checks).
+ */
+Uint32 Dbspj::cte_scan_sendBatch(Signal *signal, Ptr<Request> requestPtr,
+                                 Ptr<TreeNode> treeNodePtr, Uint32 cteIdx) {
+  CteScanData &data = treeNodePtr.p->m_cteScan_data;
+  ndbassert(data.m_outstanding == 0);
+  const Uint32 limit =
+      cte_scan_partsAtOnce(requestPtr.p, treeNodePtr.p);
+  const Uint32 numSlots = data.m_numNodeSlots;
+  Uint32 sent = 0;
+  /* Pass 0: the open parts. Pass 1: parts not yet started. */
+  for (Uint32 pass = 0; pass < 2; pass++) {
+    for (Uint32 i = 0; i < numSlots; i++) {
+      CteScanData::NodeSlot &slot = data.m_nodeSlots[i];
+      if (slot.m_endOfData) {
+        continue;
+      }
+      const bool open = (slot.m_scanIterI != RNIL);
+      if (pass == 0) {
+        if (!open) {
+          continue;
+        }
+      } else if (open || sent >= limit) {
+        continue;
+      }
+      jam();
+      const Uint32 srcNode = slot.m_sourceNodeId;
       const Uint32 aggKey =
-          requestPtr.p->m_cteAggStateKeys[cteIdx * max_nodes + nodeId];
-      const Uint32 ownerInstance =
-          requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + nodeId];
-      ndbrequire(ownerInstance > 0);
-
-      CteScanData::NodeSlot *slot =
-          cte_scan_findOrAddNodeSlot(data, nodeId);
-      ndbrequire(slot != nullptr);
-      slot->m_ownerInstance = ownerInstance;
-
-      cte_scan_sendReq(signal, requestPtr, treeNodePtr, nodeId,
-                       aggKey, ownerInstance, joinAggStateKey,
-                       /*scanIterI=*/ RNIL);
-      if (requestPtr.p->m_state & Request::RS_ABORTING) return;
+          requestPtr.p
+              ->m_cteAggStateKeys[cteIdx * (Uint32)MAX_NDB_NODES + srcNode];
+      cte_scan_sendReq(signal, requestPtr, treeNodePtr, srcNode, aggKey,
+                       slot.m_ownerInstance,
+                       cte_scan_joinAggStateKey(requestPtr.p, treeNodePtr.p,
+                                                srcNode),
+                       slot.m_scanIterI);
+      if (requestPtr.p->m_state & Request::RS_ABORTING) {
+        return sent;
+      }
+      sent++;
     }
   }
+  return sent;
 }
 
 /**
@@ -9751,6 +9860,13 @@ void Dbspj::cte_scan_countSignal(Signal *signal, Ptr<Request> requestPtr,
  * still has rows to deliver (scanIterI != RNIL, !m_endOfData), send a
  * continuation CTE_SCAN_REQ with SignalLengthContinue echoing the
  * stashed scanIterI so DBLQH resumes from the saved CteScanIterState.
+ * Then open parts of this request that are not yet started, up to the
+ * parts it reads at once (cte_scan_sendBatch).
+ *
+ * Also called without the API: for a scanCte in a CTE subtree
+ * (handleCtePhaseNextBatch) and for a main-query scanCte that feeds an
+ * aggregation (handleJoinAggNextBatch), where a batch boundary comes
+ * when the open parts are at their end and others are not yet started.
  */
 void Dbspj::cte_scan_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
                                        Ptr<TreeNode> treeNodePtr) {
@@ -9768,24 +9884,12 @@ void Dbspj::cte_scan_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
     return Uint32{0};
   }();
 
-  const Uint32 numSlots = data.m_numNodeSlots;
-  Uint32 sent = 0;
-  for (Uint32 i = 0; i < numSlots; i++) {
-    CteScanData::NodeSlot &slot = data.m_nodeSlots[i];
-    if (slot.m_endOfData) continue;
-    ndbrequire(slot.m_scanIterI != RNIL);
-    const Uint32 srcNode = slot.m_sourceNodeId;
-    const Uint32 aggKey =
-        requestPtr.p->m_cteAggStateKeys[cteIdx * (Uint32)MAX_NDB_NODES + srcNode];
-    cte_scan_sendReq(signal, requestPtr, treeNodePtr, srcNode,
-                     aggKey, slot.m_ownerInstance, data.m_joinAggStateKey,
-                     slot.m_scanIterI);
-    if (requestPtr.p->m_state & Request::RS_ABORTING) return;
-    sent++;
-  }
-  /* At least one slot must have been open; otherwise we wouldn't be
-   * here (the tree would have transitioned to TN_INACTIVE at the
-   * previous CONF and checkBatchComplete would have sent
+  const Uint32 sent = cte_scan_sendBatch(signal, requestPtr, treeNodePtr,
+                                         cteIdx);
+  if (requestPtr.p->m_state & Request::RS_ABORTING) return;
+  /* At least one part must be open or not yet started; otherwise we
+   * wouldn't be here (the tree would have transitioned to TN_INACTIVE at
+   * the previous CONF and checkBatchComplete would have sent
    * fragmentCompleted=1). */
   ndbrequire(sent > 0);
   requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -9824,6 +9928,19 @@ void Dbspj::execCTE_SCAN_CONF(Signal *signal) {
   slot->m_scanIterI = conf->scanIterI;
   slot->m_endOfData = (conf->flags & CteScanConf::EndOfData) != 0;
   if (slot->m_endOfData) slot->m_close_pending = false;
+  bool badReply = false;
+  if (unlikely(!slot->m_endOfData && slot->m_scanIterI == RNIL)) {
+    /**
+     * More groups to come, but no position to go on from. The part would
+     * be taken as not yet started and read again from its first group
+     * (cte_scan_sendBatch). Fail the request instead.
+     */
+    jam();
+    ndbassert(false);
+    slot->m_endOfData = true;
+    slot->m_close_pending = false;
+    badReply = true;
+  }
 
   // Preserve API row accounting; numRowsToSpj independently counts
   // the residual rows that must arrive here, including during abort.
@@ -9835,6 +9952,11 @@ void Dbspj::execCTE_SCAN_CONF(Signal *signal) {
 
   // This may send a close and overwrite the incoming signal.
   cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
+  if (unlikely(badReply)) {
+    jam();
+    // abort() is a no-op if an earlier failure already started cleanup.
+    abort(signal, requestPtr, DbspjErr::InternalError);
+  }
   if (cte_scan_checkComplete(requestPtr, treeNodePtr)) {
     handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
   }

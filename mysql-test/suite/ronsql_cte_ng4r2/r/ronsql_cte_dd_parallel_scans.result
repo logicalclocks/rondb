@@ -105,7 +105,7 @@ Number of output lines, including header: 2
 
 
 
-=== ps-7: scanCte main root (workers stay per fragment), PARALLEL_SCANS = 1 ===
+=== ps-7: scanCte main root, PARALLEL_SCANS = 1 ===
 == Query ==
 WITH sums AS (
 SELECT o_custkey AS k, SUM(o_shippriority) AS t

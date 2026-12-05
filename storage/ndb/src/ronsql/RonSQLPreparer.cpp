@@ -16055,6 +16055,15 @@ RonSQLPreparer::execute_join()
         }
         require_run(rootOpts.setAggregation(*cteAgg) == 0,
                     "Failed to attach aggregator to CTE body scan root.");
+        // Parallel scans (the comment above emit_child_ops): the scan of
+        // a single-table CTE body shares the statement's number as any
+        // first table does.  emit_root_op asks for the other bodies;
+        // without this a statement whose only scans are single-table CTE
+        // bodies (WITH s AS (... FROM t GROUP BY ...) SELECT ... FROM s)
+        // did not ask at all, and PARALLEL_SCANS did nothing for it.
+        require_run(rootOpts.setParallelScans(
+                        Uint32(m_context.ast_root.parallel_scans)) == 0,
+                    "Failed to ask for parallel scans of a CTE body scan.");
         cteOpDefs[0] = qb->scanTable(srcTab, &rootOpts);
         require_qb(qb, cteOpDefs[0] != NULL,
                    "Failed to create CTE body scan root.");
@@ -16114,6 +16123,12 @@ RonSQLPreparer::execute_join()
           // come from emit_index_scan_root.
           require_run(rootOpts.setAggregation(*cteAgg) == 0,
                       "Failed to attach aggregator to CTE body scan root.");
+          // Parallel scans, as in the TABLE_SCAN branch above.  The
+          // MIN/MAX scan of the branch before this one does not ask: it
+          // is an ordered scan that stops after one row.
+          require_run(rootOpts.setParallelScans(
+                          Uint32(m_context.ast_root.parallel_scans)) == 0,
+                      "Failed to ask for parallel scans of a CTE body scan.");
           cteOpDefs[0] = emit_index_scan_root(qb, cs, srcTab, idx, rootOpts);
         }
       } else if (cp.num_ops == 1 && cp.ops[0].type == JoinOp::CTE_SCAN) {
@@ -20328,9 +20343,12 @@ RonSQLPreparer::check_cte_join_key_types(
  * eight batches a worker; 55 ms, and 41 ms with four fragments at once).
  *
  * RonSQL asks for parallel scans of every table it scans, the first table
- * (emit_root_op) and each scanned joined table
+ * (emit_root_op, and for a single-table CTE body the CTE loop of
+ * execute_join) and each scanned joined table
  * (NdbQueryOptions::setParallelScans()): the statement may run a number
- * of fragment scans at once, counted over all its workers.  The number
+ * of fragment scans at once, counted over all its workers.  The one scan
+ * that does not ask is the ordered one-row scan of a scalar MIN/MAX CTE
+ * body.  The number
  * is PARALLEL_SCANS = n of the statement, a hint, or without the hint the
  * data nodes' own: two per CPU of a data node times the data nodes
  * (Dbtc::parallelScansBudget).

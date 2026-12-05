@@ -33552,7 +33552,14 @@ bool Dbtc::buildAggKeysSection(Signal *signal, ScanRecordPtr scanptr) {
 
     /* Compute CTE scan coverage flag: if DBSPJ instances (scanNoFrag)
      * cover all CTE nodes, local-only CTE_SCAN is sufficient.
-     * Otherwise DBSPJ must send CTE_SCAN_REQ to all CTE nodes. */
+     * Otherwise DBSPJ must send CTE_SCAN_REQ to all CTE nodes.
+     *
+     * Only a DBSPJ older than ndbd_support_parallel_scans() reads the
+     * flag. From that version a request reads the parts of a CTE that
+     * follow from its fragments of the routing table
+     * (Dbspj::cte_scan_start), with any number of requests: with the
+     * flag every request read every node, so with more than one request
+     * the groups came once per request. */
     {
       Uint32 cteNodeCount = 0;
       auto *firstCteNodes = scanptr.p->m_cteAggNodeState[0];
