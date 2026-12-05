@@ -262,6 +262,21 @@ class DumpStateOrd {
     TcNdbInfoApiConnectRecFull = 2559,
     TcDumpJoinAggRecords = 2560,  // Verify join-agg records / scans released
     SpjDumpRequests = 2650,       // Verify DBSPJ request pools are empty
+    /**
+     * RONDB-1124: 2651 <0|1>. With 1 DBSPJ prints, when a request ends,
+     * one line in the node log for each of its table scans: the batch it
+     * had, the fragment requests and continuations it sent, its rounds
+     * and rows, and what stopped the fragment scans that had more rows
+     * (Dbspj::scanFrag_printBatchStats). With 0 it stops.
+     */
+    SpjBatchStats = 2651,
+    /**
+     * RONDB-1124: 2652 <0|1>. With 1, the default, DBSPJ chooses the
+     * batch of a scan whose rows stay in the data node
+     * (Dbspj::setLocalBatchSizes); with 0 it uses the batch the NDB API
+     * sent. For the requests that start after the change.
+     */
+    SpjLocalBatchSize = 2652,
     CmvmiDumpConnections = 2600,
     CmvmiDumpLongSignalMemory = 2601,
     /**

@@ -865,6 +865,8 @@ class Dbspj : public SimulatedBlock {
       m_paramPtrI = RNIL;
       m_keysSent = 0;
       m_totalRows = 0;
+      m_bsRows = 0;
+      m_bsBytes = 0;
     }
 
     Uint32 m_magic;
@@ -888,6 +890,14 @@ class Dbspj : public SimulatedBlock {
      * for the active SCAN_FRAGREQ.
      */
     Uint32 m_totalRows;
+
+    /**
+     * The rows and bytes this fragment was given in its last SCAN_FRAGREQ
+     * or SCAN_NEXTREQ: its part of the batch. Only read to tell what
+     * stopped a fragment scan that has more rows (the batch statistics).
+     */
+    Uint32 m_bsRows;
+    Uint32 m_bsBytes;
 
     // Below are requirements for the hash lists
     bool equal(const ScanFragHandle &other) const { return key == other.key; }
@@ -1017,6 +1027,25 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_fixedParallelism;
 
     /**
+     * RONDB-1124: what the batches of this scan did in this request,
+     * printed when the request ends (DUMP 2651,
+     * scanFrag_printBatchStats). A round is one set of fragment requests
+     * and continuations after which the scan reports its batch: one when
+     * the scan starts for a batch of its parent, one for each time it
+     * continues.
+     */
+    Uint32 m_statStarts;      // Started: the first table once, a joined
+                              // table once per batch of its parent
+    Uint32 m_statNextRounds;  // Continued with the next batch
+    Uint32 m_statFragReqs;    // SCAN_FRAGREQ sent
+    Uint32 m_statNextReqs;    // SCAN_NEXTREQ sent
+    Uint32 m_statMoreRows;    // Answers with more to come: rows part full
+    Uint32 m_statMoreBytes;   // ... bytes part full
+    Uint32 m_statMoreOther;   // ... neither
+    Uint64 m_statRows;        // Rows of all answers
+    Uint64 m_statBytes;       // Bytes of all answers
+
+    /**
      * Non-pruned firstMatch may save their original range and param's
      * before removeMatchedKeys()
      */
@@ -1055,6 +1084,15 @@ class Dbspj : public SimulatedBlock {
           m_totalBytes(0),
           m_maxRows(0),
           m_fixedParallelism(0),
+          m_statStarts(0),
+          m_statNextRounds(0),
+          m_statFragReqs(0),
+          m_statNextReqs(0),
+          m_statMoreRows(0),
+          m_statMoreBytes(0),
+          m_statMoreOther(0),
+          m_statRows(0),
+          m_statBytes(0),
           m_rangeCntSave(0),
           m_rangePtrISave(RNIL),
           m_paramPtrISave(RNIL),
@@ -1915,6 +1953,8 @@ class Dbspj : public SimulatedBlock {
   const OpInfo *getOpInfo(Uint32 op);
   Uint32 build(Build_context &, Ptr<Request>, SectionReader &, SectionReader &);
   Uint32 validateAggregateFlags(Build_context &, Ptr<Request>);
+  void setLocalBatchSizes(Ptr<Request> requestPtr);
+  Uint32 scansOfJoin(Ptr<Request> requestPtr, Uint32 cteId);
   Uint32 initRowBuffers(Ptr<Request>);
 
   void setupAncestors(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
@@ -2387,6 +2427,8 @@ class Dbspj : public SimulatedBlock {
   /* The correlation ids a scan's rows may take in one batch, 0 for no
    * limit (MaxCorrelationId, MaxLeafCorrelationId). */
   Uint32 scanFrag_corrIdLimit(Ptr<TreeNode> treeNodePtr) const;
+  void scanFrag_printBatchStats(Ptr<Request> requestPtr,
+                                Ptr<TreeNode> treeNodePtr);
 
   Uint32 scanFrag_parallelism(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr, Uint32 batchRows);
@@ -2419,6 +2461,16 @@ class Dbspj : public SimulatedBlock {
 #endif
 
   Dbtc *c_tc;
+
+  /**
+   * RONDB-1124, set by DUMP (execDUMP_STATE_ORD):
+   * c_batchStatsPrint: print the batch statistics of each scan when its
+   *   request ends (DUMP 2651).
+   * c_localBatchSize: choose the batch of a scan whose rows stay in the
+   *   data node here, and not from what the NDB API sent (DUMP 2652).
+   */
+  bool c_batchStatsPrint;
+  bool c_localBatchSize;
 
   /* Initialisation on first use */
   Uint32 m_round_robin_instance;

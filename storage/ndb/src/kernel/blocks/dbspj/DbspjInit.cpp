@@ -47,6 +47,9 @@ Dbspj::Dbspj(Block_context &ctx, Uint32 instanceNumber)
       m_load_balancer_location(0) {
   BLOCK_CONSTRUCTOR(Dbspj);
 
+  c_batchStatsPrint = false;
+  c_localBatchSize = true;
+
   addRecSignal(GSN_SIGNAL_DROPPED_REP, &Dbspj::execSIGNAL_DROPPED_REP, true);
   addRecSignal(GSN_SET_DOMAIN_ID_REQ, &Dbspj::execSET_DOMAIN_ID_REQ);
   addRecSignal(GSN_DUMP_STATE_ORD, &Dbspj::execDUMP_STATE_ORD);

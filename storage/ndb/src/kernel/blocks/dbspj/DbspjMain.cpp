@@ -274,6 +274,15 @@ static constexpr Uint32 ZCORRUPT_KEY_UNABLE_TO_XFRM = 290;
 static constexpr Uint32 MaxCorrelationId = (1 << 12);
 
 /**
+ * RONDB-1124: the batch DBSPJ gives a scan whose rows stay in the data
+ * node (Dbspj::setLocalBatchSizes), rows and bytes. 990 rows is the batch
+ * of a well configured API (BatchSize), 131072 bytes is what the NDB API
+ * sends for a scan in a CTE body: 132 bytes a row at 990 rows.
+ */
+static constexpr Uint32 LocalBatchRows = 990;
+static constexpr Uint32 LocalBatchBytes = 131072;
+
+/**
  * The correlation ids of the rows a leaf scan sends to the API stay
  * below 0x8000.  A leaf's ids are not parent ids, so they are not held
  * to MaxCorrelationId, but the API keeps the top bit of a 16-bit tuple
@@ -1250,6 +1259,41 @@ void Dbspj::execDUMP_STATE_ORD(Signal *signal) {
        * own check passed; a leak in any instance crashes the node. */
       infoEvent("[JOIN_AGG_LEAK_CHECK_OK node=%u dump=%u cookie=%u]",
                 getOwnNodeId(), signal->theData[0], signal->theData[1]);
+    }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::SpjBatchStats) {
+    /**
+     * RONDB-1124: DUMP 2651 <0|1>: print the batch statistics of each
+     * table scan when its request ends (scanFrag_printBatchStats).
+     * Without a value nothing changes. Every instance has the setting;
+     * the first one says what it is.
+     */
+    jam();
+    if (signal->getLength() >= 2) {
+      c_batchStatsPrint = (signal->theData[1] != 0);
+    }
+    if (instance() == 1) {
+      g_eventLogger->info("SPJ batch statistics are %s",
+                          c_batchStatsPrint ? "printed" : "not printed");
+    }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::SpjLocalBatchSize) {
+    /**
+     * RONDB-1124: DUMP 2652 <0|1>: 1, the default, lets DBSPJ choose the
+     * batch of a scan whose rows stay in the data node
+     * (setLocalBatchSizes); 0 uses the batch the NDB API sent. Without a
+     * value nothing changes. For the requests built after the change.
+     */
+    jam();
+    if (signal->getLength() >= 2) {
+      c_localBatchSize = (signal->theData[1] != 0);
+    }
+    if (instance() == 1) {
+      g_eventLogger->info(
+          "SPJ batch of a scan whose rows stay in the data node: %s",
+          c_localBatchSize ? "chosen by DBSPJ" : "as sent by the NDB API");
     }
     return;
   }
@@ -2699,6 +2743,10 @@ Dbspj::build(Build_context& ctx,
     requestPtr.p->m_bits |= Request::RT_MULTI_SCAN;
   }
 
+  /* Before validateAggregateFlags(), whose cap for the scan ancestor of
+   * an outer-joined aggregation is applied to what this sets. */
+  setLocalBatchSizes(requestPtr);
+
   err = validateAggregateFlags(ctx, requestPtr);
   if (unlikely(err != 0)) {
     jam();
@@ -2728,6 +2776,103 @@ Dbspj::build(Build_context& ctx,
 error:
   jam();
   return err;
+}
+
+/**
+ * RONDB-1124: the tables a join scans: the table scans of the main query
+ * (cteId RNIL) or of the body of one CTE, a scan of a CTE counted as a
+ * table. A table read by key reads one row for each row of its parent
+ * and has no batch of its own, so it is not counted.
+ */
+Uint32 Dbspj::scansOfJoin(Ptr<Request> requestPtr, Uint32 cteId) {
+  Uint32 scans = 0;
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> nodePtr;
+  for (list.first(nodePtr); !nodePtr.isNull(); list.next(nodePtr)) {
+    if (nodePtr.p->m_cteId == cteId &&
+        (nodePtr.p->m_info == &g_ScanFragOpInfo ||
+         nodePtr.p->m_info == &g_CteScanOpInfo)) {
+      scans++;
+    }
+  }
+  return scans;
+}
+
+/**
+ * RONDB-1124: the batch of a scan whose rows stay in the data node.
+ *
+ * The NDB API sends each scan the batch it could take itself: its
+ * BatchSize rows (384 unless configured), and bytes for the columns it
+ * reads, which is none for a table of an aggregating join, so 12 bytes a
+ * row. No row of such a scan goes to the API: the rows of the last table
+ * are aggregated in DBLQH, and those of the tables above it come here to
+ * make the keys of the next table. The rows in a batch decide how many
+ * times each joined table is scanned, so the batch is chosen here:
+ *
+ * - Which scans: the table scans of the main query of a request with
+ *   aggregation that send no column to the API, and every table scan in
+ *   a CTE body.
+ * - Rows: LocalBatchRows, or what the API sent if that is more. Then at
+ *   most MaxCorrelationId divided by the tables the join scans
+ *   (scansOfJoin): the 4096 rows are a budget of the join, so a join of
+ *   five scanned tables has 819 rows a table. DBLQH's limit per fragment
+ *   request is applied where the requests are sent, as before.
+ * - Bytes: LocalBatchBytes, or what the API sent if that is more.
+ *
+ * A scan of a CTE (cte_scan_build) keeps its batch: DBLQH sends all rows
+ * of such a batch from one signal, which a larger batch must not do.
+ *
+ * Runs when the tree is built and no scan has started. The NDB API has
+ * no buffer for these rows, so nothing there depends on the batch.
+ * DUMP 2652 0 turns it off.
+ */
+void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
+  if (!c_localBatchSize) {
+    jam();
+    return;
+  }
+  const bool aggregation =
+      (requestPtr.p->m_bits & Request::RT_AGGREGATE) != 0;
+
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> treeNodePtr;
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_info != &g_ScanFragOpInfo) {
+      continue;
+    }
+    const Uint32 cteId = treeNodePtr.p->m_cteId;
+    if (cteId == RNIL) {
+      /* Main query: only when its rows are aggregated in the data node */
+      if (!aggregation ||
+          (treeNodePtr.p->m_bits & TreeNode::T_USER_PROJECTION) != 0) {
+        jam();
+        continue;
+      }
+    }
+    jam();
+    ScanFragReq *const req = reinterpret_cast<ScanFragReq *>(
+        treeNodePtr.p->m_scanFrag_data.m_scanFragReq);
+
+    const Uint32 scans = scansOfJoin(requestPtr, cteId);
+    ndbassert(scans > 0);
+    Uint32 rows = MAX(req->batch_size_rows, LocalBatchRows);
+    const Uint32 budget = MaxCorrelationId / ((scans > 0) ? scans : 1);
+    if (rows > budget) {
+      jam();
+      rows = budget;
+    }
+    if (rows == 0) {
+      rows = 1;
+    }
+    Uint32 bytes = MAX(req->batch_size_bytes, LocalBatchBytes);
+    if (bytes < rows) {
+      bytes = rows;  // DBLQH refuses more rows than bytes
+    }
+    req->batch_size_rows = rows;
+    req->batch_size_bytes = bytes;
+    treeNodePtr.p->m_batch_size = rows;
+  }
 }
 
 /**
@@ -15774,6 +15919,7 @@ void Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
                                    data.m_frags_complete) <= data.m_fragCount);
 
     data.m_batch_chunks = 1;
+    data.m_statStarts++;
     INC_CNT_ACTIVE(requestPtr.p, "scanFrag_send", treeNodePtr.p->m_node_no);
     requestPtr.p->m_outstanding++;
     requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -15993,6 +16139,8 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
       req->senderData = fragPtr.i;
       req->fragmentNoKeyLen = fragPtr.p->m_fragId;
       req->variableData[var_index] = data.m_corrIdStart;
+      fragPtr.p->m_bsRows = req->batch_size_rows;
+      fragPtr.p->m_bsBytes = req->batch_size_bytes;
 
       /**
        * Set up the key-/attrInfo to be sent with the SCAN_FRAGREQ.
@@ -16472,6 +16620,7 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
       data.m_frags_outstanding++;
       data.m_frags_not_started--;
       data.m_corrIdStart += bs_rows;
+      data.m_statFragReqs++;
       requestsSent++;
       list.next(fragPtr);
     }  // while (requestsSent < noOfFrags)
@@ -16808,6 +16957,19 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
   fragPtr.p->m_totalRows += rows;
   data.m_totalRows += rows;
   data.m_totalBytes += bytes;
+
+  /* The batch statistics (scanFrag_printBatchStats) */
+  data.m_statRows += rows;
+  data.m_statBytes += bytes;
+  if (!done) {
+    if (rows >= fragPtr.p->m_bsRows) {
+      data.m_statMoreRows++;
+    } else if (bytes >= fragPtr.p->m_bsBytes) {
+      data.m_statMoreBytes++;
+    } else {
+      data.m_statMoreOther++;
+    }
+  }
 
   if (treeNodePtr.p->m_bits & TreeNode::T_EXPECT_TRANSID_AI) {
     jam();
@@ -17253,6 +17415,7 @@ void Dbspj::scanFrag_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
     jam();
     ndbrequire(data.m_batch_chunks > 0);
     data.m_batch_chunks++;
+    data.m_statNextRounds++;
 
     requestPtr.p->m_outstanding++;
     requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -17302,6 +17465,9 @@ Uint32 Dbspj::scanFrag_send_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
         fragPtr.p->m_state = ScanFragHandle::SFH_SCANNING;
         data.m_corrIdStart += bs_rows;
         data.m_frags_outstanding++;
+        data.m_statNextReqs++;
+        fragPtr.p->m_bsRows = bs_rows;
+        fragPtr.p->m_bsBytes = bs_bytes;
 
         DEBUG("scanFrag_send_NEXTREQ to: "
               << hex << fragPtr.p->m_ref
@@ -17631,10 +17797,57 @@ void Dbspj::scanFrag_parent_batch_cleanup(Ptr<Request> requestPtr,
  * more (re-)execution of either this TreeNode nor other,
  * so no need to re-init for further execution.
  */
+/**
+ * RONDB-1124: one line in the node log on what the batches of a table
+ * scan did in its request, when DUMP 2651 1 asked for it. Called when
+ * the request ends (scanFrag_cleanup).
+ *
+ * "batch" is the batch of the scan, which each round divides over the
+ * fragments it scans at once. A round is one set of fragment requests
+ * and continuations after which the scan reports its batch. "more" are
+ * the answers of fragment scans that had more rows, by what stopped
+ * them: the rows of their part of the batch, its bytes, or neither.
+ */
+void Dbspj::scanFrag_printBatchStats(Ptr<Request> requestPtr,
+                                     Ptr<TreeNode> treeNodePtr) {
+  const ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+  if (data.m_statFragReqs == 0) {
+    return;  // Never started, or not built
+  }
+  const ScanFragReq *org =
+      reinterpret_cast<const ScanFragReq *>(data.m_scanFragReq);
+  const Uint32 rounds = data.m_statStarts + data.m_statNextRounds;
+  const Uint64 rowsPerRound = (rounds > 0) ? (data.m_statRows / rounds) : 0;
+  const char *kind = "joined table";
+  if (treeNodePtr.p->m_parentPtrI == RNIL) {
+    kind = "first table";
+  } else if (scanFrag_corrIdLimit(treeNodePtr) == 0) {
+    kind = "aggregated table";  // A leaf whose rows stay in the data node
+  }
+  g_eventLogger->info(
+      "SPJ batch stats (%u): request %u node %u (%s%s) table %u,"
+      " %u fragments, %u at once, batch %u rows %u bytes;"
+      " started %u, continued %u, rounds %u;"
+      " fragment requests %u, continuations %u;"
+      " rows %llu, bytes %llu, rows per round %llu;"
+      " more: %u on rows, %u on bytes, %u other",
+      instance(), requestPtr.i, treeNodePtr.p->m_node_no, kind,
+      (treeNodePtr.p->m_cteId != RNIL) ? ", in a CTE body" : "",
+      treeNodePtr.p->m_tableOrIndexId, data.m_fragCount,
+      data.m_fixedParallelism, org->batch_size_rows, org->batch_size_bytes,
+      data.m_statStarts, data.m_statNextRounds, rounds, data.m_statFragReqs,
+      data.m_statNextReqs, data.m_statRows, data.m_statBytes, rowsPerRound,
+      data.m_statMoreRows, data.m_statMoreBytes, data.m_statMoreOther);
+}
+
 void Dbspj::scanFrag_cleanup(Ptr<Request> requestPtr,
                              Ptr<TreeNode> treeNodePtr) {
   ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
   DEBUG("scanFrag_cleanup");
+
+  if (unlikely(c_batchStatsPrint)) {
+    scanFrag_printBatchStats(requestPtr, treeNodePtr);
+  }
 
   /**
    * Range keys has been collected wherever there are uncompleted
