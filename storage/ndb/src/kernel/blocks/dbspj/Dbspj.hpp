@@ -2260,8 +2260,13 @@ class Dbspj : public SimulatedBlock {
    * (cte_lookup_batch_intermediate_plan.md): run the rows of a batch
    * reply (its CONF's rows section) through handleReceivedRow; a
    * malformed section aborts the request. */
-  void cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+  bool cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
                              SectionHandle &handle, Uint32 senderRef);
+  /* RONDB-1124: the rows of a reply over several signals. */
+  bool cte_lookup_batch_runRows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                                Uint32 rowsPtrI, Uint32 rowsDone, Uint32 pos,
+                                Uint32 senderRef, bool first);
+  void cte_lookup_batch_rowsDone(Signal *, Ptr<Request>, Ptr<TreeNode>);
   static bool cte_lookup_row_well_formed(LinearSectionPtr row);
   void execCTE_LOOKUP_CONF(Signal *);
   void execCTE_LOOKUP_REF(Signal *);

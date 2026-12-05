@@ -405,6 +405,12 @@ class FsReadWriteReq;
 /* D-4: sliced erase of the groups whose kOpDropZeroCount COUNT is 0.
  * 60 is ZCONTINUE_JOIN_AGG_FLUSH_HELD, 61 ZCONTINUE_JOIN_AGG_SEND. */
 #define ZCONTINUE_CTE_DROP_ZERO_FINALIZE 62
+/* RONDB-1124: a CTE scan that sends rows goes on after a real-time break
+ * in a batch (continueCteScanEmit). */
+#define ZCONTINUE_CTE_SCAN_EMIT 63
+/* RONDB-1124: a batch of CTE lookups goes on after a real-time break
+ * (continueCteLookupBatch). */
+#define ZCONTINUE_CTE_LOOKUP_BATCH 64
 #ifdef ERROR_INSERT
 /* Test hooks 5150 / 5161: one timer per instance re-checks the held
  * replays. */
@@ -3634,6 +3640,32 @@ private:
    * aggregation, one CONF / REF per batch. */
   void execCTE_LOOKUP_BATCH_REQ(Signal* signal);
   void cteLookupBatchReqImpl(Signal* signal);
+  /**
+   * RONDB-1124: a CTE_LOOKUP_BATCH_REQ between two of its signals.  The
+   * batch takes real-time breaks (cteLookupBatchExec); at the first one
+   * the request and its sections are copied here, one allocation of
+   * QueryMemory that the queued CONTINUEB owns until the batch is
+   * answered.
+   */
+  struct CteLookupBatchBreak {
+    CteLookupBatchReq req;
+    Uint32 keysLen;   // Words of the key section in data
+    Uint32 attrLen;   // ... of the AttrInfo section, after the keys
+    Uint32 typeLen;   // ... of the NULL-row types, after the AttrInfo
+    Uint32 keysDone;  // Keys handled so far
+    Uint32 keyPos;    // Where the next key entry starts in the keys
+    Uint32 attrPos;   // ... its AttrInfo entry (PER_KEY_ATTRINFO)
+    Uint32 rowsPtrI;  // Rows of a ROWS_TO_SENDER reply so far, or RNIL
+    Uint32 numRows;   // ... how many
+    Uint32 data[1];   // The three sections side by side
+  };
+  void cteLookupBatchExec(Signal* signal, const CteLookupBatchReq &req,
+                          Uint32 *data, Uint32 keysLen, Uint32 attrLen,
+                          Uint32 typeLen, CteLookupBatchBreak *ctx);
+  void continueCteLookupBatch(Signal* signal, CteLookupBatchBreak *ctx);
+  void cteLookupBatchFail(Signal* signal, const CteLookupBatchReq &req,
+                          Uint32 errorCode, Uint32 rowsPtrI,
+                          CteLookupBatchBreak *ctx);
   /* ROWS_TO_SENDER batches (cte_lookup_batch_intermediate_plan.md): the
    * AttrInfo of a key reads rows for DBSPJ only (no FLUSH_AI, no
    * CORR_FACTOR64), and the row of a key, the TRANSID_AI data of a
@@ -3841,6 +3873,12 @@ private:
                           const Uint32 *finalR, Uint32 finalRLen,
                           bool haveFinalR, Uint32 scanIterI,
                           const Uint32 *cinBuf, Uint32 attrInfoLen);
+  /* RONDB-1124: the real-time break of cteScanEmitResults. */
+  void continueCteScanEmit(Signal* signal, Uint32 scanIterI);
+  /* The requester of a continued CTE scan or lookup batch has failed. */
+  bool cteRequesterDown(Uint32 senderRef);
+  bool cteScanKeepAttrInfo(Uint32 scanIterI, const Uint32 *cinBuf,
+                           Uint32 attrInfoLen);
   bool cteScanShouldEmitScalar(const CteScanReq &req,
                                 const JoinAggInterpreter *interp);
   void sendScalarRedistributeReq(Signal* signal,
@@ -3856,17 +3894,22 @@ private:
   void execJOIN_AGG_REDISTRIBUTE_REF(Signal* signal);
   void execJOIN_AGG_FINAL_REP(Signal* signal);
   /* Groups bound for one redistribution destination, sent many per
-   * JOIN_AGG_REDISTRIBUTE_REQ (RI_BATCH).  The slots live in
-   * c_redist_batch_arena, shared by every state of this instance, so a
-   * continueJoinAggRedistribute slice flushes them before it returns. */
+   * JOIN_AGG_REDISTRIBUTE_REQ (RI_BATCH).  The slots live in the state
+   * (m_redist_batch_page), so a request that a real-time break of
+   * continueJoinAggRedistribute leaves open goes on with the next
+   * signal; this array is rebuilt from the state for each signal. */
   struct RedistBatch {
-    Uint32 *m_buf;     // Slot in c_redist_batch_arena, nullptr: no slot
+    Uint32 *m_buf;     // Slot in m_redist_batch_page, nullptr: no slot
     Uint32 m_cap;      // Slot size in words
     Uint32 m_used;     // Words filled
     Uint32 m_groups;   // Groups filled
   };
-  void initRedistBatches(const JoinAggregationState* state,
-                         RedistBatch* batches);
+  /* RONDB-1124: the requests live in the state between two signals of
+   * its redistribution (JoinAggregationState::m_redist_batch_page). */
+  bool initRedistBatches(JoinAggregationState* state, RedistBatch* batches);
+  void saveRedistBatches(JoinAggregationState* state,
+                         const RedistBatch* batches);
+  void freeRedistBatchPage(JoinAggregationState* state);
   void appendRedistBatch(RedistBatch& batch, JoinAggInterpreter* interp,
                          const char* data, Uint32 keyLen, Uint32 valLen);
   void flushRedistBatch(Signal* signal, JoinAggregationState* state,
@@ -5763,8 +5806,18 @@ public:
    *
    *   - Non-agg (emit) path: pool i-value round-trips through DBSPJ
    *     (CONF.scanIterI -> REQ.scanIterI) so each concurrent scan has
-   *     its own state.  attrInfoLen stays 0 in this path because
-   *     every CTE_SCAN_REQ re-carries its own AttrInfo section.
+   *     its own state.  Every CTE_SCAN_REQ re-carries its own AttrInfo
+   *     section, so between batches the record needs none.
+   *
+   *     Within a batch the scan takes real-time breaks (RONDB-1124,
+   *     cteScanEmitResults): it sends itself a CONTINUEB and goes on from
+   *     there.  For the time of a break the record also holds the request
+   *     of the batch (emitReq), what the batch has sent so far, and the
+   *     AttrInfo in cinBuf as for an aggregation feed, and emitBreak
+   *     says that the queued CONTINUEB owns the record: DBSPJ has no
+   *     token of it yet for the first batch, and must not use the one it
+   *     has (cteScanReqImpl refuses it).  A scan that ends without a
+   *     break in its first batch never allocates a record.
    *
    *   - Agg-feed path: CONTINUEB (self-signal) can't carry sections,
    *     so the user's filter program has to survive on the server
@@ -5793,6 +5846,11 @@ public:
     Uint16  senderNodeId;    // Requesting DBSPJ node, for failure cleanup
     Uint16  coordinatorNodeId; // DBTC coordinator node; 0 for non-DBTC callers
     bool    aggFeed;         // Owned by a local continuation, not DBSPJ
+    bool    emitBreak;       // Emit path, in a real-time break: owned by
+                             // the queued continuation, not DBSPJ
+    Uint32  emitRows;        // emitBreak: rows of the batch sent so far
+    Uint32  emitRowsToSpj;   // emitBreak: ... of which to the requester
+    CteScanReq emitReq;      // emitBreak: the request of the batch
 
     const Uint32 *cinBuf() const {
       return cinBufOverflow != nullptr ? cinBufOverflow : cinBufInline;
@@ -6296,10 +6354,11 @@ private:
 #endif
   Uint32 cattrInfoBuffer[ZATTR_BUFFER_SIZE + 16];
   Uint32 cevictBuffer[ZATTR_BUFFER_SIZE + 16];
-  /* Redistribution batch slots (RedistBatch), split evenly between the
-   * remote destinations of the state being redistributed. */
+  /* The words of the open requests of one redistributing state
+   * (RedistBatch), split evenly between its remote destinations.  They
+   * are allocated with the state (m_redist_batch_page, RONDB-1124); they
+   * were an array of this block, shared by its states. */
   static constexpr Uint32 ZREDIST_BATCH_ARENA_WORDS = 16384;
-  Uint32 c_redist_batch_arena[ZREDIST_BATCH_ARENA_WORDS];
 };
 
 inline bool Dblqh::check_expand_shrink_ongoing(Uint32 tableId, Uint32 fragId) {

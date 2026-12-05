@@ -104,3 +104,6 @@ GROUP BY p.p_brand;|
 --source suite/ronsql/include/ronsql_compare.inc
 
 DELIMITER ;|
+
+# bs-10 to bs-12: scans of a CTE whose rows stay in the data nodes.
+--source suite/ronsql_cte/include/batch_size_cte_scan_cases.inc

@@ -3,10 +3,11 @@
 # Coverage for the batch of a scan whose rows stay in the data nodes
 # (RONDB-1124, Dbspj::setLocalBatchSizes).  In an aggregating statement
 # and in a CTE body no row goes to the NDB API, and DBSPJ chooses the
-# batch of each table scan: 990 rows, or what the API sent if that is
-# more, and at most 4096 divided by the tables the join scans; 131072
-# bytes.  DUMP 2652 0 goes back to the batch the NDB API sent (384 rows
-# with the default BatchSize, and 12 bytes a row for a joined table).
+# batch of each scan of a table or of a CTE: 990 rows, or what the API
+# sent if that is more, and at most 4096 divided by the tables the join
+# scans; 131072 bytes for a table.  DUMP 2652 0 goes back to the batch
+# the NDB API sent (384 rows with the default BatchSize, and 12 bytes a
+# row for a joined table; at most 256 rows for a scan of a CTE).
 #
 # The statements are in batch_size_cases.inc and run twice: with the
 # batch the NDB API sent, then with the batch DBSPJ chooses.  Each run of
@@ -25,9 +26,17 @@
 #   bs-6   CTE body of one table over a batch.
 #   bs-7   CTE body with a joined scan.
 #   bs-8   bs-2 with 16 fragment scans at once.
+#   bs-10  scan of a CTE (1500 groups), a table read by key below it.
+#   bs-11  CTE body that scans a CTE, a table read by key below it.
+#   bs-12  bs-11 with 16 fragment scans at once.
 #   bs-9   bs-4 with the batch statistics printed (DUMP 2651): the lines
 #          go to the node logs and are not compared, the case is that
-#          printing them leaves the statement alone.
+#          printing them leaves the statement alone.  It runs once, after
+#          the others.
+#
+# bs-10 to bs-12 are in batch_size_cte_scan_cases.inc, which
+# body_batch_size_break.inc runs again with a real-time break after
+# every group.
 #
 # What the batch is cannot be seen from the result of a statement.  The
 # batch statistics show it: the "batch" figures of each line.

@@ -227,8 +227,15 @@ struct CteLookupBatchReq {
   /* At most MaxKeys keys and MaxSectionWords words in all sections of
    * one request.  The request is sent as one signal (not fragmented,
    * also to V_QUERY): 7400 words is the single-signal limit
-   * (MAX_SIZE_SINGLE_SIGNAL), well under the 32 KB message limit. */
-  static constexpr Uint32 MaxKeys = 64;
+   * (MAX_SIZE_SINGLE_SIGNAL), well under the 32 KB message limit.
+   *
+   * MaxKeys is the rows of a batch of the parent (RONDB-1124; it was 64),
+   * so the keys a parent batch has for one owner go in one request when
+   * their words fit.  Neither end handles a request or its reply in one
+   * signal: DBLQH probes about 23 keys and goes on from a CONTINUEB
+   * (Dblqh::cteLookupBatchExec), and DBSPJ runs the rows of a reply 20 at
+   * a time (Dbspj::cte_lookup_batch_runRows). */
+  static constexpr Uint32 MaxKeys = 990;
   static constexpr Uint32 MaxSectionWords = 7000;
 
   /* The correlation of the CONF and REF of a batch.  Its halves differ,

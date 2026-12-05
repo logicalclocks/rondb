@@ -2740,6 +2740,10 @@ DblqhProxy::sendJoinAggSetupRef(Signal *signal,
         }
         state->m_redist_page_head = nullptr;
       }
+      if (state->m_redist_batch_page != nullptr) {
+        lc_ndbd_pool_free(state->m_redist_batch_page);
+        state->m_redist_batch_page = nullptr;
+      }
       releaseJoinAggState(aggStateKey);
     }
   }
@@ -2986,6 +2990,7 @@ DblqhProxy::execJOIN_AGG_SETUP_REQ(Signal *signal) {
   state->m_creation_time = 0;
   state->m_last_activity_time = 0;
   state->m_redist_page_head = nullptr;
+  state->m_redist_batch_page = nullptr;
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
   // ArrayPool::seize does not run the constructor, including on reuse.
   state->m_redist_test_hold = false;
@@ -4192,7 +4197,10 @@ DblqhProxy::execJOIN_AGG_NODE_FAIL_REP(Signal *signal) {
   }
 }
 
-static const Uint32 REDIST_PAGES_PER_FREE_BATCH = 256;
+/* RONDB-1124: the pages a signal frees, so that it executes for about 10
+ * microseconds at an estimated 150 ns a page (it was 256).  The same
+ * loop and figure as in DblqhMain.cpp (AGG_PAGE_FREE_NS). */
+static const Uint32 REDIST_PAGES_PER_FREE_BATCH = 66;
 
 void
 DblqhProxy::execCONTINUEB(Signal *signal) {
@@ -4366,6 +4374,14 @@ DblqhProxy::continueJoinAggTeardown(Signal *signal, Uint32 aggStateKey) {
     jam();
     lc_ndbd_pool_free(state->m_per_thread_interpreters);
     state->m_per_thread_interpreters = nullptr;
+  }
+
+  /* The open requests of a redistribution that did not end (RONDB-1124,
+   * JoinAggregationState::m_redist_batch_page): one allocation. */
+  if (state->m_redist_batch_page != nullptr) {
+    jam();
+    lc_ndbd_pool_free(state->m_redist_batch_page);
+    state->m_redist_batch_page = nullptr;
   }
 
   /* Phase 3: redist pages (existing batched-free path).  If pages

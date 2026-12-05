@@ -1532,6 +1532,22 @@ ndbd_support_parallel_scans(Uint32 x) {
 }
 
 /*
+ * Real-time break in a scan of a CTE that sends rows (RONDB-1124): DBLQH
+ * goes on from a CONTINUEB between the rows of a batch of a CTE_SCAN_REQ
+ * (Dblqh::cteScanEmitResults). An older DBLQH sends all rows of a batch
+ * from the signal that asked for them, so DBSPJ asks such a node for at
+ * most 256 rows a batch, the most it asked before, where it asks a node
+ * with the break for up to 990. First in 26.10.1.
+ */
+#define NDBD_SUPPORT_CTE_SCAN_RT_BREAK NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_cte_scan_rt_break(Uint32 x) {
+  return x >= NDBD_SUPPORT_CTE_SCAN_RT_BREAK;
+}
+
+/*
  * DBSPJ prunes a scan of a table with partition hash fanout to the
  * fanout fragments of its base key: SF_PRUNE_INTERVAL in QN_ScanFragNode
  * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).

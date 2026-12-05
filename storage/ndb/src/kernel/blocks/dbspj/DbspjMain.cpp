@@ -283,6 +283,24 @@ static constexpr Uint32 LocalBatchRows = 990;
 static constexpr Uint32 LocalBatchBytes = 131072;
 
 /**
+ * The most rows of a batch of a scan of a CTE whose rows go to the NDB
+ * API, and of any scan of a CTE on a node whose DBLQH sends all rows of a
+ * batch from one signal (ndbd_support_cte_scan_rt_break).
+ */
+static constexpr Uint32 CteScanBatchNoBreak = 256;
+
+/**
+ * RONDB-1124: the rows of the reply of a batch of CTE lookups that one
+ * signal runs (cte_lookup_batch_runRows); the rest goes on from a
+ * CONTINUEB.  A reply is up to CteLookupBatchReq::MaxKeys rows, and each
+ * row is run as the row of a TRANSID_AI is: it may send a key request or
+ * add a key to the batch of the next tree node.  At an estimated 500 ns a
+ * row, 20 rows are about the 10 microseconds a signal should execute.
+ * The figure is an estimate, not measured.
+ */
+static constexpr Uint32 CteBatchRowsPerSignal = 20;
+
+/**
  * The correlation ids of the rows a leaf scan sends to the API stay
  * below 0x8000.  A leaf's ids are not parent ids, so they are not held
  * to MaxCorrelationId, but the API keeps the top bit of a 16-bit tuple
@@ -1134,6 +1152,28 @@ void Dbspj::execCONTINUEB(Signal *signal) {
         abort(signal, requestPtr, err);
       }
       checkPrepareComplete(signal, requestPtr);
+      return;
+    }
+    case 4: {
+      /* RONDB-1124: the rows of the reply of a batch of CTE lookups, after
+       * a real-time break (cte_lookup_batch_runRows).  The reply holds an
+       * outstanding count of the request until its last row, so the tree
+       * node and the request are still there. */
+      jam();
+      Ptr<TreeNode> treeNodePtr;
+      Ptr<Request> requestPtr;
+      ndbrequire(getGuardedPtr(treeNodePtr, signal->theData[1]));
+      ndbrequire(
+          m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
+      const Uint32 rowsPtrI = signal->theData[2];
+      const Uint32 rowsDone = signal->theData[3];
+      const Uint32 pos = signal->theData[4];
+      const Uint32 senderRef = signal->theData[5];
+      if (cte_lookup_batch_runRows(signal, requestPtr, treeNodePtr, rowsPtrI,
+                                   rowsDone, pos, senderRef, false)) {
+        jam();
+        cte_lookup_batch_rowsDone(signal, requestPtr, treeNodePtr);
+      }
       return;
     }
   }
@@ -2809,18 +2849,24 @@ Uint32 Dbspj::scansOfJoin(Ptr<Request> requestPtr, Uint32 cteId) {
  * make the keys of the next table. The rows in a batch decide how many
  * times each joined table is scanned, so the batch is chosen here:
  *
- * - Which scans: the table scans of the main query of a request with
- *   aggregation that send no column to the API, and every table scan in
- *   a CTE body.
+ * - Which scans: the scans of tables and of CTEs in the main query of a
+ *   request with aggregation that send no column to the API, and every
+ *   scan of a table or of a CTE in a CTE body.
  * - Rows: LocalBatchRows, or what the API sent if that is more. Then at
  *   most MaxCorrelationId divided by the tables the join scans
  *   (scansOfJoin): the 4096 rows are a budget of the join, so a join of
  *   five scanned tables has 819 rows a table. DBLQH's limit per fragment
  *   request is applied where the requests are sent, as before.
- * - Bytes: LocalBatchBytes, or what the API sent if that is more.
+ * - Bytes: LocalBatchBytes, or what the API sent if that is more. A scan
+ *   of a CTE has no bytes in its batch.
  *
- * A scan of a CTE (cte_scan_build) keeps its batch: DBLQH sends all rows
- * of such a batch from one signal, which a larger batch must not do.
+ * A scan of a CTE behaves as a table: its rows are the groups of the CTE
+ * that DBLQH sends here as the parent rows of the next table
+ * (CTE_SCAN_REQ), where the API allowed at most CteScanBatchNoBreak a
+ * batch. DBLQH takes real-time breaks between the rows of a batch
+ * (Dblqh::cteScanEmitResults); a node whose DBLQH does not is asked for
+ * no more than before (cte_scan_sendReq). A scan of a CTE that feeds an
+ * aggregation in DBLQH sends no rows and has no use for the batch.
  *
  * Runs when the tree is built and no scan has started. The NDB API has
  * no buffer for these rows, so nothing there depends on the batch.
@@ -2838,7 +2884,8 @@ void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
   Ptr<TreeNode> treeNodePtr;
   for (list.first(treeNodePtr); !treeNodePtr.isNull();
        list.next(treeNodePtr)) {
-    if (treeNodePtr.p->m_info != &g_ScanFragOpInfo) {
+    const bool cteScan = (treeNodePtr.p->m_info == &g_CteScanOpInfo);
+    if (!cteScan && treeNodePtr.p->m_info != &g_ScanFragOpInfo) {
       continue;
     }
     const Uint32 cteId = treeNodePtr.p->m_cteId;
@@ -2851,13 +2898,30 @@ void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
       }
     }
     jam();
+    const Uint32 scans = scansOfJoin(requestPtr, cteId);
+    ndbassert(scans > 0);
+    const Uint32 budget = MaxCorrelationId / ((scans > 0) ? scans : 1);
+
+    if (cteScan) {
+      jam();
+      CteScanData &data = treeNodePtr.p->m_cteScan_data;
+      Uint32 cteRows = MAX(data.m_batchSize, LocalBatchRows);
+      if (cteRows > budget) {
+        jam();
+        cteRows = budget;
+      }
+      if (cteRows == 0) {
+        cteRows = 1;
+      }
+      data.m_batchSize = cteRows;
+      treeNodePtr.p->m_batch_size = cteRows;
+      continue;
+    }
+
     ScanFragReq *const req = reinterpret_cast<ScanFragReq *>(
         treeNodePtr.p->m_scanFrag_data.m_scanFragReq);
 
-    const Uint32 scans = scansOfJoin(requestPtr, cteId);
-    ndbassert(scans > 0);
     Uint32 rows = MAX(req->batch_size_rows, LocalBatchRows);
-    const Uint32 budget = MaxCorrelationId / ((scans > 0) ? scans : 1);
     if (rows > budget) {
       jam();
       rows = budget;
@@ -8189,7 +8253,9 @@ Uint32 Dbspj::cte_lookup_expand_attrinfo(Ptr<Request> requestPtr,
  * correlation; the owner builds the row a single probe sends in a
  * TRANSID_AI (or the NULL-extended row of an outer-chain miss) and sends
  * the rows of the batch in its CONF.  execCTE_LOOKUP_CONF runs each row
- * through handleReceivedRow, then counts the batch reply once.
+ * through handleReceivedRow, then counts the batch reply once; a reply of
+ * more rows than a signal has time for goes on from a CONTINUEB
+ * (cte_lookup_batch_runRows).
  *
  * Accounting: opening a buffer raises the request's, the node's and
  * m_nodeOutstanding[owner]'s outstanding count by one, and the reply of
@@ -8785,7 +8851,14 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
      * sections are released (the rows are drained without running them
      * when the request is aborting). */
     jam();
-    cte_lookup_batch_rows(signal, requestPtr, treeNodePtr, handle, senderRef);
+    if (!cte_lookup_batch_rows(signal, requestPtr, treeNodePtr, handle,
+                               senderRef)) {
+      /* RONDB-1124: a real-time break before the last row.  The rest of
+       * the rows, and then the count of the reply and what follows it
+       * here, come from a CONTINUEB (cte_lookup_batch_rowsDone). */
+      jam();
+      return;
+    }
   }
 
   cte_lookup_countReplies(requestPtr, treeNodePtr, refToNode(senderRef), 1);
@@ -8896,20 +8969,24 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
  * aggregation chain (cte_lookup_batch_intermediate_plan.md): section 0
  * is [numRows] and then [rowWords][row] per row (CteLookupConf).  Each
  * row is copied to m_buffer1 and run through handleReceivedRow, as
- * execTRANSID_AI runs the row of a single probe; the caller counts the
- * reply once, after the last row.  The section comes from another data
- * node: when its framing or a row is malformed the request is aborted
- * with InvalidRequest (rows already run are discarded with it).  While
- * the request is aborting the rows are drained without running them.
- * The handle's sections are released.
+ * execTRANSID_AI runs the row of a single probe; the reply is counted
+ * once, after the last row.  The section comes from another data node:
+ * when its framing or a row is malformed the request is aborted with
+ * InvalidRequest (rows already run are discarded with it).  While the
+ * request is aborting the rows are drained without running them.
+ *
+ * Returns true when the reply is done, its section released: the caller
+ * counts it.  Returns false when the rows took a real-time break
+ * (cte_lookup_batch_runRows): the handle is then empty, and the count
+ * comes with the last row.
  */
-void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
+bool Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
                                   Ptr<TreeNode> treeNodePtr,
                                   SectionHandle &handle, Uint32 senderRef) {
   if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
     jam();
     releaseSections(handle);
-    return;
+    return true;
   }
   SegmentedSectionPtr rowsPtr;
   if (unlikely(handle.m_cnt != 1 ||
@@ -8917,71 +8994,151 @@ void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
     jam();
     releaseSections(handle);
     abort(signal, requestPtr, DbspjErr::InvalidRequest);
-    return;
+    return true;
   }
+  /* The section is the rows' from here on. */
+  handle.clear();
+  return cte_lookup_batch_runRows(signal, requestPtr, treeNodePtr, rowsPtr.i,
+                                  0, 0, senderRef, true);
+}
 
-  /* The framing: numRows rows of at least a correlation each, no wider
-   * than m_buffer1, that fill the section. */
-  Uint32 numRows = 0;
-  {
-    SectionReader reader(rowsPtr, getSectionSegmentPool());
-    bool ok = reader.getWord(&numRows) &&
-              numRows <= CteLookupBatchReq::MaxKeys;
-    Uint32 pos = 1;
-    for (Uint32 r = 0; ok && r < numRows; r++) {
-      Uint32 rowWords = 0;
-      if (!reader.getWord(&rowWords) || rowWords < 2 ||
-          rowWords > NDB_ARRAY_SIZE(m_buffer1) ||
-          rowWords > rowsPtr.sz - pos - 1) {
-        ok = false;
-        break;
-      }
-      /* SectionReader::step() returns false when it lands exactly on
-       * the end of the section, as the last row does: step only past a
-       * row that is followed by more words. */
-      if (rowWords < rowsPtr.sz - pos - 1) {
-        ok = reader.step(rowWords);
-      }
-      pos += 1 + rowWords;
-    }
-    if (unlikely(!ok || pos != rowsPtr.sz)) {
-      jam();
-      DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u malformed rows section "
-               "(words=%u rows=%u)",
-               instance(), treeNodePtr.p->m_node_no, rowsPtr.sz, numRows));
-      releaseSections(handle);
-      abort(signal, requestPtr, DbspjErr::InvalidRequest);
-      return;
-    }
+/**
+ * Run the rows of a batch reply from row 'rowsDone', which starts at
+ * word 'pos' of the section 'rowsPtrI' (0, 0: from the first row).
+ *
+ * RONDB-1124: a reply is up to CteLookupBatchReq::MaxKeys rows and all
+ * were run by the signal that brought them.  Now a signal runs
+ * CteBatchRowsPerSignal rows and the rest goes on from a CONTINUEB (test
+ * hook 17544: one row a signal).  The framing of each row is checked as
+ * the row is reached, where it was checked for the whole section first:
+ * a malformed section still aborts the request, now after its rows
+ * before the fault have run, which the abort discards.
+ *
+ * The count of the reply is retired with the last row.  Until then the
+ * owner node could fail, and cte_lookup_execNODE_FAILREP retires every
+ * count the tree node holds for a failed node, as no reply will come:
+ * this reply has come, so at the first break ('first') its count moves
+ * to the own node, where cte_lookup_batch_rowsDone retires it.
+ *
+ * Returns true when the reply is done and its section released, false
+ * when a CONTINUEB has it.
+ */
+bool Dbspj::cte_lookup_batch_runRows(Signal *signal, Ptr<Request> requestPtr,
+                                     Ptr<TreeNode> treeNodePtr,
+                                     Uint32 rowsPtrI, Uint32 rowsDone,
+                                     Uint32 pos, Uint32 senderRef,
+                                     bool first) {
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
+    jam();
+    releaseSection(rowsPtrI);
+    return true;
   }
-  DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u rows=%u words=%u",
-           instance(), treeNodePtr.p->m_node_no, numRows, rowsPtr.sz));
-
+  SegmentedSectionPtr rowsPtr;
+  getSection(rowsPtr, rowsPtrI);
   SectionReader reader(rowsPtr, getSectionSegmentPool());
-  /* numRows, checked above.  getWord, not step(1): step() fails when it
-   * reaches the end, which a reply with no rows ([0]) does. */
-  Uint32 numRowsAgain = 0;
-  ndbrequire(reader.getWord(&numRowsAgain));
-  for (Uint32 r = 0; r < numRows; r++) {
+  /* [numRows].  getWord, not step(1): step() fails when it reaches the
+   * end, which a reply with no rows ([0]) does. */
+  Uint32 numRows = 0;
+  bool ok = reader.getWord(&numRows) &&
+            numRows <= CteLookupBatchReq::MaxKeys && rowsDone <= numRows;
+  if (ok && pos == 0) {
+    pos = 1;
+  } else if (ok && pos > 1) {
+    /* Where the break left the rows: a row follows, so the step does not
+     * land on the end of the section (where step() fails). */
+    ok = (pos < rowsPtr.sz) && reader.step(pos - 1);
+  }
+  DEB_CTE(("(%u) cte_lookup_batch_runRows: node=%u rows=%u from=%u words=%u",
+           instance(), treeNodePtr.p->m_node_no, numRows, rowsDone,
+           rowsPtr.sz));
+
+  const Uint32 maxRows =
+      ERROR_INSERTED(17544) ? Uint32(1) : CteBatchRowsPerSignal;
+  Uint32 ran = 0;
+  while (ok && rowsDone < numRows) {
     if (unlikely((requestPtr.p->m_state & Request::RS_ABORTING) != 0)) {
       jam();  // A row before aborted the request: drain the rest
       break;
     }
+    if (ran >= maxRows) {
+      /* Real-time break */
+      jam();
+      if (first) {
+        jam();
+        CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+        const Uint32 ownerNode = refToNode(senderRef);
+        ndbrequire(ownerNode < MAX_NDB_NODES &&
+                   data.m_nodeOutstanding[ownerNode] > 0);
+        data.m_nodeOutstanding[ownerNode]--;
+        data.m_nodeOutstanding[getOwnNodeId()]++;
+      }
+      signal->theData[0] = 4;
+      signal->theData[1] = treeNodePtr.i;
+      signal->theData[2] = rowsPtrI;
+      signal->theData[3] = rowsDone;
+      signal->theData[4] = pos;
+      signal->theData[5] = senderRef;
+      sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
+      return false;
+    }
+    /* The row at 'pos': [rowWords][row], of at least a correlation, no
+     * wider than m_buffer1, inside the section. */
     Uint32 rowWords = 0;
-    ndbrequire(reader.getWord(&rowWords));
-    ndbrequire(reader.getWords(m_buffer1, rowWords));
+    if (unlikely(pos >= rowsPtr.sz || !reader.getWord(&rowWords) ||
+                 rowWords < 2 || rowWords > NDB_ARRAY_SIZE(m_buffer1) ||
+                 rowWords > rowsPtr.sz - pos - 1 ||
+                 !reader.getWords(m_buffer1, rowWords))) {
+      jam();
+      ok = false;
+      break;
+    }
+    pos += 1 + rowWords;
     LinearSectionPtr linearPtr;
     linearPtr.p = m_buffer1;
     linearPtr.sz = rowWords;
     if (unlikely(!cte_lookup_row_well_formed(linearPtr))) {
       jam();
-      abort(signal, requestPtr, DbspjErr::InvalidRequest);
+      ok = false;
       break;
     }
     jamDebug();
     handleReceivedRow(signal, requestPtr, treeNodePtr, linearPtr, senderRef);
+    rowsDone++;
+    ran++;
   }
-  releaseSections(handle);
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
+      unlikely(!ok || pos != rowsPtr.sz)) {
+    /* numRows rows that fill the section, or the reply is malformed. */
+    jam();
+    DEB_CTE(("(%u) cte_lookup_batch_runRows: node=%u malformed rows section "
+             "(words=%u rows=%u)",
+             instance(), treeNodePtr.p->m_node_no, rowsPtr.sz, numRows));
+    abort(signal, requestPtr, DbspjErr::InvalidRequest);
+  }
+  releaseSection(rowsPtrI);
+  return true;
+}
+
+/**
+ * RONDB-1124: the last row of a batch reply was run from a CONTINUEB
+ * (cte_lookup_batch_runRows).  Count the reply, whose count is with the
+ * own node, and do what execCTE_LOOKUP_CONF does after the count of a
+ * batch reply.
+ */
+void Dbspj::cte_lookup_batch_rowsDone(Signal *signal, Ptr<Request> requestPtr,
+                                      Ptr<TreeNode> treeNodePtr) {
+  cte_lookup_countReplies(requestPtr, treeNodePtr, getOwnNodeId(), 1);
+  if (requestPtr.p->m_state & Request::RS_ABORTING) {
+    jam();
+    checkBatchComplete(signal, requestPtr);
+    return;
+  }
+  if (treeNodePtr.p->m_cteLookup_data.m_outstanding == 0) {
+    jam();
+    handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
+  }
+  maybeResumeCongestedNodes(signal, requestPtr, treeNodePtr);
+  checkBatchComplete(signal, requestPtr);
 }
 
 /* A row of a batch reply comes from another data node, where a
@@ -9434,18 +9591,24 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
      * Capped at 256 groups/batch as a safety ceiling (same as the
      * old hard-coded value).  QN_CteScanParameters has no
      * batch_size_rows field, so we read it from ctx.m_start_signal
-     * — same pattern as the QN_SCAN_FRAG_v1 conversion above. */
+     * — same pattern as the QN_SCAN_FRAG_v1 conversion above.
+     *
+     * This is the batch of a scan whose rows go to the API.  When they
+     * stay in the data node, setLocalBatchSizes sets it once the tree is
+     * built (RONDB-1124). */
     {
       /* The start signal is gone once the main root is built; a CTE
        * scan after it gets the ceiling (P-15). */
       Signal *startSignal = ctx.m_start_signal;
-      Uint32 batch = 256;
+      Uint32 batch = CteScanBatchNoBreak;
       if (likely(startSignal != nullptr)) {
         const ScanFragReq *fragReq =
             reinterpret_cast<const ScanFragReq *>(startSignal->getDataPtr());
         batch = fragReq->batch_size_rows;
       }
-      if (batch == 0 || batch > 256) batch = 256;
+      if (batch == 0 || batch > CteScanBatchNoBreak) {
+        batch = CteScanBatchNoBreak;
+      }
       data.m_batchSize = batch;
     }
     /**
@@ -9619,7 +9782,16 @@ void Dbspj::cte_scan_sendReq(Signal *signal, Ptr<Request> requestPtr,
   req->aggStateKey = aggStateKey;
   req->transId1 = requestPtr.p->m_transId[0];
   req->transId2 = requestPtr.p->m_transId[1];
-  req->batchSize = data.m_batchSize;
+  /* A DBLQH without the real-time break of a CTE scan sends all rows of
+   * a batch from one signal: it gets no more than before (RONDB-1124).
+   * The rows it returns are checked against m_batchSize, which is more. */
+  Uint32 batchSize = data.m_batchSize;
+  if (batchSize > CteScanBatchNoBreak &&
+      !ndbd_support_cte_scan_rt_break(getNodeInfo(sourceNodeId).m_version)) {
+    jam();
+    batchSize = CteScanBatchNoBreak;
+  }
+  req->batchSize = batchSize;
   /* Per-fragment FLUSH_AI target: each DBSPJ request's
    * m_rootResultData is the per-fragment receiverId from its
    * SCAN_FRAGREQ.  DBLQH uses these for CORR_FACTOR64's

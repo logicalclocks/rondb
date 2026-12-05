@@ -1282,6 +1282,43 @@ void Dblqh::execCONTINUEB(Signal *signal) {
     continueAggInterpTeardown(signal, interp);
     return;
   }
+  case ZCONTINUE_CTE_LOOKUP_BATCH:
+  {
+    jam();
+    /* RONDB-1124: a batch of CTE lookups, after a real-time break.  The
+     * pointer is in words 1 (high) and 2.  Same access bracket as
+     * execCTE_LOOKUP_BATCH_REQ. */
+    const Uint64 ptrValue = (Uint64(signal->theData[1]) << 32) |
+                            Uint64(signal->theData[2]);
+    CteLookupBatchBreak *ctx = reinterpret_cast<CteLookupBatchBreak *>(
+        static_cast<uintptr_t>(ptrValue));
+    if (m_is_query_block) {
+      jamDebug();
+      setup_query_thread_for_cte_access();
+    }
+    continueCteLookupBatch(signal, ctx);
+    if (m_is_query_block) {
+      jamDebug();
+      reset_query_thread_access();
+    }
+    return;
+  }
+  case ZCONTINUE_CTE_SCAN_EMIT:
+  {
+    jam();
+    /* RONDB-1124: a CTE scan that sends rows, after a real-time break.
+     * Same access bracket as execCTE_SCAN_REQ. */
+    if (m_is_query_block) {
+      jamDebug();
+      setup_query_thread_for_cte_access();
+    }
+    continueCteScanEmit(signal, signal->theData[1]);
+    if (m_is_query_block) {
+      jamDebug();
+      reset_query_thread_access();
+    }
+    return;
+  }
   case ZCONTINUE_CTE_SCAN_AGG_FEED:
   {
     jam();
@@ -18000,9 +18037,12 @@ void Dblqh::handleCteScanNodeFailure(Signal *signal, Uint32 nodeId,
     const Uint32 found =
         c_cteScanIterStatePool.getUncheckedPtrs(&startPtrI, &ptr, 1);
     if (found == 0 || !Magic::check_ptr(ptr.p)) continue;
+    /* An aggregation feed, and a scan that sends rows while it is in a
+     * real-time break (emitBreak), have a continuation queued. */
+    const bool queued = ptr.p->aggFeed || ptr.p->emitBreak;
     if (ptr.p->senderNodeId != nodeId &&
-        !(ptr.p->aggFeed && ptr.p->coordinatorNodeId == nodeId)) continue;
-    if (ptr.p->aggFeed) {
+        !(queued && ptr.p->coordinatorNodeId == nodeId)) continue;
+    if (queued) {
       // The queued local continuation still owns this record. Let it
       // observe the failed requester/coordinator and release the record.
       startPtrI = ptr.i;
@@ -20845,6 +20885,32 @@ static inline Uint32 joinAggCoordinatorNodeId(Uint32 coordinatorRef) {
  * reference travels in signal data), so it counts as down instead of
  * failing ptrCheckGuard. Node 0 is ZNODE_DOWN in every host record, so
  * getNodeInfo sees only node ids 1 .. MAX_NDB_NODES - 1. */
+/**
+ * RONDB-1124: the requester of a CTE scan or of a batch of CTE lookups
+ * has failed, as seen by a continuation of its request after a real-time
+ * break (continueCteScanEmit, continueCteLookupBatch): nobody is left to
+ * answer.
+ *
+ * Only a data node can be seen to have failed here: the requester is the
+ * DBSPJ of a data node, and this instance's host record says ZNODE_DOWN
+ * from its NODE_FAILREP on.  A requester that is not a data node is a
+ * block test, connected as an API node.  The host records hold data
+ * nodes only: they say ZNODE_DOWN for every other node id below
+ * MAX_NDB_NODES, and an API node id can be above them all.  Such a
+ * requester is taken as alive, as joinAggCoordinatorDown takes a
+ * coordinator that is not DBTC; a reply to a node that is gone is
+ * dropped by the transporter.
+ */
+bool Dblqh::cteRequesterDown(Uint32 senderRef) {
+  const Uint32 nodeId = refToNode(senderRef);
+  if (nodeId >= chostFileSize ||
+      getNodeInfo(nodeId).m_type != NodeInfo::DB) {
+    jam();
+    return false;
+  }
+  return get_node_status(nodeId) == ZNODE_DOWN;
+}
+
 bool Dblqh::joinAggCoordinatorDown(Uint32 coordinatorRef) {
   if (refToMain(coordinatorRef) != DBTC) return false;
   const Uint32 nodeId = refToNode(coordinatorRef);
@@ -21311,6 +21377,82 @@ retry:
              signal, JoinAggNullRowConf::SignalLength, JBB);
 }
 
+/**
+ * RONDB-1124: the real-time breaks of the loops over the groups of an
+ * aggregation.
+ *
+ * A signal should execute for no more than about 10 microseconds
+ * (AGG_LOOP_BREAK_NS).  The loops below handled a fixed number of groups
+ * between two real-time breaks, 256 for most of them and 1024 for the
+ * finalize passes, whatever the work on a group.  Each now estimates the
+ * time it has executed and goes on from its CONTINUEB when the estimate
+ * reaches the limit (AggLoopCost), or handles the number of groups that
+ * the estimate gives.  The estimate is a time for each group, by what the
+ * loop does with it, plus AGG_LOOP_WORD_NS for each word of the group
+ * that is copied:
+ *
+ *   AGG_ROW_SEND_NS      made into a row and sent in a signal of its own:
+ *                        a scan of a CTE (cteScanEmitResults), the result
+ *                        of a main aggregation (continueJoinAggSend)
+ *   AGG_ROW_REJECT_NS    rejected by the filter of a scan of a CTE
+ *   AGG_FEED_NS          fed to another aggregation by a scan of a CTE
+ *                        (cteScanAggFeed) or by a batch of CTE lookups,
+ *                        or made into a row of the batch's reply
+ *                        (cteLookupBatchExec)
+ *   AGG_PROBE_NS         not a group: a key of a batch of CTE lookups
+ *                        looked up, hit or miss (the same)
+ *   AGG_MERGE_NS         merged from another thread's table
+ *                        (continueJoinAggMerge)
+ *   AGG_REDIST_PACK_NS   packed for its owner node
+ *                        (continueJoinAggRedistribute)
+ *   AGG_REDIST_SKIP_NS   hashed and found to stay on this node (the same)
+ *   AGG_REDIST_MERGE_NS  of another node, merged here
+ *                        (execJOIN_AGG_REDISTRIBUTE_REQ, processRedistQueue)
+ *   AGG_FINALIZE_NS      visited by a finalize pass: AVG, LIMIT, the
+ *                        groups with COUNT 0 (ZCTE_AVG_FINALIZE_BATCH)
+ *   AGG_PAGE_FREE_NS     not a group: a page of the redistribution queue
+ *                        freed (REDIST_PAGES_PER_FREE_BATCH, also in
+ *                        DblqhProxy.cpp)
+ *
+ * AGG_ROW_SEND_NS is the maintainer's figure for a row of a CTE scan and
+ * AGG_LOOP_WORD_NS the one of a table scan (send_next_NEXT_SCANREQ).  The
+ * others are estimates set in proportion to it and are not measured.
+ *
+ * The debug-build limits of 2 groups in the merge and the result send
+ * stay: they make every statement of a debug build take the
+ * continuations.
+ */
+/* An enum, so that a figure only a release build uses (a debug build
+ * merges and sends 2 groups a signal) is not an unused variable there. */
+enum : Uint32 {
+  AGG_LOOP_BREAK_NS = 10000,
+  AGG_LOOP_WORD_NS = 8,
+  AGG_ROW_SEND_NS = 350,
+  AGG_ROW_REJECT_NS = 120,
+  AGG_FEED_NS = 250,
+  AGG_PROBE_NS = 150,
+  AGG_MERGE_NS = 150,
+  AGG_REDIST_PACK_NS = 150,
+  AGG_REDIST_SKIP_NS = 80,
+  AGG_REDIST_MERGE_NS = 200,
+  AGG_FINALIZE_NS = 100,
+  AGG_PAGE_FREE_NS = 150
+};
+
+/* The estimated time a loop over groups has executed in this signal. */
+class AggLoopCost {
+ public:
+  AggLoopCost() : m_ns(0) {}
+  void add(Uint32 groupNs, Uint32 words = 0) {
+    m_ns += groupNs + AGG_LOOP_WORD_NS * words;
+  }
+  bool reached() const { return m_ns >= AGG_LOOP_BREAK_NS; }
+  bool any() const { return m_ns > 0; }
+
+ private:
+  Uint32 m_ns;
+};
+
 void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
                                  Uint32 merge_idx,
                                  Uint32 senderRef, Uint32 senderData,
@@ -21359,18 +21501,22 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
 
   /*
    * MUTEX_FREE merge phase: merge per-thread interpreters into [0].
-   * For small group counts, merge entire interpreter at once.
-   * For large group counts, merge in batches and yield via CONTINUEB.
+   * A signal merges MERGE_GROUPS_PER_BATCH groups, from one thread's
+   * table or from several (RONDB-1124: it merged up to that many from
+   * each thread's table, one table after the other without a break),
+   * then yields via CONTINUEB.
    */
 #ifdef VM_TRACE
   static const Uint32 MERGE_GROUPS_PER_BATCH = 2;
 #else
-  static const Uint32 MERGE_GROUPS_PER_BATCH = 256;
+  static const Uint32 MERGE_GROUPS_PER_BATCH =
+      AGG_LOOP_BREAK_NS / AGG_MERGE_NS;
 #endif
 
   if (state->m_strategy == JoinAggregationState::MUTEX_FREE) {
     JoinAggInterpreter **interps = state->m_per_thread_interpreters;
     const Uint32 num_threads = state->m_num_threads;
+    Uint32 mergedNow = 0;  // Groups merged by this signal
 
     while (merge_idx < num_threads) {
       jam();
@@ -21378,8 +21524,24 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
       if (interps[merge_idx] != nullptr) {
         const auto *other_map = interps[merge_idx]->gb_map();
         Uint32 other_size = (other_map != nullptr) ? other_map->size() : 0;
-        Uint32 batch = (other_size > MERGE_GROUPS_PER_BATCH) ?
-                       MERGE_GROUPS_PER_BATCH : 0;
+        if (mergedNow >= MERGE_GROUPS_PER_BATCH && other_size > 0) {
+          /* This signal has merged its groups: the next table later. */
+          jam();
+          signal->theData[0] = ZCONTINUE_JOIN_AGG_MERGE;
+          signal->theData[1] = aggStateKey;
+          signal->theData[2] = merge_idx;
+          signal->theData[3] = senderRef;
+          signal->theData[4] = senderData;
+          signal->theData[5] = requestId;
+          sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
+          return;
+        }
+        /* At least 1: 0 asks mergeFrom for every group.  A table without
+         * groups (none, or an aggregation without GROUP BY) is merged
+         * whatever the count. */
+        const Uint32 batch = (mergedNow < MERGE_GROUPS_PER_BATCH)
+                                 ? (MERGE_GROUPS_PER_BATCH - mergedNow)
+                                 : 1;
         Uint32 remaining = 0;
         const Int32 ret = interps[0]->mergeFrom(
             interps[merge_idx], batch, remaining,
@@ -21391,6 +21553,7 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
                               senderRef, senderData, requestId, __LINE__);
           return;
         }
+        mergedNow += (other_size > remaining) ? (other_size - remaining) : 0;
         if (remaining > 0) {
           jam();
           signal->theData[0] = ZCONTINUE_JOIN_AGG_MERGE;
@@ -21655,10 +21818,13 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
     return;
   }
 
+  /* The groups a CONTINUEB slice sends: until the estimated time of the
+   * signal is used (sliceCost, RONDB-1124; it was 256 groups), and in a
+   * debug build 2. */
 #ifdef VM_TRACE
   static const Uint32 GROUPS_PER_BATCH = 2;
 #else
-  static const Uint32 GROUPS_PER_BATCH = 256;
+  static const Uint32 GROUPS_PER_BATCH = AGG_LOOP_BREAK_NS / AGG_ROW_SEND_NS;
 #endif
   static const Uint32 MAX_BATCH_SIGNAL_BYTES = 64 * 1024;
   /* The byte limit of a batch: the most a scan batch carries. Without it
@@ -21694,6 +21860,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
   JoinGBHashTable *gb_map = interp->gb_map_mutable();
   Uint32 batch_count = 0;
   Uint32 batch_signal_bytes = 0;
+  AggLoopCost sliceCost;
 
   if (gb_map != nullptr) {
     for (auto iter = gb_map->begin(); iter.valid();) {
@@ -21798,6 +21965,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
       batch_count++;
       batch_signal_bytes +=
           (3 + TransIdAI::HeaderLength + 1 + pos) * sizeof(Uint32);
+      sliceCost.add(AGG_ROW_SEND_NS, pos);
 
       /* The group leaves the table here, and teardown walks only the
        * table: free its string MIN/MAX buffers now (their payload went
@@ -21838,7 +22006,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
         return;
       }
 
-      if (batch_count >= GROUPS_PER_BATCH ||
+      if (batch_count >= GROUPS_PER_BATCH || sliceCost.reached() ||
           batch_signal_bytes >= MAX_BATCH_SIGNAL_BYTES) {
         jam();
         signal->theData[0] = ZCONTINUE_JOIN_AGG_SEND;
@@ -23833,6 +24001,124 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
     }
   }
 
+  cteLookupBatchExec(signal, req, keys, keysLen, attrLen, typeLen, nullptr);
+}
+
+/* A batch of CTE lookups ends without its CONF: release what it holds
+ * and answer with the REF.  'req' must not be the one in 'ctx'. */
+void Dblqh::cteLookupBatchFail(Signal *signal, const CteLookupBatchReq &req,
+                               Uint32 errorCode, Uint32 rowsPtrI,
+                               CteLookupBatchBreak *ctx) {
+  if (rowsPtrI != RNIL) {
+    jam();
+    releaseSection(rowsPtrI);
+  }
+  if (ctx != nullptr) {
+    jam();
+    lc_ndbd_pool_free(ctx);
+  }
+  sendCteLookupRef(signal, req.senderRef, req.senderData, errorCode,
+                   CteLookupBatchReq::BatchCorrelation);
+}
+
+/**
+ * RONDB-1124: a batch of CTE lookups goes on after a real-time break
+ * (ZCONTINUE_CTE_LOOKUP_BATCH from cteLookupBatchExec).  'ctx' has the
+ * request, its sections and how far the batch has come; it is owned by
+ * the queued CONTINUEB, and every exit frees it or queues the next one.
+ * NODE_FAILREP does not remove a queued CONTINUEB, so a failed requester
+ * is seen here (nobody to answer) and a failed coordinator in
+ * cteLookupBatchExec, before any state is touched.
+ */
+void Dblqh::continueCteLookupBatch(Signal *signal, CteLookupBatchBreak *ctx) {
+  /* On the stack: ctx is freed before the reply is sent. */
+  const CteLookupBatchReq req = ctx->req;
+  if (unlikely(cteRequesterDown(req.senderRef))) {
+    jam();
+    if (ctx->rowsPtrI != RNIL) {
+      jam();
+      releaseSection(ctx->rowsPtrI);
+    }
+    lc_ndbd_pool_free(ctx);
+    return;
+  }
+  cteLookupBatchExec(signal, req, ctx->data, ctx->keysLen, ctx->attrLen,
+                     ctx->typeLen, ctx);
+}
+
+/**
+ * The keys of a CTE_LOOKUP_BATCH_REQ, from the first one
+ * (cteLookupBatchReqImpl, which has checked the request and its sections:
+ * 'data' is its buffer, 'ctx' nullptr) or from where a real-time break
+ * left the batch (continueCteLookupBatch: 'data' is ctx->data).
+ *
+ * RONDB-1124: a batch is up to CteLookupBatchReq::MaxKeys keys, and it
+ * probed and fed them all from the signal that brought them.  Now it
+ * estimates the time it has executed (AggLoopCost: AGG_PROBE_NS for a
+ * key, AGG_FEED_NS when the key feeds the aggregation or gives a row,
+ * AGG_LOOP_WORD_NS for each word of the key) and goes on from a CONTINUEB
+ * when the estimate reaches 10 microseconds, about 23 keys.  The first
+ * break copies the request and its sections into a buffer of QueryMemory
+ * (CteLookupBatchBreak), where the later signals read them.  The rows of
+ * a ROWS_TO_SENDER reply collect in their section across the breaks.
+ *
+ * 'data' is the key section, the AttrInfo section and the NULL-row types
+ * side by side: keysLen, attrLen and typeLen words.
+ */
+void Dblqh::cteLookupBatchExec(Signal *signal, const CteLookupBatchReq &req,
+                               Uint32 *data, Uint32 keysLen, Uint32 attrLen,
+                               Uint32 typeLen, CteLookupBatchBreak *ctx) {
+  const Uint32 flags = req.flags;
+  const bool leftJoin = (flags & CteLookupBatchReq::LEFT_JOIN_FLAG) != 0;
+  const bool sharedAttrInfo =
+      (flags & CteLookupBatchReq::SHARED_ATTRINFO_FLAG) != 0;
+  const bool perKeyAttrInfo =
+      (flags & CteLookupBatchReq::PER_KEY_ATTRINFO_FLAG) != 0;
+  const bool rowsToSender =
+      (flags & CteLookupBatchReq::ROWS_TO_SENDER_FLAG) != 0;
+  const bool outerChain =
+      (flags & CteLookupBatchReq::OUTER_CHAIN_FLAG) != 0;
+  const Uint32 corrWords = CteLookupBatchReq::keyEntryCorrWords(flags);
+  const Uint32 nullCols = leftJoin ? req.numResultCols : 0;
+  Uint32 *const keys = data;
+  Uint32 *const attrInfo = keys + keysLen;
+  Uint32 *const nullTypes = attrInfo + attrLen;
+
+  /* How far the batch has come */
+  Uint32 k = 0;
+  Uint32 kp = 0;
+  Uint32 ap = 0;
+  Uint32 rowsPtrI = RNIL;
+  Uint32 numRows = 0;
+  if (ctx != nullptr) {
+    jam();
+    k = ctx->keysDone;
+    kp = ctx->keyPos;
+    ap = ctx->attrPos;
+    rowsPtrI = ctx->rowsPtrI;
+    numRows = ctx->numRows;
+  }
+
+  /* What cteLookupBatchReqImpl checked for the request: again for each
+   * signal, as the states may have changed since. */
+  if (unlikely(joinAggCoordinatorDown(req.routeRef))) {
+    jam();
+    cteLookupBatchFail(signal, req, ZNODEFAIL_BEFORE_COMMIT, rowsPtrI, ctx);
+    return;
+  }
+  JoinAggregationState *state = getJoinAggState(req.aggStateKey);
+  if (unlikely(state == nullptr)) {
+    jam();
+    cteLookupBatchFail(signal, req, ZJOIN_AGG_STATE_NOT_FOUND, rowsPtrI, ctx);
+    return;
+  }
+  if (unlikely(state->m_state.load() != JoinAggregationState::CTE_READY)) {
+    jam();
+    cteLookupBatchFail(signal, req, ZCTE_LOOKUP_STATE_NOT_READY, rowsPtrI,
+                       ctx);
+    return;
+  }
+
   /* The source: a grouped CTE whose groups are spread over the owners by
    * key hash.  DBSPJ batches no other CTE (single-row, LIMIT,
    * single-group and scalar CTEs have a constant owner). */
@@ -23840,8 +24126,8 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
   if (unlikely(state->m_cte_single_row || state->m_cte_limit ||
                state->m_cte_single_group || interp->n_gb_cols() == 0)) {
     jam();
-    sendCteLookupRef(signal, req.senderRef, req.senderData,
-                     ZCTE_LOOKUP_ATTRINFO_MALFORMED, batchCorr);
+    cteLookupBatchFail(signal, req, ZCTE_LOOKUP_ATTRINFO_MALFORMED, rowsPtrI,
+                       ctx);
     return;
   }
 
@@ -23858,14 +24144,14 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
             : nullptr;
     if (unlikely(targetState == nullptr)) {
       jam();
-      sendCteLookupRef(signal, req.senderRef, req.senderData,
-                       ZCTE_LOOKUP_STATE_NOT_READY, batchCorr);
+      cteLookupBatchFail(signal, req, ZCTE_LOOKUP_STATE_NOT_READY, rowsPtrI,
+                         ctx);
       return;
     }
     if (unlikely(targetState == state)) {
       jam();
-      sendCteLookupRef(signal, req.senderRef, req.senderData,
-                       ZCTE_AGG_FEED_SELF_REFERENCE, batchCorr);
+      cteLookupBatchFail(signal, req, ZCTE_AGG_FEED_SELF_REFERENCE, rowsPtrI,
+                         ctx);
       return;
     }
     targetInterp = getJoinAggInterpreter(targetState);
@@ -23875,8 +24161,8 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
           JoinAggregationState::decodeLeafIndex(req.joinAggStateKey);
       if (unlikely(targetLeafIndex >= targetState->m_num_leaves)) {
         jam();
-        sendCteLookupRef(signal, req.senderRef, req.senderData,
-                         ZJOIN_AGG_OP_COUNT_MISMATCH, batchCorr);
+        cteLookupBatchFail(signal, req, ZJOIN_AGG_OP_COUNT_MISMATCH,
+                           rowsPtrI, ctx);
         return;
       }
       leaf = &targetState->m_leaf_programs[targetLeafIndex];
@@ -23884,23 +24170,34 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
   }
 
   /* The rows section of a ROWS_TO_SENDER reply: [numRows], written at
-   * the end, then [rowWords][row] per row (CteLookupConf). */
-  Uint32 rowsPtrI = RNIL;
-  Uint32 numRows = 0;
-  if (rowsToSender) {
+   * the end, then [rowWords][row] per row (CteLookupConf).  Started by
+   * the first signal of the batch. */
+  if (rowsToSender && rowsPtrI == RNIL) {
     const Uint32 placeholder = 0;
     if (unlikely(!appendToSection(rowsPtrI, &placeholder, 1))) {
       jam();
-      sendCteLookupRef(signal, req.senderRef, req.senderData,
-                       DbspjErr::OutOfSectionMemory, batchCorr);
+      cteLookupBatchFail(signal, req, DbspjErr::OutOfSectionMemory, RNIL,
+                         ctx);
       return;
     }
   }
 
   Uint32 err = 0;
-  Uint32 kp = 0;
-  Uint32 ap = 0;
-  for (Uint32 k = 0; k < req.numKeys; k++) {
+  bool realTimeBreak = false;
+  /* The estimated time of this signal.  Test hook 5166: a real-time
+   * break after every key. */
+  AggLoopCost sliceCost;
+  if (ctx == nullptr) {
+    /* The first signal has also copied the sections and walked their
+     * entries (cteLookupBatchReqImpl): a quarter of a copied word each. */
+    sliceCost.add(0, (keysLen + attrLen + typeLen) >> 2);
+  }
+  for (; k < req.numKeys; k++) {
+    if (sliceCost.reached() || (ERROR_INSERTED(5166) && sliceCost.any())) {
+      jam();
+      realTimeBreak = true;
+      break;
+    }
     const Uint32 keyCorrelation = (corrWords > 0) ? keys[kp] : 0;
     kp += corrWords;
     const Uint32 keyLenBytes = keys[kp];
@@ -23908,6 +24205,7 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
     Uint32 keyBuf[MAX_KEY_SIZE_IN_WORDS + 1];
     memcpy(keyBuf, &keys[kp + 1], keyWords * sizeof(Uint32));
     kp += 1 + keyWords;
+    sliceCost.add(AGG_PROBE_NS, keyWords);
 
     const Uint32 *keyAttrInfo = nullptr;
     Uint32 keyAttrInfoLen = 0;
@@ -23961,16 +24259,19 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
         if (likely(err == 0)) {
           numRows++;
         }
+        sliceCost.add(AGG_FEED_NS);
       }
     } else if (groupData != nullptr) {
       jamDebug();
       err = feedCteLinkedRow(signal, interp, groupData, storedKeyLen,
                              keyAttrInfo, keyAttrInfoLen, targetState,
                              targetInterp, leaf);
+      sliceCost.add(AGG_FEED_NS);
     } else if (leftJoin) {
       jamDebug();
       err = feedCteNullRow(signal, keyAttrInfo, keyAttrInfoLen, nullTypes,
                            nullCols, targetState, targetInterp, leaf);
+      sliceCost.add(AGG_FEED_NS);
     }
     /* An INNER JOIN miss feeds nothing. */
     if (unlikely(err != 0)) {
@@ -23981,17 +24282,58 @@ void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
 
   if (unlikely(err != 0)) {
     jam();
-    if (rowsPtrI != RNIL) {
-      releaseSection(rowsPtrI);
-    }
-    sendCteLookupRef(signal, req.senderRef, req.senderData, err, batchCorr);
+    cteLookupBatchFail(signal, req, err, rowsPtrI, ctx);
     return;
+  }
+
+  if (realTimeBreak) {
+    jam();
+    /* Go on from a CONTINUEB, which carries no section and comes when
+     * this signal's buffers are gone: at the first break the request and
+     * its sections go into a buffer of their own. */
+    if (ctx == nullptr) {
+      jam();
+      const Uint32 dataWords = keysLen + attrLen + typeLen;
+      ctx = (CteLookupBatchBreak *)lc_ndbd_pool_malloc(
+          sizeof(CteLookupBatchBreak) + dataWords * sizeof(Uint32),
+          RG_QUERY_MEMORY, getThreadId(), false);
+      if (unlikely(ctx == nullptr)) {
+        jam();
+        cteLookupBatchFail(signal, req, ZJOIN_AGG_STATE_ALLOC_FAILED,
+                           rowsPtrI, nullptr);
+        return;
+      }
+      ctx->req = req;
+      ctx->keysLen = keysLen;
+      ctx->attrLen = attrLen;
+      ctx->typeLen = typeLen;
+      memcpy(ctx->data, data, dataWords * sizeof(Uint32));
+    }
+    ctx->keysDone = k;
+    ctx->keyPos = kp;
+    ctx->attrPos = ap;
+    ctx->rowsPtrI = rowsPtrI;
+    ctx->numRows = numRows;
+    const Uint64 ptrValue =
+        static_cast<Uint64>(reinterpret_cast<uintptr_t>(ctx));
+    signal->theData[0] = ZCONTINUE_CTE_LOOKUP_BATCH;
+    signal->theData[1] = static_cast<Uint32>(ptrValue >> 32);
+    signal->theData[2] = static_cast<Uint32>(ptrValue);
+    sendSignal(reference(), GSN_CONTINUEB, signal, 3, JBB);
+    return;
+  }
+
+  /* Every key is done.  'req' is not the copy in ctx, and 'data' is not
+   * read again. */
+  if (ctx != nullptr) {
+    jam();
+    lc_ndbd_pool_free(ctx);
   }
 
   CteLookupConf *conf = (CteLookupConf *)signal->getDataPtrSend();
   conf->senderRef = reference();
   conf->senderData = req.senderData;
-  conf->correlation = batchCorr;
+  conf->correlation = CteLookupBatchReq::BatchCorrelation;
   if (rowsToSender) {
     jam();
     /* The rows go back in the CONF, fragmented when the section is
@@ -24100,13 +24442,13 @@ Uint32 Dblqh::appendCteBatchRow(Signal *signal,
   return 0;
 }
 
-static const Uint32 CTE_SCAN_AGG_FEED_BATCH = 256;
-
 /**
  * cteScanAggFeed — scan CTE hash table and feed each group into another
  * JoinAggInterpreter (CTE-2-reads-CTE-1 materialization).
- * Processes up to CTE_SCAN_AGG_FEED_BATCH groups per invocation, then
- * yields via CONTINUEB.  Sends CTE_SCAN_CONF only when all groups are done.
+ * Feeds groups until the estimated time of the signal is used
+ * (AggLoopCost, RONDB-1124; it was 256 groups fed, with no limit on the
+ * groups its filter rejected), then yields via CONTINUEB.  Sends
+ * CTE_SCAN_CONF only when all groups are done.
  *
  * Called from execCTE_SCAN_REQ (initial: groupsSent=0, iterRaw=nullptr)
  * and execCONTINUEB (resume: all state from signal data).
@@ -24260,16 +24602,22 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
   if (gb_map != nullptr && !gb_map->empty()) {
     jam();
 
-    /* Resume from saved iterator position (O(1)), or begin() on first call */
-    auto iter = (groupsSent == 0)
+    /* Resume from saved iterator position (O(1)), or begin() on first
+     * call.  A scan whose filter has rejected every group so far still
+     * has groupsSent 0: it has a saved position, and must go on from it
+     * and not from begin(). */
+    const bool resumed = (groupsSent != 0 || iterRaw != nullptr);
+    auto iter = (!resumed)
         ? gb_map->begin()
         : gb_map->iteratorAt(iterBucket, const_cast<char *>(iterRaw));
+    AggLoopCost sliceCost;
+    const Uint32 valWords = interp->val_len() >> 2;
 
     for (; iter.valid(); gb_map->next(iter)) {
       /* Test hook 5130: one group per round widens the continuation
        * window for requester / coordinator node-kill tests. */
-      if (rowsThisBatch >= (ERROR_INSERTED(5130) ? 1
-                                                 : CTE_SCAN_AGG_FEED_BATCH)) {
+      if (ERROR_INSERTED(5130) ? (rowsThisBatch >= 1)
+                               : sliceCost.reached()) {
         jam();
         endOfData = false;
         break;
@@ -24286,6 +24634,7 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
           signal, interp, groupData, keyLen, effCinBuf, effAttrInfoLen);
       if (fr == CTE_FILTER_REJECT) {
         jam();
+        sliceCost.add(AGG_ROW_REJECT_NS);
         continue;
       }
       if (fr == CTE_FILTER_ERROR) {
@@ -24310,6 +24659,7 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
       }
       rowsThisBatch++;
       groupsSent++;
+      sliceCost.add(AGG_FEED_NS, (keyLen >> 2) + valWords);
     }
 
     if (!endOfData && iter.valid()) {
@@ -24443,38 +24793,60 @@ bool Dblqh::cteScanShouldEmitScalar(const CteScanReq &req,
   return refToNode(state->m_senderRef) == getOwnNodeId();
 }
 
+/**
+ * RONDB-1124: the real-time break of a CTE scan that sends rows
+ * (cteScanEmitResults).
+ *
+ * A batch of such a scan is up to 990 rows, each a TRANSID_AI (two when a
+ * part of the row goes to the API), and it sent them all from the signal
+ * that asked for the batch.  Now the scan estimates the time it has
+ * executed (AggLoopCost: AGG_ROW_SEND_NS for a row plus AGG_LOOP_WORD_NS
+ * for each word of its group, AGG_ROW_REJECT_NS for a group that the
+ * filter rejects and that sends nothing) and goes on from a CONTINUEB
+ * when the estimate reaches 10 microseconds: about 23 rows of a few
+ * words between breaks.  A scan whose filter rejects most groups takes
+ * its breaks too.
+ */
 void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
                                 JoinAggInterpreter *interp,
                                 const Uint32 *finalR, Uint32 finalRLen,
                                 bool haveFinalR, Uint32 scanIterI,
                                 const Uint32 *cinBuf, Uint32 attrInfoLen) {
-  /* Recover iteration state from pool or start fresh.
-   * We work on a stack-local copy; a pool record is only seized
-   * if we need to pause for a continuation batch. */
-  CteScanIterState localState;
+  /* Where the scan goes on from, and what its batch has sent so far:
+   * from the record of the scan when it has one (a later batch, or this
+   * batch after a real-time break), else the scan starts.  A record is
+   * seized only when the scan must pause, for the next CTE_SCAN_REQ or
+   * for a real-time break.
+   * groupIdx counts the groups walked so far, the rejected ones too. */
+  Uint32 iterBucket = 0;
+  char *iterRaw = nullptr;
+  Uint32 groupIdx = 0;
+  Uint32 numRowsSent = 0;
+  Uint32 numRowsToSpj = 0;
+  /* After a real-time break the record has this batch's AttrInfo. */
+  bool attrInfoKept = false;
   if (scanIterI != RNIL) {
     jam();
     Ptr<CteScanIterState> ptr;
     ptr.i = scanIterI;
-    // cteScanReqImpl validated the token before calling us.
+    // cteScanReqImpl or continueCteScanEmit validated the token.
     ndbrequire(c_cteScanIterStatePool.getValidPtr(ptr));
-    localState = *ptr.p;
-  } else {
-    localState.iterBucket = 0;
-    localState.iterRaw = nullptr;
-    localState.groupsSent = 0;
-    localState.attrInfoLen = 0;          // emit path doesn't cache filter
-    localState.cinBufOverflow = nullptr;
-    localState.senderNodeId = refToNode(req.senderRef);
-    localState.coordinatorNodeId = joinAggCoordinatorNodeId(req.coordinatorRef);
-    localState.aggFeed = false;
+    iterBucket = ptr.p->iterBucket;
+    iterRaw = ptr.p->iterRaw;
+    groupIdx = ptr.p->groupsSent;
+    if (ptr.p->emitBreak) {
+      jam();
+      numRowsSent = ptr.p->emitRows;
+      numRowsToSpj = ptr.p->emitRowsToSpj;
+      attrInfoKept = true;
+      /* This execution owns the record again. */
+      ptr.p->emitBreak = false;
+    }
   }
-  CteScanIterState *scanState = &localState;
 
   auto *gb_map = interp->gb_map_mutable();
-  Uint32 numRowsSent = 0;
-  Uint32 numRowsToSpj = 0;
   bool endOfData = true;
+  bool realTimeBreak = false;
 
   if (gb_map != nullptr && !gb_map->empty()) {
     jam();
@@ -24482,13 +24854,16 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
     /* Visible slots only — hidden AVG-count companions never emit. */
     const Uint32 n_agg_results = interp->n_visible_results();
 
-    /* Resume from saved iterator position (O(1)).  groupIdx counts the
-     * groups walked so far, the rejected ones too: 0 says the scan starts. */
-    Uint32 groupIdx = scanState->groupsSent;
+    /* Resume from saved iterator position (O(1)); groupIdx 0 says the
+     * scan starts. */
     auto iter = (groupIdx == 0)
         ? gb_map->begin()
-        : gb_map->iteratorAt(scanState->iterBucket,
-                             scanState->iterRaw);
+        : gb_map->iteratorAt(iterBucket, iterRaw);
+
+    /* The estimated time of this execution.  Test hook 5165: a real-time
+     * break after every group. */
+    AggLoopCost sliceCost;
+    const Uint32 valWords = interp->val_len() >> 2;
 
     /**
      * A row's correlation id is its number in this batch (numRowsSent),
@@ -24500,7 +24875,9 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
      * id of the result stream, where bit 15 is the skip flag
      * (NdbResultStream::buildResultCorrelations).  A batch is at most
      * req.batchSize rows, which DBSPJ caps at 256, so the number in the
-     * batch fits both.
+     * batch fits both.  (DBSPJ asks for more, at most 990, only for a scan
+     * whose rows do not go to the API, Dbspj::setLocalBatchSizes: still
+     * below the 4096 of its map.)
      *
      * The number of the group in the whole scan (groupIdx), which was sent
      * here before, does not: it passes 4095 in a CTE of more groups than
@@ -24519,6 +24896,14 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
         endOfData = false;
         break;
       }
+      /* Executed long enough — go on from a CONTINUEB */
+      if (sliceCost.reached() ||
+          (ERROR_INSERTED(5165) && sliceCost.any())) {
+        jam();
+        endOfData = false;
+        realTimeBreak = true;
+        break;
+      }
 
       jam();
       const char *groupData = reinterpret_cast<const char *>(iter.data());
@@ -24535,6 +24920,7 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
       if (fr == CTE_FILTER_REJECT) {
         jam();
         groupIdx++;
+        sliceCost.add(AGG_ROW_REJECT_NS);
         continue;
       }
       if (fr == CTE_FILTER_ERROR) {
@@ -24635,16 +25021,16 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
 
       numRowsSent++;
       groupIdx++;
+      sliceCost.add(AGG_ROW_SEND_NS, (keyLen >> 2) + valWords);
     }
 
-    /* Save resume position for next batch */
-    scanState->groupsSent = groupIdx;
+    /* The position to go on from, for the next batch or after the break */
     if (!endOfData && iter.valid()) {
-      scanState->iterBucket = iter.bucket();
-      scanState->iterRaw = iter.raw();
+      iterBucket = iter.bucket();
+      iterRaw = iter.raw();
     }
   } else if (interp->n_gb_cols() == 0 &&
-             scanState->groupsSent == 0 &&
+             groupIdx == 0 &&
              cteScanShouldEmitScalar(req, interp)) {
     /**
      * Scalar aggregate (no GROUP BY): single result in m_agg_results.
@@ -24742,7 +25128,74 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
     if (fr == CTE_FILTER_ACCEPT) {
       numRowsSent = 1;
     }
-    scanState->groupsSent = 1;
+    groupIdx = 1;
+  }
+
+  /* The scan pauses, for the next CTE_SCAN_REQ or for a real-time break:
+   * its record, a new one unless it has one, with the position. */
+  Ptr<CteScanIterState> pausePtr;
+  pausePtr.i = RNIL;
+  pausePtr.p = nullptr;
+  if (!endOfData) {
+    if (scanIterI != RNIL) {
+      jam();
+      pausePtr.i = scanIterI;
+      ndbrequire(c_cteScanIterStatePool.getValidPtr(pausePtr));
+    } else {
+      jam();
+      if (unlikely(!c_cteScanIterStatePool.seize(pausePtr))) {
+        jam();
+        sendCteScanRef(signal, req.senderRef, req.senderData,
+                       ZJOIN_AGG_STATE_ALLOC_FAILED, nullptr, numRowsToSpj);
+        return;
+      }
+      /* seize() sets the magic only */
+      pausePtr.p->attrInfoLen = 0;
+      pausePtr.p->cinBufOverflow = nullptr;
+      pausePtr.p->senderNodeId = refToNode(req.senderRef);
+      pausePtr.p->coordinatorNodeId =
+          joinAggCoordinatorNodeId(req.coordinatorRef);
+      pausePtr.p->aggFeed = false;
+      pausePtr.p->emitBreak = false;
+      pausePtr.p->emitRows = 0;
+      pausePtr.p->emitRowsToSpj = 0;
+    }
+    pausePtr.p->iterBucket = iterBucket;
+    pausePtr.p->iterRaw = iterRaw;
+    pausePtr.p->groupsSent = groupIdx;
+  }
+
+  if (realTimeBreak) {
+    jam();
+    /**
+     * Real-time break (RONDB-1124).  The batch goes on from a CONTINUEB
+     * (continueCteScanEmit), which can carry no section and comes when
+     * this signal and its block buffers are gone: the request, what the
+     * batch has sent and the AttrInfo go into the record.  The AttrInfo
+     * is copied at the first break of a batch only.
+     *
+     * Ownership: from here until the continuation runs the record is
+     * owned by the queued CONTINUEB (emitBreak).  handleCteScanNodeFailure
+     * relies on it as it does for an aggregation feed: it revisits such a
+     * record of a failed requester or coordinator until the continuation
+     * has seen the failure and released it.
+     */
+    if (!attrInfoKept &&
+        unlikely(!cteScanKeepAttrInfo(pausePtr.i, cinBuf, attrInfoLen))) {
+      jam();
+      releaseCteScanIterState(pausePtr.i);
+      sendCteScanRef(signal, req.senderRef, req.senderData,
+                     ZJOIN_AGG_STATE_ALLOC_FAILED, nullptr, numRowsToSpj);
+      return;
+    }
+    pausePtr.p->emitReq = req;
+    pausePtr.p->emitRows = numRowsSent;
+    pausePtr.p->emitRowsToSpj = numRowsToSpj;
+    pausePtr.p->emitBreak = true;
+    signal->theData[0] = ZCONTINUE_CTE_SCAN_EMIT;
+    signal->theData[1] = pausePtr.i;
+    sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
+    return;
   }
 
   /* Send CTE_SCAN_CONF */
@@ -24755,30 +25208,14 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
     jam();
     conf->flags = CteScanConf::EndOfData;
     conf->scanIterI = RNIL;
-    /* Release pool record if we had one from a previous continuation.
-     * The helper also frees a cinBufOverflow buffer if one was set —
-     * safe even for the emit path where overflow is never populated. */
+    /* Release the record if the scan has one, from an earlier batch or
+     * from a real-time break.  The helper also frees a cinBufOverflow
+     * buffer if one was set. */
     releaseCteScanIterState(scanIterI);
   } else {
     jam();
     conf->flags = 0;
-    /* Seize pool record for continuation (or reuse existing) */
-    Ptr<CteScanIterState> ptr;
-    if (scanIterI != RNIL) {
-      jam();
-      ptr.i = scanIterI;
-      ndbrequire(c_cteScanIterStatePool.getValidPtr(ptr));
-    } else {
-      jam();
-      if (unlikely(!c_cteScanIterStatePool.seize(ptr))) {
-        jam();
-        sendCteScanRef(signal, req.senderRef, req.senderData,
-                       ZJOIN_AGG_STATE_ALLOC_FAILED, nullptr, numRowsToSpj);
-        return;
-      }
-    }
-    *ptr.p = localState;
-    conf->scanIterI = ptr.i;
+    conf->scanIterI = pausePtr.i;
   }
   if (ERROR_INSERTED(5143) && !endOfData &&
       refToNode(req.senderRef) != getOwnNodeId()) {
@@ -24841,6 +25278,125 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
   }
   sendSignal(req.senderRef, GSN_CTE_SCAN_CONF,
              signal, CteScanConf::SignalLength, JBB);
+}
+
+/**
+ * RONDB-1124: keep the AttrInfo of a CTE_SCAN_REQ in the record of its
+ * scan, for the continuation after a real-time break
+ * (cteScanEmitResults).  It replaces what the record kept for an earlier
+ * batch.  Up to CTE_SCAN_FILTER_INLINE_WORDS words go into the record,
+ * more into a buffer of its own from QueryMemory, which
+ * releaseCteScanIterState frees.  Returns false when that buffer cannot
+ * be allocated; the record then keeps no AttrInfo.
+ */
+bool Dblqh::cteScanKeepAttrInfo(Uint32 scanIterI, const Uint32 *cinBuf,
+                                Uint32 attrInfoLen) {
+  Ptr<CteScanIterState> ptr;
+  ptr.i = scanIterI;
+  ndbrequire(c_cteScanIterStatePool.getValidPtr(ptr));
+  if (ptr.p->cinBufOverflow != nullptr) {
+    jam();
+    lc_ndbd_pool_free(ptr.p->cinBufOverflow);
+    ptr.p->cinBufOverflow = nullptr;
+  }
+  ptr.p->attrInfoLen = 0;
+  if (attrInfoLen == 0) {
+    jam();
+    return true;
+  }
+  if (attrInfoLen <= CTE_SCAN_FILTER_INLINE_WORDS) {
+    jam();
+    memcpy(ptr.p->cinBufInline, cinBuf, attrInfoLen * sizeof(Uint32));
+  } else {
+    jam();
+    Uint32 *overflow = (Uint32 *)lc_ndbd_pool_malloc(
+        attrInfoLen * sizeof(Uint32), RG_QUERY_MEMORY, getThreadId(), false);
+    if (unlikely(overflow == nullptr)) {
+      jam();
+      return false;
+    }
+    memcpy(overflow, cinBuf, attrInfoLen * sizeof(Uint32));
+    ptr.p->cinBufOverflow = overflow;
+  }
+  ptr.p->attrInfoLen = attrInfoLen;
+  return true;
+}
+
+/**
+ * RONDB-1124: a CTE scan that sends rows goes on with its batch after a
+ * real-time break (ZCONTINUE_CTE_SCAN_EMIT from cteScanEmitResults).
+ *
+ * The record of the scan has the request of the batch, what the batch
+ * has sent and the AttrInfo.  Time has passed since the request was
+ * checked, so what cteScanReqImpl checks is checked again before the CTE
+ * state is touched: the requester and the coordinator may have failed
+ * (NODE_FAILREP does not remove a queued CONTINUEB), and the state may be
+ * gone.  Every exit either releases the record or leaves it to
+ * cteScanEmitResults, which releases it, hands it to DBSPJ in the
+ * CTE_SCAN_CONF or queues the next continuation.
+ */
+void Dblqh::continueCteScanEmit(Signal *signal, Uint32 scanIterI) {
+  Ptr<CteScanIterState> ptr;
+  ptr.i = scanIterI;
+  ndbrequire(c_cteScanIterStatePool.getValidPtr(ptr));
+  ndbrequire(ptr.p->emitBreak && !ptr.p->aggFeed);
+
+  /* On the stack: the record may be released before the reply is sent. */
+  const CteScanReq req = ptr.p->emitReq;
+  const Uint32 rowsToSpj = ptr.p->emitRowsToSpj;
+
+  if (unlikely(cteRequesterDown(req.senderRef))) {
+    jam();
+    /* The requester failed: nobody to answer. */
+    releaseCteScanIterState(scanIterI);
+    return;
+  }
+  if (unlikely(joinAggCoordinatorDown(req.coordinatorRef))) {
+    jam();
+    releaseCteScanIterState(scanIterI);
+    sendCteScanRef(signal, req.senderRef, req.senderData,
+                   ZNODEFAIL_BEFORE_COMMIT, nullptr, rowsToSpj);
+    return;
+  }
+  JoinAggregationState *state = getJoinAggState(req.aggStateKey);
+  if (unlikely(state == nullptr)) {
+    jam();
+    releaseCteScanIterState(scanIterI);
+    sendCteScanRef(signal, req.senderRef, req.senderData,
+                   ZJOIN_AGG_STATE_NOT_FOUND, nullptr, rowsToSpj);
+    return;
+  }
+  if (unlikely(state->m_state.load() != JoinAggregationState::CTE_READY)) {
+    jam();
+    releaseCteScanIterState(scanIterI);
+    sendCteScanRef(signal, req.senderRef, req.senderData,
+                   ZCTE_LOOKUP_STATE_NOT_READY, nullptr, rowsToSpj);
+    return;
+  }
+
+  /* The AttrInfo back into the block buffer, where cteScanReqImpl has it:
+   * cteScanEmitResults may release the record while it still reads it. */
+  Uint32 *cinBuf = cattrInfoBuffer;
+  const Uint32 attrInfoLen = ptr.p->attrInfoLen;
+  ndbrequire(attrInfoLen <= ZATTR_BUFFER_SIZE);
+  memcpy(cinBuf, ptr.p->cinBuf(), attrInfoLen * sizeof(Uint32));
+
+  const Uint32 *finalR = nullptr;
+  Uint32 finalRLen = 0;
+  bool haveFinalR = false;
+  CteAttrInfoRegions regions;
+  if (parseCteAttrInfo(cinBuf, attrInfoLen, regions)) {
+    finalR = &cinBuf[regions.finalReadStart];
+    finalRLen = regions.finalReadLen;
+    haveFinalR = (finalRLen > 0);
+  }
+
+  JoinAggInterpreter *interp = getJoinAggResultInterpreter(state);
+  ndbrequire(interp != nullptr);
+
+  cteScanEmitResults(signal, req, interp, finalR, finalRLen,
+                     haveFinalR, scanIterI,
+                     attrInfoLen > 0 ? cinBuf : nullptr, attrInfoLen);
 }
 
 /* Test hook 5147: re-deliver a held CTE_SCAN_CONF once the insert is
@@ -24908,8 +25464,12 @@ void Dblqh::cteScanReqImpl(Signal *signal) {
   if (scanIterI != RNIL) {
     Ptr<CteScanIterState> ptr;
     ptr.i = scanIterI;
+    /* A record in a real-time break (emitBreak) is owned by its queued
+     * continuation: its batch has not been answered, so no request can
+     * rightly name it. */
     if (unlikely(!c_cteScanIterStatePool.getValidPtr(ptr) ||
                  ptr.p->aggFeed ||
+                 ptr.p->emitBreak ||
                  ptr.p->senderNodeId != refToNode(req.senderRef))) {
       jam();
       sendCteScanRef(signal, req.senderRef, req.senderData,
@@ -25051,6 +25611,7 @@ void Dblqh::cteScanReqImpl(Signal *signal) {
     ptr.p->senderNodeId = refToNode(req.senderRef);
     ptr.p->coordinatorNodeId = joinAggCoordinatorNodeId(req.coordinatorRef);
     ptr.p->aggFeed = true;
+    ptr.p->emitBreak = false;
     if (filterLen <= CTE_SCAN_FILTER_INLINE_WORDS) {
       memcpy(ptr.p->cinBufInline, cinBuf, filterLen * sizeof(Uint32));
     } else {
@@ -25083,15 +25644,23 @@ void Dblqh::cteScanReqImpl(Signal *signal) {
 /* CTE hash redistribution — multi-node                                */
 /* ------------------------------------------------------------------ */
 
-static const Uint32 REDIST_GROUPS_PER_BATCH = 256;
-/* kOpAvg finalize divide: groups per CONTINUEB slice.  The divide is
- * cheap (no serialization), so a larger batch than redistribute is
- * fine while still bounding each real-time slice. */
-static const Uint32 ZCTE_AVG_FINALIZE_BATCH = 1024;
-static const Uint32 REDIST_MAX_BATCH_BYTES = 64 * 1024;
-/* Upper bound of one RI_BATCH request (8 KB: one long signal in release
- * builds; the receiver merges its groups in one signal execution, about
- * the work of one REDIST_GROUPS_PER_BATCH sender slice). */
+/* The finalize passes over the groups of a CTE (the AVG divide, the
+ * LIMIT selection and truncation, the groups with COUNT 0): groups per
+ * CONTINUEB slice, by the estimate of a group (RONDB-1124, see
+ * AGG_LOOP_BREAK_NS; it was 1024). */
+static const Uint32 ZCTE_AVG_FINALIZE_BATCH =
+    AGG_LOOP_BREAK_NS / AGG_FINALIZE_NS;
+/* The flow control of redistribution: the bytes a state sends to the
+ * other nodes together before it waits for a CONF.  The request that
+ * crosses the limit asks for the CONF, which the receiver sends when the
+ * request arrives, before it merges.  128 kB since RONDB-1124 (it was
+ * 64 kB): one wait for every 16 requests of REDIST_BATCH_MAX_WORDS. */
+static const Uint32 REDIST_MAX_BATCH_BYTES = 128 * 1024;
+/* Upper bound in words of one RI_BATCH request (8 KB: one long signal in
+ * release builds).  Neither end handles a request in one signal: the
+ * sender fills it over several (the open requests are kept in the state,
+ * m_redist_batch_page), and the receiver merges what its signal has time
+ * for and queues the rest (execJOIN_AGG_REDISTRIBUTE_REQ, RONDB-1124). */
 static const Uint32 REDIST_BATCH_MAX_WORDS = 2048;
 
 /**
@@ -25131,7 +25700,10 @@ redistAlloc(JoinAggregationState *state, Uint32 bytes, Uint32 threadId,
   return ptr;
 }
 
-static const Uint32 REDIST_PAGES_PER_FREE_BATCH = 256;
+/* By the estimate of a page (RONDB-1124, see AGG_LOOP_BREAK_NS; it was
+ * 256).  DblqhProxy.cpp has the same loop and the same figure. */
+static const Uint32 REDIST_PAGES_PER_FREE_BATCH =
+    AGG_LOOP_BREAK_NS / AGG_PAGE_FREE_NS;
 
 /**
  * Free a detached redistribution page list in bounded batches.
@@ -25236,6 +25808,8 @@ void Dblqh::abortCteRedistribution(Signal *signal,
   }
   state->m_cte_waiting_conf = false;
   state->m_state.store(JoinAggregationState::ERROR);
+  /* Requests the redistribution had open are not sent. */
+  freeRedistBatchPage(state);
   if (firstError && notifyPeers) {
     for (Uint32 i = 0; i < state->m_cte_num_nodes; i++) {
       const Uint32 nodeId = state->m_cte_node_list[i];
@@ -25362,10 +25936,27 @@ void Dblqh::sendScalarRedistributeReq(Signal* signal,
            instance(), ownerNode, dstKey, dstOwner, valLen));
 }
 
-/* Give every remote node of the state an equal slot of the batch arena,
- * at most REDIST_BATCH_MAX_WORDS.  A destination without a slot (none is
- * expected) gets m_cap 0, so each of its groups goes out on its own. */
-void Dblqh::initRedistBatches(const JoinAggregationState *state,
+/* The open requests of a redistributing state (JoinAggregationState::
+ * m_redist_batch_page): where its RedistBatchSave records are, one for
+ * each remote node in the order of the state's node list. */
+static JoinAggregationState::RedistBatchSave *
+redistBatchSaves(JoinAggregationState::RedistPage *page) {
+  return reinterpret_cast<JoinAggregationState::RedistBatchSave *>(page + 1);
+}
+
+/**
+ * Set up 'batches' for a signal of the redistribution of 'state': every
+ * remote node of the state has an equal slot of ZREDIST_BATCH_ARENA_WORDS
+ * words, at most REDIST_BATCH_MAX_WORDS, holding what earlier signals
+ * packed and have not sent.  A destination without a slot (none is
+ * expected) gets m_cap 0, so each of its groups goes out on its own.
+ *
+ * The slots are allocated with the first signal and stay with the state
+ * until freeRedistBatchPage (RONDB-1124): the redistribution takes
+ * real-time breaks, and a request is sent when it is full and not at each
+ * break.  Returns false when the allocation fails.
+ */
+bool Dblqh::initRedistBatches(JoinAggregationState *state,
                               RedistBatch *batches) {
   memset(batches, 0, (MAX_DATA_NODE_ID + 1) * sizeof(RedistBatch));
   const Uint32 ownNodeId = getOwnNodeId();
@@ -25373,17 +25964,69 @@ void Dblqh::initRedistBatches(const JoinAggregationState *state,
   for (Uint32 i = 0; i < state->m_cte_num_nodes; i++) {
     if (state->m_cte_node_list[i] != ownNodeId) remote++;
   }
-  if (remote == 0) return;
+  if (remote == 0) return true;
   const Uint32 cap =
       MIN(REDIST_BATCH_MAX_WORDS, ZREDIST_BATCH_ARENA_WORDS / remote);
+  JoinAggregationState::RedistPage *page = state->m_redist_batch_page;
+  if (page == nullptr) {
+    jam();
+    const Uint32 bytes =
+        sizeof(JoinAggregationState::RedistPage) +
+        remote * sizeof(JoinAggregationState::RedistBatchSave) +
+        remote * cap * sizeof(Uint32);
+    page = (JoinAggregationState::RedistPage *)lc_ndbd_pool_malloc(
+        bytes, RG_QUERY_MEMORY, getThreadId(), false);
+    if (unlikely(page == nullptr)) {
+      jam();
+      return false;
+    }
+    page->next = nullptr;
+    memset(redistBatchSaves(page), 0,
+           remote * sizeof(JoinAggregationState::RedistBatchSave));
+    state->m_redist_batch_page = page;
+  }
+  JoinAggregationState::RedistBatchSave *saves = redistBatchSaves(page);
+  Uint32 *words = reinterpret_cast<Uint32 *>(saves + remote);
   Uint32 slot = 0;
   for (Uint32 i = 0; i < state->m_cte_num_nodes; i++) {
     const Uint32 node = state->m_cte_node_list[i];
     if (node == ownNodeId) continue;
     ndbrequire(node <= MAX_DATA_NODE_ID);
-    batches[node].m_buf = c_redist_batch_arena + slot * cap;
+    batches[node].m_buf = words + slot * cap;
     batches[node].m_cap = cap;
+    batches[node].m_used = saves[slot].m_used;
+    batches[node].m_groups = saves[slot].m_groups;
     slot++;
+  }
+  return true;
+}
+
+/* A signal of the redistribution ends with requests still open: keep how
+ * far each is filled (their words are in the state already). */
+void Dblqh::saveRedistBatches(JoinAggregationState *state,
+                              const RedistBatch *batches) {
+  JoinAggregationState::RedistPage *page = state->m_redist_batch_page;
+  if (page == nullptr) return;  // No remote node
+  JoinAggregationState::RedistBatchSave *saves = redistBatchSaves(page);
+  const Uint32 ownNodeId = getOwnNodeId();
+  Uint32 slot = 0;
+  for (Uint32 i = 0; i < state->m_cte_num_nodes; i++) {
+    const Uint32 node = state->m_cte_node_list[i];
+    if (node == ownNodeId) continue;
+    ndbrequire(node <= MAX_DATA_NODE_ID);
+    saves[slot].m_used = batches[node].m_used;
+    saves[slot].m_groups = batches[node].m_groups;
+    slot++;
+  }
+}
+
+/* The redistribution of the state has ended or is aborted: its open
+ * requests, sent or not, are no longer needed. */
+void Dblqh::freeRedistBatchPage(JoinAggregationState *state) {
+  if (state->m_redist_batch_page != nullptr) {
+    jam();
+    lc_ndbd_pool_free(state->m_redist_batch_page);
+    state->m_redist_batch_page = nullptr;
   }
 }
 
@@ -25653,20 +26296,47 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
     Uint32 batch_count = 0;
     Uint32 batch_bytes = state->m_cte_redist_batch_bytes;
     /* Groups bound for the same node go out many per request (RI_BATCH)
-     * instead of one signal per group.  The slots are shared by every
-     * state of this instance: each exit from this slice flushes them. */
+     * instead of one signal per group.  A request is sent when it is
+     * full: one that a real-time break leaves open stays in the state
+     * (saveRedistBatches) and goes on with the next signal. */
     RedistBatch batches[MAX_DATA_NODE_ID + 1];
-    initRedistBatches(state, batches);
+    if (unlikely(!initRedistBatches(state, batches))) {
+      jam();
+      abortCteRedistribution(signal, state, DbspjErr::OutOfQueryMemory);
+      return;
+    }
 
     /* Resume where the previous batch paused instead of at the first
      * bucket: restarting walked every local group before the frontier
-     * again on each of the ~groups/256 re-entries (quadratic).  Groups
-     * merged in from other nodes meanwhile are local; a split moves
-     * entries only to higher buckets, so no unsent group is left behind
-     * the saved bucket (GBHashTable::beginAt). */
-    for (auto iter = gb_map->beginAt(state->m_cte_redist_bucket);
-         iter.valid();) {
+     * again on each of the re-entries (quadratic).  Groups merged in
+     * from other nodes meanwhile are local; a split moves entries only
+     * to higher buckets, so no unsent group is left behind the saved
+     * bucket (GBHashTable::beginAt).
+     *
+     * A slice ends when the estimated time of the signal is used
+     * (RONDB-1124; it was 256 groups sent, with no limit on the groups
+     * that stay here).  It goes on from the start of the bucket it
+     * stopped in, so it stops only when it has sent a group or has left
+     * the bucket it started in: otherwise a bucket of many groups that
+     * stay here would be walked again by every slice. */
+    JoinGBHashTable::Iterator iter =
+        gb_map->beginAt(state->m_cte_redist_bucket);
+    const Uint32 firstBucket = iter.valid() ? iter.bucket() : 0;
+    AggLoopCost sliceCost;
+    for (; iter.valid();) {
       jam();
+      if (sliceCost.reached() &&
+          (batch_count > 0 || iter.bucket() != firstBucket)) {
+        /* Yield via CONTINUEB.  The open requests are not sent. */
+        jam();
+        saveRedistBatches(state, batches);
+        state->m_cte_redist_batch_bytes = batch_bytes;
+        state->m_cte_redist_bucket = iter.bucket();
+        signal->theData[0] = ZCONTINUE_JOIN_AGG_REDISTRIBUTE;
+        signal->theData[1] = aggStateKey;
+        sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
+        return;
+      }
       sendJoinAggCompleteHeartbeat(signal, state);
       const char *data = reinterpret_cast<const char *>(iter.data());
       const Uint32 keyLen = iter.keyLen();
@@ -25730,6 +26400,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
       if (ownerNode == ownNodeId) {
         jam();
         gb_map->next(iter);
+        sliceCost.add(AGG_REDIST_SKIP_NS);
         continue;
       }
 
@@ -25737,6 +26408,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
       const Uint32 valWords = (valLen + 3) >> 2;
       const Uint32 recWords = JoinAggRedistributeReq::BatchRecordHeaderWords +
                               keyWords + valWords;
+      sliceCost.add(AGG_REDIST_PACK_NS, recWords);
       ndbrequire(ownerNode <= MAX_DATA_NODE_ID);
       RedistBatch &batch = batches[ownerNode];
       bool needConf;
@@ -25778,29 +26450,19 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
       batch_count++;
 
       if (needConf) {
-        /* Pause — wait for CONF before continuing */
+        /* Pause — wait for CONF before continuing.  Every request was
+         * sent for it (flushRedistBatches above). */
         jam();
+        saveRedistBatches(state, batches);
         state->m_cte_waiting_conf = true;
         state->m_cte_redist_batch_bytes = 0;
         state->m_cte_redist_bucket =
             iter.valid() ? iter.bucket() : gb_map->bucketCount();
         return;
       }
-
-      if (batch_count >= REDIST_GROUPS_PER_BATCH) {
-        /* Yield via CONTINUEB (local scheduling fairness) */
-        jam();
-        flushRedistBatches(signal, state, aggStateKey, batches, 0);
-        state->m_cte_redist_batch_bytes = batch_bytes;
-        state->m_cte_redist_bucket =
-            iter.valid() ? iter.bucket() : gb_map->bucketCount();
-        signal->theData[0] = ZCONTINUE_JOIN_AGG_REDISTRIBUTE;
-        signal->theData[1] = aggStateKey;
-        sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
-        return;
-      }
     }
     flushRedistBatches(signal, state, aggStateKey, batches, 0);
+    freeRedistBatchPage(state);
   }
 
 redistribution_done:
@@ -26234,6 +26896,20 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
     ndbrequire(interp != nullptr);
   }
 
+  /**
+   * RONDB-1124: a request holds more groups than one signal has time to
+   * merge (about 34 by the estimate, of up to 2048 words of them).  When
+   * the estimated time is used the rest of the request goes into the
+   * queue, as every group does while the state is not ready for them,
+   * and a drain of the queue is started (continueRedistQueueDrain),
+   * which merges in signals of its own.  Only while the state is
+   * redistributing: that is when the queue may be drained.
+   */
+  const bool mayDefer =
+      !queue && curState == JoinAggregationState::CTE_REDISTRIBUTING;
+  AggLoopCost mergeCost;
+  bool deferred = false;
+
   Uint32 pos = 0;
   for (Uint32 g = 0; g < groupCount; g++) {
     const Uint32 *groupKey = keyBuf;
@@ -26265,7 +26941,11 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
     }
 
     Uint32 errorCode = 0;
-    if (queue) {
+    if (mayDefer && !deferred && mergeCost.reached()) {
+      jam();
+      deferred = true;
+    }
+    if (queue || deferred) {
       if (unlikely(!queueRedistGroup(state, groupKey, groupKeyLen,
                                      groupValue, groupValueLen,
                                      senderNodeId))) {
@@ -26273,6 +26953,8 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
         errorCode = DbspjErr::OutOfQueryMemory;  // temporary
       }
     } else {
+      mergeCost.add(AGG_REDIST_MERGE_NS,
+                    ((groupKeyLen + 3) >> 2) + ((groupValueLen + 3) >> 2));
       const Int32 ret = interp->mergeOneGroup(
           reinterpret_cast<const char *>(groupKey), groupKeyLen,
           reinterpret_cast<const char *>(groupValue), groupValueLen,
@@ -26318,11 +27000,20 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
     jam();
     return;
   }
+  if (deferred) {
+    /* The drain merges the rest and then checks if the CTE is ready. */
+    jam();
+    signal->theData[0] = ZCONTINUE_CTE_REDIST_DRAIN;
+    signal->theData[1] = aggStateKey;
+    sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
+    return;
+  }
   checkCteReady(signal, state);
 }
 
-/* Queue one redistributed group until local finalization has finished
- * (execJOIN_AGG_REDISTRIBUTE_REQ).  False when no memory is left. */
+/* Queue one redistributed group until local finalization has finished,
+ * or until a drain has time for it (execJOIN_AGG_REDISTRIBUTE_REQ).
+ * False when no memory is left. */
 bool Dblqh::queueRedistGroup(JoinAggregationState *state, const Uint32 *key,
                              Uint32 keyLen, const Uint32 *value,
                              Uint32 valueLen, Uint32 senderNodeId) {
@@ -26425,7 +27116,7 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REF(Signal *signal) {
 
 /**
  * processRedistQueue — drain queued REDISTRIBUTE_REQ groups.
- * Uses CONTINUEB to yield after 256 entries.
+ * Uses CONTINUEB to yield when the estimated time of the signal is used.
  * Queue entries are page-allocated, so individual frees are not needed;
  * all pages are freed in bulk when the queue is fully drained.
  *
@@ -26447,6 +27138,7 @@ void Dblqh::processRedistQueue(Signal *signal,
   ndbrequire(interp != nullptr);
 
   Uint32 count = 0;
+  AggLoopCost sliceCost;
   auto *entry = state->m_redist_queue_head;
   while (entry != nullptr) {
     jam();
@@ -26466,10 +27158,14 @@ void Dblqh::processRedistQueue(Signal *signal,
     }
 
     state->m_cte_redist_applied[entry->senderNodeId]++;
+    sliceCost.add(AGG_REDIST_MERGE_NS,
+                  keyWords + ((entry->valueLen + 3) >> 2));
     entry = entry->next;
     count++;
 
-    if (count >= REDIST_GROUPS_PER_BATCH && entry != nullptr) {
+    /* RONDB-1124: by the estimated time of the signal; it was 256
+     * groups. */
+    if (sliceCost.reached() && entry != nullptr) {
       /* Yield — update head and schedule continuation */
       jam();
       state->m_redist_queue_head = entry;
@@ -26551,6 +27247,16 @@ void Dblqh::continueRedistQueueDrain(Signal *signal, Uint32 aggStateKey) {
 #endif
   if (state->m_redist_queue_head != nullptr) {
     jam();
+    if (signal->getLength() == 2 &&
+        state->m_state.load() != JoinAggregationState::CTE_REDISTRIBUTING) {
+      /* RONDB-1124: a drain that goes on from a CONTINUEB runs while the
+       * state is redistributing (the first one is called by COMPLETE).
+       * In another state this signal is a late one, perhaps of an
+       * earlier state in this slot: the queue of a state that is not
+       * ready for its groups must stay. */
+      jam();
+      return;
+    }
     processRedistQueue(signal, state, aggStateKey);
   }
   /* After queue is drained, the COMPLETE path in continueJoinAggMerge

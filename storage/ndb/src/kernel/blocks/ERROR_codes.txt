@@ -258,7 +258,16 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       as in a corrupt group record: a CTE filter (CTE_SCAN_REQ,
       CTE_LOOKUP_REQ) answers 1268 and a CTE feed 1265. Cleared by the
       test (testCteProtocol OV-3).
-Next DBLQH 5165
+5165: A real-time break after every group of a CTE scan that sends rows
+      (Dblqh cteScanEmitResults), where it normally takes one after an
+      estimated 10 microseconds: every row of a batch then comes from a
+      CONTINUEB of its own (continueCteScanEmit). Cleared by the test.
+5166: A real-time break after every key of a batch of CTE lookups
+      (CTE_LOOKUP_BATCH_REQ, Dblqh cteLookupBatchExec), where it normally
+      takes one after an estimated 10 microseconds: every key is probed
+      from a CONTINUEB of its own (continueCteLookupBatch). Cleared by
+      the test.
+Next DBLQH 5167
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135
@@ -273,7 +282,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17544 (17530-17543 RonDB)
+Next DBSPJ 17545 (17530-17544 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1367,8 +1376,12 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
        after the range went to the first fragment of the interval
        (cleared when it fires)
 17543: cte_lookup_append: a batch of CTE lookups (CTE_LOOKUP_BATCH_REQ,
-       cte_lookup_batch_plan.md) is sent at 2 keys instead of 64, so that
+       cte_lookup_batch_plan.md) is sent at 2 keys instead of 990, so that
        one parent batch needs several batches per owner node (while set);
        also for a lookup in the middle of an aggregation chain, whose
        rows come back in each batch's CONF
        (cte_lookup_batch_intermediate_plan.md)
+17544: cte_lookup_batch_runRows: one row a signal of the reply of a batch
+       of CTE lookups with rows (a lookup in the middle of an aggregation
+       chain), where a signal normally runs 20: every row after the first
+       comes from a CONTINUEB (while set).
