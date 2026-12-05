@@ -869,6 +869,75 @@ dropped, `.bench_ronsql @<file> 1 100`):
     rows is not in it. The EXPLAIN line of `FRAGS_PER_WORKER` changed
     with step 2, which `ronsql.ronsql_parser_cte` and its `ronsql_jit`
     mirror record.
+  - **A statement that scans a CTE (step 6a, implemented and run
+    2026-12-05):** a finished CTE is held as one part on each data
+    node. Part K is read by the worker that holds fragment K modulo R of
+    the statement's routing table (`Dbspj::cte_scan_start`,
+    `cteScanHoldsPart`), the rule the first scan of a CTE body already
+    uses, so a worker can hold several parts and the NDB API no longer
+    keeps one worker per fragment for these statements:
+    `PARALLEL_SCANS = 1` is then one worker for them too. A worker reads
+    its parts one at a time when the groups go on as rows, and up to its
+    share at once when they feed an aggregation.
+    - Suspected wrong result that this removes, found by reading and not
+      run: with fewer workers than data nodes (a routing table with
+      fewer fragments than data nodes) every worker read every part, so
+      with more than one worker the groups came once per worker. Test
+      `ronsql_cte.ronsql_cte_dd_cte_scan_parts`, cases csp-1 to csp-3.
+    - First run of the test (2026-12-05, debug build, 4 data nodes):
+      all rows right, including csp-1 to csp-3, but csp-11 counted 8 and
+      16 workers (one per fragment) where 1 and 2 were expected. Cause:
+      RonSQL did not ask for parallel scans on the scan of a
+      single-table CTE body, so a statement whose only scans are such
+      bodies (`WITH s AS (... FROM t GROUP BY ...) SELECT ... FROM s`)
+      never asked, and `PARALLEL_SCANS` did nothing for it, since step
+      1. Fixed in `RonSQLPreparer::execute_join` the same day; the
+      scalar MIN/MAX body (an ordered one-row scan) still does not ask.
+      After the fix csp-11 records 1 and 2 workers on every topology,
+      and the test run passed (reported 2026-12-05).
+    - Not done: the share in the main query of a statement that starts
+      with a CTE scan (6b), one CTE body at a time in a worker (6c).
+  - **E0, the forced levels (run 2026-12-05):** the cluster now runs
+    without `NumCPUs=4`, so a data node counts 18 CPUs and its number is
+    36, 18, 9 and 4 at levels 0 to 3 (72, 36, 18 and 8 for a statement).
+    Q3 without a hint, 1 thread, 30 requests: 19.91 ms at level 1,
+    20.16 ms at level 2, 29.10 ms at level 3, four workers each time.
+    Levels 1 and 2 are the same for Q3 because a worker cannot scan more
+    than the 4 fragments of a table; level 3 gives each worker 2. The
+    times do not compare with the earlier ones (41 ms), which had 4 CPUs.
+    - The fixed numbers, same runs: 29.09 ms with `PARALLEL_SCANS = 8`
+      (the same as level 3, so the check passes), 34.49 ms with 4 (four
+      workers, one fragment at a time) and 55.71 ms with 2 (two
+      workers).
+    - The fragment scans started per statement fall with the share: 407
+      with 4 fragments at once, 238 with 2, 154 with 1, and 153 with two
+      workers instead of four. A worker divides its batch over the
+      fragments it scans at once, so with 4 at once a batch ends when
+      one fragment has filled its quarter: about 25 batches per worker
+      against 15 and 9. More fragments at once is still faster (20 ms
+      against 34 ms), but it pays for it in rounds. Input for the batch
+      size work.
+  - **E0 again with `NumCPUs=4` (run 2026-12-05):** every forced level
+    is the run of its fixed number. Level 1 and `PARALLEL_SCANS = 8`:
+    47.15 ms and 48.60 ms, 239 scans started. Level 2 and 4: 57.46 ms
+    and 57.82 ms, 154 scans. Level 3 and 2: 81.12 ms and 80.68 ms, two
+    workers, 153 scans.
+    - **Open: the run without a forced level had a share of 2.** Q3
+      without a hint and without a forced level took 46.95 ms with
+      244.6 scans started per statement, which is one statement with a
+      share of 4 (407 scans) and 29 with a share of 2 (239). I took it
+      as a lone client keeping a 4-CPU node above 45 % busy and so
+      halving its own number. The E1 runs after it showed no effect of
+      the level (reported, output not pasted), so that reading is not
+      confirmed; the run came right after the cluster was restarted.
+      `DUMP 104007 1` (added 2026-12-05, not yet used) makes THRMAN
+      print each change of the level with the CPU usage behind it.
+  - **The evaluation runs** (E0 to E5: the level check, one client,
+    several clients, fewer workers with a larger share, the function,
+    key reads next to the statements) are specified in
+    `parallel_scans_eval/README.md`, with the statement files. They
+    are being run (2026-12-05); the E0 runs above are the results so
+    far.
   - The plan, with the later steps (evaluation, CTEs), was approved on
     2026-12-04.
 
