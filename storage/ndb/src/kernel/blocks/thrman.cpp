@@ -44,12 +44,19 @@
 /**
  * RONDB-1124: the total CPU usage of the block threads, in percent, above
  * which the parallel scans number of this node is halved once, twice and
- * three times (Thrman::calculate_parallel_scans). The same levels as
- * handle_send_delay uses for the send delay.
+ * three times (Thrman::parallel_scans_level), and how far below such a
+ * threshold the usage must be before the number is doubled again.
+ *
+ * The first values were 45, 70 and 90 with no margin. Runs of TPC-H Q3
+ * with 3 clients on a node with 4 CPUs (2026-12-05) showed that the full
+ * number was still the fastest at 80 to 90 percent usage, and that the
+ * level changed several times a second, since a lower number lowers the
+ * usage that the level is taken from.
  */
-#define PARALLEL_SCANS_CPU_LEVEL_1 45
-#define PARALLEL_SCANS_CPU_LEVEL_2 70
+#define PARALLEL_SCANS_CPU_LEVEL_1 65
+#define PARALLEL_SCANS_CPU_LEVEL_2 78
 #define PARALLEL_SCANS_CPU_LEVEL_3 90
+#define PARALLEL_SCANS_CPU_HYSTERESIS 10
 #define NUM_MEASUREMENT_RECORDS (3 * NUM_MEASUREMENTS)
 
 static NdbMutex *g_freeze_mutex = 0;
@@ -338,6 +345,7 @@ void Thrman::execREAD_CONFIG_REQ(Signal *signal) {
     m_parallel_scans_forced_level = RNIL;
     m_parallel_scans_log_changes = false;
     m_parallel_scans_level = 0;
+    m_parallel_scans_cpu_level = 0;
     calculate_parallel_scans(0);
   }
 
@@ -2205,6 +2213,13 @@ void Thrman::check_weights(Uint32 *weights)
  * down to one eighth. So a query is fast when the node is idle, and when
  * the node is busy each query takes less of it and more queries fit.
  *
+ * The level goes up as soon as the usage is above the threshold of a
+ * higher level, and comes down only when the usage is
+ * PARALLEL_SCANS_CPU_HYSTERESIS points or more below the threshold of the
+ * level it is at (parallel_scans_level). Between the two it stays where
+ * it is. The level by the CPU usage is kept up to date while a level is
+ * forced too, so that the forced level leaves no trace when it ends.
+ *
  * 'cpu_usage' is the CPU usage of the block threads over the last 100 ms
  * in percent of what they can use, send time included
  * (update_query_distribution). It counts the scans of the queries that
@@ -2218,27 +2233,40 @@ void Thrman::check_weights(Uint32 *weights)
  * 100 ms. DUMP 104006 prints it and can force the level. DUMP 104007 1
  * makes each change of the level print a line in the node log.
  */
+Uint32
+Thrman::parallel_scans_level(Uint32 level, Uint32 cpu_usage)
+{
+  static const Uint32 threshold[4] = {0,
+                                      PARALLEL_SCANS_CPU_LEVEL_1,
+                                      PARALLEL_SCANS_CPU_LEVEL_2,
+                                      PARALLEL_SCANS_CPU_LEVEL_3};
+  if (level > 3)
+  {
+    level = 3;
+  }
+  while (level < 3 && cpu_usage > threshold[level + 1])
+  {
+    level++;
+  }
+  while (level > 0 &&
+         cpu_usage + PARALLEL_SCANS_CPU_HYSTERESIS <= threshold[level])
+  {
+    level--;
+  }
+  return level;
+}
+
 void
 Thrman::calculate_parallel_scans(Uint32 cpu_usage)
 {
   const Uint32 old_level = m_parallel_scans_level;
   m_parallel_scans_cpu_usage = cpu_usage;
+  m_parallel_scans_cpu_level =
+      parallel_scans_level(m_parallel_scans_cpu_level, cpu_usage);
   Uint32 level = m_parallel_scans_forced_level;
   if (level == RNIL)
   {
-    level = 0;
-    if (cpu_usage > PARALLEL_SCANS_CPU_LEVEL_3)
-    {
-      level = 3;
-    }
-    else if (cpu_usage > PARALLEL_SCANS_CPU_LEVEL_2)
-    {
-      level = 2;
-    }
-    else if (cpu_usage > PARALLEL_SCANS_CPU_LEVEL_1)
-    {
-      level = 1;
-    }
+    level = m_parallel_scans_cpu_level;
   }
   m_parallel_scans_level = level;
   Uint32 scans = (2 * m_num_cpus) >> level;

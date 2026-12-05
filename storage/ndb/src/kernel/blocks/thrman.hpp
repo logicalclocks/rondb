@@ -442,10 +442,12 @@ public:
   Uint32 m_num_cpus;                     // NumCPUs, or the hardware's
   Uint32 m_parallel_scans;               // The number
   Uint32 m_parallel_scans_level;         // 0 (low CPU usage) to 3
+  Uint32 m_parallel_scans_cpu_level;     // The level by the CPU usage
   Uint32 m_parallel_scans_cpu_usage;     // Last CPU usage used, percent
   Uint32 m_parallel_scans_forced_level;  // RNIL: from the CPU usage
   bool m_parallel_scans_log_changes;     // DUMP 104007: print level changes
   void calculate_parallel_scans(Uint32 cpu_usage);
+  static Uint32 parallel_scans_level(Uint32 level, Uint32 cpu_usage);
 };
 
 class ThrmanProxy : public LocalProxy {
