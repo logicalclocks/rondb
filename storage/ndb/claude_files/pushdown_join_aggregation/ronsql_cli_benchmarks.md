@@ -1028,16 +1028,120 @@ dropped, `.bench_ronsql @<file> 1 100`):
     - Each line of the statistics adds up: the fragment requests of the
       three tables are the "fragment scans started" of the CLI in all
       six runs.
-  - **A scan of a CTE keeps its 256 rows a batch for now.** DBLQH sends
-    all rows of such a batch from one signal
-    (`Dblqh::cteScanEmitResults`), and the scheduler counts on a signal
-    sending few; 990 needs that loop to yield first. Decided: a scanned
-    CTE behaves as a table; this is what is left of it.
+  - **A scan of a CTE behaves as a table (decided 2026-12-05;
+    implemented and first tested that day).** This is the scan whose
+    groups go to DBSPJ as the parent rows of the next table: in a CTE
+    body, or in an aggregating main query. Two changes:
+    - **DBLQH takes real-time breaks** (`Dblqh::cteScanEmitResults`,
+      `continueCteScanEmit`). It sent every row of a batch, up to 256
+      TRANSID_AI, from the signal that asked for them, which breaks the
+      rule that a signal executes for about 10 microseconds. Now it
+      estimates the time it has executed and goes on from a CONTINUEB
+      when the estimate reaches 10 microseconds: about 23 rows of a few
+      words between breaks. For the time of a break the request of the
+      batch, its counts and its AttrInfo are in the scan's record. This
+      applies to every scan of a CTE that sends rows, also the one to
+      the API.
+    - **DBSPJ chooses the batch**, by the rule of a table: 990 rows, at
+      most 4096 divided by the scanned tables of the join. A scan of a
+      CTE whose rows go to the API keeps the API's batch, at most 256.
+      A data node older than 26.10.1 has no break and is asked for at
+      most 256 (`ndbd_support_cte_scan_rt_break`).
+  - **The other loops over the groups of an aggregation break by the
+    same estimate (2026-12-05, implemented and first tested that
+    day).** They handled a
+    fixed 256 groups between two real-time breaks (the finalize passes
+    1024, a batch of CTE lookups its 64 keys), whatever the work on a
+    group. One estimate now serves all of them (`AGG_LOOP_BREAK_NS` and
+    `AggLoopCost` in `DblqhMain.cpp`): a time for each group by what the
+    loop does with it, plus 8 ns for each word of the group that is
+    copied, and a break at 10 microseconds. The rule that came out of
+    the review: a large batch between the nodes, few rows a signal.
+
+    | Loop | A group is | ns a group | Groups a signal, about |
+    |---|---|---|---|
+    | CTE scan that sends rows (`cteScanEmitResults`) | a row in a signal of its own | 350 | 23 |
+    | Result of a main aggregation (`continueJoinAggSend`) | the same | 350 | 23 |
+    | A group the filter of a CTE scan rejects | not sent | 120 | 83 |
+    | CTE scan that feeds an aggregation (`cteScanAggFeed`) | fed to the other aggregation | 250 | 30 |
+    | Batch of CTE lookups (`cteLookupBatchExec`) | a key probed (150) and fed or made a row (250) | 400 | 23 |
+    | Merge of the threads' tables (`continueJoinAggMerge`) | merged | 150 | 66 |
+    | Redistribution, sender (`continueJoinAggRedistribute`) | packed for its owner node | 150 | 40 |
+    | The same, a group that stays on the node | hashed | 80 | 125 |
+    | Redistribution, receiver and its queue (`processRedistQueue`) | merged from another node | 200 | 34 |
+    | Finalize passes: AVG, LIMIT, COUNT 0 | visited | 100 | 100 |
+    | Pages of the redistribution queue freed | a page | 150 | 66 |
+    | DBSPJ, rows of a lookup batch's reply (`cte_lookup_batch_runRows`) | a row run as a TRANSID_AI's | 500 | 20 |
+
+    - 350 ns is the maintainer's figure for a row of a CTE scan and 8 ns
+      a word the table scan's; the others are estimates set in
+      proportion and are not measured. The groups a signal are for a
+      group of about 12 words where words count. Debug builds keep
+      their 2 groups a signal in the merge and the result send.
+    - Three loops had no limit on part of their work and have one now:
+      the groups a filter rejects (both CTE scans), the groups that stay
+      on the node during redistribution, and the merge, which took up to
+      256 groups from each thread's table, one table after the other
+      without a break.
+    - **Redistribution keeps its requests of 8 kB.** Neither end
+      handles a request in one signal:
+      - the sender fills a request over several signals. Its open
+        requests were in an array of the block shared by all states, so
+        each signal had to send what it had; they are now allocated
+        with the state (`JoinAggregationState::m_redist_batch_page`)
+        and a request is sent when it is full;
+      - the receiver merges what its signal has time for, about 34
+        groups, and puts the rest of the request in the queue it
+        already has for groups that come too early, which a drain
+        merges in signals of its own.
+      A first version (the same day) instead ended a request at 34
+      groups and sent the open requests at each break; that made the
+      requests about 2 kB, and was dropped in review.
+      A request needs no round trip. The only wait is flow control: the
+      sender waits for a CONF once per 128 kB sent to all nodes together
+      (`REDIST_MAX_BATCH_BYTES`, raised from 64 kB in the same review),
+      and the receiver sends that CONF when the request arrives, before
+      it merges.
+    - **A batch of CTE lookups is up to 990 keys, where it was 64**
+      (`CteLookupBatchReq::MaxKeys`; the 7000 words of a request still
+      apply), so the keys a parent batch has for one owner go in one
+      request. DBLQH probes about 23 keys a signal and goes on from a
+      CONTINUEB; at the first break the request and its sections are
+      copied to a buffer of their own. For a lookup in the middle of an
+      aggregation chain the rows come back in the reply, and DBSPJ runs
+      them 20 a signal, where it ran the whole reply. One thing this
+      changes: the 64-key batches of one parent batch went to different
+      threads of the owner at the same time; one large batch is probed
+      by one thread, a signal at a time.
+  - **First test runs of the breaks (2026-12-05, debug build).**
+    - `ndb_push_agg.testCteProtocol` failed at ID-1 with a timeout on
+      its CTE scan, then passed. The continuation after a break asked
+      DBLQH's host record whether the requester had failed; the record
+      holds data nodes only and says "down" for an API node, which is
+      what a block test is, so the scan was dropped without a reply.
+      Both continuations now ask through `Dblqh::cteRequesterDown`,
+      which looks only at a requester that is a data node.
+    - `ndb_push_agg_dist.testCteCancellation` failed once in its 5153
+      case in a run with 8 workers (the query got its 1860, the node
+      that should crash on the CANCEL did not, nothing in the node
+      logs), then passed 12 times out of 12 with 4 workers. Not
+      explained, and not tied to this work by the code or the logs.
   - **Later phase, decided:** a smaller batch when the load is high.
   - Test: `ronsql_cte.ronsql_cte_dd_batch_size` (`body_batch_size.inc`,
     `batch_size_cases.inc`), bs-1 to bs-9, each statement with the
     API's batch and with DBSPJ's; recorded 2026-12-05, mirrors
-    generated.
+    generated. Added for the scan of a CTE, recorded the same day
+    with their mirrors: bs-10 to bs-12
+    (`batch_size_cte_scan_cases.inc`), and
+    `ronsql_cte.ronsql_cte_dd_batch_size_break` (debug builds; error
+    insert 5165, a break after every group): the same three statements,
+    rows to the API over several batches, and a filter that rejects
+    most groups. The table below a scanned CTE is read by key in all of
+    them: RonSQL refuses a scanned table there, which a fourth case
+    showed at its first run (2026-12-05) and was dropped for. For the lookup batch:
+    `ronsql_cte.ronsql_cte_dd_cte_batch_break` (debug builds; error
+    inserts 5166 and 17544, a break after every key and row) runs the
+    five statements of the cap test (`cte_batch_cap_cases.inc`).
 
 ### Q4: the CTE starts from the orders of the quarter
 
