@@ -1126,6 +1126,199 @@ dropped, `.bench_ronsql @<file> 1 100`):
       that should crash on the CANCEL did not, nothing in the node
       logs), then passed 12 times out of 12 with 4 workers. Not
       explained, and not tied to this work by the code or the logs.
+  - **What a real-time break costs (measured 2026-12-05).** With the
+    limit fixed at 10 microseconds the CTE queries lost time against a
+    build one to two days older: Q18 4.11x to 2.92x faster than MySQL
+    (about 163 to 229 ms), Q4 2.83x to 2.38x, Q16 7.97x to 7.27x, Q21
+    1.8x to 1.74x. The parallel scans level was not the cause (forced to
+    0: Q18 219 ms against 226 and 230). `DUMP 2369 <ns>` sets the limit
+    at run time; Q18, one client, 15 requests a point:
+
+    | Limit | Q18 average | Breaks a node, estimated |
+    |---|---|---|
+    | 1 ms | 154.3 ms | 80 |
+    | 100 µs | 182.4 ms | 800 |
+    | 50 µs | 172.1 ms | 1600 |
+    | 25 µs | 185.4 ms | 3200 |
+    | 20 µs | 191.0 ms | 4100 |
+    | 15 µs | 208.2 ms | 5400 |
+    | 10 µs | 234.0 ms | 8100 |
+
+    - **A break costs about 10 microseconds**: 80 ms more for about
+      8000 more breaks a node, and the points between lie on that line
+      within the spread of a run (about 10 ms; the 100 µs point is above
+      the 50 µs one). At a fixed 10 microseconds a loop spends as long
+      on its breaks as on its work.
+    - Where the 10 microseconds go is not found: in the code a break is
+      a CONTINUEB to the own block, one pass of the thread's loop and a
+      few lookups on re-entry.
+    - The level lines of the same runs show a Q18 request as about
+      100 ms at 72 % CPU (the scan of `lineitem`) and then about 100 ms
+      at 28 %, one thread: the merge, the redistribution and the CTE
+      scan, on the owner's LDM thread.
+    - A limit that follows the signals waiting for the thread (100
+      microseconds with few waiting) was written in answer to this and
+      taken out again on 2026-12-07, never built: the cost was in the
+      scheduler, see below. The limit is fixed; `DUMP 2369 <ns>` sets
+      it for measuring.
+    - **The break count above is my estimate, not a count**, so "10
+      microseconds a break" is not measured. The maintainer's figure for
+      the switch to another signal is much less than a microsecond,
+      which puts the cost in the code of the loops.
+    - **Timing under a debug flag (2026-12-07)**:
+      `DEBUG_SIGNAL_LOOP_TIME` in `vm/SignalLoopTime.hpp`, compiled in,
+      also in a release build. For each loop and thread it counts the
+      signals, the loops (groups, keys, rows or pages) and the time by
+      the clock, with the loop's own estimate next to it; fits
+      `time = a + b * loops` over the signals when their loops differ
+      (a: what a signal costs whatever it handles, b: one loop); sorts
+      the signals by time; and for each CONTINUEB measures the time from
+      the end of the signal that sent it, with the signals the thread
+      executed between (by the signal ids of `mt.cpp`). A CONTINUEB
+      that was the thread's next signal gives the cost of the switch
+      itself. `DUMP 2370` prints the counters of every thread to the
+      node log and clears them. Covered: the eleven loops of DBLQH
+      (merge, result send, redistribution sender, receiver and queue,
+      CTE scan rows and feed, CTE lookup keys, finalize, page free,
+      teardown) and the reply rows of a CTE lookup batch in DBSPJ. Not
+      covered: the page free loop of `DblqhProxy.cpp`.
+    - **Measured 2026-12-07** (release build, Q18, 11 statements a run,
+      three fixed limits with `DUMP 2369`; data node 1, node 2 is the
+      same within a tenth). Time a loop by the clock, against the
+      estimate:
+
+      | Loop | Estimate | Measured a loop | A signal at the "10 µs" limit |
+      |---|---|---|---|
+      | Merge | 150 ns | 56 to 77 ns | 4.7 µs |
+      | Redistribution, sender | 136 to 156 ns | 29 to 44 ns | 2.7 µs |
+      | Redistribution, receiver | 272 ns | 27 to 39 ns (full requests) | 3.2 µs |
+      | Redistribution, queue | 271 ns | 36 to 56 ns | 1.1 µs |
+      | CTE scan, group rejected | 120 ns | 40 to 47 ns | 4.0 µs |
+
+      The estimates are 2 to 8 times too high, so a signal meant to
+      execute 10 microseconds executed 1 to 5. A row sent by a CTE scan
+      is not measured: Q18 rejects nearly every group.
+    - **The time from a signal's end to its CONTINUEB's start, with no
+      other signal of the thread between: 10.7 to 12.5 microseconds on
+      average, least 1.5 to 2.2, most 28 to 46** (about 37000 such
+      CONTINUEBs on node 1 at the 10 µs limit). At that limit a node
+      executed about 22 ms a statement in these loops and waited about
+      65 ms for its own CONTINUEBs.
+    - **Why (read from the code, not measured):** the cluster runs with
+      `NumCPUs = 4`, and the automatic thread configuration then makes
+      all four block threads receive threads (no LDM thread, no send
+      thread; the node log says `recv,recv,recv,recv`). DBLQH executes
+      in `mt_receiver_thread_main`, whose loop polls its sockets on
+      every pass (`pollReceive`, a system call unless transporters are
+      left from the poll before). A thread whose only work is its own
+      CONTINUEB makes one pass a signal. The loop of an LDM thread
+      (`mt_job_thread_main`) has no system call.
+    - Not explained: on one thread of node 1 every CONTINUEB of the
+      merge and the CTE scan had exactly one other signal between it and
+      its sender.
+    - **The fix, in the scheduler (maintainer's design, 2026-12-07): a
+      round goes on with the signals the thread sent to itself**
+      (`run_own_signals` in `mt.cpp`). A round of
+      `run_job_buffers` executes what was in the job buffers when it
+      started, so a CONTINUEB waited for the next round, behind the
+      flush, the send, the time queues and, in a receive thread, the
+      poll. Now a round that has executed what it found reads the
+      thread's own job buffer again and goes on, until it has executed
+      75 signals, each look counting as 2: a job that sends itself one
+      signal a signal gets 25 a round. No look while a job buffer is
+      congested. The same limit holds in a receive thread, whose rounds
+      otherwise end at 10 signals. A table scan gains too: its break is
+      an `ACC_CHECK_SCAN` to its own thread, and the rows it executes
+      without a break count as signals of the round
+      (`m_extra_signals`). `DUMP 507 <signals>` sets the limit, 0 turns
+      it off, for comparing on one build.
+    - **Measured with the fix (2026-12-07, one build, `DUMP 507 0`
+      against `75`, Q18, 11 statements, the 10 µs limit):** the time
+      from a signal's end to its CONTINUEB's start, nothing between,
+      went from 10.8 to 12.0 microseconds on average to 0.49 to 0.83
+      (merge, redistribution sender, CTE scan) and 0.07 (redistribution
+      queue). The least is below the clock's step of 42 ns; the most is
+      still 29 to 62 microseconds, the signal in 25 that ends a round.
+      The time a loop fell to what it was without breaks (merge 74 to
+      61-66 ns, CTE scan 46 to 39 ns). The maintainer reports Q18
+      almost 3 times faster. That is more than these loops waited (about
+      65 ms a statement on a node, of 234 ms), so the scans of the
+      tables gained as well; they are not instrumented.
+    - **The estimates are set from the measurements, with a margin for
+      other groups** (2026-12-07, in three steps: after Q18, after Q1 to
+      Q5 and after Q6 to Q22, about 20 million groups of 8 to 135
+      words). Measured, ns a group
+      of w words, and the estimate:
+
+      | A group | Measured | Estimate |
+      |---|---|---|
+      | Merged from another thread's table | 51-116, not by w | 130 |
+      | Stays on its node | about 19 (w 9) | 30 + 2 a key word |
+      | Packed for another node | about 23 + 4 w | 40 + 5 w |
+      | Of another node, merged on arrival | 25 + 2 w | 30 + 3 w |
+      | Of another node, merged from the queue | 20-31, to 94 (w 15) | 50 + 3 w |
+      | Rejected by a CTE scan's filter | 39-47 | 70 |
+      | Fed by a CTE scan, target has groups | 87-160 (w 14-25), 190 (w 132) | 170 + w |
+      | Fed by a CTE scan, target has no GROUP BY | 37 (w 8) | 60 + w |
+      | Sent as a row by a CTE scan | 200-376 (w 120) | 350 + w |
+      | Sent as a row of the result | 40 (w 17), 97 (28), 145 (43) | 20 + 4 w |
+      | A page freed | 41-62 (104 pages) | 100 |
+
+      The signals of those statements should then execute 4 to 9
+      microseconds, where the first figures (all with 8 ns a word) made
+      them execute 1 to 5. That the cheap feed is the one to a target
+      without GROUP BY is an inference. Still estimates: a key of a
+      lookup batch (150 + 8 a word), its feed (250), a finalize visit
+      (100). A debug build breaks after 2 microseconds of the estimate,
+      so that the tests take the continuations about as often as
+      before.
+    - **The signals a receive thread executes before it polls its
+      sockets (maintainer, 2026-12-07):** 75 in a
+      node without LDM threads, where the receive threads execute
+      everything (the test cluster), and 20 in a node with LDM threads,
+      where a receive thread assists and should get back to its
+      sockets. It was 10 in both. The same limit ends a round that goes
+      on with the thread's own signals, so in a node with LDM threads a
+      receive thread executes 7 signals of such a job a round, not 25.
+      The main thread, whose rounds followed the receive threads' 10,
+      ends them at 75 as the other block threads.
+      The node log says which limit a node uses (`NDBMT: a receive
+      thread executes at most ...`).
+    - **These limits cannot be changed in a production binary**
+      (maintainer, 2026-12-07). The time a loop
+      executes before its break (`DUMP 2369`), the signals of a round
+      that goes on with the thread's own signals (`DUMP 507`) and the
+      signals a receive thread executes before it polls (`DUMP 103017`,
+      which every binary took until now) are constants, or set once
+      when the node starts. Only a build with `DEBUG_SIGNAL_LOOP_TIME`
+      takes a new value from those DUMP codes; any other build writes
+      to the node log that it does not.
+    - **State at the commit (2026-12-07):** the scheduler change and
+      the first-step estimates were built with the flag and measured as
+      above. The final estimates, the receive and main thread limits
+      and the restriction of the DUMP codes were built without the flag
+      and run on the test cluster by the maintainer ("numbers look
+      really good now"); the node log shows the receive threads at 75
+      signals. The loop times with the final estimates are not
+      measured: that takes a build with the flag. The general NDB
+      suites, the restart tests and a node with LDM threads have not
+      been run with the scheduler change as far as these notes know.
+    - **Found in the Q6 to Q22 run, not changed:**
+      - **A CTE lookup batch held about one key**: 294,000 requests for
+        317,000 keys on the two nodes, 693 of them continued. A request
+        cost 0.5 to 0.7 microseconds in DBLQH and its reply 0.27 in
+        DBSPJ. Read from the code, not measured: `cte_lookup_append`
+        sends every open buffer whenever the request has 128 or more
+        signals outstanding (`MildlyCongestedLimit`), and DBSPJ's
+        congestion control holds a request at about that level through
+        a large batch, so nearly every key goes alone.
+      - With the first-step estimates 5 % of the merge signals took 16
+        microseconds or more and 1.3 % took 32 or more.
+      - 6 % of the result-send signals took 8 to 32 microseconds with
+        no more rows than the others. Not explained.
+      - A redistribution request is 8 kB, 120 to 170 groups of these
+        statements, so its receiver's signal is 4 to 8 microseconds
+        whatever the estimate allows.
   - **Later phase, decided:** a smaller batch when the load is high.
   - Test: `ronsql_cte.ronsql_cte_dd_batch_size` (`body_batch_size.inc`,
     `batch_size_cases.inc`), bs-1 to bs-9, each statement with the
