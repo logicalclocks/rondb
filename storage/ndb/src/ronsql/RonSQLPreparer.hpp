@@ -766,6 +766,24 @@ private:
   void check_table_qualifiers(const char* database);
   void reject_qualified_cte_references();
   void reject_cte_references_in_subqueries();
+  // RONDB-1124: a scalar subquery of the main WHERE that reads a CTE
+  // becomes a CTE of its own, and its node an I_CTE_SCALAR.
+  void rewrite_cte_scalar_subqueries();
+  static bool ce_has_cte_scalar(const ConditionalExpression* ce);
+  static const ConditionalExpression* find_cte_scalar(
+      const ConditionalExpression* ce);
+  Uint32 cte_scalar_def_idx(const ConditionalExpression* node) const;
+  void emit_cte_scalar_comparison(NdbInterpretedCode& code,
+                                  QueryScope& scope, Uint32 op_idx,
+                                  NdbDictionary::Table* virtTab,
+                                  ConditionalExpression* atom,
+                                  Uint32 linked_base, Uint32 fail_label);
+  // Set by emit_root_op around the filter of a scanCte root whose WHERE
+  // has an I_CTE_SCALAR: the index of the CTE the node stands for (-1
+  // elsewhere) and the number of its outputs, which DBLQH puts in front
+  // of the scanned CTE's own columns in the filter's linked buffer.
+  Int32 m_filter_linked_cte = -1;
+  Uint32 m_filter_linked_cte_cols = 0;
   void resolve_access();
   bool access_is_cte(const LexCString& name, Uint32 scope) const;
   bool access_is_derived_table(const LexCString& name) const;

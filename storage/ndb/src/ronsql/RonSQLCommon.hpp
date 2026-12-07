@@ -417,7 +417,9 @@ struct ConditionalExpression
     } having_agg;
     struct
     {
-      SelectStatement *stmt;  // op == T_EXISTS or I_SUBQUERY
+      SelectStatement *stmt;  // op == T_EXISTS or I_SUBQUERY; for
+                              // op == I_CTE_SCALAR the body of the CTE
+                              // that the subquery became
     } subquery;
     struct
     {
@@ -551,6 +553,15 @@ struct SelectStatement
   // aggregate slots, subset-key CTE_LOOKUP consumers.  Set by
   // detect_single_row_ctes() during parse(); no AST rewrite.
   bool is_single_row_cte = false;
+  // RONDB-1124: this statement was a scalar subquery of the main WHERE
+  // that reads a CTE, and is now the body of a CTE at the end of the WITH
+  // list (RonSQLPreparer::rewrite_cte_scalar_subqueries()).  The CTE is
+  // emitted with CTE_EXPORT_SCALAR, so that the filter of the main
+  // query's CTE scan reads its result as a linked column.
+  bool is_scalar_subquery_cte = false;
+  // The scope of the authorization inventory this statement was parsed in
+  // (RonSQLPreparer::m_access_scopes); 0 for the main statement.
+  Uint32 access_scope = 0;
   char* sql_begin = NULL;  // Start of inner query SQL (points into original buffer)
   char* sql_end = NULL;    // End of inner query SQL
   // Original SELECT list, retained for subquery decorrelation.

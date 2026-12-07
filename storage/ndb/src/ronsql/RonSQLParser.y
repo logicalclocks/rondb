@@ -239,6 +239,9 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 // need to be declared here but aren't used in the lexer or parser.
 %token I_MYSQL_TIME
 %token I_IN_SUBQUERY I_SUBQUERY I_CORR_SCALAR
+// RONDB-1124: the result of a scalar subquery that reads a CTE, made a CTE
+// of its own (RonSQLPreparer::rewrite_cte_scalar_subqueries()).
+%token I_CTE_SCALAR
 
 /*
  * MySQL operator presedence, strongest binding first:

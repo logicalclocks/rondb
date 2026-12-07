@@ -810,6 +810,7 @@ condition_children(Expression& ce)
     return {ce.corr_scalar.cmp_expr, ce.corr_scalar.key_expr};
   case T_EXISTS:
   case I_SUBQUERY:
+  case I_CTE_SCALAR:
   case T_IDENTIFIER:
   case T_INT:
   case T_FLOAT:
@@ -1220,6 +1221,192 @@ RonSQLPreparer::register_main_outputs()
   }
   return has_aggregate_outputs || has_having_aggregates ||
          has_subquery_agg_outputs;
+}
+
+/*
+ * RONDB-1124: a scalar subquery that reads a CTE.
+ *
+ * A subquery of the WHERE runs before the statement, as a statement of
+ * its own without the WITH list, so one that reads a CTE was refused
+ * (reject_cte_references_in_subqueries()).  This makes it part of the
+ * statement instead:
+ *
+ *   WITH stock AS (...)
+ *   SELECT ... FROM stock
+ *   WHERE stock.v > (SELECT SUM(v) FROM stock) * 0.0001
+ *
+ * The subquery's statement becomes the body of a CTE at the end of the
+ * WITH list (is_scalar_subquery_cte), where it sees every CTE of the
+ * statement, and its node becomes an I_CTE_SCALAR that stands for that
+ * CTE's one result.  The CTE is emitted with CTE_EXPORT_SCALAR and the
+ * scan of the main query's first table with setCteScanLinkedCte(): the
+ * data nodes hand the result to the scan's filter as a linked column,
+ * and emit_cte_scalar_comparison() writes the comparison.  The subquery
+ * machinery (analyze_subqueries(), execute_subqueries()) never sees the
+ * node.
+ *
+ * Rewritten when, as written:
+ *  - the first table of the main FROM is a CTE (its scan gets the filter);
+ *  - the subquery is one side of a comparison that is a top-level AND
+ *    term of the main WHERE, alone or with a numeric constant by + - * /
+ *    (a division only as subquery / constant), and the other side is a
+ *    column;
+ *  - the subquery reads one CTE and nothing else, has one output, an
+ *    aggregate, and no GROUP BY, HAVING, ORDER BY, LIMIT or subquery;
+ *  - it is the only such subquery of the statement: a scan takes the
+ *    result of one CTE.
+ * Any other subquery that reads a CTE keeps the refusal.  What the
+ * rewrite cannot see here (the column must be an output of the scanned
+ * CTE, the root must be scanned, the types numeric) is checked where
+ * the plan is known, and refused there.
+ */
+static bool
+is_numeric_constant_ce(const ConditionalExpression* ce)
+{
+  return ce != NULL && (ce->op == T_INT || ce->op == T_FLOAT);
+}
+
+/* The I_SUBQUERY of a comparison operand that is a scalar subquery alone
+ * or with a numeric constant by + - * /; NULL for any other operand. */
+static ConditionalExpression*
+scalar_subquery_operand(ConditionalExpression* ce)
+{
+  if (ce == NULL) return NULL;
+  if (ce->op == I_SUBQUERY) return ce;
+  if (ce->op != T_PLUS && ce->op != T_MINUS && ce->op != T_MULTIPLY &&
+      ce->op != T_SLASH)
+    return NULL;
+  ConditionalExpression* l = ce->args.left;
+  ConditionalExpression* r = ce->args.right;
+  if (l == NULL || r == NULL) return NULL;  // unary minus
+  if (l->op == I_SUBQUERY && is_numeric_constant_ce(r)) return l;
+  if (r->op == I_SUBQUERY && is_numeric_constant_ce(l) && ce->op != T_SLASH)
+    return r;
+  return NULL;
+}
+
+void
+RonSQLPreparer::rewrite_cte_scalar_subqueries()
+{
+  SelectStatement& root = m_context.ast_root;
+  if (root.cte_list == NULL || root.derived_table != NULL ||
+      root.root_table == NULL || root.where_expression == NULL)
+    return;
+  if (root.root_table->database.str != NULL ||
+      find_cte_definition(root.root_table->name) == NULL)
+    return;
+
+  ConditionalExpression* conjuncts[MAX_WHERE_CONJUNCTS];
+  Uint32 num_conjuncts = 0;
+  flatten_and_conjuncts(root.where_expression, conjuncts, &num_conjuncts);
+
+  ConditionalExpression* found = NULL;
+  for (Uint32 i = 0; i < num_conjuncts; i++)
+  {
+    ConditionalExpression* cmp = conjuncts[i];
+    if (cmp->op != T_EQUALS && cmp->op != T_NOT_EQUALS &&
+        cmp->op != T_LT && cmp->op != T_LE &&
+        cmp->op != T_GT && cmp->op != T_GE)
+      continue;
+    ConditionalExpression* left = cmp->args.left;
+    ConditionalExpression* right = cmp->args.right;
+    if (left == NULL || right == NULL) continue;
+    ConditionalExpression* node = NULL;
+    if (left->op == T_IDENTIFIER)
+      node = scalar_subquery_operand(right);
+    else if (right->op == T_IDENTIFIER)
+      node = scalar_subquery_operand(left);
+    if (node == NULL) continue;
+
+    const SelectStatement* s = node->subquery.stmt;
+    if (s == NULL || s->access_scope == 0 ||
+        s->access_scope >= m_access_scopes.size())
+      continue;
+    if (s->root_table == NULL || s->root_table->database.str != NULL ||
+        find_cte_definition(s->root_table->name) == NULL)
+      continue;  // reads a stored table: an ordinary subquery
+    if (s->joins != NULL || s->groupby_columns != NULL ||
+        s->having_expression != NULL || s->orderby_columns != NULL ||
+        s->limit >= 0)
+      continue;
+    if (s->outputs == NULL || s->outputs->next != NULL ||
+        (s->outputs->type != Outputs::Type::AGGREGATE &&
+         s->outputs->type != Outputs::Type::AVG))
+      continue;
+    if (ce_has_subquery(s->where_expression)) continue;
+    if (found != NULL) return;  // two of them: neither is rewritten
+    found = node;
+  }
+  if (found == NULL) return;
+
+  SelectStatement* body = found->subquery.stmt;
+
+  // A name no CTE of the statement has.  It is shown by EXPLAIN and in
+  // the messages about the body.
+  char* name = m_amalloc->alloc_exc<char>(32);
+  Uint32 n = 1;
+  do
+  {
+    snprintf(name, 32, "ronsql_subquery_%u", n++);
+  } while (find_cte_definition(LexCString{name, strlen(name)}) != NULL);
+
+  CteDefinition* def =
+      new (m_amalloc->alloc_exc<CteDefinition>(1)) CteDefinition();
+  def->name = LexCString{name, strlen(name)};
+  def->stmt = body;
+  def->next = NULL;
+  CteDefinition* last = root.cte_list;
+  while (last->next != NULL) last = last->next;
+  last->next = def;
+  body->is_scalar_subquery_cte = true;
+
+  // In the authorization inventory the body is a CTE body now: it reads
+  // CTEs, and it sees all of the WITH list as written (the names were
+  // entered before this ran; a statement with a derived table is not
+  // rewritten, so they are the WITH list alone).
+  AccessScope& scope = m_access_scopes[body->access_scope];
+  scope.is_cte_body = true;
+  scope.visible_ctes = m_access_cte_names.size();
+
+  found->op = I_CTE_SCALAR;
+}
+
+/* Whether the expression has an I_CTE_SCALAR (in the same SELECT scope). */
+bool
+RonSQLPreparer::ce_has_cte_scalar(const ConditionalExpression* ce)
+{
+  return find_cte_scalar(ce) != NULL;
+}
+
+const ConditionalExpression*
+RonSQLPreparer::find_cte_scalar(const ConditionalExpression* ce)
+{
+  if (ce == NULL) return NULL;
+  if (ce->op == I_CTE_SCALAR) return ce;
+  const ConditionChildren children = condition_children(*ce);
+  const ConditionalExpression* found = find_cte_scalar(children.first);
+  if (found != NULL) return found;
+  return find_cte_scalar(children.second);
+}
+
+/* The index in the WITH list of the CTE an I_CTE_SCALAR node stands for:
+ * the one whose body is the node's statement. */
+Uint32
+RonSQLPreparer::cte_scalar_def_idx(const ConditionalExpression* node) const
+{
+  ronsql_require_bug(node != NULL && node->op == I_CTE_SCALAR,
+                     "A CTE index was asked for a node that is no "
+                     "I_CTE_SCALAR.");
+  Uint32 idx = 0;
+  for (const CteDefinition* cte = m_context.ast_root.cte_list;
+       cte != NULL; cte = cte->next, idx++)
+  {
+    if (cte->stmt == node->subquery.stmt) return idx;
+  }
+  ronsql_require_bug(false,
+                     "The CTE of a subquery that reads a CTE is not in the "
+                     "WITH list.");
+  return 0;  // unreachable
 }
 
 void
@@ -1690,6 +1877,9 @@ RonSQLPreparer::parse()
     }
     // Before the rewrites below resolve CTE names without the qualifier.
     reject_qualified_cte_references();
+    // RONDB-1124: before the refusal below, which the subquery it makes
+    // a CTE then passes.
+    rewrite_cte_scalar_subqueries();
     reject_cte_references_in_subqueries();
     // RONDB-1167: FROM (SELECT ...) alias becomes the statement over the
     // tables of the derived table, or a statement over a CTE.  First, so
@@ -5661,6 +5851,21 @@ RonSQLPreparer::classify_where_by_table(QueryScope& scope,
   for (Uint32 i = 0; i < num_conjuncts; i++)
   {
     Int32 table_idx = classify_ce_table_resolved(scope, conjuncts[i]);
+
+    // RONDB-1124: the result of a subquery that reads a CTE reaches the
+    // filter of a scanCte root only (rewrite_cte_scalar_subqueries()).
+    // The conjunct must be one of the first table, a CTE; whether that
+    // CTE is scanned is checked when its access is decided
+    // (emit_root_op, emit_cte_scalar_comparison).
+    if (ce_has_cte_scalar(conjuncts[i]))
+    {
+      require_unsupported(
+          table_idx == 0 && scope.join_plan.num_ops > 0 &&
+              scope.join_plan.ops[0].type == JoinOp::CTE_SCAN,
+          "A subquery that reads a CTE is supported only in a comparison "
+          "with an output column of the first table of the main FROM, "
+          "which must be a CTE.");
+    }
 
     // A subquery's result replaces its node only at execution time
     // (substitute_subquery_results), after this split and after the
@@ -16181,6 +16386,11 @@ RonSQLPreparer::execute_join()
           (cteHasLimit ? QN_CteSubtreeNode::CTE_LIMIT : 0) |
           (is_single_group_cte_body(cs, cte->stmt)
                ? QN_CteSubtreeNode::CTE_SINGLE_GROUP
+               : 0) |
+          // RONDB-1124: the body was a subquery of the main WHERE: the
+          // filter of the main query's CTE scan reads its result.
+          (cte->stmt->is_scalar_subquery_cte
+               ? QN_CteSubtreeNode::CTE_EXPORT_SCALAR
                : 0);
       require_qb(qb, qb->defineCte(c, defineSrcTab, *cteAgg, cteDepMask,
                                    cteFlags) == 0,
@@ -17608,8 +17818,38 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
     }
     else if (ra.filter != NULL)
     {
+      // RONDB-1124: the filter compares with the result of a subquery
+      // that reads a CTE (rewrite_cte_scalar_subqueries()).  The scan is
+      // given that CTE: the data nodes put its outputs in front of the
+      // scanned CTE's columns in the filter's linked buffer, and
+      // emit_cte_lookup_filter counts the positions from there.
+      const ConditionalExpression* linked_scalar =
+          find_cte_scalar(ra.filter);
+      if (linked_scalar != NULL)
+      {
+        const Uint32 linked_cte = cte_scalar_def_idx(linked_scalar);
+        Uint32 linked_cols = 0;
+        for (const Outputs* o = linked_scalar->subquery.stmt->outputs;
+             o != NULL; o = o->next) linked_cols++;
+        require_run(rootOpts.setCteScanLinkedCte(linked_cte) == 0,
+                    "Failed to give the CTE_SCAN root the CTE its filter "
+                    "reads.");
+        m_filter_linked_cte = Int32(linked_cte);
+        m_filter_linked_cte_cols = linked_cols;
+      }
       // emit_cte_lookup_filter finalises the program.
-      emit_cte_lookup_filter(code, scope, /*op_idx=*/0, cte_vt, ra.filter);
+      try
+      {
+        emit_cte_lookup_filter(code, scope, /*op_idx=*/0, cte_vt, ra.filter);
+      }
+      catch (...)
+      {
+        m_filter_linked_cte = -1;
+        m_filter_linked_cte_cols = 0;
+        throw;
+      }
+      m_filter_linked_cte = -1;
+      m_filter_linked_cte_cols = 0;
       require_run(rootOpts.setInterpretedCode(code) == 0,
                   "Failed to set interpreted code on CTE_SCAN root.");
     }
@@ -19626,6 +19866,242 @@ RonSQLPreparer::emit_cte_temporal_filter_atom(
   require_prm(rc == 0, "CTE_LOOKUP filter: failed to emit temporal branch.");
 }
 
+/*
+ * RONDB-1124: one comparison of the filter of a scanCte root, between an
+ * output of the scanned CTE and the result of a subquery that reads a CTE
+ * (an I_CTE_SCALAR, see rewrite_cte_scalar_subqueries()), alone or with a
+ * numeric constant by + - * /.
+ *
+ * The data nodes put the result of the subquery's CTE in front of the
+ * scanned CTE's own columns in the filter's linked buffer
+ * (NdbQueryOptions::setCteScanLinkedCte): the result is at position 0
+ * and the column at linked_base + its position, where linked_base is the
+ * number of outputs of the subquery's CTE (one).  Both are loaded into
+ * typed registers, the constant is applied as a DOUBLE, and the
+ * registers are compared: the data node compares integers and doubles
+ * that way.  A NULL on either side (a SUM, MIN, MAX or AVG over no row)
+ * rejects the row, as an unknown comparison does.
+ *
+ * Known difference: MySQL computes a DECIMAL result times a DECIMAL
+ * constant exactly; here it is a DOUBLE, so a value exactly at the limit
+ * can fall on the other side.
+ */
+/* The types emit_cte_scalar_comparison() loads into a typed register and
+ * compares as numbers: the integers, FLOAT and DOUBLE. */
+static bool
+cte_scalar_number_type(NdbDictionary::Column::Type t)
+{
+  switch (t) {
+  case NdbDictionary::Column::Tinyint:
+  case NdbDictionary::Column::Tinyunsigned:
+  case NdbDictionary::Column::Smallint:
+  case NdbDictionary::Column::Smallunsigned:
+  case NdbDictionary::Column::Mediumint:
+  case NdbDictionary::Column::Mediumunsigned:
+  case NdbDictionary::Column::Int:
+  case NdbDictionary::Column::Unsigned:
+  case NdbDictionary::Column::Bigint:
+  case NdbDictionary::Column::Bigunsigned:
+  case NdbDictionary::Column::Float:
+  case NdbDictionary::Column::Double:
+    return true;
+  default:
+    return false;
+  }
+}
+
+void
+RonSQLPreparer::emit_cte_scalar_comparison(NdbInterpretedCode& code,
+                                           QueryScope& scope,
+                                           Uint32 op_idx,
+                                           NdbDictionary::Table* virtTab,
+                                           ConditionalExpression* atom,
+                                           Uint32 linked_base,
+                                           Uint32 fail_label)
+{
+  static const char* const where_msg =
+      "A comparison with a subquery that reads a CTE is supported only in "
+      "the WHERE of a main query whose first table is a CTE that is "
+      "scanned: the WHERE must not select the groups of that CTE by its "
+      "GROUP BY columns with equalities, and the CTE must have a GROUP BY.";
+  static const char* const shape_msg =
+      "A subquery that reads a CTE is supported only when a comparison has "
+      "an output column of the first table's CTE on one side and, on the "
+      "other, the subquery alone or with a numeric constant by +, -, * or "
+      "/ (a division only as subquery / constant).";
+  static const char* const type_msg =
+      "A comparison with a subquery that reads a CTE is supported only "
+      "between numbers: integer, FLOAT and DOUBLE columns, COUNT, and SUM, "
+      "MIN, MAX and AVG over them, and SUM and AVG over DECIMAL. A DECIMAL "
+      "MIN or MAX, a string or a temporal value is not supported.";
+
+  require_unsupported(m_filter_linked_cte >= 0 && op_idx == 0, where_msg);
+  require_run(scope.resolved_columns != NULL,
+              "CTE scalar filter: missing resolved columns.");
+
+  ConditionalExpression* left = atom->args.left;
+  ConditionalExpression* right = atom->args.right;
+  const bool col_is_left = (left->op == T_IDENTIFIER);
+  ConditionalExpression* col_side = col_is_left ? left : right;
+  ConditionalExpression* expr_side = col_is_left ? right : left;
+  require_unsupported(col_side->op == T_IDENTIFIER, shape_msg);
+
+  // The column: an output of the scanned CTE.
+  const QueryScope::ResolvedColumnRef& ref =
+      scope.resolved_columns[col_side->col_idx];
+  require_unsupported(
+      ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+          ref.join_op_idx == op_idx,
+      shape_msg);
+  const NdbDictionary::Column* col_vc =
+      virtTab->getColumn((int)ref.cte_result_idx);
+  require_prm(col_vc != NULL,
+              "CTE scalar filter: virt-table missing column descriptor.");
+  const Uint32 col_pos = linked_base + ref.cte_result_idx;
+  const NdbDictionary::Column::Type col_type = col_vc->getType();
+
+  // The other side: the result alone, or with one constant.
+  const ConditionalExpression* scalar = NULL;
+  const ConditionalExpression* constant = NULL;
+  bool scalar_is_first = true;
+  TokenKind arith = I_CTE_SCALAR;  // no arithmetic
+  if (expr_side->op == I_CTE_SCALAR)
+  {
+    scalar = expr_side;
+  }
+  else if ((expr_side->op == T_PLUS || expr_side->op == T_MINUS ||
+            expr_side->op == T_MULTIPLY || expr_side->op == T_SLASH) &&
+           expr_side->args.left != NULL && expr_side->args.right != NULL)
+  {
+    const ConditionalExpression* l = expr_side->args.left;
+    const ConditionalExpression* r = expr_side->args.right;
+    arith = expr_side->op;
+    if (l->op == I_CTE_SCALAR && is_numeric_constant_ce(r))
+    {
+      scalar = l;
+      constant = r;
+    }
+    else if (r->op == I_CTE_SCALAR && is_numeric_constant_ce(l))
+    {
+      scalar = r;
+      constant = l;
+      scalar_is_first = false;
+    }
+  }
+  require_unsupported(scalar != NULL, shape_msg);
+
+  double constant_value = 0.0;
+  if (constant != NULL)
+  {
+    if (constant->op == T_INT)
+    {
+      // Exact as a DOUBLE up to 2^53.
+      const Int64 v = constant->constant_integer;
+      require_unsupported(v >= -(Int64(1) << 53) && v <= (Int64(1) << 53),
+                          "An integer constant beyond 2^53 with a subquery "
+                          "that reads a CTE is not supported.");
+      constant_value = double(v);
+    }
+    else
+    {
+      constant_value = constant->constant_float.dbl;
+    }
+    if (arith == T_SLASH)
+    {
+      require_unsupported(scalar_is_first, shape_msg);
+      require_unsupported(constant_value != 0.0,
+                          "A division by zero with a subquery that reads a "
+                          "CTE is not supported.");
+    }
+  }
+
+  // The type of the result: that of the one column of its CTE, as the
+  // data nodes send it.
+  const Uint32 linked_cte = cte_scalar_def_idx(scalar);
+  ronsql_require_bug(Int32(linked_cte) == m_filter_linked_cte,
+                     "The filter of a CTE scan reads another CTE than the "
+                     "one the scan was given.");
+  NdbDictionary::Column::Type scalar_type = NdbDictionary::Column::Bigint;
+  {
+    CteDefinition* linked_def = m_context.ast_root.cte_list;
+    for (Uint32 i = 0; i < linked_cte; i++) linked_def = linked_def->next;
+    JoinPlan* one_op = new (m_amalloc->alloc_exc<JoinPlan>(1)) JoinPlan();
+    one_op->num_ops = 1;
+    one_op->ops[0].type = JoinOp::CTE_SCAN;
+    one_op->ops[0].cte_def = linked_def;
+    one_op->ops[0].cte_def_idx = linked_cte;
+    NdbDictionary::Table* linked_vt[1] = {NULL};
+    build_cte_virtual_tables(*one_op, linked_vt);
+    require_prm(linked_vt[0] != NULL &&
+                    linked_vt[0]->getColumn(0) != NULL,
+                "CTE scalar filter: no column descriptor for the result of "
+                "the subquery.");
+    scalar_type = linked_vt[0]->getColumn(0)->getType();
+    linked_vt[0]->~Table();
+  }
+
+  require_unsupported(cte_scalar_number_type(col_type) &&
+                          cte_scalar_number_type(scalar_type),
+                      type_msg);
+
+  // UNKNOWN rejects the row: guard both NULL flags before the typed
+  // loads (the load of a NULL entry is an error, not a rejection).
+  const Uint32 scalar_pos = 0;
+  const Uint32 R_COL = 1, R_SCALAR = 2, R_CONST = 3;
+  require_prm(code.branch_linked_isnull(col_pos, fail_label) == 0 &&
+                  code.branch_linked_isnull(scalar_pos, fail_label) == 0,
+              "CTE scalar filter: failed to emit a NULL guard.");
+  require_prm(code.read_linked_column_to_reg(R_COL, col_pos,
+                                             (Uint32)col_type) == 0 &&
+                  code.read_linked_column_to_reg(R_SCALAR, scalar_pos,
+                                                 (Uint32)scalar_type) == 0,
+              "CTE scalar filter: a typed load failed.");
+  if (constant != NULL)
+  {
+    int rc = code.load_double_const(R_CONST, constant_value);
+    if (rc == 0)
+    {
+      switch (arith) {
+      case T_PLUS:
+        rc = code.add_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_MULTIPLY:
+        rc = code.mul_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_SLASH:
+        rc = code.div_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_MINUS:
+        rc = scalar_is_first ? code.sub_reg(R_SCALAR, R_SCALAR, R_CONST)
+                             : code.sub_reg(R_SCALAR, R_CONST, R_SCALAR);
+        break;
+      default:
+        rc = -1;
+      }
+    }
+    require_prm(rc == 0,
+                "CTE scalar filter: failed to emit the arithmetic.");
+  }
+
+  // The register branches are named for what they test, so each rejects
+  // on the opposite of the SQL operator, as the column against column
+  // comparisons of emit_cte_lookup_filter do.
+  const Uint32 RL = col_is_left ? R_COL : R_SCALAR;
+  const Uint32 RR = col_is_left ? R_SCALAR : R_COL;
+  int rc = -1;
+  switch (atom->op) {
+  case T_EQUALS:     rc = code.branch_ne(RL, RR, fail_label); break;
+  case T_NOT_EQUALS: rc = code.branch_eq(RL, RR, fail_label); break;
+  case T_LT:         rc = code.branch_ge(RL, RR, fail_label); break;
+  case T_LE:         rc = code.branch_gt(RL, RR, fail_label); break;
+  case T_GT:         rc = code.branch_le(RL, RR, fail_label); break;
+  case T_GE:         rc = code.branch_lt(RL, RR, fail_label); break;
+  default:
+    require_prm(false, "CTE scalar filter: unsupported operator.");
+  }
+  require_prm(rc == 0, "CTE scalar filter: failed to emit the branch.");
+}
+
 // Compile a main-query WHERE filter on a CTE_LOOKUP child into an
 // NdbInterpretedCode program of branch_linked_* instructions.  The
 // filter evaluates against DBLQH's linked-attr buffer for the CTE
@@ -19705,6 +20181,14 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     if (has_linked_attach) {
       linked_base = jplan.num_linked_projs;
     }
+  }
+  // RONDB-1124: the filter of a scanCte root that reads the result of
+  // another CTE (emit_root_op set m_filter_linked_cte): DBLQH puts that
+  // CTE's outputs in front of the scanned CTE's own columns.
+  if (m_filter_linked_cte >= 0 && op_idx == 0) {
+    ronsql_require_bug(linked_base == 0,
+                       "A scanCte root has linked parent columns.");
+    linked_base = m_filter_linked_cte_cols;
   }
 
   // Find-only linked-projection position for an ancestor column
@@ -19827,6 +20311,14 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     ConditionalExpression* right = atom->args.right;
     require_prm(left != NULL && right != NULL,
                 "CTE_LOOKUP filter: comparison has NULL operand.");
+
+    // RONDB-1124: an output of the scanned CTE against the result of a
+    // subquery that reads a CTE.
+    if (ce_has_cte_scalar(left) || ce_has_cte_scalar(right)) {
+      emit_cte_scalar_comparison(code, scope, op_idx, virtTab, atom,
+                                 linked_base, fail_label);
+      return;
+    }
 
     // Phase I.3 → i26 (W2 typed upgrade + W6 parent sides):
     // column-vs-column via typed register loads.  Each side is either
@@ -27131,6 +27623,16 @@ RonSQLPreparer::print(struct ConditionalExpression* ce,
     out << "SCALAR ";
     print_subquery_source(ce->subquery.stmt);
     return;
+  case I_CTE_SCALAR:
+    {
+      // RONDB-1124: the subquery is a CTE of the statement; the filter
+      // of the main query's CTE scan reads its result.
+      const CteDefinition* cte = m_context.ast_root.cte_list;
+      for (Uint32 i = cte_scalar_def_idx(ce); i > 0; i--) cte = cte->next;
+      out << "RESULT OF CTE " << quoted_identifier(LexString(cte->name))
+          << '\n';
+    }
+    return;
   case T_EXISTS:
     out << "EXISTS ";
     print_subquery_source(ce->subquery.stmt);
@@ -27830,6 +28332,10 @@ RonSQLPreparer::Context::inner_select(
   stmt->frags_per_worker = 0;
   stmt->parallel_scans = 0;
   stmt->is_single_row_cte = false;
+  stmt->is_scalar_subquery_cte = false;
+  // The scope the body was parsed in: enter_subquery() made it, and
+  // leave_subquery() runs after this.
+  stmt->access_scope = m_collect_access ? m_access_scope : 0;
   stmt->sql_begin = sql_begin;
   stmt->sql_end = sql_end;
   return stmt;

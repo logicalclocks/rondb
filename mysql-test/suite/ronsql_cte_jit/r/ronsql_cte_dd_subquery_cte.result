@@ -1,0 +1,893 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+
+=== sq-01: Q11's shape, v > SUM * constant (groups 166 .. 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034;
+
+Number of output lines, including header: 136
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034|
+k	v
+166	51207.10
+167	51273.95
+168	51340.80
+169	51407.65
+170	51474.50
+171	51541.35
+172	51608.20
+173	51675.05
+174	51741.90
+175	51808.75
+176	51875.60
+177	51942.45
+178	52009.30
+179	52076.15
+180	52143.00
+181	52209.85
+182	52276.70
+183	52343.55
+184	52410.40
+185	52477.25
+186	52544.10
+187	52610.95
+188	52677.80
+189	52744.65
+190	52811.50
+191	52878.35
+192	52945.20
+193	53012.05
+194	53078.90
+195	53145.75
+196	53212.60
+197	53279.45
+198	53346.30
+199	53413.15
+200	53480.00
+201	53546.85
+202	53613.70
+203	53680.55
+204	53747.40
+205	53814.25
+206	53881.10
+207	53947.95
+208	54014.80
+209	54081.65
+210	54148.50
+211	54215.35
+212	54282.20
+213	54349.05
+214	54415.90
+215	54482.75
+216	54549.60
+217	54616.45
+218	54683.30
+219	54750.15
+220	54817.00
+221	54883.85
+222	54950.70
+223	55017.55
+224	55084.40
+225	55151.25
+226	55218.10
+227	55284.95
+228	55351.80
+229	55418.65
+230	55485.50
+231	55552.35
+232	55619.20
+233	55686.05
+234	55752.90
+235	55819.75
+236	55886.60
+237	55953.45
+238	56020.30
+239	56087.15
+240	56154.00
+241	56220.85
+242	56287.70
+243	56354.55
+244	56421.40
+245	56488.25
+246	56555.10
+247	56621.95
+248	56688.80
+249	56755.65
+250	56822.50
+251	56889.35
+252	56956.20
+253	57023.05
+254	57089.90
+255	57156.75
+256	57223.60
+257	57290.45
+258	57357.30
+259	57424.15
+260	57491.00
+261	57557.85
+262	57624.70
+263	57691.55
+264	57758.40
+265	57825.25
+266	57892.10
+267	57958.95
+268	58025.80
+269	58092.65
+270	58159.50
+271	58226.35
+272	58293.20
+273	58360.05
+274	58426.90
+275	58493.75
+276	58560.60
+277	58627.45
+278	58694.30
+279	58761.15
+280	58828.00
+281	58894.85
+282	58961.70
+283	59028.55
+284	59095.40
+285	59162.25
+286	59229.10
+287	59295.95
+288	59362.80
+289	59429.65
+290	59496.50
+291	59563.35
+292	59630.20
+293	59697.05
+294	59763.90
+295	59830.75
+296	59897.60
+297	59964.45
+298	60031.30
+299	60098.15
+300	60165.00
+
+=== sq-02a: v >= MAX (the last group) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v >= (SELECT MAX(v) FROM a);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v >= (SELECT MAX(v) FROM a)|
+k	v
+300	60165.00
+
+=== sq-02b: v = MIN (the first group) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v = (SELECT MIN(v) FROM a);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v = (SELECT MIN(v) FROM a)|
+k	v
+1	40176.85
+
+=== sq-02c: v <> MIN, with another condition ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v <> (SELECT MIN(v) FROM a) AND a.k < 4;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v <> (SELECT MIN(v) FROM a) AND a.k < 4|
+k	v
+2	40243.70
+3	40310.55
+
+=== sq-03: v <= SUM / constant (groups 1 .. 150) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v <= (SELECT SUM(v) FROM a) / 300;
+
+Number of output lines, including header: 151
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v <= (SELECT SUM(v) FROM a) / 300|
+k	v
+1	40176.85
+10	40778.50
+100	46795.00
+101	46861.85
+102	46928.70
+103	46995.55
+104	47062.40
+105	47129.25
+106	47196.10
+107	47262.95
+108	47329.80
+109	47396.65
+11	40845.35
+110	47463.50
+111	47530.35
+112	47597.20
+113	47664.05
+114	47730.90
+115	47797.75
+116	47864.60
+117	47931.45
+118	47998.30
+119	48065.15
+12	40912.20
+120	48132.00
+121	48198.85
+122	48265.70
+123	48332.55
+124	48399.40
+125	48466.25
+126	48533.10
+127	48599.95
+128	48666.80
+129	48733.65
+13	40979.05
+130	48800.50
+131	48867.35
+132	48934.20
+133	49001.05
+134	49067.90
+135	49134.75
+136	49201.60
+137	49268.45
+138	49335.30
+139	49402.15
+14	41045.90
+140	49469.00
+141	49535.85
+142	49602.70
+143	49669.55
+144	49736.40
+145	49803.25
+146	49870.10
+147	49936.95
+148	50003.80
+149	50070.65
+15	41112.75
+150	50137.50
+16	41179.60
+17	41246.45
+18	41313.30
+19	41380.15
+2	40243.70
+20	41447.00
+21	41513.85
+22	41580.70
+23	41647.55
+24	41714.40
+25	41781.25
+26	41848.10
+27	41914.95
+28	41981.80
+29	42048.65
+3	40310.55
+30	42115.50
+31	42182.35
+32	42249.20
+33	42316.05
+34	42382.90
+35	42449.75
+36	42516.60
+37	42583.45
+38	42650.30
+39	42717.15
+4	40377.40
+40	42784.00
+41	42850.85
+42	42917.70
+43	42984.55
+44	43051.40
+45	43118.25
+46	43185.10
+47	43251.95
+48	43318.80
+49	43385.65
+5	40444.25
+50	43452.50
+51	43519.35
+52	43586.20
+53	43653.05
+54	43719.90
+55	43786.75
+56	43853.60
+57	43920.45
+58	43987.30
+59	44054.15
+6	40511.10
+60	44121.00
+61	44187.85
+62	44254.70
+63	44321.55
+64	44388.40
+65	44455.25
+66	44522.10
+67	44588.95
+68	44655.80
+69	44722.65
+7	40577.95
+70	44789.50
+71	44856.35
+72	44923.20
+73	44990.05
+74	45056.90
+75	45123.75
+76	45190.60
+77	45257.45
+78	45324.30
+79	45391.15
+8	40644.80
+80	45458.00
+81	45524.85
+82	45591.70
+83	45658.55
+84	45725.40
+85	45792.25
+86	45859.10
+87	45925.95
+88	45992.80
+89	46059.65
+9	40711.65
+90	46126.50
+91	46193.35
+92	46260.20
+93	46327.05
+94	46393.90
+95	46460.75
+96	46527.60
+97	46594.45
+98	46661.30
+99	46728.15
+
+=== sq-04: the subquery on the left side ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE (SELECT SUM(v) FROM a) * 0.0034 < a.v AND a.k < 170;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE (SELECT SUM(v) FROM a) * 0.0034 < a.v AND a.k < 170|
+k	v
+166	51207.10
+167	51273.95
+168	51340.80
+169	51407.65
+
+=== sq-05a: subquery - constant ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < (SELECT COUNT(*) FROM a) - 294 AND a.k <= 3;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < (SELECT COUNT(*) FROM a) - 294 AND a.k <= 3|
+k	n
+1	5
+2	5
+3	5
+
+=== sq-05b: constant - subquery (no group passes) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > 306 - (SELECT COUNT(*) FROM a);
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > 306 - (SELECT COUNT(*) FROM a)|
+k	n
+
+=== sq-05c: constant * subquery ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < 2 * (SELECT MIN(n) FROM a) AND a.k <= 2;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < 2 * (SELECT MIN(n) FROM a) AND a.k <= 2|
+k	n
+1	5
+2	5
+
+=== sq-05d: subquery + constant ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < (SELECT MIN(n) FROM a) + 0.5 AND a.k <= 2;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n < (SELECT MIN(n) FROM a) + 0.5 AND a.k <= 2|
+k	n
+1	5
+2	5
+
+=== sq-06: a subquery over another CTE than the scanned one ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS n
+FROM orders WHERE o_orderkey <= 600 GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > (SELECT MAX(n) FROM b) AND a.k < 5;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS n
+FROM orders WHERE o_orderkey <= 600 GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > (SELECT MAX(n) FROM b) AND a.k < 5|
+k	n
+1	5
+2	5
+3	5
+4	5
+
+=== sq-07a: SUM over a CTE without groups is NULL: no row ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+e AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders WHERE o_orderkey > 100000 GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM e);
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+e AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders WHERE o_orderkey > 100000 GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM e)|
+k	v
+
+=== sq-07b: COUNT over a CTE without groups is 0 ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+e AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders WHERE o_orderkey > 100000 GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > (SELECT COUNT(*) FROM e) AND a.k < 3;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+e AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders WHERE o_orderkey > 100000 GROUP BY o_custkey)
+SELECT a.k, a.n FROM a
+WHERE a.n > (SELECT COUNT(*) FROM e) AND a.k < 3|
+k	n
+1	5
+2	5
+
+=== sq-08: the main query aggregates the groups that pass ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT COUNT(*), SUM(a.n), MAX(a.k) FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT COUNT(*), SUM(a.n), MAX(a.k) FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034|
+COUNT(*)	SUM(a.n)	MAX(a.k)
+135	675	300
+
+=== sq-09: with ORDER BY (groups 279 .. 300, the largest first) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0039
+ORDER BY a.v DESC;
+
+Number of output lines, including header: 23
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0039
+ORDER BY a.v DESC|
+k	v
+300	60165.00
+299	60098.15
+298	60031.30
+297	59964.45
+296	59897.60
+295	59830.75
+294	59763.90
+293	59697.05
+292	59630.20
+291	59563.35
+290	59496.50
+289	59429.65
+288	59362.80
+287	59295.95
+286	59229.10
+285	59162.25
+284	59095.40
+283	59028.55
+282	58961.70
+281	58894.85
+280	58828.00
+279	58761.15
+
+=== sq-10: a subquery with a WHERE of its own (groups 157 .. 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a WHERE k <= 10) / 8;
+
+Number of output lines, including header: 145
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v FROM a
+WHERE a.v > (SELECT SUM(v) FROM a WHERE k <= 10) / 8|
+k	v
+157	50605.45
+158	50672.30
+159	50739.15
+160	50806.00
+161	50872.85
+162	50939.70
+163	51006.55
+164	51073.40
+165	51140.25
+166	51207.10
+167	51273.95
+168	51340.80
+169	51407.65
+170	51474.50
+171	51541.35
+172	51608.20
+173	51675.05
+174	51741.90
+175	51808.75
+176	51875.60
+177	51942.45
+178	52009.30
+179	52076.15
+180	52143.00
+181	52209.85
+182	52276.70
+183	52343.55
+184	52410.40
+185	52477.25
+186	52544.10
+187	52610.95
+188	52677.80
+189	52744.65
+190	52811.50
+191	52878.35
+192	52945.20
+193	53012.05
+194	53078.90
+195	53145.75
+196	53212.60
+197	53279.45
+198	53346.30
+199	53413.15
+200	53480.00
+201	53546.85
+202	53613.70
+203	53680.55
+204	53747.40
+205	53814.25
+206	53881.10
+207	53947.95
+208	54014.80
+209	54081.65
+210	54148.50
+211	54215.35
+212	54282.20
+213	54349.05
+214	54415.90
+215	54482.75
+216	54549.60
+217	54616.45
+218	54683.30
+219	54750.15
+220	54817.00
+221	54883.85
+222	54950.70
+223	55017.55
+224	55084.40
+225	55151.25
+226	55218.10
+227	55284.95
+228	55351.80
+229	55418.65
+230	55485.50
+231	55552.35
+232	55619.20
+233	55686.05
+234	55752.90
+235	55819.75
+236	55886.60
+237	55953.45
+238	56020.30
+239	56087.15
+240	56154.00
+241	56220.85
+242	56287.70
+243	56354.55
+244	56421.40
+245	56488.25
+246	56555.10
+247	56621.95
+248	56688.80
+249	56755.65
+250	56822.50
+251	56889.35
+252	56956.20
+253	57023.05
+254	57089.90
+255	57156.75
+256	57223.60
+257	57290.45
+258	57357.30
+259	57424.15
+260	57491.00
+261	57557.85
+262	57624.70
+263	57691.55
+264	57758.40
+265	57825.25
+266	57892.10
+267	57958.95
+268	58025.80
+269	58092.65
+270	58159.50
+271	58226.35
+272	58293.20
+273	58360.05
+274	58426.90
+275	58493.75
+276	58560.60
+277	58627.45
+278	58694.30
+279	58761.15
+280	58828.00
+281	58894.85
+282	58961.70
+283	59028.55
+284	59095.40
+285	59162.25
+286	59229.10
+287	59295.95
+288	59362.80
+289	59429.65
+290	59496.50
+291	59563.35
+292	59630.20
+293	59697.05
+294	59763.90
+295	59830.75
+296	59897.60
+297	59964.45
+298	60031.30
+299	60098.15
+300	60165.00
+
+=== sq-P1 (rejection): two subqueries that read a CTE ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery cannot read the CTE a. Subqueries read stored tables only, and reading a stored table that has the name of a CTE in the same statement is not supported. Join the CTE in the main query instead, or rename the CTE to read the stored table.
+
+=== sq-P2 (rejection): an IN subquery that reads a CTE ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery cannot read the CTE a. Subqueries read stored tables only, and reading a stored table that has the name of a CTE in the same statement is not supported. Join the CTE in the main query instead, or rename the CTE to read the stored table.
+
+=== sq-P3 (rejection): two operations on the subquery ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery cannot read the CTE a. Subqueries read stored tables only, and reading a stored table that has the name of a CTE in the same statement is not supported. Join the CTE in the main query instead, or rename the CTE to read the stored table.
+
+=== sq-P4 (rejection): an expression on the column side ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery cannot read the CTE a. Subqueries read stored tables only, and reading a stored table that has the name of a CTE in the same statement is not supported. Join the CTE in the main query instead, or rename the CTE to read the stored table.
+
+=== sq-P5 (rejection): the subquery below an OR ===
+Error handling: RPE
+ronsql_cli caught exception: A subquery cannot read the CTE a. Subqueries read stored tables only, and reading a stored table that has the name of a CTE in the same statement is not supported. Join the CTE in the main query instead, or rename the CTE to read the stored table.
+
+=== sq-P6 (rejection): the first table is a CTE without GROUP BY ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison with a subquery that reads a CTE is supported only in the WHERE of a main query whose first table is a CTE that is scanned: the WHERE must not select the groups of that CTE by its GROUP BY columns with equalities, and the CTE must have a GROUP BY.
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_cte_dd_subquery_cte_jit_fallback_delta;
+ronsql_cte_dd_subquery_cte_jit_fallback_delta
+0
