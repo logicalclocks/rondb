@@ -133,6 +133,8 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                                               # concurrent (cluster-free)
                  'float_format_test',         # RONDB-1170 DOUBLE/FLOAT text
                                               # as SELECT (cluster-free)
+                 'pk_value_unescape_test',    # RONDB-1171 \u escapes in PK
+                                              # values (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)
                  'error_handling_test',       # pure error-classification tests
