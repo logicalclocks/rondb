@@ -1402,6 +1402,45 @@ private:
                                     const void*& out_cs,
                                     Int32& out_scale,
                                     Int32& out_precision);
+  /**
+   * RONDB-1124: the type the data node gives an arithmetic expression,
+   * which it decides for each row from the types of its operands.  A CTE
+   * output that aggregates an expression needs it beforehand: what reads
+   * the output (the filter of a CTE scan, the load of another
+   * aggregation) reads its 8 bytes by the declared type of the virtual
+   * column, and nothing notices a wrong one.
+   *
+   *  is_double    DOUBLE, else BIGINT
+   *  is_unsigned  of a BIGINT
+   *  exact        MySQL computes the value exactly (no FLOAT or DOUBLE
+   *               column takes part), so it is shown with a fixed scale
+   *  scale, precision  what MySQL gives the exact value; 0 when not exact
+   */
+  struct ExprResultType {
+    bool is_double;
+    bool is_unsigned;
+    bool exact;
+    Int32 scale;
+    Int32 precision;
+  };
+  /**
+   * False when the type is not the same for every row or the expression
+   * has no arithmetic type: CASE, GREATEST / LEAST, a string or temporal
+   * operand, a column that does not resolve.
+   */
+  bool resolve_expr_result_type(QueryScope& scope,
+                                const AggregationAPICompiler::Expr* e,
+                                ExprResultType& out);
+  /**
+   * The virtual column type of a CTE output that is SUM, MIN, MAX or AVG
+   * of an arithmetic expression (not of a plain column), in the scope of
+   * the CTE body.  Used by resolve_chained_column_type and
+   * build_cte_virtual_tables, which must agree.  False when
+   * resolve_expr_result_type is.
+   */
+  bool resolve_expr_aggregate_type(QueryScope& body_scope, const Outputs* o,
+                                   NdbDictionary::Column::Type& out_type,
+                                   Int32& out_scale, Int32& out_precision);
   void analyze_subqueries();
   void analyze_subqueries_ce(ConditionalExpression* ce);
   void analyze_select_subqueries();

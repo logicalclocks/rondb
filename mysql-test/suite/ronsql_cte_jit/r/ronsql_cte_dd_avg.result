@@ -1258,7 +1258,7 @@ ronsql_cli caught exception: AVG over temporal columns is not supported — only
 
 === avg-P3 (rejection): AVG over an expression ===
 Error handling: RPE
-ronsql_cli caught exception: AVG over an expression in a CTE output is not yet supported — the argument must be a plain column.
+ronsql_cli caught exception: AVG over this expression in a CTE output is not supported: the argument must be a column, or arithmetic (+ - * / DIV %) over numeric columns and integer constants.
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
 AS ronsql_cte_dd_avg_jit_fallback_delta;
 ronsql_cte_dd_avg_jit_fallback_delta

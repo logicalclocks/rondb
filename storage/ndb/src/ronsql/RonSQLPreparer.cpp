@@ -17808,6 +17808,292 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   ronsql_bug("The root access of a join plan was not decided.");
 }
 
+/* The digits MySQL counts for an integer column type, as the precision of
+ * an exact value. */
+static Int32
+integer_type_precision(NdbDictionary::Column::Type type)
+{
+  switch (type) {
+  case NdbDictionary::Column::Tinyint:
+  case NdbDictionary::Column::Tinyunsigned:
+    return 3;
+  case NdbDictionary::Column::Smallint:
+  case NdbDictionary::Column::Smallunsigned:
+    return 5;
+  case NdbDictionary::Column::Mediumint:
+    return 7;
+  case NdbDictionary::Column::Mediumunsigned:
+    return 8;
+  case NdbDictionary::Column::Int:
+  case NdbDictionary::Column::Unsigned:
+    return 10;
+  case NdbDictionary::Column::Bigint:
+    return 19;
+  case NdbDictionary::Column::Bigunsigned:
+    return 20;
+  default:
+    return 0;
+  }
+}
+
+/**
+ * RONDB-1124: the type of an arithmetic expression in the data node.
+ *
+ * The rules are the data node's own, read from its code; a change there
+ * must be made here too:
+ *
+ * - a column (aggAlignedType, AggColumnLoad.hpp): an integer type is
+ *   BIGINT, unsigned as the column; FLOAT and DOUBLE are DOUBLE; DECIMAL
+ *   is BIGINT at scale 0 and DOUBLE otherwise.  An output of another CTE
+ *   has the type of its virtual column;
+ * - an integer constant is a signed BIGINT;
+ * - a + b, a - b, a * b (RegPlusReg, RegMinusReg, RegMulReg,
+ *   InterpreterCommonOp.hpp): DOUBLE if either is, else BIGINT, unsigned
+ *   if either is;
+ * - a % b (RegModReg): DOUBLE if either is, else BIGINT, unsigned as a;
+ * - a / b (RegDivReg): DOUBLE;
+ * - a DIV b (RegDivReg): BIGINT, unsigned if either is and both are
+ *   BIGINT, else signed.
+ *
+ * Scale and precision are MySQL's for exact arithmetic (+ - %: the
+ * larger scale; *: the sum; /: the left scale plus 4; DIV: 0), and only
+ * say how the value is shown.
+ */
+bool
+RonSQLPreparer::resolve_expr_result_type(
+    QueryScope& scope,
+    const AggregationAPICompiler::Expr* e,
+    ExprResultType& out)
+{
+  out.is_double = false;
+  out.is_unsigned = false;
+  out.exact = true;
+  out.scale = 0;
+  out.precision = 0;
+  if (e == NULL)
+    return false;
+
+  if (e->isLoadConstantInt())
+  {
+    if (scope.agg == NULL ||
+        e->getConstantIdx() >= scope.agg->m_constants.size())
+      return false;
+    Int64 value = scope.agg->m_constants[e->getConstantIdx()].int_64;
+    Int32 digits = 1;
+    for (value /= 10; value != 0; value /= 10)
+      digits++;
+    out.precision = digits;
+    return true;
+  }
+
+  if (e->isLoad())
+  {
+    NdbDictionary::Column::Type type;
+    Uint32 length = 1;
+    const void* cs = NULL;
+    Int32 scale = 0;
+    Int32 precision = 0;
+    if (!resolve_chained_column_type(scope, e->getLoadIdx(), type, length,
+                                      cs, scale, precision))
+      return false;
+    switch (type) {
+    case NdbDictionary::Column::Tinyunsigned:
+    case NdbDictionary::Column::Smallunsigned:
+    case NdbDictionary::Column::Mediumunsigned:
+    case NdbDictionary::Column::Unsigned:
+    case NdbDictionary::Column::Bigunsigned:
+      out.is_unsigned = true;
+      [[fallthrough]];
+    case NdbDictionary::Column::Tinyint:
+    case NdbDictionary::Column::Smallint:
+    case NdbDictionary::Column::Mediumint:
+    case NdbDictionary::Column::Int:
+    case NdbDictionary::Column::Bigint:
+      out.precision = integer_type_precision(type);
+      return true;
+    case NdbDictionary::Column::Float:
+    case NdbDictionary::Column::Double:
+    {
+      out.is_double = true;
+      /* A DOUBLE output of another CTE that stands for an exact value (a
+       * SUM over a DECIMAL, an AVG) carries its scale and precision; a
+       * stored FLOAT or DOUBLE column is not exact. */
+      const bool exact_cte_output =
+          type == NdbDictionary::Column::Double &&
+          scope.resolved_columns != NULL &&
+          scope.resolved_columns[e->getLoadIdx()].kind ==
+              QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+          scale > 0 && scale <= 30 && precision > 0;
+      if (exact_cte_output)
+      {
+        out.scale = scale;
+        out.precision = precision;
+      }
+      else
+      {
+        out.exact = false;
+      }
+      return true;
+    }
+    case NdbDictionary::Column::Decimal:
+    case NdbDictionary::Column::Decimalunsigned:
+      require_prm(decimal_minmax_fits_64bit(type, precision, scale),
+                  "An aggregate over an expression with a scale-zero DECIMAL"
+                  " wider than the 64-bit integer range is not yet"
+                  " supported.");
+      if (scale == 0)
+      {
+        out.is_unsigned = (type == NdbDictionary::Column::Decimalunsigned);
+      }
+      else
+      {
+        out.is_double = true;
+        out.scale = scale;
+      }
+      out.precision = precision;
+      return true;
+    default:
+      return false;  // A string, a temporal type or one without arithmetic
+    }
+  }
+
+  if (!e->isArithmetic())
+    return false;  // CASE, GREATEST, LEAST: the type can differ by row
+
+  ExprResultType l;
+  ExprResultType r;
+  if (!resolve_expr_result_type(scope, e->getLeft(), l) ||
+      !resolve_expr_result_type(scope, e->getRight(), r))
+    return false;
+
+  const bool either_double = l.is_double || r.is_double;
+  const Int32 larger_scale = (l.scale > r.scale) ? l.scale : r.scale;
+  if (e->isAdd() || e->isMinus())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned || r.is_unsigned;
+    const Int32 l_int = l.precision - l.scale;
+    const Int32 r_int = r.precision - r.scale;
+    out.scale = larger_scale;
+    out.precision = ((l_int > r_int) ? l_int : r_int) + 1 + larger_scale;
+  }
+  else if (e->isMul())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned || r.is_unsigned;
+    out.scale = l.scale + r.scale;
+    out.precision = l.precision + r.precision;
+  }
+  else if (e->isRem())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned;
+    out.scale = larger_scale;
+    out.precision = (l.precision > r.precision) ? l.precision : r.precision;
+  }
+  else if (e->isDiv())
+  {
+    out.is_double = true;
+    out.scale = l.scale + 4;
+    out.precision = l.precision + r.scale + 4;
+  }
+  else if (e->isDivInt())
+  {
+    out.is_double = false;
+    out.is_unsigned = !either_double && (l.is_unsigned || r.is_unsigned);
+    out.scale = 0;
+    out.precision = l.precision - l.scale;
+  }
+  else
+  {
+    return false;
+  }
+  if (out.is_double)
+    out.is_unsigned = false;
+
+  out.exact = l.exact && r.exact;
+  if (!out.exact)
+  {
+    out.scale = 0;
+    out.precision = 0;
+    return true;
+  }
+  if (out.scale > 30)
+    out.scale = 30;
+  if (out.precision > 65)
+    out.precision = 65;
+  if (out.precision <= out.scale)
+    out.precision = out.scale + 1;
+  return true;
+}
+
+bool
+RonSQLPreparer::resolve_expr_aggregate_type(
+    QueryScope& body_scope, const Outputs* o,
+    NdbDictionary::Column::Type& out_type,
+    Int32& out_scale, Int32& out_precision)
+{
+  out_scale = 0;
+  out_precision = 0;
+  if (o == NULL)
+    return false;
+  const bool is_avg = (o->type == Outputs::Type::AVG);
+  const AggregationAPICompiler::Expr* arg = NULL;
+  if (is_avg)
+  {
+    arg = o->avg.arg;
+  }
+  else if (o->type == Outputs::Type::AGGREGATE &&
+           (o->aggregate.fun == T_SUM || o->aggregate.fun == T_MIN ||
+            o->aggregate.fun == T_MAX))
+  {
+    arg = o->aggregate.arg;
+  }
+  if (arg == NULL || !arg->isArithmetic())
+    return false;
+
+  ExprResultType et;
+  if (!resolve_expr_result_type(body_scope, arg, et))
+    return false;
+
+  if (is_avg)
+  {
+    /* The data node's AVG is a DOUBLE whatever it sums.  Shown as MySQL
+     * shows an AVG of an exact value: 4 more digits of scale, as for a
+     * column (see the AVG arm of build_cte_virtual_tables). */
+    out_type = NdbDictionary::Column::Double;
+    if (et.exact && !et.is_double)
+    {
+      out_scale = 4;
+      out_precision = 15;
+    }
+    else if (et.exact)
+    {
+      out_scale = (et.scale + 4 > 30) ? 30 : et.scale + 4;
+      out_precision =
+          (et.precision <= 15)
+              ? 15
+              : ((et.precision + 4 > 65) ? 65 : et.precision + 4);
+    }
+    return true;
+  }
+
+  /* SUM, MIN and MAX keep the type of what they aggregate. */
+  if (!et.is_double)
+  {
+    out_type = et.is_unsigned ? NdbDictionary::Column::Bigunsigned
+                              : NdbDictionary::Column::Bigint;
+    return true;
+  }
+  out_type = NdbDictionary::Column::Double;
+  if (et.exact && et.scale > 0)
+  {
+    out_scale = et.scale;
+    out_precision = et.precision;
+  }
+  return true;
+}
+
 // Recursively resolve the (Type, length, charset) tuple for a column
 // reference, walking through chained CTE output descriptors. Mirrors the
 // aggregate widening rules in build_cte_virtual_tables so chained CTE layers
@@ -17861,7 +18147,14 @@ RonSQLPreparer::resolve_chained_column_type(
       return true;
     }
     AggregationAPICompiler::Expr* arg = o->aggregate.arg;
-    if (arg == NULL || !arg->isLoad()) return false;
+    if (arg == NULL) return false;
+    if (!arg->isLoad()) {
+      // RONDB-1124: an aggregate over an arithmetic expression.
+      out_length = 1;
+      out_cs = NULL;
+      return resolve_expr_aggregate_type(*cs, o, out_type, out_scale,
+                                         out_precision);
+    }
     NdbDictionary::Column::Type arg_type;
     Uint32 arg_length;
     const void* arg_cs;
@@ -18055,7 +18348,14 @@ RonSQLPreparer::resolve_chained_column_type(
     // false here — build_cte_virtual_tables raises the clean
     // per-type messages.
     AggregationAPICompiler::Expr* arg = o->avg.arg;
-    if (arg == NULL || !arg->isLoad()) return false;
+    if (arg == NULL) return false;
+    if (!arg->isLoad()) {
+      // RONDB-1124: an AVG over an arithmetic expression.
+      out_length = 1;
+      out_cs = NULL;
+      return resolve_expr_aggregate_type(*cs, o, out_type, out_scale,
+                                         out_precision);
+    }
     NdbDictionary::Column::Type arg_type;
     Uint32 arg_length = 1;
     const void* arg_cs = NULL;
@@ -18451,9 +18751,26 @@ RonSQLPreparer::build_cte_virtual_tables(const JoinPlan& plan,
                 "Unsupported aggregate function in CTE output.");
           }
         } else {
-          throw RonSQLPermanentError(
+          // RONDB-1124: SUM, MIN or MAX of an arithmetic expression gets
+          // the type the data node gives the expression.  CASE, GREATEST
+          // and LEAST have none that holds for every row.
+          require_prm(
+              resolve_expr_aggregate_type(*cte_scope, o, derived_type,
+                                          derived_scale, derived_precision),
               "CTE aggregate over complex expression not yet supported.");
+          derived_length = 1;
+          have_derived = true;
         }
+      } else if (o->type == Outputs::Type::AVG &&
+                 o->avg.arg != NULL && o->avg.arg->isArithmetic()) {
+        // RONDB-1124: AVG of an arithmetic expression.
+        require_prm(
+            resolve_expr_aggregate_type(*cte_scope, o, derived_type,
+                                        derived_scale, derived_precision),
+            "AVG over this expression in a CTE output is not supported:"
+            " its operands must be numeric columns and integer constants.");
+        derived_length = 1;
+        have_derived = true;
       } else if (o->type == Outputs::Type::AVG) {
         // cte_avg_plan.md V4 (C5): an AVG output is one DOUBLE virt
         // column.  The kernel's kOpAvg accumulates SUM into this slot
@@ -18465,9 +18782,13 @@ RonSQLPreparer::build_cte_virtual_tables(const JoinPlan& plan,
         // virt column like the D15 DECIMAL-widening display metadata;
         // FLOAT / DOUBLE args keep the compact double formatting.
         AggregationAPICompiler::Expr* arg = o->avg.arg;
+        // RONDB-1124: arithmetic took the branch above; what gets here is
+        // a CASE, GREATEST or LEAST, whose type can differ by row.
         require_prm(arg != NULL && arg->isLoad(),
-                    "AVG over an expression in a CTE output is not yet "
-                    "supported — the argument must be a plain column.");
+                    "AVG over this expression in a CTE output is not "
+                    "supported: the argument must be a column, or "
+                    "arithmetic (+ - * / DIV %) over numeric columns and "
+                    "integer constants.");
         Uint32 src_col_idx = arg->getLoadIdx();
         NdbDictionary::Column::Type st;
         Uint32 src_length = 1;

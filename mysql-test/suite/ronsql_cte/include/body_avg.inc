@@ -209,8 +209,11 @@ DELIMITER ;|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH a AS (SELECT o_custkey AS k, AVG(o_orderdate) AS av FROM orders GROUP BY o_custkey) SELECT a.k, COUNT(*) FROM customer AS c JOIN a ON a.k = c.c_custkey GROUP BY a.k;' 2>&1
 
 --echo
+# RONDB-1124: AVG over an arithmetic expression is a CTE output now
+# (body_expr_agg.inc ea-07).  A CASE is still refused: its type can
+# differ by row.
 --echo === avg-P3 (rejection): AVG over an expression ===
 --error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH a AS (SELECT o_custkey AS k, AVG(o_shippriority + 1) AS av FROM orders GROUP BY o_custkey) SELECT a.k, COUNT(*) FROM customer AS c JOIN a ON a.k = c.c_custkey GROUP BY a.k;' 2>&1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH a AS (SELECT o_custkey AS k, AVG(CASE WHEN o_shippriority > 1 THEN 1 ELSE 0 END) AS av FROM orders GROUP BY o_custkey) SELECT a.k, COUNT(*) FROM customer AS c JOIN a ON a.k = c.c_custkey GROUP BY a.k;' 2>&1
 
 --source suite/ronsql_cte/include/cte_drop.inc
