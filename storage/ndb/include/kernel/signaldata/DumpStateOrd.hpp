@@ -107,6 +107,10 @@ class DumpStateOrd {
     CmvmiSetMaxSignalsBeforeFlushOther = 103014,
     CmvmiSetMaxSignalsBeforeFlushTc = 103015,
     CmvmiSetMaxSignalsBeforeFlushReceiver = 103016,
+    // The signals a receive thread executes before it polls its
+    // sockets.  RONDB-1124: only a build with DEBUG_SIGNAL_LOOP_TIME
+    // (SignalLoopTime.hpp) takes a new value; a production binary keeps
+    // what the node started with and says so in the node log.
     CmvmiSetMaxSignalsPerJBBReceive = 103017,
     CmvmiSetTcQueryThreadDistance = 103018,
     CmvmiSetRecvQueryThreadDistance = 103019,
@@ -175,6 +179,16 @@ class DumpStateOrd {
     CmvmiExecuteLockCPU = 504,
     CmvmiMaintLockCPU = 505,
     CmvmiSchedulerSpinTimer = 506,
+    // RONDB-1124: 507 [<signals>]: a round of a block thread goes on
+    // with the signals the thread sent to itself (a CONTINUEB) until
+    // it has executed this many signals, each look for such signals
+    // counting as 2 (mt.cpp, run_own_signals).  75 unless set, which
+    // is also the most; 0 turns it off.  A receive thread stops at
+    // its own limit when that is lower (20 in a node with LDM
+    // threads).  Without a value it prints the setting.  Only a build
+    // with DEBUG_SIGNAL_LOOP_TIME (SignalLoopTime.hpp) takes a new
+    // value: in a production binary it is a constant.
+    CmvmiSchedulerOwnSignals = 507,
     TupSetTransientPoolMaxSize = 1214,
     TupResetTransientPoolMaxSize = 1215,
     // 1222-1225 DICT

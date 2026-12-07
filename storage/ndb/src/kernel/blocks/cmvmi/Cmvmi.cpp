@@ -1570,7 +1570,14 @@ void Cmvmi::execDUMP_STATE_ORD(Signal *signal) {
             return;
           }
           Uint32 val = signal->theData[1];
-          setConfMaxSignalsPerJBBReceive(val);
+          if (!setConfMaxSignalsPerJBBReceive(val)) {
+            /* RONDB-1124: not in a production binary */
+            g_eventLogger->info("DUMP 103017: this build does not change"
+                                " the signals a receive thread executes a"
+                                " round, which stay %u (it takes a build"
+                                " with DEBUG_SIGNAL_LOOP_TIME)",
+                                getMaxSignalsPerRunReceive());
+          }
         }
         else if (val == DumpStateOrd::CmvmiSetTcQueryThreadDistance)
         {
@@ -1987,6 +1994,19 @@ void Cmvmi::execDUMP_STATE_ORD(Signal *signal) {
   if (arg == DumpStateOrd::CmvmiRealtimeScheduler) {
     bool realtime_on = signal->theData[1];
     globalEmulatorData.theConfiguration->realtimeScheduler(realtime_on);
+  }
+  if (arg == DumpStateOrd::CmvmiSchedulerOwnSignals) {
+    /* RONDB-1124: DUMP 507 [<signals>], see run_own_signals in mt.cpp.
+     * Only a build with DEBUG_SIGNAL_LOOP_TIME takes a new value. */
+    if (signal->getLength() >= 2 &&
+        !setMaxSignalsPerRunOwn(signal->theData[1])) {
+      g_eventLogger->info("DUMP 507: this build does not change the limit"
+                          " (it takes a build with DEBUG_SIGNAL_LOOP_TIME)");
+    }
+    g_eventLogger->info("A round of a block thread goes on with the signals"
+                        " the thread sent to itself until it has executed"
+                        " %u signals (0: it does not)",
+                        getMaxSignalsPerRunOwn());
   }
   if (arg == DumpStateOrd::CmvmiExecuteLockCPU) {
   }

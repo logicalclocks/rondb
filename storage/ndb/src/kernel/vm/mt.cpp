@@ -54,6 +54,7 @@
 #include <signaldata/StopForCrash.hpp>
 #include "FastScheduler.hpp"
 #include "TransporterCallbackKernel.hpp"
+#include "SignalLoopTime.hpp"  // DEBUG_SIGNAL_LOOP_TIME
 #include "mt.hpp"
 
 #include "mt-lock.hpp"
@@ -142,7 +143,15 @@ inline SimulatedBlock *GlobalData::mt_getBlock(BlockNumber blockNo,
  * possible stuff to do.
  */
 static constexpr Uint32 MAX_SIGNALS_PER_JB = 75;
-static constexpr Uint32 MAX_SIGNALS_PER_JB_RECEIVE = 10;
+/**
+ * A receive thread executes fewer signals before it goes back to its
+ * sockets, when the node has LDM threads: it then only assists the other
+ * threads and its first task is to receive (RONDB-1124: 20, it was 10).
+ * In a node without LDM threads the receive threads execute everything,
+ * and use MAX_SIGNALS_PER_JB as every other block thread
+ * (ThreadConfig::init sets g_max_signals_per_run_receive).
+ */
+static constexpr Uint32 MAX_SIGNALS_PER_JB_RECEIVE = 20;
 
 /**
  * Max signals written to other thread before calling wakeup_pending_signals
@@ -169,6 +178,21 @@ static Int32 g_tc_decrease = 0;
 static Int32 g_recv_decrease = 10;
 
 static Uint32 g_max_signals_per_run_receive = MAX_SIGNALS_PER_JB_RECEIVE;
+/**
+ * RONDB-1124: a round of run_job_buffers goes on with the signals the
+ * thread sent to itself until it has executed this many signals, where
+ * each look for such signals counts as OWN_SIGNALS_CHECK_COST of them
+ * (run_own_signals).  0: a round executes only what it found when it
+ * started, as before.  A constant, except in a build with
+ * DEBUG_SIGNAL_LOOP_TIME, where mt_setMaxSignalsPerRunOwn (DUMP 507) sets
+ * it for measuring.
+ */
+static constexpr Uint32 OWN_SIGNALS_CHECK_COST = 2;
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+static Uint32 g_max_signals_per_run_own = MAX_SIGNALS_PER_JB;
+#else
+static constexpr Uint32 g_max_signals_per_run_own = MAX_SIGNALS_PER_JB;
+#endif
 static Uint32 g_extend_send_delay = MIN_SEND_WAIT_DELAY;
 static Uint32 g_max_num_extended_delay = MAX_EXTEND_DELAY;
 static Uint32 g_max_send_delay = 0;
@@ -6692,6 +6716,7 @@ static inline void sendpacked(struct thr_data *thr_ptr, Signal *signal) {
 }
 
 static void flush_all_local_signals_and_wakeup(struct thr_data *selfptr);
+static void flush_local_signals(struct thr_data *selfptr, Uint32 dst);
 
 /**
  * We check whether it is time to call do_send or do_flush. These are
@@ -6961,6 +6986,168 @@ execute_signals(thr_data *selfptr,
   return num_signals + extra_signals;
 }
 
+/**
+ * RONDB-1124: execute the signals this thread sent to itself in the same
+ * round of run_job_buffers.
+ *
+ * A round reads the write positions of the job buffers once
+ * (read_all_jbb_state) and executes the signals that were there then. A
+ * signal the thread sends to itself while it executes was not: a
+ * CONTINUEB, or any other signal that goes on with a job after a
+ * real-time break. It waited for the next round, behind everything a
+ * thread does between two rounds: the packed sends, the flush of the
+ * local signals, the send, the time queues, and in a receive thread the
+ * poll of its sockets, which is a system call. Measured in a receive
+ * thread with nothing else to execute: about 11 microseconds from the end
+ * of a signal to the start of its CONTINUEB.
+ *
+ * So a round that has executed what it found looks in the thread's own
+ * job buffer for signals from the thread itself, and goes on with them.
+ * 'signal_count' is what the round has executed so far. The round still
+ * ends:
+ *
+ * - No look is made when the round has reached g_max_signals_per_run_own
+ *   signals (MAX_SIGNALS_PER_JB, 75), and each look counts as
+ *   OWN_SIGNALS_CHECK_COST (2) signals: a job that sends itself one signal
+ *   for each signal it executes gets 25 of them in a round.
+ * - A receive thread ends a round after g_max_signals_per_run_receive
+ *   signals, and that is its limit here too: 75 in a node without LDM
+ *   threads, where the receive threads execute everything, and 20 in a
+ *   node with LDM threads, where a receive thread should get back to its
+ *   sockets (7 signals of such a job in a round). The main thread has
+ *   the 75 of the other block threads.
+ * - No look while a job buffer is congested (the quota of a round is then
+ *   below its default): the congestion handling decides what to execute.
+ * - A round that the receive thread or the main thread ended early, at
+ *   its limit, does not get here.
+ *
+ * Nothing else changes for the signals of the round:
+ *
+ * - Prio A signals are executed before each batch of own signals, as they
+ *   are before each job buffer.
+ * - Signals to other threads are flushed when there are enough for one
+ *   thread (insert_local_signal) and when the round has ended, and signals
+ *   to other nodes are sent then, as for every signal of a round. The
+ *   send wakeups are checked once, when the own signals are done
+ *   (handle_scheduling_decisions), not after each of them.
+ * - Only the thread's own job buffer is read again. What other threads
+ *   sent during the round waits for the next round. (With more threads
+ *   than NUM_JOB_BUFFERS_PER_THREAD the buffer has other writers too:
+ *   their signals in it are then executed as well, in the order of the
+ *   buffer.)
+ * - Signals sent with a delay, a bounded delay included, are in the time
+ *   queues and not in the job buffer: they wait for the end of the round,
+ *   which comes after at most as many signals as before.
+ *
+ * Returns the signals executed here.
+ */
+static Uint32 run_own_signals(thr_data *selfptr, Signal *sig,
+                              Uint32 signal_count, Uint32 &send_sum,
+                              bool &pending_send) {
+  Uint32 max_signals = g_max_signals_per_run_own;
+  const Uint32 self = selfptr->m_thr_no;
+  if (selfptr->m_is_recv_thread &&
+      max_signals > g_max_signals_per_run_receive) {
+    max_signals = g_max_signals_per_run_receive;
+  }
+  const Uint32 jbb_instance = self % NUM_JOB_BUFFERS_PER_THREAD;
+  thr_job_queue *const queue = selfptr->m_jbb + jbb_instance;
+  thr_jb_read_state *const r = selfptr->m_jbb_read_state + jbb_instance;
+  Uint32 counted = signal_count;  // The round's signals and its looks
+  Uint32 executed = 0;
+
+  while (counted + OWN_SIGNALS_CHECK_COST < max_signals) {
+    if (unlikely(selfptr->m_max_signals_per_jb <
+                 selfptr->m_default_max_signals_per_jb)) {
+      break;  // A job buffer is congested
+    }
+    counted += OWN_SIGNALS_CHECK_COST;
+
+    if (selfptr->m_local_signals_mask.get(self)) {
+      /**
+       * Signals to ourselves still in the local buffer: move them to our
+       * job buffer, as insert_local_signal does when there are enough.
+       */
+      flush_local_signals(selfptr, self);
+      if (selfptr->m_local_signals_mask.isclear()) {
+        // All signals flushed, we have an empty local_buffer.
+        selfptr->m_local_buffer->m_len = 0;
+      }
+      if (unlikely(selfptr->m_max_signals_per_jb <
+                   selfptr->m_default_max_signals_per_jb)) {
+        break;  // The flush found our job buffer congested
+      }
+    }
+
+    /**
+     * Read the write position of our job buffer again, as
+     * read_all_jbb_state does for every job buffer. Signals to ourselves
+     * may also have been flushed to it earlier in the round, when enough
+     * of them were sent.
+     */
+    if (r->m_write_index == r->m_read_index) {
+      const Uint32 write_index = queue->m_write_index;
+      if (write_index != r->m_write_index) {
+        rmb();  // See read_all_jbb_state
+      }
+      r->m_write_index = write_index;
+      r->m_read_end = r->m_read_buffer->m_len;
+    } else {
+      r->m_write_index = queue->m_write_index;
+    }
+    if (r->is_empty()) {
+      break;  // Nothing from ourselves: the round is done
+    }
+    rmb();  // See run_job_buffers
+
+    /* Prio A first, as before each job buffer in run_job_buffers. */
+    while (!read_jba_state(selfptr)) {
+      rmb();
+      selfptr->m_sent_local_prioa_signal = false;
+      static Uint32 max_prioA = thr_job_queue::SIZE * thr_job_buffer::SIZE;
+      const Uint32 num_signals = execute_signals(selfptr,
+                                                 &(selfptr->m_jba),
+                                                 &(selfptr->m_jba_read_state),
+                                                 sig,
+                                                 max_prioA,
+                                                 false,
+                                                 send_sum);
+#ifdef DEBUG_SCHED_STATS
+      selfptr->m_jbb_total_signals += num_signals;
+#endif
+      counted += num_signals;
+      executed += num_signals;
+      send_sum += num_signals;
+      if (!selfptr->m_sent_local_prioa_signal) {
+        break;
+      }
+    }
+    if (counted >= max_signals) {
+      break;  // Prio A signals used what was left of the round
+    }
+
+    const Uint32 num_signals = execute_signals(selfptr,
+                                               queue,
+                                               r,
+                                               sig,
+                                               max_signals - counted,
+                                               true,
+                                               send_sum);
+    if (num_signals == 0) {
+      break;
+    }
+#ifdef DEBUG_SCHED_STATS
+    selfptr->m_jbb_total_signals += num_signals;
+#endif
+    counted += num_signals;
+    executed += num_signals;
+    send_sum += num_signals;
+  }
+  /* Once for what was executed here, as after a job buffer. */
+  handle_scheduling_decisions(selfptr, sig, send_sum, pending_send);
+  return executed;
+}
+
 static
 Uint32
 run_job_buffers(thr_data *selfptr,
@@ -7144,7 +7331,9 @@ run_job_buffers(thr_data *selfptr,
       /**
        * We might return before all JBB's has been executed when:
        * 1. When execution in main thread, which can sometimes be a bit
-       *    more lengthy.
+       *    more lengthy. It ends its round after MAX_SIGNALS_PER_JB
+       *    signals (RONDB-1124: it followed the receive threads' limit,
+       *    which was 10). When it is a receive thread too, 3 applies.
        * 2. Last execute_signals() filled the job_buffers to a level
        *    where normal execution can't continue.
        * 3. The rececive thread will only execute short bursts, the receive
@@ -7157,9 +7346,10 @@ run_job_buffers(thr_data *selfptr,
        * important things by returning to upper levels, where we handle_full,
        * checking scan_time_queues and decide further scheduling strategies.
        */
-      if (((selfptr->m_thr_no == glob_ndbfs_thr_no ||        // 1.
-            selfptr->m_is_recv_thread) &&
+      if ((selfptr->m_is_recv_thread &&
            signal_count >= g_max_signals_per_run_receive) || // 3.
+          (selfptr->m_thr_no == glob_ndbfs_thr_no &&
+           signal_count >= MAX_SIGNALS_PER_JB) ||            // 1.
           (selfptr->m_max_signals_per_jb == 0 && perjb > 0)) // 2.
       {
         // We will resume execution from next jbb_instance later.
@@ -7174,6 +7364,11 @@ run_job_buffers(thr_data *selfptr,
     }
   }
   // We completed all jbb_instances
+  if (signal_count > 0) {
+    /* RONDB-1124: go on with the signals we sent to ourselves. */
+    signal_count +=
+        run_own_signals(selfptr, sig, signal_count, send_sum, pending_send);
+  }
   selfptr->m_read_jbb_state_consumed = true;
   selfptr->m_next_jbb_no = 0;
   selfptr->m_outstanding_send_wakeups = 0;
@@ -7809,8 +8004,8 @@ mt_receiver_thread_main(void *thr_arg) {
 
   init_thread(selfptr);
   selfptr->m_is_recv_thread = true;
-  selfptr->m_max_signals_per_jb = MAX_SIGNALS_PER_JB_RECEIVE;
-  selfptr->m_default_max_signals_per_jb = MAX_SIGNALS_PER_JB_RECEIVE;
+  selfptr->m_max_signals_per_jb = g_max_signals_per_run_receive;
+  selfptr->m_default_max_signals_per_jb = g_max_signals_per_run_receive;
   selfptr->m_max_signals_before_flush = MAX_SIGNALS_BEFORE_FLUSH_RECEIVER;
   selfptr->m_max_signals_before_wakeup = MAX_SIGNALS_BEFORE_WAKEUP_RECEIVER;
   signal = aligned_signal(signal_buf, thr_no);
@@ -8640,9 +8835,16 @@ mt_setRecvQueryThreadDistance(Int32 query_thread_recv)
   g_recv_decrease = query_thread_recv;
 }
 
-void
+/**
+ * RONDB-1124: the signals a receive thread executes before it polls its
+ * sockets are set when the node starts (ThreadConfig::init) and can be
+ * changed in a running node only in a build with DEBUG_SIGNAL_LOOP_TIME,
+ * for measuring.  Returns whether the value was taken.
+ */
+bool
 mt_setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive)
 {
+#ifdef DEBUG_SIGNAL_LOOP_TIME
   if (max_signals_per_jbb_receive > MAX_SIGNALS_PER_JB)
   {
     max_signals_per_jbb_receive = MAX_SIGNALS_PER_JB;
@@ -8657,7 +8859,31 @@ mt_setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive)
     }
   }
   g_max_signals_per_run_receive = max_signals_per_jbb_receive;
+  return true;
+#else
+  (void)max_signals_per_jbb_receive;
+  return false;
+#endif
 }
+
+Uint32 mt_getMaxSignalsPerRunReceive() { return g_max_signals_per_run_receive; }
+
+/* RONDB-1124: see run_own_signals. 0 turns it off. Only a build with
+ * DEBUG_SIGNAL_LOOP_TIME takes a new value; returns whether it did. */
+bool mt_setMaxSignalsPerRunOwn(Uint32 max_signals) {
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+  if (max_signals > MAX_SIGNALS_PER_JB) {
+    max_signals = MAX_SIGNALS_PER_JB;
+  }
+  g_max_signals_per_run_own = max_signals;
+  return true;
+#else
+  (void)max_signals;
+  return false;
+#endif
+}
+
+Uint32 mt_getMaxSignalsPerRunOwn() { return g_max_signals_per_run_own; }
 
 void
 mt_setConfMaxSignalsBeforeWakeupOther(Uint32 max_signals_before_wakeup_other)
@@ -10055,6 +10281,10 @@ void ThreadConfig::init() {
   glob_num_tc_threads = num_tc_threads;
   if (glob_num_tc_threads == 0) glob_num_tc_threads = 1;
 
+  /* See MAX_SIGNALS_PER_JB_RECEIVE. */
+  g_max_signals_per_run_receive =
+      (num_lqh_threads == 0) ? MAX_SIGNALS_PER_JB : MAX_SIGNALS_PER_JB_RECEIVE;
+
   /**
    * Derive the number of valid transporter ids from the runtime
    * configured max node id (set from the cluster configuration in
@@ -10080,6 +10310,9 @@ void ThreadConfig::init() {
   }
 
   g_eventLogger->info("NDBMT: number of block threads=%u", glob_num_threads);
+  g_eventLogger->info("NDBMT: a receive thread executes at most %u signals"
+                      " before it polls its sockets (%u LDM threads)",
+                      g_max_signals_per_run_receive, num_lqh_threads);
 
   ::rep_init(g_thr_repository, glob_num_threads,
              globalEmulatorData.m_mem_manager);
