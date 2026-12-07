@@ -223,6 +223,48 @@ bool lqh_take_node_one_shot_error() {
 #define AGGT(arglist) do { } while (0)
 #endif
 
+/**
+ * RONDB-1124: the measured time of the signals of the loops over the
+ * groups of an aggregation or a CTE, the loops that take real-time breaks
+ * (see AGG_LOOP_BREAK_NS below).  Compiled in by DEBUG_SIGNAL_LOOP_TIME
+ * in SignalLoopTime.hpp, which says what is measured; a release build can
+ * have it.  DUMP 2370 (DumpStateOrd::LqhAggLoopTime) prints the counters
+ * of every thread to the node log and clears them.
+ *
+ * AGG_LOOP_TIME_CONT(kind) is where the loop's CONTINUEB is dispatched
+ * (execCONTINUEB), AGG_LOOP_TIME(kind) where the loop is entered from
+ * another signal.  The loops a signal handled come from its AggLoopCost,
+ * or from SIGNAL_LOOP_TIME_ADD where the loop counts its groups.
+ */
+#include <SignalLoopTime.hpp>
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+enum AggLoopKind {
+  AGG_LT_MERGE = 0,     // continueJoinAggMerge: groups merged
+  AGG_LT_SEND,          // continueJoinAggSend: groups sent as rows
+  AGG_LT_REDIST,        // continueJoinAggRedistribute: groups packed, skipped
+  AGG_LT_REDIST_RECV,   // execJOIN_AGG_REDISTRIBUTE_REQ: groups merged
+  AGG_LT_REDIST_DRAIN,  // processRedistQueue: queued groups merged
+  AGG_LT_SCAN_EMIT,     // cteScanEmitResults: groups sent as rows, rejected
+  AGG_LT_SCAN_FEED,     // cteScanAggFeed: groups fed, rejected
+  AGG_LT_LOOKUP_BATCH,  // cteLookupBatchReqImpl: keys
+  AGG_LT_FINALIZE,      // The finalize passes: groups asked for, see below
+  AGG_LT_PAGE_FREE,     // continueFreeCteRedistPages: pages
+  AGG_LT_TEARDOWN,      // continueAggInterpTeardown: groups asked for
+  AGG_LT_KINDS
+};
+static const char *const s_aggLoopKindName[AGG_LT_KINDS] = {
+    "merge",          "result send",     "redistribute",
+    "redist receive", "redist drain",    "CTE scan rows",
+    "CTE scan feed",  "CTE lookup keys", "finalize",
+    "page free",      "teardown"};
+/* Of the executing thread.  A DBLQH and a DBQLQH instance in one thread
+ * share them; whichever gets the DUMP first prints them. */
+static thread_local SignalLoopStat t_aggLoopStat[AGG_LT_KINDS];
+#endif
+#define AGG_LOOP_TIME(kind) SIGNAL_LOOP_TIME(&t_aggLoopStat[kind], signal)
+#define AGG_LOOP_TIME_CONT(kind) \
+  SIGNAL_LOOP_TIME_CONT(&t_aggLoopStat[kind], signal)
+
 #ifdef DEBUG_JOIN_AGG_REDIST_VERBOSE
 #define DEB_JOIN_AGG_REDIST_VERBOSE(arglist) \
   do { g_eventLogger->info arglist ; } while (0)
@@ -1178,6 +1220,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_JOIN_AGG_MERGE:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_MERGE);
     continueJoinAggMerge(signal, data0, data1,
                          data2, signal->theData[4],
                          signal->theData[5]);
@@ -1186,6 +1229,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_JOIN_AGG_SEND:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_SEND);
     continueJoinAggSend(signal, data0, data1, data2,
                         signal->theData[4], signal->theData[5],
                         signal->theData[6], signal->theData[7]);
@@ -1194,6 +1238,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_JOIN_AGG_REDISTRIBUTE:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_REDIST);
     continueJoinAggRedistribute(signal, data0);
     return;
   }
@@ -1212,12 +1257,14 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_CTE_REDIST_DRAIN:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_REDIST_DRAIN);
     continueRedistQueueDrain(signal, data0);
     return;
   }
   case ZCONTINUE_FREE_CTE_REDIST_PAGES:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_PAGE_FREE);
     continueFreeCteRedistPages(signal);
     return;
   }
@@ -1230,18 +1277,21 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_CTE_AVG_FINALIZE:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_FINALIZE);
     continueCteAvgFinalize(signal, data0);
     return;
   }
   case ZCONTINUE_CTE_LIMIT_FINALIZE:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_FINALIZE);
     continueCteLimitFinalize(signal, data0);
     return;
   }
   case ZCONTINUE_CTE_DROP_ZERO_FINALIZE:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_FINALIZE);
     continueCteDropZeroFinalize(signal, data0);
     return;
   }
@@ -1271,6 +1321,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_AGG_INTERP_TEARDOWN:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_TEARDOWN);
     /* Step 4: chunked teardown of an AggInterpreter whose hash table
      * was non-empty at release time.  Pointer encoded across two
      * Uint32 words (theData[1] = high, theData[2] = low). */
@@ -1285,6 +1336,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_CTE_LOOKUP_BATCH:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_LOOKUP_BATCH);
     /* RONDB-1124: a batch of CTE lookups, after a real-time break.  The
      * pointer is in words 1 (high) and 2.  Same access bracket as
      * execCTE_LOOKUP_BATCH_REQ. */
@@ -1306,6 +1358,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_CTE_SCAN_EMIT:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_SCAN_EMIT);
     /* RONDB-1124: a CTE scan that sends rows, after a real-time break.
      * Same access bracket as execCTE_SCAN_REQ. */
     if (m_is_query_block) {
@@ -1322,6 +1375,7 @@ void Dblqh::execCONTINUEB(Signal *signal) {
   case ZCONTINUE_CTE_SCAN_AGG_FEED:
   {
     jam();
+    AGG_LOOP_TIME_CONT(AGG_LT_SCAN_FEED);
     if (m_is_query_block) {
       jamDebug();
       setup_query_thread_for_cte_access();
@@ -21382,81 +21436,207 @@ retry:
  * aggregation.
  *
  * A signal should execute for no more than about 10 microseconds
- * (AGG_LOOP_BREAK_NS).  The loops below handled a fixed number of groups
- * between two real-time breaks, 256 for most of them and 1024 for the
- * finalize passes, whatever the work on a group.  Each now estimates the
- * time it has executed and goes on from its CONTINUEB when the estimate
- * reaches the limit (AggLoopCost), or handles the number of groups that
- * the estimate gives.  The estimate is a time for each group, by what the
- * loop does with it, plus AGG_LOOP_WORD_NS for each word of the group
- * that is copied:
+ * (AGG_LOOP_BREAK_NS, Dblqh::aggLoopBreakNs below).  The loops below
+ * handled a fixed number of groups between two real-time breaks, 256 for
+ * most of them and 1024 for the finalize passes, whatever the work on a
+ * group.  Each now estimates the time it has executed and goes on from
+ * its CONTINUEB when the estimate reaches the limit of its signal
+ * (AggLoopCost), or handles the number of groups that the estimate
+ * gives.  The estimate is a time for each group, by what the loop does
+ * with it, plus a time for each word of the group, which differs by what
+ * is done with the words:
  *
- *   AGG_ROW_SEND_NS      made into a row and sent in a signal of its own:
- *                        a scan of a CTE (cteScanEmitResults), the result
- *                        of a main aggregation (continueJoinAggSend)
- *   AGG_ROW_REJECT_NS    rejected by the filter of a scan of a CTE
- *   AGG_FEED_NS          fed to another aggregation by a scan of a CTE
- *                        (cteScanAggFeed) or by a batch of CTE lookups,
- *                        or made into a row of the batch's reply
- *                        (cteLookupBatchExec)
- *   AGG_PROBE_NS         not a group: a key of a batch of CTE lookups
- *                        looked up, hit or miss (the same)
  *   AGG_MERGE_NS         merged from another thread's table
  *                        (continueJoinAggMerge)
- *   AGG_REDIST_PACK_NS   packed for its owner node
- *                        (continueJoinAggRedistribute)
- *   AGG_REDIST_SKIP_NS   hashed and found to stay on this node (the same)
- *   AGG_REDIST_MERGE_NS  of another node, merged here
- *                        (execJOIN_AGG_REDISTRIBUTE_REQ, processRedistQueue)
- *   AGG_FINALIZE_NS      visited by a finalize pass: AVG, LIMIT, the
- *                        groups with COUNT 0 (ZCTE_AVG_FINALIZE_BATCH)
+ *   AGG_REDIST_SKIP_NS   hashed and found to stay on this node
+ *                        (continueJoinAggRedistribute), by its key words
+ *   AGG_REDIST_PACK_NS   packed for its owner node (the same), by the
+ *                        words of its record
+ *   AGG_REDIST_MERGE_NS  of another node, merged as its request arrives
+ *                        (execJOIN_AGG_REDISTRIBUTE_REQ)
+ *   AGG_REDIST_QUEUE_NS  of another node, merged from the queue it was
+ *                        kept in (processRedistQueue)
+ *   AGG_ROW_REJECT_NS    rejected by the filter of a scan of a CTE
+ *   AGG_FEED_NS          fed by a scan of a CTE to an aggregation that
+ *                        has groups (cteScanAggFeed)
+ *   AGG_FEED_SCALAR_NS   fed by it to an aggregation without GROUP BY
+ *   AGG_ROW_SEND_NS      made into a row by a scan of a CTE and sent in a
+ *                        signal of its own (cteScanEmitResults)
+ *   AGG_RESULT_SEND_NS   of a main aggregation, sent as a row of the
+ *                        result (continueJoinAggSend)
  *   AGG_PAGE_FREE_NS     not a group: a page of the redistribution queue
  *                        freed (REDIST_PAGES_PER_FREE_BATCH, also in
  *                        DblqhProxy.cpp)
+ *   AGG_PROBE_NS         not a group: a key of a batch of CTE lookups
+ *                        looked up, hit or miss (cteLookupBatchExec)
+ *   AGG_LOOKUP_FEED_NS   fed to another aggregation by a batch of CTE
+ *                        lookups, or made into a row of its reply
+ *   AGG_FINALIZE_NS      visited by a finalize pass: AVG, LIMIT, the
+ *                        groups with COUNT 0 (ZCTE_AVG_FINALIZE_BATCH)
  *
- * AGG_ROW_SEND_NS is the maintainer's figure for a row of a CTE scan and
- * AGG_LOOP_WORD_NS the one of a table scan (send_next_NEXT_SCANREQ).  The
- * others are estimates set in proportion to it and are not measured.
+ * Measured 2026-12-07 with DEBUG_SIGNAL_LOOP_TIME: the 22 statements of
+ * TPC-H at scale factor 0.2, a release build on an Apple M-series
+ * machine, about 20 million groups of 8 to 135 words of key and values.
+ * The figures are set above what was measured, as other statements have
+ * other groups, but no further: a signal that executes far less than
+ * its 10 microseconds takes breaks it does not need.  Measured, ns a
+ * group of w words, and the estimate:
+ *
+ *   merged              51-116, not by w            130
+ *   stays               about 19 (w 9)              30 + 2 a key word
+ *   packed              about 23 + 4 w              40 + 5 w
+ *   of another node     25 + 2 w                    30 + 3 w
+ *     from the queue    20-31, to 94 (w 15)         50 + 3 w
+ *   rejected            39-47                       70
+ *   fed, has groups     87-160 (w 14-25), 190 (w 132)   170 + w
+ *   fed, no GROUP BY    37 (w 8)                    60 + w
+ *   row of a CTE scan   200-376 (w 120)             350 + w
+ *   row of the result   40 (w 17), 97 (28), 145 (43)    20 + 4 w
+ *   page freed          41-62 (104 pages)           100
+ *
+ * - Stays and packed are not measured apart: they are what fits the time
+ *   of the sender's signals at the share of packed groups of each thread.
+ *   A record is the group and 2 words.
+ * - That the cheap feed is the one to an aggregation without GROUP BY is
+ *   not measured: it is what a feed of 37 ns can be, as it has no group
+ *   to look up.  A feed to one with groups varies by the statement, not
+ *   by the words.
+ * - A group merged from the queue costs what one merged on arrival does
+ *   when it was queued just before, and up to 94 ns when the queue is
+ *   long and cold.
+ * - 6 of 100 signals of the result send took 8 to 32 microseconds with
+ *   no more rows than the others.  Not explained; it is not in the cost
+ *   of a row.
+ *
+ * With these the signals of those statements should execute 4 to 9
+ * microseconds.  The first figures of RONDB-1124, all with 8 ns a word,
+ * made them execute 1 to 5.
+ *
+ * AGG_ROW_SEND_NS is the maintainer's figure for a row of a CTE scan,
+ * which the measurement agrees with.  Still estimates:
+ * - AGG_PROBE_NS and AGG_LOOKUP_FEED_NS with AGG_LOOP_WORD_NS, the word
+ *   of a table scan (send_next_NEXT_SCANREQ).  The batches of those
+ *   statements held about one key each, so they measured what a request
+ *   costs (0.5 to 0.7 microseconds), not what a key does.
+ * - AGG_FINALIZE_NS: 11 signals measured, and the groups a pass visits
+ *   are not counted, only those it is asked for.
  *
  * The debug-build limits of 2 groups in the merge and the result send
  * stay: they make every statement of a debug build take the
- * continuations.
+ * continuations.  For the same reason a debug build breaks the other
+ * loops after AGG_LOOP_BREAK_DEBUG_NS of their estimate: with the
+ * figures above that is about as often as before they were set from
+ * measurements, or more often (36 groups of 9 words in the receiver of
+ * a redistribution, where it was 37), so the tests still take the
+ * continuations with their small tables.
  */
 /* An enum, so that a figure only a release build uses (a debug build
  * merges and sends 2 groups a signal) is not an unused variable there. */
 enum : Uint32 {
   AGG_LOOP_BREAK_NS = 10000,
-  AGG_LOOP_WORD_NS = 8,
+  AGG_LOOP_BREAK_DEBUG_NS = 2000,
+  AGG_LOOP_BREAK_MIN_NS = 1000,
+  /* Measured */
+  AGG_MERGE_NS = 130,
+  AGG_REDIST_SKIP_NS = 30,
+  AGG_REDIST_SKIP_WORD_NS = 2,
+  AGG_REDIST_PACK_NS = 40,
+  AGG_REDIST_PACK_WORD_NS = 5,
+  AGG_REDIST_MERGE_NS = 30,
+  AGG_REDIST_QUEUE_NS = 50,
+  AGG_REDIST_MERGE_WORD_NS = 3,
+  AGG_ROW_REJECT_NS = 70,
+  AGG_FEED_NS = 170,
+  AGG_FEED_SCALAR_NS = 60,
+  AGG_FEED_WORD_NS = 1,
   AGG_ROW_SEND_NS = 350,
-  AGG_ROW_REJECT_NS = 120,
-  AGG_FEED_NS = 250,
+  AGG_ROW_SEND_WORD_NS = 1,
+  AGG_RESULT_SEND_NS = 20,
+  AGG_RESULT_SEND_WORD_NS = 4,
+  AGG_PAGE_FREE_NS = 100,
+  /* Estimates */
+  AGG_LOOP_WORD_NS = 8,
   AGG_PROBE_NS = 150,
-  AGG_MERGE_NS = 150,
-  AGG_REDIST_PACK_NS = 150,
-  AGG_REDIST_SKIP_NS = 80,
-  AGG_REDIST_MERGE_NS = 200,
-  AGG_FINALIZE_NS = 100,
-  AGG_PAGE_FREE_NS = 150
+  AGG_LOOKUP_FEED_NS = 250,
+  AGG_FINALIZE_NS = 100
 };
 
-/* The estimated time a loop over groups has executed in this signal. */
+/**
+ * The limit of one signal (RONDB-1124).  A real-time break costs little:
+ * measured 2026-12-07, at most about 0.6 microseconds in the block, and
+ * the scheduler goes on with a signal a thread sent to itself in the same
+ * round (mt.cpp, run_own_signals).  So the limit is the same whatever the
+ * load.
+ *
+ * It is a constant, except in a build with DEBUG_SIGNAL_LOOP_TIME: there
+ * DUMP 2369 (DumpStateOrd::LqhAggLoopBreak) sets it, for measuring.  It
+ * is then one word for the whole node, read by every DBLQH instance; a
+ * DUMP reaches each of them and stores the same value.  Never below
+ * AGG_LOOP_BREAK_MIN_NS, so that every loop handles some groups a signal.
+ * A debug build has the lower limit (see above).
+ */
+#ifdef VM_TRACE
+static const Uint32 AGG_LOOP_BREAK_DEFAULT_NS = AGG_LOOP_BREAK_DEBUG_NS;
+#else
+static const Uint32 AGG_LOOP_BREAK_DEFAULT_NS = AGG_LOOP_BREAK_NS;
+#endif
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+static Uint32 s_aggLoopBreakNs = AGG_LOOP_BREAK_DEFAULT_NS;
+#else
+static const Uint32 s_aggLoopBreakNs = AGG_LOOP_BREAK_DEFAULT_NS;
+#endif
+
+/* The time a loop over groups may execute in one signal. */
+Uint32 Dblqh::aggLoopBreakNs() { return s_aggLoopBreakNs; }
+
+/* The groups a loop handles between two breaks when it counts them and
+ * does not estimate each: the limit over the time of one group. */
+Uint32 Dblqh::aggLoopGroups(Uint32 groupNs) {
+  const Uint32 groups = aggLoopBreakNs() / groupNs;
+  return (groups > 0) ? groups : 1;
+}
+
+/* The estimated time a loop over groups has executed in this signal,
+ * against the limit of the signal (Dblqh::aggLoopBreakNs).  With
+ * DEBUG_SIGNAL_LOOP_TIME it also counts the groups, and gives them and
+ * the estimate to the measured time of the signal when it goes out of
+ * scope. */
 class AggLoopCost {
  public:
-  AggLoopCost() : m_ns(0) {}
-  void add(Uint32 groupNs, Uint32 words = 0) {
-    m_ns += groupNs + AGG_LOOP_WORD_NS * words;
+  explicit AggLoopCost(Uint32 limitNs) : m_ns(0), m_limitNs(limitNs) {
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+    m_loops = 0;
+#endif
   }
-  bool reached() const { return m_ns >= AGG_LOOP_BREAK_NS; }
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+  ~AggLoopCost() { SIGNAL_LOOP_TIME_ADD(m_loops, m_ns); }
+#endif
+  /* One group, or one key, handled, with 'wordNs' for each of its
+   * 'words'. */
+  void add(Uint32 groupNs, Uint32 words = 0, Uint32 wordNs = 0) {
+    m_ns += groupNs + wordNs * words;
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+    m_loops++;
+#endif
+  }
+  /* More work on the group added last, or work that is on no group. */
+  void addMore(Uint32 ns) { m_ns += ns; }
+  bool reached() const { return m_ns >= m_limitNs; }
   bool any() const { return m_ns > 0; }
 
  private:
   Uint32 m_ns;
+  Uint32 m_limitNs;
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+  Uint32 m_loops;
+#endif
 };
 
 void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
                                  Uint32 merge_idx,
                                  Uint32 senderRef, Uint32 senderData,
                                  Uint32 requestId) {
+  AGG_LOOP_TIME(AGG_LT_MERGE);
   if (checkJoinAggNodeFailed(signal, aggStateKey, senderRef)) {
     jam();
     return;
@@ -21507,10 +21687,9 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
    * then yields via CONTINUEB.
    */
 #ifdef VM_TRACE
-  static const Uint32 MERGE_GROUPS_PER_BATCH = 2;
+  const Uint32 MERGE_GROUPS_PER_BATCH = 2;
 #else
-  static const Uint32 MERGE_GROUPS_PER_BATCH =
-      AGG_LOOP_BREAK_NS / AGG_MERGE_NS;
+  const Uint32 MERGE_GROUPS_PER_BATCH = aggLoopGroups(AGG_MERGE_NS);
 #endif
 
   if (state->m_strategy == JoinAggregationState::MUTEX_FREE) {
@@ -21553,7 +21732,10 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
                               senderRef, senderData, requestId, __LINE__);
           return;
         }
-        mergedNow += (other_size > remaining) ? (other_size - remaining) : 0;
+        const Uint32 merged =
+            (other_size > remaining) ? (other_size - remaining) : 0;
+        mergedNow += merged;
+        SIGNAL_LOOP_TIME_ADD(merged, Uint64(merged) * AGG_MERGE_NS);
         if (remaining > 0) {
           jam();
           signal->theData[0] = ZCONTINUE_JOIN_AGG_MERGE;
@@ -21813,6 +21995,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
                                 Uint32 send_batch_bytes,
                                 Uint32 senderRef, Uint32 senderData,
                                 Uint32 requestId, Uint32 send_batch_rows) {
+  AGG_LOOP_TIME(AGG_LT_SEND);
   if (checkJoinAggNodeFailed(signal, aggStateKey, senderRef)) {
     jam();
     return;
@@ -21822,9 +22005,9 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
    * signal is used (sliceCost, RONDB-1124; it was 256 groups), and in a
    * debug build 2. */
 #ifdef VM_TRACE
-  static const Uint32 GROUPS_PER_BATCH = 2;
+  const Uint32 GROUPS_PER_BATCH = 2;
 #else
-  static const Uint32 GROUPS_PER_BATCH = AGG_LOOP_BREAK_NS / AGG_ROW_SEND_NS;
+  const Uint32 GROUPS_PER_BATCH = aggLoopGroups(AGG_RESULT_SEND_NS);
 #endif
   static const Uint32 MAX_BATCH_SIGNAL_BYTES = 64 * 1024;
   /* The byte limit of a batch: the most a scan batch carries. Without it
@@ -21860,7 +22043,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
   JoinGBHashTable *gb_map = interp->gb_map_mutable();
   Uint32 batch_count = 0;
   Uint32 batch_signal_bytes = 0;
-  AggLoopCost sliceCost;
+  AggLoopCost sliceCost(aggLoopBreakNs());
 
   if (gb_map != nullptr) {
     for (auto iter = gb_map->begin(); iter.valid();) {
@@ -21965,7 +22148,7 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
       batch_count++;
       batch_signal_bytes +=
           (3 + TransIdAI::HeaderLength + 1 + pos) * sizeof(Uint32);
-      sliceCost.add(AGG_ROW_SEND_NS, pos);
+      sliceCost.add(AGG_RESULT_SEND_NS, pos, AGG_RESULT_SEND_WORD_NS);
 
       /* The group leaves the table here, and teardown walks only the
        * table: free its string MIN/MAX buffers now (their payload went
@@ -23815,6 +23998,7 @@ void Dblqh::execCTE_LOOKUP_BATCH_REQ(Signal *signal) {
 }
 
 void Dblqh::cteLookupBatchReqImpl(Signal *signal) {
+  AGG_LOOP_TIME(AGG_LT_LOOKUP_BATCH);
   SectionHandle handle(this, signal);
   if (unlikely(signal->getLength() < CteLookupBatchReq::SignalLength)) {
     /* No sender to answer: DBSPJ always sends the full fixed part. */
@@ -24055,8 +24239,9 @@ void Dblqh::continueCteLookupBatch(Signal *signal, CteLookupBatchBreak *ctx) {
  * RONDB-1124: a batch is up to CteLookupBatchReq::MaxKeys keys, and it
  * probed and fed them all from the signal that brought them.  Now it
  * estimates the time it has executed (AggLoopCost: AGG_PROBE_NS for a
- * key, AGG_FEED_NS when the key feeds the aggregation or gives a row,
- * AGG_LOOP_WORD_NS for each word of the key) and goes on from a CONTINUEB
+ * key, AGG_LOOKUP_FEED_NS when the key feeds the aggregation or gives a
+ * row, AGG_LOOP_WORD_NS for each word of the key) and goes on from a
+ * CONTINUEB
  * when the estimate reaches 10 microseconds, about 23 keys.  The first
  * break copies the request and its sections into a buffer of QueryMemory
  * (CteLookupBatchBreak), where the later signals read them.  The rows of
@@ -24186,11 +24371,12 @@ void Dblqh::cteLookupBatchExec(Signal *signal, const CteLookupBatchReq &req,
   bool realTimeBreak = false;
   /* The estimated time of this signal.  Test hook 5166: a real-time
    * break after every key. */
-  AggLoopCost sliceCost;
+  AggLoopCost sliceCost(aggLoopBreakNs());
   if (ctx == nullptr) {
     /* The first signal has also copied the sections and walked their
      * entries (cteLookupBatchReqImpl): a quarter of a copied word each. */
-    sliceCost.add(0, (keysLen + attrLen + typeLen) >> 2);
+    sliceCost.addMore(AGG_LOOP_WORD_NS *
+                      ((keysLen + attrLen + typeLen) >> 2));
   }
   for (; k < req.numKeys; k++) {
     if (sliceCost.reached() || (ERROR_INSERTED(5166) && sliceCost.any())) {
@@ -24205,7 +24391,7 @@ void Dblqh::cteLookupBatchExec(Signal *signal, const CteLookupBatchReq &req,
     Uint32 keyBuf[MAX_KEY_SIZE_IN_WORDS + 1];
     memcpy(keyBuf, &keys[kp + 1], keyWords * sizeof(Uint32));
     kp += 1 + keyWords;
-    sliceCost.add(AGG_PROBE_NS, keyWords);
+    sliceCost.add(AGG_PROBE_NS, keyWords, AGG_LOOP_WORD_NS);
 
     const Uint32 *keyAttrInfo = nullptr;
     Uint32 keyAttrInfoLen = 0;
@@ -24259,19 +24445,19 @@ void Dblqh::cteLookupBatchExec(Signal *signal, const CteLookupBatchReq &req,
         if (likely(err == 0)) {
           numRows++;
         }
-        sliceCost.add(AGG_FEED_NS);
+        sliceCost.addMore(AGG_LOOKUP_FEED_NS);
       }
     } else if (groupData != nullptr) {
       jamDebug();
       err = feedCteLinkedRow(signal, interp, groupData, storedKeyLen,
                              keyAttrInfo, keyAttrInfoLen, targetState,
                              targetInterp, leaf);
-      sliceCost.add(AGG_FEED_NS);
+      sliceCost.addMore(AGG_LOOKUP_FEED_NS);
     } else if (leftJoin) {
       jamDebug();
       err = feedCteNullRow(signal, keyAttrInfo, keyAttrInfoLen, nullTypes,
                            nullCols, targetState, targetInterp, leaf);
-      sliceCost.add(AGG_FEED_NS);
+      sliceCost.addMore(AGG_LOOKUP_FEED_NS);
     }
     /* An INNER JOIN miss feeds nothing. */
     if (unlikely(err != 0)) {
@@ -24473,6 +24659,7 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
                             Uint32 joinAggStateKey,
                             Uint32 iterBucket, const char *iterRaw,
                             Uint32 groupsSent, Uint32 aggFeedStateI) {
+  AGG_LOOP_TIME(AGG_LT_SCAN_FEED);
   HostRecordPtr hostPtr;
   hostPtr.i = refToNode(senderRef);
   ptrCheckGuard(hostPtr, chostFileSize, hostRecord);
@@ -24610,8 +24797,12 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
     auto iter = (!resumed)
         ? gb_map->begin()
         : gb_map->iteratorAt(iterBucket, const_cast<char *>(iterRaw));
-    AggLoopCost sliceCost;
+    AggLoopCost sliceCost(aggLoopBreakNs());
     const Uint32 valWords = interp->val_len() >> 2;
+    /* An aggregation without GROUP BY has no group to look up. */
+    const Uint32 feedNs = (targetInterp->n_gb_cols() == 0)
+                              ? Uint32(AGG_FEED_SCALAR_NS)
+                              : Uint32(AGG_FEED_NS);
 
     for (; iter.valid(); gb_map->next(iter)) {
       /* Test hook 5130: one group per round widens the continuation
@@ -24659,7 +24850,7 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
       }
       rowsThisBatch++;
       groupsSent++;
-      sliceCost.add(AGG_FEED_NS, (keyLen >> 2) + valWords);
+      sliceCost.add(feedNs, (keyLen >> 2) + valWords, AGG_FEED_WORD_NS);
     }
 
     if (!endOfData && iter.valid()) {
@@ -24800,8 +24991,9 @@ bool Dblqh::cteScanShouldEmitScalar(const CteScanReq &req,
  * A batch of such a scan is up to 990 rows, each a TRANSID_AI (two when a
  * part of the row goes to the API), and it sent them all from the signal
  * that asked for the batch.  Now the scan estimates the time it has
- * executed (AggLoopCost: AGG_ROW_SEND_NS for a row plus AGG_LOOP_WORD_NS
- * for each word of its group, AGG_ROW_REJECT_NS for a group that the
+ * executed (AggLoopCost: AGG_ROW_SEND_NS for a row plus
+ * AGG_ROW_SEND_WORD_NS for each word of its group, AGG_ROW_REJECT_NS for
+ * a group that the
  * filter rejects and that sends nothing) and goes on from a CONTINUEB
  * when the estimate reaches 10 microseconds: about 23 rows of a few
  * words between breaks.  A scan whose filter rejects most groups takes
@@ -24812,6 +25004,7 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
                                 const Uint32 *finalR, Uint32 finalRLen,
                                 bool haveFinalR, Uint32 scanIterI,
                                 const Uint32 *cinBuf, Uint32 attrInfoLen) {
+  AGG_LOOP_TIME(AGG_LT_SCAN_EMIT);
   /* Where the scan goes on from, and what its batch has sent so far:
    * from the record of the scan when it has one (a later batch, or this
    * batch after a real-time break), else the scan starts.  A record is
@@ -24862,7 +25055,7 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
 
     /* The estimated time of this execution.  Test hook 5165: a real-time
      * break after every group. */
-    AggLoopCost sliceCost;
+    AggLoopCost sliceCost(aggLoopBreakNs());
     const Uint32 valWords = interp->val_len() >> 2;
 
     /**
@@ -25021,7 +25214,8 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
 
       numRowsSent++;
       groupIdx++;
-      sliceCost.add(AGG_ROW_SEND_NS, (keyLen >> 2) + valWords);
+      sliceCost.add(AGG_ROW_SEND_NS, (keyLen >> 2) + valWords,
+                    AGG_ROW_SEND_WORD_NS);
     }
 
     /* The position to go on from, for the next batch or after the break */
@@ -25648,8 +25842,18 @@ void Dblqh::cteScanReqImpl(Signal *signal) {
  * LIMIT selection and truncation, the groups with COUNT 0): groups per
  * CONTINUEB slice, by the estimate of a group (RONDB-1124, see
  * AGG_LOOP_BREAK_NS; it was 1024). */
-static const Uint32 ZCTE_AVG_FINALIZE_BATCH =
-    AGG_LOOP_BREAK_NS / AGG_FINALIZE_NS;
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+/* The groups a finalize pass is asked to visit, counted as the loops of
+ * the signal: the last signal of a pass may visit fewer. */
+static Uint32 aggLoopTimeFinalize(Uint32 groups) {
+  SIGNAL_LOOP_TIME_ADD(groups, Uint64(groups) * AGG_FINALIZE_NS);
+  return groups;
+}
+#define ZCTE_AVG_FINALIZE_BATCH \
+  aggLoopTimeFinalize(aggLoopGroups(AGG_FINALIZE_NS))
+#else
+#define ZCTE_AVG_FINALIZE_BATCH aggLoopGroups(AGG_FINALIZE_NS)
+#endif
 /* The flow control of redistribution: the bytes a state sends to the
  * other nodes together before it waits for a CONF.  The request that
  * crosses the limit asks for the CONF, which the receiver sends when the
@@ -25700,10 +25904,9 @@ redistAlloc(JoinAggregationState *state, Uint32 bytes, Uint32 threadId,
   return ptr;
 }
 
-/* By the estimate of a page (RONDB-1124, see AGG_LOOP_BREAK_NS; it was
- * 256).  DblqhProxy.cpp has the same loop and the same figure. */
-static const Uint32 REDIST_PAGES_PER_FREE_BATCH =
-    AGG_LOOP_BREAK_NS / AGG_PAGE_FREE_NS;
+/* The pages a signal frees are counted by the estimate of a page
+ * (RONDB-1124, aggLoopGroups(AGG_PAGE_FREE_NS); it was 256).
+ * DblqhProxy.cpp has the same loop with a fixed count. */
 
 /**
  * Free a detached redistribution page list in bounded batches.
@@ -25719,7 +25922,8 @@ void Dblqh::continueFreeCteRedistPages(Signal *signal) {
   auto *page = reinterpret_cast<JoinAggregationState::RedistPage *>(
       static_cast<uintptr_t>(ptrValue));
   Uint32 count = 0;
-  while (page != nullptr && count < REDIST_PAGES_PER_FREE_BATCH) {
+  const Uint32 maxPages = aggLoopGroups(AGG_PAGE_FREE_NS);
+  while (page != nullptr && count < maxPages) {
     auto *next = page->next;
     lc_ndbd_pool_free(page);
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
@@ -25729,6 +25933,7 @@ void Dblqh::continueFreeCteRedistPages(Signal *signal) {
     page = next;
     count++;
   }
+  SIGNAL_LOOP_TIME_ADD(count, Uint64(count) * AGG_PAGE_FREE_NS);
   Uint32 length = 3;
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
   if (signal->getLength() == 5) {
@@ -26175,6 +26380,7 @@ void Dblqh::sendRedistributeReq(Signal *signal, JoinAggregationState *state,
 }
 
 void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
+  AGG_LOOP_TIME(AGG_LT_REDIST);
   JoinAggregationState *state = getJoinAggState(aggStateKey);
   if (state == nullptr || state->isAborting()) {
     jam();
@@ -26322,7 +26528,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
     JoinGBHashTable::Iterator iter =
         gb_map->beginAt(state->m_cte_redist_bucket);
     const Uint32 firstBucket = iter.valid() ? iter.bucket() : 0;
-    AggLoopCost sliceCost;
+    AggLoopCost sliceCost(aggLoopBreakNs());
     for (; iter.valid();) {
       jam();
       if (sliceCost.reached() &&
@@ -26400,7 +26606,8 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
       if (ownerNode == ownNodeId) {
         jam();
         gb_map->next(iter);
-        sliceCost.add(AGG_REDIST_SKIP_NS);
+        sliceCost.add(AGG_REDIST_SKIP_NS, (keyLen + 3) >> 2,
+                      AGG_REDIST_SKIP_WORD_NS);
         continue;
       }
 
@@ -26408,7 +26615,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
       const Uint32 valWords = (valLen + 3) >> 2;
       const Uint32 recWords = JoinAggRedistributeReq::BatchRecordHeaderWords +
                               keyWords + valWords;
-      sliceCost.add(AGG_REDIST_PACK_NS, recWords);
+      sliceCost.add(AGG_REDIST_PACK_NS, recWords, AGG_REDIST_PACK_WORD_NS);
       ndbrequire(ownerNode <= MAX_DATA_NODE_ID);
       RedistBatch &batch = batches[ownerNode];
       bool needConf;
@@ -26579,6 +26786,7 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
     jam();
     return;
   }
+  AGG_LOOP_TIME(AGG_LT_REDIST_RECV);
   ndbrequire(signal->getLength() >= JoinAggRedistributeReq::SignalLength);
 
   const JoinAggRedistributeReq *req =
@@ -26907,7 +27115,7 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
    */
   const bool mayDefer =
       !queue && curState == JoinAggregationState::CTE_REDISTRIBUTING;
-  AggLoopCost mergeCost;
+  AggLoopCost mergeCost(aggLoopBreakNs());
   bool deferred = false;
 
   Uint32 pos = 0;
@@ -26954,7 +27162,8 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REQ(Signal *signal) {
       }
     } else {
       mergeCost.add(AGG_REDIST_MERGE_NS,
-                    ((groupKeyLen + 3) >> 2) + ((groupValueLen + 3) >> 2));
+                    ((groupKeyLen + 3) >> 2) + ((groupValueLen + 3) >> 2),
+                    AGG_REDIST_MERGE_WORD_NS);
       const Int32 ret = interp->mergeOneGroup(
           reinterpret_cast<const char *>(groupKey), groupKeyLen,
           reinterpret_cast<const char *>(groupValue), groupValueLen,
@@ -27129,6 +27338,7 @@ void Dblqh::execJOIN_AGG_REDISTRIBUTE_REF(Signal *signal) {
 void Dblqh::processRedistQueue(Signal *signal,
                                 JoinAggregationState *state,
                                 Uint32 aggStateKey) {
+  AGG_LOOP_TIME(AGG_LT_REDIST_DRAIN);
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
   // The test timer drains only after all peer requests have arrived.
   // COMPLETE must still start our own redistribution in the meantime.
@@ -27138,7 +27348,7 @@ void Dblqh::processRedistQueue(Signal *signal,
   ndbrequire(interp != nullptr);
 
   Uint32 count = 0;
-  AggLoopCost sliceCost;
+  AggLoopCost sliceCost(aggLoopBreakNs());
   auto *entry = state->m_redist_queue_head;
   while (entry != nullptr) {
     jam();
@@ -27158,8 +27368,9 @@ void Dblqh::processRedistQueue(Signal *signal,
     }
 
     state->m_cte_redist_applied[entry->senderNodeId]++;
-    sliceCost.add(AGG_REDIST_MERGE_NS,
-                  keyWords + ((entry->valueLen + 3) >> 2));
+    sliceCost.add(AGG_REDIST_QUEUE_NS,
+                  keyWords + ((entry->valueLen + 3) >> 2),
+                  AGG_REDIST_MERGE_WORD_NS);
     entry = entry->next;
     count++;
 
@@ -27283,6 +27494,8 @@ void Dblqh::continueRedistQueueDrain(Signal *signal, Uint32 aggStateKey) {
  */
 void Dblqh::continueAggInterpTeardown(Signal *signal, AggInterpreter *interp) {
   static const Uint32 AGG_TEARDOWN_GROUPS_PER_BATCH = 16;
+  /* The groups asked for: the last signal of a table may free fewer. */
+  SIGNAL_LOOP_TIME_ADD(AGG_TEARDOWN_GROUPS_PER_BATCH, 0);
   if (!interp->tearDownChunk(AGG_TEARDOWN_GROUPS_PER_BATCH)) {
     /* More groups remain — re-schedule. */
     Uint64 ptr_val =
@@ -27612,6 +27825,7 @@ void Dblqh::checkCteReady(Signal *signal, JoinAggregationState *state) {
         return;
       }
       jam();
+      AGG_LOOP_TIME(AGG_LT_FINALIZE);
       if (!dropInterp->finalizeDropZeroSlice(ZCTE_AVG_FINALIZE_BATCH)) {
         jam();
         signal->theData[0] = ZCONTINUE_CTE_DROP_ZERO_FINALIZE;
@@ -27649,6 +27863,7 @@ void Dblqh::checkCteReady(Signal *signal, JoinAggregationState *state) {
         return;
       }
       jam();
+      AGG_LOOP_TIME(AGG_LT_FINALIZE);
       if (!avgInterp->finalizeAvgSlotsSlice(ZCTE_AVG_FINALIZE_BATCH)) {
         jam();
         signal->theData[0] = ZCONTINUE_CTE_AVG_FINALIZE;
@@ -27678,6 +27893,7 @@ void Dblqh::checkCteReady(Signal *signal, JoinAggregationState *state) {
         return;
       }
       jam();
+      AGG_LOOP_TIME(AGG_LT_FINALIZE);
       const int rc =
           limInterp->finalizeLimitSlice(ZCTE_AVG_FINALIZE_BATCH,
                                         instance());
@@ -46611,6 +46827,61 @@ void Dblqh::execDUMP_STATE_ORD(Signal *signal) {
     return;
   }
 #endif
+  if (arg == DumpStateOrd::LqhAggLoopBreak) {
+    jam();
+    /* RONDB-1124: DUMP 2369 <ns> sets the limit of the real-time breaks
+     * of the loops over groups (aggLoopBreakNs), for measuring what the
+     * breaks cost; without a value the limit is printed.  One word for
+     * the node; every instance gets the DUMP and stores the same value.
+     * Only a build with DEBUG_SIGNAL_LOOP_TIME takes a new value: in any
+     * other, so in a production binary, the limit is a constant. */
+    if (signal->getLength() >= 2) {
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+      Uint32 breakNs = signal->theData[1];
+      if (breakNs < AGG_LOOP_BREAK_MIN_NS) {
+        breakNs = AGG_LOOP_BREAK_MIN_NS;
+      }
+      s_aggLoopBreakNs = breakNs;
+#else
+      if (instance() == 1 && !m_is_query_block) {
+        g_eventLogger->info("DUMP 2369: this build does not change the"
+                            " limit (it takes a build with"
+                            " DEBUG_SIGNAL_LOOP_TIME)");
+      }
+#endif
+    }
+    if (instance() == 1 && !m_is_query_block) {
+      g_eventLogger->info("Loops over aggregation groups take a real-time"
+                          " break after an estimated %u ns (default %u)",
+                          s_aggLoopBreakNs, AGG_LOOP_BREAK_DEFAULT_NS);
+    }
+    return;
+  }
+  if (arg == DumpStateOrd::LqhAggLoopTime) {
+    jam();
+    /* RONDB-1124: DUMP 2370 prints and clears the measured time of the
+     * signals of the loops over groups (SignalLoopTime.hpp).  The
+     * counters are the thread's: every instance gets the DUMP in its own
+     * thread and prints what its thread has. */
+    if (instance() == 1 && !m_is_query_block) {
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+      g_eventLogger->info("Loop time: printed and cleared; a real-time"
+                          " break after an estimated %u ns",
+                          s_aggLoopBreakNs);
+#else
+      g_eventLogger->info("Loop time: not measured, this build has no"
+                          " DEBUG_SIGNAL_LOOP_TIME (SignalLoopTime.hpp)");
+#endif
+    }
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+    for (Uint32 kind = 0; kind < AGG_LT_KINDS; kind++) {
+      signalLoopTimePrint(m_is_query_block ? "DBQLQH" : "DBLQH", instance(),
+                          getThreadId(), s_aggLoopKindName[kind],
+                          &t_aggLoopStat[kind]);
+    }
+#endif
+    return;
+  }
   if (arg == DumpStateOrd::LqhGroupTableSizeHints) {
     jam();
     /* Process-wide like the trace; every instance gets it, which only

@@ -4197,10 +4197,11 @@ DblqhProxy::execJOIN_AGG_NODE_FAIL_REP(Signal *signal) {
   }
 }
 
-/* RONDB-1124: the pages a signal frees, so that it executes for about 10
- * microseconds at an estimated 150 ns a page (it was 256).  The same
- * loop and figure as in DblqhMain.cpp (AGG_PAGE_FREE_NS). */
-static const Uint32 REDIST_PAGES_PER_FREE_BATCH = 66;
+/* RONDB-1124: the pages a signal frees, so that it executes for no more
+ * than about 10 microseconds at 100 ns a page (it was 256).  The same
+ * loop and figure as in DblqhMain.cpp (AGG_PAGE_FREE_NS, measured there
+ * at 41 to 62 ns a page). */
+static const Uint32 REDIST_PAGES_PER_FREE_BATCH = 100;
 
 void
 DblqhProxy::execCONTINUEB(Signal *signal) {

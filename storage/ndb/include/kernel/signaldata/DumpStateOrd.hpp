@@ -217,6 +217,24 @@ class DumpStateOrd {
     // keys and key errors 626/630 on any replica (debug and error insert
     // builds only, used by testNodeRestart -n InplaceCharPkChange*)
     LqhNrKeyDebug = 2368,
+    // RONDB-1124: 2369 <ns>: the time a loop over the groups of an
+    // aggregation or a CTE may execute before it takes a real-time
+    // break, in nanoseconds of its own estimate (10000 unless set,
+    // 2000 in a debug build, at least 1000; 1000000 is close to no
+    // break).  For measuring what the breaks cost
+    // (Dblqh::aggLoopBreakNs).  Without a value it prints the limit.
+    // Only a build with DEBUG_SIGNAL_LOOP_TIME (SignalLoopTime.hpp)
+    // takes a new value: in a production binary it is a constant.
+    LqhAggLoopBreak = 2369,
+    // RONDB-1124: print to the node log, and clear, the measured time of
+    // the signals of the loops that take real-time breaks: the loops
+    // over the groups of an aggregation or a CTE in DBLQH and the rows
+    // of a CTE lookup batch reply in DBSPJ.  For each loop and thread:
+    // signals, loops, time a signal and a loop, signals by time, and
+    // the time from a CONTINUEB's sender to the CONTINUEB.  Measured
+    // only when compiled with DEBUG_SIGNAL_LOOP_TIME
+    // (SignalLoopTime.hpp), else it says so.
+    LqhAggLoopTime = 2370,
 
     TupDumpOneScanRec = 2380,
     TupSaveCopyTupleCount = 2381,

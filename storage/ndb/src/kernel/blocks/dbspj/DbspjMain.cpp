@@ -36,6 +36,7 @@
 #include <KeyDescriptor.hpp>
 #include <NdbSqlUtil.hpp>
 #include <SectionReader.hpp>
+#include <SignalLoopTime.hpp>
 #include <kernel/ViolationType.hpp>
 #include <cstring>
 #include <signaldata/AlterTab.hpp>
@@ -299,6 +300,13 @@ static constexpr Uint32 CteScanBatchNoBreak = 256;
  * The figure is an estimate, not measured.
  */
 static constexpr Uint32 CteBatchRowsPerSignal = 20;
+
+/* RONDB-1124: the measured time of the signals that run those rows
+ * (SignalLoopTime.hpp, compiled in by DEBUG_SIGNAL_LOOP_TIME), of the
+ * executing thread.  DUMP 2370 prints and clears it. */
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+static thread_local SignalLoopStat t_cteBatchRowsStat;
+#endif
 
 /**
  * The correlation ids of the rows a leaf scan sends to the API stay
@@ -1160,6 +1168,7 @@ void Dbspj::execCONTINUEB(Signal *signal) {
        * outstanding count of the request until its last row, so the tree
        * node and the request are still there. */
       jam();
+      SIGNAL_LOOP_TIME_CONT(&t_cteBatchRowsStat, signal);
       Ptr<TreeNode> treeNodePtr;
       Ptr<Request> requestPtr;
       ndbrequire(getGuardedPtr(treeNodePtr, signal->theData[1]));
@@ -1335,6 +1344,20 @@ void Dbspj::execDUMP_STATE_ORD(Signal *signal) {
           "SPJ batch of a scan whose rows stay in the data node: %s",
           c_localBatchSize ? "chosen by DBSPJ" : "as sent by the NDB API");
     }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::LqhAggLoopTime) {
+    /**
+     * RONDB-1124: DUMP 2370 prints and clears the measured time of the
+     * signals that run the rows of a CTE lookup batch reply
+     * (cte_lookup_batch_runRows, SignalLoopTime.hpp), of this instance's
+     * thread. DBLQH says whether the build measures.
+     */
+    jam();
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+    signalLoopTimePrint("DBSPJ", instance(), getThreadId(),
+                        "CTE lookup reply rows", &t_cteBatchRowsStat);
+#endif
     return;
   }
 }
@@ -9028,6 +9051,9 @@ bool Dbspj::cte_lookup_batch_runRows(Signal *signal, Ptr<Request> requestPtr,
                                      Uint32 rowsPtrI, Uint32 rowsDone,
                                      Uint32 pos, Uint32 senderRef,
                                      bool first) {
+  /* Measures the signal that brought the reply from here; a CONTINUEB is
+   * measured from its dispatch. */
+  SIGNAL_LOOP_TIME(&t_cteBatchRowsStat, signal);
   if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
     jam();
     releaseSection(rowsPtrI);
@@ -9079,6 +9105,7 @@ bool Dbspj::cte_lookup_batch_runRows(Signal *signal, Ptr<Request> requestPtr,
       signal->theData[4] = pos;
       signal->theData[5] = senderRef;
       sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
+      SIGNAL_LOOP_TIME_ADD(ran, 0);
       return false;
     }
     /* The row at 'pos': [rowWords][row], of at least a correlation, no
@@ -9106,6 +9133,7 @@ bool Dbspj::cte_lookup_batch_runRows(Signal *signal, Ptr<Request> requestPtr,
     rowsDone++;
     ran++;
   }
+  SIGNAL_LOOP_TIME_ADD(ran, 0);
   if ((requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
       unlikely(!ok || pos != rowsPtr.sz)) {
     /* numRows rows that fill the section, or the reply is malformed. */

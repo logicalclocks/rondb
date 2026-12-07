@@ -3877,6 +3877,12 @@ private:
   void continueCteScanEmit(Signal* signal, Uint32 scanIterI);
   /* The requester of a continued CTE scan or lookup batch has failed. */
   bool cteRequesterDown(Uint32 senderRef);
+  /* RONDB-1124: the estimated time a loop over the groups of an
+   * aggregation may execute in one signal before its real-time break,
+   * and the groups that is for a loop that counts them (DblqhMain.cpp,
+   * AggLoopCost). */
+  Uint32 aggLoopBreakNs();
+  Uint32 aggLoopGroups(Uint32 groupNs);
   bool cteScanKeepAttrInfo(Uint32 scanIterI, const Uint32 *cinBuf,
                            Uint32 attrInfoLen);
   bool cteScanShouldEmitScalar(const CteScanReq &req,
