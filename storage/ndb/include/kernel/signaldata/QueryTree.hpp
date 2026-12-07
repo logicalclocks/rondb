@@ -527,7 +527,7 @@ struct QN_CteSubtreeNode  // Is a QueryNode subclass
                           // spec (carried in the aggregation program trailer)
                           // and truncates before CTE_READY.  Probes route to
                           // the constant owner; dropped groups are misses.
-    CTE_SINGLE_GROUP = 0x4 // Single-group CTE (cte_single_group_plan.md):
+    CTE_SINGLE_GROUP = 0x4, // Single-group CTE (cte_single_group_plan.md):
                           // every GROUP BY column is equality-bound to a
                           // constant in the body WHERE, so the body
                           // materializes AT MOST one group (with REAL
@@ -535,6 +535,13 @@ struct QN_CteSubtreeNode  // Is a QueryNode subclass
                           // Per-node partials ship to the constant DBTC-node
                           // owner (no group hashing); probes route to the
                           // constant owner; an empty state is a probe miss.
+    CTE_EXPORT_SCALAR = 0x8 // RONDB-1124: a CTE without GROUP BY whose
+                          // result the filter of a CTE scan reads as linked
+                          // columns (QN_CteScanNode::LINKED_CTE_FLAG).  When
+                          // the CTE is complete DBTC gets its result from
+                          // the DBLQH owner on its own node and sends it to
+                          // every DBSPJ worker with the READY signals
+                          // (CteStartMainReq::ScalarValuesSectionNum).
   };
 
   Uint32 optional[1];   // Embedded QueryNode structures follow
@@ -606,10 +613,24 @@ struct QN_CteScanNode  // Is a QueryNode subclass
   Uint32 len;           // (length << 16) | QN_CTE_SCAN
   Uint32 requestInfo;   // DABits::NodeInfoBits flags
   Uint32 cteId;         // Which CTE's hash table to scan
-  Uint32 numResultCols; // GROUP BY cols + aggregate result cols
+  Uint32 numResultCols; // Bits 0-15: GROUP BY cols + aggregate result cols.
+                        // Bit 31 (LINKED_CTE_FLAG, RONDB-1124): one word
+                        // follows the per-column virt-type block, the id
+                        // of a CTE without GROUP BY (defined with
+                        // QN_CteSubtreeNode::CTE_EXPORT_SCALAR).  The
+                        // scan's filter reads that CTE's P visible
+                        // aggregates as linked columns 0 to P-1, and the
+                        // scanned CTE's own columns follow at P.  Only the
+                        // filter sees them: the rows the scan sends, and
+                        // an aggregation it feeds, are as without the
+                        // flag.  A node of a CTE body must have the CTE in
+                        // that body's dependency mask.
   static constexpr Uint32 NodeSize = 4;
+  static constexpr Uint32 NUM_RESULT_COLS_MASK = 0xFFFF;
+  static constexpr Uint32 LINKED_CTE_FLAG = 0x80000000;
 
-  Uint32 optional[1];   // NI_LINKED_ATTR etc. (same format as scan nodes)
+  Uint32 optional[1];   // [virt-type block][linked CTE id]
+                        // then NI_LINKED_ATTR etc. (as for scan nodes)
 };
 
 /**

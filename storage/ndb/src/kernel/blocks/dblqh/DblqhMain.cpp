@@ -20810,6 +20810,13 @@ void Dblqh::execJOIN_AGG_COMPLETE_REQ(Signal *signal) {
   state->m_cte_complete_senderRef = senderRef;
   state->m_cte_complete_senderData = senderData;
   state->m_cte_complete_requestId = requestId;
+  /* RONDB-1124: DBTC asks the owner of a scalar CTE for its result, for
+   * the filter of a CTE scan (checkCteReady sends it).  Set only here,
+   * where the request is accepted: a dropped duplicate must not change
+   * what the accepted request asked for. */
+  state->m_cte_export_scalar =
+      signal->getLength() >= JoinAggCompleteReq::SignalLengthWithFlags &&
+      (req->flags & JoinAggCompleteReq::EXPORT_SCALAR_FLAG) != 0;
   state->m_cte_complete_hb_scanFragPtrI =
       ((requestId & 0x80000000) != 0)
           ? req->heartbeatScanFragPtrI
@@ -27938,6 +27945,48 @@ void Dblqh::checkCteReady(Signal *signal, JoinAggregationState *state) {
   conf->requestId = state->m_cte_complete_requestId;
   conf->numResultRows = 0;
   conf->resultBytes = 0;
+
+  /* RONDB-1124: the result of a scalar CTE for the filter of a CTE scan.
+   * Only the DBTC node has it: the other nodes shipped their part there
+   * (sendScalarRedistributeReq), and every part is merged and an AVG
+   * divided when the state gets here.  Sent as the linked entries a
+   * filter reads, so that DBTC and DBSPJ only pass words on.  DBTC is on
+   * this node, so the section never meets another version. */
+  if (state->m_cte_export_scalar &&
+      refToNode(state->m_cte_complete_senderRef) == getOwnNodeId()) {
+    jam();
+    const JoinAggInterpreter *interp = getJoinAggResultInterpreter(state);
+    Uint32 words = 0;
+    bool ok = (interp != nullptr && interp->n_gb_cols() == 0);
+    if (ok) {
+      jam();
+      const AggResItem *results = interp->agg_results();
+      const Uint32 numResults = interp->n_visible_results();
+      for (Uint32 i = 0; ok && i < numResults; i++) {
+        ok = emitCteLinkedAggSlot(interp, results[i], i, i, cevictBuffer,
+                                  words, ZATTR_BUFFER_SIZE);
+      }
+    }
+    Uint32 valuesPtrI = RNIL;
+    if (ok && words > 0 && appendToSection(valuesPtrI, cevictBuffer, words)) {
+      jam();
+      SectionHandle handle(this);
+      getSection(handle.m_ptr[JoinAggCompleteConf::ScalarValuesSectionNum],
+                 valuesPtrI);
+      handle.m_cnt = 1;
+      sendSignal(state->m_cte_complete_senderRef,
+                 GSN_JOIN_AGG_COMPLETE_CONF, signal,
+                 JoinAggCompleteConf::SignalLength, JBB, &handle);
+      return;
+    }
+    /* Not a scalar CTE, a value that does not fit, or no section memory:
+     * the CONF goes without the result, and the statement that needs it
+     * is refused where the scan starts (DBSPJ). */
+    jam();
+    if (valuesPtrI != RNIL) {
+      releaseSection(valuesPtrI);
+    }
+  }
   sendSignal(state->m_cte_complete_senderRef, GSN_JOIN_AGG_COMPLETE_CONF,
              signal, JoinAggCompleteConf::SignalLength, JBB);
 }

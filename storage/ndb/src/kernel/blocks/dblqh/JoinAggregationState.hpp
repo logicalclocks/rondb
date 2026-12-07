@@ -410,6 +410,9 @@ struct JoinAggregationState {
 
   // Sender info saved from COMPLETE_REQ for sending COMPLETE_CONF after redistribution
   bool m_cte_complete_reply_sent;
+  /* RONDB-1124: the COMPLETE_REQ asked for the result of this scalar CTE
+   * in the COMPLETE_CONF (JoinAggCompleteReq::EXPORT_SCALAR_FLAG). */
+  bool m_cte_export_scalar;
   Uint32 m_cte_complete_senderRef;
   Uint32 m_cte_complete_senderData;
   Uint32 m_cte_complete_requestId;
@@ -507,6 +510,7 @@ struct JoinAggregationState {
     m_redist_queue_tail(nullptr),
     m_redist_queue_count(0),
     m_cte_complete_reply_sent(false),
+    m_cte_export_scalar(false),
     m_cte_complete_senderRef(0),
     m_cte_complete_senderData(0),
     m_cte_complete_requestId(0),

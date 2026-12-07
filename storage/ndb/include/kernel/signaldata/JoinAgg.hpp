@@ -141,6 +141,15 @@ struct JoinAggCompleteReq {
   Uint32 identWord;       // packIdentWord(queryTag, cteId, 0) — always
                           // set by 26.x DBTC; consumed when
                           // aggStateKey == RNIL.
+  /* RONDB-1124: an optional word of flags, present when the signal is
+   * SignalLengthWithFlags long.  DBTC sends it only to the DBLQH of its
+   * own node, which is the same version. */
+  Uint32 flags;
+  static constexpr Uint32 SignalLengthWithFlags = 10;
+  /* The CTE has no GROUP BY and a CTE scan's filter takes its result as
+   * linked columns: the owner returns the result in its
+   * JOIN_AGG_COMPLETE_CONF (ScalarValuesSectionNum). */
+  static constexpr Uint32 EXPORT_SCALAR_FLAG = 0x1;
 
   // Optional section: per-node aggStateKeys for CTE lookup forwarding.
   // Format: [nodeId1, aggKey1, ownerInstance1, ...] triples.
@@ -159,6 +168,14 @@ struct JoinAggCompleteConf {
   Uint32 requestId;
   Uint32 numResultRows;   // every group the state sent
   Uint32 resultBytes;     // bytes of the last batch
+
+  /* RONDB-1124: an optional section, sent only by the DBLQH of the DBTC
+   * node for a CTE whose JOIN_AGG_COMPLETE_REQ had EXPORT_SCALAR_FLAG: the
+   * visible aggregates of the scalar CTE as linked entries (CteLinkedAttr:
+   * two marker words, an AttributeHeader with the output's position as
+   * its id, the value; a NULL has no value), ready to stand in the
+   * subroutine region of a CTE_SCAN_REQ's AttrInfo. */
+  enum { ScalarValuesSectionNum = 0 };
 };
 
 struct JoinAggCompleteRef {

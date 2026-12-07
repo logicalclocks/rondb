@@ -361,6 +361,33 @@ class NdbQueryOptions {
    */
   int setCteKeyColumns(const Uint32 positions[], Uint32 count);
 
+  /**
+   * Let the filter of a scanCte() read the result of another CTE, one
+   * without GROUP BY (RONDB-1124): "WHERE v > (SELECT SUM(v) FROM cte)"
+   * with the subquery as a CTE of its own.
+   *
+   * The interpreted program of the scanCte (setInterpretedCode) then sees
+   * the P visible aggregates of CTE `cteId` as linked columns 0 to P-1,
+   * in the order of its aggregation program, and the columns of the
+   * scanned CTE after them, from linked column P.  An aggregate over no
+   * rows is NULL (a COUNT is 0).  Only the filter changes: the rows that
+   * the scan returns, its linked values and an aggregation that it feeds
+   * are those of the scanned CTE alone.
+   *
+   * CTE `cteId` must be defined (defineCte) with no GROUP BY columns and
+   * with QN_CteSubtreeNode::CTE_EXPORT_SCALAR in its flags: checked when
+   * the query is prepared for execution (error 4579), as is the version
+   * of the data nodes (error 4578).  It must not be the scanned CTE (the
+   * data nodes refuse the query, error 20004).  A scanCte in the body of
+   * a CTE must have `cteId` in that CTE's dependency mask; this is not
+   * checked, and a scan that starts before CTE `cteId` is complete fails
+   * the query (error 20024).
+   *
+   * @param cteId The CTE without GROUP BY whose result the filter reads.
+   * @return 0 if ok, else an error code.
+   */
+  int setCteScanLinkedCte(Uint32 cteId);
+
   int setParameters(const NdbQueryOperand *const parameters[]);
 
   const NdbQueryOptionsImpl &getImpl() const;

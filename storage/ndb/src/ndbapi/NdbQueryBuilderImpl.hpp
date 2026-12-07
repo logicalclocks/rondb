@@ -297,7 +297,9 @@ class NdbQueryOptionsImpl {
         m_hasParallelScans(false),
         m_parallelScans(0),
         m_hasCteKeyPositions(false),
-        m_numCteKeyPositions(0) {}
+        m_numCteKeyPositions(0),
+        m_hasCteScanLinkedCte(false),
+        m_cteScanLinkedCteId(0) {}
   NdbQueryOptionsImpl(const NdbQueryOptionsImpl &);
   ~NdbQueryOptionsImpl();
 
@@ -310,6 +312,9 @@ class NdbQueryOptionsImpl {
   bool hasCteKeyPositions() const { return m_hasCteKeyPositions; }
   Uint32 getNumCteKeyPositions() const { return m_numCteKeyPositions; }
   const Uint32 *getCteKeyPositions() const { return m_cteKeyPositions; }
+
+  bool hasCteScanLinkedCte() const { return m_hasCteScanLinkedCte; }
+  Uint32 getCteScanLinkedCteId() const { return m_cteScanLinkedCteId; }
 
   bool hasAggregation() const { return m_aggProgramBuffer != nullptr; }
   const Uint32 *getAggProgramBuffer() const { return m_aggProgramBuffer; }
@@ -375,6 +380,11 @@ class NdbQueryOptionsImpl {
   bool m_hasCteKeyPositions;
   Uint32 m_numCteKeyPositions;
   Uint32 m_cteKeyPositions[16];
+
+  // RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the CTE without
+  // GROUP BY whose result the filter of a scanCte reads as linked columns.
+  bool m_hasCteScanLinkedCte;
+  Uint32 m_cteScanLinkedCteId;
 
   /**
    * Assign NdbInterpretedCode by taking a deep copy of 'src'

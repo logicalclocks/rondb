@@ -689,6 +689,22 @@ int NdbQueryOptions::setCteKeyColumns(const Uint32 positions[],
   return 0;
 }
 
+int NdbQueryOptions::setCteScanLinkedCte(Uint32 cteId) {
+  // As NdbQueryBuilder::defineCte: a query has at most 64 CTEs.
+  if (unlikely(cteId >= 64)) {
+    return QRY_DEFINITION_TOO_LARGE;
+  }
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_hasCteScanLinkedCte = true;
+  m_pimpl->m_cteScanLinkedCteId = cteId;
+  return 0;
+}
+
 int NdbQueryOptions::setParameters(const NdbQueryOperand *const parameters[]) {
   if (m_pimpl == &defaultOptions) {
     m_pimpl = new NdbQueryOptionsImpl;
@@ -743,7 +759,9 @@ NdbQueryOptionsImpl::NdbQueryOptionsImpl(const NdbQueryOptionsImpl &src)
       m_hasParallelScans(src.m_hasParallelScans),
       m_parallelScans(src.m_parallelScans),
       m_hasCteKeyPositions(src.m_hasCteKeyPositions),
-      m_numCteKeyPositions(src.m_numCteKeyPositions) {
+      m_numCteKeyPositions(src.m_numCteKeyPositions),
+      m_hasCteScanLinkedCte(src.m_hasCteScanLinkedCte),
+      m_cteScanLinkedCteId(src.m_cteScanLinkedCteId) {
   memcpy(m_cteKeyPositions, src.m_cteKeyPositions,
          sizeof(m_cteKeyPositions));
   if (src.m_interpretedCode != nullptr) {
@@ -1310,6 +1328,9 @@ const NdbQueryCteScanOperationDef *NdbQueryBuilder::scanCte(
   if (m_impl.hasError()) return nullptr;
 
   returnErrIf(virtualTable == nullptr, QRY_REQ_ARG_IS_NULL);
+  /* The column count shares its word of QN_CteScanNode with a flag. */
+  returnErrIf(numResultCols > QN_CteScanNode::NUM_RESULT_COLS_MASK,
+              QRY_DEFINITION_TOO_LARGE);
 
   /* A scanCte can appear as the root of a main query, as the root
    * of a CTE subtree, or (with linked-from children) anywhere an
@@ -3787,6 +3808,16 @@ int NdbQueryCteScanOperationDefImpl::serializeOperation(
   // in DBSPJ-built linked-attr buffers.  Same layout as CteLookup.
   appendCteVirtTypeInfo(serializedDef, getTable(), m_numResultCols);
 
+  // RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the CTE whose
+  // result the filter reads, in a word of its own after the type info,
+  // announced by one flag of numResultCols.  A node without the option is
+  // serialized as before.
+  Uint32 numResultColsWord = m_numResultCols;
+  if (getOptions().hasCteScanLinkedCte()) {
+    numResultColsWord |= QN_CteScanNode::LINKED_CTE_FLAG;
+    serializedDef.append(getOptions().getCteScanLinkedCteId());
+  }
+
   if (getMatchType() & NdbQueryOptions::MatchNonNull) {
     requestInfo |= DABits::NI_INNER_JOIN;
   }
@@ -3821,7 +3852,7 @@ int NdbQueryCteScanOperationDefImpl::serializeOperation(
     return Err_MemoryAlloc;
   }
   node->cteId = m_cteId;
-  node->numResultCols = m_numResultCols;
+  node->numResultCols = numResultColsWord;
   node->requestInfo = requestInfo;
   const Uint32 length = serializedDef.getSize() - startPos;
   if (unlikely(length > 0xFFFF)) {

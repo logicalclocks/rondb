@@ -551,6 +551,8 @@ static const int Err_SendFailed = 4002;
 static const int Err_FunctionNotImplemented = 4003;
 static const int Err_SubstrNotSupported = 4576;
 static const int Err_ExistenceJoinNotSupported = 4577;
+static const int Err_CteScanLinkedCteNotSupported = 4578;
+static const int Err_CteScanLinkedCteNotScalar = 4579;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
 static const int Err_NodeFailCausedAbort = 4028;
@@ -4242,6 +4244,38 @@ int NdbQueryImpl::prepareSend() {
     }
   }
 
+  /* RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the filter of a
+   * scanCte reads the result of another CTE.  That CTE must be one of the
+   * query, without GROUP BY and defined to send its result on; and every
+   * data node must know the option: an older DBSPJ refuses the tree node,
+   * an older DBTC or DBLQH never sends the result. */
+  for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+    const NdbQueryOperationDefImpl &def = getQueryDef().getQueryOperation(i);
+    if (def.getType() != NdbQueryOperationDef::CteScan ||
+        !def.getOptions().hasCteScanLinkedCte()) {
+      continue;
+    }
+    const Uint32 linkedCteId = def.getOptions().getCteScanLinkedCteId();
+    bool scalar = false;
+    for (Uint32 c = 0; c < getQueryDef().getNumCtes(); c++) {
+      const NdbQueryDefImpl::CteDefInfo &cteDef = getQueryDef().getCteDef(c);
+      if (cteDef.cteId == linkedCteId) {
+        scalar = (cteDef.gbColumns.size() == 0 &&
+                  (cteDef.flags & QN_CteSubtreeNode::CTE_EXPORT_SCALAR) != 0);
+        break;
+      }
+    }
+    if (!scalar) {
+      setErrorCode(Err_CteScanLinkedCteNotScalar);
+      return -1;
+    }
+    if (!ndbd_support_cte_scan_linked_cte(
+            m_transaction.getNdb()->getMinDbNodeVersion())) {
+      setErrorCode(Err_CteScanLinkedCteNotSupported);
+      return -1;
+    }
+  }
+
   // Aggregation setup (RONDB-733)
   if (m_hasAggregation) {
     if (prepareAggregation() != 0) {
@@ -6880,7 +6914,9 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
       {
         const QN_CteScanNode *cteNode =
             reinterpret_cast<const QN_CteScanNode *>(queryNode);
-        const Uint32 numCols = cteNode->numResultCols;
+        /* Without the flag that shares the word (RONDB-1124). */
+        const Uint32 numCols = cteNode->numResultCols &
+                               QN_CteScanNode::NUM_RESULT_COLS_MASK;
 
         /* See QN_CTE_LOOKUP case above: only emit the ExitOK stub when
          * the user has not attached their own filter program; otherwise

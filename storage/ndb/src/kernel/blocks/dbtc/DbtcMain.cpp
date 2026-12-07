@@ -32545,6 +32545,7 @@ int Dbtc::parseJoinAggKeyInfo(Signal *signal, ScanRecordPtr scanptr,
         scanptr.p->m_cteInfos[c].depMask = 0;
         scanptr.p->m_cteInfos[c].scanReports = 0;
         scanptr.p->m_cteInfos[c].m_flags = 0;
+        scanptr.p->m_cteInfos[c].scalarValuesPtrI = RNIL;
         scanptr.p->m_cteAggNodeState[c] = nullptr;
       }
     } // if (numCtes > 0)
@@ -32778,6 +32779,10 @@ void Dbtc::releaseJoinAggResources(Signal *signal, ScanRecordPtr scanPtr) {
       lc_ndbd_pool_free(scanPtr.p->m_cteInfos[c].columnMeta);
       scanPtr.p->m_cteInfos[c].columnMeta = nullptr;
       scanPtr.p->m_cteInfos[c].columnMetaLen = 0;
+    }
+    if (scanPtr.p->m_cteInfos[c].scalarValuesPtrI != RNIL) {
+      releaseSection(scanPtr.p->m_cteInfos[c].scalarValuesPtrI);
+      scanPtr.p->m_cteInfos[c].scalarValuesPtrI = RNIL;
     }
     if (scanPtr.p->m_cteAggNodeState[c] != nullptr) {
       auto *cteNodes = scanPtr.p->m_cteAggNodeState[c];
@@ -33827,9 +33832,14 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   const JoinAggCompleteConf *conf =
       (const JoinAggCompleteConf *)signal->getDataPtr();
   const Uint32 senderNodeId = refToNode(conf->senderRef);
+  /* RONDB-1124: the CONF of this node's DBLQH can carry the result of a
+   * scalar CTE (ScalarValuesSectionNum).  Every return below releases
+   * the section, except the one that keeps it (keepCteScalarValues). */
+  SectionHandle handle(this, signal);
 
   if (unlikely(!isAggCompleteRequestId(conf->requestId))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: untagged requestId=0x%x",
                   instance(), conf->requestId));
     return;
@@ -33839,12 +33849,14 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   rec.i = decodeAggCompleteRequestId(conf->requestId);
   if (unlikely(!getValidAggCompleteRecord(rec))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: stale recI=%u",
                   instance(), rec.i));
     return;
   }
   if (rec.p->m_state != AggCompleteRecord::REC_WAIT_COMPLETE) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: recI=%u state=%u",
                   instance(), rec.i, (Uint32)rec.p->m_state));
     return;
@@ -33855,6 +33867,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   if (unlikely(!scanRecordPool.getValidPtr(scanptr) ||
                conf->senderData != scanptr.i)) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: scan mismatch recI=%u",
                   instance(), rec.i));
     return;
@@ -33862,6 +33875,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   if (unlikely(senderNodeId >= ABS_MAX_NDB_NODES ||
                !rec.p->m_aggNodesPending.get(senderNodeId))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: duplicate node=%u recI=%u",
                   instance(), senderNodeId, rec.i));
     return;
@@ -33872,6 +33886,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
       conf->resultBytes == JoinAggCompleteConf::TestCteBarrier) {
     // These are barrier markers, not completion replies. Leave all
     // outstanding counts intact until normal cancellation drains them.
+    releaseSections(handle);
     ndbrequire(rec.p->m_kind == AggCompleteRecord::KIND_CTE);
     ndbrequire(rec.p->m_cteIndex == 0 || rec.p->m_cteIndex == 2);
     ndbrequire(!rec.p->m_testCteBarrierNodes.get(senderNodeId));
@@ -33930,12 +33945,17 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   rec.p->m_outstanding--;
   if (scanptr.p->m_aggSetupState == ScanRecord::AGG_SETUP_CANCELLED) {
     jam();
+    releaseSections(handle);
     if (rec.p->m_outstanding == 0)
       rec.p->m_state = AggCompleteRecord::REC_COMPLETE;
     return;
   }
   if (rec.p->m_kind == AggCompleteRecord::KIND_MAIN) {
     scanptr.p->m_aggResultRows += conf->numResultRows;
+    releaseSections(handle);
+  } else {
+    jam();
+    keepCteScalarValues(scanptr, rec.p->m_cteIndex, senderNodeId, handle);
   }
 
   DEB_JOIN_AGG(("(%u)DBTC execJOIN_AGG_COMPLETE_CONF: recI=%u kind=%u "
@@ -34805,6 +34825,18 @@ void Dbtc::sendCteCompleteReqsForCte(Signal *signal, ScanRecordPtr scanptr,
           findJoinAggHeartbeatScanFrag(scanptr, nodeId);
       req->identWord = JoinAggregationState::packIdentWord(
           scanptr.p->m_joinAggQueryTag, c, 0);
+      /* RONDB-1124: the filter of a CTE scan reads the result of this
+       * scalar CTE.  Its owner is the DBLQH of this node, which has the
+       * merged result when it answers: ask it to send the result in its
+       * CONF.  The other nodes get the signal as before. */
+      Uint32 reqLength = JoinAggCompleteReq::SignalLength;
+      if (nodeId == getOwnNodeId() &&
+          (scanptr.p->m_cteInfos[c].m_flags &
+           QN_CteSubtreeNode::CTE_EXPORT_SCALAR) != 0) {
+        jam();
+        req->flags = JoinAggCompleteReq::EXPORT_SCALAR_FLAG;
+        reqLength = JoinAggCompleteReq::SignalLengthWithFlags;
+      }
       DEB_JOIN_AGG(("(%u) send JOIN_AGG_COMPLETE_REQ aggKey=%u node=%u "
                     "recI=%u",
         instance(), cteNodes->m_aggStateKeys[nodeId], nodeId, cteRec.i));
@@ -34831,7 +34863,7 @@ void Dbtc::sendCteCompleteReqsForCte(Signal *signal, ScanRecordPtr scanptr,
       lsp[0].p = aggKeysBuf;
       lsp[0].sz = aggKeysLen;
       sendSignal(ref, GSN_JOIN_AGG_COMPLETE_REQ, signal,
-                 JoinAggCompleteReq::SignalLength, JBB, lsp, 1);
+                 reqLength, JBB, lsp, 1);
     }
     if (cteRec.p->m_outstanding == 0) {
       /* No reachable nodes for this CTE — record is dead-on-arrival.
@@ -34998,6 +35030,100 @@ Uint32 Dbtc::buildJoinAggKeySection(ScanRecordPtr scanptr,
 }
 
 /**
+ * RONDB-1124: keep the result of a scalar CTE that came with the
+ * JOIN_AGG_COMPLETE_CONF of this node's DBLQH (the owner of a CTE
+ * without GROUP BY, which has the merged result).  The section holds the
+ * CTE's visible aggregates as linked entries and is not read here: it
+ * goes to the DBSPJ workers with the READY signals
+ * (buildCteScalarValuesSection) and is released with the query
+ * (releaseJoinAggResources).  The handle is empty on return: the section
+ * is kept, or released when the CTE did not ask for it.
+ */
+void Dbtc::keepCteScalarValues(ScanRecordPtr scanptr, Uint32 cteIndex,
+                               Uint32 senderNodeId, SectionHandle &handle) {
+  if (handle.m_cnt == 0) {
+    return;
+  }
+  jam();
+  if (senderNodeId != getOwnNodeId() ||
+      handle.m_cnt != 1 ||
+      scanptr.p->m_cteInfos == nullptr ||
+      cteIndex >= scanptr.p->m_numCtes ||
+      (scanptr.p->m_cteInfos[cteIndex].m_flags &
+       QN_CteSubtreeNode::CTE_EXPORT_SCALAR) == 0) {
+    jam();
+    /* Only this node's DBLQH is asked for the result, in one section. */
+    releaseSections(handle);
+    return;
+  }
+  SegmentedSectionPtr ptr;
+  ndbrequire(
+      handle.getSection(ptr, JoinAggCompleteConf::ScalarValuesSectionNum));
+  ScanRecord::CteInfo &info = scanptr.p->m_cteInfos[cteIndex];
+  if (info.scalarValuesPtrI != RNIL) {
+    jam();
+    releaseSection(info.scalarValuesPtrI);
+  }
+  info.scalarValuesPtrI = ptr.i;
+  /* The section is kept: the handle must not release it. */
+  handle.clear();
+}
+
+/**
+ * Append the words of section srcPtrI to section dstPtrI (RNIL: a new
+ * one).  False when section memory ran out; the caller releases dstPtrI.
+ */
+bool Dbtc::appendSectionCopy(Uint32 &dstPtrI, Uint32 srcPtrI) {
+  SegmentedSectionPtr src;
+  getSection(src, srcPtrI);
+  SectionReader reader(src, getSectionSegmentPool());
+  Uint32 left = src.sz;
+  while (left > 0) {
+    Uint32 buf[32];
+    const Uint32 n = (left < 32) ? left : 32;
+    ndbrequire(reader.getWords(buf, n));
+    if (unlikely(!appendToSection(dstPtrI, buf, n))) {
+      jam();
+      return false;
+    }
+    left -= n;
+  }
+  return true;
+}
+
+/**
+ * RONDB-1124: the results of the scalar CTEs kept so far
+ * (keepCteScalarValues), as section 1 of a READY signal
+ * (CteStartMainReq::ScalarValuesSectionNum): for each such CTE
+ * [cteId, words, the linked entries].  RNIL when there is none, or when
+ * section memory ran out: a DBSPJ worker whose CTE scan needs a result
+ * it did not get fails the query.
+ */
+Uint32 Dbtc::buildCteScalarValuesSection(ScanRecordPtr scanptr) {
+  Uint32 sectionI = RNIL;
+  if (scanptr.p->m_cteInfos == nullptr) {
+    return RNIL;
+  }
+  for (Uint32 c = 0; c < scanptr.p->m_numCtes; c++) {
+    const Uint32 valuesI = scanptr.p->m_cteInfos[c].scalarValuesPtrI;
+    if (valuesI == RNIL) continue;
+    jam();
+    SegmentedSectionPtr values;
+    getSection(values, valuesI);
+    const Uint32 hdr[2] = { c, values.sz };
+    if (unlikely(!appendToSection(sectionI, hdr, 2) ||
+                 !appendSectionCopy(sectionI, valuesI))) {
+      jam();
+      if (sectionI != RNIL) {
+        releaseSection(sectionI);
+      }
+      return RNIL;
+    }
+  }
+  return sectionI;
+}
+
+/**
  * DAG scheduler: broadcast "CTE `cteId` is READY" to every DBSPJ
  * worker (CTE_PHASE_START_REQ).  Each worker marks the CTE READY and
  * starts any not-yet-started CTE whose full dependency mask is now
@@ -35033,6 +35159,8 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
    * defers the redistribute that precedes any READY), so every block
    * is complete. */
   const Uint32 keysSectionI = buildJoinAggKeySection(scanptr, RNIL);
+  /* RONDB-1124: the results of the scalar CTEs a CTE scan's filter reads */
+  const Uint32 valuesSectionI = buildCteScalarValuesSection(scanptr);
 
   CtePhaseStartReq *req =
       reinterpret_cast<CtePhaseStartReq *>(signal->getDataPtrSend());
@@ -35061,6 +35189,14 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
       SectionHandle handle(this);
       getSection(handle.m_ptr[CtePhaseStartReq::KeysSectionNum], dupI);
       handle.m_cnt = 1;
+      /* RONDB-1124: section 1 only after section 0 */
+      Uint32 dupValuesI = RNIL;
+      if (valuesSectionI != RNIL && dupSection(dupValuesI, valuesSectionI)) {
+        jam();
+        getSection(handle.m_ptr[CtePhaseStartReq::ScalarValuesSectionNum],
+                   dupValuesI);
+        handle.m_cnt = 2;
+      }
       sendSignal(handlePtr.p->m_dbspjRef, GSN_CTE_PHASE_START_REQ,
                  signal, CtePhaseStartReq::SignalLength, JBB, &handle);
     } else {
@@ -35070,6 +35206,9 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
   }
   if (keysSectionI != RNIL) {
     releaseSection(keysSectionI);
+  }
+  if (valuesSectionI != RNIL) {
+    releaseSection(valuesSectionI);
   }
 }
 
@@ -35098,6 +35237,8 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
    * for lack of dependents).  Dual with the SCAN_FRAGREQ section
    * while execution still gates on SETUP_CONF. */
   const Uint32 keysSectionI = buildJoinAggKeySection(scanptr, RNIL);
+  /* RONDB-1124: the results of the scalar CTEs a CTE scan's filter reads */
+  const Uint32 valuesSectionI = buildCteScalarValuesSection(scanptr);
 
   /**
    * Iterate through all stable CTE handles.  The senderData carries the
@@ -35123,6 +35264,14 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
       SectionHandle handle(this);
       getSection(handle.m_ptr[CteStartMainReq::KeysSectionNum], dupI);
       handle.m_cnt = 1;
+      /* RONDB-1124: section 1 only after section 0 */
+      Uint32 dupValuesI = RNIL;
+      if (valuesSectionI != RNIL && dupSection(dupValuesI, valuesSectionI)) {
+        jam();
+        getSection(handle.m_ptr[CteStartMainReq::ScalarValuesSectionNum],
+                   dupValuesI);
+        handle.m_cnt = 2;
+      }
       sendSignal(handlePtr.p->m_dbspjRef, GSN_CTE_START_MAIN_REQ,
                  signal, CteStartMainReq::SignalLength, JBB, &handle);
     } else {
@@ -35132,6 +35281,9 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
   }
   if (keysSectionI != RNIL) {
     releaseSection(keysSectionI);
+  }
+  if (valuesSectionI != RNIL) {
+    releaseSection(valuesSectionI);
   }
 
   // The CTE stage is complete (m_ctesReadyCount == m_numCtes, so

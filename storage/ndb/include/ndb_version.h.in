@@ -1548,6 +1548,25 @@ ndbd_support_cte_scan_rt_break(Uint32 x) {
 }
 
 /*
+ * The filter of a CTE scan reads the result of a CTE without GROUP BY as
+ * linked columns (RONDB-1124, NdbQueryOptions::setCteScanLinkedCte,
+ * QN_CteScanNode::LINKED_CTE_FLAG). The DBLQH owner of the scalar CTE
+ * sends its result in JOIN_AGG_COMPLETE_CONF, DBTC sends it on in a second
+ * section of CTE_PHASE_START_REQ and CTE_START_MAIN_REQ, and DBSPJ appends
+ * it to the AttrInfo of the scan. An older DBSPJ refuses the tree node,
+ * and an older DBTC or DBLQH never sends the result, so the NDB API
+ * prepares such a query only when every data node has the support. First
+ * in 26.10.1.
+ */
+#define NDBD_SUPPORT_CTE_SCAN_LINKED_CTE NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_cte_scan_linked_cte(Uint32 x) {
+  return x >= NDBD_SUPPORT_CTE_SCAN_LINKED_CTE;
+}
+
+/*
  * DBSPJ prunes a scan of a table with partition hash fanout to the
  * fanout fragments of its base key: SF_PRUNE_INTERVAL in QN_ScanFragNode
  * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).

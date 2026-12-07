@@ -735,6 +735,12 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_outstanding;     // Source batches awaiting reply and/or rows
     Uint32 m_batchSize;       // Max groups per batch
     bool m_endOfData;         // All groups sent by DBLQH
+    /* RONDB-1124 (QN_CteScanNode::LINKED_CTE_FLAG): RNIL, or the scalar
+     * CTE whose result the scan's filter reads as linked columns.
+     * cte_scan_start appends the result to the node's AttrInfo as its
+     * subroutine region, once (m_linkedCteAppended). */
+    bool m_linkedCteAppended;
+    Uint32 m_linkedCteId;
     Uint32 m_api_resultRef;   // FLUSH_AI target: API block reference
                               // (saved at build time from ctx.m_resultRef)
     Uint32 m_joinAggStateKey; // RNIL for non-agg-feed scans (rows go to
@@ -840,6 +846,11 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_cacheFillTreeNodeI;    // Tree node owning the cache slot
     Uint32 m_cacheFillCorrelation;  // Correlation of the fill probe
     Uint32 m_cacheKind;             // CacheKind
+    /* RONDB-1124: RNIL, or a section with the result of this scalar CTE
+     * as linked entries, from section 1 of a READY signal
+     * (CteStartMainReq::ScalarValuesSectionNum).  A CTE scan whose filter
+     * reads it (CteScanData::m_linkedCteId) appends it to its AttrInfo. */
+    Uint32 m_scalarValuesPtrI;
     /* No per-CTE node tracking for single-row CTEs: states exist on
      * every node and the redistribute owner is the constant DBTC node
      * (refToNode(m_senderRef)) — cte_single_row_kernel_plan.md. */
@@ -2366,6 +2377,9 @@ class Dbspj : public SimulatedBlock {
    * CteStartMainReq::KeysSectionNum) into the request's key maps.
    * Releases the handle's sections. */
   void parseJoinAggKeySection(SectionHandle &handle, Ptr<Request>);
+  /* RONDB-1124: the result of a scalar CTE for the filter of a CTE scan */
+  bool parseCteScalarValuesSection(SectionHandle &handle, Ptr<Request>);
+  Uint32 cte_scan_appendLinkedCte(Ptr<Request>, Ptr<TreeNode>);
   void sendCteScanDoneRep(Signal *, Ptr<Request>, const CteContext &);
 
   /**

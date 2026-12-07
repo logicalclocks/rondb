@@ -5309,6 +5309,10 @@ void Dbspj::cleanup(Ptr<Request> requestPtr, bool in_hash) {
         releaseSection(requestPtr.p->m_cteContexts[i].m_cachedKeyPtrI);
         requestPtr.p->m_cteContexts[i].m_cachedKeyPtrI = RNIL;
       }
+      if (requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI != RNIL) {
+        releaseSection(requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI);
+        requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI = RNIL;
+      }
     }
     lc_ndbd_pool_free(requestPtr.p->m_cteContexts);
     requestPtr.p->m_cteContexts = nullptr;
@@ -7081,6 +7085,7 @@ Uint32 Dbspj::cte_lookup_build(Build_context &ctx, Ptr<Request> requestPtr,
         cctx.m_cacheFillTreeNodeI = RNIL;
         cctx.m_cacheFillCorrelation = 0;
         cctx.m_cacheKind = CteContext::CACHE_NONE;
+        cctx.m_scalarValuesPtrI = RNIL;
         requestPtr.p->m_numCtes++;
         DEB_CTE(("(%u) numCtes: %u, newCount: %u",
           instance(), requestPtr.p->m_numCtes, newCount));
@@ -9487,6 +9492,7 @@ Uint32 Dbspj::cte_subtree_build(Build_context &ctx, Ptr<Request> requestPtr,
       cctx.m_cacheFillTreeNodeI = RNIL;
       cctx.m_cacheFillCorrelation = 0;
       cctx.m_cacheKind = CteContext::CACHE_NONE;
+      cctx.m_scalarValuesPtrI = RNIL;
       requestPtr.p->m_numCtes++;
       DEB_CTE(("(%u) numCtes: %u, newCount: %u",
         instance(), requestPtr.p->m_numCtes, newCount));
@@ -9600,7 +9606,21 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
     /* Initialize CTE scan data */
     CteScanData &data = treeNodePtr.p->m_cteScan_data;
     data.m_cteId = node->cteId;
-    data.m_numResultCols = node->numResultCols;
+    /* RONDB-1124: numResultCols has the column count and one flag. */
+    if (unlikely((node->numResultCols &
+                  ~(QN_CteScanNode::NUM_RESULT_COLS_MASK |
+                    QN_CteScanNode::LINKED_CTE_FLAG)) != 0)) {
+      jam();
+      err = DbspjErr::InvalidTreeNodeSpecification;
+      break;
+    }
+    const Uint32 numResultCols =
+        node->numResultCols & QN_CteScanNode::NUM_RESULT_COLS_MASK;
+    const bool linkedCte =
+        (node->numResultCols & QN_CteScanNode::LINKED_CTE_FLAG) != 0;
+    data.m_numResultCols = numResultCols;
+    data.m_linkedCteId = RNIL;  /* Set below, after the type info */
+    data.m_linkedCteAppended = false;
     data.m_aggStateKey = RNIL;  /* Resolved at start from m_cteAggStateKeys */
     data.m_outstanding = 0;
     data.m_numNodeSlots = 0;
@@ -9698,13 +9718,35 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
      * lifetime; freed in cleanup_common.  Skip past in nodeDA before
      * invoking parseDA. */
     // numResultCols is checked before doubling it, which could wrap (P-15)
-    if (unlikely(node->numResultCols >
+    if (unlikely(numResultCols >
                  (node->len - QN_CteScanNode::NodeSize) / 2)) {
       jam();
       err = DbspjErr::InvalidTreeNodeSpecification;
       break;
     }
-    const Uint32 typeInfoWords = node->numResultCols * 2;
+    const Uint32 typeInfoWords = numResultCols * 2;
+    /* RONDB-1124: the id of the scalar CTE that the filter reads follows
+     * the type info, in a word of its own. */
+    Uint32 linkedCteWords = 0;
+    if (linkedCte) {
+      jam();
+      if (unlikely(node->len - QN_CteScanNode::NodeSize - typeInfoWords <
+                   1)) {
+        jam();
+        err = DbspjErr::InvalidTreeNodeSpecification;
+        break;
+      }
+      const Uint32 linkedCteId = node->optional[typeInfoWords];
+      /* Not the scanned CTE itself, and one that DBTC sets up. */
+      if (unlikely(linkedCteId == node->cteId ||
+                   linkedCteId >= requestPtr.p->m_numCteKeyBlocks)) {
+        jam();
+        err = DbspjErr::InvalidTreeNodeSpecification;
+        break;
+      }
+      data.m_linkedCteId = linkedCteId;
+      linkedCteWords = 1;
+    }
     if (typeInfoWords > 0) {
       jam();
       void *mem = lc_ndbd_pool_malloc(typeInfoWords * sizeof(Uint32),
@@ -9722,7 +9764,7 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
     Uint32 treeBits = node->requestInfo;
     Uint32 paramBits = param->requestInfo;
     struct DABuffer nodeDA, paramDA;
-    nodeDA.ptr = node->optional + typeInfoWords;
+    nodeDA.ptr = node->optional + typeInfoWords + linkedCteWords;
     nodeDA.end = node->optional + (node->len - QN_CteScanNode::NodeSize);
     paramDA.ptr = param->optional;
     paramDA.end = paramDA.ptr + (param->len - QN_CteScanParameters::NodeSize);
@@ -9871,6 +9913,86 @@ void Dbspj::cte_scan_sendReq(Signal *signal, Ptr<Request> requestPtr,
   requestPtr.p->m_outstanding++;
 }
 
+/**
+ * RONDB-1124: the filter of this CTE scan reads the result of a scalar
+ * CTE as linked columns (QN_CteScanNode::LINKED_CTE_FLAG).  The result
+ * came with a READY signal (parseCteScalarValuesSection), as the linked
+ * entries a filter reads.  Append it to the node's AttrInfo as the
+ * subroutine region, [paramLen][entries], and set the region's length
+ * in the fifth word of the header: the layout that
+ * cte_lookup_expand_attrinfo gives a CTE lookup for the columns of its
+ * parent row.  DBLQH's runCteFilter puts the region in front of the
+ * scanned group's own columns; the rows that the scan sends and an
+ * aggregation that it feeds do not see it.
+ *
+ * Once for a node, before its first CTE_SCAN_REQ: every request of the
+ * scan sends a copy of the AttrInfo (cte_scan_sendReq).  Returns 0, or
+ * the error to abort the request with.
+ */
+Uint32 Dbspj::cte_scan_appendLinkedCte(Ptr<Request> requestPtr,
+                                       Ptr<TreeNode> treeNodePtr) {
+  CteScanData &data = treeNodePtr.p->m_cteScan_data;
+  Uint32 valuesPtrI = RNIL;
+  for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+    if (requestPtr.p->m_cteContexts[i].m_cteId == data.m_linkedCteId) {
+      valuesPtrI = requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI;
+      break;
+    }
+  }
+  if (unlikely(valuesPtrI == RNIL)) {
+    jam();
+    return DbspjErr::CteScalarResultMissing;
+  }
+  if (unlikely(treeNodePtr.p->m_send.m_attrInfoPtrI == RNIL)) {
+    /* No filter to read the result. */
+    jam();
+    return DbspjErr::InvalidTreeNodeSpecification;
+  }
+  Uint32 orgSize = 0;
+  {
+    SegmentedSectionPtr attrPtr;
+    getSection(attrPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+    /* An interpreted AttrInfo without a subroutine region of its own. */
+    if (unlikely(attrPtr.sz < 5 || attrPtr.p->theData[4] != 0)) {
+      jam();
+      return DbspjErr::InvalidTreeNodeSpecification;
+    }
+    orgSize = attrPtr.sz;
+  }
+
+  SegmentedSectionPtr valuesPtr;
+  getSection(valuesPtr, valuesPtrI);
+  /* paramLen counts itself, as the region's length does. */
+  const Uint32 paramLen = 1 + valuesPtr.sz;
+  if (unlikely(!appendToSection(treeNodePtr.p->m_send.m_attrInfoPtrI,
+                                &paramLen, 1))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  SectionReader reader(valuesPtr, getSectionSegmentPool());
+  Uint32 left = valuesPtr.sz;
+  while (left > 0) {
+    Uint32 buf[32];
+    const Uint32 n = (left < 32) ? left : 32;
+    ndbrequire(reader.getWords(buf, n));
+    if (unlikely(!appendToSection(treeNodePtr.p->m_send.m_attrInfoPtrI,
+                                  buf, n))) {
+      /* The request is aborted: the AttrInfo, with its header unchanged
+       * and a part of the region after it, is not sent. */
+      jam();
+      return DbspjErr::OutOfSectionMemory;
+    }
+    left -= n;
+  }
+
+  SegmentedSectionPtr attrPtr;
+  getSection(attrPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+  ndbrequire(attrPtr.sz == orgSize + paramLen);
+  attrPtr.p->theData[4] = paramLen;
+  data.m_linkedCteAppended = true;
+  return 0;
+}
+
 void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
                             Ptr<TreeNode> treeNodePtr) {
   jam();
@@ -9909,6 +10031,19 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
   }
   ndbrequire(cteIdx != RNIL);
   ndbrequire(requestPtr.p->m_cteAggStateKeys != nullptr);
+
+  /* RONDB-1124: the filter reads the result of a scalar CTE, which is
+   * complete now: the main query starts when every CTE is, and a CTE
+   * body when the CTEs of its dependency mask are. */
+  if (data.m_linkedCteId != RNIL && !data.m_linkedCteAppended) {
+    jam();
+    const Uint32 err = cte_scan_appendLinkedCte(requestPtr, treeNodePtr);
+    if (unlikely(err != 0)) {
+      jam();
+      abort(signal, requestPtr, err);
+      return;
+    }
+  }
 
   /* Reset scan state */
   data.m_outstanding = 0;
@@ -10651,6 +10786,110 @@ void Dbspj::parseJoinAggKeySection(SectionHandle &handle,
   releaseSections(handle);
 }
 
+/**
+ * RONDB-1124: section 1 of a READY signal, the results of the scalar CTEs
+ * that the filter of a CTE scan reads as linked columns
+ * (CteStartMainReq::ScalarValuesSectionNum): blocks of
+ * [cteId, words, the linked entries].  The entries of each CTE are kept
+ * in a section of its CteContext, for cte_scan_appendLinkedCte; a CTE
+ * that has its entries keeps them (every READY signal repeats the blocks
+ * of the CTEs that are complete).  Does not release the handle: the
+ * caller goes on to section 0.
+ *
+ * Returns false for a section that is not in this format.  The request
+ * is then as before the signal.  Running out of section memory is not an
+ * error here: the CTE stays without entries, and a scan that needs them
+ * fails the request (DbspjErr::CteScalarResultMissing).
+ */
+bool Dbspj::parseCteScalarValuesSection(SectionHandle &handle,
+                                        Ptr<Request> requestPtr) {
+  if (handle.m_cnt <= CteStartMainReq::ScalarValuesSectionNum) {
+    return true;
+  }
+  jam();
+  SegmentedSectionPtr secPtr;
+  ndbrequire(
+      handle.getSection(secPtr, CteStartMainReq::ScalarValuesSectionNum));
+
+  /* First the format, so that a wrong section changes nothing. */
+  {
+    SectionReader reader(secPtr, getSectionSegmentPool());
+    Uint32 remaining = reader.getSize();
+    while (remaining > 0) {
+      Uint32 hdr[2];
+      if (unlikely(remaining < 2 || !reader.getWords(hdr, 2))) {
+        jam();
+        return false;
+      }
+      remaining -= 2;
+      const Uint32 words = hdr[1];
+      if (unlikely(words == 0 || words > remaining)) {
+        jam();
+        return false;
+      }
+      bool known = false;
+      for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+        if (requestPtr.p->m_cteContexts[i].m_cteId == hdr[0]) {
+          known = true;
+          break;
+        }
+      }
+      if (unlikely(!known)) {
+        jam();
+        return false;
+      }
+      /* SectionReader::step returns false for a step that ends at the end
+       * of the section, so the entries of the last block are not stepped
+       * over: words <= remaining is checked above. */
+      if (words < remaining && unlikely(!reader.step(words))) {
+        jam();
+        return false;
+      }
+      remaining -= words;
+    }
+  }
+
+  SectionReader reader(secPtr, getSectionSegmentPool());
+  Uint32 remaining = reader.getSize();
+  while (remaining > 0) {
+    Uint32 hdr[2];
+    ndbrequire(reader.getWords(hdr, 2));
+    remaining -= 2;
+    const Uint32 words = hdr[1];
+    CteContext *cteCtx = nullptr;
+    for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+      if (requestPtr.p->m_cteContexts[i].m_cteId == hdr[0]) {
+        cteCtx = &requestPtr.p->m_cteContexts[i];
+        break;
+      }
+    }
+    ndbrequire(cteCtx != nullptr);
+    bool keep = (cteCtx->m_scalarValuesPtrI == RNIL);
+    Uint32 valuesPtrI = RNIL;
+    Uint32 left = words;
+    while (left > 0) {
+      Uint32 buf[32];
+      const Uint32 n = (left < 32) ? left : 32;
+      ndbrequire(reader.getWords(buf, n));
+      if (keep && unlikely(!appendToSection(valuesPtrI, buf, n))) {
+        jam();
+        if (valuesPtrI != RNIL) {
+          releaseSection(valuesPtrI);
+          valuesPtrI = RNIL;
+        }
+        keep = false;
+      }
+      left -= n;
+    }
+    if (keep) {
+      jam();
+      cteCtx->m_scalarValuesPtrI = valuesPtrI;
+    }
+    remaining -= words;
+  }
+  return true;
+}
+
 void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
   jamEntry();
   const CtePhaseStartReq *req =
@@ -10673,6 +10912,20 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
     jam();
     releaseSections(handle);
     return;  // Late READY must not restart an aborting worker.
+  }
+
+  /* RONDB-1124: the results of scalar CTEs for the filter of a CTE scan
+   * (section 1), before parseJoinAggKeySection releases the sections.
+   * A section in another format is wrong input from the DBTC node: the
+   * signal is ignored and the sender reported, which disconnects it; its
+   * failure then ends this request. */
+  if (unlikely(!parseCteScalarValuesSection(handle, requestPtr))) {
+    jam();
+    const NodeId senderNodeId = refToNode(req->senderRef);
+    releaseSections(handle);
+    ndbassert(false);
+    reportMaliciousSignal(signal, senderNodeId, VT_SPJ_MALFORMED_REQUEST);
+    return;
   }
 
   /* RONDB-1120 P2b: install this CTE's key/owner block before the
@@ -10778,6 +11031,16 @@ void Dbspj::execCTE_START_MAIN_REQ(Signal *signal) {
     jam();
     releaseSections(handle);
     return;  // Late READY must not restart an aborting worker.
+  }
+
+  /* RONDB-1124: as in execCTE_PHASE_START_REQ. */
+  if (unlikely(!parseCteScalarValuesSection(handle, requestPtr))) {
+    jam();
+    const NodeId senderNodeId = refToNode(req->senderRef);
+    releaseSections(handle);
+    ndbassert(false);
+    reportMaliciousSignal(signal, senderNodeId, VT_SPJ_MALFORMED_REQUEST);
+    return;
   }
 
   /* RONDB-1120 P2b: install the main + all-CTE key/owner blocks

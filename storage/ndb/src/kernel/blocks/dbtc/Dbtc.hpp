@@ -2372,6 +2372,11 @@ class Dbtc : public SimulatedBlock {
       Uint32 columnMetaLen;
       Uint32 scanReports;       // Workers that reported this CTE's scans done
       Uint32 m_flags;           // Bit 0 = CTE_SINGLE_ROW (no GROUP BY)
+      /* RONDB-1124: RNIL, or the section with the result of this scalar
+       * CTE (CTE_EXPORT_SCALAR) as linked entries, from the
+       * JOIN_AGG_COMPLETE_CONF of this node's DBLQH.  Sent to the DBSPJ
+       * workers with the READY signals; released with the query. */
+      Uint32 scalarValuesPtrI;
     };
 
     Uint32 m_numCtes;               // Number of CTE definitions (0 if no CTEs)
@@ -2657,6 +2662,11 @@ class Dbtc : public SimulatedBlock {
    * block; RNIL emits the main block (when the main query aggregates)
    * plus every CTE's block.  Returns RNIL on alloc failure. */
   Uint32 buildJoinAggKeySection(ScanRecordPtr scanptr, Uint32 onlyCteId);
+  /* RONDB-1124: the result of a scalar CTE for the filter of a CTE scan */
+  void keepCteScalarValues(ScanRecordPtr scanptr, Uint32 cteIndex,
+                           Uint32 senderNodeId, SectionHandle &handle);
+  Uint32 buildCteScalarValuesSection(ScanRecordPtr scanptr);
+  bool appendSectionCopy(Uint32 &dstPtrI, Uint32 srcPtrI);
   void broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
                          Uint32 cteId);
   /* True while the CTE stage is still driving (some CTE not yet
