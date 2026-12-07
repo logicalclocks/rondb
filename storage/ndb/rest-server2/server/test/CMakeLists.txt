@@ -85,6 +85,11 @@ NDB_ADD_EXECUTABLE(json_parser_test json_parser_test.cpp
 NDB_ADD_EXECUTABLE(time_util_test time_util_test.cpp
                    STATIC_NDBCLIENT)
 
+# RONDB-1170: DOUBLE and FLOAT column text equals MySQL's SELECT text.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(float_format_test float_format_test.cpp
+                   STATIC_NDBCLIENT)
+
 TARGET_LINK_LIBRARIES(
   buffer_chain_test
   gtest_main
@@ -108,6 +113,14 @@ TARGET_LINK_LIBRARIES(
   rdrs2_lib
   ${GTEST_LIBRARIES}
   pthread
+)
+
+TARGET_LINK_LIBRARIES(
+  float_format_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
 )
 
 TARGET_LINK_LIBRARIES(
@@ -191,6 +204,7 @@ add_test(NAME buffer_manager_test COMMAND buffer_manager_test)
 add_test(NAME limits_test COMMAND limits_test)
 add_test(NAME buffer_chain_test COMMAND buffer_chain_test)
 add_test(NAME time_util_test COMMAND time_util_test)
+add_test(NAME float_format_test COMMAND float_format_test)
 add_test(NAME api_key_test COMMAND api_key_test)
 add_test(NAME feature_store_test COMMAND feature_store_test)
 add_test(NAME feature_store_scan_test COMMAND feature_store_scan_test)

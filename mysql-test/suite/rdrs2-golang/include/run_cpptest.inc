@@ -131,6 +131,8 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                                               # cap estimate (cluster-free)
                  'time_util_test',            # RONDB-1169 TIMESTAMP2 to text,
                                               # concurrent (cluster-free)
+                 'float_format_test',         # RONDB-1170 DOUBLE/FLOAT text
+                                              # as SELECT (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)
                  'error_handling_test',       # pure error-classification tests

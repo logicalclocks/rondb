@@ -36,6 +36,12 @@ INSERT INTO
 VALUES
     (0, 0, 0);
 
+-- Values needing more than 6 significant digits (RONDB-1170)
+INSERT INTO
+    double_table1
+VALUES
+    (3, 1748964.2051424787, 3.541965034570923e112);
+
 -- NULL values for non primary columns
 INSERT INTO
     double_table1

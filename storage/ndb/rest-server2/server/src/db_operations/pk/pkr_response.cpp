@@ -24,9 +24,11 @@
 #include "my_compiler.h"
 
 #include <mysql.h>
+#include <mysql/strings/dtoa.h>
 #include <sql_string.h>
+#include <cmath>
+#include <cstdio>
 #include <iostream>
-#include <sstream>
 #include <cassert>
 #include <memory>
 #include <new>
@@ -320,20 +322,34 @@ RS_Status PKRResponse::Append_i32(Int32 num) {
   return Append_i64(num);
 }
 
+namespace {
+/*
+ * Writes to buf, which must hold FLOATING_POINT_BUFFER + 1 bytes, the text
+ * MySQL's SELECT returns for a DOUBLE or FLOAT column
+ * (Protocol_text::store_double / store_float): the shortest text that
+ * reads back as the same double, and 6 significant digits for a float.
+ * Returns its length. my_gcvt() prints "0" for NaN and infinity, so those
+ * are printed with "%g" ("inf", "-inf", "nan").
+ */
+size_t floating_point_text(double num, my_gcvt_arg_type type, char *buf) {
+  if (!std::isfinite(num)) {
+    return static_cast<size_t>(
+        snprintf(buf, FLOATING_POINT_BUFFER + 1, "%g", num));
+  }
+  return my_gcvt(num, type, FLOATING_POINT_BUFFER, buf, nullptr);
+}
+}  // namespace
+
 RS_Status PKRResponse::Append_f32(float num) {
-  return Append_d64(num);
+  char text[FLOATING_POINT_BUFFER + 1];
+  size_t len = floating_point_text(num, MY_GCVT_ARG_FLOAT, text);
+  return this->SetColumnData(text, RDRS_FLOAT_DATATYPE, len);
 }
 
 RS_Status PKRResponse::Append_d64(double num) {
-  try {
-    std::stringstream ss;
-    ss << num;
-    return this->SetColumnData(ss.str().c_str(),
-                               RDRS_FLOAT_DATATYPE,
-                               ss.str().size());
-  } catch (...) {
-    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)));
-  }
+  char text[FLOATING_POINT_BUFFER + 1];
+  size_t len = floating_point_text(num, MY_GCVT_ARG_DOUBLE, text);
+  return this->SetColumnData(text, RDRS_FLOAT_DATATYPE, len);
 }
 
 RS_Status PKRResponse::Append_iu64(Uint64 num) {
