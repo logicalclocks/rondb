@@ -36,6 +36,7 @@
 #include "src/mystring.hpp"
 #include "my_compiler.h"
 #include "src/rdrs_dal.h"
+#include "src/time_util.hpp"
 #include "encoding.hpp"
 
 #include <memory>
@@ -1834,24 +1835,10 @@ RS_Status KeyOperation::write_col_to_resp(Uint32 colIdx,
   }
   case NdbDictionary::Column::Timestamp2: {
     ///< 4 bytes + 0-3 fraction
-    uint precision = col->getPrecision();
-    my_timeval myTV{};
-    my_timestamp_from_binary(&myTV, (const unsigned char *)col_ptr, precision);
-    Int64 epochIn = myTV.m_tv_sec;
-    time_t stdtime(epochIn);
-    struct tm *time_info = gmtime(&stdtime);
-    MYSQL_TIME lTime  = {};
-    lTime.year        = time_info->tm_year + 1900;
-    lTime.month       = time_info->tm_mon +1;
-    lTime.day         = time_info->tm_mday;
-    lTime.hour        = time_info->tm_hour; 
-    lTime.minute      = time_info->tm_min; 
-    lTime.second      = time_info->tm_sec; 
-    lTime.second_part = myTV.m_tv_usec;
-    lTime.time_type   = MYSQL_TIMESTAMP_DATETIME;
     char to[MAX_DATE_STRING_REP_LENGTH];
-    my_TIME_to_str(lTime, to, precision);
-    return response->Append_string(std::string(to), RDRS_DATETIME_DATATYPE);
+    int len = timestamp2_to_str((const unsigned char *)col_ptr,
+                                col->getPrecision(), to);
+    return response->SetColumnData(to, RDRS_DATETIME_DATATYPE, len);
   }
   }
   return RS_SERVER_ERROR(

@@ -29,6 +29,7 @@
 #include "pk_data_structs.hpp"
 #include "scan_metrics.hpp"
 #include "scan_row_sink.hpp"
+#include "time_util.hpp"
 
 #include <storage/ndb/include/ndb_global.h>
 #include <util/require.h>
@@ -1491,27 +1492,10 @@ void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionar
       break;
     case NdbDictionary::Column::Timestamp2: {
       ///< 4 bytes + 0-3 fraction
-      uint32_t precision = col->getPrecision();
-      my_timeval myTV{};
-      my_timestamp_from_binary(&myTV, (const unsigned char *)field, precision);
-      Int64 epochIn = myTV.m_tv_sec;
-      time_t stdtime(epochIn);
-      struct tm time_info;
-      gmtime_r(&stdtime, &time_info);
-      MYSQL_TIME lTime  = {};
-      lTime.year        = time_info.tm_year + 1900;
-      lTime.month       = time_info.tm_mon + 1;
-      lTime.day         = time_info.tm_mday;
-      lTime.hour        = time_info.tm_hour;
-      lTime.minute      = time_info.tm_min;
-      lTime.second      = time_info.tm_sec;
-      lTime.second_part = myTV.m_tv_usec;
-      lTime.time_type   = MYSQL_TIMESTAMP_DATETIME;
-      char to[MAX_DATE_STRING_REP_LENGTH];
-      memset(to, 0, MAX_DATE_STRING_REP_LENGTH);
-      my_TIME_to_str(lTime, to, precision);
-      std::string time_str(to);
-      writer.String(time_str.data(), time_str.length());
+      char time_str[MAX_DATE_STRING_REP_LENGTH];
+      int time_len = timestamp2_to_str(
+        (const unsigned char *)field, col->getPrecision(), time_str);
+      writer.String(time_str, time_len);
       DEB_SCAN(time_str);
       break;
     }
