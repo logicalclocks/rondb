@@ -32,7 +32,8 @@ are the Hopsworks serving shapes over the `fs_bench` data set.
 |------|------|
 | `tools/rondb-cli/internal/shell/ronsql_bench.go` | Shared query registry (`ronsqlBenchQueries`), RonSQL runner (`runBenchRonSQL*`), MySQL runner (`runBenchSQLNamed`/`runBenchSQLQuery`), completion |
 | `tools/rondb-cli/internal/shell/query_inspect.go` | Query inspection: `.list_query_ronsql`/`.list_query_sql`, `.query_ronsql`/`.query_sql <name>`, `.explain_ronsql`/`.explain_sql <name>` |
-| `tools/rondb-cli/internal/shell/repl.go` | `.bench_ronsql` dispatch, `.bench_sql` named-form dispatch (non-numeric first arg), query-inspection dispatch, `.help internal` / `.help bench` text, autocomplete |
+| `tools/rondb-cli/internal/shell/repl.go` | `.bench_ronsql` dispatch, `.bench_sql` named-form dispatch (non-numeric first arg), query-inspection dispatch, `.help internal` text, autocomplete |
+| `tools/rondb-cli/internal/shell/help_bench.go` | `.help bench`: an overview that names the benchmarks, and a page on each (`.help bench rondis` / `sql` / `rdrs` / `ronsql` / `tpch` / `fs`, and `phases`, `cluster`). Every page fits a screen, at most 40 lines of 92 columns, which `TestBenchHelpPages` checks: a page that grows past that is cut or split |
 | `tools/rondb-cli/internal/shell/tpch.go` | `.load_tpch`: DDL with the secondary indexes (see below) and the data generators, which follow the TPC-H data rules |
 | `tools/rondb-cli/internal/shell/tpch_bench.go`, `tpch_queries.go` | `.bench_tpch`: the 22 TPC-H queries in official, original and rewritten form, on RonSQL and MySQL (see "TPC-H, all 22 queries") |
 | `tools/rondb-cli/internal/client/rest.go` | `RestOptions.Timeout` (benchmark clients use a build-time timeout instead of the default 30s) |

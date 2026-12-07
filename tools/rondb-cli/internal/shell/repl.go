@@ -489,7 +489,9 @@ func (s *Shell) executeInternal(line string) error {
 			case "internal":
 				s.printHelpInternal()
 			case "bench", "benchmarks":
-				s.printHelpBench()
+				if err := s.printHelpBench(parts[2:]); err != nil {
+					return err
+				}
 			case "start":
 				s.printHelpStart()
 			default:
@@ -4235,18 +4237,18 @@ Commands:
     .ronsql_format [format]    Show/set RonSQL output format (JSON, JSON_ASCII, TEXT, TEXT_NOHEADER)
     .ronsql_explain [mode]     Show/set RonSQL explain mode (ALLOW, FORBID, REQUIRE, REMOVE, FORCE)
 
-  Named analytics queries (over the tpch database, see .help bench):
+  Named analytics queries (over the tpch database, see .help bench ronsql):
     .list_query_ronsql / .list_query_sql   List query names with descriptions
     .query_ronsql / .query_sql <name>      Print the SQL a query name represents
     .explain_ronsql / .explain_sql <name>  EXPLAIN via RonSQL / the MySQL server
-    .bench_tpch                            The 22 TPC-H queries on RonSQL and MySQL (see .help bench)
+    .bench_tpch                            The 22 TPC-H queries on RonSQL and MySQL (see .help bench tpch)
 
   Internal commands:
     .browse             Open database browser (TUI)
     .demo               Run a quick demo (write, read, query)
     .tables             List all tables
     .help               Show this help
-    .help bench         Benchmark guide: what each benchmark measures, how to run them
+    .help bench         The benchmarks, and the help page on each (.help bench <topic>)
     .help internal      Show benchmark command reference
     .help start         Show connection flags and environment variables
     quit, exit, q       Exit the shell
@@ -4367,226 +4369,7 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
 Key format: bench:key:<client>:<thread>:<key>:<row>
 Defaults: T=4, N=100, R=10, W=0, S=60, client=0, SF=1, B=100 (bench_ronsql/.bench_sql <name>: T=1, N=10)
 
-Use .help bench for a guided overview of what each benchmark measures, with examples.
-`
-	fmt.Println(help)
-}
-
-func (s *Shell) printHelpBench() {
-	help := `
-RonDB CLI Benchmark Guide
-
-All benchmarks run from this shell and report throughput plus latency
-percentiles (min/avg/max, p95/p99/p99.9). Latencies below 1ms are printed
-in microseconds. Each thread uses its own connection; total requests = T x N.
-
-Common parameters:
-  T = threads    N = requests per thread    R = rows per request
-  W = write percentage (0=all reads, 100=all writes)    S = duration seconds
-
-1. Rondis benchmarks - Redis-protocol key-value operations
-   Measures point read/write throughput and latency over the Rondis port.
-   Prerequisite: load keys first with .load_rondis (same T/N/R you benchmark with).
-
-     .load_rondis 4 1000 10          Load: 4 threads x 1000 ops x 10 rows
-     .bench_rondis 4 1000 10 0       Read-only benchmark on those keys
-     .bench_rondis_cont 4 1000 10 20 60   Continuous: 20% writes, 60 seconds
-     .del_rondis 4 1000 10           Clean up
-
-2. SQL benchmarks - point and scan queries through mysqld
-   Measures SELECT/INSERT latency via the MySQL protocol on test.sql_test.
-   Prerequisite: .load_sql (or .load_rdrs - same table).
-
-     .load_sql 4 1000 10             Load rows via INSERT
-     .bench_sql 4 1000 10 0          Point read benchmark (primary key IN-list)
-     .bench_sql_scan 4 1000 10       Scan benchmark (partial key: user_id only)
-     .bench_sql_cont 4 1000 10 20 60      Continuous mixed read/write, 60s
-     .bench_sql_scan_cont 4 1000 10 60    Continuous scans, 60s
-     .del_sql 4 1000 10 / .drop_sql  Clean up rows / drop the table
-
-3. RDRS benchmarks - REST API batch pk-reads/writes
-   Measures batched key-value operations through the RDRS REST server
-   (same test.sql_test table as the SQL benchmarks).
-
-     .load_rdrs 4 1000 10            Load rows via REST batchwrite
-     .bench_rdrs 4 1000 10 0         Batch pk-read benchmark
-     .bench_rdrs_cont 4 1000 10 0 60      Continuous benchmark, 60s
-     .del_rdrs 4 1000 10             Clean up via REST batchdelete
-
-4. Analytics benchmarks - pushdown aggregation / CTE queries over TPC-H data
-   .bench_ronsql measures end-to-end analytic query latency via the RonSQL
-   REST endpoint: RonSQL parse/prepare + aggregation pushed down to the data
-   nodes. .bench_sql <name> runs the same named queries through the MySQL
-   server as a comparative baseline - if RonSQL is slower than MySQL on the
-   same SQL, there is a RonSQL performance issue to investigate.
-   Prerequisite: .load_tpch (creates the tpch database; SF=1 is ~8.6M rows).
-
-     .load_tpch 1 8 200              Load TPC-H scale factor 1, 8 threads
-     .bench_ronsql                   List all RonSQL queries with descriptions
-     .bench_ronsql fs_point 4 100    Feature-vector point query, 4 threads x 100
-     .bench_ronsql tpch_q15          TPC-H Q15 CTE rewrite (default 1 x 10)
-     .bench_ronsql all 1 10          Run every query sequentially
-     .bench_ronsql @q2_try.sql 1 100 The statement of a file, 1 thread x 100: a
-                                     rewrite to try, measured as a named query is
-     .bench_sql list                 List all SQL (MySQL-executed) queries
-     .bench_sql fs_point 4 100       Same fs_point query via the MySQL server
-     .bench_sql cte_tpch_q15         Q15 CTE rewrite via MySQL (same SQL as
-                                     .bench_ronsql tpch_q15)
-     .bench_sql tpch_q15             Official TPC-H Q15 formulation via MySQL
-     .bench_sql all 1 10             Run every SQL query sequentially
-
-   Phase breakdown: when RDRS is built with RONSQL_PHASE_STATS (the
-   default), a RonSQL request carrying an x-ronsql-phases header gets an
-   x-ronsql-phases response header with per-phase server-side timings
-   (parse/analyze/load/plan/compile, subquery, ndbprep/send/firstbatch/
-   drain/print/close, in µs; close is the scan and transaction close,
-   which waits for the data nodes when a LIMIT stops a scan early).
-   .bench_ronsql asks for it on every request, aggregates the values and
-   prints an avg/p95/p99/max table per phase after the end-to-end results;
-   the warmup request prints its raw phase values.
-   End-to-end latency minus prepare+execute approximates REST/HTTP
-   overhead. fs_floor (COUNT(*) over 5 rows) is the fixed-cost floor to
-   compare other queries against.
-
-   Inspecting the queries:
-     .list_query_ronsql              Query names + descriptions (RonSQL namespace)
-     .list_query_sql                 Query names + descriptions (SQL namespace)
-     .query_ronsql fs_batch          Print the SQL fs_batch represents, with
-                                     {KEY}/{KEY2} placeholder semantics
-     .explain_ronsql fs_batch        RonSQL EXPLAIN (query plan only; {KEY} is
-                                     substituted with a fixed sample key)
-     .explain_sql tpch_q15           MySQL EXPLAIN plus SHOW WARNINGS, where
-                                     NDB notes pushed-join status and reasons
-                                     a join could not be pushed
-
-   Query families:
-     core_*        Engine primitives over tpch (RONDB-1121 M3.0 performance
-                   census): one access path or execution stage per entry —
-                   PK lookup, IN lists on the PK / a secondary index, index
-                   range, pass-through drain, AVG, full scans with / without
-                   a filter, few / many groups.  {KEY} on orders resolves to
-                   an existing (sparse) order key.
-     fs_*          Online Feature-Store-style: CTEs compute per-entity
-                   aggregate features joined to entity tables, with filters
-                   bounding the work to hundreds .. tens of thousands of
-                   rows. fs_point/fs_batch/fs_freshness use a random entity
-                   key or segment per request. fs_history (single-table
-                   non-aggregate SELECT) is .bench_sql-only.
-     offline_fs_*  Offline feature materialization: full-table per-entity
-                   CTEs re-aggregated across the entity table.
-     tpch_q*       (.bench_ronsql) TPC-H queries whose official form has a
-                   subquery or derived table, rewritten with CTEs:
-                   Q2, Q11, Q13, Q15, Q22.
-     cte_tpch_q*   (.bench_sql) the same CTE rewrites executed by MySQL.
-     tpch_q*       (.bench_sql) the official TPC-H formulations (region/
-                   nation joins, correlated subqueries, ORDER BY/LIMIT).
-
-   Each run starts with one warmup request that validates the query (an
-   unsupported shape fails immediately with the RonSQL error), primes caches,
-   and prints its latency and result row count before the timed run begins.
-
-   TPC-H, all 22 queries (.bench_tpch): every query has up to three forms.
-     official    the TPC-H formulation in MySQL dialect (MySQL only)
-     original    the official query in RonSQL dialect - comma joins as
-                 JOIN ... ON, BETWEEN as a range, date arithmetic as a
-                 literal - with the same columns and rows; only for the
-                 queries RonSQL runs as they are
-     rewritten   the query in a shape RonSQL runs (CTEs for subqueries and
-                 derived tables, a pivot for GROUP BY on an expression)
-   The original and rewritten forms are SQL the MySQL server accepts too,
-   so each runs on both engines and the summary puts them side by side.
-
-     .bench_tpch                     Which queries run, and in which form
-     .bench_tpch missing             What RonSQL lacks for the official forms
-     .bench_tpch show q9             The three forms of Q9 and what differs
-     .bench_tpch indexes             Indexes the RonSQL join orders need
-     .bench_tpch check               RonSQL parses and plans every form
-     .bench_tpch verify              Same result on RonSQL and MySQL?
-     .bench_tpch verify q18          ... for Q18 only
-     .bench_tpch original 1 3        Phase 1: original forms, both engines
-     .bench_tpch rewritten 1 3       Phase 2: rewritten forms, both engines
-     .bench_tpch rewritten q4 q18 1 3  Phase 2 for Q4 and Q18 only
-     .bench_tpch all q5 1 3 --show   Both forms of Q5, printing the SQL of each
-     .bench_tpch all q5 1 3 --straight  ... with MySQL joining in the statement's order
-     .bench_tpch all q5 1 3 --join-pushdown-aggregate  ... with MySQL aggregating in the data nodes
-     .bench_tpch all 1 3 ronsql      Both phases on RonSQL only
-     .bench_tpch official 1 1        Official formulations on MySQL
-     .bench_tpch q5 4 10             Every form of Q5, 4 threads x 10
-
-   Fanout tables (RONDB-1074, phase F7 of partition_hash_fanout_join_plan.md):
-   .load_tpch --fanout Z makes lineitem and partsupp fanout tables, the
-   rows of an order (a part) in Z partitions, instead of partitioning them
-   by l_orderkey (ps_partkey).  A join from orders into lineitem then
-   reads Z partitions per order.  The summary names the layout and gives
-   the fragment scans the pushed joins started per request (frags), so a
-   run on each layout compares them; .load_tpch drops and creates again
-   the two tables when their layout changes.
-     .load_tpch 0.2                  Partitioned by the key column (fanout 1)
-     .bench_tpch all 1 3
-     .load_tpch 0.2 --fanout 4       The same data, lineitem and partsupp with fanout 4
-     .bench_tpch indexes
-     .bench_tpch all 1 3
-   TPC-H has no query that gains from a fanout table: its keys have few
-   rows.  .bench_tpch skew makes one: the customers of one nation (6000
-   at SF 1, about 550 of them kept by its filter), in a copy of customer
-   keyed by (c_nationkey, c_custkey) that it creates again in each layout:
-   key (a nation in one fragment), z2, z4 ... (a fanout table, a nation
-   in that many fragments, read in parallel) and pk (a nation in every
-   fragment).  The summary gives each query in each layout, and its
-   latency against the key layout.
-     .bench_tpch skew                Every layout up to the partition count, 1 x 100
-     .bench_tpch skew key z4 8 200   The key layout and fanout 4, 8 threads x 200
-     .bench_tpch skew join_rows ronsql  One query, on RonSQL only
-
-   RonSQL joins in the order the statement gives, so each form names its
-   tables in the order that reads the fewest rows.  MySQL chooses its own
-   order for the same text.  Run verify once after loading: check stops
-   at EXPLAIN, and RonSQL refuses some shapes only when it builds the
-   pushed join or runs it.  The forms were written from the RonSQL source
-   and say in their note (.bench_tpch show) which shapes no test covers.
-
-   Note: if tpch was loaded by an older CLI build, run .drop_tpch and reload.
-   Since 2026-11-27 .load_tpch fills the tables by the TPC-H data rules
-   (lineitems follow their order's date and their part's suppliers, order
-   keys use the first 8 of every 32 values, 1 to 7 lineitems per order);
-   data loaded before that has other keys and other values, and the
-   {KEY} placeholders on orders and the TPC-H literals do not fit it.
-   Data loaded before 2026-11-28 also has its CHAR values filled with
-   NUL bytes instead of spaces, which the MySQL server and RonSQL return
-   differently: .bench_tpch verify reports every such result as different.
-
-   To start a benchmark cluster (mysqld + ndbmtd + RDRS) via MTR:
-     cd mysql-test
-     ./mtr --suite=rdrs2-ronsqltpch ronsql_bench_setup --start-and-exit
-     grep ServerPort var/rdrs.1.1_config.json    (RDRS REST port, no-TLS)
-   then connect: rondb --mysql-port <mysqld port> --rdrs-port <port> --no-rondis
-
-5. Feature-store serving benchmarks (fs_hw) - Hopsworks-shaped statements
-   The statements the Hopsworks online feature store sends (point and batch
-   aggregates, collect-newest-N, snowflake joins, aggregates over the last N
-   rows), run on the fs_bench database. .bench_sql runs the same text, plus
-   the MySQL production twins (*_twin), through the MySQL server.
-   Prerequisite: .fs_load (creates fs_bench; SF=1 is 100k customers, ~5.4M
-   rows, about 4 GB DataMemory; SF=0.1 still has 300-row histories).
-
-     .fs_load 1                      Load fs_bench at scale 1 (8 threads, 500 rows/INSERT)
-     .bench_ronsql fs_hw 1 200       Every fs_hw entry, 1 thread x 200 requests
-     .bench_ronsql fs_hw_collect5 1 5000        Newest 5 rows of one customer
-     .bench_ronsql fs_hw_agg_last10 1 5000      Aggregates over the newest 10 rows
-     .bench_sql fs_hw_agg_last10 1 5000         The same statement via MySQL
-     .query_ronsql fs_hw_agg_last10             Print the statement and its placeholders
-     .fs_drop                        Drop fs_bench
-
-   Each entry carries plan pins: the warmup EXPLAIN is checked against them
-   and a warning is printed when the plan differs.
-
-Tips:
-  .client N     Set a client ID prefix so multiple CLI instances can benchmark
-                concurrently without key collisions (families 1-3)
-  .debug 1      Print every request and response
-  .help internal   Compact command reference
-
-Defaults: T=4, N=100, R=10, W=0, S=60 (bench_ronsql: T=1, N=10; load_tpch: SF=1, T=4, B=100)
+.help bench lists the benchmarks; .help bench <topic> says what one measures, with examples.
 `
 	fmt.Println(help)
 }
@@ -4796,7 +4579,7 @@ func (s *Shell) getCompleter() *readline.PrefixCompleter {
 		),
 		readline.PcItem(".client"),
 		readline.PcItem(".help",
-			readline.PcItem("bench"),
+			readline.PcItem("bench", benchHelpCompletions()...),
 			readline.PcItem("internal"),
 			readline.PcItem("start"),
 		),

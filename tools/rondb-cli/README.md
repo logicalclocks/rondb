@@ -214,6 +214,7 @@ BATCH db.table: col1, col2 READ FILTER pk=1; READ FILTER pk=2;
 .demo                Run a quick demo (write, read, query)
 .tables              List all tables
 .help                Show syntax help
+.help bench [topic]  The benchmarks; with a topic, the help page on one of them
 .help internal       Show benchmark commands
 .debug [0|1]         Toggle debug mode
 .client [N]          Show/set client ID for benchmarks
@@ -325,7 +326,7 @@ and [the deferred-work list](../../mysql-test/suite/ronsql_fs/findings/BUGS_TODO
 
 ### Benchmarks
 
-rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use `.help internal` to see all benchmark commands.
+rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). `.help bench` lists the benchmarks, and `.help bench <topic>` (`rondis`, `sql`, `rdrs`, `ronsql`, `tpch`, `fs`, `phases`, `cluster`) is a one-page guide to each. Use `.help internal` to see all benchmark commands.
 
 ```
 # Rondis benchmarks
