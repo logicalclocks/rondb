@@ -1414,7 +1414,12 @@ official text and the registry has no rewritten form; this section is
 the history of the rewrite. Measured before the semi-join
 (2026-12-08, release build, scale factor 0.2, `.bench_ronsql @file 1
 200`): the rewrite 13.55 ms (73.8/s), the same query with NOT EXISTS,
-which does the work the semi-join does, 8.47 ms (118/s).
+which does the work the semi-join does, 8.47 ms (118/s). With the
+semi-join, `.bench_tpch all q4` the same evening: the official text
+8.20 ms (p95 9.69 ms) on RonSQL, 12.90 ms (p95 13.66 ms) on MySQL, 1.57x
+faster; on the same base without the semi-join the rewrite took about
+12 ms (MySQL about 23 ms on the rewrite), so the semi-join took 32 % off
+Q4 (`semi_join_plan.md` section 9).
 
 Q4's rewritten form changed on 2026-12-02 (`64aeeab151d`). The first one
 started its CTE from `lineitem`, because a CTE body could compare two

@@ -1420,7 +1420,7 @@ Steps:
      list: their inner tables have no index on the correlation column.
    - Test: ronsql.ronsql_not_exists_join, with 2000 keys in the subquery
      (all eight statements match mysqld; JIT mirror fallback delta 0).
-4. EXISTS as a pushed join: written 2026-12-08, not built or tested
+4. EXISTS as a pushed join: written and tested 2026-12-08 (all tests passed)
    (`storage/ndb/claude_files/pushdown_join_aggregation/semi_join_plan.md`).
    not_exists_as_anti_join() became exists_as_join(..., negated), which
    decorrelate_exists() calls for EXISTS and NOT EXISTS before the key

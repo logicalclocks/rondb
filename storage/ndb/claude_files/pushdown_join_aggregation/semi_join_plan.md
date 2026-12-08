@@ -1,9 +1,10 @@
 # EXISTS as a semi-join pushed with the aggregation
 
 Status: design approved 2026-12-08 with S7 included and the block tests
-added to testExistenceJoinAgg; IMPLEMENTED the same day, not built or
-tested (section 8). Worktree `.claude/worktrees/semijoin`, branch
-`RONDB-1124-wt-semijoin`, based on `RONDB-1124-ronsql-fixes`.
+added to testExistenceJoinAgg; implemented and tested the same day: all
+tests passed (section 8), Q4 measured (section 9).  Branch
+`RONDB-1124-semi-join`, on top of `RONDB-1124-ronsql-fixes` as it was in
+the clone ronsql_fix1 (27616875d5d).
 
 ## 1. Goal
 
@@ -247,7 +248,7 @@ Build: data nodes, the NDB API library, RDRS (RonSQL), rondb-cli. Then:
 and in rondb-cli `.bench_tpch` Q4 official, expected about 8.5 ms at scale
 factor 0.2.
 
-## 8. Implementation (2026-12-08, not built or tested)
+## 8. Implementation (2026-12-08)
 
 Deviations from the design above:
 - S2 sits in `Dbspj::validateAggregateFlags()` (the loop over the main
@@ -288,10 +289,34 @@ ndberror.cpp, RonSQLCommon.hpp, QueryPlanner.hpp/.cpp,
 RonSQLPreparer.hpp/.cpp, testExistenceJoinAgg.cpp, testSpjMalformed.cpp,
 tpch_queries.go, the MTR files above.
 
-Watch on the first run:
-- ronsql_jit.ronsql_exists_join: ex-1 compares two DATE columns in the
-  leaf's scan filter (BRANCH_ATTR_OP_ATTR); if the scan-filter JIT does
-  not compile it the fallback delta is not 0: record it in
-  ronsql_mirrors.cfg (`mirror ronsql_exists_join delta=N`) and run
-  `--write`.
-- ex-7 prints MySQL's `0 NULL` for COUNT and SUM over no row.
+The base moved twice before the tests ran: from RONDB-1124-ronsql-fixes
+as it was in rondb_2610_main (db6d40fbe16, 2026-12-03) to the branch in
+the clone ronsql_fix1 (39869c6a582, then 27616875d5d), whose error
+numbers had moved on: the new errors are DbspjErr 20025
+(UnprunedFirstMatchAggLeaf) and API error 4581, not 20024 and 4578.
+
+Tests, all passed 2026-12-08 (debug build): the suites ronsql and
+ronsql_cte; ronsql_jit.ronsql_exists_join, whose JIT fallback delta is 0
+(the DATE comparison of ex-1 compiles); ndb_push_agg and
+ndb_push_agg_jit testExistenceJoinAgg; ndb_spj.test_spj_malformed_p63;
+the TPCH Go tests of rondb-cli.
+
+## 9. Measured
+
+Scale factor 0.2, release build, 2 data nodes, `.bench_tpch all q4`
+(1 thread), 2026-12-08:
+
+| Q4 | RonSQL | MySQL |
+|---|---|---|
+| official text, EXISTS as the semi-join | 8.20 ms (p95 9.69) | 12.90 ms (p95 13.66), the official text |
+| the CTE rewrite, same base without the semi-join | about 12 ms | about 23 ms, the rewrite |
+
+RonSQL is 1.57x faster than MySQL on the official text, and 32 % faster
+than with the rewrite, where the NOT EXISTS stand-in (section 1) had
+predicted 37 %.  On the stale base (db6d40fbe16) every figure was higher,
+MySQL's official Q4 too (36.9 ms): the base was missing the kernel work
+of 2026-12-03 to 12-08 (PARALLEL_SCANS, the batch of a scan whose rows
+stay in the data nodes, the scheduler round).  In one sitting on that base
+the semi-join and the NOT EXISTS anti-join took the same time, about
+14 ms each, so the about 9k more rows the semi-join
+aggregates cost nothing measurable.
