@@ -27688,26 +27688,6 @@ bool Dbtc::resolve_user(Uint32 user_id,
   return true;
 }
 
-/**
- * The record a request is charged to: the USER that user_id resolves to
- * (resolve_user), or the table's database record when it names none or
- * one that does not resolve, as an unknown name runs. An id that does not
- * resolve is no error: an API whose user id cache has not yet seen a drop
- * sends one, and a transaction runs on its USER across a USER DROP
- * between its statements, whose completed dirty reads release the
- * reference that holds a drop back (releaseDirtyRead), also when the id
- * is then reused.
- */
-void Dbtc::user_record(Uint32 user_id,
-                       Uint32 user_id_version,
-                       Uint64 tableDatabaseRecord,
-                       DatabaseRecordPtr &dbPtr) {
-  if (!resolve_user(user_id, user_id_version, dbPtr)) {
-    dbPtr.i = tableDatabaseRecord;
-    dbPtr.p = nullptr;
-  }
-}
-
 Dbtc::DatabaseRecord*
 Dbtc::getDatabaseRecord(Uint32 databaseId) {
   DatabaseRecordPtr dbPtr;
