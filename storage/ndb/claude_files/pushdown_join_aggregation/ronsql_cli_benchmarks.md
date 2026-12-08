@@ -523,7 +523,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain, the year of `l_shipdate` as a GROUP BY key ("Q7 and Q9" below) | same |
-| Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
+| Q8 market share | no | yes, one chain of nine tables, the year of `o_orderdate` as a GROUP BY key and the quotient of two sums in the SELECT list ("Q8 and Q19" below); needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below) | same (in doubles) |
 | Q9 product type profit | no (the derived table) | yes, the official FROM clause, the lookups chained, the year of `o_orderdate` as a GROUP BY key ("Q7 and Q9" below) | same |
 | Q10 returned items | yes (nation first) | yes, the revenue per customer in a CTE over the orders of the quarter, the 20 largest chosen in the CTE body ("Q10" below) | same |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
@@ -534,18 +534,19 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
 | Q17 small-quantity revenue | no | yes, two CTEs, part and lineitem read once; the main query compares their outputs ("Q17" below) | same (in doubles) |
 | Q18 large volume customer | no | yes, CTE scan with lookups | same (last column named `sum_qty`) |
-| Q19 discounted revenue | no | yes, three `SUM(CASE)` | three sums, the client adds |
+| Q19 discounted revenue | no | yes, three `SUM(CASE)` added in the SELECT list ("Q8 and Q19" below) | same (in doubles) |
 | Q20 part promotion | no | yes, CTE scan and HAVING | same |
 | Q21 waiting suppliers | no | yes, two CTEs with a group per waiting line ("Q21" below) | same |
 | Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
 10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
 Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
-other 12 have a rewrite: 10 with the same columns and rows (Q2, Q4, Q7,
-Q9, Q14, Q16, Q17, Q18, Q20, Q21) and 2 with a result the client has to
-finish (Q8, Q19). Q14 and Q17 are among the 10 since 2026-12-08 ("Q14"
-and "Q17" below), and so are Q7 and Q9, which had a column for each year
-before ("Q7 and Q9" below). Q13 keeps a rewrite beside the
+other 12 have a rewrite, each with the columns and rows of the official
+text (Q2, Q4, Q7, Q8, Q9, Q14, Q16, Q17, Q18, Q19, Q20, Q21). Six of
+them left a result for the client to finish until 2026-12-08: Q14 and
+Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a column for each
+year ("Q7 and Q9" below), and Q8 and Q19, whose last step was a
+division and an addition ("Q8 and Q19" below). Q13 keeps a rewrite beside the
 original form because the rewrite is faster ("Q13" below), and so does
 Q10 since 2026-12-08 ("Q10" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
@@ -561,7 +562,7 @@ Features that keep the 12 from running in their original form
 |---------|---------|
 | IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS has no semi-join) | Q2 Q4 Q17 Q20 Q21 |
 | A derived table that computes expressions in its SELECT list (one that selects columns and SUBSTRINGs is merged, one that aggregates runs as a CTE) | Q7 Q8 Q9 |
-| Arithmetic over aggregates, and non-integer constants, in a SELECT list | Q8 Q14 Q17 Q20 |
+| Arithmetic over an aggregate in the SELECT list of a subquery (the main query computes it) | Q17 Q20 |
 | Correlated subqueries with a join inside, several correlations, a non-equality correlation, or arithmetic on the result | Q2 Q17 Q20 Q21 |
 | A subquery condition on a column of a joined table | Q2 Q18 Q21 |
 | A WHERE disjunction of AND groups that reads two tables | Q7 Q19 |
@@ -579,11 +580,11 @@ subquery's SELECT list (Q11), `CREATE VIEW` (Q15). Comma joins, `DATE`
 literals with `± INTERVAL`, `BETWEEN`, `x NOT LIKE y` and `SELECT *` in
 EXISTS parse since RONDB-1167.
 
-What would make the two inexact rewrites exact: arithmetic over
-aggregates in the SELECT list (Q8's quotient, Q19's sum of three sums).
-Five more were inexact until 2026-12-08. Q7 and Q9 had a column for each
-year; `EXTRACT(YEAR FROM d)` as a GROUP BY key gives them a row for each
-("Q7 and Q9" below), and gives Q8 its year once it can divide. Q14
+No rewrite is inexact any more. Seven were until 2026-12-08. Q7 and
+Q9 had a column for each year; `EXTRACT(YEAR FROM d)` as a GROUP BY key
+gives them a row for each ("Q7 and Q9" below). Q8 needed that key and a
+quotient of two sums, and Q19 the sum of three sums; arithmetic over
+aggregates in the SELECT list gives both ("Q8 and Q19" below). Q14
 needed one quotient of two sums, and an
 aggregate over an expression that reads two CTEs gives it ("Q14" below).
 The years of Q7, Q8 and Q9 were not reached that way. Q19's three sums
@@ -1976,6 +1977,79 @@ The official texts of Q7, Q8 and Q9 still do not run: their derived
 table selects the EXTRACT and an arithmetic expression without
 aggregating, and Q7 also has the OR over two tables.
 
+### Q8 and Q19: arithmetic over aggregates in the SELECT list
+
+A SELECT output of the main query can be arithmetic over aggregates and
+constants since 2026-12-08 (RONDB-1124): `+ - * /`, unary minus and
+parentheses over SUM, MIN, MAX, COUNT, AVG, integers and constants with
+a fraction, as in `SUM(a) / SUM(b)`, `100.00 * SUM(a) / COUNT(*)` or
+`SUM(x) / 7.0`. The data nodes compute the aggregates as before; the
+REST server computes the value of each group from them, with the code
+that evaluates HAVING (`ResultPrinter::evaluate_expression_output`).
+The data nodes and the NDB API did not change for it.
+
+How the value prints:
+- Over integers and DECIMAL columns the arithmetic is exact, and the
+  result has the number of decimals MySQL gives it: the larger one for
+  + and -, the sum for *, that of the dividend plus 4 for /, at most
+  30. It is rounded once, half up, as MySQL rounds it.
+  `SUM(decimal(12,2)) / 7.0` prints six decimals and
+  `SUM(int) / COUNT(*)` four. `ronsql_select_arith` sa-1 to sa-12
+  compare such results with mysqld digit for digit.
+- As soon as an operand is a double the result is one and prints as a
+  double does. An aggregate over a FLOAT or DOUBLE column is a double,
+  and so is an aggregate over an expression or a CASE, where MySQL has
+  a DECIMAL (the known difference Q-6). Q8 and Q19 are of this kind.
+- A NULL operand and a division by zero give NULL.
+- ORDER BY takes the alias of the output and sorts by the printed
+  value.
+
+Q8 had one row with four sums, BRAZIL and total for each of the two
+years, for the client to divide. With the year of `o_orderdate` as a
+GROUP BY key ("Q7 and Q9" above) and the quotient it has the official
+columns and rows:
+
+```sql
+SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(CASE WHEN n2.n_name = 'BRAZIL'
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+         / SUM(l.l_extendedprice * (1 - l.l_discount)) AS mkt_share
+FROM region AS r JOIN ... JOIN nation AS n2 ...
+WHERE ...
+GROUP BY o_year
+ORDER BY o_year;
+```
+
+Q19 had three sums, one for each brand group, for the client to add.
+It now adds them: `SUM(CASE ...) + SUM(CASE ...) + SUM(CASE ...) AS
+revenue`, with the FROM and WHERE as before. A CASE is still only the
+whole argument of an aggregate, so the three stay three aggregates.
+
+The maintainer ran the present forms of Q7, Q8, Q9 and Q19 beside the
+forms before on 2026-12-08 (scale factor 0.2): every time was within 5%
+of the time before. Q7, Q9 and Q19 were slightly faster and Q8 was not.
+Figures are recorded for Q7 and Q9 only ("Q7 and Q9" above). The
+features were added for the result, not for the time: all 12 rewrites
+now give what the official text gives.
+
+Not recorded as run: `.bench_tpch verify q8 q19` on the present forms.
+`mkt_share` and `revenue` print as doubles with all their digits; verify
+compares numbers within 1e-4 absolute or 1e-9 relative.
+
+Refused, each with a message unless it is a syntax error: such an
+output in a CTE body, in a subquery, in a derived table and in a query
+on one; an expression without an aggregate; a column outside an
+aggregate; `DIV` and `%`; a MIN or MAX of a string, date or time column
+as an operand; the alias of the output in HAVING; a constant with a
+fraction inside an aggregate's argument. The refusal of a string or
+date operand comes when the first row is printed, not when the
+statement is prepared.
+
+Still written another way in the rewrites, though the SELECT list would
+now take it: Q14's `MAX(100 * promo.v / total.v)` and Q17's
+`SUM(l_extendedprice / 7)`. Their values come from CTE outputs, which
+are doubles either way, and neither was measured in the other form.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
@@ -2233,8 +2307,8 @@ as a difference from MySQL, not as an error:
 - the official Q13 and Q22 with qualified names (`ronsql_on_condition`
   oc-1 and `ronsql_not_exists_join` ne-1 run them unqualified, Q13 with
   a column list on the alias);
-- a CASE condition on a DATE or CHAR column of a table above the last one
-  (Q8, Q19), and with atoms on two tables (Q19);
+- a CASE condition on a CHAR column of a table above the last one, with
+  atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
 - a CTE body that reads one table twice, the second time by a scan

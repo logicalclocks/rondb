@@ -53,9 +53,10 @@ package shell
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
 // scalar subquery that reads a CTE, a comparison between the outputs of
 // two CTEs) gave Q2, Q10, Q11, Q14 and Q17 their rewritten forms and Q15
-// its original one, and EXTRACT(YEAR FROM d) as a GROUP BY key gave Q7
-// and Q9 rewrites with a row for each year; each was run before it was
-// entered.
+// its original one, EXTRACT(YEAR FROM d) as a GROUP BY key gave Q7, Q8
+// and Q9 rewrites with a row for each year, and arithmetic over
+// aggregates in the SELECT list gave Q8 its quotient and Q19 its one sum;
+// each was run before it was entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -85,7 +86,8 @@ var tpchFeatures = []tpchFeature{
 			"EXTRACT) or is joined with other tables: one that selects columns and SUBSTRINGs is merged into " +
 			"the query, one that aggregates runs as a CTE"},
 	{Key: "select-arith",
-		Text: "Arithmetic over aggregates, and non-integer constants, in a SELECT list: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0, 0.2 * AVG(y)"},
+		Text: "Arithmetic over an aggregate in the SELECT list of a subquery: (SELECT 0.5 * SUM(x) ...), (SELECT 0.2 * " +
+			"AVG(y) ...). The main query computes it: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0"},
 	{Key: "subquery-cap",
 		Text: "IN / EXISTS / correlated subqueries that return more than 1000 rows: the result is put into the " +
 			"outer query as a list of constants. NOT EXISTS runs as an anti-join when the query aggregates over " +
@@ -474,17 +476,21 @@ ORDER BY n1.n_name, n2.n_name, l_year;`,
 		Blockers: []string{
 			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
 				"query only when it selects columns and SUBSTRINGs",
-			"SUM(...) / SUM(...) in the SELECT list",
 		},
-		Missing:   []string{"derived-table", "select-arith"},
-		Dialect:   []string{"alias-as"},
-		Indexes:   []string{"idx_nation_regionkey"},
-		Deviation: "one row with four sums (BRAZIL and total, per year); the client divides to get mkt_share",
+		Missing: []string{"derived-table"},
+		Dialect: []string{"alias-as"},
+		Indexes: []string{"idx_nation_regionkey"},
 		Note: "The eight tables form a star around lineitem, and the aggregation reads both sides of it (the order " +
 			"date and the supplier's nation). The chain goes from the region down to lineitem and on through part " +
 			"to partsupp, keyed from part and lineitem, so that supplier and its nation follow below part and not " +
-			"beside it; every lineitem has a partsupp row, so that join removes nothing. MTR tests a key taken from " +
-			"two tables for a CTE only, and no CASE condition on a DATE column of a table above the last one.",
+			"beside it; every lineitem has a partsupp row, so that join removes nothing. The year of o_orderdate is " +
+			"a GROUP BY key and mkt_share the quotient of two sums, computed in the REST server from the two " +
+			"aggregates of each year (RONDB-1124). The sums are over an expression, so the quotient is a double " +
+			"and prints with all its digits where MySQL prints eight decimals. Before, the rewrite was one row " +
+			"with four CASE sums, BRAZIL and total for each year, for the client to divide; the present form " +
+			"took a time within 5% of it and was not faster (2026-12-08). MTR has the shapes as " +
+			"ronsql_extract_key ek-18 and ronsql_select_arith sa-16; it tests a key taken from two tables for a " +
+			"CTE only.",
 		Official: `SELECT all_nations.o_year,
        SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END)
          / SUM(all_nations.volume) AS mkt_share
@@ -507,14 +513,10 @@ FROM (
 ) AS all_nations
 GROUP BY all_nations.o_year
 ORDER BY all_nations.o_year;`,
-		Rewritten: `SELECT SUM(CASE WHEN n2.n_name = 'BRAZIL' AND o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS brazil_1995,
-       SUM(CASE WHEN o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS total_1995,
-       SUM(CASE WHEN n2.n_name = 'BRAZIL' AND o.o_orderdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS brazil_1996,
-       SUM(CASE WHEN o.o_orderdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS total_1996
+		Rewritten: `SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(CASE WHEN n2.n_name = 'BRAZIL'
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+         / SUM(l.l_extendedprice * (1 - l.l_discount)) AS mkt_share
 FROM region AS r
 JOIN nation AS n1 ON n1.n_regionkey = r.r_regionkey
 JOIN customer AS c ON c.c_nationkey = n1.n_nationkey
@@ -527,7 +529,9 @@ JOIN nation AS n2 ON n2.n_nationkey = s.s_nationkey
 WHERE r.r_name = 'AMERICA'
   AND o.o_orderdate >= '1995-01-01'
   AND o.o_orderdate <= '1996-12-31'
-  AND p.p_type = 'ECONOMY ANODIZED STEEL';`,
+  AND p.p_type = 'ECONOMY ANODIZED STEEL'
+GROUP BY o_year
+ORDER BY o_year;`,
 	},
 	{
 		Num:   9,
@@ -759,13 +763,12 @@ ORDER BY custdist DESC, c_orders.c_count DESC;`,
 		Num:   14,
 		Title: "Promotion effect",
 		Blockers: []string{
-			"100.00 * SUM(...) / SUM(...) in the SELECT list",
 			"LIKE in the CASE condition",
 		},
-		Missing: []string{"select-arith", "case-shape"},
+		Missing: []string{"case-shape"},
 		Note: "The two sums are two CTEs without GROUP BY (RONDB-1124: an aggregate over an expression as a CTE " +
-			"output), and the main query divides them inside an aggregate, since a SELECT list takes no arithmetic " +
-			"over aggregates: MAX over the one row of promo and total. The LIKE is a filter on part in the first " +
+			"output), and the main query divides them inside an aggregate, as a SELECT list took no arithmetic " +
+			"over aggregates when it was written: MAX over the one row of promo and total. The LIKE is a filter on part in the first " +
 			"CTE (a CASE condition takes none). The lineitems of the month are read twice, the second time " +
 			"without part. The result is the official one, promo_revenue, in doubles, with 100 for 100.00. The " +
 			"rewrite before had the two sums as columns, the first a CASE over the 25 types that start with " +
@@ -869,7 +872,7 @@ ORDER BY supplier_cnt DESC, pgrp.b, pgrp.t, pgrp.sz;`,
 		Num:   17,
 		Title: "Small-quantity-order revenue",
 		Blockers: []string{
-			"SUM(...) / 7.0 and 0.2 * AVG(...) in SELECT lists",
+			"0.2 * AVG(...) in the subquery's SELECT list",
 			"the correlated subquery: its key is on part and the compared column on lineitem, and it would " +
 				"return one row per part, far over the 1000-row limit",
 		},
@@ -949,14 +952,17 @@ LIMIT 100;`,
 		Blockers: []string{
 			"the WHERE is an OR of three AND groups, each reading part and lineitem",
 		},
-		Missing:   []string{"or-across-tables"},
-		Dialect:   []string{"const-arith"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "three sums, one per brand group; the client adds them",
+		Missing: []string{"or-across-tables"},
+		Dialect: []string{"const-arith"},
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
 		Note: "The three groups have different brands, so the part side is one filter on part (an OR of ANDs on " +
 			"one table is fine), the shared lineitem conditions are filters on lineitem, and each brand's quantity " +
 			"range is a CASE condition. 'AIR REG' is the official text and matches nothing (the mode is REG AIR). " +
-			"No MTR test has a CASE condition whose atoms are on two tables.",
+			"revenue is the sum of the three CASE sums, added in the REST server (RONDB-1124: arithmetic over " +
+			"aggregates in the SELECT list); it is a double and prints with all its digits where MySQL prints " +
+			"four decimals. Before, the three sums were three columns for the client to add; the present form " +
+			"took a time within 5% of it, slightly less (2026-12-08). ronsql_select_arith sa-17 has three CASE " +
+			"sums added; no MTR test has a CASE condition whose atoms are on two tables.",
 		Official: `SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
 FROM lineitem, part
 WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
@@ -978,11 +984,11 @@ WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
        AND l_shipmode IN ('AIR', 'AIR REG')
        AND l_shipinstruct = 'DELIVER IN PERSON');`,
 		Rewritten: `SELECT SUM(CASE WHEN p.p_brand = 'Brand#12' AND l.l_quantity >= 1 AND l.l_quantity <= 11
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1,
-       SUM(CASE WHEN p.p_brand = 'Brand#23' AND l.l_quantity >= 10 AND l.l_quantity <= 20
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_2,
-       SUM(CASE WHEN p.p_brand = 'Brand#34' AND l.l_quantity >= 20 AND l.l_quantity <= 30
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_3
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+     + SUM(CASE WHEN p.p_brand = 'Brand#23' AND l.l_quantity >= 10 AND l.l_quantity <= 20
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+     + SUM(CASE WHEN p.p_brand = 'Brand#34' AND l.l_quantity >= 20 AND l.l_quantity <= 30
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue
 FROM part AS p
 JOIN lineitem AS l ON l.l_partkey = p.p_partkey
 WHERE ((p.p_brand = 'Brand#12'

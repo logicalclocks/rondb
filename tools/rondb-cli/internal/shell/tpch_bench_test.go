@@ -171,7 +171,10 @@ func tpchLintRonSQL(sql string, implemented, mysql map[string]bool) []string {
 			}
 		}
 	}
-	// A SELECT list takes integer constants only (arith_expr has T_INT).
+	// An aggregate's argument takes integer constants only (arith_expr has
+	// T_INT).  Outside an aggregate a SELECT list takes a constant with a
+	// fraction since RONDB-1124 (100.00 * SUM(a) / SUM(b)), which this text
+	// check does not tell apart: no form of the registry has one.
 	for _, list := range tpchSelectList.FindAllStringSubmatch(bare, -1) {
 		if tpchDecimal.MatchString(list[1]) {
 			problems = append(problems, "non-integer constant in a SELECT list")

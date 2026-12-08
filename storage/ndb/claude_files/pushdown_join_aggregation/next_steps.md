@@ -370,6 +370,13 @@ ORDER BY supp_nation, cust_nation, l_year;
 
 ### Phase 20: Post-Aggregation Expressions & Large Join Trees (Priority: Medium)
 
+**Status 2026-12-08 (RONDB-1124):** RonSQL computes arithmetic over
+aggregates in the SELECT list of its main query (`SUM(a) / SUM(b)`,
+`100.00 * SUM(a) / COUNT(*)`), in the REST server from the aggregates of
+each group; Q8's rewrite has `mkt_share` that way. The MySQL server's
+push path is not changed by it. See `ronsql_cli_benchmarks.md`, "Q8 and
+Q19".
+
 TPC-H Q8 (National Market Share) uses division of two aggregate results.
 8-table join with derived table. CASE in aggregates is already supported
 (see completed work above).
