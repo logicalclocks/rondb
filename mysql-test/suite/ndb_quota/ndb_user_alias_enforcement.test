@@ -5,9 +5,10 @@
 # so each point gets its own alias and target here and each throttle proves
 # its own path: key reads (TCKEYREQ), unique index reads (TCINDXREQ) and
 # scans (SCAN_TABREQ). Further: two aliases share their target's budget, an
-# alias whose target does not exist runs unmetered, and the object id of a
-# dropped target, reused by another USER, is never charged through the
-# alias (the drop refusal makes the alias wait for its target by name).
+# alias cannot be set for a target that does not exist and the account
+# then runs unmetered, and the object id of a dropped target, reused by
+# another USER, is never charged through a name that aliased it (the drop
+# refusal keeps the target while the alias exists).
 #
 # Throttling is counted only as the rate-limit error (1297, see
 # include/user_throttle_count.inc). A target of rate 1 drains at one unit
@@ -52,7 +53,6 @@ GRANT ALL PRIVILEGES ON marketing.* TO 'rl_b'@'%';
 --exec $NDB_MGM -e "USER ALIAS SET sam --target=sc_rl"
 --exec $NDB_MGM -e "USER ALIAS SET mary --target=shared_rl"
 --exec $NDB_MGM -e "USER ALIAS SET mike --target=shared_rl"
---exec $NDB_MGM -e "USER ALIAS SET bob --target=nobody_rl"
 --enable_result_log
 
 connect (alice, 127.0.0.1, alice,  pw, marketing, $MASTER_MYPORT);
@@ -143,25 +143,28 @@ if ($throttled)
 let $throttle_count = 300;
 
 --echo #
---echo # 3. An alias whose target does not exist runs unmetered.
+--echo # 3. An alias cannot be set for a target that does not exist; the
+--echo #    account then has no alias and runs unmetered.
 --echo #
+--error 255,65280
+--exec $NDB_MGM -e "USER ALIAS SET bob --target=nobody_rl"
 connection bob;
 --source suite/ndb_quota/include/user_throttle_count.inc
 if (!$throttled)
 {
-  --echo bob: not throttled, nobody_rl does not exist
+  --echo bob: not throttled, bob is no alias
 }
 if ($throttled)
 {
-  --echo bob: THROTTLED - an absent target charged something
+  --echo bob: THROTTLED - a refused alias charged something
 }
 
 --echo #
 --echo # 4. A dropped target's object id is never charged through the alias.
 --echo #    The target cannot be dropped while the alias resolves to it; once
---echo #    both are dropped, rl_b takes rl_a's id, the alias set again to
---echo #    rl_a waits for rl_a by name and charges nothing, rl_b included,
---echo #    and recreating rl_a binds the alias again.
+--echo #    both are dropped, rl_b takes rl_a's id, setting the alias to rl_a
+--echo #    again is refused and carl charges nothing, rl_b included. Once
+--echo #    rl_a is recreated the alias can be set again.
 --echo #
 --disable_result_log
 --exec $NDB_MGM -e "USER SET rl_a --rate-per-sec=1"
@@ -173,8 +176,9 @@ if ($throttled)
 --exec $NDB_MGM -e "USER DROP rl_a"
 --exec $NDB_MGM -e "USER SET rl_b --rate-per-sec=1"
 --exec $NDB_MGM -e "USER GET rl_b" > $MYSQLTEST_VARDIR/tmp/rl_b_get.txt
---exec $NDB_MGM -e "USER ALIAS SET carl --target=rl_a"
 --enable_result_log
+--error 255,65280
+--exec $NDB_MGM -e "USER ALIAS SET carl --target=rl_a"
 --perl
 use strict;
 my $dir = "$ENV{MYSQLTEST_VARDIR}/tmp";
@@ -215,6 +219,7 @@ let $throttle_count = 300;
 
 --disable_result_log
 --exec $NDB_MGM -e "USER SET rl_a --rate-per-sec=1"
+--exec $NDB_MGM -e "USER ALIAS SET carl --target=rl_a"
 --enable_result_log
 connection carl;
 --source suite/ndb_quota/include/user_throttle_count.inc
@@ -224,7 +229,7 @@ if ($throttled)
 }
 if (!$throttled)
 {
-  --echo carl: NOT THROTTLED - the alias did not bind to rl_a
+  --echo carl: NOT THROTTLED - the alias does not charge rl_a
 }
 --error 255,65280
 --exec $NDB_MGM -e "USER DROP rl_a" > /dev/null
@@ -248,7 +253,6 @@ disconnect rl_b;
 --exec $NDB_MGM -e "USER ALIAS DROP sam"
 --exec $NDB_MGM -e "USER ALIAS DROP mary"
 --exec $NDB_MGM -e "USER ALIAS DROP mike"
---exec $NDB_MGM -e "USER ALIAS DROP bob"
 --exec $NDB_MGM -e "USER ALIAS DROP carl"
 --exec $NDB_MGM -e "USER DROP kp_rl"
 --exec $NDB_MGM -e "USER DROP ix_rl"

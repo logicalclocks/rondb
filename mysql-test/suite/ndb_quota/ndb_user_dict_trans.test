@@ -13,10 +13,11 @@
 # dropped until they are; a repeated alias SET (the ALTER fallback)
 # confirms the target and refuses another; USER and alias operations do
 # not cross kinds.
-# UserAliasTargetValidation: the target may be absent, but not the alias
-# itself, another alias, or a '$' name.
-# UserAliasDanglingTarget: an alias set before its USER binds when the USER
-# is created, in a later transaction or later in the same one.
+# UserAliasTargetValidation: the target may not be the alias itself,
+# another alias, or a '$' name.
+# UserAliasTargetMissing: an alias is refused while its USER does not
+# exist, also before the USER in the same transaction; a USER created
+# earlier in the transaction is a valid target.
 # UserAliasPendingOps: an alias create and its target's drop in one schema
 # transaction are refused in either order, and the abort leaves no alias
 # and no count behind.
@@ -40,7 +41,7 @@ let NDBAPITEST_ARGS=-n UserAliasDropProtection T1;
 let NDBAPITEST_ARGS=-n UserAliasTargetValidation T1;
 --source suite/ndb/include/run_ndbapitest.inc
 
-let NDBAPITEST_ARGS=-n UserAliasDanglingTarget T1;
+let NDBAPITEST_ARGS=-n UserAliasTargetMissing T1;
 --source suite/ndb/include/run_ndbapitest.inc
 
 let NDBAPITEST_ARGS=-n UserAliasPendingOps T1;

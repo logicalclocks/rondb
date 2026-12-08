@@ -75,6 +75,7 @@ mgm('set user alias', 'aliasname', 'rl_mary', 'target', 'rl_group');
 mgm('set user alias', 'aliasname', 'rl_mary', 'target', 'rl_other');
 mgm('set user alias', 'aliasname', 'rl_group', 'target', 'rl_late');
 mgm('set user alias', 'aliasname', 'rl_bob', 'target', 'rl_late');
+mgm('set user alias', 'aliasname', 'rl_bob', 'target', 'rl_group');
 mgm('get user alias', 'aliasname', 'rl_mary');
 mgm('get user alias', 'aliasname', 'rl_bob');
 mgm('get user alias', 'aliasname', 'rl_nobody');

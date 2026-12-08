@@ -52,6 +52,13 @@
 >>> aliasname: rl_bob
 >>> target: rl_late
 <<< set user alias reply
+<<< result: User Alias failed, the target user does not exist, create it first: Permanent error: Application error
+<<< error_code: 1278
+<<< 
+>>> set user alias
+>>> aliasname: rl_bob
+>>> target: rl_group
+<<< set user alias reply
 <<< result: Ok
 <<< 
 >>> get user alias
@@ -71,7 +78,7 @@
 <<< 
 <<< User alias rl_bob
 <<< aliasId = <id>
-<<< target = rl_late
+<<< target = rl_group
 >>> get user alias
 >>> aliasname: rl_nobody
 <<< get user alias reply
@@ -104,7 +111,7 @@
 <<< 
 <<< User alias rl_bob
 <<<   aliasId = <id>
-<<<   target = rl_late
+<<<   target = rl_group
 <<< 
 >>> list user alias
 >>> nextAliasId: <id>

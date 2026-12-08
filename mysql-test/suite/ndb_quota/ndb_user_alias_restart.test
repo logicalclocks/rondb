@@ -3,9 +3,9 @@
 # RONDB-1158: USER ALIAS objects survive restarts and USER BACKUP/RESTORE.
 #
 # A restart rebuilds dictionary objects in object-id order. rl_early is set
-# before its target exists, so it holds a lower id than rl_late and comes
-# back first: it waits, unbound, until rl_late is rebuilt, which binds it
-# again. After a system restart and a node restart the test checks that
+# after its target, but takes the id a dropped USER freed, so it holds a
+# lower id than rl_late and comes back first: it waits, unbound, until
+# rl_late is rebuilt, which binds it again. After a system restart and a node restart the test checks that
 # every alias still names its target (LIST), that the target still cannot
 # be dropped (the alias count is rebuilt, never read from the schema file)
 # and that alias traffic is charged to the target again (DBTC learns the
@@ -25,8 +25,10 @@ GRANT ALL PRIVILEGES ON marketing.* TO 'rl_early'@'%';
 GRANT ALL PRIVILEGES ON marketing.* TO 'rl_norm'@'%';
 
 --disable_result_log
---exec $NDB_MGM -e "USER ALIAS SET rl_early --target=rl_late"
+--exec $NDB_MGM -e "USER SET rl_pad --rate-per-sec=1"
 --exec $NDB_MGM -e "USER SET rl_late --rate-per-sec=1"
+--exec $NDB_MGM -e "USER DROP rl_pad"
+--exec $NDB_MGM -e "USER ALIAS SET rl_early --target=rl_late"
 --exec $NDB_MGM -e "USER SET rl_t2 --rate-per-sec=1"
 --exec $NDB_MGM -e "USER ALIAS SET rl_norm --target=rl_t2"
 --exec $NDB_MGM -e "USER ALIAS GET rl_early" > $MYSQLTEST_VARDIR/tmp/rl_early.txt

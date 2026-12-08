@@ -112,7 +112,8 @@ struct CreateTableRef {
     UserHasAliases = 1248,
     AliasTargetDropPending = 1249,
     RateChangedInSchemaTrans = 1276,
-    NoMoreUserObjectIds = 1277
+    NoMoreUserObjectIds = 1277,
+    AliasTargetMissing = 1278
   };
 
   Uint32 senderRef;

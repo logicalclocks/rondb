@@ -730,10 +730,11 @@ class Dbdict : public SimulatedBlock {
     bool m_is_user;
     /**
      * A USER ALIAS is a user object (m_is_user) with no budget. Its target
-     * is kept by name (no '$') and resolved to the target USER's object id
-     * when a USER of that name exists, otherwise RNIL; an alias committed
-     * with no target sits on c_first_dangling_alias until a USER with the
-     * name commits. A resolved target counts the alias in its DictObject
+     * is kept by name (no '$') and resolved to the target USER's object id.
+     * An alias is created only for an existing USER, but a restart can
+     * rebuild one before its target, or drop and recreate its target; such
+     * an alias has RNIL and sits on c_first_dangling_alias until a USER with
+     * the name commits. A resolved target counts the alias in its DictObject
      * m_ref_count, which refuses dropping the USER while aliases use it.
      */
     bool m_is_alias;
