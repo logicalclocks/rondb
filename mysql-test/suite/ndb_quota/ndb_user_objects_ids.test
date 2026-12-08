@@ -1,0 +1,167 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: the schema object ids of USER and USER ALIAS objects across
+# restarts that change MaxNoOfUserObjects or MaxNoOfTables, on a private
+# one-node cluster per case (include/private_cluster.pl). A USER or alias
+# takes an id from the MaxNoOfUserObjects ids above the tables' and
+# indexes' ids first, then a free id of the tables.
+#
+# Lowering MaxNoOfUserObjects under a live USER or alias: the node refuses
+# to start and names the parameter, and a restart with the old value brings
+# every object back unchanged. Ids freed by drops do not hold it back.
+#
+# Raising MaxNoOfTables over the ids of live objects: they keep their ids,
+# now among the tables' ids, new objects take ids from the moved range, and
+# new tables skip the ids the objects hold. Lowering MaxNoOfTables back
+# under the tables created meanwhile is refused.
+
+--echo # A private one-node cluster per case.
+--perl
+use strict;
+require "$ENV{MYSQL_TEST_DIR}/suite/ndb_quota/include/private_cluster.pl";
+our ($bindir);
+my $base = "$ENV{MYSQLTEST_VARDIR}/tmp/uo_ids";
+
+# Restarts the node under a new configuration and says how it went.
+sub restart_with {
+  my ($dir, $port, $cs, $extra, $what) = @_;
+  my $mgmd_pid = start_mgmd($dir, $port, $extra);
+  my ($state, $node_pid) = start_node($dir, $cs);
+  print "$what: ", $state eq 'started' ? "started" : refusal($dir), "\n";
+  return ($mgmd_pid, $state eq 'started' ? $node_pid : undef);
+}
+
+sub stop_all {
+  my ($cs, $mgmd_pid, $node_pid) = @_;
+  stop_node($cs, $node_pid) if defined($node_pid);
+  stop_mgmd($mgmd_pid);
+}
+
+# The ids of the user tables in TEST_DB, ascending.
+sub table_ids {
+  my ($cs) = @_;
+  my @ids;
+  for (`$bindir/ndb_show_tables --ndb-connectstring=$cs -p 2>&1`) {
+    push(@ids, $1) if /^(\d+)\s+'?UserTable'?\s.*TEST_DB/;
+  }
+  return sort { $a <=> $b } @ids;
+}
+
+{
+  print "# Lowering MaxNoOfUserObjects under live objects.\n";
+  my $dir = fresh_dir($base, "lower");
+  my $port = free_port();
+  my $cs = "127.0.0.1:$port";
+  my $mgmd_pid = start_mgmd($dir, $port, "MaxNoOfUserObjects=4\n");
+  my ($state, $node_pid) = start_node($dir, $cs, "--initial");
+  die "The node did not start: $state" unless $state eq 'started';
+  mgm_cmd($cs, "USER SET lo_$_ --rate-per-sec=1") for ('a', 'b', 'c');
+  mgm_cmd($cs, "USER ALIAS SET lo_x --target=lo_a");
+  my @x = alias_of($cs, 'lo_x');
+  print "MaxNoOfUserObjects=4: lo_a ", user_id($cs, 'lo_a'),
+        ", lo_b ", user_id($cs, 'lo_b'), ", lo_c ", user_id($cs, 'lo_c'),
+        ", alias lo_x $x[0] -> $x[1]\n";
+  checkpoint($dir, $cs);
+  stop_all($cs, $mgmd_pid, $node_pid);
+
+  for my $max (3, 2) {
+    ($mgmd_pid, $node_pid) =
+      restart_with($dir, $port, $cs, "MaxNoOfUserObjects=$max\n",
+                   "Restarted with MaxNoOfUserObjects=$max");
+    stop_all($cs, $mgmd_pid, $node_pid);
+  }
+
+  ($mgmd_pid, $node_pid) =
+    restart_with($dir, $port, $cs, "MaxNoOfUserObjects=4\n",
+                 "Restarted with MaxNoOfUserObjects=4 again");
+  die "The node did not come back" unless defined($node_pid);
+  @x = alias_of($cs, 'lo_x');
+  print "Unchanged: lo_a ", user_id($cs, 'lo_a'), ", lo_b ",
+        user_id($cs, 'lo_b'), ", lo_c ", user_id($cs, 'lo_c'),
+        ", alias lo_x $x[0] -> $x[1]\n";
+
+  print "Dropping lo_x and lo_c frees the two highest ids.\n";
+  mgm_cmd($cs, "USER ALIAS DROP lo_x");
+  mgm_cmd($cs, "USER DROP lo_c");
+  # The schema file keeps the last schema transaction pending until the
+  # next one, or a restart, settles it, and a restart checks the ids
+  # before it settles it. A further change settles the drop first.
+  mgm_cmd($cs, "USER ALTER lo_a --rate-per-sec=2");
+  checkpoint($dir, $cs);
+  stop_all($cs, $mgmd_pid, $node_pid);
+  ($mgmd_pid, $node_pid) =
+    restart_with($dir, $port, $cs, "MaxNoOfUserObjects=2\n",
+                 "Restarted with MaxNoOfUserObjects=2");
+  die "The node did not come back" unless defined($node_pid);
+  print "lo_a ", user_id($cs, 'lo_a'), ", lo_b ", user_id($cs, 'lo_b'),
+        ", lo_c ", user_id($cs, 'lo_c'), "\n";
+  mgm_cmd($cs, "USER SET lo_d --rate-per-sec=1");
+  my $d = user_id($cs, 'lo_d');
+  print "With both added ids taken, lo_d takes a table id: ",
+        ($d ne 'none' && $d < 320 ? "yes" : "no, $d"), "\n";
+  stop_all($cs, $mgmd_pid, $node_pid);
+}
+
+{
+  print "# Raising MaxNoOfTables over live objects.\n";
+  my $dir = fresh_dir($base, "tables");
+  my $port = free_port();
+  my $cs = "127.0.0.1:$port";
+  # 0 ordered or unique hash indexes means the defaults, so both are 1:
+  # 8 + 1 + 1 = 10 table and index ids. 120 added ids keep the schema file
+  # at two pages of 127 ids: a node restart aborts on a one-page schema
+  # file, a separate defect.
+  my $small = "MaxNoOfOrderedIndexes=1\nMaxNoOfUniqueHashIndexes=1\n"
+              . "MaxNoOfUserObjects=120\n";
+  my $mgmd_pid = start_mgmd($dir, $port, "MaxNoOfTables=8\n$small");
+  my ($state, $node_pid) = start_node($dir, $cs, "--initial");
+  die "The node did not start: $state" unless $state eq 'started';
+  mgm_cmd($cs, "USER SET tb_a --rate-per-sec=1");
+  mgm_cmd($cs, "USER ALIAS SET tb_x --target=tb_a");
+  my $id_a = user_id($cs, 'tb_a');
+  my @x = alias_of($cs, 'tb_x');
+  print "10 table ids: tb_a $id_a, alias tb_x $x[0] -> $x[1]\n";
+  checkpoint($dir, $cs);
+  stop_all($cs, $mgmd_pid, $node_pid);
+
+  ($mgmd_pid, $node_pid) =
+    restart_with($dir, $port, $cs, "MaxNoOfTables=16\n$small",
+                 "Restarted with 18 table ids");
+  die "The node did not come back" unless defined($node_pid);
+  @x = alias_of($cs, 'tb_x');
+  print "Kept: tb_a ", user_id($cs, 'tb_a'), ", alias tb_x $x[0] -> $x[1]\n";
+  mgm_cmd($cs, "USER SET tb_b --rate-per-sec=1");
+  print "A new USER takes the first added id: tb_b ", user_id($cs, 'tb_b'),
+        "\n";
+
+  # Tables, one per call, until a create fails; the ids of the in-memory
+  # NDBT tables run past the two objects' ids.
+  for my $t (qw(T1 T2 T3 T4 T6 T13 I1 I2 I3)) {
+    last if system("$bindir/create_tab -c $cs $t > /dev/null 2>&1") != 0;
+  }
+  my @ids = table_ids($cs);
+  print "Table ids in TEST_DB: @ids\n";
+  print "No table took the id of tb_a or tb_x: ",
+        (grep({ $_ == $id_a || $_ == $x[0] } @ids) ? "no" : "yes"), "\n";
+  print "Tables took ids above them: ",
+        (grep({ $_ > $x[0] } @ids) ? "yes" : "no"), "\n";
+  checkpoint($dir, $cs);
+  stop_all($cs, $mgmd_pid, $node_pid);
+
+  ($mgmd_pid, $node_pid) =
+    restart_with($dir, $port, $cs, "MaxNoOfTables=16\n$small",
+                 "Restarted with tables and objects sharing the ids");
+  die "The node did not come back" unless defined($node_pid);
+  @x = alias_of($cs, 'tb_x');
+  my @after = table_ids($cs);
+  print "Kept: tb_a ", user_id($cs, 'tb_a'), ", alias tb_x $x[0] -> $x[1]",
+        ", tb_b ", user_id($cs, 'tb_b'), ", table ids @after\n";
+  stop_all($cs, $mgmd_pid, $node_pid);
+
+  ($mgmd_pid, $node_pid) =
+    restart_with($dir, $port, $cs, "MaxNoOfTables=8\n$small",
+                 "Restarted with 8 table ids again");
+  stop_all($cs, $mgmd_pid, $node_pid);
+}
+remove_tree($base);
+EOF
