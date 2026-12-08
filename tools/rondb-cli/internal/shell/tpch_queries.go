@@ -50,7 +50,10 @@ package shell
 // BETWEEN, SUBSTRING, derived tables, NOT EXISTS as an anti-join, ON
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
 // its ON equality turned around, and Q9's rewrite has the official FROM
-// clause.  .bench_tpch check and
+// clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
+// scalar subquery that reads a CTE) gave Q11 its rewritten form and Q15
+// its original one; both were run before they were entered.
+// .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
 // which shapes no MTR test covered.
@@ -97,10 +100,6 @@ var tpchFeatures = []tpchFeature{
 		Text: "LIKE, NOT and nested AND / OR in a CASE condition"},
 	{Key: "count-distinct",
 		Text: "COUNT(DISTINCT col)"},
-	{Key: "cte-expr-agg",
-		Text: "An aggregate over an expression as a CTE output: SUM(a * (1 - b)) in a CTE body"},
-	{Key: "subquery-reads-cte",
-		Text: "A subquery that reads a CTE, or a comparison between the outputs of two CTEs"},
 	{Key: "fanout-agg",
 		Text: "Aggregation that reads columns of sibling join branches (the tables it reads must lie on one chain)"},
 
@@ -637,10 +636,14 @@ LIMIT 20;`,
 		Title:   "Important stock identification",
 		Dialect: []string{"comma-join", "keyword-alias", "subquery-factor"},
 		Indexes: []string{"idx_partsupp_suppkey"},
-		Note: "The scalar subquery runs first, as its own statement; HAVING takes arithmetic on its result, a SELECT " +
-			"list does not, so the 0.0001 moves out of the subquery. The original form scans partsupp twice " +
-			"(800k rows each at scale factor 1); the rewritten one starts at the nation. No MTR test has a join " +
-			"inside a scalar subquery.",
+		Note: "In the original form the scalar subquery runs first, as its own statement; HAVING takes arithmetic " +
+			"on its result, a SELECT list does not, so the 0.0001 moves out of the subquery. That form scans " +
+			"partsupp twice (800k rows each at scale factor 1), and no MTR test has a join inside a scalar " +
+			"subquery. The rewritten form starts at the nation and runs the join once, in a CTE: the subquery " +
+			"reads the CTE, and the data nodes compare each part with its result, so only the parts that pass " +
+			"leave them (RONDB-1124; ronsql_cte_dd_subquery_cte has the shape). The columns are named pk and v. " +
+			"The comparison is made in doubles, MySQL's in DECIMAL: a part exactly at the limit can fall on the " +
+			"other side.",
 		Official: `SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS value
 FROM partsupp AS ps, supplier AS s, nation AS n
 WHERE ps.ps_suppkey = s.s_suppkey AND s.s_nationkey = n.n_nationkey
@@ -665,19 +668,17 @@ HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
   JOIN nation AS n2 ON n2.n_nationkey = s2.s_nationkey
   WHERE n2.n_name = 'GERMANY') * 0.0001
 ` + "ORDER BY `value` DESC;",
-		Rewritten: "SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS `value`" + `
-FROM nation AS n
-JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
-JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
-WHERE n.n_name = 'GERMANY'
-GROUP BY ps.ps_partkey
-HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
-  SELECT SUM(ps2.ps_supplycost * ps2.ps_availqty)
-  FROM nation AS n2
-  JOIN supplier AS s2 ON s2.s_nationkey = n2.n_nationkey
-  JOIN partsupp AS ps2 ON ps2.ps_suppkey = s2.s_suppkey
-  WHERE n2.n_name = 'GERMANY') * 0.0001
-` + "ORDER BY `value` DESC;",
+		Rewritten: `WITH stock AS (
+  SELECT ps.ps_partkey AS pk, SUM(ps.ps_supplycost * ps.ps_availqty) AS v
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
+  WHERE n.n_name = 'GERMANY'
+  GROUP BY ps.ps_partkey)
+SELECT stock.pk, stock.v
+FROM stock
+WHERE stock.v > (SELECT SUM(v) FROM stock) * 0.0001
+ORDER BY stock.v DESC;`,
 	},
 	{
 		Num:     12,
@@ -792,16 +793,17 @@ WHERE l.l_shipdate >= '1995-09-01'
   AND l.l_shipdate < '1995-10-01';`,
 	},
 	{
-		Num:   15,
-		Title: "Top supplier",
-		Blockers: []string{
-			"SUM(l_extendedprice * (1 - l_discount)) as a CTE output",
-			"the scalar subquery reads the CTE (and with a second CTE in its place, two CTE outputs would be compared)",
-		},
-		Missing:   []string{"cte-expr-agg", "subquery-reads-cte"},
-		Dialect:   []string{"view"},
-		Deviation: "one supplier also when several share the maximum (the official query returns all of them)",
-		Note:      "No CTE: the maximum is the first row of the revenue per supplier in descending order.",
+		Num:     15,
+		Title:   "Top supplier",
+		Dialect: []string{"comma-join", "view"},
+		Note: "The original form has revenue0 first in FROM: a scalar subquery that reads a CTE is compared with " +
+			"an output of the first table only (RONDB-1124). revenue0 is scanned, the data nodes compare each " +
+			"supplier's revenue with the maximum, and supplier is read by primary key for what passes (two rows " +
+			"leave the data nodes; ronsql_cte_dd_subquery_cte sq-11 to sq-13 have the shape). The revenues are " +
+			"doubles where MySQL has DECIMAL: two suppliers that tie exactly there need not tie here. Until " +
+			"the original form ran there was a " +
+			"rewrite without a CTE (lineitem joined to supplier, ORDER BY total_revenue DESC LIMIT 1): it read " +
+			"supplier once per lineitem row, took 3.8 times as long and returned one supplier also on a tie.",
 		Official: `WITH revenue0 AS (
   SELECT l.l_suppkey AS supplier_no,
          SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
@@ -814,14 +816,18 @@ FROM supplier AS s, revenue0 AS r
 WHERE s.s_suppkey = r.supplier_no
   AND r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
 ORDER BY s.s_suppkey;`,
-		Rewritten: `SELECT s.s_suppkey, s.s_name, s.s_address, s.s_phone,
-       SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
-FROM lineitem AS l
-JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
-WHERE l.l_shipdate >= '1996-01-01' AND l.l_shipdate < '1996-04-01'
-GROUP BY s.s_suppkey, s.s_name, s.s_address, s.s_phone
-ORDER BY total_revenue DESC, s.s_suppkey
-LIMIT 1;`,
+		Original: `WITH revenue0 AS (
+  SELECT l.l_suppkey AS supplier_no,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1996-01-01'
+    AND l.l_shipdate < DATE '1996-01-01' + INTERVAL '3' MONTH
+  GROUP BY l.l_suppkey)
+SELECT s.s_suppkey, s.s_name, s.s_address, s.s_phone, r.total_revenue
+FROM revenue0 AS r
+JOIN supplier AS s ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
+ORDER BY s.s_suppkey;`,
 	},
 	{
 		Num:      16,

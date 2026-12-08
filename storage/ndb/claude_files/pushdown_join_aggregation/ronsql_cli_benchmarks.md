@@ -526,11 +526,11 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
 | Q9 product type profit | no (EXTRACT as a GROUP BY key) | yes, the official FROM clause, the lookups chained | pivot: a profit column per year |
 | Q10 returned items | yes (nation first) | | |
-| Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first | same |
+| Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
 | Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, a CTE over orders grouped again, without customer | the group `c_count` 0 is missing, the client adds it |
 | Q14 promotion effect | no | yes | two sums, the client divides |
-| Q15 top supplier | no | yes, `ORDER BY ... LIMIT 1` | one supplier also on a tie |
+| Q15 top supplier | yes, `revenue0` first in FROM ("Q15" below) | | |
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
 | Q17 small-quantity revenue | no | yes, CTE and HAVING | the qualifying lineitems, the client sums and divides by 7 |
 | Q18 large volume customer | no | yes, CTE scan with lookups | same (last column named `sum_qty`) |
@@ -539,18 +539,19 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q21 waiting suppliers | no | yes, two CTEs | same |
 | Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
-9 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
-Q22), four of them as the official text (Q1, Q3, Q5, Q22). The other 13
-have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16, Q18, Q20,
-Q21) and 7 with a result the client has to finish or read differently
-(Q7, Q8, Q9, Q14, Q15, Q17, Q19). Q13 keeps a rewrite beside the
-original form because the rewrite is faster ("Q13" below). Until
-2026-12-02 (RONDB-1167 in the registry) 7 ran in their original form and
-no official text passed RonSQL's parser.
+10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
+Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
+other 12 have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16,
+Q18, Q20, Q21) and 6 with a result the client has to finish or read
+differently (Q7, Q8, Q9, Q14, Q17, Q19). Q13 keeps a rewrite beside the
+original form because the rewrite is faster ("Q13" below). Q15 lost its
+rewrite on 2026-12-08, when its original form ran and was the faster of
+the two ("Q15" below). Until 2026-12-02 (RONDB-1167 in the registry) 7
+ran in their original form and no official text passed RonSQL's parser.
 
 ### What RonSQL lacks
 
-Features that keep the 13 from running in their original form
+Features that keep the 12 from running in their original form
 (`.bench_tpch missing` prints this from the registry):
 
 | Feature | Queries |
@@ -564,12 +565,11 @@ Features that keep the 13 from running in their original form
 | A WHERE disjunction of AND groups that reads two tables | Q7 Q19 |
 | LIKE, NOT and nested AND / OR in a CASE condition | Q14 |
 | `COUNT(DISTINCT col)` | Q16 |
-| An aggregate over an expression as a CTE output | Q15 |
-| A subquery that reads a CTE, or a comparison between outputs of two CTEs | Q15 |
 | Aggregation that reads columns of sibling join branches | Q18 |
 
 Spelling the original forms had to change, or the official text has and
-RonSQL refuses: a join order written as `JOIN ... ON` (Q10, Q11, Q12), a
+RonSQL refuses: a join order written as `JOIN ... ON` (Q10, Q11, Q12,
+Q15), a
 table alias without `AS` (3), arithmetic on constants in WHERE (2),
 `x NOT IN` (Q16), a qualified ON equality with the earlier table first
 (Q13), a keyword as an alias (`value`, Q11), a factor inside a scalar
@@ -577,18 +577,29 @@ subquery's SELECT list (Q11), `CREATE VIEW` (Q15). Comma joins, `DATE`
 literals with `± INTERVAL`, `BETWEEN`, `x NOT LIKE y` and `SELECT *` in
 EXISTS parse since RONDB-1167.
 
-What would make the seven inexact rewrites exact: expressions in the
-SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q14, Q19), HAVING or
-expression aggregates in a CTE body (Q15, Q17).
+What would make the six inexact rewrites exact: expressions in the
+SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q14, Q19), HAVING in a CTE
+body (Q17). Q15 was the seventh: it lacked an expression aggregate as a
+CTE output and a subquery that reads the CTE. Both exist since
+2026-12-07 ("Q11" below), the second for the first table in FROM only.
+The official Q15 has `supplier` first, so its original form has
+`revenue0` first ("Q15" below). Still refused, though no TPC-H query
+needs it: a subquery that reads a CTE in HAVING or in a CTE body, one
+compared with a column of a table that is not first in FROM, and a
+comparison between the outputs of two CTEs.
 
 Rules that shaped the rewrites, each found in the preparer:
 
 - A CTE output is a GROUP BY column, COUNT, or SUM / MIN / MAX / AVG of a
-  plain column. No expression, no HAVING, no subquery in a CTE body.
+  column or, since 2026-12-07, of arithmetic (`+ - * / DIV %`) over
+  numeric columns and integer constants. No CASE, GREATEST or LEAST in
+  it, no HAVING, no subquery in a CTE body.
 - With a CTE as the FROM table, no table below it may be a scan.
 - A stored DECIMAL column cannot be compared with a CTE output, and no
   comparison with a CTE output takes arithmetic; HAVING over an aggregate
-  expression does (Q17, Q20).
+  expression does (Q17, Q20). The exception since 2026-12-07: a scalar
+  subquery over a CTE, alone or with one numeric constant by `+ - * /`,
+  compared with an output of the CTE that is first in FROM (Q11, Q15).
 - A CASE condition is one comparison, a flat AND or a flat OR; its atoms
   may be on different tables.
 - A WHERE comparison of two tables is evaluated at the last table and
@@ -1353,6 +1364,88 @@ MySQL 66.5 ms on the same form, 2.7x faster. The join alone outside a CTE
 (it counts late lines, not orders) took 49.7 ms on RonSQL and 89.0 ms on
 MySQL, one request each through the CLI.
 
+### Q11: the join once, the parts filtered in the data nodes
+
+Q11's rewritten form changed on 2026-12-07 (RONDB-1124). The one before
+was the original form with the nation first. Its scalar subquery ran
+first, as a statement of its own, so the three-table join ran twice, and
+its HAVING was applied in the REST server, so every group travelled there
+(one per part of a German supplier, 5,972 at scale factor 0.2). The
+present form has the join in a CTE and a subquery that reads the CTE:
+
+```sql
+WITH stock AS (
+  SELECT ps.ps_partkey AS pk, SUM(ps.ps_supplycost * ps.ps_availqty) AS v
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
+  WHERE n.n_name = 'GERMANY'
+  GROUP BY ps.ps_partkey)
+SELECT stock.pk, stock.v
+FROM stock
+WHERE stock.v > (SELECT SUM(v) FROM stock) * 0.0001
+ORDER BY stock.v DESC;
+```
+
+RonSQL refused it twice before. Two features, both of 2026-12-07, make it
+run:
+
+- **An aggregate over an expression as a CTE output** (a10204b2d26). No
+  data node change: the data nodes ran such a program already, and only
+  the preparer's typing of the CTE output stopped it. The preparer now
+  predicts the type the data node gives the expression (BIGINT or DOUBLE,
+  signed or not), since a consumer reads the 8 bytes by the declared
+  type. MTR family `ronsql_cte_dd_expr_agg`.
+- **A WHERE comparison with a scalar subquery that reads a CTE**
+  (ae1505dcc79 in the data nodes and the NDB API, 71fa25c010b in RonSQL).
+  The subquery becomes a hidden CTE at the end of the WITH list
+  (`ronsql_subquery_1` in EXPLAIN). The DBLQH of the DBTC node attaches
+  its result to JOIN_AGG_COMPLETE_CONF, DBTC sends it to every DBSPJ
+  worker with the signals that start the dependent CTEs and the main
+  query, and DBSPJ puts it in front of the group's own columns in the
+  filter of the scan of `stock`. Accepted: the first table in FROM is a
+  CTE; the subquery is one side of a top-level AND comparison, alone or
+  with one numeric constant by `+ - * /`; it reads one CTE and has one
+  aggregate and no GROUP BY; one such subquery per statement. Every data
+  node must run 26.10.1 or later. MTR family
+  `ronsql_cte_dd_subquery_cte`, block test `testCteNdbApiFilter` Test 40.
+
+The comparison is made in doubles, MySQL's in DECIMAL, so a part exactly
+at the limit can fall on the other side.
+
+Scale factor 0.2, one thread, 100 requests. The first four rows were
+taken before the features existed, to size the gain, the last one on
+2026-12-07:
+
+| Statement | RonSQL | MySQL |
+|-----------|--------|-------|
+| The form before | 5.61 ms | |
+| Its scalar subquery alone | 0.9 ms | |
+| Its main statement with the limit typed in (5,972 groups to the REST server, 3,415 rows out) | 4.3 ms | |
+| A stand-in for the present form: `SUM(ps_availqty)` in the CTE and `stock.v > 4500` (3,389 rows out) | 3.5 ms | |
+| The present form (3,415 rows on both engines) | 4.50 ms, p95 5.25 ms | 4.53 ms, p95 4.91 ms |
+
+The present form takes 1.1 ms less than the one before, 20 %, and the
+same time as MySQL takes for it. The estimate was 3.8 ms: the stand-in's
+time plus 0.3 ms for the pass over the CTE that sums it. It is 1.0 ms
+above the stand-in. Three things differ from the stand-in: that pass,
+the expression in place of an integer column, and an output that is a
+DOUBLE, sorted and printed at scale 2, in place of a BIGINT. How the
+1.0 ms splits between them was not measured. The benchmark compared row
+counts; `.bench_tpch verify q11` compares the rows.
+
+Phases of the present form, averages of the 100 requests: 1.73 ms to the
+first batch (both CTEs are built in it), 1.54 ms for the other batches
+(16 batches for the 3,415 rows, four per DBSPJ worker), 0.05 ms to send,
+4.36 ms for the execution in all. That leaves 1.0 ms that no phase
+names. It lies after the last batch, where the REST server sorts the
+3,415 buffered rows and prints them
+(`sort_and_print_passthrough_rows`), and before the send, where it
+builds the query definition. Q15's original form, which also has a CTE
+and a subquery that reads it and returns one row, has 0.03 ms outside
+its named phases ("Q15" below): that fits the 1.0 ms here being the work
+on the 3,415 rows.
+
 ### Q13: the CTE over orders, grouped again without customer
 
 Q13's rewritten form changed on 2026-12-03. The one before LEFT JOINed
@@ -1396,6 +1489,89 @@ rewritten form 35.40 ms against MySQL's 57.85 ms (1.63x faster; 42.97 and
 its per-customer probes. On a debug build MySQL's pushed join for the
 original form hit an assertion in the NDB API (a leaf scan's
 correlation ids past 0x7FFF), fixed in DBSPJ by 2efae51fc37.
+
+### Q15: the original form, with revenue0 first in FROM
+
+Q15 has an original form since 2026-12-08 (RONDB-1124). It lacked the
+two features of "Q11" above. The second one compares the subquery with
+an output of the first table in FROM only, and the official text has
+`supplier` first, so the original form turns the comma join around and
+is otherwise the official text:
+
+```sql
+WITH revenue0 AS (
+  SELECT l.l_suppkey AS supplier_no,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1996-01-01'
+    AND l.l_shipdate < DATE '1996-01-01' + INTERVAL '3' MONTH
+  GROUP BY l.l_suppkey)
+SELECT s.s_suppkey, s.s_name, s.s_address, s.s_phone, r.total_revenue
+FROM revenue0 AS r
+JOIN supplier AS s ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
+ORDER BY s.s_suppkey;
+```
+
+RonSQL scans `revenue0`, the data nodes compare each supplier's revenue
+with the maximum, and `supplier` is read by primary key for the rows
+that pass.
+
+Scale factor 0.2, one thread, 100 requests, 2026-12-08. Each statement
+ran on both engines, the official text on MySQL only:
+
+| Statement | RonSQL | MySQL |
+|-----------|--------|-------|
+| The original form | 5.50 ms, p95 7.52 ms | 18.43 ms, p95 18.83 ms |
+| The same, a second run | 5.44 ms, p95 7.84 ms | 18.33 ms, p95 18.70 ms |
+| The official text (`supplier` first) | | 18.31 ms, p95 19.07 ms |
+| The rewrite the registry had before | 20.82 ms, p95 21.98 ms | 62.56 ms, p95 67.35 ms |
+
+Every run returned one row. The original form takes 30 % of the time
+MySQL takes for it, and MySQL takes the same time for the official text.
+MySQL pushes no join for either (DBSPJ starts no fragment scan). For
+RonSQL, DBSPJ starts four fragment scans per request, all range scans,
+so lineitem is read through its index on the ship date, and sends one
+primary key read. Two rows leave the data nodes: the one of `revenue0`
+that passes and its supplier.
+
+Phases of the first run, averages of the 100 requests: 5.20 ms to the
+first batch (p95 7.23 ms), 0.08 ms for the rest of the drain, 0.02 ms to
+send, 5.33 ms for the execution in all. The second run had the same
+split (5.17 ms to the first batch, 5.27 ms in all). The time is the
+building of `revenue0`: the maximum over it and the filtered scan are in
+the same phase and were not timed apart. RonSQL's times spread more than
+MySQL's in both runs (4.2 to 8.3 ms, p95 near 7.7 ms); the runs do not
+say why.
+
+The benchmark compared row counts; `.bench_tpch verify q15` compares
+the row. The comparison is `=` between doubles. The maximum is taken
+over the same doubles that the scan then compares, so the supplier that
+has it passes. Two suppliers that tie exactly in MySQL's DECIMAL need
+not tie in doubles.
+
+The runs were the first of three things no MTR test had: a join below
+the scanned CTE together with the subquery, an alias on the CTE inside
+the subquery (`revenue0 AS r2`), and a constant minus a column in
+parentheses in an aggregate that is a CTE output. Cases for them were
+written and recorded the same day:
+`ronsql_cte_dd_subquery_cte` sq-11 (a table read by primary key below
+the scanned CTE: one row, 135 rows sorted by a column of that table, and
+groups without a row in it), sq-12 (the aliases) and sq-13 (Q15 on the
+suite's schema, with an integer in place of the discount so that the
+revenue prints as MySQL's), and `ronsql_cte_dd_expr_agg` ea-12 (a
+constant minus an INT and a DECIMAL column in parentheses, DECIMAL times
+DECIMAL printed at scale 4) and ea-13 (a FLOAT discount, compared).
+
+**The rewrite before, removed from the registry on 2026-12-08.** It had
+no CTE: lineitem joined to supplier, grouped by the supplier's columns,
+with `ORDER BY total_revenue DESC, s.s_suppkey LIMIT 1`. It stood in
+while the original form did not run, and it returned one supplier also
+on a tie. It reads `supplier` once per lineitem row of the quarter
+(45,643 primary key reads per request), and the REST server fetches
+4,000 rows to find the one. 20.52 ms of its 20.65 ms execution is the
+time to the first batch. The original form is 3.8 times faster and
+exact, so the rewrite had no use left.
 
 ### Partitioning of lineitem and partsupp
 
