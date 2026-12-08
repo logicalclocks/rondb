@@ -475,6 +475,12 @@ private:
     ScanConfig* body_scan_config = NULL;
     MinMaxKind body_minmax_kind = MinMaxKind::NONE;
 
+    // RONDB-1124: set by emit_root_op.  The first table is a CTE that is
+    // scanned, not looked up by its GROUP BY columns.  A comparison
+    // between the outputs of two CTEs takes a column of the first table
+    // only then (upper_cte_filter_column()).
+    bool root_is_scanned_cte = false;
+
     QueryScope(ArenaMalloc* amalloc)
       : join_plan(),
         join_where_ce(),
@@ -1730,11 +1736,22 @@ private:
                       NdbAggregator* singleAgg,
                       NdbAggregator** leafAggs,
                       NdbDictionary::Table** cteVirtualTables);
+  // all_virt_tabs: the virtual tables of the scope's CTE operations, by
+  // operation.  A filter that reads a column of the first table's CTE
+  // needs it (RONDB-1124); the filter of a first table has none above it.
   void emit_cte_lookup_filter(NdbInterpretedCode& code,
                               QueryScope& scope,
                               Uint32 op_idx,
                               NdbDictionary::Table* virtTab,
-                              struct ConditionalExpression* where_ce);
+                              struct ConditionalExpression* where_ce,
+                              NdbDictionary::Table** all_virt_tabs = NULL);
+  // RONDB-1124: a comparison between the outputs of two CTEs.
+  bool ce_reads_cte_column_of_op(const QueryScope& scope,
+                                 const ConditionalExpression* ce,
+                                 Uint32 op_idx) const;
+  const NdbDictionary::Column* upper_cte_filter_column(
+      QueryScope& scope, Uint32 op_idx, Uint32 col_idx,
+      NdbDictionary::Table** all_virt_tabs, Uint32& position);
   // C-6: one CTE_LOOKUP filter atom on a packed temporal CTE output.
   void emit_cte_temporal_filter_atom(
       NdbInterpretedCode& code,

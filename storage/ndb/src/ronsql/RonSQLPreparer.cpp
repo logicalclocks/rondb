@@ -1389,6 +1389,93 @@ RonSQLPreparer::find_cte_scalar(const ConditionalExpression* ce)
   return find_cte_scalar(children.second);
 }
 
+/* RONDB-1124: whether the expression names a result column of the CTE
+ * that is operation op_idx of the scope's join plan. */
+bool
+RonSQLPreparer::ce_reads_cte_column_of_op(const QueryScope& scope,
+                                          const ConditionalExpression* ce,
+                                          Uint32 op_idx) const
+{
+  if (ce == NULL || scope.resolved_columns == NULL) return false;
+  if (ce->op == T_IDENTIFIER)
+  {
+    const QueryScope::ResolvedColumnRef& ref =
+        scope.resolved_columns[ce->col_idx];
+    return ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+           ref.join_op_idx == op_idx;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  return ce_reads_cte_column_of_op(scope, children.first, op_idx) ||
+         ce_reads_cte_column_of_op(scope, children.second, op_idx);
+}
+
+/*
+ * RONDB-1124: a comparison between the outputs of two CTEs.
+ *
+ *   FROM li JOIN part_avg ON part_avg.pk = li.pk
+ *   WHERE li.q5 < part_avg.aq
+ *
+ * The comparison is written into the filter of the CTE that is looked
+ * up (classify_where_by_table sends it there, as it sends a comparison
+ * with a stored column of a table above the lookup).  The column of the
+ * first table's CTE travels as a linked projection of the lookup
+ * (register_cte_filter_linked_projs): DBSPJ expands it from the row of
+ * the scan, and DBLQH puts the projections in front of the looked-up
+ * CTE's own columns in the filter's buffer.  So the column's position is
+ * its projection index, and its type is that of the first CTE's virtual
+ * column.  The data nodes and the NDB API needed no change
+ * (testCteNdbApiFilter Test 41).
+ *
+ * This returns the virtual column of a column of the first table's CTE
+ * that the filter of operation op_idx names, and its position.  It
+ * refuses every other shape: the block test covers a scanned CTE as the
+ * parent only, so a first CTE that is looked up by its GROUP BY columns
+ * or has no GROUP BY, a CTE that is itself joined below another table,
+ * and a CTE body are not accepted.
+ */
+const NdbDictionary::Column*
+RonSQLPreparer::upper_cte_filter_column(QueryScope& scope, Uint32 op_idx,
+                                        Uint32 col_idx,
+                                        NdbDictionary::Table** all_virt_tabs,
+                                        Uint32& position)
+{
+  const JoinPlan& jplan = scope.join_plan;
+  const QueryScope::ResolvedColumnRef& ref = scope.resolved_columns[col_idx];
+  require_unsupported(
+      &scope == &m_main_scope && op_idx != 0 && ref.join_op_idx == 0 &&
+          jplan.ops[0].type == JoinOp::CTE_SCAN &&
+          jplan.ops[0].cte_def != NULL &&
+          jplan.ops[0].cte_def->stmt->groupby_columns != NULL &&
+          scope.root_is_scanned_cte &&
+          linked_source_is_leaf_ancestor(jplan, op_idx, 0),
+      "A comparison between the outputs of two CTEs is supported only in "
+      "the WHERE of the main query, between an output of the CTE that is "
+      "first in FROM and an output of a CTE joined below it. The first "
+      "CTE must be scanned: it must have a GROUP BY, and the WHERE must "
+      "not select its groups by its GROUP BY columns with equalities.");
+  require_prm(all_virt_tabs != NULL && all_virt_tabs[0] != NULL,
+              "CTE_LOOKUP filter: the first table's CTE has no virtual "
+              "table.");
+  const NdbDictionary::Column* vc =
+      all_virt_tabs[0]->getColumn((int)ref.cte_result_idx);
+  require_prm(vc != NULL,
+              "CTE_LOOKUP filter: the first table's CTE has no column "
+              "descriptor for a compared column.");
+  const char* name = m_columns[col_idx].c_str();
+  for (Uint32 j = 0; j < jplan.num_linked_projs; j++)
+  {
+    if (jplan.linked_projs[j].source_op_idx == 0 &&
+        strcmp(jplan.linked_projs[j].column_name, name) == 0)
+    {
+      position = j;
+      return vc;
+    }
+  }
+  ronsql_bug("A column of the first table's CTE in the filter of a CTE "
+             "lookup has no linked projection.");
+  return NULL;  // unreachable
+}
+
 /* The index in the WITH list of the CTE an I_CTE_SCALAR node stands for:
  * the one whose body is the node's statement. */
 Uint32
@@ -4797,7 +4884,8 @@ RonSQLPreparer::merge_derived_table()
  * pass therefore runs after load_join's GB block and dedups via
  * find_or_add_linked_proj.  Walks every identifier in the routed
  * filter CE; StoredColumn refs on other ops are ancestors by the
- * routing gate's construction.
+ * routing gate's construction.  RONDB-1124: so is a result column of
+ * the first table's CTE (a comparison between two CTEs).
  */
 void
 RonSQLPreparer::register_cte_filter_linked_projs(QueryScope& scope)
@@ -4818,6 +4906,16 @@ RonSQLPreparer::register_cte_filter_linked_projs(QueryScope& scope)
             r.join_op_idx != i) {
           find_or_add_linked_proj(plan, r.join_op_idx,
                                   m_columns[e->col_idx].c_str());
+        }
+        // RONDB-1124: a column of the first table's CTE, compared with
+        // an output of this one.  A virtual column is named by its
+        // output name, as the aggregation's linked columns of a CTE
+        // parent are.  Whether the shape is accepted is decided where
+        // the filter is written (upper_cte_filter_column()).
+        if (r.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+            r.join_op_idx != i && r.join_op_idx == 0 &&
+            plan.ops[0].type == JoinOp::CTE_SCAN) {
+          find_or_add_linked_proj(plan, 0, m_columns[e->col_idx].c_str());
         }
         return;
       }
@@ -5995,6 +6093,44 @@ RonSQLPreparer::classify_where_by_table(QueryScope& scope,
               routable = false;
             }
           }
+        }
+        // RONDB-1124: a comparison between the outputs of two CTEs that
+        // the filter of the lower one does not take keeps a refusal
+        // that names it.  (Below it would be refused as a comparison of
+        // two stored tables, which it is not.)  One that is taken is
+        // checked again where the filter is written
+        // (upper_cte_filter_column()).
+        if (!routable &&
+            ce_reads_cte_column_of_op(scope, ce, parent_t) &&
+            ce_reads_cte_column_of_op(scope, ce, child_t)) {
+          require_unsupported(
+              &scope == &m_main_scope,
+              "A comparison between the outputs of two CTEs is supported "
+              "only in the WHERE of the main query, not in a CTE body.");
+          bool bare_sides = true;
+          for (Uint32 a = 0; a < num_atoms && bare_sides; a++) {
+            const ConditionalExpression* l = or_atoms[a]->args.left;
+            const ConditionalExpression* r = or_atoms[a]->args.right;
+            const bool l_ok =
+                l->op == T_IDENTIFIER || l->op == T_INT ||
+                l->op == T_FLOAT || l->op == T_STRING || l->op == T_NULL;
+            const bool r_ok =
+                r->op == T_IDENTIFIER || r->op == T_INT ||
+                r->op == T_FLOAT || r->op == T_STRING || r->op == T_NULL;
+            bare_sides = l_ok && r_ok;
+          }
+          require_unsupported(
+              bare_sides,
+              "A comparison between the outputs of two CTEs takes one "
+              "column on each side. Put a factor or an offset into the "
+              "CTE output, as in SUM(5 * x) AS x5.");
+          require_unsupported(
+              false,
+              "A comparison between the outputs of two CTEs is supported "
+              "only between an output of the CTE that is first in FROM, "
+              "when it is scanned, and an output of a CTE joined below it; "
+              "in a query that aggregates, the CTE joined below must be "
+              "the last table.");
         }
         if (routable) {
           // Only mark + route here.  The ancestor columns' linked
@@ -17763,6 +17899,9 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   RootAccess ra;
   decide_root_access(scope, singleAgg != NULL || scope.agg != NULL, cte_vt,
                      &lookup_residual_code, ra);
+  // RONDB-1124: read by upper_cte_filter_column() when the filter of a
+  // CTE joined below names a column of this one.
+  scope.root_is_scanned_cte = (ra.kind == RootAccess::Kind::CTE_SCAN);
 
   // Parallel scans (the comment above emit_child_ops): a table that is
   // scanned as the first table shares the statement's number with the
@@ -20138,7 +20277,8 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
                                        QueryScope& scope,
                                        Uint32 op_idx,
                                        NdbDictionary::Table* virtTab,
-                                       ConditionalExpression* where_ce)
+                                       ConditionalExpression* where_ce,
+                                       NdbDictionary::Table** all_virt_tabs)
 {
   require_run(virtTab != NULL,
               "CTE_LOOKUP filter requires a virtual table descriptor.");
@@ -20336,6 +20476,9 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     // This flips rpr-P1 (CTE-own-output col-vs-col beyond Bigint),
     // sc-P1 (real-vs-scalar-CTE watermarks) and srb-P11 (DATE
     // watermark).
+    // RONDB-1124: a side may also be an output of the first table's
+    // CTE, a linked projection too, typed by that CTE's virtual column:
+    // a comparison between the outputs of two CTEs.
     if (left->op == T_IDENTIFIER && right->op == T_IDENTIFIER) {
       require_run(scope.resolved_columns != NULL,
                   "CTE_LOOKUP filter: missing resolved columns.");
@@ -20375,11 +20518,23 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
           out_col = ref.dict_column;
           return;
         }
+        // RONDB-1124: an output of the first table's CTE, which rides
+        // the linked projections like a stored column of a table above
+        // (upper_cte_filter_column(), which refuses any other CTE).
+        if (ref.kind ==
+                QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+            ref.join_op_idx != op_idx) {
+          const NdbDictionary::Column* vc = upper_cte_filter_column(
+              scope, op_idx, cidx, all_virt_tabs, out_pos);
+          out_type = vc->getType();
+          out_col = vc;
+          return;
+        }
         require_prm(false,
                     "CTE_LOOKUP filter col-vs-col: column must be an "
-                    "output of this CTE or a tree-ancestor real-table "
-                    "column.  Cross-CTE and sibling-branch comparisons "
-                    "not yet supported.");
+                    "output of this CTE, an output of the first table's "
+                    "CTE or a column of a table above this CTE.  "
+                    "Sibling-branch comparisons are not yet supported.");
       };
       Uint32 pos_l = 0, pos_r = 0;
       NdbDictionary::Column::Type type_l = NdbDictionary::Column::Bigint;
@@ -20685,6 +20840,78 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
       }
       require_prm(anc_rc == 0,
                   "CTE_LOOKUP filter: failed to emit ancestor branch.");
+      return;
+    }
+
+    // RONDB-1124: a column of the first table's CTE against a constant.
+    // classify_where_by_table sends such an atom here only inside a
+    // conjunct that also compares the two CTEs (an OR).  The column is
+    // loaded into a typed register, as in the column-against-column arm,
+    // and the constant as a DOUBLE: the data node compares integers and
+    // doubles that way.  A string, a temporal value and a DECIMAL GROUP
+    // BY column are refused.
+    if (col_ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+        col_ref.join_op_idx != op_idx) {
+      Uint32 upper_pos = 0;
+      const NdbDictionary::Column* upper_vc = upper_cte_filter_column(
+          scope, op_idx, col_idx, all_virt_tabs, upper_pos);
+      const NdbDictionary::Column::Type upper_type = upper_vc->getType();
+      bool upper_packed = false;
+      require_unsupported(
+          is_typed_reg_loadable(upper_type) &&
+              upper_type != NdbDictionary::Column::Date &&
+              temporal_cte_source(scope, col_idx, upper_packed) == NULL &&
+              (const_side->op == T_INT || const_side->op == T_FLOAT),
+          "Beside a comparison between the outputs of two CTEs in an OR, a "
+          "column of the first CTE is compared with a numeric constant "
+          "only, and the column must be an integer, FLOAT or DOUBLE.");
+      double upper_const = 0.0;
+      if (const_side->op == T_INT) {
+        // Exact as a DOUBLE up to 2^53.
+        const Int64 v = const_side->constant_integer;
+        require_unsupported(v >= -(Int64(1) << 53) && v <= (Int64(1) << 53),
+                            "An integer constant beyond 2^53 beside a "
+                            "comparison between the outputs of two CTEs is "
+                            "not supported.");
+        upper_const = double(v);
+      } else {
+        upper_const = const_side->constant_float.dbl;
+      }
+      const Uint32 UR1 = 1, UR2 = 2;
+      require_prm(code.branch_linked_isnull(upper_pos, fail_label) == 0 &&
+                      code.read_linked_column_to_reg(
+                          UR1, upper_pos, (Uint32)upper_type) == 0 &&
+                      code.load_double_const(UR2, upper_const) == 0,
+                  "CTE_LOOKUP filter: failed to load a column of the first "
+                  "table's CTE or its constant.");
+      TokenKind upper_op = atom->op;
+      if (swapped) {
+        switch (upper_op) {
+        case T_LT: upper_op = T_GT; break;
+        case T_LE: upper_op = T_GE; break;
+        case T_GT: upper_op = T_LT; break;
+        case T_GE: upper_op = T_LE; break;
+        default: break;
+        }
+      }
+      // The register branches are not inverted: branch_ne(L, R) rejects
+      // when L != R, which keeps =.
+      int upper_rc = -1;
+      switch (upper_op) {
+      case T_EQUALS:     upper_rc = code.branch_ne(UR1, UR2, fail_label); break;
+      case T_NOT_EQUALS: upper_rc = code.branch_eq(UR1, UR2, fail_label); break;
+      case T_LT:         upper_rc = code.branch_ge(UR1, UR2, fail_label); break;
+      case T_LE:         upper_rc = code.branch_gt(UR1, UR2, fail_label); break;
+      case T_GT:         upper_rc = code.branch_le(UR1, UR2, fail_label); break;
+      case T_GE:         upper_rc = code.branch_lt(UR1, UR2, fail_label); break;
+      default:
+        require_prm(false,
+                    "CTE_LOOKUP filter: unsupported operator on a column of "
+                    "the first table's CTE.");
+      }
+      require_prm(upper_rc == 0,
+                  "CTE_LOOKUP filter: failed to emit the branch on a column "
+                  "of the first table's CTE.");
       return;
     }
 
@@ -21277,7 +21504,8 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
                   "CTE_LOOKUP filter requires a virtual table; missing "
                   "in emit context.");
       emit_cte_lookup_filter(cte_filter_code_storage, scope, i,
-                             cteVirtualTables[i], scope.join_where_ce[i]);
+                             cteVirtualTables[i], scope.join_where_ce[i],
+                             cteVirtualTables);
       set_where_filter(opts, cte_filter_code_storage,
                        "Failed to set interpreted code on CTE_LOOKUP "
                        "child.");

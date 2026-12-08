@@ -1,0 +1,80 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+
+=== sl-01: GROUP BY a string output of the scanned CTE, the string first, the key second ===
+== Query ==
+WITH a AS (
+SELECT c_mktsegment AS seg, c_custkey AS k, COUNT(*) AS n
+FROM customer GROUP BY c_mktsegment, c_custkey),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT a.seg, COUNT(*), SUM(b.cnt)
+FROM a JOIN b ON b.k = a.k
+GROUP BY a.seg;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT c_mktsegment AS seg, c_custkey AS k, COUNT(*) AS n
+FROM customer GROUP BY c_mktsegment, c_custkey),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT a.seg, COUNT(*), SUM(b.cnt)
+FROM a JOIN b ON b.k = a.k
+GROUP BY a.seg|
+seg	COUNT(*)	SUM(b.cnt)
+AUTOMOBILE	60	300
+BUILDING	60	300
+FURNITURE	60	300
+HOUSEHOLD	60	300
+MACHINERY	60	300
+
+=== sl-02: the same, the key first, the string second ===
+== Query ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT a.seg, COUNT(*), SUM(b.cnt)
+FROM a JOIN b ON b.k = a.k
+GROUP BY a.seg;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT a.seg, COUNT(*), SUM(b.cnt)
+FROM a JOIN b ON b.k = a.k
+GROUP BY a.seg|
+seg	COUNT(*)	SUM(b.cnt)
+AUTOMOBILE	60	300
+BUILDING	60	300
+FURNITURE	60	300
+HOUSEHOLD	60	300
+MACHINERY	60	300
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_cte_dd_cte_scan_linked_string_jit_fallback_delta;
+ronsql_cte_dd_cte_scan_linked_string_jit_fallback_delta
+0

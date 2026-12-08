@@ -1,0 +1,1414 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+
+=== cc-01: Q17's shape, the main query aggregates (149 rows pass) ===
+== Query ==
+WITH li AS (
+SELECT o_custkey AS k, o_orderkey AS ok,
+SUM(o_totalprice) AS q, SUM(o_totalprice * 5 + 1) AS q5
+FROM orders GROUP BY o_custkey, o_orderkey),
+avgq AS (
+SELECT li.k AS k, AVG(li.q) AS aq
+FROM li GROUP BY li.k)
+SELECT COUNT(*), SUM(li.q), MIN(li.ok), MAX(li.ok)
+FROM li JOIN avgq ON avgq.k = li.k
+WHERE li.q5 < avgq.aq;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH li AS (
+SELECT o_custkey AS k, o_orderkey AS ok,
+SUM(o_totalprice) AS q, SUM(o_totalprice * 5 + 1) AS q5
+FROM orders GROUP BY o_custkey, o_orderkey),
+avgq AS (
+SELECT li.k AS k, AVG(li.q) AS aq
+FROM li GROUP BY li.k)
+SELECT COUNT(*), SUM(li.q), MIN(li.ok), MAX(li.ok)
+FROM li JOIN avgq ON avgq.k = li.k
+WHERE li.q5 < avgq.aq|
+COUNT(*)	SUM(li.q)	MIN(li.ok)	MAX(li.ok)
+149	149409.75	1	149
+
+=== cc-02: Q2's shape, rows to the client, =, ORDER BY and LIMIT ===
+== Query ==
+WITH eu AS (
+SELECT l_partkey AS pk, l_suppkey AS sk, MIN(l_extendedprice) AS cost
+FROM lineitem GROUP BY l_partkey, l_suppkey),
+mc AS (
+SELECT eu.pk AS pk, MIN(eu.cost) AS mc
+FROM eu GROUP BY eu.pk)
+SELECT eu.pk, eu.sk, eu.cost
+FROM eu JOIN mc ON mc.pk = eu.pk
+WHERE eu.cost = mc.mc
+ORDER BY eu.cost DESC, eu.pk
+LIMIT 20;
+
+Number of output lines, including header: 21
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH eu AS (
+SELECT l_partkey AS pk, l_suppkey AS sk, MIN(l_extendedprice) AS cost
+FROM lineitem GROUP BY l_partkey, l_suppkey),
+mc AS (
+SELECT eu.pk AS pk, MIN(eu.cost) AS mc
+FROM eu GROUP BY eu.pk)
+SELECT eu.pk, eu.sk, eu.cost
+FROM eu JOIN mc ON mc.pk = eu.pk
+WHERE eu.cost = mc.mc
+ORDER BY eu.cost DESC, eu.pk
+LIMIT 20|
+pk	sk	cost
+2	24	458.43
+95	21	450.66
+88	18	442.89
+81	15	435.12
+74	12	427.35
+67	9	419.58
+60	6	411.81
+53	3	404.04
+46	50	396.27
+39	47	388.50
+32	44	380.73
+25	41	372.96
+18	38	365.19
+11	35	357.42
+4	32	349.65
+3	31	341.88
+97	29	341.88
+90	26	334.11
+96	28	334.11
+83	23	326.34
+
+=== cc-03a: INT = BIGINT (customers 151 .. 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+150	151	300
+
+=== cc-03b: INT <> BIGINT (customers 1 .. 150) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k <> b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k <> b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+150	1	150
+
+=== cc-03c: INT < BIGINT (customers 1 .. 150) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k < b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k < b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+150	1	150
+
+=== cc-03d: INT <= BIGINT (all 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k <= b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k <= b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+300	1	300
+
+=== cc-03e: INT > BIGINT (none) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k > b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k > b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+0	NULL	NULL
+
+=== cc-03f: INT >= BIGINT (customers 151 .. 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k >= b.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), MIN(a.k), MAX(a.k)
+FROM a JOIN b ON b.k = a.k
+WHERE a.k >= b.mn|
+COUNT(*)	MIN(a.k)	MAX(a.k)
+150	151	300
+
+=== cc-04: INT > DOUBLE and BIGINT > DOUBLE (customers 58 .. 67) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT c_custkey AS k, SUM(c_acctbal) AS bal, SUM(c_acctbal / 19) AS q
+FROM customer GROUP BY c_custkey)
+SELECT a.k, a.mx
+FROM a JOIN b ON b.k = a.k
+WHERE a.k > b.q AND a.mx > b.bal;
+
+Number of output lines, including header: 11
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT c_custkey AS k, SUM(c_acctbal) AS bal, SUM(c_acctbal / 19) AS q
+FROM customer GROUP BY c_custkey)
+SELECT a.k, a.mx
+FROM a JOIN b ON b.k = a.k
+WHERE a.k > b.q AND a.mx > b.bal|
+k	mx
+58	1258
+59	1259
+60	1260
+61	1261
+62	1262
+63	1263
+64	1264
+65	1265
+66	1266
+67	1267
+
+=== cc-05: DATE = DATE (customers 1 .. 99) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, MIN(o_orderdate) AS d1
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MAX(o_orderdate) AS d2
+FROM orders WHERE o_orderkey <= 300 GROUP BY o_custkey)
+SELECT a.k, a.d1
+FROM a JOIN b ON b.k = a.k
+WHERE a.d1 = b.d2;
+
+Number of output lines, including header: 100
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, MIN(o_orderdate) AS d1
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MAX(o_orderdate) AS d2
+FROM orders WHERE o_orderkey <= 300 GROUP BY o_custkey)
+SELECT a.k, a.d1
+FROM a JOIN b ON b.k = a.k
+WHERE a.d1 = b.d2|
+k	d1
+1	1995-01-02
+10	1995-01-11
+11	1995-01-12
+12	1995-01-13
+13	1995-01-14
+14	1995-01-15
+15	1995-01-16
+16	1995-01-17
+17	1995-01-18
+18	1995-01-19
+19	1995-01-20
+2	1995-01-03
+20	1995-01-21
+21	1995-01-22
+22	1995-01-23
+23	1995-01-24
+24	1995-01-25
+25	1995-01-26
+26	1995-01-27
+27	1995-01-28
+28	1995-01-29
+29	1995-01-30
+3	1995-01-04
+30	1995-01-31
+31	1995-02-01
+32	1995-02-02
+33	1995-02-03
+34	1995-02-04
+35	1995-02-05
+36	1995-02-06
+37	1995-02-07
+38	1995-02-08
+39	1995-02-09
+4	1995-01-05
+40	1995-02-10
+41	1995-02-11
+42	1995-02-12
+43	1995-02-13
+44	1995-02-14
+45	1995-02-15
+46	1995-02-16
+47	1995-02-17
+48	1995-02-18
+49	1995-02-19
+5	1995-01-06
+50	1995-02-20
+51	1995-02-21
+52	1995-02-22
+53	1995-02-23
+54	1995-02-24
+55	1995-02-25
+56	1995-02-26
+57	1995-02-27
+58	1995-02-28
+59	1995-03-01
+6	1995-01-07
+60	1995-03-02
+61	1995-03-03
+62	1995-03-04
+63	1995-03-05
+64	1995-03-06
+65	1995-03-07
+66	1995-03-08
+67	1995-03-09
+68	1995-03-10
+69	1995-03-11
+7	1995-01-08
+70	1995-03-12
+71	1995-03-13
+72	1995-03-14
+73	1995-03-15
+74	1995-03-16
+75	1995-03-17
+76	1995-03-18
+77	1995-03-19
+78	1995-03-20
+79	1995-03-21
+8	1995-01-09
+80	1995-03-22
+81	1995-03-23
+82	1995-03-24
+83	1995-03-25
+84	1995-03-26
+85	1995-03-27
+86	1995-03-28
+87	1995-03-29
+88	1995-03-30
+89	1995-03-31
+9	1995-01-10
+90	1995-04-01
+91	1995-04-02
+92	1995-04-03
+93	1995-04-04
+94	1995-04-05
+95	1995-04-06
+96	1995-04-07
+97	1995-04-08
+98	1995-04-09
+99	1995-04-10
+
+=== cc-06a: VARCHAR < VARCHAR (100 rows) ===
+== Query ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer WHERE c_custkey <= 100
+GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT p_partkey AS k, MIN(p_name) AS pn
+FROM part GROUP BY p_partkey)
+SELECT a.k, a.seg
+FROM a JOIN b ON b.k = a.k
+WHERE a.seg < b.pn;
+
+Number of output lines, including header: 101
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer WHERE c_custkey <= 100
+GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT p_partkey AS k, MIN(p_name) AS pn
+FROM part GROUP BY p_partkey)
+SELECT a.k, a.seg
+FROM a JOIN b ON b.k = a.k
+WHERE a.seg < b.pn|
+k	seg
+1	BUILDING
+10	AUTOMOBILE
+100	AUTOMOBILE
+11	BUILDING
+12	FURNITURE
+13	HOUSEHOLD
+14	MACHINERY
+15	AUTOMOBILE
+16	BUILDING
+17	FURNITURE
+18	HOUSEHOLD
+19	MACHINERY
+2	FURNITURE
+20	AUTOMOBILE
+21	BUILDING
+22	FURNITURE
+23	HOUSEHOLD
+24	MACHINERY
+25	AUTOMOBILE
+26	BUILDING
+27	FURNITURE
+28	HOUSEHOLD
+29	MACHINERY
+3	HOUSEHOLD
+30	AUTOMOBILE
+31	BUILDING
+32	FURNITURE
+33	HOUSEHOLD
+34	MACHINERY
+35	AUTOMOBILE
+36	BUILDING
+37	FURNITURE
+38	HOUSEHOLD
+39	MACHINERY
+4	MACHINERY
+40	AUTOMOBILE
+41	BUILDING
+42	FURNITURE
+43	HOUSEHOLD
+44	MACHINERY
+45	AUTOMOBILE
+46	BUILDING
+47	FURNITURE
+48	HOUSEHOLD
+49	MACHINERY
+5	AUTOMOBILE
+50	AUTOMOBILE
+51	BUILDING
+52	FURNITURE
+53	HOUSEHOLD
+54	MACHINERY
+55	AUTOMOBILE
+56	BUILDING
+57	FURNITURE
+58	HOUSEHOLD
+59	MACHINERY
+6	BUILDING
+60	AUTOMOBILE
+61	BUILDING
+62	FURNITURE
+63	HOUSEHOLD
+64	MACHINERY
+65	AUTOMOBILE
+66	BUILDING
+67	FURNITURE
+68	HOUSEHOLD
+69	MACHINERY
+7	FURNITURE
+70	AUTOMOBILE
+71	BUILDING
+72	FURNITURE
+73	HOUSEHOLD
+74	MACHINERY
+75	AUTOMOBILE
+76	BUILDING
+77	FURNITURE
+78	HOUSEHOLD
+79	MACHINERY
+8	HOUSEHOLD
+80	AUTOMOBILE
+81	BUILDING
+82	FURNITURE
+83	HOUSEHOLD
+84	MACHINERY
+85	AUTOMOBILE
+86	BUILDING
+87	FURNITURE
+88	HOUSEHOLD
+89	MACHINERY
+9	MACHINERY
+90	AUTOMOBILE
+91	BUILDING
+92	FURNITURE
+93	HOUSEHOLD
+94	MACHINERY
+95	AUTOMOBILE
+96	BUILDING
+97	FURNITURE
+98	HOUSEHOLD
+99	MACHINERY
+
+=== cc-06b: VARCHAR > VARCHAR (no row) ===
+== Query ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer WHERE c_custkey <= 100
+GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT p_partkey AS k, MIN(p_name) AS pn
+FROM part GROUP BY p_partkey)
+SELECT a.k, a.seg
+FROM a JOIN b ON b.k = a.k
+WHERE a.seg > b.pn;
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT c_custkey AS k, c_mktsegment AS seg, COUNT(*) AS n
+FROM customer WHERE c_custkey <= 100
+GROUP BY c_custkey, c_mktsegment),
+b AS (
+SELECT p_partkey AS k, MIN(p_name) AS pn
+FROM part GROUP BY p_partkey)
+SELECT a.k, a.seg
+FROM a JOIN b ON b.k = a.k
+WHERE a.seg > b.pn|
+k	seg
+
+=== cc-07: a NULL aggregate on either side passes no row (114 rows) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, MAX(o_clerk) AS mc
+FROM orders WHERE o_orderkey <= 300 GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_clerk) AS lc
+FROM orders WHERE o_orderkey > 300 AND o_orderkey <= 600
+GROUP BY o_custkey)
+SELECT a.k, a.mc
+FROM a JOIN b ON b.k = a.k
+WHERE a.mc < b.lc;
+
+Number of output lines, including header: 115
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, MAX(o_clerk) AS mc
+FROM orders WHERE o_orderkey <= 300 GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_clerk) AS lc
+FROM orders WHERE o_orderkey > 300 AND o_orderkey <= 600
+GROUP BY o_custkey)
+SELECT a.k, a.mc
+FROM a JOIN b ON b.k = a.k
+WHERE a.mc < b.lc|
+k	mc
+10	11
+11	12
+12	13
+121	2
+122	3
+123	4
+124	5
+125	6
+128	9
+129	10
+13	14
+130	11
+131	12
+132	13
+135	16
+136	17
+137	18
+138	19
+139	20
+16	17
+160	1
+163	4
+164	5
+165	6
+166	7
+167	8
+17	18
+170	11
+171	12
+172	13
+173	14
+174	15
+177	18
+178	19
+179	20
+18	19
+19	20
+2	3
+200	1
+201	2
+202	3
+205	6
+206	7
+207	8
+208	9
+209	10
+212	13
+213	14
+214	15
+215	16
+216	17
+219	20
+240	1
+241	2
+242	3
+243	4
+244	5
+247	8
+248	9
+249	10
+250	11
+251	12
+254	15
+255	16
+256	17
+257	18
+258	19
+282	3
+283	4
+284	5
+285	6
+286	7
+289	10
+290	11
+291	12
+292	13
+293	14
+296	17
+297	18
+298	19
+299	20
+3	4
+4	5
+40	1
+41	2
+44	5
+45	6
+46	7
+47	8
+48	9
+5	6
+51	12
+52	13
+53	14
+54	15
+55	16
+58	19
+59	20
+6	7
+80	1
+81	2
+82	3
+83	4
+86	7
+87	8
+88	9
+89	10
+9	10
+90	11
+93	14
+94	15
+95	16
+96	17
+97	18
+
+=== cc-08a: an OR of two comparisons (150 + 42 rows) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT a.k, a.c
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn OR a.c > b.n;
+
+Number of output lines, including header: 193
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT a.k, a.c
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn OR a.c > b.n|
+k	c
+103	5
+104	5
+110	5
+111	5
+117	5
+118	5
+12	5
+124	5
+125	5
+13	5
+131	5
+132	5
+138	5
+139	5
+145	5
+146	5
+151	4
+152	5
+153	5
+154	4
+155	4
+156	4
+157	4
+158	4
+159	5
+160	5
+161	4
+162	4
+163	4
+164	4
+165	4
+166	5
+167	5
+168	4
+169	4
+170	4
+171	4
+172	4
+173	5
+174	5
+175	4
+176	4
+177	4
+178	4
+179	4
+180	5
+181	5
+182	4
+183	4
+184	4
+185	4
+186	4
+187	5
+188	5
+189	4
+19	5
+190	4
+191	4
+192	4
+193	4
+194	5
+195	5
+196	4
+197	4
+198	4
+199	4
+20	5
+200	4
+201	5
+202	5
+203	4
+204	4
+205	4
+206	4
+207	4
+208	5
+209	5
+210	4
+211	4
+212	4
+213	4
+214	4
+215	5
+216	5
+217	4
+218	4
+219	4
+220	4
+221	4
+222	5
+223	5
+224	4
+225	4
+226	4
+227	4
+228	4
+229	5
+230	5
+231	4
+232	4
+233	4
+234	4
+235	4
+236	5
+237	5
+238	4
+239	4
+240	4
+241	4
+242	4
+243	5
+244	5
+245	4
+246	4
+247	4
+248	4
+249	4
+250	5
+251	5
+252	4
+253	4
+254	4
+255	4
+256	4
+257	5
+258	5
+259	4
+26	5
+260	4
+261	4
+262	4
+263	4
+264	5
+265	5
+266	4
+267	4
+268	4
+269	4
+27	5
+270	4
+271	5
+272	5
+273	4
+274	4
+275	4
+276	4
+277	4
+278	5
+279	5
+280	4
+281	4
+282	4
+283	4
+284	4
+285	5
+286	5
+287	4
+288	4
+289	4
+290	4
+291	4
+292	5
+293	5
+294	4
+295	4
+296	4
+297	4
+298	4
+299	5
+300	5
+33	5
+34	5
+40	5
+41	5
+47	5
+48	5
+5	5
+54	5
+55	5
+6	5
+61	5
+62	5
+68	5
+69	5
+75	5
+76	5
+82	5
+83	5
+89	5
+90	5
+96	5
+97	5
+
+=== cc-08b: an OR with a constant (150 + 3 rows) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT a.k, a.c
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn OR a.k < 4;
+
+Number of output lines, including header: 154
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT a.k, a.c
+FROM a JOIN b ON b.k = a.k
+WHERE a.k = b.mn OR a.k < 4|
+k	c
+1	4
+151	4
+152	5
+153	5
+154	4
+155	4
+156	4
+157	4
+158	4
+159	5
+160	5
+161	4
+162	4
+163	4
+164	4
+165	4
+166	5
+167	5
+168	4
+169	4
+170	4
+171	4
+172	4
+173	5
+174	5
+175	4
+176	4
+177	4
+178	4
+179	4
+180	5
+181	5
+182	4
+183	4
+184	4
+185	4
+186	4
+187	5
+188	5
+189	4
+190	4
+191	4
+192	4
+193	4
+194	5
+195	5
+196	4
+197	4
+198	4
+199	4
+2	4
+200	4
+201	5
+202	5
+203	4
+204	4
+205	4
+206	4
+207	4
+208	5
+209	5
+210	4
+211	4
+212	4
+213	4
+214	4
+215	5
+216	5
+217	4
+218	4
+219	4
+220	4
+221	4
+222	5
+223	5
+224	4
+225	4
+226	4
+227	4
+228	4
+229	5
+230	5
+231	4
+232	4
+233	4
+234	4
+235	4
+236	5
+237	5
+238	4
+239	4
+240	4
+241	4
+242	4
+243	5
+244	5
+245	4
+246	4
+247	4
+248	4
+249	4
+250	5
+251	5
+252	4
+253	4
+254	4
+255	4
+256	4
+257	5
+258	5
+259	4
+260	4
+261	4
+262	4
+263	4
+264	5
+265	5
+266	4
+267	4
+268	4
+269	4
+270	4
+271	5
+272	5
+273	4
+274	4
+275	4
+276	4
+277	4
+278	5
+279	5
+280	4
+281	4
+282	4
+283	4
+284	4
+285	5
+286	5
+287	4
+288	4
+289	4
+290	4
+291	4
+292	5
+293	5
+294	4
+295	4
+296	4
+297	4
+298	4
+299	5
+3	4
+300	5
+
+=== cc-09: the aggregation reads a.mx, the filter a.c (42 rows pass) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), SUM(a.mx), SUM(b.n)
+FROM a JOIN b ON b.k = a.k
+WHERE a.c > b.n;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(o_clerk) AS c, MAX(o_orderkey) AS mx
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS k, MIN(o_orderkey) AS mn, COUNT(*) AS n
+FROM orders WHERE o_orderkey > 150 GROUP BY o_custkey)
+SELECT COUNT(*), SUM(a.mx), SUM(b.n)
+FROM a JOIN b ON b.k = a.k
+WHERE a.c > b.n|
+COUNT(*)	SUM(a.mx)	SUM(b.n)
+42	53571	168
+
+=== cc-10: the lower CTE has no GROUP BY (customers 151 .. 300) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey),
+s AS (
+SELECT AVG(a.v) AS m FROM a)
+SELECT a.k, a.v
+FROM a, s
+WHERE a.v > s.m;
+
+Number of output lines, including header: 151
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey),
+s AS (
+SELECT AVG(a.v) AS m FROM a)
+SELECT a.k, a.v
+FROM a, s
+WHERE a.v > s.m|
+k	v
+151	50204.35
+152	50271.20
+153	50338.05
+154	50404.90
+155	50471.75
+156	50538.60
+157	50605.45
+158	50672.30
+159	50739.15
+160	50806.00
+161	50872.85
+162	50939.70
+163	51006.55
+164	51073.40
+165	51140.25
+166	51207.10
+167	51273.95
+168	51340.80
+169	51407.65
+170	51474.50
+171	51541.35
+172	51608.20
+173	51675.05
+174	51741.90
+175	51808.75
+176	51875.60
+177	51942.45
+178	52009.30
+179	52076.15
+180	52143.00
+181	52209.85
+182	52276.70
+183	52343.55
+184	52410.40
+185	52477.25
+186	52544.10
+187	52610.95
+188	52677.80
+189	52744.65
+190	52811.50
+191	52878.35
+192	52945.20
+193	53012.05
+194	53078.90
+195	53145.75
+196	53212.60
+197	53279.45
+198	53346.30
+199	53413.15
+200	53480.00
+201	53546.85
+202	53613.70
+203	53680.55
+204	53747.40
+205	53814.25
+206	53881.10
+207	53947.95
+208	54014.80
+209	54081.65
+210	54148.50
+211	54215.35
+212	54282.20
+213	54349.05
+214	54415.90
+215	54482.75
+216	54549.60
+217	54616.45
+218	54683.30
+219	54750.15
+220	54817.00
+221	54883.85
+222	54950.70
+223	55017.55
+224	55084.40
+225	55151.25
+226	55218.10
+227	55284.95
+228	55351.80
+229	55418.65
+230	55485.50
+231	55552.35
+232	55619.20
+233	55686.05
+234	55752.90
+235	55819.75
+236	55886.60
+237	55953.45
+238	56020.30
+239	56087.15
+240	56154.00
+241	56220.85
+242	56287.70
+243	56354.55
+244	56421.40
+245	56488.25
+246	56555.10
+247	56621.95
+248	56688.80
+249	56755.65
+250	56822.50
+251	56889.35
+252	56956.20
+253	57023.05
+254	57089.90
+255	57156.75
+256	57223.60
+257	57290.45
+258	57357.30
+259	57424.15
+260	57491.00
+261	57557.85
+262	57624.70
+263	57691.55
+264	57758.40
+265	57825.25
+266	57892.10
+267	57958.95
+268	58025.80
+269	58092.65
+270	58159.50
+271	58226.35
+272	58293.20
+273	58360.05
+274	58426.90
+275	58493.75
+276	58560.60
+277	58627.45
+278	58694.30
+279	58761.15
+280	58828.00
+281	58894.85
+282	58961.70
+283	59028.55
+284	59095.40
+285	59162.25
+286	59229.10
+287	59295.95
+288	59362.80
+289	59429.65
+290	59496.50
+291	59563.35
+292	59630.20
+293	59697.05
+294	59763.90
+295	59830.75
+296	59897.60
+297	59964.45
+298	60031.30
+299	60098.15
+300	60165.00
+
+=== cc-P1 (rejection): inside a CTE body ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs is supported only in the WHERE of the main query, not in a CTE body.
+
+=== cc-P2 (rejection): the upper CTE is itself looked up ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs is supported only in the WHERE of the main query, between an output of the CTE that is first in FROM and an output of a CTE joined below it. The first CTE must be scanned: it must have a GROUP BY, and the WHERE must not select its groups by its GROUP BY columns with equalities.
+
+=== cc-P3 (rejection): two CTEs looked up beside each other ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs is supported only in the WHERE of the main query, between an output of the CTE that is first in FROM and an output of a CTE joined below it. The first CTE must be scanned: it must have a GROUP BY, and the WHERE must not select its groups by its GROUP BY columns with equalities.
+
+=== cc-P4 (rejection): arithmetic on a side ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs takes one column on each side. Put a factor or an offset into the CTE output, as in SUM(5 * x) AS x5.
+
+=== cc-P5 (rejection): a DECIMAL GROUP BY column ===
+Error handling: RPE
+ronsql_cli caught exception: CTE_LOOKUP filter col-vs-col: only integer, FLOAT, DOUBLE, DATE and matching string operands are supported — DECIMAL and non-DATE temporal comparisons need a cast or a constant-vs-column form.
+
+=== cc-P6 (rejection): the first CTE is selected by its key, not scanned ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs is supported only in the WHERE of the main query, between an output of the CTE that is first in FROM and an output of a CTE joined below it. The first CTE must be scanned: it must have a GROUP BY, and the WHERE must not select its groups by its GROUP BY columns with equalities.
+
+=== cc-P7 (rejection): the first CTE has no GROUP BY ===
+Error handling: RPE
+ronsql_cli caught exception: A comparison between the outputs of two CTEs is supported only in the WHERE of the main query, between an output of the CTE that is first in FROM and an output of a CTE joined below it. The first CTE must be scanned: it must have a GROUP BY, and the WHERE must not select its groups by its GROUP BY columns with equalities.
