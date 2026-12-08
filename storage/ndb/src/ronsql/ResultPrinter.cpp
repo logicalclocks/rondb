@@ -188,20 +188,29 @@ binary_value_bytes(const Attr* attr,
  * SUBSTRING(col_idx, substr_pos [, substr_len]) (RONDB-1167).  A column
  * and a SUBSTRING of it are different keys, and so are two different
  * SUBSTRINGs of one column, so a key is found by all three values.
+ * RONDB-1124: EXTRACT(YEAR FROM col_idx), with extract_unit not 0, is a
+ * key of its own in the same way, so the unit is compared too.
  */
 static int
 find_groupby_key(const struct SelectStatement* query, Uint32 col_idx,
-                 Uint32 substr_pos, Uint32 substr_len)
+                 Uint32 substr_pos, Uint32 substr_len, Uint32 extract_unit)
 {
   int i = 0;
   for (const struct GroupbyColumns* g = query->groupby_columns; g != NULL;
        g = g->next, i++)
   {
     if (g->col_idx == col_idx && g->substr_pos == substr_pos &&
-        g->substr_len == substr_len)
+        g->substr_len == substr_len && g->extract_unit == extract_unit)
       return i;
   }
   return -1;
+}
+
+// Prints EXTRACT(YEAR FROM `col`) for a message.
+static void
+print_extract_key(std::basic_ostream<char>& out, const LexCString& column)
+{
+  out << "EXTRACT(YEAR FROM " << quoted_identifier(column) << ")";
 }
 
 // Prints SUBSTRING(`col` FROM pos [FOR len]) for a message.
@@ -307,7 +316,8 @@ ResultPrinter::validate_orderby_columns()
         Uint32 col_idx = out->column.col_idx;
         const int key = find_groupby_key(m_query, col_idx,
                                          out->column.substr_pos,
-                                         out->column.substr_len);
+                                         out->column.substr_len,
+                                         out->column.extract_unit);
         if (key < 0)
         {
           err << "Syntax error: ORDER BY alias refers to ";
@@ -315,6 +325,8 @@ ResultPrinter::validate_orderby_columns()
             print_substring_key(err, column_names[col_idx],
                                 out->column.substr_pos,
                                 out->column.substr_len);
+          else if (out->column.extract_unit != 0)
+            print_extract_key(err, column_names[col_idx]);
           else
             err << "column " << quoted_identifier(column_names[col_idx]);
           err << " which is not in the GROUP BY clause." << endl;
@@ -376,9 +388,9 @@ ResultPrinter::validate_orderby_columns()
     else
     {
       // TABLE_COLUMN: the column itself must be a GROUP BY key.  A GROUP
-      // BY SUBSTRING of the column is another key.
+      // BY SUBSTRING or EXTRACT of the column is another key.
       Uint32 col_idx = ob->col_idx;
-      const int key = find_groupby_key(m_query, col_idx, 0, 0);
+      const int key = find_groupby_key(m_query, col_idx, 0, 0, 0);
       if (key < 0)
       {
         assert(m_column_names->size() > col_idx);
@@ -433,9 +445,19 @@ ResultPrinter::compile()
           // output is, appears in the GROUP BY clause
           Uint32 col_idx = o->column.col_idx;
           if (find_groupby_key(m_query, col_idx, o->column.substr_pos,
-                               o->column.substr_len) >= 0)
+                               o->column.substr_len,
+                               o->column.extract_unit) >= 0)
             break;
           assert(m_column_names->size() > col_idx);
+          if (o->column.extract_unit != 0)
+          {
+            err << "Syntax error: SELECT expression ";
+            print_extract_key(err, column_names[col_idx]);
+            err << " is not in the GROUP BY clause." << endl
+                << "Add the same EXTRACT, or the alias of this SELECT "
+                << "expression, to the GROUP BY clause." << endl;
+            throw RonSQLPermanentError("Ungrouped column in non-aggregated SELECT expression.");
+          }
           if (o->column.substr_pos != 0)
           {
             err << "Syntax error: SELECT expression ";
@@ -593,7 +615,7 @@ ResultPrinter::compile()
         // compile() has checked above that the output is a GROUP BY key
         const int groupby_key = find_groupby_key(
             m_query, o->column.col_idx, o->column.substr_pos,
-            o->column.substr_len);
+            o->column.substr_len, o->column.extract_unit);
         ronsql_require_bug(groupby_key >= 0,
                            "A GROUP BY output is not a GROUP BY key.");
         cmd.print_group_by_column.reg_g = (Uint32)groupby_key;
@@ -608,8 +630,11 @@ ResultPrinter::compile()
         // and print_aggregate_result do.
         cmd.print_group_by_column.temporal = TemporalDisplay::NONE;
         cmd.print_group_by_column.temporal_fsp = 0;
+        // RONDB-1124: the year of a DATE column is a number, an Unsigned
+        // key, not a value of the column.
         if (m_column_metadata != NULL &&
-            m_column_metadata[o->column.col_idx].has_metadata) {
+            m_column_metadata[o->column.col_idx].has_metadata &&
+            o->column.extract_unit == 0) {
           cmd.print_group_by_column.temporal =
               m_column_metadata[o->column.col_idx].temporal;
           cmd.print_group_by_column.temporal_fsp =
@@ -4220,6 +4245,8 @@ ResultPrinter::explain(std::basic_ostream<char>* out_stream)
         if (key->substr_pos != 0)
           print_substring_key(out, column_names[key->col_idx],
                               key->substr_pos, key->substr_len);
+        else if (key->extract_unit != 0)
+          print_extract_key(out, column_names[key->col_idx]);
         else
           out << quoted_identifier(column_names[key->col_idx]);
       }

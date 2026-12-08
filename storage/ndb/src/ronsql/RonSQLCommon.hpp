@@ -334,6 +334,11 @@ struct Outputs
       // value.  col_idx is the column in both cases.
       Uint32 substr_pos;
       Uint32 substr_len;
+      // EXTRACT(unit FROM column) of the column, a GROUP BY key of an
+      // aggregate query (RONDB-1124): the unit as NdbAggregator takes it
+      // (AGG_GB_EXTRACT_YEAR), or 0 when the output is not an EXTRACT.
+      // An output is a SUBSTRING or an EXTRACT of its column, not both.
+      Uint32 extract_unit;
     } column;
     struct
     {
@@ -443,6 +448,9 @@ struct GroupbyColumns
   // Outputs::column: substr_pos 0 is GROUP BY the column itself.
   Uint32 substr_pos;
   Uint32 substr_len;
+  // GROUP BY EXTRACT(unit FROM column), as for Outputs::column: 0 is no
+  // EXTRACT.
+  Uint32 extract_unit;
   struct GroupbyColumns* next;
 };
 

@@ -1827,6 +1827,24 @@ has_substring_key(const SelectStatement& stmt)
   return false;
 }
 
+// True if a SELECT output or a GROUP BY key of the statement is an
+// EXTRACT of a column (RONDB-1124).
+static bool
+has_extract_key(const SelectStatement& stmt)
+{
+  for (const Outputs* o = stmt.outputs; o != NULL; o = o->next)
+  {
+    if (o->type == Outputs::Type::COLUMN && o->column.extract_unit != 0)
+      return true;
+  }
+  for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->extract_unit != 0) return true;
+  }
+  return false;
+}
+
 /*
  * RONDB-1167: a SUBSTRING output or GROUP BY key is the GROUP BY key of a
  * pushed aggregation, of one table or of a join
@@ -1839,11 +1857,30 @@ has_substring_key(const SelectStatement& stmt)
  * is refused when it is parsed (Context::substring_key), and a statement
  * without an aggregate function after its outputs are registered
  * (parse()).
+ *
+ * RONDB-1124: the same holds for an EXTRACT(YEAR FROM column) output or
+ * GROUP BY key (NdbAggregator::GroupByExtract, GroupByLinkedExtract).
+ * It is refused in a derived table and in a query on one too
+ * (Context::extract_key, rewrite_derived_table()).
  */
 void
 RonSQLPreparer::check_substring_keys()
 {
   const SelectStatement& ast = m_context.ast_root;
+  if (has_extract_key(ast))
+  {
+    require_unsupported(
+        ast.cte_list == NULL,
+        "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
+        "statement with a WITH clause.");
+    for (const Outputs* o = ast.outputs; o != NULL; o = o->next)
+    {
+      require_unsupported(
+          o->type != Outputs::Type::SUBQUERY_AGG,
+          "EXTRACT in the SELECT list or in GROUP BY is not supported "
+          "together with a subquery in the SELECT list.");
+    }
+  }
   if (!has_substring_key(ast)) return;
   // The statement has a WITH clause too when its derived table became a
   // CTE (derived_table_to_cte()).
@@ -1877,6 +1914,7 @@ void
 RonSQLPreparer::check_substring_key_columns()
 {
   const SelectStatement& ast = m_context.ast_root;
+  check_extract_key_columns();
   if (!has_substring_key(ast)) return;
   const QueryScope::ResolvedColumnRef* resolved =
       m_main_scope.resolved_columns;
@@ -1922,6 +1960,59 @@ RonSQLPreparer::check_substring_key_columns()
       ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion()),
       "SUBSTRING is not supported until every data node runs RonDB "
       "26.10.1 or later.");
+}
+
+/*
+ * RONDB-1124: the columns of the EXTRACT outputs and GROUP BY keys, as
+ * check_substring_key_columns() checks those of the SUBSTRINGs: the year
+ * is taken of a DATE column of a table, by data nodes that group by it.
+ */
+void
+RonSQLPreparer::check_extract_key_columns()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_extract_key(ast)) return;
+  const QueryScope::ResolvedColumnRef* resolved =
+      m_main_scope.resolved_columns;
+  ronsql_require_bug(resolved != NULL,
+                     "EXTRACT keys are checked before the columns are "
+                     "resolved.");
+  const Outputs* o = ast.outputs;
+  const GroupbyColumns* gb = ast.groupby_columns;
+  while (o != NULL || gb != NULL)
+  {
+    // The outputs first, then the GROUP BY keys
+    Uint32 col_idx = 0;
+    bool is_extract = false;
+    if (o != NULL)
+    {
+      is_extract = o->type == Outputs::Type::COLUMN &&
+                   o->column.extract_unit != 0;
+      if (is_extract) col_idx = o->column.col_idx;
+      o = o->next;
+    }
+    else
+    {
+      is_extract = gb->extract_unit != 0;
+      col_idx = gb->col_idx;
+      gb = gb->next;
+    }
+    if (!is_extract) continue;
+    ronsql_require_bug(col_idx < m_columns.size(),
+                       "An EXTRACT key has a column index out of range.");
+    const QueryScope::ResolvedColumnRef& ref = resolved[col_idx];
+    const NdbDictionary::Column* col =
+        ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn
+            ? ref.dict_column : NULL;
+    require_unsupported(
+        col != NULL && col->getType() == NdbDictionary::Column::Date,
+        "EXTRACT in the SELECT list or in GROUP BY is supported on DATE "
+        "columns only.");
+  }
+  require_unsupported(
+      ndbd_support_group_key_extract(m_conf.ndb->getMinDbNodeVersion()),
+      "EXTRACT in the SELECT list or in GROUP BY is not supported until "
+      "every data node runs RonDB 26.10.1 or later.");
 }
 
 void
@@ -1989,6 +2080,10 @@ RonSQLPreparer::parse()
     require_unsupported(
         uses_aggregate_execution || !has_substring_key(m_context.ast_root),
         "SUBSTRING in the SELECT list is supported only as a GROUP BY key of "
+        "a query with an aggregate function, such as COUNT(*).");
+    require_unsupported(
+        uses_aggregate_execution || !has_extract_key(m_context.ast_root),
+        "EXTRACT in the SELECT list is supported only as a GROUP BY key of "
         "a query with an aggregate function, such as COUNT(*).");
     // Part B (join_nest_semantics_plan.md): LEFT->INNER promotion must
     // run before the non-aggregate gate (whose INNER-below-LEFT check
@@ -2339,7 +2434,7 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
   for (GroupbyColumns* gb = m_context.ast_root.groupby_columns; gb != NULL;
        gb = gb->next)
   {
-    if (gb->substr_pos != 0) continue;
+    if (gb->substr_pos != 0 || gb->extract_unit != 0) continue;
     const Uint32 col_idx = gb->col_idx;
     // Only unqualified names can be aliases
     if (m_column_qualifiers.size() > col_idx &&
@@ -2353,7 +2448,8 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
     if (out == NULL || out->type != Outputs::Type::COLUMN) continue;
     // An output without an alias has the name of its column, which is
     // the registry entry of this GROUP BY name: nothing to resolve.
-    if (out->column.substr_pos == 0 && out->column.col_idx == col_idx)
+    if (out->column.substr_pos == 0 && out->column.extract_unit == 0 &&
+        out->column.col_idx == col_idx)
       continue;
     // The entry of the name stays a column when it is also the column of
     // the output (SUBSTRING(c ...) AS c, without a dictionary).
@@ -2361,6 +2457,7 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
     gb->col_idx = out->column.col_idx;
     gb->substr_pos = out->column.substr_pos;
     gb->substr_len = out->column.substr_len;
+    gb->extract_unit = out->column.extract_unit;
     if (!shares_entry_with_column)
     {
       while (m_col_is_alias.size() <= col_idx)
@@ -2422,12 +2519,13 @@ RonSQLPreparer::canonicalize_orderby_columns()
     Uint32 ob_idx = ob->col_idx;
     if (ob_idx >= num_cols)
       continue;
-    // A GROUP BY SUBSTRING(col ...) is not a GROUP BY col: ORDER BY col
-    // does not name it, under any spelling.
+    // A GROUP BY SUBSTRING(col ...) or EXTRACT(... FROM col) is not a
+    // GROUP BY col: ORDER BY col does not name it, under any spelling.
     bool literal_match = false;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->substr_pos == 0 && gb->col_idx == ob_idx)
+      if (gb->substr_pos == 0 && gb->extract_unit == 0 &&
+          gb->col_idx == ob_idx)
       {
         literal_match = true;
         break;
@@ -2441,7 +2539,8 @@ RonSQLPreparer::canonicalize_orderby_columns()
       continue;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->substr_pos != 0 || gb->col_idx >= num_cols)
+      if (gb->substr_pos != 0 || gb->extract_unit != 0 ||
+          gb->col_idx >= num_cols)
         continue;
       if (same_resolved_column(obr, resolved[gb->col_idx]))
       {
@@ -3662,6 +3761,7 @@ RonSQLPreparer::rewrite_lastn_cte_bodies()
       gb->col_idx = o->column.col_idx;
       gb->substr_pos = 0;
       gb->substr_len = 0;
+      gb->extract_unit = 0;
       gb->next = NULL;
       if (gb_tail == NULL) gb_head = gb;
       else gb_tail->next = gb;
@@ -4436,6 +4536,12 @@ RonSQLPreparer::rewrite_derived_table()
   SelectStatement* body = root.derived_table;
   if (body == NULL)
     return;
+  // RONDB-1124: the merge of the derived table and its CTE form take an
+  // output and a GROUP BY key for a column or a SUBSTRING of one.
+  require_unsupported(
+      !has_extract_key(root),
+      "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
+      "query on a derived table.");
   const LexCString alias = root.derived_alias;
   std::basic_ostream<char>& err = *m_conf.err_stream;
   ronsql_require_bug(root.root_table == NULL && body->root_table != NULL,
@@ -7969,8 +8075,11 @@ RonSQLPreparer::orderby_stored_column(
     const Outputs* o = ast_root.outputs;
     for (Uint32 i = 0; o != NULL && i < ob->output_idx; i++) o = o->next;
     if (o == NULL || o->type != Outputs::Type::COLUMN) return NULL;
-    // A SUBSTRING of the column does not sort as the column does.
-    if (o->column.substr_pos != 0) return NULL;
+    // A SUBSTRING of the column does not sort as the column does.  The
+    // year of a date does, but the index gives rows, not groups, in that
+    // order, so its ORDER BY is sorted like that of any other key.
+    if (o->column.substr_pos != 0 || o->column.extract_unit != 0)
+      return NULL;
     col_idx = o->column.col_idx;
   } else {
     col_idx = ob->col_idx;
@@ -12339,6 +12448,7 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
     gb->col_idx = outer_col_idx;
     gb->substr_pos = 0;
     gb->substr_len = 0;
+    gb->extract_unit = 0;
     gb->next = NULL;
     ast.groupby_columns = gb;
 
@@ -12352,6 +12462,7 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
         extra->col_idx = out->column.col_idx;
         extra->substr_pos = 0;
         extra->substr_len = 0;
+        extra->extract_unit = 0;
         extra->next = NULL;
         // Append to end of GROUP BY list
         GroupbyColumns *last = ast.groupby_columns;
@@ -24425,6 +24536,15 @@ RonSQLPreparer::programAggregator(NdbAggregator* aggregator)
                                                 groupby->substr_len),
                       "Failed writing aggregation program. Please report a bug.");
     }
+    else if (groupby->extract_unit != 0)
+    {
+      // RONDB-1124: the data nodes group by the year of the date.
+      // check_extract_key_columns() has checked the column.
+      groupby_or_fail(aggregator,
+                      aggregator->GroupByExtract((Int32)col_ref.attr_id,
+                                                 groupby->extract_unit),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
     else
     {
       groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
@@ -25305,6 +25425,16 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
                           "Failed writing aggregation program. "
                           "Please report a bug.");
         }
+        else if (groupby->extract_unit != 0)
+        {
+          // RONDB-1124: the data nodes group by the year of the date.
+          // check_extract_key_columns() has checked the column.
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByExtract((Int32)col_ref.attr_id,
+                                                     groupby->extract_unit),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
         else
         {
           groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
@@ -25345,6 +25475,16 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
                           aggregator->GroupByLinkedSubstr(
                               linked_proj_pos, col_ref.dict_column,
                               groupby->substr_pos, groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else if (groupby->extract_unit != 0)
+        {
+          // RONDB-1124, as for a column of the leaf above
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinkedExtract(
+                              linked_proj_pos, col_ref.dict_column,
+                              groupby->extract_unit),
                           "Failed writing aggregation program. "
                           "Please report a bug.");
         }
@@ -27338,6 +27478,8 @@ RonSQLPreparer::print()
           if (outputs->column.substr_len != 0)
             out << " for " << outputs->column.substr_len;
         }
+        if (outputs->column.extract_unit != 0)
+          out << " EXTRACT YEAR";
         out << '\n';
       }
       break;
@@ -27377,6 +27519,8 @@ RonSQLPreparer::print()
         if (groupby->substr_len != 0)
           out << " for " << groupby->substr_len;
       }
+      if (groupby->extract_unit != 0)
+        out << " EXTRACT YEAR";
       out << '\n';
       groupby = groupby->next;
     }
@@ -28304,6 +28448,36 @@ RonSQLPreparer::Context::orderby_substring(
   throw RonSQLPermanentError(
       RonSQLErrorClass::UNSUPPORTED,
       "ORDER BY SUBSTRING(...) is not supported. Give the SUBSTRING in the "
+      "SELECT list an alias and use the alias in ORDER BY.");
+}
+
+Uint32
+RonSQLPreparer::Context::extract_key(TokenKind interval_type)
+{
+  if (interval_type != T_YEAR)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "EXTRACT in the SELECT list or in GROUP BY is supported for the "
+        "unit YEAR only.");
+  // As for a SUBSTRING key (substring_key()): the outputs and the GROUP BY
+  // keys of a CTE body are the columns of the CTE, typed from the columns
+  // they name.  A derived table is refused too: its merge and its CTE form
+  // take an output for a column or a SUBSTRING of one.
+  if (m_subquery_depth > 0)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "EXTRACT in the SELECT list or in GROUP BY is only supported in "
+        "the outer query, not in a CTE body, a derived table or a "
+        "subquery.");
+  return AGG_GB_EXTRACT_YEAR;
+}
+
+void
+RonSQLPreparer::Context::orderby_extract()
+{
+  throw RonSQLPermanentError(
+      RonSQLErrorClass::UNSUPPORTED,
+      "ORDER BY EXTRACT(...) is not supported. Give the EXTRACT in the "
       "SELECT list an alias and use the alias in ORDER BY.");
 }
 

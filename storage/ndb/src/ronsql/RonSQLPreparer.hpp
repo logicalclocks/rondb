@@ -277,6 +277,14 @@ public:
     // takes the alias of the SELECT output instead.
     void orderby_substring(const struct ConditionalExpression* spec,
                            bool ascending);
+    // EXTRACT(interval_type FROM column) as a SELECT output or a GROUP BY
+    // key (RONDB-1124): returns the unit as NdbAggregator takes it.
+    // Throws (UNSUPPORTED) for a unit other than YEAR, and inside a
+    // subquery, a CTE body or a derived table.
+    Uint32 extract_key(TokenKind interval_type);
+    // ORDER BY EXTRACT(...): always throws (UNSUPPORTED).  ORDER BY takes
+    // the alias of the SELECT output instead.
+    void orderby_extract();
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -812,6 +820,8 @@ private:
   // SUBSTRING.
   void check_substring_keys();
   void check_substring_key_columns();
+  // RONDB-1124: the same for the columns of EXTRACT outputs and keys.
+  void check_extract_key_columns();
   // A GROUP BY name that is the alias of a column or SUBSTRING output
   // becomes that output's key, unless a table of the statement has a
   // column of that name (MySQL groups by the column then).  have_tables

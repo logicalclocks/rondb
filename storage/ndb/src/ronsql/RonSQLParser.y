@@ -546,6 +546,7 @@ nonaliased_output:
                                           $$->column.col_idx = $1.column_idx(context);
                                           $$->column.substr_pos = 0;
                                           $$->column.substr_len = 0;
+                                          $$->column.extract_unit = 0;
                                           $$->output_name = $1.name;
                                           $$->next = NULL;
                                         }
@@ -559,6 +560,22 @@ nonaliased_output:
                                           $$->column.col_idx = $1->substring.arg->col_idx;
                                           $$->column.substr_pos = $1->substring.pos;
                                           $$->column.substr_len = $1->substring.len;
+                                          $$->column.extract_unit = 0;
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
+                                          $$->next = NULL;
+                                        }
+/* EXTRACT(YEAR FROM column) as a SELECT output: a GROUP BY key of an
+ * aggregate query (RONDB-1124).  It is a COLUMN output of the column,
+ * with the unit. */
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT
+                                        {
+                                          const Uint32 unit = context->extract_key($3);
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN;
+                                          $$->column.col_idx = $5.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
+                                          $$->column.extract_unit = unit;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                         }
@@ -574,6 +591,7 @@ nonaliased_output:
                                           $$->column.col_idx = $3.column_idx(context);
                                           $$->column.substr_pos = 0;
                                           $$->column.substr_len = 0;
+                                          $$->column.extract_unit = 0;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                           if (!context->avro_output($1, @1, $$)) YYERROR;
@@ -1178,6 +1196,7 @@ groupby_col:
                                           $$->col_idx = $1.column_idx(context);
                                           $$->substr_pos = 0;
                                           $$->substr_len = 0;
+                                          $$->extract_unit = 0;
                                           $$->next = NULL;
                                         }
 | substring_spec                        {
@@ -1186,6 +1205,17 @@ groupby_col:
                                           $$->col_idx = $1->substring.arg->col_idx;
                                           $$->substr_pos = $1->substring.pos;
                                           $$->substr_len = $1->substring.len;
+                                          $$->extract_unit = 0;
+                                          $$->next = NULL;
+                                        }
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT
+                                        {
+                                          const Uint32 unit = context->extract_key($3);
+                                          initptr($$);
+                                          $$->col_idx = $5.column_idx(context);
+                                          $$->substr_pos = 0;
+                                          $$->substr_len = 0;
+                                          $$->extract_unit = unit;
                                           $$->next = NULL;
                                         }
 
@@ -1214,6 +1244,11 @@ orderby_col:
 | substring_spec sort_direction_opt
   {
     context->orderby_substring($1, $2);
+    $$ = NULL;
+  }
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT sort_direction_opt
+  {
+    context->orderby_extract();
     $$ = NULL;
   }
 
