@@ -333,6 +333,12 @@ aggregation on expressions. Introduces several new requirements.
      pushable
    - Need to verify MySQL optimizer behavior and whether the merged form
      is visible to the NDB push path
+   - **Status 2026-12-08 (RONDB-1124):** RonSQL merges a derived table
+     that selects columns, SUBSTRINGs, `EXTRACT(YEAR FROM date)` and
+     arithmetic over columns and only filters rows; TPC-H Q8 and Q9 run
+     as the official text that way. See `ronsql_cli_benchmarks.md`, "Q8
+     and Q9: the official text". The MySQL server's push path is not
+     changed by it.
 
 3. **Cross-table OR predicate**
    - Q7: `(n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE') OR

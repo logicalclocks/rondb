@@ -523,8 +523,8 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain, the year of `l_shipdate` as a GROUP BY key ("Q7 and Q9" below) | same |
-| Q8 market share | no | yes, one chain of nine tables, the year of `o_orderdate` as a GROUP BY key and the quotient of two sums in the SELECT list ("Q8 and Q19" below); needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below) | same (in doubles) |
-| Q9 product type profit | no (the derived table) | yes, the official FROM clause, the lookups chained, the year of `o_orderdate` as a GROUP BY key ("Q7 and Q9" below) | same |
+| Q8 market share | yes, the official text: the derived table is merged, part first ("Q8 and Q9: the official text" below); needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below) | | |
+| Q9 product type profit | yes, the official text: the derived table is merged ("Q8 and Q9: the official text" below) | | |
 | Q10 returned items | yes (nation first) | yes, the revenue per customer in a CTE over the orders of the quarter, the 20 largest chosen in the CTE body ("Q10" below) | same |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
@@ -539,13 +539,16 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q21 waiting suppliers | no | yes, two CTEs with a group per waiting line ("Q21" below) | same |
 | Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
-10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
-Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
-other 12 have a rewrite, each with the columns and rows of the official
-text (Q2, Q4, Q7, Q8, Q9, Q14, Q16, Q17, Q18, Q19, Q20, Q21). Six of
-them left a result for the client to finish until 2026-12-08: Q14 and
-Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a column for each
-year ("Q7 and Q9" below), and Q8 and Q19, whose last step was a
+12 of 22 run in their original form (Q1, Q3, Q5, Q6, Q8, Q9, Q10, Q11,
+Q12, Q13, Q15, Q22), six of them as the official text (Q1, Q3, Q5, Q8,
+Q9, Q22). Q8 and Q9 do since 2026-12-08, when a derived table that
+selects EXTRACT and arithmetic over columns became one that is merged
+into its query ("Q8 and Q9: the official text" below); both lost their
+rewrite then. The other 10 have a rewrite, each with the columns and
+rows of the official text (Q2, Q4, Q7, Q14, Q16, Q17, Q18, Q19, Q20,
+Q21). Rewrites left a result for the client to finish until 2026-12-08:
+Q14 and Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a column for
+each year ("Q7 and Q9" below), and Q8 and Q19, whose last step was a
 division and an addition ("Q8 and Q19" below). Q13 keeps a rewrite beside the
 original form because the rewrite is faster ("Q13" below), and so does
 Q10 since 2026-12-08 ("Q10" below). Q15 lost its
@@ -555,13 +558,12 @@ ran in their original form and no official text passed RonSQL's parser.
 
 ### What RonSQL lacks
 
-Features that keep the 12 from running in their original form
+Features that keep the 10 from running in their original form
 (`.bench_tpch missing` prints this from the registry):
 
 | Feature | Queries |
 |---------|---------|
 | IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS has no semi-join) | Q2 Q4 Q17 Q20 Q21 |
-| A derived table that computes expressions in its SELECT list (one that selects columns and SUBSTRINGs is merged, one that aggregates runs as a CTE) | Q7 Q8 Q9 |
 | Arithmetic over an aggregate in the SELECT list of a subquery (the main query computes it) | Q17 Q20 |
 | Correlated subqueries with a join inside, several correlations, a non-equality correlation, or arithmetic on the result | Q2 Q17 Q20 Q21 |
 | A subquery condition on a column of a joined table | Q2 Q18 Q21 |
@@ -1973,9 +1975,11 @@ What the key takes and refuses:
   derived table and a query on one. `EXTRACT` in WHERE is parsed and
   not evaluated, as before.
 
-The official texts of Q7, Q8 and Q9 still do not run: their derived
-table selects the EXTRACT and an arithmetic expression without
-aggregating, and Q7 also has the OR over two tables.
+When this was written the official texts of Q7, Q8 and Q9 did not
+run: their derived table selects the EXTRACT and an arithmetic
+expression without aggregating. Such a derived table is merged since
+later the same day, and Q8 and Q9 run as the official text ("Q8 and Q9:
+the official text" below). Q7 still has the OR over two tables.
 
 ### Q8 and Q19: arithmetic over aggregates in the SELECT list
 
@@ -2006,8 +2010,10 @@ How the value prints:
 
 Q8 had one row with four sums, BRAZIL and total for each of the two
 years, for the client to divide. With the year of `o_orderdate` as a
-GROUP BY key ("Q7 and Q9" above) and the quotient it has the official
-columns and rows:
+GROUP BY key ("Q7 and Q9" above) and the quotient it had the official
+columns and rows (this rewrite was removed later the same day, when the
+official text ran and was faster; see "Q8 and Q9: the official text"
+below):
 
 ```sql
 SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
@@ -2049,6 +2055,94 @@ Still written another way in the rewrites, though the SELECT list would
 now take it: Q14's `MAX(100 * promo.v / total.v)` and Q17's
 `SUM(l_extendedprice / 7)`. Their values come from CTE outputs, which
 are doubles either way, and neither was measured in the other form.
+
+### Q8 and Q9: the official text
+
+Q8 and Q9 run as the official text since 2026-12-08 (RONDB-1124). Their
+FROM clause is a derived table that selects the year of a date and an
+arithmetic expression and does not aggregate:
+
+```sql
+SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
+FROM (
+  SELECT n.n_name AS nation,
+         EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+         l.l_extendedprice * (1 - l.l_discount)
+           - ps.ps_supplycost * l.l_quantity AS amount
+  FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps,
+       orders AS o, nation AS n
+  WHERE ...
+) AS profit
+GROUP BY profit.nation, profit.o_year
+ORDER BY profit.nation, profit.o_year DESC;
+```
+
+A derived table that only selects and filters is folded into the query
+on it (`RonSQLPreparer::merge_derived_table()`, RONDB-1167). Until now
+it could select columns and SUBSTRINGs. It can now also select:
+- `EXTRACT(YEAR FROM date_column)`, which becomes an output and a GROUP
+  BY key of the query;
+- arithmetic over columns, `a * (1 - b) - c * d`. The query on the
+  derived table loads such an output in its aggregate functions
+  (`SUM(profit.amount)`), and the merge puts the expression there. An
+  expression belongs to the aggregate compiler it was built in, so the
+  main query gets a new compiler and every aggregate argument is built
+  again in it, with the expression in place of the load
+  (`rebuild_main_aggregates_for_merge()`). It reaches the arms of a
+  CASE, HAVING and arithmetic over aggregates too, which Q8 has:
+  `SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume
+  ELSE 0 END) / SUM(all_nations.volume)`.
+
+After the merge the statement is the query over the tables of the
+derived table. The data nodes and the NDB API are not involved.
+
+Scale factor 0.2, one thread, 100 requests, 2026-12-08, as the
+maintainer measured them:
+
+| Query | The official text | The rewrite it replaces |
+|-------|-------------------|-------------------------|
+| Q8 | 9.45 ms (p95 10.70), 2 rows | 88.60 ms, in the run of all queries of the same day |
+| Q9 | 104.97 ms (p95 138.17), 175 rows | 106.19 ms |
+
+Q9's official text is its rewrite once the derived table is merged, and
+takes the same time. Both rewrites were removed from the registry.
+
+Q8 is nine times faster as the official text, and the reason is the
+join order, not the feature. The official FROM clause starts with part,
+and RonSQL joins in the order written: part filtered by its type (one
+part in 150), its lineitems through `idx_lineitem_partkey_suppkey`,
+then supplier, orders, customer, the two nations and region by primary
+key, chained below lineitem. The rewrite started at the region and
+reached lineitem through the customers of the region and their orders
+of the two years, and looked at the part type only after that. By the
+TPC-H data rules the region and the two years leave about one lineitem
+in 17, the part type one in 150. A rewrite with part first was never
+tried; by this measurement it would have been the faster one. What the
+feature added is that the official text is accepted, and with it the
+order it is written in.
+
+What it shows for the other rewrites: a rewrite that starts from
+another table than the official text does deserves a run in the
+official order before it is kept.
+
+What the merge takes and refuses:
+- an arithmetic output starts with a column (`a * b`, not `2 * a` or
+  `(a + b) * c`, which are syntax errors);
+- it is used in the argument of an aggregate function of the query, and
+  nowhere else: not in its SELECT list, GROUP BY, ORDER BY, WHERE or
+  the condition of a CASE;
+- an EXTRACT output is used in the SELECT list, GROUP BY and ORDER BY,
+  not in WHERE or in an aggregate function;
+- GREATEST and LEAST are refused together with an arithmetic output;
+- a derived table with aggregate functions, GROUP BY, ORDER BY or LIMIT
+  runs as a CTE, as before, and takes neither kind of output;
+- arithmetic over columns in any other SELECT list is refused with a
+  message (it was a syntax error).
+
+`ronsql_derived_expr` has the cases, dx-12 and dx-13 with the official
+texts of Q9 and Q8 on small tables.
+
+Not recorded as run: `.bench_tpch verify q8 q9` on the original forms.
 
 ### Partitioning of lineitem and partsupp
 

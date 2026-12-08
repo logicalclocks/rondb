@@ -49,14 +49,16 @@ package shell
 // brought up to RONDB-1167 (comma joins, DATE literals and INTERVAL,
 // BETWEEN, SUBSTRING, derived tables, NOT EXISTS as an anti-join, ON
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
-// its ON equality turned around, and Q9's rewrite has the official FROM
+// its ON equality turned around, and Q9's rewrite had the official FROM
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
 // scalar subquery that reads a CTE, a comparison between the outputs of
 // two CTEs) gave Q2, Q10, Q11, Q14 and Q17 their rewritten forms and Q15
 // its original one, EXTRACT(YEAR FROM d) as a GROUP BY key gave Q7, Q8
 // and Q9 rewrites with a row for each year, and arithmetic over
-// aggregates in the SELECT list gave Q8 its quotient and Q19 its one sum;
-// each was run before it was entered.
+// aggregates in the SELECT list gave Q8 its quotient and Q19 its one sum.
+// A derived table that selects EXTRACT and arithmetic over columns is
+// merged into its query since then too, and Q8 and Q9 run the official
+// text.  Each form was run before it was entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -81,10 +83,6 @@ type tpchFeature struct {
 
 var tpchFeatures = []tpchFeature{
 	// What keeps a query from running in its original form.
-	{Key: "derived-table",
-		Text: "A derived table (a subquery in FROM) that computes an expression in its SELECT list (arithmetic, " +
-			"EXTRACT) or is joined with other tables: one that selects columns and SUBSTRINGs is merged into " +
-			"the query, one that aggregates runs as a CTE"},
 	{Key: "select-arith",
 		Text: "Arithmetic over an aggregate in the SELECT list of a subquery: (SELECT 0.5 * SUM(x) ...), (SELECT 0.2 * " +
 			"AVG(y) ...). The main query computes it: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0"},
@@ -424,11 +422,9 @@ WHERE l_shipdate >= DATE '1994-01-01'
 		Num:   7,
 		Title: "Volume shipping",
 		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
 			"the nation pair: an OR of two AND groups over two tables",
 		},
-		Missing: []string{"derived-table", "or-across-tables"},
+		Missing: []string{"or-across-tables"},
 		Dialect: []string{"alias-as"},
 		Note: "One chain along the join graph, from the supplier's nation to the customer's. The nation pair is two " +
 			"name filters and n2.n_nationkey != n1.n_nationkey (nation names are unique). The year of l_shipdate " +
@@ -471,26 +467,22 @@ GROUP BY n1.n_name, n2.n_name, l_year
 ORDER BY n1.n_name, n2.n_name, l_year;`,
 	},
 	{
-		Num:   8,
-		Title: "National market share",
-		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
-		},
-		Missing: []string{"derived-table"},
-		Dialect: []string{"alias-as"},
-		Indexes: []string{"idx_nation_regionkey"},
-		Note: "The eight tables form a star around lineitem, and the aggregation reads both sides of it (the order " +
-			"date and the supplier's nation). The chain goes from the region down to lineitem and on through part " +
-			"to partsupp, keyed from part and lineitem, so that supplier and its nation follow below part and not " +
-			"beside it; every lineitem has a partsupp row, so that join removes nothing. The year of o_orderdate is " +
-			"a GROUP BY key and mkt_share the quotient of two sums, computed in the REST server from the two " +
-			"aggregates of each year (RONDB-1124). The sums are over an expression, so the quotient is a double " +
-			"and prints with all its digits where MySQL prints eight decimals. Before, the rewrite was one row " +
-			"with four CASE sums, BRAZIL and total for each year, for the client to divide; the present form " +
-			"took a time within 5% of it and was not faster (2026-12-08). MTR has the shapes as " +
-			"ronsql_extract_key ek-18 and ronsql_select_arith sa-16; it tests a key taken from two tables for a " +
-			"CTE only.",
+		Num:     8,
+		Title:   "National market share",
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
+		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects the year of " +
+			"o_orderdate, an arithmetic expression and a column and only filters rows, so it is merged into the " +
+			"query: the year is the GROUP BY key, the expression goes into the two sums, and mkt_share is their " +
+			"quotient, computed in the REST server from the two aggregates of each year. The sums are over an " +
+			"expression, so the quotient is a double and prints with all its digits where MySQL prints eight " +
+			"decimals. The FROM order of the official text is the chain: part first, filtered by its type, " +
+			"lineitem through idx_lineitem_partkey_suppkey, then supplier, orders, customer, the two nations and " +
+			"region by their primary keys, which RonSQL chains below lineitem for the aggregation " +
+			"(star_schema_chain_plan.md, Phase 1a). It took 9.45 ms (scale factor 0.2, one thread, 100 requests, " +
+			"2 rows). There was a rewrite until then: it started at the region, reached lineitem through the " +
+			"customers of the region and their orders of the two years, and filtered on the part type after " +
+			"that; it took 88.60 ms on the same day, about nine times as long, and was removed. " +
+			"ronsql_derived_expr dx-13 has the shape.",
 		Official: `SELECT all_nations.o_year,
        SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END)
          / SUM(all_nations.volume) AS mkt_share
@@ -513,44 +505,43 @@ FROM (
 ) AS all_nations
 GROUP BY all_nations.o_year
 ORDER BY all_nations.o_year;`,
-		Rewritten: `SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
-       SUM(CASE WHEN n2.n_name = 'BRAZIL'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
-         / SUM(l.l_extendedprice * (1 - l.l_discount)) AS mkt_share
-FROM region AS r
-JOIN nation AS n1 ON n1.n_regionkey = r.r_regionkey
-JOIN customer AS c ON c.c_nationkey = n1.n_nationkey
-JOIN orders AS o ON o.o_custkey = c.c_custkey
-JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
-JOIN part AS p ON p.p_partkey = l.l_partkey
-JOIN partsupp AS ps ON ps.ps_partkey = p.p_partkey AND ps.ps_suppkey = l.l_suppkey
-JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
-JOIN nation AS n2 ON n2.n_nationkey = s.s_nationkey
-WHERE r.r_name = 'AMERICA'
-  AND o.o_orderdate >= '1995-01-01'
-  AND o.o_orderdate <= '1996-12-31'
-  AND p.p_type = 'ECONOMY ANODIZED STEEL'
-GROUP BY o_year
-ORDER BY o_year;`,
+		Original: `SELECT all_nations.o_year,
+       SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END)
+         / SUM(all_nations.volume) AS mkt_share
+FROM (
+  SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+         l.l_extendedprice * (1 - l.l_discount) AS volume,
+         n2.n_name AS nation
+  FROM part AS p, supplier AS s, lineitem AS l, orders AS o, customer AS c,
+       nation AS n1, nation AS n2, region AS r
+  WHERE p.p_partkey = l.l_partkey
+    AND s.s_suppkey = l.l_suppkey
+    AND l.l_orderkey = o.o_orderkey
+    AND o.o_custkey = c.c_custkey
+    AND c.c_nationkey = n1.n_nationkey
+    AND n1.n_regionkey = r.r_regionkey
+    AND r.r_name = 'AMERICA'
+    AND s.s_nationkey = n2.n_nationkey
+    AND o.o_orderdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31'
+    AND p.p_type = 'ECONOMY ANODIZED STEEL'
+) AS all_nations
+GROUP BY all_nations.o_year
+ORDER BY all_nations.o_year;`,
 	},
 	{
-		Num:   9,
-		Title: "Product type profit",
-		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
-		},
-		Missing: []string{"derived-table"},
+		Num:     9,
+		Title:   "Product type profit",
 		Indexes: []string{"idx_lineitem_partkey_suppkey"},
-		Note: "The rewrite has the official FROM clause and WHERE equalities: part first, filtered by its " +
-			"LIKE, lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, orders and nation by " +
-			"their primary keys. partsupp and orders take their keys from lineitem and nation from supplier, so " +
-			"they would be branches; RonSQL chains them below supplier for the aggregation " +
-			"(star_schema_chain_plan.md, Phase 1a), and nation, the last table, has every table it reads above " +
-			"it. The year of o_orderdate is a GROUP BY key (RONDB-1124), a linked value from orders. Before, the " +
-			"rewrite had a profit column for each of the seven years, seven CASE sums in every row; the form with " +
-			"the key took 106.19 against 111.15 ms (scale factor 0.2, 2026-12-08). MTR has the shape as " +
-			"ronsql_extract_key ek-19.",
+		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects a column, the " +
+			"year of o_orderdate and an arithmetic expression and only filters rows, so it is merged into the " +
+			"query: the year is a GROUP BY key and the expression the argument of the sum. Part comes first, " +
+			"filtered by its LIKE, then lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, " +
+			"orders and nation by their primary keys. partsupp and orders take their keys from lineitem and " +
+			"nation from supplier, so they would be branches; RonSQL chains them below supplier for the " +
+			"aggregation (star_schema_chain_plan.md, Phase 1a), and nation, the last table, has every table it " +
+			"reads above it. It took 104.97 ms (scale factor 0.2, one thread, 100 requests, 175 rows). The " +
+			"rewrite it replaces was the same statement without the derived table (106.19 ms) and was removed. " +
+			"ronsql_derived_expr dx-12 has the shape.",
 		Official: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
 FROM (
   SELECT n.n_name AS nation,
@@ -567,19 +558,22 @@ FROM (
 ) AS profit
 GROUP BY profit.nation, profit.o_year
 ORDER BY profit.nation, profit.o_year DESC;`,
-		Rewritten: `SELECT n.n_name AS nation,
-       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
-       SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS sum_profit
-FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps, orders AS o, nation AS n
-WHERE s.s_suppkey = l.l_suppkey
-  AND ps.ps_suppkey = l.l_suppkey
-  AND ps.ps_partkey = l.l_partkey
-  AND p.p_partkey = l.l_partkey
-  AND o.o_orderkey = l.l_orderkey
-  AND s.s_nationkey = n.n_nationkey
-  AND p.p_name LIKE '%green%'
-GROUP BY n.n_name, o_year
-ORDER BY n.n_name, o_year DESC;`,
+		Original: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
+FROM (
+  SELECT n.n_name AS nation,
+         EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+         l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity AS amount
+  FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps, orders AS o, nation AS n
+  WHERE s.s_suppkey = l.l_suppkey
+    AND ps.ps_suppkey = l.l_suppkey
+    AND ps.ps_partkey = l.l_partkey
+    AND p.p_partkey = l.l_partkey
+    AND o.o_orderkey = l.l_orderkey
+    AND s.s_nationkey = n.n_nationkey
+    AND p.p_name LIKE '%green%'
+) AS profit
+GROUP BY profit.nation, profit.o_year
+ORDER BY profit.nation, profit.o_year DESC;`,
 	},
 	{
 		Num:     10,
