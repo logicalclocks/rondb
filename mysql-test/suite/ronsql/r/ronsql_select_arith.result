@@ -344,10 +344,10 @@ Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 
 === sa-e7: a MAX of a string column and of a date column as operand ===
-a
 Error handling: RPE
 ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
-a
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
 Error handling: RPE
 ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
 

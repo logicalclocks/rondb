@@ -39,7 +39,8 @@
 #   sa-e4  an expression without an aggregate
 #   sa-e5  a column outside an aggregate (a syntax error)
 #   sa-e6  DIV and % (syntax errors)
-#   sa-e7  a MAX of a string column and of a date column as operand
+#   sa-e7  a MAX of a string column and of a date column as operand,
+#          refused when the statement is prepared: also for no rows
 #   sa-e8  the alias of the output in HAVING
 #   sa-e9  a constant with a fraction inside an aggregate (a syntax error)
 
@@ -277,6 +278,8 @@ EOF
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(pet) + 1 AS a FROM sa_t;" 2>&1
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(d) + 0 AS a FROM sa_t;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT grp, 2 * (MIN(pet) - 1) AS a FROM sa_t WHERE id < 0 GROUP BY grp;" 2>&1
 
 --echo
 --echo === sa-e8: the alias of the output in HAVING ===

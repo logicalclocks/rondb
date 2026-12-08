@@ -358,6 +358,9 @@ private:
   // it is not an exact number (a double, or NULL).
   void evaluate_expression_output(const ConditionalExpression* expr,
                                   HavingValue& out, int& scale);
+  // Refuses, when the statement is prepared, an EXPRESSION output with a
+  // MIN or MAX of a string, date or time column as an operand.
+  void check_expression_operands(const ConditionalExpression* expr) const;
   void print_expression_result(std::ostream& out,
                                const ConditionalExpression* expr);
   // The value print_expression_result() prints, or NaN where it prints

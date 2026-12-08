@@ -508,6 +508,7 @@ ResultPrinter::compile()
         break;
       case Outputs::Type::EXPRESSION:
         // RONDB-1124: the aggregates of the expression, as for HAVING
+        check_expression_operands(o->expression.expr);
         scan_having_max_agg(o->expression.expr, number_of_aggregates);
         break;
       default:
@@ -3969,6 +3970,47 @@ ResultPrinter::evaluate_having_value(const ConditionalExpression* expr,
  */
 static const int EXPRESSION_NOT_EXACT = -1;
 static const int EXPRESSION_MAX_SCALE = 30;
+static const char* const EXPRESSION_OPERAND_NOT_NUMERIC =
+    "Arithmetic in the SELECT list is supported over numeric aggregates "
+    "only, not over a MIN or MAX of a string, date or time column.";
+
+/*
+ * The operands of an EXPRESSION output are numbers.  A MIN or MAX of a
+ * string, date or time column is refused here, when the statement is
+ * prepared (compile()), so that the refusal does not depend on the rows:
+ * evaluate_expression_output() meets such a value only with the first
+ * group, after the header of the result, and never for an empty result.
+ * The type of the argument is found as having_aggregate_value() finds it.
+ */
+void
+ResultPrinter::check_expression_operands(const ConditionalExpression* expr)
+    const
+{
+  if (expr == NULL)
+    return;
+  switch (expr->op)
+  {
+  case T_MIN:
+  case T_MAX:
+  {
+    int fsp = 0;
+    if (string_arg_charset(expr->having_agg.arg) != NULL ||
+        expr_temporal(expr->having_agg.arg, fsp) != TemporalDisplay::NONE)
+      throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                                 EXPRESSION_OPERAND_NOT_NUMERIC);
+    return;
+  }
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+    check_expression_operands(expr->args.left);
+    check_expression_operands(expr->args.right);
+    return;
+  default:
+    return;
+  }
+}
 
 int
 ronsql_printer_internal::expression_result_scale(TokenKind op, int left,
@@ -4077,13 +4119,12 @@ ResultPrinter::evaluate_expression_output(const ConditionalExpression* expr,
     ronsql_bug("A SELECT expression has a node that is not an aggregate, a "
                "constant or arithmetic.");
   }
+  // check_expression_operands() refuses these when the statement is
+  // prepared; this is for a value it did not foresee.
   if (out.kind == HavingValue::Kind::STRING ||
       out.kind == HavingValue::Kind::TEMPORAL)
-    throw RonSQLPermanentError(
-        RonSQLErrorClass::UNSUPPORTED,
-        "Arithmetic in the SELECT list is supported over numeric "
-        "aggregates only, not over a MIN or MAX of a string, date or time "
-        "column.");
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               EXPRESSION_OPERAND_NOT_NUMERIC);
   if (out.kind != HavingValue::Kind::EXACT)
     scale = EXPRESSION_NOT_EXACT;
 }
