@@ -536,7 +536,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q18 large volume customer | no | yes, CTE scan with lookups | same (last column named `sum_qty`) |
 | Q19 discounted revenue | no | yes, three `SUM(CASE)` | three sums, the client adds |
 | Q20 part promotion | no | yes, CTE scan and HAVING | same |
-| Q21 waiting suppliers | no | yes, two CTEs | same |
+| Q21 waiting suppliers | no | yes, two CTEs with a group per waiting line ("Q21" below) | same |
 | Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
 10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
@@ -1831,6 +1831,78 @@ schema, `ronsql_cte_dd_expr_agg` ea-14 the AVG over the output of
 another CTE, and ea-15 the form with three CTEs (a CTE aggregate over an
 expression that reads the outputs of two CTEs).
 
+### Q21: the CTEs restricted to the waiting lines
+
+Q21's rewritten form changed on 2026-12-08. No new feature was needed.
+The form before had two CTEs that grouped all of lineitem by order
+(`MIN(l_suppkey)` and `MAX(l_suppkey)` over an order's lines, and over
+its late lines): two scans of the table and two CTEs with a group per
+order, 300,000 each at scale factor 0.2. The main query then looked both
+up for the few lines it asks about.
+
+Only the late lines of the nation's suppliers in orders with status F
+matter. The present form restricts both CTEs to them through the join
+chain and reads the lines of each such order by the order key:
+
+```sql
+WITH os AS (
+  SELECT l1.l_orderkey AS ok, l1.l_linenumber AS ln, s.s_name AS sname,
+         MIN(l2.l_suppkey) AS mn, MAX(l2.l_suppkey) AS mx
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
+  JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
+  JOIN lineitem AS l2 ON l2.l_orderkey = o.o_orderkey
+  WHERE n.n_name = 'SAUDI ARABIA'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND o.o_orderstatus = 'F'
+  GROUP BY l1.l_orderkey, l1.l_linenumber, s.s_name),
+ls AS (
+  -- the same chain, with AND l2.l_receiptdate > l2.l_commitdate,
+  -- grouped by l1.l_orderkey, l1.l_linenumber: lmn, lmx
+  ...)
+SELECT os.sname AS s_name, COUNT(*) AS numwait
+FROM os
+JOIN ls ON ls.ok = os.ok AND ls.ln = os.ln
+WHERE os.mn <> os.mx
+  AND ls.lmn = ls.lmx
+GROUP BY os.sname
+ORDER BY numwait DESC, s_name
+LIMIT 100;
+```
+
+(The registry has the statement in full; RonSQL takes no comment.)
+
+- A group is a waiting line: a late line of one of the nation's
+  suppliers in an order with status F.
+- `os.mn <> os.mx`: the order has a line of another supplier (the
+  EXISTS).
+- `ls.lmn = ls.lmx`: of the order's late lines all are of one supplier,
+  which is the line's own, since that line is late (the NOT EXISTS).
+
+Scale factor 0.2, one thread, 2026-12-08, both forms on the same build:
+
+| Form | RonSQL | Rows |
+|------|--------|------|
+| Before: two CTEs over all of lineitem | 197.81 ms, p95 241.32 ms | 76 |
+| The present form | 102.20 ms, p95 107.36 ms | 76 |
+
+The form before took 480 ms on 2026-11-30, on an older build. The
+estimate for the present form was under 100 ms. The benchmark compared
+row counts; `.bench_tpch verify q21` compares the rows.
+
+What it shows beyond Q21: a CTE built over a whole table for a main
+query that asks about a small part of it can be built for that part,
+when the part can be reached by a join chain in the CTE body. It is the
+lesson of Q10 and Q15 from the other side.
+
+Both CTEs still run the same chain. Two things would let one pass do:
+a CASE in an aggregate that is a CTE output, with the comparison of the
+two dates as its condition, so that one CTE holds all four values; or an
+index scan below a scanned CTE, so that the second CTE reads the lines
+of the first one's orders instead of the chain. RonSQL has neither; the
+second is the unfinished data node path of `cte_filter_phase_n1.md`.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
@@ -2092,7 +2164,11 @@ as a difference from MySQL, not as an error:
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
-- CTEs of about 1.5M groups at SF 1 (Q18, Q21; `ronsql_large` proves 100k).
+- a CTE body that reads one table twice, the second time by a scan
+  below a lookup below a scan (Q21 rewritten, run on 2026-12-08 with the
+  row count of the form before; none found by a text scan for a second
+  alias of lineitem);
+- a CTE of about 1.5M groups at SF 1 (Q18; `ronsql_large` proves 100k).
 
 ## Known risks / scaling notes
 

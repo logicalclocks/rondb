@@ -1065,9 +1065,13 @@ ORDER BY s.s_name;`,
 		},
 		Missing: []string{"subquery-correlation", "subquery-joined", "subquery-cap"},
 		Dialect: []string{"alias-as"},
-		Note: "Both subqueries are facts about the order: another supplier has a line when MIN(l_suppkey) <> " +
-			"MAX(l_suppkey) over its lines, and no other supplier is late when MIN = MAX over its late lines. Two " +
-			"CTEs keyed on the order hold them (about 1.5M groups each at scale factor 1; MTR proves 100k).",
+		Note: "Both subqueries are facts about the order of a waiting line: another supplier has a line when " +
+			"MIN(l_suppkey) <> MAX(l_suppkey) over the order's lines, and no other supplier is late when MIN = " +
+			"MAX over its late lines. Two CTEs hold them, with a group per waiting line: each goes from the " +
+			"nation through supplier, the supplier's late lines and their orders with status F, and reads the " +
+			"lines of each such order by the order key. The rewrite before grouped all of lineitem by order in " +
+			"both CTEs (about 1.5M groups each at scale factor 1) and took twice as long (198 against 102 ms at " +
+			"scale factor 0.2). A text scan found no MTR case with a CTE body that reads one table twice.",
 		Official: `SELECT s.s_name, COUNT(*) AS numwait
 FROM supplier AS s, lineitem AS l1, orders AS o, nation AS n
 WHERE s.s_suppkey = l1.l_suppkey
@@ -1086,29 +1090,38 @@ WHERE s.s_suppkey = l1.l_suppkey
 GROUP BY s.s_name
 ORDER BY numwait DESC, s.s_name
 LIMIT 100;`,
-		Rewritten: `WITH ord_supp AS (
-  SELECT l_orderkey AS ok, MIN(l_suppkey) AS mn, MAX(l_suppkey) AS mx
-  FROM lineitem
-  GROUP BY l_orderkey),
-late_supp AS (
-  SELECT l_orderkey AS ok, MIN(l_suppkey) AS lmn, MAX(l_suppkey) AS lmx
-  FROM lineitem
-  WHERE l_receiptdate > l_commitdate
-  GROUP BY l_orderkey)
-SELECT s.s_name, COUNT(*) AS numwait
-FROM nation AS n
-JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
-JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
-JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
-JOIN ord_supp ON ord_supp.ok = o.o_orderkey
-JOIN late_supp ON late_supp.ok = o.o_orderkey
-WHERE n.n_name = 'SAUDI ARABIA'
-  AND l1.l_receiptdate > l1.l_commitdate
-  AND o.o_orderstatus = 'F'
-  AND ord_supp.mn <> ord_supp.mx
-  AND late_supp.lmn = late_supp.lmx
-GROUP BY s.s_name
-ORDER BY numwait DESC, s.s_name
+		Rewritten: `WITH os AS (
+  SELECT l1.l_orderkey AS ok, l1.l_linenumber AS ln, s.s_name AS sname,
+         MIN(l2.l_suppkey) AS mn, MAX(l2.l_suppkey) AS mx
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
+  JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
+  JOIN lineitem AS l2 ON l2.l_orderkey = o.o_orderkey
+  WHERE n.n_name = 'SAUDI ARABIA'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND o.o_orderstatus = 'F'
+  GROUP BY l1.l_orderkey, l1.l_linenumber, s.s_name),
+ls AS (
+  SELECT l1.l_orderkey AS ok, l1.l_linenumber AS ln,
+         MIN(l2.l_suppkey) AS lmn, MAX(l2.l_suppkey) AS lmx
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
+  JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
+  JOIN lineitem AS l2 ON l2.l_orderkey = o.o_orderkey
+  WHERE n.n_name = 'SAUDI ARABIA'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND o.o_orderstatus = 'F'
+    AND l2.l_receiptdate > l2.l_commitdate
+  GROUP BY l1.l_orderkey, l1.l_linenumber)
+SELECT os.sname AS s_name, COUNT(*) AS numwait
+FROM os
+JOIN ls ON ls.ok = os.ok AND ls.ln = os.ln
+WHERE os.mn <> os.mx
+  AND ls.lmn = ls.lmx
+GROUP BY os.sname
+ORDER BY numwait DESC, s_name
 LIMIT 100;`,
 	},
 	{
