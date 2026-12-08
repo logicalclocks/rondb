@@ -51,8 +51,9 @@ package shell
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
 // its ON equality turned around, and Q9's rewrite has the official FROM
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
-// scalar subquery that reads a CTE) gave Q10 and Q11 their rewritten
-// forms and Q15 its original one; each was run before it was entered.
+// scalar subquery that reads a CTE) gave Q10, Q11 and Q17 their
+// rewritten forms and Q15 its original one; each was run before it was
+// entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -893,12 +894,18 @@ ORDER BY supplier_cnt DESC, pgrp.b, pgrp.t, pgrp.sz;`,
 			"the correlated subquery: its key is on part and the compared column on lineitem, and it would " +
 				"return one row per part, far over the 1000-row limit",
 		},
-		Missing:   []string{"select-arith", "subquery-correlation", "subquery-cap"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "one row per qualifying lineitem; the client sums price and divides by 7.0",
-		Note: "l_quantity < 0.2 * avg is a stored DECIMAL against a CTE output with arithmetic: only HAVING takes " +
-			"that, and HAVING works per group, so the statement groups by the lineitem key. 5 * q < avg is the same " +
-			"test with an integer. The official form needs the same index on the MySQL server to finish.",
+		Missing: []string{"select-arith", "subquery-correlation", "subquery-cap"},
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
+		Note: "The first CTE reads part and lineitem once and has a row per line of the parts, with the line's " +
+			"quantity and its price over 7. The second takes the average quantity per part from it. The third " +
+			"puts the two beside each other as one output, 5 * quantity - average (RONDB-1124: an aggregate over " +
+			"an expression as a CTE output), since l_quantity < 0.2 * avg compares the outputs of two CTEs, " +
+			"which RonSQL refuses; 5 * q < avg is the same test with an integer. The main query sums the lines " +
+			"where that output is below 0, in the data nodes. The result is the official one, avg_yearly, in " +
+			"doubles: SUM(price / 7) for SUM(price) / 7.0. The rewrite before read part twice and returned a " +
+			"row per qualifying line for the client to sum. No MTR test has AVG over the output of another CTE, " +
+			"nor a CTE aggregate over an expression that reads the outputs of two CTEs. The official form needs " +
+			"the same index on the MySQL server to finish.",
 		Official: `SELECT SUM(l.l_extendedprice) / 7.0 AS avg_yearly
 FROM lineitem AS l, part AS p
 WHERE p.p_partkey = l.l_partkey
@@ -906,19 +913,28 @@ WHERE p.p_partkey = l.l_partkey
   AND l.l_quantity < (
     SELECT 0.2 * AVG(l2.l_quantity) FROM lineitem AS l2
     WHERE l2.l_partkey = p.p_partkey);`,
-		Rewritten: `WITH part_avg AS (
-  SELECT pt.p_partkey AS pk, AVG(l2.l_quantity) AS aq
-  FROM part AS pt
-  JOIN lineitem AS l2 ON l2.l_partkey = pt.p_partkey
-  WHERE pt.p_brand = 'Brand#23' AND pt.p_container = 'MED BOX'
-  GROUP BY pt.p_partkey)
-SELECT l.l_orderkey, l.l_linenumber, SUM(l.l_extendedprice) AS price
-FROM part AS p
-JOIN lineitem AS l ON l.l_partkey = p.p_partkey
-JOIN part_avg ON part_avg.pk = l.l_partkey
-WHERE p.p_brand = 'Brand#23' AND p.p_container = 'MED BOX'
-GROUP BY l.l_orderkey, l.l_linenumber
-HAVING MAX(5 * l.l_quantity - part_avg.aq) < 0;`,
+		Rewritten: `WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(l.l_extendedprice / 7) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_brand = 'Brand#23' AND p.p_container = 'MED BOX'
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li
+  GROUP BY li.pk),
+cand AS (
+  SELECT li.ok AS ok, li.ln AS ln,
+         SUM(li.yearly) AS yearly,
+         MAX(5 * li.q - part_avg.aq) AS d
+  FROM li
+  JOIN part_avg ON part_avg.pk = li.pk
+  GROUP BY li.ok, li.ln)
+SELECT SUM(cand.yearly) AS avg_yearly
+FROM cand
+WHERE cand.d < 0;`,
 	},
 	{
 		Num:   18,
