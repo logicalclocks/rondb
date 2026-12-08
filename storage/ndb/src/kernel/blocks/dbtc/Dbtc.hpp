@@ -1318,9 +1318,9 @@ class Dbtc : public SimulatedBlock {
      * this USER, also one that names none, and one that names another
      * USER aborts the transaction.
      * m_queuedDatabasePtrI cannot stand in for it: releaseDirtyRead
-     * releases it when a dirty read completes with nothing else
-     * outstanding, while later operations of the transaction may still
-     * wait in the rate queue.
+     * releases it when a dirty read is sent with nothing else of the
+     * transaction outstanding or queued, so it can be unset between two
+     * batches of the transaction.
      */
     Uint32 m_user_id;
     Uint32 m_user_id_version;

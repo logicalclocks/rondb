@@ -6184,7 +6184,16 @@ void Dbtc::releaseDirtyRead(Signal *signal,
       release_count_parallel_transactions(apiConnectptr.p);
     }
     jam();
-    release_api_ref(signal, apiConnectptr, __LINE__);
+    /**
+     * Operations of the transaction that wait in the rate queue, or that
+     * the queue handler has re-sent, are counted on the database record
+     * the transaction holds, so it keeps the record until the last of
+     * them has been sent.
+     */
+    if (apiConnectptr.p->m_num_queued == 0 &&
+        apiConnectptr.p->m_num_queued_outstanding == 0) {
+      release_api_ref(signal, apiConnectptr, __LINE__);
+    }
     return;
   }
 
