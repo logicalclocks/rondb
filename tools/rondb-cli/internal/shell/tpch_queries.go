@@ -51,9 +51,9 @@ package shell
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
 // its ON equality turned around, and Q9's rewrite has the official FROM
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
-// scalar subquery that reads a CTE) gave Q10, Q11, Q14 and Q17 their
-// rewritten forms and Q15 its original one; each was run before it was
-// entered.
+// scalar subquery that reads a CTE, a comparison between the outputs of
+// two CTEs) gave Q2, Q10, Q11, Q14 and Q17 their rewritten forms and Q15
+// its original one; each was run before it was entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -238,13 +238,13 @@ ORDER BY l_returnflag, l_linestatus;`,
 			"decorrelated it would return one row per part, far over the 1000-row limit",
 		},
 		Missing: []string{"subquery-joined", "subquery-correlation", "subquery-cap"},
-		Note: "The rewrite reads part once: the first CTE has a row per part and European supplier, the second takes " +
-			"the minimum per part from it, the third puts the two costs beside each other (DOUBLE outputs of one CTE, " +
-			"so they can be compared), and the main query filters and sorts the third, with no join. The first CTE " +
-			"reads supplier and nation for every row, so it carries the columns of the result as GROUP BY columns " +
-			"and the third carries them on: reading the two tables again in the main query took 0.3 of 7.5 ms more " +
-			"at scale factor 0.2. No MTR test covers a CTE scan joined to a CTE lookup inside a CTE body, MIN over a " +
-			"looked-up CTE output or DOUBLE = DOUBLE between two outputs of a CTE.",
+		Note: "The rewrite reads part once. The first CTE has a row per part and European supplier; it reads " +
+			"supplier and nation for every row, so it carries the columns of the result as GROUP BY columns. The " +
+			"second takes the lowest cost per part from it. The main query scans the first and looks up the " +
+			"second, and the data nodes compare the two costs in the filter of that lookup (RONDB-1124: a " +
+			"comparison between the outputs of two CTEs; ronsql_cte_dd_cte_vs_cte cc-02 has the shape). Until " +
+			"that comparison existed, a third CTE put the two costs beside each other for the main query to " +
+			"filter.",
 		Official: `SELECT s.s_acctbal, s.s_name, n.n_name, p.p_partkey, p.p_mfgr,
        s.s_address, s.s_phone, s.s_comment
 FROM part AS p, supplier AS s, partsupp AS ps, nation AS n, region AS r
@@ -276,22 +276,14 @@ LIMIT 100;`,
 min_cost AS (
   SELECT eu.pk AS mpk, MIN(eu.cost) AS mc
   FROM eu
-  GROUP BY eu.pk),
-cand AS (
-  SELECT eu.pk AS cpk, eu.sk AS csk, eu.mfgr AS cmfgr,
-         eu.acctbal AS cacctbal, eu.sname AS csname, eu.addr AS caddr,
-         eu.phone AS cphone, eu.scomment AS ccomment, eu.nname AS cnname,
-         MIN(eu.cost) AS cost, MIN(min_cost.mc) AS mincost
-  FROM eu
-  JOIN min_cost ON min_cost.mpk = eu.pk
-  GROUP BY eu.pk, eu.sk, eu.mfgr, eu.acctbal, eu.sname, eu.addr,
-           eu.phone, eu.scomment, eu.nname)
-SELECT cand.cacctbal AS s_acctbal, cand.csname AS s_name, cand.cnname AS n_name,
-       cand.cpk AS p_partkey, cand.cmfgr AS p_mfgr, cand.caddr AS s_address,
-       cand.cphone AS s_phone, cand.ccomment AS s_comment
-FROM cand
-WHERE cand.cost = cand.mincost
-ORDER BY cand.cacctbal DESC, cand.cnname, cand.csname, cand.cpk
+  GROUP BY eu.pk)
+SELECT eu.acctbal AS s_acctbal, eu.sname AS s_name, eu.nname AS n_name,
+       eu.pk AS p_partkey, eu.mfgr AS p_mfgr, eu.addr AS s_address,
+       eu.phone AS s_phone, eu.scomment AS s_comment
+FROM eu
+JOIN min_cost ON min_cost.mpk = eu.pk
+WHERE eu.cost = min_cost.mc
+ORDER BY eu.acctbal DESC, eu.nname, eu.sname, eu.pk
 LIMIT 100;`,
 	},
 	{
@@ -897,14 +889,15 @@ ORDER BY supplier_cnt DESC, pgrp.b, pgrp.t, pgrp.sz;`,
 		Missing: []string{"select-arith", "subquery-correlation", "subquery-cap"},
 		Indexes: []string{"idx_lineitem_partkey_suppkey"},
 		Note: "The first CTE reads part and lineitem once and has a row per line of the parts, with the line's " +
-			"quantity and its price over 7. The second takes the average quantity per part from it. The third " +
-			"puts the two beside each other as one output, 5 * quantity - average (RONDB-1124: an aggregate over " +
-			"an expression as a CTE output), since l_quantity < 0.2 * avg compares the outputs of two CTEs, " +
-			"which RonSQL refuses; 5 * q < avg is the same test with an integer. The main query sums the lines " +
-			"where that output is below 0, in the data nodes. The result is the official one, avg_yearly, in " +
-			"doubles: SUM(price / 7) for SUM(price) / 7.0. The rewrite before read part twice and returned a " +
-			"row per qualifying line for the client to sum. ronsql_cte_dd_expr_agg ea-14 and ea-15 have the " +
-			"shape. The official form needs the same index on the MySQL server to finish.",
+			"quantity, five times it and its price over 7 (RONDB-1124: aggregates over an expression as CTE " +
+			"outputs). The second takes the average quantity per part from it. The main query scans the first, " +
+			"looks up the second and sums the lines where five times the quantity is below the average, which " +
+			"is l_quantity < 0.2 * avg with an integer. The data nodes make that comparison in the filter of " +
+			"the lookup (a comparison between the outputs of two CTEs; ronsql_cte_dd_cte_vs_cte cc-01 has the " +
+			"shape). The result is the official one, avg_yearly, in doubles: SUM(price / 7) for SUM(price) / " +
+			"7.0. A form with a third CTE that put the two values into one row took about 0.3 ms more (4.10 " +
+			"against 3.87 ms). The rewrite before read part twice and returned a row per qualifying line for " +
+			"the client to sum. The official form needs the same index on the MySQL server to finish.",
 		Official: `SELECT SUM(l.l_extendedprice) / 7.0 AS avg_yearly
 FROM lineitem AS l, part AS p
 WHERE p.p_partkey = l.l_partkey
@@ -915,6 +908,7 @@ WHERE p.p_partkey = l.l_partkey
 		Rewritten: `WITH li AS (
   SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
          SUM(l.l_quantity) AS q,
+         SUM(5 * l.l_quantity) AS q5,
          SUM(l.l_extendedprice / 7) AS yearly
   FROM part AS p
   JOIN lineitem AS l ON l.l_partkey = p.p_partkey
@@ -923,17 +917,11 @@ WHERE p.p_partkey = l.l_partkey
 part_avg AS (
   SELECT li.pk AS pk, AVG(li.q) AS aq
   FROM li
-  GROUP BY li.pk),
-cand AS (
-  SELECT li.ok AS ok, li.ln AS ln,
-         SUM(li.yearly) AS yearly,
-         MAX(5 * li.q - part_avg.aq) AS d
-  FROM li
-  JOIN part_avg ON part_avg.pk = li.pk
-  GROUP BY li.ok, li.ln)
-SELECT SUM(cand.yearly) AS avg_yearly
-FROM cand
-WHERE cand.d < 0;`,
+  GROUP BY li.pk)
+SELECT SUM(li.yearly) AS avg_yearly
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+WHERE li.q5 < part_avg.aq;`,
 	},
 	{
 		Num:   18,

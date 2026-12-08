@@ -517,7 +517,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Query | Original | Rewritten | Result of the rewrite |
 |-------|----------|-----------|-----------------------|
 | Q1 pricing summary | yes, the official text | yes (table scan asked for with `USE INDEX ()`) | same |
-| Q2 minimum cost supplier | no | yes, three CTEs, part read once; the main query filters and sorts the last one | same |
+| Q2 minimum cost supplier | no | yes, two CTEs, part read once; the main query scans the first, looks up the second and compares their costs ("Q2" below) | same |
 | Q3 shipping priority | yes, the official text | | |
 | Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
@@ -532,7 +532,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q14 promotion effect | no | yes, two CTEs without GROUP BY and their quotient in one aggregate ("Q14" below) | same (in doubles) |
 | Q15 top supplier | yes, `revenue0` first in FROM ("Q15" below) | | |
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
-| Q17 small-quantity revenue | no | yes, three CTEs, part and lineitem read once ("Q17" below) | same (in doubles) |
+| Q17 small-quantity revenue | no | yes, two CTEs, part and lineitem read once; the main query compares their outputs ("Q17" below) | same (in doubles) |
 | Q18 large volume customer | no | yes, CTE scan with lookups | same (last column named `sum_qty`) |
 | Q19 discounted revenue | no | yes, three `SUM(CASE)` | three sums, the client adds |
 | Q20 part promotion | no | yes, CTE scan and HAVING | same |
@@ -593,12 +593,15 @@ output and a subquery that reads the CTE. Both exist since 2026-12-07
 ("Q11" below), the second for the first table in FROM only. The official
 Q15 has `supplier` first, so its original form has `revenue0` first
 ("Q15" below). Q17 was thought to need HAVING in a CTE body. It does
-not: its test is an expression aggregate that is a CTE output, and the
-scan of that CTE is filtered on it ("Q17" below). Still refused: a
-subquery that reads a CTE in HAVING or in a CTE body, one compared with
-a column of a table that is not first in FROM, and a comparison between
-the outputs of two CTEs. No TPC-H query needs the first two; the third
-would save Q17 its third CTE.
+not: the factor of its test is in an expression aggregate that is a CTE
+output, and the test compares the outputs of two CTEs ("Q17" below).
+Still refused, and needed by no TPC-H query: a subquery that reads a CTE
+in HAVING or in a CTE body, and one compared with a column of a table
+that is not first in FROM. A comparison between the outputs of two CTEs
+exists since 2026-12-08, between the CTE that is first in FROM and a CTE
+joined below it. It took a CTE out of Q2, whose time did not change,
+and out of Q17, which became about 0.3 ms faster ("Q2" and "Q17"
+below).
 
 Rules that shaped the rewrites, each found in the preparer:
 
@@ -610,8 +613,11 @@ Rules that shaped the rewrites, each found in the preparer:
 - A stored DECIMAL column cannot be compared with a CTE output, and no
   comparison with a CTE output takes arithmetic; HAVING over an aggregate
   expression does (Q20), and so does an aggregate that is a CTE output,
-  on which the scan of that CTE can then be filtered in the data nodes
-  (Q17). The exception since 2026-12-07: a scalar
+  on which the scan of that CTE can then be filtered in the data nodes.
+  Since 2026-12-08 an output of the scanned CTE that is first in FROM
+  can be compared with an output of a CTE joined below it, one column on
+  each side; a factor goes into the CTE output (Q2, Q17). The exception
+  since 2026-12-07: a scalar
   subquery over a CTE, alone or with one numeric constant by `+ - * /`,
   compared with an output of the CTE that is first in FROM (Q11, Q15).
 - A CASE condition is one comparison, a flat AND or a flat OR; its atoms
@@ -728,6 +734,36 @@ Tried the same day and not taken:
   list of constants does not scale.
 - **An index on `p_size`:** not an index TPC-H allows (clause 1.5.7), so
   not created.
+
+**2026-12-08: the third CTE goes.** `cand` existed only to put `eu.cost`
+beside `min_cost.mc` in one row, so that the main query could compare
+them. A comparison between the outputs of two CTEs (RONDB-1124, the same
+day) is written into the filter of the CTE that is looked up, with the
+column of the scanned CTE as a linked projection; the data nodes and the
+NDB API needed no change (`testCteNdbApiFilter` Test 41). The main query
+is now
+
+```sql
+SELECT eu.acctbal AS s_acctbal, eu.sname AS s_name, eu.nname AS n_name,
+       eu.pk AS p_partkey, eu.mfgr AS p_mfgr, eu.addr AS s_address,
+       eu.phone AS s_phone, eu.scomment AS s_comment
+FROM eu
+JOIN min_cost ON min_cost.mpk = eu.pk
+WHERE eu.cost = min_cost.mc
+ORDER BY eu.acctbal DESC, eu.nname, eu.sname, eu.pk
+LIMIT 100;
+```
+
+Scale factor 0.2, one thread, 100 requests, both forms on the same
+build: 3.28 ms (p95 4.23 ms) for the new form, 3.29 ms (p95 4.11 ms) for
+the form with `cand`. The third CTE cost nothing that the runs show; the
+new form is in the registry because it has one CTE less. An earlier run
+of the new form took 3.42 ms; MySQL takes 29.08 ms for the statement; 99
+rows on both engines. (The 7.14 ms of 2026-12-03 were on an older
+build.) The two costs are the same DOUBLE on both sides (a MIN, and the
+MIN of those), so the `=` is exact. MTR case `ronsql_cte_dd_cte_vs_cte` cc-02 has
+the shape. The benchmark compared row counts; `.bench_tpch verify q2`
+compares the rows.
 
 ### Q3: two thirds are the join to lineitem
 
@@ -1711,7 +1747,7 @@ on a tie. It reads `supplier` once per lineitem row of the quarter
 time to the first batch. The original form is 3.8 times faster and
 exact, so the rewrite had no use left.
 
-### Q17: part and lineitem read once, the test as a CTE output
+### Q17: part and lineitem read once, two CTEs
 
 Q17's rewritten form changed on 2026-12-08 (RONDB-1124), and its result
 is now the official one. The form before had the average quantity per
@@ -1725,6 +1761,7 @@ twice, once for the CTE and once for the main query. The present form:
 WITH li AS (
   SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
          SUM(l.l_quantity) AS q,
+         SUM(5 * l.l_quantity) AS q5,
          SUM(l.l_extendedprice / 7) AS yearly
   FROM part AS p
   JOIN lineitem AS l ON l.l_partkey = p.p_partkey
@@ -1733,28 +1770,23 @@ WITH li AS (
 part_avg AS (
   SELECT li.pk AS pk, AVG(li.q) AS aq
   FROM li
-  GROUP BY li.pk),
-cand AS (
-  SELECT li.ok AS ok, li.ln AS ln,
-         SUM(li.yearly) AS yearly,
-         MAX(5 * li.q - part_avg.aq) AS d
-  FROM li
-  JOIN part_avg ON part_avg.pk = li.pk
-  GROUP BY li.ok, li.ln)
-SELECT SUM(cand.yearly) AS avg_yearly
-FROM cand
-WHERE cand.d < 0;
+  GROUP BY li.pk)
+SELECT SUM(li.yearly) AS avg_yearly
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+WHERE li.q5 < part_avg.aq;
 ```
 
 - `li` reads part and lineitem once and has a row per line of the parts
-  (the pattern of Q2's rewrite).
+  (the pattern of Q2's rewrite). Its outputs over expressions are
+  aggregates over an expression as a CTE output (a10204b2d26).
 - `part_avg` takes the average quantity per part from `li`.
-- `cand` puts the line's quantity and its part's average into one
-  output, `5 * q - avg`, an aggregate over an expression as a CTE output
-  (a10204b2d26). `l_quantity < 0.2 * avg` itself would compare the
-  outputs of two CTEs, which RonSQL refuses.
-- The main query sums the lines where that output is below 0. The filter
-  and the sum run in the data nodes, and one row leaves them.
+- The main query scans `li`, looks up `part_avg` and sums the lines with
+  `li.q5 < part_avg.aq`, which is `l_quantity < 0.2 * avg` with an
+  integer. The comparison takes one column on each side, so the factor
+  is in the output `q5`. The data nodes make it in the filter of the
+  lookup (a comparison between the outputs of two CTEs, "Q2" above), and
+  one row leaves them.
 
 The result is `avg_yearly` in doubles: `SUM(price / 7)` for
 `SUM(price) / 7.0`, and the test at an exact tie can fall on the other
@@ -1766,35 +1798,38 @@ Scale factor 0.2, one thread, 100 requests, 2026-12-08:
 |-----------|--------|-------|
 | The form before | about 4.9 ms | |
 | A first candidate: the form before with its main query as a CTE and the same filtered sum (part read twice) | 5.36 ms, p95 6.77 ms | 819.72 ms |
-| The present form | 3.85 ms, p95 5.05 ms | 454.86 ms |
+| Three CTEs, part read once: a third CTE puts `5 * q - avg` into one output, and the main query sums the rows where it is below 0 | 4.10 ms, p95 5.08 ms (3.85 ms, p95 5.05 ms earlier in the day) | 454.86 ms |
+| The present form, run beside the form with three CTEs | 3.87 ms, p95 4.73 ms (3.98 ms, p95 5.14 ms in a run of its own) | 447.60 ms |
 
-Each returned one row on both engines. The time of the form before was
-not pasted: the maintainer measured the first candidate as 10 % slower
-than it. A variant of the present form with SUM and COUNT in place of
-the AVG over `li` took about the same time (the maintainer's run, no
-figure pasted). The first candidate has the exact result and pays for it with
-one more CTE stage. The present form saves a table scan of part (2.2 ms
-alone in the analysis of Q2) and one pass over the lineitems: DBSPJ
-starts 20 fragment scans per request (4 of part, 16 range scans of
-lineitem) where the first candidate started 40. 3.67 ms of its 3.72 ms
-execution is the time to the first batch.
+Each returned one row on both engines.
+
+- **The form before** was not pasted: the maintainer measured the first
+  candidate as 10 % slower than it.
+- **The first candidate** has the exact result and pays for it with one
+  more CTE stage.
+- **Reading part once** saves a table scan of part (2.2 ms alone in the
+  analysis of Q2) and one pass over the lineitems: with three CTEs DBSPJ
+  starts 20 fragment scans per request (4 of part, 16 range scans of
+  lineitem) where the first candidate started 40.
+- **The third CTE costs about 0.3 ms.** Run beside each other, the form
+  with three CTEs took 4.10 ms and the present one 3.87 ms, and the
+  maintainer puts the difference at about 0.3 ms on average over his
+  runs. The two figures in brackets were taken at other times of the day
+  and do not compare with each other or with that pair. The estimate
+  before the run was a gain of 0.5 ms.
+- A variant with SUM and COUNT in place of the AVG over `li` took about
+  the same time as the form with three CTEs (the maintainer's run, no
+  figure pasted).
+- Either way there is one lookup into `part_avg` per line: a lookup below
+  a scanned CTE is not sent in batches
+  (`cte_lookup_batch_intermediate_plan.md`).
 
 The benchmark compared row counts; `.bench_tpch verify q17` compares
-the value. No MTR test had AVG over the output of another CTE, nor a CTE
-aggregate over an expression that reads the outputs of two CTEs (a text
-scan of the `ronsql*` suites). Cases were written and recorded on
-2026-12-08: `ronsql_cte_dd_expr_agg` ea-14 and ea-15 (Q17 on the suite's
-schema).
-
-What would take the third CTE away: a comparison in the main WHERE
-between an output of the scanned CTE and an output of a CTE that is
-looked up below it (`li.q5 < part_avg.aq`, with `5 * q` as an output of
-`li`). The preparer refuses it where the filter of a CTE lookup resolves
-its columns ("Cross-CTE and sibling-branch comparisons not yet
-supported"). The first candidate against the form before puts the cost
-of such a CTE stage with a group per line at about 0.5 ms. The lookups
-into `part_avg` would stay one per row: a lookup below a scanned CTE is
-not sent in batches (`cte_lookup_batch_intermediate_plan.md`).
+the value. MTR cases, written and recorded on 2026-12-08:
+`ronsql_cte_dd_cte_vs_cte` cc-01 has the present shape on the suite's
+schema, `ronsql_cte_dd_expr_agg` ea-14 the AVG over the output of
+another CTE, and ea-15 the form with three CTEs (a CTE aggregate over an
+expression that reads the outputs of two CTEs).
 
 ### Partitioning of lineitem and partsupp
 
@@ -2057,9 +2092,6 @@ as a difference from MySQL, not as an error:
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
-- a CTE scan joined to a CTE lookup inside a CTE body (none found by a
-  text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
-  output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);
 - CTEs of about 1.5M groups at SF 1 (Q18, Q21; `ronsql_large` proves 100k).
 
 ## Known risks / scaling notes
