@@ -143,6 +143,15 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
     RES->aggregate.implicit_scalar_pair_op = false; \
     RES->next = NULL; \
   } while (0)
+#define init_expr_output(RES,LOC,EXPR) do \
+  { \
+    context->expression_output(EXPR); \
+    initptr(RES); \
+    RES->type = Outputs::Type::EXPRESSION; \
+    RES->expression.expr = EXPR; \
+    RES->output_name = LexString{(LOC).begin, size_t((LOC).end - (LOC).begin)}; \
+    RES->next = NULL; \
+  } while (0)
 #define init_cond(RES,LEFT,OP,RIGHT) do \
   { \
     initptr(RES); \
@@ -307,6 +316,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<arith_expr_list> arith_expr_list
 %type<conditional_expression> where_opt cond_expr having_opt in_list
 %type<conditional_expression> substring_spec
+%type<conditional_expression> agg_ref agg_expr
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
@@ -628,12 +638,89 @@ nonaliased_output:
  * lowered n-ary expression in an implicit MAX so the rest of the
  * pipeline sees a regular aggregate output: over a single-row
  * scalar input, MAX of one value equals the GREATEST/LEAST itself. */
+/* RONDB-1124: arithmetic over aggregates and constants, such as
+ * SUM(a) / SUM(b), 100.00 * SUM(a) / COUNT(*) or -MAX(a).  An output that
+ * is one aggregate keeps the rules above, so that its aggregate is
+ * registered where it always was; these rules need an operator, a sign
+ * or parentheses around the whole output. */
+| agg_expr T_PLUS agg_expr              {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_PLUS, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_MINUS agg_expr             {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_MINUS, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_MULTIPLY agg_expr          {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_MULTIPLY, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_SLASH agg_expr             {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_SLASH, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| T_MINUS agg_expr %prec T_UNARY_MINUS  {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, NULL, T_MINUS, $2);
+                                          init_expr_output($$, @$, e);
+                                        }
+| T_LEFT agg_expr T_RIGHT               { init_expr_output($$, @$, $2); }
 | T_GREATEST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/true));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
 | T_LEAST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/false));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
+
+/* An aggregate inside an expression output: a node as a HAVING aggregate
+ * is, registered with the aggregate compiler here. */
+agg_ref:
+  aggfun T_LEFT arith_expr T_RIGHT      {
+                                          initptr($$);
+                                          $$->op = $1;
+                                          switch($1) {
+                                            case T_SUM: $$->having_agg.agg_index = context->get_agg()->Sum($3); break;
+                                            case T_MIN: $$->having_agg.agg_index = context->get_agg()->Min($3); break;
+                                            case T_MAX: $$->having_agg.agg_index = context->get_agg()->Max($3); break;
+                                            default: ronsql_bug("An aggregate function in a SELECT expression"
+                                                                " is not SUM, MIN or MAX.");
+                                          }
+                                          $$->having_agg.arg = $3;
+                                        }
+| T_COUNT T_LEFT arith_expr T_RIGHT     {
+                                          initptr($$);
+                                          $$->op = T_COUNT;
+                                          $$->having_agg.agg_index = context->get_agg()->Count($3);
+                                          $$->having_agg.arg = $3;
+                                        }
+| T_COUNT T_LEFT T_MULTIPLY T_RIGHT     {
+                                          initptr($$);
+                                          $$->op = T_COUNT;
+                                          $$->having_agg.agg_index = context->get_agg()->Count(context->get_agg()->ConstantInteger(1));
+                                          $$->having_agg.arg = NULL;
+                                        }
+| T_AVG T_LEFT arith_expr T_RIGHT       {
+                                          initptr($$);
+                                          $$->op = T_AVG;
+                                          $$->having_agg.agg_index = context->get_agg()->Sum($3);
+                                          $$->having_agg.agg_index2 = context->get_agg()->Count($3);
+                                          $$->having_agg.arg = $3;
+                                        }
+
+agg_expr:
+  agg_ref                               { $$ = $1; }
+| T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
+| T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
+| T_LEFT agg_expr T_RIGHT               { $$ = $2; }
+| T_MINUS agg_expr %prec T_UNARY_MINUS  { init_cond($$, NULL, T_MINUS, $2); }
+| agg_expr T_PLUS agg_expr              { init_cond($$, $1, T_PLUS, $3); }
+| agg_expr T_MINUS agg_expr             { init_cond($$, $1, T_MINUS, $3); }
+| agg_expr T_MULTIPLY agg_expr          { init_cond($$, $1, T_MULTIPLY, $3); }
+| agg_expr T_SLASH agg_expr             { init_cond($$, $1, T_SLASH, $3); }
 
 /* T_COUNT not included here, in order to implement COUNT(*) */
 aggfun:

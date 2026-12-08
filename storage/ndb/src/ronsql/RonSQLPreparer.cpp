@@ -1197,6 +1197,12 @@ RonSQLPreparer::register_main_outputs()
       // Don't set has_aggregate_outputs (avoids m_main_scope.agg != NULL assert).
       has_subquery_agg_outputs = true;
       break;
+    case Outputs::Type::EXPRESSION:
+      // RONDB-1124: its aggregates were registered when they were parsed,
+      // as those of HAVING are (Context::expression_output() has checked
+      // that it has one).
+      has_aggregate_outputs = true;
+      break;
     default:
       ronsql_bug("A SELECT output has an unknown type.");
     }
@@ -4501,6 +4507,9 @@ RonSQLPreparer::mark_statement_column_refs(bool* refs,
       if (o->subquery_agg.stmt != NULL)
         mark_statement_column_refs(refs, *o->subquery_agg.stmt);
       break;
+    case Outputs::Type::EXPRESSION:
+      mark_having_aggregate_refs(refs, o->expression.expr);
+      break;
     }
   }
   for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
@@ -4542,6 +4551,13 @@ RonSQLPreparer::rewrite_derived_table()
       !has_extract_key(root),
       "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
       "query on a derived table.");
+  for (const Outputs* ro = root.outputs; ro != NULL; ro = ro->next)
+  {
+    require_unsupported(
+        ro->type != Outputs::Type::EXPRESSION,
+        "Arithmetic over aggregates in the SELECT list is not supported in "
+        "a query on a derived table.");
+  }
   const LexCString alias = root.derived_alias;
   std::basic_ostream<char>& err = *m_conf.err_stream;
   ronsql_require_bug(root.root_table == NULL && body->root_table != NULL,
@@ -4815,6 +4831,8 @@ RonSQLPreparer::merge_derived_table()
       break;
     case Outputs::Type::SUBQUERY_AGG:
       break;  // Refused above
+    case Outputs::Type::EXPRESSION:
+      break;  // Refused in rewrite_derived_table()
     }
   }
   mark_having_aggregate_refs(load_refs, root.having_expression);
@@ -11610,6 +11628,10 @@ RonSQLPreparer::collect_scope_column_refs(const SelectStatement& stmt)
       mark_scope_column_refs_expr(refs, o->avg.arg);
       break;
     case Outputs::Type::SUBQUERY_AGG:
+      break;
+    case Outputs::Type::EXPRESSION:
+      // Its aggregates are expressions of the aggregate compiler, which
+      // are marked below.
       break;
     }
   }
@@ -25209,6 +25231,9 @@ RonSQLPreparer::emit_cte_orderby_limit(QueryScope& scope,
       throw RonSQLPermanentError(
           RonSQLErrorClass::UNSUPPORTED,
           "CTE body ORDER BY over a subquery output.");
+    case Outputs::Type::EXPRESSION:
+      // Context::expression_output() refuses it in a CTE body.
+      ronsql_bug("A CTE body has an expression output.");
     }
 
     program_write_or_fail(cteAgg,
@@ -27489,6 +27514,12 @@ RonSQLPreparer::print()
       out << "SELECT-LIST ";
       print_subquery_source(outputs->subquery_agg.stmt);
       break;
+    case Outputs::Type::EXPRESSION:
+      // RONDB-1124: computed from the aggregate results of each group.
+      out << "CLIENT-SIDE CALCULATION: ";
+      print_output_expression(out, outputs->expression.expr);
+      out << '\n';
+      break;
     default:
       // E-1: fail the statement, not the process.
       require_bug(false, "EXPLAIN: an output of unknown type.");
@@ -28098,6 +28129,62 @@ RonSQLPreparer::print_arg_list(struct ConditionalExpression* list,
   print(list->args.left, prefix_arg);
 }
 
+void
+RonSQLPreparer::print_output_expression(std::basic_ostream<char>& out,
+                                        const ConditionalExpression* expr)
+{
+  ronsql_require_bug(expr != NULL && m_main_scope.agg != NULL,
+                     "EXPLAIN: an expression output has no tree or no "
+                     "aggregate compiler.");
+  switch (expr->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+    out << "A" << expr->having_agg.agg_index << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index);
+    return;
+  case T_AVG:
+    out << "(A" << expr->having_agg.agg_index << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index);
+    out << " / A" << expr->having_agg.agg_index2 << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index2);
+    out << ")";
+    return;
+  case T_INT:
+    out << expr->constant_integer;
+    return;
+  case T_FLOAT:
+    out << expr->constant_float.ls;
+    return;
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+  {
+    const char* op_text = " + ";
+    if (expr->op == T_MINUS) op_text = " - ";
+    if (expr->op == T_MULTIPLY) op_text = " * ";
+    if (expr->op == T_SLASH) op_text = " / ";
+    if (expr->args.left == NULL)
+    {
+      out << "-";
+      print_output_expression(out, expr->args.right);
+      return;
+    }
+    out << "(";
+    print_output_expression(out, expr->args.left);
+    out << op_text;
+    print_output_expression(out, expr->args.right);
+    out << ")";
+    return;
+  }
+  default:
+    require_bug(false, "EXPLAIN: an expression output has an unknown node.");
+  }
+}
+
 // One line naming a subquery by its table.  EXPLAIN runs no subquery.
 void
 RonSQLPreparer::print_subquery_source(const SelectStatement* stmt)
@@ -28449,6 +28536,50 @@ RonSQLPreparer::Context::orderby_substring(
       RonSQLErrorClass::UNSUPPORTED,
       "ORDER BY SUBSTRING(...) is not supported. Give the SUBSTRING in the "
       "SELECT list an alias and use the alias in ORDER BY.");
+}
+
+// True if the tree of an EXPRESSION output has an aggregate.
+static bool
+output_expression_has_aggregate(const ConditionalExpression* expr)
+{
+  if (expr == NULL) return false;
+  switch (expr->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    return true;
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+    return output_expression_has_aggregate(expr->args.left) ||
+           output_expression_has_aggregate(expr->args.right);
+  default:
+    return false;
+  }
+}
+
+void
+RonSQLPreparer::Context::expression_output(
+    const struct ConditionalExpression* expr)
+{
+  // The outputs of a CTE body are the columns of the CTE, each a GROUP BY
+  // column or one aggregate, and a subquery gives the value of one
+  // aggregate; a derived table is merged or becomes a CTE.
+  if (m_subquery_depth > 0)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "Arithmetic over aggregates in the SELECT list is only supported "
+        "in the outer query, not in a CTE body, a derived table or a "
+        "subquery.");
+  if (!output_expression_has_aggregate(expr))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "An expression in the SELECT list needs an aggregate function, as "
+        "in SUM(x) / 7.");
 }
 
 Uint32

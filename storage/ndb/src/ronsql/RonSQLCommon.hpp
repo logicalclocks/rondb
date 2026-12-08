@@ -312,6 +312,8 @@ class AggregationAPICompiler_Expr;
 
 // structs for parse tree
 
+struct ConditionalExpression;  // an EXPRESSION output holds one
+
 struct Outputs
 {
   enum class Type
@@ -320,6 +322,11 @@ struct Outputs
     AGGREGATE,
     AVG,
     SUBQUERY_AGG,
+    // RONDB-1124: arithmetic over aggregates and constants, as in
+    // SUM(a) / SUM(b) or 100.00 * SUM(a) / COUNT(*).  The data nodes
+    // compute the aggregates; the result printer computes the value of
+    // each group from them.
+    EXPRESSION,
   };
   Type type;
   LexString output_name;
@@ -358,6 +365,15 @@ struct Outputs
       struct SelectStatement* stmt;  // parsed inner SELECT
       Uint32 agg_index;             // assigned during compilation
     } subquery_agg;
+    struct
+    {
+      // The tree HAVING uses for arithmetic: T_PLUS, T_MINUS (unary with
+      // a NULL left side), T_MULTIPLY and T_SLASH over T_INT and T_FLOAT
+      // constants and aggregates.  An aggregate is a T_SUM, T_MIN, T_MAX,
+      // T_COUNT or T_AVG node with having_agg, registered with the
+      // aggregate compiler when it was parsed.
+      struct ConditionalExpression* expr;
+    } expression;
   };
   struct Outputs* next;
 };

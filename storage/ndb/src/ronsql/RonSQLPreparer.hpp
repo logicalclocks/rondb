@@ -285,6 +285,10 @@ public:
     // ORDER BY EXTRACT(...): always throws (UNSUPPORTED).  ORDER BY takes
     // the alias of the SELECT output instead.
     void orderby_extract();
+    // `expr` as a SELECT output that is arithmetic over aggregates and
+    // constants (RONDB-1124).  Throws (UNSUPPORTED) inside a subquery, a
+    // CTE body or a derived table, and when it has no aggregate.
+    void expression_output(const struct ConditionalExpression* expr);
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -2021,6 +2025,10 @@ private:
   void print_arg_list(struct ConditionalExpression* list,
                       LexString prefix, bool last);
   void print_subquery_source(const SelectStatement* stmt);
+  // EXPLAIN: an EXPRESSION output (RONDB-1124), its aggregates named as
+  // the aggregate compiler prints them.
+  void print_output_expression(std::basic_ostream<char>& out,
+                               const ConditionalExpression* expr);
 
 public:
   ~RonSQLPreparer();
