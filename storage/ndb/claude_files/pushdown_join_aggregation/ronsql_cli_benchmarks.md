@@ -1442,8 +1442,12 @@ pushes the join of orders and lineitem and gets 58,003 rows to aggregate
 in the server.
 
 The benchmark compared row counts; `.bench_tpch verify q10` compares the
-rows. No MTR test has a join inside a CTE body with ORDER BY and LIMIT,
-nor a CTE with LIMIT that is scanned with lookups below it.
+rows. No MTR test had a join inside a CTE body with ORDER BY and LIMIT,
+nor a CTE with LIMIT that is scanned with lookups below it. Cases for
+both were written and recorded on 2026-12-08:
+`ronsql_cte_dd_orderby_limit_cte` obc-22 and obc-23 (Q10 on the suite's
+schema, with customer and orders in place of orders and lineitem: the
+suite's lineitem has no index on `l_orderkey`).
 
 What the form shows beyond Q10: a table that only gives output columns
 to the groups is read after the aggregation. The aggregation runs in a
@@ -1616,6 +1620,14 @@ Measured by the maintainer on 2026-12-08 (scale factor 0.2): the same
 time as the form before. No figures were pasted, so none are recorded
 here. `.bench_tpch verify q14` compares the value with MySQL's.
 
+The value is printed as a double with all its digits, where MySQL prints
+six decimals: the main query prints every aggregate over an expression
+that way (known difference Q-6). No MTR test had arithmetic over two
+CTEs without GROUP BY in one aggregate (GREATEST and LEAST over two are
+tested). A case was written and recorded on 2026-12-08:
+`ronsql_cte_dd_expr_agg` ea-16, compared at four decimals for that
+reason.
+
 ### Q15: the original form, with revenue0 first in FROM
 
 Q15 has an original form since 2026-12-08 (RONDB-1124). It lacked the
@@ -1768,7 +1780,11 @@ lineitem) where the first candidate started 40. 3.67 ms of its 3.72 ms
 execution is the time to the first batch.
 
 The benchmark compared row counts; `.bench_tpch verify q17` compares
-the value.
+the value. No MTR test had AVG over the output of another CTE, nor a CTE
+aggregate over an expression that reads the outputs of two CTEs (a text
+scan of the `ronsql*` suites). Cases were written and recorded on
+2026-12-08: `ronsql_cte_dd_expr_agg` ea-14 and ea-15 (Q17 on the suite's
+schema).
 
 What would take the third CTE away: a comparison in the main WHERE
 between an output of the scanned CTE and an output of a CTE that is
@@ -2041,15 +2057,6 @@ as a difference from MySQL, not as an error:
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
-- a join inside a CTE body with ORDER BY and LIMIT, and a CTE with LIMIT
-  that is scanned with lookups below it (Q10 rewritten, run on
-  2026-12-08 with MySQL's row count);
-- AVG over the output of another CTE, and a CTE aggregate over an
-  expression that reads the outputs of two CTEs (Q17 rewritten, run on
-  2026-12-08 with one row on both engines; none found by a text scan of
-  the `ronsql*` suites that day);
-- arithmetic over two CTEs without GROUP BY in one aggregate (Q14
-  rewritten; GREATEST and LEAST over two are tested);
 - a CTE scan joined to a CTE lookup inside a CTE body (none found by a
   text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
   output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);

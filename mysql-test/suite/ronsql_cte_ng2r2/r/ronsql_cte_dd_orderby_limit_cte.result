@@ -496,6 +496,113 @@ WHERE o2.o_orderkey < m.mx|
 c
 1499
 
+=== obc-22: a join inside the body, ORDER BY SUM(expression) DESC + key, LIMIT 7 ===
+== Query ==
+WITH rev AS (
+SELECT cu.c_custkey AS ck,
+SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+FROM customer AS cu
+JOIN orders AS o ON o.o_custkey = cu.c_custkey
+WHERE cu.c_nationkey < 10 AND o.o_orderkey <= 900
+GROUP BY cu.c_custkey
+ORDER BY revenue DESC, ck
+LIMIT 7)
+SELECT rev.ck, rev.revenue FROM rev
+ORDER BY rev.revenue DESC, rev.ck;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH rev AS (
+SELECT cu.c_custkey AS ck,
+SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+FROM customer AS cu
+JOIN orders AS o ON o.o_custkey = cu.c_custkey
+WHERE cu.c_nationkey < 10 AND o.o_orderkey <= 900
+GROUP BY cu.c_custkey
+ORDER BY revenue DESC, ck
+LIMIT 7)
+SELECT rev.ck, rev.revenue FROM rev
+ORDER BY rev.revenue DESC, rev.ck|
+ck	revenue
+300	31285800.00
+284	30762123.84
+283	30728712.21
+282	30695220.36
+281	30661648.29
+280	30627996.00
+279	30594263.49
+
+=== obc-23: TPC-H Q10 on this schema: a LIMIT CTE scanned with two lookups below it ===
+== Query ==
+WITH rev AS (
+  SELECT cu.c_custkey AS ck,
+         SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+  FROM customer AS cu
+  JOIN orders AS o ON o.o_custkey = cu.c_custkey
+  WHERE o.o_orderdate >= DATE '1995-10-01'
+    AND o.o_orderdate < DATE '1995-10-01' + INTERVAL '3' MONTH
+    AND o.o_orderstatus = 'F'
+  GROUP BY cu.c_custkey
+  ORDER BY revenue DESC, ck
+  LIMIT 20)
+SELECT c.c_custkey, c.c_mktsegment, rev.revenue, c.c_acctbal, n.n_name
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC, c.c_custkey;
+
+Number of output lines, including header: 21
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH rev AS (
+SELECT cu.c_custkey AS ck,
+SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+FROM customer AS cu
+JOIN orders AS o ON o.o_custkey = cu.c_custkey
+WHERE o.o_orderdate >= DATE '1995-10-01'
+    AND o.o_orderdate < DATE '1995-10-01' + INTERVAL '3' MONTH
+AND o.o_orderstatus = 'F'
+  GROUP BY cu.c_custkey
+ORDER BY revenue DESC, ck
+LIMIT 20)
+SELECT c.c_custkey, c.c_mktsegment, rev.revenue, c.c_acctbal, n.n_name
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC, c.c_custkey;
+c_custkey	c_mktsegment	revenue	c_acctbal	n_name
+73	HOUSEHOLD	12373547.27	1359.75	NATION23
+76	BUILDING	12351526.88	1411.50	NATION1
+79	MACHINERY	12329265.83	1463.25	NATION4
+82	FURNITURE	12306764.12	1515.00	NATION7
+85	AUTOMOBILE	12284021.75	1566.75	NATION10
+88	HOUSEHOLD	12261038.72	1618.50	NATION13
+91	BUILDING	12237815.03	1670.25	NATION16
+94	MACHINERY	12214350.68	1722.00	NATION19
+97	FURNITURE	12190645.67	1773.75	NATION22
+100	AUTOMOBILE	12166700.00	1825.50	NATION0
+103	HOUSEHOLD	12142513.67	1877.25	NATION3
+106	BUILDING	12118086.68	1929.00	NATION6
+109	MACHINERY	12093419.03	1980.75	NATION9
+112	FURNITURE	12068510.72	2032.50	NATION12
+115	AUTOMOBILE	12043361.75	2084.25	NATION15
+118	HOUSEHOLD	12017972.12	2136.00	NATION18
+121	BUILDING	11992341.83	2187.75	NATION21
+124	MACHINERY	11966470.88	2239.50	NATION24
+127	FURNITURE	11940359.27	2291.25	NATION2
+130	AUTOMOBILE	11914007.00	2343.00	NATION5
+
 === obc-P1 (rejection): non-output ORDER BY column ===
 ORDER BY column 'o_totalprice' in CTE body 't' must be one of the body's output columns.
 Error handling: RPE

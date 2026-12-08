@@ -609,8 +609,8 @@ ORDER BY n.n_name;`,
 			"starts at the orders of the quarter (idx_orders_orderdate); the 20 largest are chosen in the CTE " +
 			"body, in the data nodes, and customer and nation are read by primary key for those 20 (RONDB-1124: " +
 			"the revenue is an aggregate over an expression as a CTE output). o_custkey stands for the seven " +
-			"GROUP BY columns, which it determines. No MTR test has a join inside a CTE body with ORDER BY and " +
-			"LIMIT, nor a CTE with LIMIT that is scanned with lookups below it.",
+			"GROUP BY columns, which it determines. ronsql_cte_dd_orderby_limit_cte obc-22 and obc-23 have the " +
+			"shape.",
 		Official: `SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
        c_acctbal, n_name, c_address, c_phone, c_comment
 FROM customer, orders, lineitem, nation
@@ -790,8 +790,9 @@ ORDER BY custdist DESC, c_orders.c_count DESC;`,
 			"CTE (a CASE condition takes none). The lineitems of the month are read twice, the second time " +
 			"without part. The result is the official one, promo_revenue, in doubles, with 100 for 100.00. The " +
 			"rewrite before had the two sums as columns, the first a CASE over the 25 types that start with " +
-			"PROMO, for the client to divide; it took the same time. No MTR test has arithmetic over two CTEs " +
-			"without GROUP BY in one aggregate (GREATEST and LEAST over two are tested).",
+			"PROMO, for the client to divide; it took the same time. The value is printed as a double with all " +
+			"its digits, as every aggregate over an expression in a main query is. ronsql_cte_dd_expr_agg ea-16 " +
+			"has the shape.",
 		Official: `SELECT 100.00 * SUM(CASE WHEN p_type LIKE 'PROMO%'
                          THEN l_extendedprice * (1 - l_discount)
                          ELSE 0 END)
@@ -902,9 +903,8 @@ ORDER BY supplier_cnt DESC, pgrp.b, pgrp.t, pgrp.sz;`,
 			"which RonSQL refuses; 5 * q < avg is the same test with an integer. The main query sums the lines " +
 			"where that output is below 0, in the data nodes. The result is the official one, avg_yearly, in " +
 			"doubles: SUM(price / 7) for SUM(price) / 7.0. The rewrite before read part twice and returned a " +
-			"row per qualifying line for the client to sum. No MTR test has AVG over the output of another CTE, " +
-			"nor a CTE aggregate over an expression that reads the outputs of two CTEs. The official form needs " +
-			"the same index on the MySQL server to finish.",
+			"row per qualifying line for the client to sum. ronsql_cte_dd_expr_agg ea-14 and ea-15 have the " +
+			"shape. The official form needs the same index on the MySQL server to finish.",
 		Official: `SELECT SUM(l.l_extendedprice) / 7.0 AS avg_yearly
 FROM lineitem AS l, part AS p
 WHERE p.p_partkey = l.l_partkey

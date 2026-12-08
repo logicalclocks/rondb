@@ -37,6 +37,12 @@
 #          TPC-H Q15, price * (1 - discount): INT and DECIMAL inside,
 #          DECIMAL * DECIMAL printed at scale 4
 #   ea-13  the same with a FLOAT column inside, compared (not printed)
+#   ea-14  AVG over the output of another CTE, printed at its scale + 4
+#   ea-15  an expression that reads the outputs of two CTEs, as a CTE
+#          output (TPC-H Q17 on this schema): the rows that pass, and
+#          the main query aggregating them
+#   ea-16  arithmetic over two CTEs without GROUP BY in one aggregate
+#          of the main query (TPC-H Q14 on this schema)
 #
 # CASE, GREATEST and LEAST as the argument stay refused (their type can
 # differ by row): ronsql.ronsql_cte_case Tests 19 and 20, and avg-P3 of
@@ -296,6 +302,162 @@ WITH a AS (
   SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
   FROM lineitem GROUP BY l_orderkey)
 SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200|
+
+# o_shippriority is o_custkey modulo 5, so a has 300 groups and b has 5,
+# of 60 rows each.  The averages end in three decimals (50304.625 for p =
+# 0), so the six printed are the same in both engines.
+--echo
+--echo === ea-14: AVG over the output of another CTE (scale 2 + 4) ===
+let $QUERY=
+WITH a AS (
+  SELECT o_custkey AS k, o_shippriority AS p, SUM(o_totalprice) AS v
+  FROM orders GROUP BY o_custkey, o_shippriority),
+     b AS (
+  SELECT a.p AS p, AVG(a.v) AS av, COUNT(*) AS n
+  FROM a GROUP BY a.p)
+SELECT b.p, b.av, b.n FROM b;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT o_custkey AS k, o_shippriority AS p, SUM(o_totalprice) AS v
+  FROM orders GROUP BY o_custkey, o_shippriority),
+     b AS (
+  SELECT a.p AS p, AVG(a.v) AS av, COUNT(*) AS n
+  FROM a GROUP BY a.p)
+SELECT b.p, b.av, b.n FROM b|
+
+# The 10 parts of size below 6 have 30 lines each: li has 300 rows.  The
+# quantity is below a fifth of its part's average for 30 of them, and no
+# line is nearer to the limit than 4 (5 * quantity against the average).
+# The price over 4 ends in four decimals, so its sums print the same in
+# both engines.
+--echo
+--echo === ea-15a: an expression over the outputs of two CTEs as a CTE output, the rows that pass ===
+let $QUERY=
+WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(l.l_extendedprice / 4) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_size < 6
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+     part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li GROUP BY li.pk),
+     cand AS (
+  SELECT li.ok AS ok, li.ln AS ln,
+         SUM(li.yearly) AS yearly,
+         MAX(5 * li.q - part_avg.aq) AS d
+  FROM li
+  JOIN part_avg ON part_avg.pk = li.pk
+  GROUP BY li.ok, li.ln)
+SELECT cand.ok, cand.ln, cand.yearly FROM cand WHERE cand.d < 0;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(l.l_extendedprice / 4) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_size < 6
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+     part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li GROUP BY li.pk),
+     cand AS (
+  SELECT li.ok AS ok, li.ln AS ln,
+         SUM(li.yearly) AS yearly,
+         MAX(5 * li.q - part_avg.aq) AS d
+  FROM li
+  JOIN part_avg ON part_avg.pk = li.pk
+  GROUP BY li.ok, li.ln)
+SELECT cand.ok, cand.ln, cand.yearly FROM cand WHERE cand.d < 0|
+
+--echo
+--echo === ea-15b: the same CTEs, the main query aggregates the rows that pass ===
+let $QUERY=
+WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(l.l_extendedprice / 4) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_size < 6
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+     part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li GROUP BY li.pk),
+     cand AS (
+  SELECT li.ok AS ok, li.ln AS ln,
+         SUM(li.yearly) AS yearly,
+         MAX(5 * li.q - part_avg.aq) AS d
+  FROM li
+  JOIN part_avg ON part_avg.pk = li.pk
+  GROUP BY li.ok, li.ln)
+SELECT COUNT(*), SUM(cand.yearly), MIN(cand.ok), MAX(cand.ok)
+FROM cand WHERE cand.d < 0;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(l.l_extendedprice / 4) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_size < 6
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+     part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li GROUP BY li.pk),
+     cand AS (
+  SELECT li.ok AS ok, li.ln AS ln,
+         SUM(li.yearly) AS yearly,
+         MAX(5 * li.q - part_avg.aq) AS d
+  FROM li
+  JOIN part_avg ON part_avg.pk = li.pk
+  GROUP BY li.ok, li.ln)
+SELECT COUNT(*), SUM(cand.yearly), MIN(cand.ok), MAX(cand.ok)
+FROM cand WHERE cand.d < 0|
+
+# The main query prints an aggregate over an expression as a double with
+# all its digits and no trailing zeros, where MySQL prints 50.268456 and
+# 25909065.00: the known difference Q-6.  The outputs are therefore
+# compared at four decimals and without a fraction of zeros.  The
+# quotient is 50.268456375..., far from a rounding limit at four.
+--echo
+--echo === ea-16: arithmetic over two CTEs without GROUP BY in one aggregate ===
+--let $canonicalization_perl=s/(-?[0-9]+\.[0-9]+)/sprintf("%.4f", \$1)/ge;s/\.0+(?![0-9])//g;
+let $QUERY=
+WITH promo AS (
+  SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+  FROM lineitem AS l
+  JOIN part AS p ON p.p_partkey = l.l_partkey
+  WHERE l.l_orderkey <= 300 AND p.p_size < 26),
+     total AS (
+  SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+  FROM lineitem AS l
+  WHERE l.l_orderkey <= 300)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue,
+       MAX(total.v - promo.v) AS other_revenue
+FROM promo, total;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH promo AS (
+  SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+  FROM lineitem AS l
+  JOIN part AS p ON p.p_partkey = l.l_partkey
+  WHERE l.l_orderkey <= 300 AND p.p_size < 26),
+     total AS (
+  SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+  FROM lineitem AS l
+  WHERE l.l_orderkey <= 300)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue,
+       MAX(total.v - promo.v) AS other_revenue
+FROM promo, total|
 
 DELIMITER ;|
 
