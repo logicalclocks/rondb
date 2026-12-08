@@ -11572,8 +11572,8 @@ int runUserAliasDropProtection(NDBT_Context *ctx, NDBT_Step *step) {
 
 /**
  * The target is checked against the dictionary when the alias is set: it
- * may be absent, but it may not be the alias itself, another alias, or a
- * name a USER cannot have.
+ * may not be the alias itself, another alias, or a name a USER cannot
+ * have. An absent target: runUserAliasTargetMissing.
  */
 int runUserAliasTargetValidation(NDBT_Context *ctx, NDBT_Step *step) {
   DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
@@ -11595,28 +11595,26 @@ int runUserAliasTargetValidation(NDBT_Context *ctx, NDBT_Step *step) {
 }
 
 /**
- * An alias set before its target waits for it: creating the USER later,
- * in its own transaction or after the alias in the same one, binds the
- * alias and the USER can then not be dropped under it.
+ * An alias is set only for a USER that exists: an absent target is
+ * refused, also when the USER would follow later in the same transaction,
+ * while a USER created earlier in that transaction is a valid target.
  */
-int runUserAliasDanglingTarget(NDBT_Context *ctx, NDBT_Step *step) {
+int runUserAliasTargetMissing(NDBT_Context *ctx, NDBT_Step *step) {
   DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
 
-  DICTDB_ONE(dict.createAlias("rl_alias", "rl_late"), 0);
-  DICTDB_CHECK(dict.getDatabase("rl_alias", true), 0);
-  DICTDB_ONE(dict.createDatabase("rl_late", true, 1000), 0);
-  DICTDB_ONE(dict.dropDatabase("rl_late", true),
-             CreateTableRef::UserHasAliases);
-  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
-  DICTDB_ONE(dict.dropDatabase("rl_late", true), 0);
-
-  /* A dangling alias can also be dropped before any target appears. */
-  DICTDB_ONE(dict.createAlias("rl_alias", "rl_never"), 0);
-  DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
+  DICTDB_ONE(dict.createAlias("rl_alias", "rl_late"),
+             CreateTableRef::AliasTargetMissing);
+  DICTDB_CHECK(dict.getDatabase("rl_alias", true), DropTableRef::NoSuchTable);
 
   DICTDB_CHECK(dict.beginTrans(), 0);
-  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_same_trans"), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_same_trans"),
+               CreateTableRef::AliasTargetMissing);
+  DICTDB_CHECK(dict.endTrans(true), 0);
+  DICTDB_CHECK(dict.getDatabase("rl_alias", true), DropTableRef::NoSuchTable);
+
+  DICTDB_CHECK(dict.beginTrans(), 0);
   DICTDB_CHECK(dict.createDatabase("rl_same_trans", true, 1000), 0);
+  DICTDB_CHECK(dict.createAlias("rl_alias", "rl_same_trans"), 0);
   DICTDB_CHECK(dict.endTrans(false), 0);
   DICTDB_ONE(dict.dropDatabase("rl_same_trans", true),
              CreateTableRef::UserHasAliases);
@@ -12231,14 +12229,14 @@ TESTCASE("UserAliasDropProtection",
   INITIALIZER(runUserAliasDropProtection);
 }
 TESTCASE("UserAliasTargetValidation",
-         "RONDB-1158: an alias target may be absent but not the alias "
-         "itself, another alias or a '$' name") {
+         "RONDB-1158: an alias target may not be the alias itself, "
+         "another alias or a '$' name") {
   INITIALIZER(runUserAliasTargetValidation);
 }
-TESTCASE("UserAliasDanglingTarget",
-         "RONDB-1158: an alias set before its target binds when the USER "
-         "is created, also later in the same transaction") {
-  INITIALIZER(runUserAliasDanglingTarget);
+TESTCASE("UserAliasTargetMissing",
+         "RONDB-1158: an alias is refused while its target USER does not "
+         "exist, also before the USER in the same transaction") {
+  INITIALIZER(runUserAliasTargetMissing);
 }
 TESTCASE("UserAliasPendingOps",
          "RONDB-1158: an alias create and its target's drop in one schema "

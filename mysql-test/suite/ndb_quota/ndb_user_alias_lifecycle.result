@@ -13,13 +13,20 @@ target = rl_group
 USER DROP command failed: Error:
 *  1248: Error
 *        Drop User failed, user aliases point at the user, drop them first
-# An alias may be set before its target; GET shows the stored name.
+# An alias whose target USER does not exist is refused and not created.
+USER ALIAS SET command failed: Error:
+*  1278: Error
+*        User Alias failed, the target user does not exist, create it first: Permanent error: Application error
+USER ALIAS GET command failed: Error:
+*   709: Error
+*        No such user alias exists
+# Once the target exists the alias is accepted, and the target cannot
+# be dropped.
+USER SET successfully executed
 USER ALIAS SET successfully executed
 User alias rl_bob
 aliasId = <id>
 target = rl_late
-# Creating the target binds the alias: now the target cannot be dropped.
-USER SET successfully executed
 USER DROP command failed: Error:
 *  1248: Error
 *        Drop User failed, user aliases point at the user, drop them first

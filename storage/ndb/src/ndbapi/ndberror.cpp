@@ -523,6 +523,8 @@ ErrorBundle ErrorCodes[] = {
                     " transaction" },
   { 1277, DMEC, AE, "No more schema object ids for users and user aliases"
                     " (increase MaxNoOfUserObjects)" },
+  { 1278, DMEC, AE, "User Alias failed, the target user does not exist,"
+                    " create it first" },
   { 4256, DMEC, AE, "Must call Ndb::init() before this function" },
   { 4257, DMEC, AE, "Tried to read too much - too many getValue calls" },
   { 320,  DMEC, AE, "Invalid no of nodes specified for new nodegroup" },

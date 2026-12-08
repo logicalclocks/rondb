@@ -37,16 +37,23 @@ sam: scans throttled through sc_rl
 mike: first statement refused, shared_rl is shared
 ctl_rl: a fresh USER passes its first statement
 #
-# 3. An alias whose target does not exist runs unmetered.
+# 3. An alias cannot be set for a target that does not exist; the
+#    account then has no alias and runs unmetered.
 #
-bob: not throttled, nobody_rl does not exist
+USER ALIAS SET command failed: Error:
+*  1278: Error
+*        User Alias failed, the target user does not exist, create it first: Permanent error: Application error
+bob: not throttled, bob is no alias
 #
 # 4. A dropped target's object id is never charged through the alias.
 #    The target cannot be dropped while the alias resolves to it; once
-#    both are dropped, rl_b takes rl_a's id, the alias set again to
-#    rl_a waits for rl_a by name and charges nothing, rl_b included,
-#    and recreating rl_a binds the alias again.
+#    both are dropped, rl_b takes rl_a's id, setting the alias to rl_a
+#    again is refused and carl charges nothing, rl_b included. Once
+#    rl_a is recreated the alias can be set again.
 #
+USER ALIAS SET command failed: Error:
+*  1278: Error
+*        User Alias failed, the target user does not exist, create it first: Permanent error: Application error
 rl_b reuses the object id rl_a had
 carl: not throttled while rl_a is absent
 rl_b: untouched by carl's traffic

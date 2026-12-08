@@ -33133,14 +33133,15 @@ void Dbdict::execCREATE_DATABASE_REQ(Signal* signal) {
 
 /**
  * Resolves an alias target by name for the create parse. A USER of that
- * name gives its object id, no object gives RNIL (the alias waits for the
- * USER, see bindDanglingAliases). Anything else is refused, as is a USER
- * whose drop is pending in this schema transaction: the alias would be
- * counted on a target that commits its drop in the same transaction.
+ * name gives its object id, no object gives RNIL, which the parse refuses
+ * outside a restart. Anything else is refused, as is a USER whose drop is
+ * pending in this schema transaction: the alias would be counted on a
+ * target that commits its drop in the same transaction.
  *
  * The restart replays committed state in id order, so an alias can come
  * back before its target or after its target name was taken by another
- * kind of object; it then waits as RNIL instead of failing the restart.
+ * kind of object; it then waits as RNIL for the USER instead of failing the
+ * restart, see bindDanglingAliases.
  */
 /**
  * An older data node does not know the alias properties, so an alias is
@@ -33218,8 +33219,9 @@ Dbdict::resolveAliasTarget(SchemaOpPtr op_ptr,
 /**
  * A USER committed: every waiting alias that names it is bound to it and
  * counted, whether the USER is new, recreated, or rebuilt by a restart.
- * Without this an alias created before its target would never count, and
- * the target could be dropped while the alias resolves to it. The bound
+ * Without this an alias a restart rebuilt before its target would never
+ * count, and the target could be dropped while the alias resolves to it.
+ * The bound
  * aliases are returned linked in bound_aliases for DBTC, see
  * sendBindAlias.
  */
@@ -33661,6 +33663,16 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     jam();
     DEB_QUOTAS(("Create Database, already exists"));
     setError(error, CreateTableRef::TableAlreadyExist, __LINE__);
+    return;
+  }
+  /**
+   * An alias is created only for a USER that exists. Checked after the name,
+   * so a SET of an existing name keeps the management server's fall back to
+   * ALTER and its replies. A restart is exempt, see resolveAliasTarget.
+   */
+  if (is_alias && alias_target_id == RNIL && op_ptr.p->m_restart == 0) {
+    jam();
+    setError(error, CreateTableRef::AliasTargetMissing, __LINE__);
     return;
   }
 
