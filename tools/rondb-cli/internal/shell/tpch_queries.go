@@ -53,7 +53,9 @@ package shell
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
 // scalar subquery that reads a CTE, a comparison between the outputs of
 // two CTEs) gave Q2, Q10, Q11, Q14 and Q17 their rewritten forms and Q15
-// its original one; each was run before it was entered.
+// its original one, and EXTRACT(YEAR FROM d) as a GROUP BY key gave Q7
+// and Q9 rewrites with a row for each year; each was run before it was
+// entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -79,11 +81,9 @@ type tpchFeature struct {
 var tpchFeatures = []tpchFeature{
 	// What keeps a query from running in its original form.
 	{Key: "derived-table",
-		Text: "A derived table (a subquery in FROM) that computes an expression in its SELECT list or is joined " +
-			"with other tables: one that selects columns and SUBSTRINGs is merged into the query, one that " +
-			"aggregates runs as a CTE"},
-	{Key: "groupby-expr",
-		Text: "EXTRACT(YEAR FROM d) as an output and a GROUP BY key (SUBSTRING(s, 1, 2) is one)"},
+		Text: "A derived table (a subquery in FROM) that computes an expression in its SELECT list (arithmetic, " +
+			"EXTRACT) or is joined with other tables: one that selects columns and SUBSTRINGs is merged into " +
+			"the query, one that aggregates runs as a CTE"},
 	{Key: "select-arith",
 		Text: "Arithmetic over aggregates, and non-integer constants, in a SELECT list: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0, 0.2 * AVG(y)"},
 	{Key: "subquery-cap",
@@ -424,15 +424,16 @@ WHERE l_shipdate >= DATE '1994-01-01'
 		Blockers: []string{
 			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
 				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM l_shipdate) as an output and a GROUP BY key",
 			"the nation pair: an OR of two AND groups over two tables",
 		},
-		Missing:   []string{"derived-table", "groupby-expr", "or-across-tables"},
-		Dialect:   []string{"alias-as"},
-		Deviation: "pivoted: one row per nation pair with a revenue column per year (0 for a year without rows)",
+		Missing: []string{"derived-table", "or-across-tables"},
+		Dialect: []string{"alias-as"},
 		Note: "One chain along the join graph, from the supplier's nation to the customer's. The nation pair is two " +
-			"name filters and n2.n_nationkey != n1.n_nationkey (nation names are unique). No MTR test has a CASE " +
-			"condition on a DATE column of a table above the last one.",
+			"name filters and n2.n_nationkey != n1.n_nationkey (nation names are unique). The year of l_shipdate " +
+			"is a GROUP BY key (RONDB-1124): lineitem is above the last table, so the date reaches it as a linked " +
+			"value and the data nodes group by its year. Before, the rewrite had a revenue column for each year, " +
+			"two CASE sums in every row; the form with the key took 66.03 against 69.20 ms (scale factor 0.2, " +
+			"2026-12-08). MTR has the shape as ronsql_extract_key ek-17.",
 		Official: `SELECT shipping.supp_nation, shipping.cust_nation, shipping.l_year, SUM(shipping.volume) AS revenue
 FROM (
   SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
@@ -451,10 +452,8 @@ FROM (
 GROUP BY shipping.supp_nation, shipping.cust_nation, shipping.l_year
 ORDER BY shipping.supp_nation, shipping.cust_nation, shipping.l_year;`,
 		Rewritten: `SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
-       SUM(CASE WHEN l.l_shipdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1995,
-       SUM(CASE WHEN l.l_shipdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1996
+       EXTRACT(YEAR FROM l.l_shipdate) AS l_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
 FROM nation AS n1
 JOIN supplier AS s ON s.s_nationkey = n1.n_nationkey
 JOIN lineitem AS l ON l.l_suppkey = s.s_suppkey
@@ -466,8 +465,8 @@ WHERE (n1.n_name = 'FRANCE' OR n1.n_name = 'GERMANY')
   AND n2.n_nationkey != n1.n_nationkey
   AND l.l_shipdate >= '1995-01-01'
   AND l.l_shipdate <= '1996-12-31'
-GROUP BY n1.n_name, n2.n_name
-ORDER BY n1.n_name, n2.n_name;`,
+GROUP BY n1.n_name, n2.n_name, l_year
+ORDER BY n1.n_name, n2.n_name, l_year;`,
 	},
 	{
 		Num:   8,
@@ -475,10 +474,9 @@ ORDER BY n1.n_name, n2.n_name;`,
 		Blockers: []string{
 			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
 				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM o_orderdate) as an output and a GROUP BY key",
 			"SUM(...) / SUM(...) in the SELECT list",
 		},
-		Missing:   []string{"derived-table", "groupby-expr", "select-arith"},
+		Missing:   []string{"derived-table", "select-arith"},
 		Dialect:   []string{"alias-as"},
 		Indexes:   []string{"idx_nation_regionkey"},
 		Deviation: "one row with four sums (BRAZIL and total, per year); the client divides to get mkt_share",
@@ -537,17 +535,18 @@ WHERE r.r_name = 'AMERICA'
 		Blockers: []string{
 			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
 				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM o_orderdate) as an output and a GROUP BY key",
 		},
-		Missing:   []string{"derived-table", "groupby-expr"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "pivoted: one row per nation with a profit column per year, 1998 down to 1992 (0 for a year without rows)",
+		Missing: []string{"derived-table"},
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
 		Note: "The rewrite has the official FROM clause and WHERE equalities: part first, filtered by its " +
 			"LIKE, lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, orders and nation by " +
 			"their primary keys. partsupp and orders take their keys from lineitem and nation from supplier, so " +
 			"they would be branches; RonSQL chains them below supplier for the aggregation " +
 			"(star_schema_chain_plan.md, Phase 1a), and nation, the last table, has every table it reads above " +
-			"it. EXTRACT is no output or GROUP BY key, hence the pivot over the years.",
+			"it. The year of o_orderdate is a GROUP BY key (RONDB-1124), a linked value from orders. Before, the " +
+			"rewrite had a profit column for each of the seven years, seven CASE sums in every row; the form with " +
+			"the key took 106.19 against 111.15 ms (scale factor 0.2, 2026-12-08). MTR has the shape as " +
+			"ronsql_extract_key ek-19.",
 		Official: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
 FROM (
   SELECT n.n_name AS nation,
@@ -565,20 +564,8 @@ FROM (
 GROUP BY profit.nation, profit.o_year
 ORDER BY profit.nation, profit.o_year DESC;`,
 		Rewritten: `SELECT n.n_name AS nation,
-       SUM(CASE WHEN o.o_orderdate >= '1998-01-01' AND o.o_orderdate <= '1998-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1998,
-       SUM(CASE WHEN o.o_orderdate >= '1997-01-01' AND o.o_orderdate <= '1997-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1997,
-       SUM(CASE WHEN o.o_orderdate >= '1996-01-01' AND o.o_orderdate <= '1996-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1996,
-       SUM(CASE WHEN o.o_orderdate >= '1995-01-01' AND o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1995,
-       SUM(CASE WHEN o.o_orderdate >= '1994-01-01' AND o.o_orderdate <= '1994-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1994,
-       SUM(CASE WHEN o.o_orderdate >= '1993-01-01' AND o.o_orderdate <= '1993-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1993,
-       SUM(CASE WHEN o.o_orderdate >= '1992-01-01' AND o.o_orderdate <= '1992-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1992
+       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS sum_profit
 FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps, orders AS o, nation AS n
 WHERE s.s_suppkey = l.l_suppkey
   AND ps.ps_suppkey = l.l_suppkey
@@ -587,8 +574,8 @@ WHERE s.s_suppkey = l.l_suppkey
   AND o.o_orderkey = l.l_orderkey
   AND s.s_nationkey = n.n_nationkey
   AND p.p_name LIKE '%green%'
-GROUP BY n.n_name
-ORDER BY n.n_name;`,
+GROUP BY n.n_name, o_year
+ORDER BY n.n_name, o_year DESC;`,
 	},
 	{
 		Num:     10,

@@ -522,9 +522,9 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
 | Q6 revenue change | yes | | |
-| Q7 volume shipping | no | yes, one chain | pivot: a revenue column per year |
+| Q7 volume shipping | no | yes, one chain, the year of `l_shipdate` as a GROUP BY key ("Q7 and Q9" below) | same |
 | Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
-| Q9 product type profit | no (EXTRACT as a GROUP BY key) | yes, the official FROM clause, the lookups chained | pivot: a profit column per year |
+| Q9 product type profit | no (the derived table) | yes, the official FROM clause, the lookups chained, the year of `o_orderdate` as a GROUP BY key ("Q7 and Q9" below) | same |
 | Q10 returned items | yes (nation first) | yes, the revenue per customer in a CTE over the orders of the quarter, the 20 largest chosen in the CTE body ("Q10" below) | same |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
@@ -541,10 +541,11 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 
 10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
 Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
-other 12 have a rewrite: 8 with the same columns and rows (Q2, Q4, Q14,
-Q16, Q17, Q18, Q20, Q21) and 4 with a result the client has to finish or
-read differently (Q7, Q8, Q9, Q19). Q14 and Q17 are among the 8 since
-2026-12-08 ("Q14" and "Q17" below). Q13 keeps a rewrite beside the
+other 12 have a rewrite: 10 with the same columns and rows (Q2, Q4, Q7,
+Q9, Q14, Q16, Q17, Q18, Q20, Q21) and 2 with a result the client has to
+finish (Q8, Q19). Q14 and Q17 are among the 10 since 2026-12-08 ("Q14"
+and "Q17" below), and so are Q7 and Q9, which had a column for each year
+before ("Q7 and Q9" below). Q13 keeps a rewrite beside the
 original form because the rewrite is faster ("Q13" below), and so does
 Q10 since 2026-12-08 ("Q10" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
@@ -560,7 +561,6 @@ Features that keep the 12 from running in their original form
 |---------|---------|
 | IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS has no semi-join) | Q2 Q4 Q17 Q20 Q21 |
 | A derived table that computes expressions in its SELECT list (one that selects columns and SUBSTRINGs is merged, one that aggregates runs as a CTE) | Q7 Q8 Q9 |
-| `EXTRACT(YEAR ...)` as an output and a GROUP BY key (`SUBSTRING` is one) | Q7 Q8 Q9 |
 | Arithmetic over aggregates, and non-integer constants, in a SELECT list | Q8 Q14 Q17 Q20 |
 | Correlated subqueries with a join inside, several correlations, a non-equality correlation, or arithmetic on the result | Q2 Q17 Q20 Q21 |
 | A subquery condition on a column of a joined table | Q2 Q18 Q21 |
@@ -579,11 +579,14 @@ subquery's SELECT list (Q11), `CREATE VIEW` (Q15). Comma joins, `DATE`
 literals with `± INTERVAL`, `BETWEEN`, `x NOT LIKE y` and `SELECT *` in
 EXISTS parse since RONDB-1167.
 
-What would make the four inexact rewrites exact: expressions in the
-SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q19). Three more were
-inexact until 2026-12-08. Q14 needed one quotient of two sums, and an
+What would make the two inexact rewrites exact: arithmetic over
+aggregates in the SELECT list (Q8's quotient, Q19's sum of three sums).
+Five more were inexact until 2026-12-08. Q7 and Q9 had a column for each
+year; `EXTRACT(YEAR FROM d)` as a GROUP BY key gives them a row for each
+("Q7 and Q9" below), and gives Q8 its year once it can divide. Q14
+needed one quotient of two sums, and an
 aggregate over an expression that reads two CTEs gives it ("Q14" below).
-The pivots of Q7, Q8 and Q9 are not reached that way. Q19's three sums
+The years of Q7, Q8 and Q9 were not reached that way. Q19's three sums
 could be added that way from three CTEs, but each would scan part, and
 a sum over no row is NULL where the official sum skips it; one aggregate
 over the three CASEs added together is refused (CASE only as the whole
@@ -1903,6 +1906,76 @@ index scan below a scanned CTE, so that the second CTE reads the lines
 of the first one's orders instead of the chain. RonSQL has neither; the
 second is the unfinished data node path of `cte_filter_phase_n1.md`.
 
+### Q7 and Q9: the year as a GROUP BY key
+
+`EXTRACT(YEAR FROM date_column)` is a SELECT output and a GROUP BY key
+since 2026-12-08 (RONDB-1124). The data nodes group by the year: the
+aggregation program names the DATE column and has a word that says the
+key is its year, and the data node replaces the date by the year, an
+unsigned integer, when it builds the group key of a row
+(`NdbAggregator::GroupByExtract`, and `GroupByLinkedExtract` for a
+column of a table above the last one of the join, which is the case in
+Q7, Q8 and Q9). It follows the SUBSTRING key of RONDB-1167 and has a
+version gate of its own (26.10.1, error 4580).
+
+Q7 and Q9 had a column for each year, each a `SUM(CASE ...)` over a
+range of the date: two in Q7, seven in Q9. They now have the columns
+and rows of the official text:
+
+```sql
+-- Q7; FROM and WHERE as before
+SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
+       EXTRACT(YEAR FROM l.l_shipdate) AS l_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
+FROM nation AS n1 JOIN supplier AS s ... JOIN nation AS n2 ...
+WHERE ...
+GROUP BY n1.n_name, n2.n_name, l_year
+ORDER BY n1.n_name, n2.n_name, l_year;
+
+-- Q9; the official FROM clause and WHERE as before
+SELECT n.n_name AS nation,
+       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount)
+           - ps.ps_supplycost * l.l_quantity) AS sum_profit
+FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps,
+     orders AS o, nation AS n
+WHERE ...
+GROUP BY n.n_name, o_year
+ORDER BY n.n_name, o_year DESC;
+```
+
+(The registry has the statements in full; RonSQL takes no comment.)
+
+Scale factor 0.2, 2026-12-08, the two forms of each query run side by
+side on the same build, as the maintainer reported them:
+
+| Query | Before: a column for each year | With the year key | Gain |
+|-------|--------------------------------|-------------------|------|
+| Q7 | 69.20 ms | 66.03 ms | 4.6% |
+| Q9 | 111.15 ms | 106.19 ms | 4.5% |
+
+The gain is small: the join is the same, and what went is one of two
+sums in Q7 and six of seven in Q9, computed for the rows that reach the
+last table. The result is what changed: the official columns and rows.
+
+Not recorded as run: `.bench_tpch verify q7 q9` on the new forms. The
+shapes pass against mysqld on small tables in `ronsql_extract_key`
+(ek-17 for Q7, ek-19 for Q9, ek-18 for Q8).
+
+What the key takes and refuses:
+- the unit YEAR and a DATE column, in the main query of a statement
+  without a WITH clause, as an output with or without an alias and as a
+  GROUP BY key by the alias or by the same EXTRACT;
+- ORDER BY takes the alias, not the EXTRACT;
+- refused, each with a message: another unit, a DATETIME or TIMESTAMP
+  column, a query without an aggregate, a CTE body, a subquery, a
+  derived table and a query on one. `EXTRACT` in WHERE is parsed and
+  not evaluated, as before.
+
+The official texts of Q7, Q8 and Q9 still do not run: their derived
+table selects the EXTRACT and an arithmetic expression without
+aggregating, and Q7 also has the OR over two tables.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
@@ -2161,7 +2234,7 @@ as a difference from MySQL, not as an error:
   oc-1 and `ronsql_not_exists_join` ne-1 run them unqualified, Q13 with
   a column list on the alias);
 - a CASE condition on a DATE or CHAR column of a table above the last one
-  (Q7, Q8, Q19), and with atoms on two tables (Q19);
+  (Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
 - a CTE body that reads one table twice, the second time by a scan

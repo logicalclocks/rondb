@@ -316,6 +316,14 @@ aggregation on expressions. Introduces several new requirements.
    - Need to compile expression-based GROUP BY keys into the NdbAggregator
      program, or evaluate via NDB interpreted code
    - For RonSQL: verify EXTRACT() function support
+   - **Status 2026-12-08 (RONDB-1124):** the data nodes group by the year
+     of a DATE column (`NdbAggregator::GroupByExtract` and
+     `GroupByLinkedExtract`, the `kOpGroupKeyExtract` word of the
+     aggregation program, version gate 26.10.1), and RonSQL takes
+     `EXTRACT(YEAR FROM date_column)` as an output and a GROUP BY key of
+     its main query. Other units, DATETIME and TIMESTAMP are refused. The
+     MySQL server's push path (`ndb_can_push_aggregation()`) does not use
+     it. See `ronsql_cli_benchmarks.md`, "Q7 and Q9".
 
 2. **Derived table (inline view) merging with aggregation**
    - Q7 aggregates over a derived table `shipping` wrapping a 6-table join
