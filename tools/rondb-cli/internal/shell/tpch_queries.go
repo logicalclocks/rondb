@@ -51,7 +51,7 @@ package shell
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
 // its ON equality turned around, and Q9's rewrite has the official FROM
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
-// scalar subquery that reads a CTE) gave Q10, Q11 and Q17 their
+// scalar subquery that reads a CTE) gave Q10, Q11, Q14 and Q17 their
 // rewritten forms and Q15 its original one; each was run before it was
 // entered.
 // .bench_tpch check and
@@ -783,9 +783,15 @@ ORDER BY custdist DESC, c_orders.c_count DESC;`,
 			"100.00 * SUM(...) / SUM(...) in the SELECT list",
 			"LIKE in the CASE condition",
 		},
-		Missing:   []string{"select-arith", "case-shape"},
-		Deviation: "one row with the two sums; the client computes 100 * promo_revenue_sum / total_revenue_sum",
-		Note:      "The LIKE becomes the list of the 25 types that start with PROMO (a CASE condition takes no LIKE).",
+		Missing: []string{"select-arith", "case-shape"},
+		Note: "The two sums are two CTEs without GROUP BY (RONDB-1124: an aggregate over an expression as a CTE " +
+			"output), and the main query divides them inside an aggregate, since a SELECT list takes no arithmetic " +
+			"over aggregates: MAX over the one row of promo and total. The LIKE is a filter on part in the first " +
+			"CTE (a CASE condition takes none). The lineitems of the month are read twice, the second time " +
+			"without part. The result is the official one, promo_revenue, in doubles, with 100 for 100.00. The " +
+			"rewrite before had the two sums as columns, the first a CASE over the 25 types that start with " +
+			"PROMO, for the client to divide; it took the same time. No MTR test has arithmetic over two CTEs " +
+			"without GROUP BY in one aggregate (GREATEST and LEAST over two are tested).",
 		Official: `SELECT 100.00 * SUM(CASE WHEN p_type LIKE 'PROMO%'
                          THEN l_extendedprice * (1 - l_discount)
                          ELSE 0 END)
@@ -794,27 +800,20 @@ FROM lineitem, part
 WHERE l_partkey = p_partkey
   AND l_shipdate >= DATE '1995-09-01'
   AND l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH;`,
-		Rewritten: `SELECT SUM(CASE WHEN p.p_type = 'PROMO ANODIZED TIN' OR p.p_type = 'PROMO ANODIZED NICKEL'
-                  OR p.p_type = 'PROMO ANODIZED BRASS' OR p.p_type = 'PROMO ANODIZED STEEL'
-                  OR p.p_type = 'PROMO ANODIZED COPPER'
-                  OR p.p_type = 'PROMO BURNISHED TIN' OR p.p_type = 'PROMO BURNISHED NICKEL'
-                  OR p.p_type = 'PROMO BURNISHED BRASS' OR p.p_type = 'PROMO BURNISHED STEEL'
-                  OR p.p_type = 'PROMO BURNISHED COPPER'
-                  OR p.p_type = 'PROMO PLATED TIN' OR p.p_type = 'PROMO PLATED NICKEL'
-                  OR p.p_type = 'PROMO PLATED BRASS' OR p.p_type = 'PROMO PLATED STEEL'
-                  OR p.p_type = 'PROMO PLATED COPPER'
-                  OR p.p_type = 'PROMO POLISHED TIN' OR p.p_type = 'PROMO POLISHED NICKEL'
-                  OR p.p_type = 'PROMO POLISHED BRASS' OR p.p_type = 'PROMO POLISHED STEEL'
-                  OR p.p_type = 'PROMO POLISHED COPPER'
-                  OR p.p_type = 'PROMO BRUSHED TIN' OR p.p_type = 'PROMO BRUSHED NICKEL'
-                  OR p.p_type = 'PROMO BRUSHED BRASS' OR p.p_type = 'PROMO BRUSHED STEEL'
-                  OR p.p_type = 'PROMO BRUSHED COPPER'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS promo_revenue_sum,
-       SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue_sum
-FROM lineitem AS l
-JOIN part AS p ON p.p_partkey = l.l_partkey
-WHERE l.l_shipdate >= '1995-09-01'
-  AND l.l_shipdate < '1995-10-01';`,
+		Rewritten: `WITH promo AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  JOIN part AS p ON p.p_partkey = l.l_partkey
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH
+    AND p.p_type LIKE 'PROMO%'),
+total AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue
+FROM promo, total;`,
 	},
 	{
 		Num:     15,

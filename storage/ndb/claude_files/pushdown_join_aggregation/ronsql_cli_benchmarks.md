@@ -529,7 +529,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
 | Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, a CTE over orders grouped again, without customer | the group `c_count` 0 is missing, the client adds it |
-| Q14 promotion effect | no | yes | two sums, the client divides |
+| Q14 promotion effect | no | yes, two CTEs without GROUP BY and their quotient in one aggregate ("Q14" below) | same (in doubles) |
 | Q15 top supplier | yes, `revenue0` first in FROM ("Q15" below) | | |
 | Q16 parts/supplier | no | yes, CTE regrouped | same |
 | Q17 small-quantity revenue | no | yes, three CTEs, part and lineitem read once ("Q17" below) | same (in doubles) |
@@ -541,10 +541,10 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 
 10 of 22 run in their original form (Q1, Q3, Q5, Q6, Q10, Q11, Q12, Q13,
 Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
-other 12 have a rewrite: 7 with the same columns and rows (Q2, Q4, Q16,
-Q17, Q18, Q20, Q21) and 5 with a result the client has to finish or read
-differently (Q7, Q8, Q9, Q14, Q19). Q17 is among the 7 since 2026-12-08
-("Q17" below). Q13 keeps a rewrite beside the
+other 12 have a rewrite: 8 with the same columns and rows (Q2, Q4, Q14,
+Q16, Q17, Q18, Q20, Q21) and 4 with a result the client has to finish or
+read differently (Q7, Q8, Q9, Q19). Q14 and Q17 are among the 8 since
+2026-12-08 ("Q14" and "Q17" below). Q13 keeps a rewrite beside the
 original form because the rewrite is faster ("Q13" below), and so does
 Q10 since 2026-12-08 ("Q10" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
@@ -579,9 +579,16 @@ subquery's SELECT list (Q11), `CREATE VIEW` (Q15). Comma joins, `DATE`
 literals with `± INTERVAL`, `BETWEEN`, `x NOT LIKE y` and `SELECT *` in
 EXISTS parse since RONDB-1167.
 
-What would make the five inexact rewrites exact: expressions in the
-SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q14, Q19). Two more were
-inexact until 2026-12-08. Q15 lacked an expression aggregate as a CTE
+What would make the four inexact rewrites exact: expressions in the
+SELECT list and as GROUP BY keys (Q7, Q8, Q9, Q19). Three more were
+inexact until 2026-12-08. Q14 needed one quotient of two sums, and an
+aggregate over an expression that reads two CTEs gives it ("Q14" below).
+The pivots of Q7, Q8 and Q9 are not reached that way. Q19's three sums
+could be added that way from three CTEs, but each would scan part, and
+a sum over no row is NULL where the official sum skips it; one aggregate
+over the three CASEs added together is refused (CASE only as the whole
+aggregate argument, `ronsql_cte_case` Tests 9 and 11). Q15 lacked an
+expression aggregate as a CTE
 output and a subquery that reads the CTE. Both exist since 2026-12-07
 ("Q11" below), the second for the first table in FROM only. The official
 Q15 has `supplier` first, so its original form has `revenue0` first
@@ -1570,6 +1577,45 @@ its per-customer probes. On a debug build MySQL's pushed join for the
 original form hit an assertion in the NDB API (a leaf scan's
 correlation ids past 0x7FFF), fixed in DBSPJ by 2efae51fc37.
 
+### Q14: the quotient of two CTEs in one aggregate
+
+Q14's rewritten form changed on 2026-12-08 (RONDB-1124), and its result
+is now the official one. The form before returned the two sums as
+columns, the first a CASE over the 25 types that start with PROMO, and
+the client divided. The present form:
+
+```sql
+WITH promo AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  JOIN part AS p ON p.p_partkey = l.l_partkey
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH
+    AND p.p_type LIKE 'PROMO%'),
+total AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue
+FROM promo, total;
+```
+
+- The two sums are CTEs without GROUP BY, which the revenue as a CTE
+  output allows (a10204b2d26).
+- A SELECT list takes no arithmetic over aggregates, but an aggregate
+  takes arithmetic over the columns it reads: `MAX` over the one row of
+  `promo` and `total` is their quotient.
+- The LIKE is a filter on part in the first CTE, in place of the CASE.
+- The lineitems of the month are read twice, the second time without
+  part.
+
+The value is computed in doubles, with 100 for 100.00.
+
+Measured by the maintainer on 2026-12-08 (scale factor 0.2): the same
+time as the form before. No figures were pasted, so none are recorded
+here. `.bench_tpch verify q14` compares the value with MySQL's.
+
 ### Q15: the original form, with revenue0 first in FROM
 
 Q15 has an original form since 2026-12-08 (RONDB-1124). It lacked the
@@ -2002,6 +2048,8 @@ as a difference from MySQL, not as an error:
   expression that reads the outputs of two CTEs (Q17 rewritten, run on
   2026-12-08 with one row on both engines; none found by a text scan of
   the `ronsql*` suites that day);
+- arithmetic over two CTEs without GROUP BY in one aggregate (Q14
+  rewritten; GREATEST and LEAST over two are tested);
 - a CTE scan joined to a CTE lookup inside a CTE body (none found by a
   text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
   output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);
