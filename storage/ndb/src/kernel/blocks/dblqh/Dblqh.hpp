@@ -4807,9 +4807,14 @@ public:
   typedef Ptr<SendDatabaseQuotaRep> SendDatabaseQuotaRepPtr;
   SendDatabaseQuotaRep *c_send_database_quota_rec;
   Uint32 c_send_database_quota_rep_file_size;
-  Uint32 m_num_send_database_quota_rep;
+  /**
+   * Both counts change only under m_database_hash_mutex. They are atomic
+   * because execSEND_PACKED reads them without it first, and takes it only
+   * when either is non-zero.
+   */
+  std::atomic<Uint32> m_num_send_database_quota_rep;
   /* Records with m_report_deferred set, retried after each drain. */
-  Uint32 m_num_deferred_quota_reports;
+  std::atomic<Uint32> m_num_deferred_quota_reports;
   /* Hash bucket where the retry walk last stopped on a full buffer: the
    * next walk starts there, so a record turned away twice is reached
    * before any record deferred after it. */

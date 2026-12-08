@@ -6056,10 +6056,18 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
    * execCONNECT_TABLE_DB_REQ) appends to this buffer from any thread under
    * the database hash mutex, so the drain holds it too: an append landing
    * between the count read and the reset below would otherwise be wiped
-   * unsent. */
+   * unsent. This runs at every execSEND_PACKED, so the mutex is taken only
+   * when a report is buffered or a record deferred; one appended after this
+   * check is sent at the next execSEND_PACKED, like one appended after the
+   * drain. */
+  if (m_num_send_database_quota_rep.load(std::memory_order_relaxed) == 0 &&
+      m_num_deferred_quota_reports.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
-  Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
+  Uint32 num_send_database_quota_rep =
+      m_num_send_database_quota_rep.load(std::memory_order_relaxed);
 #ifdef DEBUG_RATE_SEND
   if (num_send_database_quota_rep > 0) {
     DEB_RATE_SEND(("(%u) Send %u DATABASE_QUOTA_REP signals",
@@ -6084,7 +6092,7 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
     sendSignal(ref, GSN_DATABASE_QUOTA_REP, signal,
                DatabaseQuotaRep::SignalLength, JBB);
   }
-  m_num_send_database_quota_rep = 0;
+  m_num_send_database_quota_rep.store(0, std::memory_order_relaxed);
   if (unlikely(m_num_deferred_quota_reports > 0)) {
     /* Reports the full buffer turned away: appended now, into the emptied
      * buffer, and sent at the next drain. The walk resumes at the bucket
@@ -40764,11 +40772,13 @@ Dblqh::send_database_quota_rep(DatabaseRecordPtr dbPtr,
      * is sometimes not safe to use the signal object.
      */
     SendDatabaseQuotaRepPtr sendPtr;
-    sendPtr.i = m_num_send_database_quota_rep;
+    sendPtr.i = m_num_send_database_quota_rep.load(std::memory_order_relaxed);
     ptrCheckGuard(sendPtr,
                   c_send_database_quota_rep_file_size,
                   c_send_database_quota_rec);
-    m_num_send_database_quota_rep++;
+    /* Under the mutex, so no read-modify-write is needed. */
+    m_num_send_database_quota_rep.store(sendPtr.i + 1,
+                                        std::memory_order_relaxed);
     sendPtr.p->m_database_id = dbPtr.p->m_database_id;
     sendPtr.p->m_requestInfo = requestInfo;
     sendPtr.p->m_diff_memory_usage = abs_diff_memory_space;
