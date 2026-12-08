@@ -116,13 +116,13 @@ ronsql_cli caught exception: Syntax error.
 ===== Comments not supported: block comment =====
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) /* comment */ FROM t;
-!                 ^
+!                  ^
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 ===== Comments not supported: line comment =====
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) -- a line comment
-!                 ^
+!                    ^
 > FROM t;
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
