@@ -20,6 +20,8 @@
 # AND term of the main WHERE, alone or with a numeric constant by + - * /;
 # the other side is an output column of that CTE; the subquery reads one
 # CTE, has one aggregate and no GROUP BY; it is the only such subquery.
+# Tables read by key may be joined below the scanned CTE (TPC-H Q15, with
+# its CTE first in FROM).
 #
 #   sq-01  Q11's shape: v > SUM * constant
 #   sq-02  >= MAX, = MIN, <> MIN (the subquery alone)
@@ -32,12 +34,23 @@
 #   sq-08  the main query aggregates the rows that pass
 #   sq-09  with ORDER BY
 #   sq-10  a subquery with a WHERE of its own
+#   sq-11  a table read by primary key below the scanned CTE: v = MAX; a
+#          limit that many groups pass, sorted by a column of that table;
+#          groups that pass and have no row in that table
+#   sq-12  aliases on the CTE, in the main FROM and in the subquery
+#   sq-13  TPC-H Q15 on this schema
 #   sq-P1 .. sq-P6  what stays refused
 #
 # a has 300 groups: k = 1 .. 300, v = 66.85 * k + 40110, n = 5.  SUM(v) is
 # 15051277.50.  v is a DOUBLE where MySQL computes a DECIMAL, and the
 # limit SUM * constant is computed in DOUBLE: every limit below is several
 # units away from the nearest v.
+#
+# sq-13: lineitem has 273 rows shipped in the first quarter of 1996, for
+# all 50 suppliers.  Supplier 47 has the largest revenue, 3000649.68; the
+# next one has 2971838.52.  Some of the others tie, the largest does not.
+# The discount is an integer (100 - l_quantity) so that the revenue is
+# exact and prints as MySQL's.
 #
 # Every statement is strict-diffed against MySQL.
 --source include/have_ndb.inc
@@ -342,7 +355,122 @@ WITH a AS (
 SELECT a.k, a.v FROM a
 WHERE a.v > (SELECT SUM(v) FROM a WHERE k <= 10) / 8|
 
+--echo
+--echo === sq-11a: a table read by primary key below the scanned CTE, v = MAX (group 300) ===
+let $QUERY=
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT c.c_custkey, c.c_nationkey, c.c_mktsegment, a.v
+FROM a
+JOIN customer AS c ON c.c_custkey = a.k
+WHERE a.v = (SELECT MAX(v) FROM a);|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT c.c_custkey, c.c_nationkey, c.c_mktsegment, a.v
+FROM a
+JOIN customer AS c ON c.c_custkey = a.k
+WHERE a.v = (SELECT MAX(v) FROM a)|
+
+--echo
+--echo === sq-11b: the same join, groups 166 .. 300, sorted by a column of the joined table ===
+let $QUERY=
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT c.c_custkey, c.c_mktsegment, a.v
+FROM a
+JOIN customer AS c ON c.c_custkey = a.k
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034
+ORDER BY c.c_custkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT c.c_custkey, c.c_mktsegment, a.v
+FROM a
+JOIN customer AS c ON c.c_custkey = a.k
+WHERE a.v > (SELECT SUM(v) FROM a) * 0.0034
+ORDER BY c.c_custkey|
+
+--echo
+--echo === sq-11c: groups 1 .. 52 pass, the joined table has rows for 1 .. 50 ===
+let $QUERY=
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT s.s_suppkey, s.s_nationkey, a.v
+FROM a
+JOIN supplier AS s ON s.s_suppkey = a.k
+WHERE a.v < (SELECT SUM(v) FROM a) * 0.002898;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT s.s_suppkey, s.s_nationkey, a.v
+FROM a
+JOIN supplier AS s ON s.s_suppkey = a.k
+WHERE a.v < (SELECT SUM(v) FROM a) * 0.002898|
+
+--echo
+--echo === sq-12: aliases on the CTE, in the main FROM and in the subquery (groups 166 .. 300) ===
+let $QUERY=
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT r.k, r.v FROM a AS r
+WHERE r.v > (SELECT SUM(r2.v) FROM a AS r2) * 0.0034;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT o_custkey AS k, SUM(o_totalprice) AS v, COUNT(*) AS n
+  FROM orders GROUP BY o_custkey)
+SELECT r.k, r.v FROM a AS r
+WHERE r.v > (SELECT SUM(r2.v) FROM a AS r2) * 0.0034|
+
 DELIMITER ;|
+
+# The DATE literals are single-quoted: the statement goes through the
+# QUERY_FILE path.
+--echo
+--echo === sq-13: TPC-H Q15 on this schema (supplier 47 has the largest revenue) ===
+--let QUERY_FILE=$MYSQL_TMP_DIR/q_sq_13.sql
+--write_file $QUERY_FILE
+WITH revenue0 AS (
+  SELECT l.l_suppkey AS supplier_no,
+         SUM(l.l_extendedprice * (100 - l.l_quantity)) AS total_revenue
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1996-01-01'
+    AND l.l_shipdate < DATE '1996-01-01' + INTERVAL '3' MONTH
+  GROUP BY l.l_suppkey)
+SELECT s.s_suppkey, s.s_nationkey, s.s_acctbal, r.total_revenue
+FROM revenue0 AS r
+JOIN supplier AS s ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
+ORDER BY s.s_suppkey;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH revenue0 AS (
+  SELECT l.l_suppkey AS supplier_no,
+         SUM(l.l_extendedprice * (100 - l.l_quantity)) AS total_revenue
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1996-01-01'
+    AND l.l_shipdate < DATE '1996-01-01' + INTERVAL '3' MONTH
+  GROUP BY l.l_suppkey)
+SELECT s.s_suppkey, s.s_nationkey, s.s_acctbal, r.total_revenue
+FROM revenue0 AS r
+JOIN supplier AS s ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
+ORDER BY s.s_suppkey;
 
 --echo
 --echo === sq-P1 (rejection): two subqueries that read a CTE ===

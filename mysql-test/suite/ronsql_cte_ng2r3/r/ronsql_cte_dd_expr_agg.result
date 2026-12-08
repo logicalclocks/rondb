@@ -507,3 +507,93 @@ k
 191
 47
 95
+
+=== ea-12: a constant minus a column in parentheses (scale 2, 2 and 4, and an integer) ===
+== Query ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_acctbal * (100 - s_suppkey)) AS v,
+SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+MIN(100 - s_suppkey) AS lo
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_acctbal * (100 - s_suppkey)) AS v,
+SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+MIN(100 - s_suppkey) AS lo
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a|
+k	v	w	x	lo
+0	143625.00	48125.00	1588375.0000	50
+1	72172.20	31392.20	1138325.0800	74
+10	107445.00	46145.00	1573303.0000	65
+11	110736.20	47156.20	1601914.6800	64
+12	113901.80	48041.80	1626582.5200	63
+13	116941.80	48801.80	1647306.5200	62
+14	119856.20	49436.20	1664086.6800	61
+15	122645.00	49945.00	1676923.0000	60
+16	125308.20	50328.20	1685815.4800	59
+17	127845.80	50585.80	1690764.1200	58
+18	130257.80	50717.80	1691768.9200	57
+19	132544.20	50724.20	1688829.8800	56
+2	76593.80	33533.80	1202431.3200	73
+20	134705.00	50605.00	1681947.0000	55
+21	136740.20	50360.20	1671120.2800	54
+22	138649.80	49989.80	1656349.7200	53
+23	140433.80	49493.80	1637635.3200	52
+24	142092.20	48872.20	1614977.0800	51
+3	80889.80	35549.80	1262593.7200	72
+4	85060.20	37440.20	1318812.2800	71
+5	89105.00	39205.00	1371087.0000	70
+6	93024.20	40844.20	1419417.8800	69
+7	96817.80	42357.80	1463804.9200	68
+8	100485.80	43745.80	1504248.1200	67
+9	104028.20	45008.20	1540747.4800	66
+
+=== ea-13: price * (1 - discount) with a FLOAT discount, compared ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200|
+k
+180
+181
+182
+183
+184
+190
+191
+192
+193
+194
+195
+196
+197
+198
+199

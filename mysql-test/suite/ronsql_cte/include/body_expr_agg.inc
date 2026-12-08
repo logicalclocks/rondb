@@ -33,6 +33,10 @@
 #   ea-09  the output aggregated by a second CTE
 #   ea-10  an expression over the output of another CTE
 #   ea-11  a DOUBLE column in the expression, compared (not printed)
+#   ea-12  a constant minus a column in parentheses, as in the revenue of
+#          TPC-H Q15, price * (1 - discount): INT and DECIMAL inside,
+#          DECIMAL * DECIMAL printed at scale 4
+#   ea-13  the same with a FLOAT column inside, compared (not printed)
 #
 # CASE, GREATEST and LEAST as the argument stay refused (their type can
 # differ by row): ronsql.ronsql_cte_case Tests 19 and 20, and avg-P3 of
@@ -251,6 +255,47 @@ WITH a AS (
   SELECT l_orderkey AS k, MAX(l_tax * l_quantity) AS m
   FROM lineitem GROUP BY l_orderkey)
 SELECT a.k FROM a WHERE a.m > 3 AND a.k < 200|
+
+--echo
+--echo === ea-12: a constant minus a column in parentheses (scale 2, 2 and 4, and an integer) ===
+let $QUERY=
+WITH a AS (
+  SELECT s_nationkey AS k,
+         SUM(s_acctbal * (100 - s_suppkey)) AS v,
+         SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+         SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+         MIN(100 - s_suppkey) AS lo
+  FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT s_nationkey AS k,
+         SUM(s_acctbal * (100 - s_suppkey)) AS v,
+         SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+         SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+         MIN(100 - s_suppkey) AS lo
+  FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a|
+
+# l_discount is a FLOAT, 0.00 to 0.09 by the last digit of the order key.
+# The orders 180 .. 184 and 190 .. 199 pass; without the discount 177 ..
+# 199 would.  The nearest value is 6.7 from the limit.
+--echo
+--echo === ea-13: price * (1 - discount) with a FLOAT discount, compared ===
+let $QUERY=
+WITH a AS (
+  SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+  FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH a AS (
+  SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+  FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200|
 
 DELIMITER ;|
 
