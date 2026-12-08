@@ -317,6 +317,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<conditional_expression> where_opt cond_expr having_opt in_list
 %type<conditional_expression> substring_spec
 %type<conditional_expression> agg_ref agg_expr
+%type<arith_expr> carith carith_op
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
@@ -669,12 +670,39 @@ nonaliased_output:
                                           init_expr_output($$, @$, e);
                                         }
 | T_LEFT agg_expr T_RIGHT               { init_expr_output($$, @$, $2); }
+/* RONDB-1124: arithmetic over columns, such as a * (1 - b), as an output
+ * of a derived table (Context::column_expression_output() refuses it
+ * elsewhere).  It starts with a column: an output that starts with a
+ * constant, a sign or a parenthesis is arithmetic over aggregates. */
+| carith_op                             {
+                                          context->column_expression_output();
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN_EXPRESSION;
+                                          $$->column_expression.arg = $1;
+                                          $$->column_expression.agg = context->get_agg();
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
+                                          $$->next = NULL;
+                                        }
 | T_GREATEST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/true));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
 | T_LEAST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/false));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
+
+/* Arithmetic that starts with a column, for an output of a derived table.
+ * carith_op has an operator; a column alone is a column output. */
+carith:
+  column_ref                            { $$ = context->get_agg()->Load($1.column_idx(context)); }
+| carith_op                             { $$ = $1; }
+
+carith_op:
+  carith T_PLUS arith_expr              { $$ = context->get_agg()->Add(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MINUS arith_expr             { $$ = context->get_agg()->Minus(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MULTIPLY arith_expr          { $$ = context->get_agg()->Mul(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_SLASH arith_expr             { $$ = context->get_agg()->Div(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_DIV arith_expr               { $$ = context->get_agg()->DivInt(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MODULO arith_expr            { $$ = context->get_agg()->Rem(context->non_case_operand($1), context->non_case_operand($3)); }
 
 /* An aggregate inside an expression output: a node as a HAVING aggregate
  * is, registered with the aggregate compiler here. */

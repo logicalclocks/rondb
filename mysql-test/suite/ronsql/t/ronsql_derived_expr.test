@@ -1,0 +1,290 @@
+# RONDB-1124: a derived table that selects EXTRACT(YEAR FROM date) and
+# arithmetic over columns, as the derived tables of TPC-H Q7, Q8 and Q9 do:
+#
+#   SELECT s.y, SUM(s.x) FROM (SELECT EXTRACT(YEAR FROM d) AS y,
+#                                     a * (1 - b) AS x FROM t) AS s
+#   GROUP BY s.y
+#
+# Such a derived table only selects and filters, so it is folded into the
+# query on it (RonSQLPreparer::merge_derived_table()), which then runs as
+# the query over the tables of the derived table:
+# - an EXTRACT output becomes an output and a GROUP BY key of the query;
+# - an arithmetic output is put where the aggregate functions of the query
+#   load it.  The aggregate arguments are built again for that, in a new
+#   aggregate compiler (rebuild_main_aggregates_for_merge()).
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   dx-1   an EXTRACT output in the SELECT list, GROUP BY and ORDER BY
+#   dx-2   EXTRACT in the query, of a column output of the derived table
+#   dx-3   an arithmetic output in SUM and COUNT, without GROUP BY
+#   dx-4   in SUM, MIN, MAX, AVG and COUNT, grouped by a column output
+#   dx-5   inside arithmetic and as an arm of a CASE
+#   dx-6   two arithmetic outputs, one of them loaded three times
+#   dx-7   HAVING over it, and arithmetic over aggregates of it
+#   dx-7b  HAVING with BETWEEN and AVG over it
+#   dx-8   a column list on the alias
+#   dx-9   a WHERE of the query, and a subquery in the WHERE of the
+#          derived table
+#   dx-10  a join in the derived table, the expression over two tables
+#   dx-11  an output with the name of a column that its expression reads
+#   dx-12  the official text of TPC-H Q9, on small tables
+#   dx-13  the official text of TPC-H Q8, on small tables
+#   dx-14  a DECIMAL expression, compared at two decimals
+#
+# Refused, each with a message of its own unless it is a syntax error:
+#   dx-e1  an arithmetic output outside an aggregate function: in the
+#          SELECT list, GROUP BY, ORDER BY and WHERE
+#   dx-e2  an arithmetic output in the condition of a CASE
+#   dx-e3  an EXTRACT output in WHERE and in an aggregate function
+#   dx-e4  ORDER BY an EXTRACT output that the SELECT list does not have
+#   dx-e5  EXTRACT of an EXTRACT output
+#   dx-e6  arithmetic over columns in the SELECT list of the main query,
+#          of a CTE body and of a subquery
+#   dx-e7  a derived table with GROUP BY that selects arithmetic
+#   dx-e8  GREATEST over an arithmetic output
+#   dx-e9  arithmetic that starts with a constant (a syntax error)
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE dx_nat (
+  n_id INT NOT NULL PRIMARY KEY,
+  n_name CHAR(12) CHARACTER SET latin1 NOT NULL
+) ENGINE=NDB;
+INSERT INTO dx_nat VALUES (1, 'BRAZIL'), (2, 'FRANCE'), (3, 'GERMANY'),
+  (4, 'KENYA');
+CREATE TABLE dx_cust (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_nat INT NOT NULL,
+  KEY c_nat_idx (c_nat)
+) ENGINE=NDB;
+INSERT INTO dx_cust VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 1), (6, 2),
+  (7, 3), (8, 2), (9, 4);
+# Orders 1 to 40: o_date from 1994 to 1998, NULL for every ninth.
+CREATE TABLE dx_ord (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_cust INT NOT NULL,
+  o_date DATE NULL,
+  o_total DECIMAL(12,2) NOT NULL,
+  o_qty INT NOT NULL,
+  KEY o_cust_idx (o_cust)
+) ENGINE=NDB;
+INSERT INTO dx_ord
+WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 40)
+SELECT n, 1 + n % 8,
+       IF(n % 9 = 0, NULL, DATE_ADD('1994-01-15', INTERVAL n * 37 DAY)),
+       100.25 * n, n % 5
+FROM s;
+# One line for the orders that 4 divides, three for the others.
+CREATE TABLE dx_line (
+  l_ord INT NOT NULL,
+  l_no INT NOT NULL,
+  l_nat INT NOT NULL,
+  l_qty INT NOT NULL,
+  l_pct INT NOT NULL,
+  PRIMARY KEY (l_ord, l_no)
+) ENGINE=NDB;
+INSERT INTO dx_line
+SELECT o.o_id, k.k, 1 + (o.o_id + k.k) % 4, 1 + (o.o_id * k.k) % 7, k.k % 3
+FROM dx_ord AS o
+JOIN (SELECT 1 AS k UNION ALL SELECT 2 UNION ALL SELECT 3) AS k
+WHERE o.o_id % 4 <> 0 OR k.k = 1;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === dx-1: an EXTRACT output in the SELECT list, GROUP BY and ORDER BY ===
+let $explain_greps=
+EXTRACT YEAR;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.y, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s GROUP BY s.y ORDER BY s.y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-2: EXTRACT in the query, of a column output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM s.d) AS y, COUNT(*) AS c, SUM(s.q) AS t FROM (SELECT o_date AS d, o_qty AS q FROM dx_ord WHERE o_id > 3) AS s GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-3: an arithmetic output in SUM and COUNT ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT SUM(s.v) AS total, COUNT(s.v) AS n, COUNT(*) AS c FROM (SELECT o_qty * (10 - o_qty) AS v FROM dx_ord) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-4: in SUM, MIN, MAX, AVG and COUNT, grouped by a column output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.c, SUM(s.v) AS total, MIN(s.v) AS lo, MAX(s.v) AS hi, AVG(s.v) AS mean, COUNT(s.v) AS n FROM (SELECT o_cust AS c, o_qty * 3 - o_id AS v FROM dx_ord) AS s GROUP BY s.c ORDER BY s.c;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-5: inside arithmetic and as an arm of a CASE ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT SUM(s.v * 2 + 1) AS a, SUM(CASE WHEN s.c > 4 THEN s.v ELSE 0 END) AS b, SUM(CASE WHEN s.c > 4 THEN 1 ELSE s.v END) AS d FROM (SELECT o_cust AS c, o_qty * 3 - o_id AS v FROM dx_ord) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-6: two arithmetic outputs, one loaded three times ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT SUM(s.a) AS sa, SUM(s.b) AS sb, SUM(s.a - s.b) AS d, MAX(s.a) AS ma FROM (SELECT o_qty * 2 AS a, o_id - o_cust AS b FROM dx_ord) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-7: HAVING over it, and arithmetic over aggregates of it ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.c, SUM(s.v) / COUNT(*) AS q, SUM(s.v) AS t, 2 * MAX(s.v) - MIN(s.v) AS r FROM (SELECT o_cust AS c, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.c HAVING SUM(s.v) > 25 ORDER BY s.c;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-7b: HAVING with BETWEEN, whose aggregate is one node under two comparisons ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.c, SUM(s.v) AS t, COUNT(*) AS n FROM (SELECT o_cust AS c, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.c HAVING SUM(s.v) BETWEEN 26 AND 1000 AND AVG(s.v) > 1 ORDER BY s.c;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-8: a column list on the alias ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.k, SUM(s.w) AS t FROM (SELECT o_cust, o_qty * 3 FROM dx_ord) AS s (k, w) GROUP BY s.k ORDER BY s.k;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-9: a WHERE of the query, and a subquery in the derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.c, SUM(s.v) AS t FROM (SELECT o_cust AS c, o_qty * 3 + o_id AS v FROM dx_ord WHERE o_cust IN (SELECT c_id FROM dx_cust WHERE c_nat <> 4)) AS s WHERE s.c > 1 GROUP BY s.c ORDER BY s.c;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-10: a join in the derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.y, SUM(s.amount) AS t, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o.o_date) AS y, l.l_qty * (10 - l.l_pct) - o.o_qty * l.l_qty AS amount FROM dx_ord AS o JOIN dx_line AS l ON l.l_ord = o.o_id) AS s GROUP BY s.y ORDER BY s.y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-11: an output with the name of a column its expression reads ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT SUM(o_qty) AS t, MAX(o_qty) AS m FROM (SELECT o_qty * 3 + o_cust AS o_qty FROM dx_ord) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-12: the official text of TPC-H Q9 ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit FROM (SELECT n.n_name AS nation, EXTRACT(YEAR FROM o.o_date) AS o_year, l.l_qty * (10 - l.l_pct) - o.o_qty * l.l_qty AS amount FROM dx_line AS l, dx_ord AS o, dx_nat AS n WHERE o.o_id = l.l_ord AND n.n_id = l.l_nat) AS profit GROUP BY profit.nation, profit.o_year ORDER BY profit.nation, profit.o_year DESC;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-13: the official text of TPC-H Q8 ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT all_nations.o_year, SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END) / SUM(all_nations.volume) AS mkt_share FROM (SELECT EXTRACT(YEAR FROM o.o_date) AS o_year, l.l_qty * (10 - l.l_pct) AS volume, n2.n_name AS nation FROM dx_line AS l, dx_ord AS o, dx_cust AS cu, dx_nat AS n1, dx_nat AS n2 WHERE l.l_ord = o.o_id AND o.o_cust = cu.c_id AND cu.c_nat = n1.n_id AND n1.n_name <> 'KENYA' AND l.l_nat = n2.n_id AND o.o_date BETWEEN DATE '1995-01-01' AND DATE '1996-12-31') AS all_nations GROUP BY all_nations.o_year ORDER BY all_nations.o_year;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-14: a DECIMAL expression, compared at two decimals ===
+--let $canonicalization_perl=s/(-?[0-9]+\.[0-9]+)/sprintf("%.2f", \$1)/ge;s/\.0+(?![0-9])//g;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_dx.sql
+--write_file $QUERY_FILE
+SELECT s.c, SUM(s.v) AS t FROM (SELECT o_cust AS c, o_total * (10 - o_qty) AS v FROM dx_ord) AS s GROUP BY s.c ORDER BY s.c;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === dx-e1: an arithmetic output outside an aggregate function ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.v, COUNT(*) AS c FROM (SELECT o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.v;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT o_cust AS k, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.v;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.k, COUNT(*) AS c FROM (SELECT o_cust AS k, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.k ORDER BY s.v;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT o_qty * 3 AS v FROM dx_ord) AS s WHERE s.v > 3;" 2>&1
+
+--echo
+--echo === dx-e2: an arithmetic output in the condition of a CASE ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(CASE WHEN s.v > 3 THEN 1 ELSE 0 END) AS n FROM (SELECT o_qty * 3 AS v FROM dx_ord) AS s;" 2>&1
+
+--echo
+--echo === dx-e3: an EXTRACT output in WHERE and in an aggregate function ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s WHERE s.y = 1995;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(s.y) AS m FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s;" 2>&1
+
+--echo
+--echo === dx-e4: ORDER BY an EXTRACT output that the SELECT list does not have ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s GROUP BY s.y ORDER BY s.y;" 2>&1
+
+--echo
+--echo === dx-e5: EXTRACT of an EXTRACT output ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM s.y) AS z, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s GROUP BY z;" 2>&1
+
+--echo
+--echo === dx-e6: arithmetic over columns outside a derived table ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT o_qty * 3 AS v FROM dx_ord;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT o_cust AS k, o_qty * 3 AS v FROM dx_ord) SELECT COUNT(*) AS c FROM x;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM dx_ord WHERE o_qty > (SELECT o_qty * 3 FROM dx_ord);" 2>&1
+
+--echo
+--echo === dx-e7: a derived table with GROUP BY that selects arithmetic ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(s.v) AS t FROM (SELECT o_cust AS c, o_qty * 3 AS v, COUNT(*) AS n FROM dx_ord GROUP BY o_cust) AS s;" 2>&1
+
+--echo
+--echo === dx-e8: GREATEST over an arithmetic output ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(GREATEST(s.v, s.c)) AS g FROM (SELECT o_cust AS c, o_qty * 3 AS v FROM dx_ord) AS s;" 2>&1
+
+--echo
+--echo === dx-e9: arithmetic that starts with a constant ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(s.v) AS t FROM (SELECT 3 * o_qty AS v FROM dx_ord) AS s;" 2>&1
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE dx_line;
+DROP TABLE dx_ord;
+DROP TABLE dx_cust;
+DROP TABLE dx_nat;
+--enable_warnings
+--enable_query_log

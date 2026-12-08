@@ -1866,8 +1866,8 @@ has_extract_key(const SelectStatement& stmt)
  *
  * RONDB-1124: the same holds for an EXTRACT(YEAR FROM column) output or
  * GROUP BY key (NdbAggregator::GroupByExtract, GroupByLinkedExtract).
- * It is refused in a derived table and in a query on one too
- * (Context::extract_key, rewrite_derived_table()).
+ * A derived table that is merged into the statement takes it, in its own
+ * SELECT list and in the query on it (merge_derived_table()).
  */
 void
 RonSQLPreparer::check_substring_keys()
@@ -1875,6 +1875,11 @@ RonSQLPreparer::check_substring_keys()
   const SelectStatement& ast = m_context.ast_root;
   if (has_extract_key(ast))
   {
+    require_unsupported(
+        m_derived_table_cte.c_str() == NULL,
+        "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
+        "query on a derived table that has aggregate functions, GROUP BY, "
+        "ORDER BY or LIMIT.");
     require_unsupported(
         ast.cte_list == NULL,
         "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
@@ -4368,16 +4373,35 @@ RonSQLPreparer::derived_table_output(const SelectStatement& body,
 void
 RonSQLPreparer::take_derived_table_output(const Outputs* out, Uint32& col_idx,
                                           Uint32& substr_pos,
-                                          Uint32& substr_len)
+                                          Uint32& substr_len,
+                                          Uint32& extract_unit)
 {
+  require_unsupported(
+      out->type == Outputs::Type::COLUMN,
+      "An output of a derived table that is an arithmetic expression is "
+      "supported in the argument of an aggregate function of the query on "
+      "the derived table, as in SUM(s.x), and nowhere else.");
   if (out->column.substr_pos != 0)
   {
     require_unsupported(
         substr_pos == 0,
         "SUBSTRING of an output of a derived table that is a SUBSTRING is "
         "not supported.");
+    require_unsupported(
+        extract_unit == 0,
+        "EXTRACT of an output of a derived table that is a SUBSTRING is not "
+        "supported.");
     substr_pos = out->column.substr_pos;
     substr_len = out->column.substr_len;
+  }
+  if (out->column.extract_unit != 0)
+  {
+    // RONDB-1124: the output is the year of a date already.
+    require_unsupported(
+        substr_pos == 0 && extract_unit == 0,
+        "SUBSTRING or EXTRACT of an output of a derived table that is an "
+        "EXTRACT is not supported.");
+    extract_unit = out->column.extract_unit;
   }
   col_idx = out->column.col_idx;
 }
@@ -4406,7 +4430,9 @@ RonSQLPreparer::merge_derived_table_condition(
         derived_table_output(body, alias, arg->col_idx, /*required=*/true);
     Uint32 substr_pos = ce->substring.pos;
     Uint32 substr_len = ce->substring.len;
-    take_derived_table_output(out, arg->col_idx, substr_pos, substr_len);
+    Uint32 extract_unit = 0;  // stays 0: a SUBSTRING of an EXTRACT throws
+    take_derived_table_output(out, arg->col_idx, substr_pos, substr_len,
+                              extract_unit);
     return;
   }
   if (ce->op == T_IDENTIFIER)
@@ -4414,6 +4440,17 @@ RonSQLPreparer::merge_derived_table_condition(
     outer[ce->col_idx] = true;
     const Outputs* out =
         derived_table_output(body, alias, ce->col_idx, /*required=*/true);
+    require_unsupported(
+        out->type == Outputs::Type::COLUMN,
+        "An output of a derived table that is an arithmetic expression is "
+        "supported in the argument of an aggregate function of the query on "
+        "the derived table, as in SUM(s.x), and nowhere else.");
+    // RONDB-1124: a condition does not evaluate EXTRACT.
+    require_unsupported(
+        out->column.extract_unit == 0,
+        "An output of a derived table that is an EXTRACT is supported in "
+        "the SELECT list, GROUP BY and ORDER BY of the query on the derived "
+        "table, not in WHERE.");
     if (out->column.substr_pos == 0)
     {
       ce->col_idx = out->column.col_idx;
@@ -4510,6 +4547,9 @@ RonSQLPreparer::mark_statement_column_refs(bool* refs,
     case Outputs::Type::EXPRESSION:
       mark_having_aggregate_refs(refs, o->expression.expr);
       break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      mark_scope_column_refs_expr(refs, o->column_expression.arg);
+      break;
     }
   }
   for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
@@ -4545,19 +4585,6 @@ RonSQLPreparer::rewrite_derived_table()
   SelectStatement* body = root.derived_table;
   if (body == NULL)
     return;
-  // RONDB-1124: the merge of the derived table and its CTE form take an
-  // output and a GROUP BY key for a column or a SUBSTRING of one.
-  require_unsupported(
-      !has_extract_key(root),
-      "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
-      "query on a derived table.");
-  for (const Outputs* ro = root.outputs; ro != NULL; ro = ro->next)
-  {
-    require_unsupported(
-        ro->type != Outputs::Type::EXPRESSION,
-        "Arithmetic over aggregates in the SELECT list is not supported in "
-        "a query on a derived table.");
-  }
   const LexCString alias = root.derived_alias;
   std::basic_ostream<char>& err = *m_conf.err_stream;
   ronsql_require_bug(root.root_table == NULL && body->root_table != NULL,
@@ -4577,15 +4604,23 @@ RonSQLPreparer::rewrite_derived_table()
     }
   }
 
+  // RONDB-1124: an output of the body can also be arithmetic over columns
+  // (COLUMN_EXPRESSION).  Such expressions are all that the aggregate
+  // compiler of a body without aggregate functions holds.
   bool selects_and_filters =
       body->outputs != NULL && body->groupby_columns == NULL &&
       body->having_expression == NULL && body->orderby_columns == NULL &&
-      body->limit < 0 && body->agg == NULL;
+      body->limit < 0;
+  bool has_column_expression = false;
   for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
   {
-    if (bo->type != Outputs::Type::COLUMN)
+    if (bo->type == Outputs::Type::COLUMN_EXPRESSION)
+      has_column_expression = true;
+    else if (bo->type != Outputs::Type::COLUMN)
       selects_and_filters = false;
   }
+  if (body->agg != NULL && !has_column_expression)
+    selects_and_filters = false;
   if (selects_and_filters)
     merge_derived_table();
   else
@@ -4715,6 +4750,23 @@ RonSQLPreparer::derived_table_to_cte()
       "supported only when the derived table selects columns and filters "
       "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
       "LIMIT.");
+  // RONDB-1124: the columns of a CTE are typed from the columns its body
+  // selects and groups by.
+  require_unsupported(
+      !has_extract_key(*body),
+      "EXTRACT in the SELECT list or in GROUP BY of a derived table is "
+      "supported only when the derived table selects columns and filters "
+      "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
+      "LIMIT.");
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+  {
+    require_unsupported(
+        bo->type != Outputs::Type::COLUMN_EXPRESSION,
+        "Arithmetic over columns in the SELECT list of a derived table is "
+        "supported only when the derived table selects columns and filters "
+        "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
+        "LIMIT.");
+  }
 
   CteDefinition* last = NULL;
   for (CteDefinition* cte = root.cte_list; cte != NULL; cte = cte->next)
@@ -4767,6 +4819,211 @@ RonSQLPreparer::derived_table_to_cte()
 }
 
 void
+RonSQLPreparer::mark_case_condition_refs_expr(
+    bool* refs, const AggregationAPICompiler::Expr* e) const
+{
+  if (e == NULL)
+    return;
+  if (e->isCase())
+    mark_scope_column_refs_ce(refs, e->getCaseCondition());
+  mark_case_condition_refs_expr(refs, e->getLeft());
+  mark_case_condition_refs_expr(refs, e->getRight());
+}
+
+void
+RonSQLPreparer::mark_case_condition_refs_ce(
+    bool* refs, const ConditionalExpression* ce) const
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    mark_case_condition_refs_expr(refs, ce->having_agg.arg);
+    return;
+  default:
+    break;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  mark_case_condition_refs_ce(refs, children.first);
+  mark_case_condition_refs_ce(refs, children.second);
+}
+
+/*
+ * RONDB-1124: a derived table with outputs that are arithmetic over
+ * columns, as the derived tables of TPC-H Q7, Q8 and Q9 have:
+ *
+ *   SELECT s.y, SUM(s.x) FROM (SELECT a * (1 - b) AS x, ... FROM t) AS s
+ *
+ * The aggregate functions of the query load the output, here as the
+ * column reference s.x.  For an output that is a column the merge renames
+ * that reference to the column.  For an expression there is no column to
+ * name, so every aggregate argument of the query is built again, with the
+ * expression of the output where it loads the output.
+ *
+ * They are built in a new aggregate compiler, which becomes the compiler
+ * of the main query: an expression belongs to the compiler it was built
+ * in, the body's expressions are in the body's compiler, and the
+ * expressions that the old compiler would keep without an aggregate over
+ * them would fail its compile() (every expression must be used).  The
+ * aggregates that were registered when they were parsed, those of HAVING
+ * and of arithmetic over aggregates in the SELECT list, are registered
+ * again and take their new numbers.
+ */
+AggregationAPICompiler::Expr*
+RonSQLPreparer::copy_merged_expr(AggregationAPICompiler* to,
+                                 AggregationAPICompiler* from,
+                                 const AggregationAPICompiler::Expr* e,
+                                 const Outputs* const* expr_output)
+{
+  ronsql_require_bug(to != NULL && from != NULL && e != NULL,
+                     "An aggregate argument of a query on a derived table "
+                     "has no expression or no compiler.");
+  if (e->isLoad())
+  {
+    const Uint32 col_idx = e->getLoadIdx();
+    if (expr_output != NULL && expr_output[col_idx] != NULL)
+    {
+      const Outputs* out = expr_output[col_idx];
+      // The columns of the body's expression are columns of its tables.
+      return copy_merged_expr(to, out->column_expression.agg,
+                              out->column_expression.arg, NULL);
+    }
+    return to->Load(col_idx);
+  }
+  if (e->isLoadConstantInt())
+    return to->ConstantInteger(
+        from->m_constants[e->getConstantIdx()].int_64);
+  // The preparer keeps the loads under GREATEST and LEAST by pointer
+  // (m_greatest_least_pair_loads), which a new compiler would not own.
+  require_unsupported(
+      !e->isGreatest2() && !e->isLeast2(),
+      "GREATEST and LEAST are not supported in a query on a derived table "
+      "that selects an arithmetic expression, nor in that expression.");
+  AggregationAPICompiler::Expr* left =
+      copy_merged_expr(to, from, e->getLeft(), expr_output);
+  AggregationAPICompiler::Expr* right =
+      copy_merged_expr(to, from, e->getRight(), expr_output);
+  if (e->isCase())
+    return to->CaseExpr(e->getCaseCondition(), left, right);
+  if (e->isAdd()) return to->Add(left, right);
+  if (e->isMinus()) return to->Minus(left, right);
+  if (e->isMul()) return to->Mul(left, right);
+  if (e->isDiv()) return to->Div(left, right);
+  if (e->isDivInt()) return to->DivInt(left, right);
+  if (e->isRem()) return to->Rem(left, right);
+  ronsql_bug("An aggregate argument of a query on a derived table has an "
+             "expression of an unknown kind.");
+}
+
+void
+RonSQLPreparer::reregister_merged_aggregates(
+    AggregationAPICompiler* to, AggregationAPICompiler* from,
+    ConditionalExpression* ce, const Outputs* const* expr_output)
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+  {
+    // COUNT(*) has no argument and counts the constant 1, as the grammar
+    // registers it.  A node can be under two parents (the value of a
+    // BETWEEN is one node under both of its comparisons): its argument is
+    // built once, and registering it again gives the same number.
+    AggregationAPICompiler::Expr* arg = NULL;
+    if (ce->having_agg.arg == NULL)
+    {
+      arg = to->ConstantInteger(1);
+    }
+    else if (to->owns_expr(ce->having_agg.arg))
+    {
+      arg = ce->having_agg.arg;
+    }
+    else
+    {
+      arg = copy_merged_expr(to, from, ce->having_agg.arg, expr_output);
+      ce->having_agg.arg = arg;
+    }
+    switch (ce->op)
+    {
+    case T_SUM:
+      ce->having_agg.agg_index = to->Sum(arg);
+      break;
+    case T_MIN:
+      ce->having_agg.agg_index = to->Min(arg);
+      break;
+    case T_MAX:
+      ce->having_agg.agg_index = to->Max(arg);
+      break;
+    case T_COUNT:
+      ce->having_agg.agg_index = to->Count(arg);
+      break;
+    default:
+      // AVG: the sum and the count
+      ce->having_agg.agg_index = to->Sum(arg);
+      ce->having_agg.agg_index2 = to->Count(arg);
+      break;
+    }
+    return;
+  }
+  default:
+    break;
+  }
+  const MutableConditionChildren children = condition_children(*ce);
+  reregister_merged_aggregates(to, from, children.first, expr_output);
+  reregister_merged_aggregates(to, from, children.second, expr_output);
+}
+
+void
+RonSQLPreparer::rebuild_main_aggregates_for_merge(
+    const Outputs* const* expr_output)
+{
+  SelectStatement& root = m_context.ast_root;
+  AggregationAPICompiler* from = m_main_scope.agg;
+  ronsql_require_bug(from != NULL,
+                     "A query that loads an output of a derived table in an "
+                     "aggregate function has no aggregate compiler.");
+  require_unsupported(
+      m_greatest_least_pair_loads.size() == 0,
+      "GREATEST and LEAST are not supported in a query on a derived table "
+      "that selects an arithmetic expression, nor in that expression.");
+  AggregationAPICompiler* to = make_aggregation_compiler();
+  for (Outputs* o = root.outputs; o != NULL; o = o->next)
+  {
+    switch (o->type)
+    {
+    case Outputs::Type::AGGREGATE:
+      o->aggregate.arg =
+          copy_merged_expr(to, from, o->aggregate.arg, expr_output);
+      break;
+    case Outputs::Type::AVG:
+      o->avg.arg = copy_merged_expr(to, from, o->avg.arg, expr_output);
+      break;
+    case Outputs::Type::EXPRESSION:
+      reregister_merged_aggregates(to, from, o->expression.expr,
+                                   expr_output);
+      break;
+    case Outputs::Type::COLUMN:
+    case Outputs::Type::SUBQUERY_AGG:
+    case Outputs::Type::COLUMN_EXPRESSION:
+      break;
+    }
+  }
+  reregister_merged_aggregates(to, from, root.having_expression,
+                               expr_output);
+  m_main_scope.agg = to;
+}
+
+void
 RonSQLPreparer::merge_derived_table()
 {
   SelectStatement& root = m_context.ast_root;
@@ -4799,7 +5056,12 @@ RonSQLPreparer::merge_derived_table()
   bool* body_refs = new_column_flags(m_amalloc, num_cols);
   bool* subquery_refs = new_column_flags(m_amalloc, num_cols);
   for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
-    mark_scope_column_ref(body_refs, bo->column.col_idx);
+  {
+    if (bo->type == Outputs::Type::COLUMN_EXPRESSION)
+      mark_scope_column_refs_expr(body_refs, bo->column_expression.arg);
+    else
+      mark_scope_column_ref(body_refs, bo->column.col_idx);
+  }
   mark_scope_column_refs_ce(body_refs, body->where_expression);
   for (const JoinClause* jc = body->joins; jc != NULL; jc = jc->next)
     mark_scope_column_refs_ce(body_refs, jc->on_expression);
@@ -4807,8 +5069,11 @@ RonSQLPreparer::merge_derived_table()
 
   // ---- SELECT list.  `outer` gets the columns the query names outside
   // aggregate functions, `load_refs` those its aggregate functions load.
+  // `case_refs` gets the columns that the CASE conditions inside the
+  // aggregate functions name (they are in `load_refs` too).
   bool* outer = new_column_flags(m_amalloc, num_cols);
   bool* load_refs = new_column_flags(m_amalloc, num_cols);
+  bool* case_refs = new_column_flags(m_amalloc, num_cols);
   for (Outputs* o = root.outputs; o != NULL; o = o->next)
   {
     switch (o->type)
@@ -4820,22 +5085,34 @@ RonSQLPreparer::merge_derived_table()
                                                 o->column.col_idx,
                                                 /*required=*/true);
       take_derived_table_output(out, o->column.col_idx, o->column.substr_pos,
-                                o->column.substr_len);
+                                o->column.substr_len,
+                                o->column.extract_unit);
       break;
     }
     case Outputs::Type::AGGREGATE:
       mark_scope_column_refs_expr(load_refs, o->aggregate.arg);
+      mark_case_condition_refs_expr(case_refs, o->aggregate.arg);
       break;
     case Outputs::Type::AVG:
       mark_scope_column_refs_expr(load_refs, o->avg.arg);
+      mark_case_condition_refs_expr(case_refs, o->avg.arg);
       break;
     case Outputs::Type::SUBQUERY_AGG:
       break;  // Refused above
     case Outputs::Type::EXPRESSION:
-      break;  // Refused in rewrite_derived_table()
+      // RONDB-1124: the aggregates of arithmetic over aggregates
+      mark_having_aggregate_refs(load_refs, o->expression.expr);
+      mark_case_condition_refs_ce(case_refs, o->expression.expr);
+      break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      // Context::column_expression_output() refuses it outside the body
+      // of a derived table.
+      ronsql_bug("A query on a derived table has a column expression "
+                 "output.");
     }
   }
   mark_having_aggregate_refs(load_refs, root.having_expression);
+  mark_case_condition_refs_ce(case_refs, root.having_expression);
 
   // ---- GROUP BY: an output of the derived table, else an alias of the
   // SELECT list, whose column is already the body's.
@@ -4848,12 +5125,13 @@ RonSQLPreparer::merge_derived_table()
     if (out != NULL)
     {
       take_derived_table_output(out, gb->col_idx, gb->substr_pos,
-                                gb->substr_len);
+                                gb->substr_len, gb->extract_unit);
       continue;
     }
     Uint32 output_pos = 0;
     const Outputs* aliased =
-        (m_column_qualifiers[col_idx].c_str() == NULL && gb->substr_pos == 0)
+        (m_column_qualifiers[col_idx].c_str() == NULL &&
+         gb->substr_pos == 0 && gb->extract_unit == 0)
             ? find_orderby_output(root.outputs, m_columns[col_idx].c_str(),
                                   output_pos)
             : NULL;
@@ -4867,11 +5145,12 @@ RonSQLPreparer::merge_derived_table()
     gb->col_idx = aliased->column.col_idx;
     gb->substr_pos = aliased->column.substr_pos;
     gb->substr_len = aliased->column.substr_len;
+    gb->extract_unit = aliased->column.extract_unit;
   }
 
   // ---- ORDER BY: an alias of the SELECT list first, else an output of the
-  // derived table.  A SUBSTRING is ordered by through the SELECT output
-  // that is it (Context::orderby_substring()).
+  // derived table.  A SUBSTRING or an EXTRACT is ordered by through the
+  // SELECT output that is it (Context::orderby_substring()).
   for (OrderbyColumns* ob = root.orderby_columns; ob != NULL; ob = ob->next)
   {
     if (ob->kind != OrderbyColumns::Kind::TABLE_COLUMN) continue;
@@ -4888,7 +5167,12 @@ RonSQLPreparer::merge_derived_table()
     }
     const Outputs* out = derived_table_output(*body, alias, col_idx,
                                               /*required=*/true);
-    if (out->column.substr_pos == 0)
+    require_unsupported(
+        out->type == Outputs::Type::COLUMN,
+        "An output of a derived table that is an arithmetic expression is "
+        "supported in the argument of an aggregate function of the query on "
+        "the derived table, as in SUM(s.x), and nowhere else.");
+    if (out->column.substr_pos == 0 && out->column.extract_unit == 0)
     {
       ob->col_idx = out->column.col_idx;
       continue;
@@ -4901,12 +5185,17 @@ RonSQLPreparer::merge_derived_table()
       if (o->type == Outputs::Type::COLUMN &&
           o->column.col_idx == out->column.col_idx &&
           o->column.substr_pos == out->column.substr_pos &&
-          o->column.substr_len == out->column.substr_len)
+          o->column.substr_len == out->column.substr_len &&
+          o->column.extract_unit == out->column.extract_unit)
       {
         selected = true;
         break;
       }
     }
+    require_unsupported(
+        selected || out->column.extract_unit == 0,
+        "ORDER BY an output of a derived table that is an EXTRACT is "
+        "supported only when the SELECT list has that output.");
     require_unsupported(
         selected,
         "ORDER BY an output of a derived table that is a SUBSTRING is "
@@ -4922,13 +5211,38 @@ RonSQLPreparer::merge_derived_table()
 
   // ---- Arguments of aggregate functions.  Collect the entries to rename
   // first: a name is taken from an entry as the body spelled it.
+  // RONDB-1124: an output that is an arithmetic expression has no entry
+  // to rename to.  The aggregate arguments that load it are built again
+  // with the expression in its place (rebuild_main_aggregates_for_merge).
   Uint32* rename_to = m_amalloc->alloc_exc<Uint32>(num_cols > 0 ? num_cols : 1);
+  const Outputs** expr_output =
+      m_amalloc->alloc_exc<const Outputs*>(num_cols > 0 ? num_cols : 1);
+  bool has_expr_output = false;
   for (Uint32 i = 0; i < num_cols; i++)
   {
     rename_to[i] = i;
+    expr_output[i] = NULL;
     if (!load_refs[i]) continue;
     const Outputs* out = derived_table_output(*body, alias, i,
                                               /*required=*/true);
+    if (out->type == Outputs::Type::COLUMN_EXPRESSION)
+    {
+      require_unsupported(
+          !case_refs[i],
+          "An output of a derived table that is an arithmetic expression is "
+          "supported in the argument of an aggregate function, not in the "
+          "condition of a CASE.");
+      expr_output[i] = out;
+      has_expr_output = true;
+      // The query named it; nothing loads the entry afterwards.
+      outer[i] = true;
+      continue;
+    }
+    require_unsupported(
+        out->column.extract_unit == 0,
+        "An output of a derived table that is an EXTRACT is supported in "
+        "the SELECT list, GROUP BY and ORDER BY of the query on the derived "
+        "table, not in an aggregate function.");
     require_unsupported(
         out->column.substr_pos == 0,
         "An output of a derived table that is a SUBSTRING is supported in "
@@ -4965,6 +5279,8 @@ RonSQLPreparer::merge_derived_table()
     m_columns[i] = name;
     m_column_qualifiers[i] = qualifier;
   }
+  if (has_expr_output)
+    rebuild_main_aggregates_for_merge(expr_output);
 
   // ---- The statement over the body's tables.
   root.root_table = body->root_table;
@@ -11632,6 +11948,9 @@ RonSQLPreparer::collect_scope_column_refs(const SelectStatement& stmt)
     case Outputs::Type::EXPRESSION:
       // Its aggregates are expressions of the aggregate compiler, which
       // are marked below.
+      break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      mark_scope_column_refs_expr(refs, o->column_expression.arg);
       break;
     }
   }
@@ -25234,6 +25553,9 @@ RonSQLPreparer::emit_cte_orderby_limit(QueryScope& scope,
     case Outputs::Type::EXPRESSION:
       // Context::expression_output() refuses it in a CTE body.
       ronsql_bug("A CTE body has an expression output.");
+    case Outputs::Type::COLUMN_EXPRESSION:
+      // Context::column_expression_output() refuses it in a CTE body.
+      ronsql_bug("A CTE body has a column expression output.");
     }
 
     program_write_or_fail(cteAgg,
@@ -28592,15 +28914,34 @@ RonSQLPreparer::Context::extract_key(TokenKind interval_type)
         "unit YEAR only.");
   // As for a SUBSTRING key (substring_key()): the outputs and the GROUP BY
   // keys of a CTE body are the columns of the CTE, typed from the columns
-  // they name.  A derived table is refused too: its merge and its CTE form
-  // take an output for a column or a SUBSTRING of one.
-  if (m_subquery_depth > 0)
+  // they name.  The body of a derived table is folded into the query around
+  // it (merge_derived_table()), where an EXTRACT output becomes an output
+  // or a key of that query; a body that becomes a CTE instead is checked
+  // then (derived_table_to_cte()).
+  if (m_subquery_depth > 0 && m_subquery_depth != m_derived_depth)
     throw RonSQLPermanentError(
         RonSQLErrorClass::UNSUPPORTED,
         "EXTRACT in the SELECT list or in GROUP BY is only supported in "
-        "the outer query, not in a CTE body, a derived table or a "
+        "the outer query and in a derived table, not in a CTE body or "
         "subquery.");
   return AGG_GB_EXTRACT_YEAR;
+}
+
+void
+RonSQLPreparer::Context::column_expression_output()
+{
+  // Only merge_derived_table() knows what to do with such an output: it
+  // puts the expression into the aggregate functions of the query on the
+  // derived table.  A statement returns groups or columns, not values
+  // computed for each row.
+  if (m_subquery_depth == 0 || m_subquery_depth != m_derived_depth)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "Arithmetic over columns in a SELECT list is supported only in a "
+        "derived table whose query uses the output in an aggregate "
+        "function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) "
+        "AS s. Elsewhere, put the arithmetic inside the aggregate function, "
+        "as in SUM(a * b).");
 }
 
 void

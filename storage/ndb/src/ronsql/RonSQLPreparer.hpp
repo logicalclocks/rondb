@@ -280,7 +280,8 @@ public:
     // EXTRACT(interval_type FROM column) as a SELECT output or a GROUP BY
     // key (RONDB-1124): returns the unit as NdbAggregator takes it.
     // Throws (UNSUPPORTED) for a unit other than YEAR, and inside a
-    // subquery, a CTE body or a derived table.
+    // subquery or a CTE body.  The body of a derived table takes it, as it
+    // takes a SUBSTRING (substring_key()).
     Uint32 extract_key(TokenKind interval_type);
     // ORDER BY EXTRACT(...): always throws (UNSUPPORTED).  ORDER BY takes
     // the alias of the SELECT output instead.
@@ -289,6 +290,9 @@ public:
     // constants (RONDB-1124).  Throws (UNSUPPORTED) inside a subquery, a
     // CTE body or a derived table, and when it has no aggregate.
     void expression_output(const struct ConditionalExpression* expr);
+    // A SELECT output that is arithmetic over columns (RONDB-1124).
+    // Throws (UNSUPPORTED) unless it is in the body of a derived table.
+    void column_expression_output();
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -988,12 +992,42 @@ private:
   const Outputs* derived_table_output(const SelectStatement& body,
                                       const LexCString& alias,
                                       Uint32 col_idx, bool required) const;
-  /* A column, or a SUBSTRING of one, of the query around a derived table
-   * that names the output `out` of the derived table becomes what `out`
-   * is.  Throws (UNSUPPORTED) for a SUBSTRING of a SUBSTRING. */
+  /* A column, or a SUBSTRING or an EXTRACT of one, of the query around a
+   * derived table that names the output `out` of the derived table
+   * becomes what `out` is.  Throws (UNSUPPORTED) for a SUBSTRING or an
+   * EXTRACT of an output that is one already, and for an output that is
+   * an arithmetic expression. */
   static void take_derived_table_output(const Outputs* out, Uint32& col_idx,
                                         Uint32& substr_pos,
-                                        Uint32& substr_len);
+                                        Uint32& substr_len,
+                                        Uint32& extract_unit);
+  /* RONDB-1124, a derived table with outputs that are arithmetic over
+   * columns.  The aggregate functions of the query around it load such
+   * an output; merge_derived_table() gives the main query a new aggregate
+   * compiler, in which every aggregate argument is built again with the
+   * expression of the output in place of the load.
+   * `expr_output` has, for each column reference, the output it names
+   * when that is such an expression, else NULL. */
+  void rebuild_main_aggregates_for_merge(const Outputs* const* expr_output);
+  /* The expression `e` of the compiler `from`, built in `to`.  With
+   * `expr_output` a load of an expression output becomes that expression;
+   * NULL when `e` is such an expression itself. */
+  AggregationAPICompiler_Expr* copy_merged_expr(
+      AggregationAPICompiler* to, AggregationAPICompiler* from,
+      const AggregationAPICompiler_Expr* e,
+      const Outputs* const* expr_output);
+  /* The aggregates in `ce`, an expression output or a HAVING, registered
+   * in `to` with their arguments built there. */
+  void reregister_merged_aggregates(AggregationAPICompiler* to,
+                                    AggregationAPICompiler* from,
+                                    ConditionalExpression* ce,
+                                    const Outputs* const* expr_output);
+  /* Mark the columns that the conditions of the CASEs in `e`, and in the
+   * arguments of the aggregates in `ce`, name. */
+  void mark_case_condition_refs_expr(
+      bool* refs, const AggregationAPICompiler_Expr* e) const;
+  void mark_case_condition_refs_ce(bool* refs,
+                                   const ConditionalExpression* ce) const;
   /* The column names in `ce`, a condition of the query around the derived
    * table `body`, become what the outputs they name are.  `outer` gets the
    * columns that were named, `done` the nodes that are rewritten (the left

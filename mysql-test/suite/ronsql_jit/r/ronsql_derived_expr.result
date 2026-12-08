@@ -1,0 +1,360 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== dx-1: an EXTRACT output in the SELECT list, GROUP BY and ORDER BY ===
+== Query ==
+SELECT s.y, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM dx_ord) AS s GROUP BY s.y ORDER BY s.y;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+y	c
+NULL	4
+1994	8
+1995	9
+1996	9
+1997	9
+1998	1
+== Explain Query ==
+
+=== dx-2: EXTRACT in the query, of a column output ===
+== Query ==
+SELECT EXTRACT(YEAR FROM s.d) AS y, COUNT(*) AS c, SUM(s.q) AS t FROM (SELECT o_date AS d, o_qty AS q FROM dx_ord WHERE o_id > 3) AS s GROUP BY y ORDER BY y;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+y	c	t
+NULL	4	10
+1994	5	10
+1995	9	17
+1996	9	18
+1997	9	19
+1998	1	0
+
+=== dx-3: an arithmetic output in SUM and COUNT ===
+== Query ==
+SELECT SUM(s.v) AS total, COUNT(s.v) AS n, COUNT(*) AS c FROM (SELECT o_qty * (10 - o_qty) AS v FROM dx_ord) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+total	n	c
+560	40	40
+
+=== dx-4: in SUM, MIN, MAX, AVG and COUNT, grouped by a column output ===
+== Query ==
+SELECT s.c, SUM(s.v) AS total, MIN(s.v) AS lo, MAX(s.v) AS hi, AVG(s.v) AS mean, COUNT(s.v) AS n FROM (SELECT o_cust AS c, o_qty * 3 - o_id AS v FROM dx_ord) AS s GROUP BY s.c ORDER BY s.c;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	total	lo	hi	mean	n
+1	-90	-40	1	-18.0000	5
+2	-55	-25	3	-11.0000	5
+3	-60	-23	4	-12.0000	5
+4	-65	-35	6	-13.0000	5
+5	-70	-33	8	-14.0000	5
+6	-75	-31	-4	-15.0000	5
+7	-80	-30	-2	-16.0000	5
+8	-85	-28	-1	-17.0000	5
+
+=== dx-5: inside arithmetic and as an arm of a CASE ===
+== Query ==
+SELECT SUM(s.v * 2 + 1) AS a, SUM(CASE WHEN s.c > 4 THEN s.v ELSE 0 END) AS b, SUM(CASE WHEN s.c > 4 THEN 1 ELSE s.v END) AS d FROM (SELECT o_cust AS c, o_qty * 3 - o_id AS v FROM dx_ord) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	b	d
+-1120	-310	-250
+
+=== dx-6: two arithmetic outputs, one loaded three times ===
+== Query ==
+SELECT SUM(s.a) AS sa, SUM(s.b) AS sb, SUM(s.a - s.b) AS d, MAX(s.a) AS ma FROM (SELECT o_qty * 2 AS a, o_id - o_cust AS b FROM dx_ord) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+sa	sb	d	ma
+160	640	-480	8
+
+=== dx-7: HAVING over it, and arithmetic over aggregates of it ===
+== Query ==
+SELECT s.c, SUM(s.v) / COUNT(*) AS q, SUM(s.v) AS t, 2 * MAX(s.v) - MIN(s.v) AS r FROM (SELECT o_cust AS c, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.c HAVING SUM(s.v) > 25 ORDER BY s.c;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	q	t	r
+1	6.0000	30	24
+2	6.0000	30	24
+3	6.0000	30	24
+4	6.0000	30	24
+5	6.0000	30	24
+6	6.0000	30	24
+7	6.0000	30	24
+8	6.0000	30	24
+
+=== dx-7b: HAVING with BETWEEN, whose aggregate is one node under two comparisons ===
+== Query ==
+SELECT s.c, SUM(s.v) AS t, COUNT(*) AS n FROM (SELECT o_cust AS c, o_qty * 3 AS v FROM dx_ord) AS s GROUP BY s.c HAVING SUM(s.v) BETWEEN 26 AND 1000 AND AVG(s.v) > 1 ORDER BY s.c;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	t	n
+1	30	5
+2	30	5
+3	30	5
+4	30	5
+5	30	5
+6	30	5
+7	30	5
+8	30	5
+
+=== dx-8: a column list on the alias ===
+== Query ==
+SELECT s.k, SUM(s.w) AS t FROM (SELECT o_cust, o_qty * 3 FROM dx_ord) AS s (k, w) GROUP BY s.k ORDER BY s.k;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	t
+1	30
+2	30
+3	30
+4	30
+5	30
+6	30
+7	30
+8	30
+
+=== dx-9: a WHERE of the query, and a subquery in the derived table ===
+== Query ==
+SELECT s.c, SUM(s.v) AS t FROM (SELECT o_cust AS c, o_qty * 3 + o_id AS v FROM dx_ord WHERE o_cust IN (SELECT c_id FROM dx_cust WHERE c_nat <> 4)) AS s WHERE s.c > 1 GROUP BY s.c ORDER BY s.c;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	t
+2	115
+3	120
+5	130
+6	135
+7	140
+8	145
+
+=== dx-10: a join in the derived table ===
+== Query ==
+SELECT s.y, SUM(s.amount) AS t, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o.o_date) AS y, l.l_qty * (10 - l.l_pct) - o.o_qty * l.l_qty AS amount FROM dx_ord AS o JOIN dx_line AS l ON l.l_ord = o.o_id) AS s GROUP BY s.y ORDER BY s.y;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+y	t	c
+NULL	300	10
+1994	567	20
+1995	652	23
+1996	530	21
+1997	722	25
+1998	54	1
+
+=== dx-11: an output with the name of a column its expression reads ===
+== Query ==
+SELECT SUM(o_qty) AS t, MAX(o_qty) AS m FROM (SELECT o_qty * 3 + o_cust AS o_qty FROM dx_ord) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+t	m
+420	20
+
+=== dx-12: the official text of TPC-H Q9 ===
+== Query ==
+SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit FROM (SELECT n.n_name AS nation, EXTRACT(YEAR FROM o.o_date) AS o_year, l.l_qty * (10 - l.l_pct) - o.o_qty * l.l_qty AS amount FROM dx_line AS l, dx_ord AS o, dx_nat AS n WHERE o.o_id = l.l_ord AND n.n_id = l.l_nat) AS profit GROUP BY profit.nation, profit.o_year ORDER BY profit.nation, profit.o_year DESC;
+
+Number of output lines, including header: 22
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nation	o_year	sum_profit
+BRAZIL	1997	235
+BRAZIL	1996	157
+BRAZIL	1995	207
+BRAZIL	1994	159
+BRAZIL	NULL	101
+FRANCE	1998	54
+FRANCE	1997	221
+FRANCE	1996	164
+FRANCE	1995	156
+FRANCE	1994	179
+FRANCE	NULL	94
+GERMANY	1997	130
+GERMANY	1996	112
+GERMANY	1995	176
+GERMANY	1994	99
+GERMANY	NULL	55
+KENYA	1997	136
+KENYA	1996	97
+KENYA	1995	113
+KENYA	1994	130
+KENYA	NULL	50
+
+=== dx-13: the official text of TPC-H Q8 ===
+== Query ==
+SELECT all_nations.o_year, SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END) / SUM(all_nations.volume) AS mkt_share FROM (SELECT EXTRACT(YEAR FROM o.o_date) AS o_year, l.l_qty * (10 - l.l_pct) AS volume, n2.n_name AS nation FROM dx_line AS l, dx_ord AS o, dx_cust AS cu, dx_nat AS n1, dx_nat AS n2 WHERE l.l_ord = o.o_id AND o.o_cust = cu.c_id AND cu.c_nat = n1.n_id AND n1.n_name <> 'KENYA' AND l.l_nat = n2.n_id AND o.o_date BETWEEN DATE '1995-01-01' AND DATE '1996-12-31') AS all_nations GROUP BY all_nations.o_year ORDER BY all_nations.o_year;
+
+Number of output lines, including header: 3
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+o_year	mkt_share
+1995	0.2723
+1996	0.2911
+
+=== dx-14: a DECIMAL expression, compared at two decimals ===
+== Query ==
+SELECT s.c, SUM(s.v) AS t FROM (SELECT o_cust AS c, o_total * (10 - o_qty) AS v FROM dx_ord) AS s GROUP BY s.c ORDER BY s.c;
+
+Number of output lines, including header: 9
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	t
+1	100250
+2	68170
+3	68170
+4	80200
+5	84210
+6	80200
+7	88220
+8	88220
+
+=== dx-e1: an arithmetic output outside an aggregate function ===
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an arithmetic expression is supported in the argument of an aggregate function of the query on the derived table, as in SUM(s.x), and nowhere else.
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an arithmetic expression is supported in the argument of an aggregate function of the query on the derived table, as in SUM(s.x), and nowhere else.
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an arithmetic expression is supported in the argument of an aggregate function of the query on the derived table, as in SUM(s.x), and nowhere else.
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an arithmetic expression is supported in the argument of an aggregate function of the query on the derived table, as in SUM(s.x), and nowhere else.
+
+=== dx-e2: an arithmetic output in the condition of a CASE ===
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an arithmetic expression is supported in the argument of an aggregate function, not in the condition of a CASE.
+
+=== dx-e3: an EXTRACT output in WHERE and in an aggregate function ===
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an EXTRACT is supported in the SELECT list, GROUP BY and ORDER BY of the query on the derived table, not in WHERE.
+Error handling: RPE
+ronsql_cli caught exception: An output of a derived table that is an EXTRACT is supported in the SELECT list, GROUP BY and ORDER BY of the query on the derived table, not in an aggregate function.
+
+=== dx-e4: ORDER BY an EXTRACT output that the SELECT list does not have ===
+Error handling: RPE
+ronsql_cli caught exception: ORDER BY an output of a derived table that is an EXTRACT is supported only when the SELECT list has that output.
+
+=== dx-e5: EXTRACT of an EXTRACT output ===
+Error handling: RPE
+ronsql_cli caught exception: SUBSTRING or EXTRACT of an output of a derived table that is an EXTRACT is not supported.
+
+=== dx-e6: arithmetic over columns outside a derived table ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over columns in a SELECT list is supported only in a derived table whose query uses the output in an aggregate function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) AS s. Elsewhere, put the arithmetic inside the aggregate function, as in SUM(a * b).
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over columns in a SELECT list is supported only in a derived table whose query uses the output in an aggregate function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) AS s. Elsewhere, put the arithmetic inside the aggregate function, as in SUM(a * b).
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over columns in a SELECT list is supported only in a derived table whose query uses the output in an aggregate function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) AS s. Elsewhere, put the arithmetic inside the aggregate function, as in SUM(a * b).
+
+=== dx-e7: a derived table with GROUP BY that selects arithmetic ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over columns in the SELECT list of a derived table is supported only when the derived table selects columns and filters rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and LIMIT.
+
+=== dx-e8: GREATEST over an arithmetic output ===
+Error handling: RPE
+ronsql_cli caught exception: GREATEST and LEAST are not supported in a query on a derived table that selects an arithmetic expression, nor in that expression.
+
+=== dx-e9: arithmetic that starts with a constant ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT SUM(s.v) AS t FROM (SELECT 3 * o_qty AS v FROM dx_ord) AS s;
+!                                       ^^^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_derived_expr_jit_fallback_delta;
+ronsql_derived_expr_jit_fallback_delta
+0

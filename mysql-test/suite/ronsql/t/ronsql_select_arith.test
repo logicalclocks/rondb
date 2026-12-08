@@ -31,11 +31,12 @@
 #   sa-16  the shape of TPC-H Q8: a CASE sum divided by a sum
 #   sa-17  the shape of TPC-H Q19: three CASE sums added
 #   sa-18  with EXTRACT(YEAR FROM d) as the GROUP BY key, as Q8 has it
+#   sa-19  in a query on a derived table, merged and as a CTE
 #
 # Refused, each with a message of its own unless it is a syntax error:
 #   sa-e1  in a CTE body
 #   sa-e2  in a subquery
-#   sa-e3  in a derived table, and in a query on a derived table
+#   sa-e3  in a derived table
 #   sa-e4  an expression without an aggregate
 #   sa-e5  a column outside an aggregate (a syntax error)
 #   sa-e6  DIV and % (syntax errors)
@@ -237,6 +238,19 @@ EOF
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
+--echo === sa-19: in a query on a derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT s.g, SUM(s.q) / 2 AS h, SUM(s.q) / COUNT(*) AS a FROM (SELECT grp AS g, qty AS q FROM sa_t WHERE id <> 7) AS s GROUP BY s.g ORDER BY s.g;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT SUM(s.q) + SUM(s.n) AS a, MAX(s.q) - MIN(s.q) AS spread FROM (SELECT grp AS g, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
 --echo === sa-e1: in a CTE body ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT grp AS k, SUM(qty) / 2 AS h FROM sa_t GROUP BY grp) SELECT COUNT(*) AS c FROM x;" 2>&1
@@ -247,11 +261,9 @@ EOF
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM sa_t WHERE qty > (SELECT SUM(qty) / 2 FROM sa_t);" 2>&1
 
 --echo
---echo === sa-e3: in a derived table, and in a query on a derived table ===
+--echo === sa-e3: in a derived table ===
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.h FROM (SELECT SUM(qty) / 2 AS h FROM sa_t) AS s;" 2>&1
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(s.q) / 2 AS h FROM (SELECT qty AS q FROM sa_t) AS s;" 2>&1
 
 --echo
 --echo === sa-e4: an expression without an aggregate ===

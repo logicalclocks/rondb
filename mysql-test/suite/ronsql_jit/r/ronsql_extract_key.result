@@ -478,17 +478,17 @@ ronsql_cli caught exception: Ungrouped column in non-aggregated SELECT expressio
 
 === ek-e5: in a CTE body, in a statement with a CTE, and in a subquery ===
 Error handling: RPE
-ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is only supported in the outer query and in a derived table, not in a CTE body or subquery.
 Error handling: RPE
 ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is not supported in a statement with a WITH clause.
 Error handling: RPE
-ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is only supported in the outer query and in a derived table, not in a CTE body or subquery.
 
-=== ek-e6: in a derived table, and in a query on a derived table ===
+=== ek-e6: in a derived table that has GROUP BY, and in a query on one ===
 Error handling: RPE
-ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY of a derived table is supported only when the derived table selects columns and filters rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and LIMIT.
 Error handling: RPE
-ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is not supported in a query on a derived table.
+ronsql_cli caught exception: EXTRACT in the SELECT list or in GROUP BY is not supported in a query on a derived table that has aggregate functions, GROUP BY, ORDER BY or LIMIT.
 
 === ek-e7: ORDER BY the EXTRACT, and ORDER BY its column ===
 Error handling: RPE

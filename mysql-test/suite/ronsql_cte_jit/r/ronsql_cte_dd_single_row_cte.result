@@ -836,11 +836,8 @@ Error handling: RPE
 ronsql_cli caught exception: Non-aggregating CTE body is not a single-row key lookup.
 
 === srb-P5 (rejection): expression output in the body ===
-Syntax error in SQL statement: Unexpected at this point
-> WITH r AS (SELECT o_custkey + 1 AS k FROM orders WHERE o_orderkey = 77) SELECT c.c_custkey FROM customer AS c JOIN r ON r.k = c.c_custkey;
-!                             ^
 Error handling: RPE
-ronsql_cli caught exception: Syntax error.
+ronsql_cli caught exception: Arithmetic over columns in a SELECT list is supported only in a derived table whose query uses the output in an aggregate function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) AS s. Elsewhere, put the arithmetic inside the aggregate function, as in SUM(a * b).
 
 === srb-P6 (now accepted): body ORDER BY is a validated no-op ===
 c_custkey

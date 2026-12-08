@@ -825,11 +825,8 @@ o_orderkey	o_custkey
 99	99
 
 === st-P3 (rejection): expression in the projection ===
-Syntax error in SQL statement: Unexpected at this point
-> SELECT o_orderkey + 1 FROM orders WHERE o_orderkey = 77;
-!                   ^
 Error handling: RPE
-ronsql_cli caught exception: Syntax error.
+ronsql_cli caught exception: Arithmetic over columns in a SELECT list is supported only in a derived table whose query uses the output in an aggregate function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) AS s. Elsewhere, put the arithmetic inside the aggregate function, as in SUM(a * b).
 
 === st-P4 (rejection): WITH prefix on a single-table projection ===
 This query has no aggregate expression, so it is not an aggregate query.

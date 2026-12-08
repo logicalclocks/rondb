@@ -128,6 +128,10 @@ public:
    */
   bool has_item(T* item)
   {
+    // An empty array has no page: item_count - 1 would wrap around and
+    // the loop below would read pages that do not exist.
+    if (item_count == 0)
+      return false;
     Uint32 lastPage = (item_count-1) >> BITS;
     for (Uint32 page = 0; page <= lastPage; page++)
     {

@@ -307,6 +307,37 @@ y	a	q
 1997	7.3333	101.570909
 1998	3.6667	4.904545
 
+=== sa-19: in a query on a derived table ===
+== Query ==
+SELECT s.g, SUM(s.q) / 2 AS h, SUM(s.q) / COUNT(*) AS a FROM (SELECT grp AS g, qty AS q FROM sa_t WHERE id <> 7) AS s GROUP BY s.g ORDER BY s.g;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+g	h	a
+1	4.0000	2.6667
+2	7.0000	4.6667
+3	8.5000	5.6667
+4	0.0000	0.0000
+== Query ==
+SELECT SUM(s.q) + SUM(s.n) AS a, MAX(s.q) - MIN(s.q) AS spread FROM (SELECT grp AS g, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	spread
+60	26
+
 === sa-e1: in a CTE body ===
 Error handling: RPE
 ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
@@ -315,11 +346,9 @@ ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is on
 Error handling: RPE
 ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
 
-=== sa-e3: in a derived table, and in a query on a derived table ===
+=== sa-e3: in a derived table ===
 Error handling: RPE
 ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
-Error handling: RPE
-ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is not supported in a query on a derived table.
 
 === sa-e4: an expression without an aggregate ===
 Error handling: RPE

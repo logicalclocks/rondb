@@ -43,7 +43,9 @@
 #   ek-e4  an output that is not a GROUP BY key: another key, the date
 #          itself, and the date as output of a GROUP BY its year
 #   ek-e5  in a CTE body, in a statement with a CTE, in a subquery
-#   ek-e6  in a derived table, and in a query on a derived table
+#   ek-e6  in a derived table that has GROUP BY, and in a query on one
+#          (a derived table that only selects and filters takes it:
+#          ronsql_derived_expr)
 #   ek-e7  ORDER BY the EXTRACT (the alias is supported), and ORDER BY its
 #          column
 #   ek-e8  as the argument of an aggregate
@@ -317,11 +319,11 @@ EOF
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ek_ord WHERE o_qty IN (SELECT EXTRACT(YEAR FROM o_date) FROM ek_ord);" 2>&1
 
 --echo
---echo === ek-e6: in a derived table, and in a query on a derived table ===
+--echo === ek-e6: in a derived table that has GROUP BY, and in a query on one ===
 --error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.y, COUNT(*) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y FROM ek_ord) AS s GROUP BY s.y;" 2>&1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.y, SUM(s.n) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS n FROM ek_ord GROUP BY y) AS s GROUP BY s.y;" 2>&1
 --error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM s.d) AS y, COUNT(*) AS c FROM (SELECT o_date AS d FROM ek_ord) AS s GROUP BY y;" 2>&1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM s.d) AS y, SUM(s.n) AS c FROM (SELECT o_ship AS d, COUNT(*) AS n FROM ek_ord GROUP BY o_ship) AS s GROUP BY y;" 2>&1
 
 --echo
 --echo === ek-e7: ORDER BY the EXTRACT, and ORDER BY its column ===

@@ -327,6 +327,11 @@ struct Outputs
     // compute the aggregates; the result printer computes the value of
     // each group from them.
     EXPRESSION,
+    // RONDB-1124: arithmetic over columns, as in a * (1 - b).  An output
+    // of the body of a derived table only: merge_derived_table() puts the
+    // expression where the query on the derived table loads the output
+    // in an aggregate function.
+    COLUMN_EXPRESSION,
   };
   Type type;
   LexString output_name;
@@ -374,6 +379,15 @@ struct Outputs
       // aggregate compiler when it was parsed.
       struct ConditionalExpression* expr;
     } expression;
+    struct
+    {
+      // The expression, and the aggregate compiler of the derived table's
+      // body that it was built in.  The compiler is kept here: the parser
+      // has one slot for the compiler of an inner statement, which a
+      // subquery in the body's WHERE takes over.
+      AggregationAPICompiler_Expr* arg;
+      class AggregationAPICompiler* agg;
+    } column_expression;
   };
   struct Outputs* next;
 };
