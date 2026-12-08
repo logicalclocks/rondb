@@ -792,7 +792,7 @@ The whole flow is the pair of pictures in <a href="#flow">section 2</a>.</p>
 <section id="install">
 <h2>10. Hopsworks installs the groups</h2>
 <p>Tagging a transaction <code>Recommender_alice4f2</code> does nothing unless the
-cluster has that alias, and the alias charges nothing unless the cluster has the group&rsquo;s
+cluster has that alias, and the cluster can have the alias only once it has the group&rsquo;s
 <code>USER</code>. The rows in Hopsworks therefore have to become management commands on
 the right clusters, and this is part of the design.</p>
 <p><strong>Hopsworks is the installer.</strong> It owns the tables, it already speaks
@@ -1277,7 +1277,7 @@ transaction runs unmetered, which is today&rsquo;s unknown-name behavior.</p>
   <thead><tr><th scope="col">Property</th><th scope="col">Behavior</th></tr></thead>
   <tbody>
     <tr><td>Budget</td><td>None. Aliases are excluded from <code>m_current_allocated_rate</code> and never count toward the cap (section 14). A thousand aliases cost the pool nothing.</td></tr>
-    <tr><td>Target</td><td>Stored as the target&rsquo;s <em>name</em>, resolved to its object id when the alias is set and re-resolved whenever a <code>USER</code> with that name is created, so a group recreated during restart or restore picks its aliases back up (object ids are reused; a stale id would silently point elsewhere). A target with aliases cannot be dropped: <code>USER DROP</code> is refused until the aliases are dropped (13.3), so outside the restart path, which resolves by name, a resolved id never outlives its object (restore replays users before aliases, 13.3). An alias whose target does not exist currently charges nothing.</td></tr>
+    <tr><td>Target</td><td>Stored as the target&rsquo;s <em>name</em>, resolved to its object id when the alias is set and re-resolved by name when a restart rebuilds a <code>USER</code> of that name, so a group recreated during restart picks its aliases back up (object ids are reused; a stale id would silently point elsewhere). The target must exist when the alias is set (1278), and a target with aliases cannot be dropped: <code>USER DROP</code> is refused until the aliases are dropped (13.3), so outside the restart path, which resolves by name, a resolved id never outlives its object (restore replays users before aliases, 13.3). An alias a restart brings back before its target charges nothing until the target is rebuilt.</td></tr>
     <tr><td>Name cache</td><td>The <code>LIST_DATABASE</code> walk returns aliases alongside users, so mysqld, RDRS and ClusterJ resolve an alias name to its id with no NDB API change.</td></tr>
     <tr><td>Persistence</td><td>Stored in the schema file like quota objects, recreated on system restart, included in <code>USER BACKUP</code> / restore.</td></tr>
     <tr><td>Name rules</td><td>Same as <code>USER</code>: at most 126 characters, no leading <code>$</code>, exact case-sensitive match. An alias and a user may not share a name.</td></tr>
@@ -1347,10 +1347,10 @@ alias create in the same transaction references (1248), both orders of a state n
 today, since the count itself moves only at commit. System restart
 is waived (the kernel&rsquo;s restart flag, set only on node and system restart), since
 restart rebuilds objects in id order and an alias may briefly exist before its target,
-resolving by name; the count is rebuilt at <em>every</em> by-name re-resolution, a
-target created during normal operation under existing dangling aliases included, not
-only at restart, or a dangling alias&rsquo;s reference would never be counted and its
-target could be dropped under it. Backup restore needs
+resolving by name; the count is rebuilt when the target is rebuilt, or a waiting
+alias&rsquo;s reference would never be counted and its target could be dropped under it.
+Outside a restart an alias never waits: it is set only for an existing <code>USER</code>
+(1278), also within one schema transaction. Backup restore needs
 no waiver and gets none: <code>USER BACKUP</code> writes users before aliases exactly so
 a replayed restore creates targets first, and <code>USER RESTORE</code> is ordinary
 command replay with no kernel flag.</p>
@@ -1459,6 +1459,7 @@ then the Hopsworks installer.</p>
     <tr><td>1247</td><td>The alias exists with another target (kernel name <code>AliasTargetConflict</code>).</td></tr>
     <tr><td>1248</td><td><code>USER DROP</code> refused while aliases point at the user; drop them first.</td></tr>
     <tr><td>1249</td><td>The alias target is dropped in the same schema transaction.</td></tr>
+    <tr><td>1278</td><td>The alias target does not exist: an alias is set only for an existing <code>USER</code>, so create the user first.</td></tr>
     <tr><td>1235, 1236</td><td>A create (1235) or an alter (1236) would leave the allocated total past both the cap and the total before it (section 14).</td></tr>
     <tr><td>1276</td><td>The rate allocation was already changed in this schema transaction: one rate-changing database operation per schema transaction.</td></tr>
     <tr><td>1277</td><td>No more schema object ids for users and user aliases; increase <code>MaxNoOfUserObjects</code> (13.5).</td></tr>
@@ -1741,7 +1742,7 @@ targeted RonDB.</p>
     <tr><td>Hopsworks installer</td><td>new</td><td>Section 10: extend <code>RonDbManagementClient</code> with the <code>USER</code> / <code>USER ALIAS</code> command family (same framing as its quota commands) and per-cluster endpoints from the namespace discovery; the expansion of Who rows into account names (the clip is <code>OnlineFeaturestoreController.onlineDbUsername</code>&rsquo;s); an <code>OnlinefsOperationHandler</code> implementation for membership churn; a primary-gated reconciler on the <code>TrinoReconciler</code> template; state rows per (group, cluster).</td></tr>
     <tr><td>Hopsworks admin page</td><td>new</td><td>Section 3: the list grouped by cluster with <em>cap · groups · other · free</em> once per section header (from <code>USER CAPACITY</code> and the desired budgets; red would-be totals while editing; capacity unknown for an unreachable cluster) + form, cluster picker from discovery, per-cluster state badges (installed, pending, partial, refused; partial and refused expand to the applied coverage and <code>last_error</code>, section 10), converted rate shown per cluster, the commands a save will run, the delete confirmation.</td></tr>
     <tr><td>RDRS</td><td>exists</td><td>Username mode (merged on the ticket branch): tag the project-user name. <strong>No group code.</strong></td></tr>
-    <tr><td>RonDB kernel</td><td>new</td><td>Section 13: alias flag and single target (by name) on the <code>$name</code> object in Dbdict (not budgeted, persisted, backed up, re-resolved on target recreate); <code>USER DROP</code> refused while aliases point at the target (per-target alias count in the drop parse, error 1248, restart and restore waived; 13.3); the alias-to-target swap at the three Dbtc admission points; <code>USER ALIAS SET/DROP/GET/LIST</code> and <code>USER CAPACITY</code> (per-node thread count, configured cap percent, allocated total, over <code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code> to every data node&rsquo;s Dbdict; 13.3) in the mgm server (<code>Services.cpp</code>), mgmapi and <code>ndb_mgm</code>; the capability gate <code>ndbd_support_user_alias_v2</code> (5072 from the management server, 794 from Dbdict; 13.3); <code>NdbTransaction::release()</code> clearing the rate limit user id and name (13.4); MTR tests in <code>suite/ndb_quota</code>: lifecycle, enforcement through an alias on both key and scan paths, restart and backup/restore, a refused target drop with a live alias, target drop and recreate. Two additions from the scale
+    <tr><td>RonDB kernel</td><td>new</td><td>Section 13: alias flag and single target (by name) on the <code>$name</code> object in Dbdict (not budgeted, persisted, backed up, set only for an existing target, error 1278, re-resolved by name at restart); <code>USER DROP</code> refused while aliases point at the target (per-target alias count in the drop parse, error 1248, restart and restore waived; 13.3); the alias-to-target swap at the three Dbtc admission points; <code>USER ALIAS SET/DROP/GET/LIST</code> and <code>USER CAPACITY</code> (per-node thread count, configured cap percent, allocated total, over <code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code> to every data node&rsquo;s Dbdict; 13.3) in the mgm server (<code>Services.cpp</code>), mgmapi and <code>ndb_mgm</code>; the capability gate <code>ndbd_support_user_alias_v2</code> (5072 from the management server, 794 from Dbdict; 13.3); <code>NdbTransaction::release()</code> clearing the rate limit user id and name (13.4); MTR tests in <code>suite/ndb_quota</code>: lifecycle, enforcement through an alias on both key and scan paths, restart and backup/restore, a refused target drop with a live alias, target drop and recreate. Two additions from the scale
     measurement (13.5): a <code>MaxNoOfUserObjects</code> configuration parameter whose
     added ids user objects take first, so aliases stop competing with tables for
     <code>MaxNoOfTables</code>, with a kernel default of 0 (today&rsquo;s sharing, tested,
