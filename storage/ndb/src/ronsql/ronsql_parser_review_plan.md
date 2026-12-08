@@ -1420,9 +1420,31 @@ Steps:
      list: their inner tables have no index on the correlation column.
    - Test: ronsql.ronsql_not_exists_join, with 2000 keys in the subquery
      (all eight statements match mysqld; JIT mirror fallback delta 0).
-4. EXISTS as a pushed join: not started.  The lookup leaf of an anti-join
-   (inner key a whole primary or unique key) is not started either; it
-   keeps the key list.
+4. EXISTS as a pushed join: written 2026-12-08, not built or tested
+   (`storage/ndb/claude_files/pushdown_join_aggregation/semi_join_plan.md`).
+   not_exists_as_anti_join() became exists_as_join(..., negated), which
+   decorrelate_exists() calls for EXISTS and NOT EXISTS before the key
+   list.  For an EXISTS it makes:
+   - JoinClause::INNER_JOIN when the correlation columns are the whole
+     primary key or a whole unique index of the inner table: a lookup,
+     which finds at most one row (no kernel change, no gate);
+   - JoinClause::SEMI_JOIN when they are the leading columns of an ordered
+     index and every partition key column of the inner table is one of
+     them, without a partition hash fanout (exists_key_prunes()): the
+     planner makes it an INNER JoinOp with first_match, emitted as
+     MatchNonNull | MatchFirst, an index scan pruned to one fragment that
+     ends each range at its first row and gives that row to the
+     aggregation (gate ndbd_support_semi_join_agg(), 26.10.1; API error
+     4581 and DbspjErr 20025 refuse one that is not pruned);
+   - otherwise the key list, as before.  EXPLAIN prints [SEMI] and a note.
+   - The existing EXISTS tests keep the key list: their inner tables are
+     partitioned by their primary keys, or have no index on the
+     correlation column.
+   - Test: ronsql.ronsql_exists_join (ex-1 .. ex-12, 2000 keys) and its
+     ronsql_jit mirror; testExistenceJoinAgg Tests 7-12;
+     ndb_spj.test_spj_malformed_p63.
+   The lookup leaf of an anti-join (inner key a whole primary or unique
+   key) is not started; it keeps the key list.
 
 #### Derived table as a CTE, column list (TPC-H Q13; plan agreed 2026-12-02)
 

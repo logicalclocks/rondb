@@ -1477,6 +1477,26 @@ ndbd_support_existence_join_agg(Uint32 x) {
 }
 
 /*
+ * Semi-join as the leaf of a pushed aggregation (RONDB-1124,
+ * semi_join_plan.md): an index scan with MatchNonNull | MatchFirst as the
+ * aggregation leaf, pruned to one fragment per parent row, which gives the
+ * aggregation the first matching row of each parent row (EXISTS).  An
+ * older DBLQH ends the scan at the first such row with its other ranges
+ * unread (the release counter of a join aggregation scan, fixed for the
+ * existence join only), and an older DBSPJ does not refuse an unpruned
+ * one (DbspjErr::UnprunedFirstMatchAggLeaf), so the API refuses to send
+ * such a query (error 4581).  26.10.1 was not yet released when it was
+ * added.
+ */
+#define NDBD_SEMI_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_semi_join_agg(Uint32 x) {
+  return x >= NDBD_SEMI_JOIN_AGG_MIN_VERSION;
+}
+
+/*
  * Batched CTE lookups (RONDB-1124, cte_lookup_batch_plan.md): DBSPJ
  * sends the keys of a parent batch that a CTE lookup feeding an
  * aggregation probes on one owner node in CTE_LOOKUP_BATCH_REQ (GSN 987)

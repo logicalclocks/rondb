@@ -136,6 +136,7 @@ QueryPlanner::plan(
   rootOp.num_low_bounds = 0;
   rootOp.num_high_bounds = 0;
   rootOp.needs_parent_linked_attrs = false;
+  rootOp.first_match = false;
 
   if (root_cte_match != NULL)
   {
@@ -209,6 +210,7 @@ QueryPlanner::plan(
     childOp.cte_def = NULL;
     childOp.cte_def_idx = 0;
     childOp.needs_parent_linked_attrs = false;
+    childOp.first_match = (jc->join_type == JoinClause::SEMI_JOIN);
 
     if (cte_match != NULL)
     {

@@ -59,6 +59,25 @@
  *   6  the anti-join leaf as a primary key lookup is refused by the API
  *      with error 4577: the data nodes have the existence join for a scan
  *
+ * The semi-join (semi_join_plan.md), EXISTS in place of NOT EXISTS: the
+ * child is MatchNonNull | MatchFirst and the aggregation leaf, each
+ * fragment ends the range of a customer at its first order and gives that
+ * row to the aggregation.  ej_ord_p has the rows of ej_ord and is
+ * partitioned by cust, so the range of a customer goes to one fragment
+ * and a customer with orders is counted once.  A customer with 30 orders
+ * is what the first row of a range must end without ending the scan: the
+ * data nodes before the semi-join sent SCAN_FRAGCONF there, and the scan
+ * lost the ranges after it.
+ *   7  EXISTS, GROUP BY grp
+ *   8  EXISTS, no GROUP BY
+ *   9  a filter on the child scan (o.qty > 17)
+ *  10  a filter that no order passes: no customer is in the result
+ *  11  a filter that every order passes: the result of test 7
+ *  12  the semi-join leaf on ej_ord, which is partitioned by id, so that
+ *      every fragment gets the range of every customer, is refused by the
+ *      API with error 4581: it would count a customer once for each
+ *      fragment with one of its orders
+ *
  * Usage: testExistenceJoinAgg -c <connect_string> -m <mysql_port> [-v]
  */
 
@@ -86,10 +105,16 @@ static const char *TEST_DB = "test_db";
 static const char *EJ_CUST = "ej_cust";
 static const char *EJ_ORD = "ej_ord";
 static const char *EJ_ORD_IDX = "ix_ej_ord_cust";
+static const char *EJ_ORD_P = "ej_ord_p";
+static const char *EJ_ORD_P_IDX = "ix_ej_ord_p_cust";
 
 static const int NUM_CUST = 6000;
 static const int NUM_GROUPS = 7;
 static const int Err_ExistenceJoinNotSupported = 4577;
+static const int Err_SemiJoinNotSupported = 4581;
+
+/* What a test expects of the customers in its result. */
+enum Expect { EXPECT_SOME, EXPECT_ALL, EXPECT_NONE };
 
 struct GroupResult
 {
@@ -142,6 +167,7 @@ numOrders(int id)
 static int
 createTables(MYSQL *conn)
 {
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_ord_p");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_cust");
   if (sqlExec(conn,
@@ -158,6 +184,16 @@ createTables(MYSQL *conn)
               "  qty INT NOT NULL,"
               "  INDEX ix_ej_ord_cust (cust)"
               ") ENGINE=NDB") != 0)
+    return -1;
+  /* The orders partitioned by the customer: the semi-join leaf. */
+  if (sqlExec(conn,
+              "CREATE TABLE ej_ord_p ("
+              "  id INT NOT NULL,"
+              "  cust INT NOT NULL,"
+              "  qty INT NOT NULL,"
+              "  PRIMARY KEY (cust, id),"
+              "  INDEX ix_ej_ord_p_cust (cust)"
+              ") ENGINE=NDB PARTITION BY KEY (cust)") != 0)
     return -1;
   return 0;
 }
@@ -198,6 +234,9 @@ insertData(MYSQL *conn)
     }
   }
   if (in_stmt > 0 && sqlExec(conn, stmt.c_str()) != 0) return -1;
+  if (sqlExec(conn, "INSERT INTO ej_ord_p SELECT id, cust, qty FROM ej_ord")
+      != 0)
+    return -1;
   V("Inserted %d customers and %d orders\n", NUM_CUST, ord_id);
   return 0;
 }
@@ -205,6 +244,7 @@ insertData(MYSQL *conn)
 static void
 dropTables(MYSQL *conn)
 {
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_ord_p");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_cust");
 }
@@ -245,20 +285,23 @@ runMysql(MYSQL *conn, const char *query, bool grouped, ResultMap &out)
 
 /*
  * The scan of ej_cust with the existence anti-join on ej_ord as its
- * aggregation leaf.  use_filter: the child scan keeps the orders with
- * qty > min_qty.  The result goes to `out`, as runMysql() stores it.
+ * aggregation leaf, or with `semi` the semi-join on ej_ord_p.
+ * use_filter: the child scan keeps the orders with qty > min_qty.  The
+ * result goes to `out`, as runMysql() stores it.
  */
 static int
-runPushed(Ndb *ndb, bool grouped, bool use_filter, Int32 min_qty,
+runPushed(Ndb *ndb, bool semi, bool grouped, bool use_filter, Int32 min_qty,
           ResultMap &out)
 {
+  const char *ordName = semi ? EJ_ORD_P : EJ_ORD;
+  const char *ordIdxName = semi ? EJ_ORD_P_IDX : EJ_ORD_IDX;
   NdbDictionary::Dictionary *dict = ndb->getDictionary();
   dict->invalidateTable(EJ_CUST);
-  dict->invalidateTable(EJ_ORD);
-  dict->invalidateIndex(EJ_ORD_IDX, EJ_ORD);
+  dict->invalidateTable(ordName);
+  dict->invalidateIndex(ordIdxName, ordName);
   const NdbDictionary::Table *custTab = dict->getTable(EJ_CUST);
-  const NdbDictionary::Table *ordTab = dict->getTable(EJ_ORD);
-  const NdbDictionary::Index *ordIdx = dict->getIndex(EJ_ORD_IDX, EJ_ORD);
+  const NdbDictionary::Table *ordTab = dict->getTable(ordName);
+  const NdbDictionary::Index *ordIdx = dict->getIndex(ordIdxName, ordName);
   if (custTab == nullptr || ordTab == nullptr || ordIdx == nullptr) {
     printf("FAILED (table/index lookup: %s)\n", dict->getNdbError().message);
     return -1;
@@ -304,7 +347,14 @@ runPushed(Ndb *ndb, bool grouped, bool use_filter, Int32 min_qty,
 
   NdbInterpretedCode code(ordTab);
   NdbQueryOptions ordOpts;
-  ordOpts.setMatchType(NdbQueryOptions::MatchNullOnly);
+  if (semi) {
+    /* The setter ORs: an inner join that ends each range at its first
+     * row.  MatchFirst alone would be an outer-joined leaf. */
+    ordOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+    ordOpts.setMatchType(NdbQueryOptions::MatchFirst);
+  } else {
+    ordOpts.setMatchType(NdbQueryOptions::MatchNullOnly);
+  }
   ordOpts.setAggregation(agg);
   if (grouped) ordOpts.addLinkedProjection(qb->linkedValue(custOp, "grp"));
   ordOpts.addLinkedProjection(qb->linkedValue(custOp, "bal"));
@@ -444,12 +494,13 @@ compareResults(const ResultMap &expected, const ResultMap &actual)
 }
 
 /*
- * One comparison of the pushed query with MySQL.  expect_all: every
- * customer must be in the result.
+ * One comparison of the pushed query with MySQL: NOT EXISTS on ej_ord, or
+ * with `semi` EXISTS on ej_ord_p.  `expect` says which customers the
+ * test data must put in the result.
  */
 static int
-runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool grouped,
-        bool use_filter, Int32 min_qty, bool expect_all)
+runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool semi,
+        bool grouped, bool use_filter, Int32 min_qty, Expect expect)
 {
   printf("Test %d: %s ... ", test_no, title);
   fflush(stdout);
@@ -460,9 +511,10 @@ runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool grouped,
     snprintf(filter_sql, sizeof(filter_sql), " AND o.qty > %d", min_qty);
   char query[512];
   snprintf(query, sizeof(query),
-           "SELECT %sCOUNT(*), SUM(c.bal) FROM ej_cust c WHERE NOT EXISTS"
-           " (SELECT * FROM ej_ord o WHERE o.cust = c.id%s)%s",
-           grouped ? "c.grp, " : "", filter_sql,
+           "SELECT %sCOUNT(*), SUM(c.bal) FROM ej_cust c WHERE %s"
+           " (SELECT * FROM %s o WHERE o.cust = c.id%s)%s",
+           grouped ? "c.grp, " : "", semi ? "EXISTS" : "NOT EXISTS",
+           semi ? EJ_ORD_P : EJ_ORD, filter_sql,
            grouped ? " GROUP BY c.grp" : "");
 
   ResultMap expected;
@@ -471,7 +523,8 @@ runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool grouped,
     return -1;
   }
   ResultMap actual;
-  if (runPushed(ndb, grouped, use_filter, min_qty, actual) != 0) return -1;
+  if (runPushed(ndb, semi, grouped, use_filter, min_qty, actual) != 0)
+    return -1;
   if (!grouped) {
     normalizeNoRows(expected);
     normalizeNoRows(actual);
@@ -481,12 +534,17 @@ runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool grouped,
   for (ResultMap::const_iterator e = expected.begin(); e != expected.end();
        ++e)
     total += e->second.count;
-  if (expect_all && total != NUM_CUST) {
+  if (expect == EXPECT_ALL && total != NUM_CUST) {
     printf("FAILED (the test expects all %d customers, MySQL has %lld)\n",
            NUM_CUST, (long long)total);
     return -1;
   }
-  if (!expect_all && (total == 0 || total == NUM_CUST)) {
+  if (expect == EXPECT_NONE && total != 0) {
+    printf("FAILED (the test expects no customer, MySQL has %lld)\n",
+           (long long)total);
+    return -1;
+  }
+  if (expect == EXPECT_SOME && (total == 0 || total == NUM_CUST)) {
     printf("FAILED (the test data gives %lld customers, which tests"
            " nothing)\n", (long long)total);
     return -1;
@@ -599,6 +657,102 @@ testLookupLeafRefused(Ndb *ndb)
   return 0;
 }
 
+/*
+ * Test 12: the semi-join leaf on ej_ord, partitioned by id: the range of a
+ * customer goes to every fragment, and each fragment with one of its
+ * orders would give the aggregation a row.  The API must refuse it.
+ */
+static int
+testUnprunedSemiJoinRefused(Ndb *ndb)
+{
+  printf("Test 12: semi-join leaf not pruned to one fragment is refused"
+         " ... ");
+  fflush(stdout);
+
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const NdbDictionary::Table *custTab = dict->getTable(EJ_CUST);
+  const NdbDictionary::Table *ordTab = dict->getTable(EJ_ORD);
+  const NdbDictionary::Index *ordIdx = dict->getIndex(EJ_ORD_IDX, EJ_ORD);
+  if (custTab == nullptr || ordTab == nullptr || ordIdx == nullptr) {
+    printf("FAILED (table/index lookup: %s)\n", dict->getNdbError().message);
+    return -1;
+  }
+
+  NdbAggregator agg(ordTab);
+  if (!agg.LoadUint64(1, 0) || !agg.Count(0, 0) || !agg.Finalize()) {
+    printf("FAILED (agg program: %s)\n", agg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (NdbQueryBuilder::create)\n");
+    return -1;
+  }
+  const NdbQueryTableScanOperationDef *custOp = qb->scanTable(custTab);
+  if (custOp == nullptr) {
+    printf("FAILED (scanTable: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryOperand *childBound[] = {
+    qb->linkedValue(custOp, "id"), nullptr
+  };
+  NdbQueryIndexBound bound(childBound);
+  NdbQueryOptions ordOpts;
+  ordOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  ordOpts.setMatchType(NdbQueryOptions::MatchFirst);
+  ordOpts.setAggregation(agg);
+  const NdbQueryIndexScanOperationDef *ordOp =
+      qb->scanIndex(ordIdx, ordTab, &bound, &ordOpts);
+  if (ordOp == nullptr) {
+    printf("FAILED (scanIndex: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (startTransaction: %s)\n", ndb->getNdbError().message);
+    queryDef->destroy();
+    return -1;
+  }
+  /* The refusal comes when the query is created or when it is sent. */
+  int code = 0;
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    code = trans->getNdbError().code;
+  } else if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    code = trans->getNdbError().code;
+    if (code == 0) code = query->getNdbError().code;
+  } else {
+    NdbQuery::NextResultOutcome outcome;
+    while ((outcome = query->nextResult(true)) ==
+           NdbQuery::NextResult_gotRow) {
+    }
+    if (outcome == NdbQuery::NextResult_error)
+      code = query->getNdbError().code;
+    query->close();
+  }
+  trans->close();
+  queryDef->destroy();
+
+  if (code != Err_SemiJoinNotSupported) {
+    printf("FAILED (expected error %d, got %d)\n", Err_SemiJoinNotSupported,
+           code);
+    return -1;
+  }
+  printf("OK (error %d)\n", code);
+  return 0;
+}
+
 static void
 usage(const char *prog)
 {
@@ -669,22 +823,38 @@ int main(int argc, char **argv)
         } else if (createTables(conn) != 0 || insertData(conn) != 0) {
           exitCode = 1;
         } else {
-          if (runTest(1, "NOT EXISTS, GROUP BY", &ndb, conn, true, false, 0,
-                      false) != 0)
+          if (runTest(1, "NOT EXISTS, GROUP BY", &ndb, conn, false, true,
+                      false, 0, EXPECT_SOME) != 0)
             exitCode = 1;
           if (runTest(2, "NOT EXISTS, no GROUP BY", &ndb, conn, false, false,
-                      0, false) != 0)
+                      false, 0, EXPECT_SOME) != 0)
             exitCode = 1;
-          if (runTest(3, "a filter on the child scan", &ndb, conn, true, true,
-                      17, false) != 0)
+          if (runTest(3, "a filter on the child scan", &ndb, conn, false,
+                      true, true, 17, EXPECT_SOME) != 0)
             exitCode = 1;
-          if (runTest(4, "a filter that no order passes", &ndb, conn, true,
-                      true, 100, true) != 0)
+          if (runTest(4, "a filter that no order passes", &ndb, conn, false,
+                      true, true, 100, EXPECT_ALL) != 0)
             exitCode = 1;
           if (runTest(5, "a filter that every order passes", &ndb, conn,
-                      true, true, -1, false) != 0)
+                      false, true, true, -1, EXPECT_SOME) != 0)
             exitCode = 1;
           if (testLookupLeafRefused(&ndb) != 0) exitCode = 1;
+          if (runTest(7, "EXISTS, GROUP BY", &ndb, conn, true, true, false,
+                      0, EXPECT_SOME) != 0)
+            exitCode = 1;
+          if (runTest(8, "EXISTS, no GROUP BY", &ndb, conn, true, false,
+                      false, 0, EXPECT_SOME) != 0)
+            exitCode = 1;
+          if (runTest(9, "EXISTS, a filter on the child scan", &ndb, conn,
+                      true, true, true, 17, EXPECT_SOME) != 0)
+            exitCode = 1;
+          if (runTest(10, "EXISTS, a filter that no order passes", &ndb,
+                      conn, true, true, true, 100, EXPECT_NONE) != 0)
+            exitCode = 1;
+          if (runTest(11, "EXISTS, a filter that every order passes", &ndb,
+                      conn, true, true, true, -1, EXPECT_SOME) != 0)
+            exitCode = 1;
+          if (testUnprunedSemiJoinRefused(&ndb) != 0) exitCode = 1;
         }
         dropTables(conn);
         mysql_close(conn);

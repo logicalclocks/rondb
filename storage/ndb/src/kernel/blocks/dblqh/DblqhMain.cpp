@@ -29813,7 +29813,17 @@ void Dblqh::scanTupkeyConfLab(Signal* signal,
         scanptr.i));
       scanPtr->scan_lastSeen = __LINE__;
       scanPtr->scanReleaseCounter = rows + 1;
-      if (scanPtr->m_join_agg_existence && scanPtr->readCommitted) {
+      /**
+       * The first-match scans of a join aggregation: the leaf of an
+       * existence join (RONDB-1167, NOT EXISTS) and the first-match leaf
+       * of a semi-join (EXISTS).  m_join_agg_state_key is set while the
+       * scan feeds an aggregation (DBTUP's handleJoinAggRow keys on it).
+       */
+      const bool joinAggFirstMatch =
+          scanPtr->m_join_agg_existence ||
+          (scanPtr->m_first_match_flag &&
+           scanPtr->m_join_agg_state_key != RNIL);
+      if (joinAggFirstMatch && scanPtr->readCommitted) {
         /**
          * RONDB-1167: the first row of a range of an existence join ends
          * the range, and accScanCloseConfLab starts the next one.  A join
@@ -29825,6 +29835,10 @@ void Dblqh::scanTupkeyConfLab(Signal* signal,
          * batch size it closes the range, as it does for the last row of
          * a range that is sent to the API.  DBSPJ scans read committed, so
          * there is no lock to release for the row.
+         *
+         * The first-match leaf of a semi-join ends its range the same way
+         * (last_row |= m_first_match_flag above), after its row went to
+         * the aggregation, which counts no row in the batch either.
          */
         jam();
         scanPtr->scanReleaseCounter = scanPtr->m_curr_batch_size_rows;

@@ -699,9 +699,16 @@ private:
   // EXPLAIN.
   LexCString m_derived_table_cte = LexCString{NULL, 0};
   // RONDB-1167: alias of the inner table of the NOT EXISTS subquery that
-  // not_exists_as_anti_join() made an anti-join ({NULL, 0} when the
-  // statement has none); reported by EXPLAIN.
+  // exists_as_join() made an anti-join ({NULL, 0} when the statement has
+  // none); reported by EXPLAIN.
   LexCString m_anti_join_exists = LexCString{NULL, 0};
+  // Alias of the inner table of the EXISTS subquery that exists_as_join()
+  // made a join ({NULL, 0} when the statement has none), and whether that
+  // join is an inner join through a lookup (the correlation columns are a
+  // whole primary key or unique index) rather than a semi-join; reported
+  // by EXPLAIN.
+  LexCString m_semi_join_exists = LexCString{NULL, 0};
+  bool m_semi_join_lookup = false;
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -1564,37 +1571,64 @@ private:
    *   ... FROM customer WHERE ... AND NOT EXISTS
    *       (SELECT * FROM orders WHERE o_custkey = c_custkey)
    *
-   * The inner table becomes the last joined table of the statement, with
-   * JoinClause::ANTI_JOIN: its correlation equalities are the join
-   * conditions and its other conditions the filter of the joined table
-   * (JoinClause::on_expression).  In the plan it is the aggregation leaf, an
-   * index scan with MatchNullOnly: the data nodes give the aggregation the
-   * rows of the outer table without a match (the existence join,
-   * ndbd_support_existence_join_agg()).
+   * and EXISTS (`negated` false) as a semi-join, as TPC-H Q4 needs it
+   * (semi_join_plan.md):
+   *
+   *   ... FROM orders WHERE ... AND EXISTS
+   *       (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND ...)
+   *
+   * The inner table becomes the last joined table of the statement: its
+   * correlation equalities are the join conditions and its other
+   * conditions the filter of the joined table (JoinClause::on_expression).
+   * In the plan it is the aggregation leaf:
+   *  - NOT EXISTS, JoinClause::ANTI_JOIN: an index scan with MatchNullOnly;
+   *    the data nodes give the aggregation the rows of the outer table
+   *    without a match (the existence join,
+   *    ndbd_support_existence_join_agg()).
+   *  - EXISTS on the whole primary key or a whole unique index of the
+   *    inner table, JoinClause::INNER_JOIN: a lookup, which finds at most
+   *    one row, so the inner join is the semi-join.
+   *  - other EXISTS, JoinClause::SEMI_JOIN: an index scan with
+   *    MatchNonNull | MatchFirst that ends each range at its first row and
+   *    gives that row to the aggregation (ndbd_support_semi_join_agg()).
+   *    Only when the inner table is partitioned by correlation columns
+   *    (exists_key_prunes()): the range of a row then goes to one
+   *    fragment, else each fragment with a match would count it.
    *
    * Taken when all of this holds; otherwise the function returns false with
    * nothing changed, and decorrelate_exists() makes the key list as before:
    *  - the main statement aggregates, reads one stored table, and has no
-   *    WITH clause, no SELECT-list subquery and no other NOT EXISTS that
-   *    became an anti-join;
+   *    WITH clause, no SELECT-list subquery and no other EXISTS or NOT
+   *    EXISTS that became a join;
    *  - the subquery has no GROUP BY, HAVING, ORDER BY, LIMIT, aggregate or
    *    index hint;
    *  - every correlation equality is between identically declared columns,
    *    and together their inner columns are the leading part of an ordered
    *    index of the inner table, not its whole primary key or a whole
-   *    unique index (those make a lookup, which has no existence join);
+   *    unique index (NOT EXISTS: those make a lookup, which has no
+   *    existence join), or (EXISTS) such a whole key;
    *  - every other condition of the subquery names columns of the inner
    *    table only and has no subquery;
    *  - no column that the main statement names without its table is a
    *    column of the inner table too, and the main statement names at most
    *    MAX_LINKED_PROJS columns: as a join it reads them as linked columns;
-   *  - every data node has the existence join.
+   *  - every data node has the existence join (NOT EXISTS) or, for an
+   *    EXISTS index scan, the semi-join.
    * `inner_conjuncts` are the top-level conjuncts of the subquery's WHERE.
    */
-  bool not_exists_as_anti_join(SelectStatement& inner_stmt,
-                               const NdbDictionary::Table* inner_table,
-                               ConditionalExpression** inner_conjuncts,
-                               Uint32 num_inner);
+  bool exists_as_join(SelectStatement& inner_stmt,
+                      const NdbDictionary::Table* inner_table,
+                      ConditionalExpression** inner_conjuncts,
+                      Uint32 num_inner, bool negated);
+  /* Whether an index scan of `inner_table` bound equal on the columns
+   * `key_cols` (the correlation columns of an EXISTS) goes to one fragment
+   * for each parent row: every partition key column of the table is one
+   * of them, and the table has no partition hash fanout.  As the NDB API
+   * prunes such a scan (NdbQueryIndexScanOperationDefImpl::
+   * appendPrunePattern), which the data nodes need for the semi-join. */
+  bool exists_key_prunes(const NdbDictionary::Table* inner_table,
+                         const char* const* key_cols,
+                         Uint32 num_keys) const;
   /* Whether every column that `ce`, a condition of an EXISTS subquery,
    * names is a column of the inner table: written with the alias of the
    * inner table, or without a table and a column of `inner_table`. */

@@ -9269,9 +9269,9 @@ RonSQLPreparer::qualify_exists_condition(ConditionalExpression* ce,
 }
 
 bool
-RonSQLPreparer::not_exists_as_anti_join(
+RonSQLPreparer::exists_as_join(
     SelectStatement& inner_stmt, const NdbDictionary::Table* inner_table,
-    ConditionalExpression** inner_conjuncts, Uint32 num_inner)
+    ConditionalExpression** inner_conjuncts, Uint32 num_inner, bool negated)
 {
   SelectStatement& ast = m_context.ast_root;
 
@@ -9279,7 +9279,8 @@ RonSQLPreparer::not_exists_as_anti_join(
   // the last check has passed.
   if (!m_is_aggregate_query || m_has_select_subqueries ||
       ast.cte_list != NULL || ast.joins != NULL || ast.root_table == NULL ||
-      m_anti_join_exists.c_str() != NULL)
+      m_anti_join_exists.c_str() != NULL ||
+      m_semi_join_exists.c_str() != NULL)
     return false;
   if (inner_stmt.root_table == NULL ||
       inner_stmt.root_table->hint_kind != TableRef::HintKind::HINT_NONE ||
@@ -9288,7 +9289,8 @@ RonSQLPreparer::not_exists_as_anti_join(
       inner_stmt.orderby_columns != NULL || inner_stmt.limit >= 0 ||
       inner_stmt.agg != NULL)
     return false;
-  if (!ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
+  if (negated &&
+      !ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
     return false;
   const LexCString inner_alias = inner_stmt.root_table->alias;
   const LexCString outer_alias = ast.root_table->alias;
@@ -9350,16 +9352,45 @@ RonSQLPreparer::not_exists_as_anti_join(
   if (num_keys == 0)
     return false;
 
-  // ---- The key must make the inner table an index scan.
+  // ---- The key.  NOT EXISTS: an ordered index scan, the existence join
+  // (a lookup would aggregate the row it finds).  EXISTS: a lookup of the
+  // whole primary key or a whole unique index finds at most one row, so a
+  // plain inner join is the semi-join; else an ordered index scan that
+  // ends each range at its first row, which counts a row once only when
+  // the range goes to one fragment: the inner table is partitioned by
+  // correlation columns.
   const char* db = m_conf.ndb->getDatabaseName();
   DynamicArray<QueryPlanner::JoinIndex> indexes(m_amalloc);
   QueryPlanner::collectJoinIndexes(m_dict, inner_table, m_conf.schema_cache,
                                    db, indexes);
   bool chosen[MAX_JOIN_KEY_COLS];
-  if (QueryPlanner::selectJoinKey(inner_table, indexes, 0, indexes.size(),
-                                  key_cols, num_keys, chosen) !=
-      QueryPlanner::KEY_ORDERED_INDEX)
+  const QueryPlanner::KeyAccess access = QueryPlanner::selectJoinKey(
+      inner_table, indexes, 0, indexes.size(), key_cols, num_keys, chosen);
+  JoinClause::JoinType join_type;
+  bool lookup = false;
+  if (negated)
+  {
+    if (access != QueryPlanner::KEY_ORDERED_INDEX)
+      return false;
+    join_type = JoinClause::ANTI_JOIN;
+  }
+  else if (access == QueryPlanner::KEY_PRIMARY ||
+           access == QueryPlanner::KEY_UNIQUE_INDEX)
+  {
+    join_type = JoinClause::INNER_JOIN;
+    lookup = true;
+  }
+  else if (access == QueryPlanner::KEY_ORDERED_INDEX)
+  {
+    if (!ndbd_support_semi_join_agg(m_conf.ndb->getMinDbNodeVersion()) ||
+        !exists_key_prunes(inner_table, key_cols, num_keys))
+      return false;
+    join_type = JoinClause::SEMI_JOIN;
+  }
+  else
+  {
     return false;
+  }
   for (Uint32 k = 0; k < num_keys; k++)
   {
     if (!chosen[k])
@@ -9409,11 +9440,48 @@ RonSQLPreparer::not_exists_as_anti_join(
     filter = append_condition(m_amalloc, T_AND, filter, filters[f]);
   }
   JoinClause* clause = m_context.make_join_clause(
-      JoinClause::ANTI_JOIN, *inner_stmt.root_table, conditions);
+      join_type, *inner_stmt.root_table, conditions);
   clause->on_expression = filter;
   ast.joins = clause;
-  m_anti_join_exists = inner_alias;
+  if (negated)
+  {
+    m_anti_join_exists = inner_alias;
+  }
+  else
+  {
+    m_semi_join_exists = inner_alias;
+    m_semi_join_lookup = lookup;
+  }
   return true;
+}
+
+bool
+RonSQLPreparer::exists_key_prunes(const NdbDictionary::Table* inner_table,
+                                  const char* const* key_cols,
+                                  Uint32 num_keys) const
+{
+  // A partition hash fanout spreads the rows of one key over the
+  // fragments of an interval.
+  if (inner_table->getPartitionHashFanout() > 1)
+    return false;
+  bool has_partition_key = false;
+  for (int c = 0; c < inner_table->getNoOfColumns(); c++)
+  {
+    const NdbDictionary::Column* col = inner_table->getColumn(c);
+    if (!col->getPartitionKey())
+      continue;
+    has_partition_key = true;
+    bool bound = false;
+    for (Uint32 k = 0; k < num_keys && !bound; k++)
+    {
+      const NdbDictionary::Column* key_col =
+          inner_table->getColumn(key_cols[k]);
+      bound = (key_col != NULL && key_col->getColumnNo() == c);
+    }
+    if (!bound)
+      return false;
+  }
+  return has_partition_key;
 }
 
 void
@@ -9505,12 +9573,11 @@ RonSQLPreparer::decorrelate_exists()
                 "EXISTS subquery must have a WHERE clause with "
                 "correlation predicates.");
 
-    // RONDB-1167: NOT EXISTS as an anti-join of the statement, which has
-    // no limit on the number of keys.  The conjunct is then the join and is
-    // not kept in the WHERE.
-    if (is_not_exists &&
-        not_exists_as_anti_join(*inner_stmt, inner_table, inner_conjuncts,
-                                num_inner))
+    // RONDB-1167: NOT EXISTS as an anti-join of the statement, and EXISTS
+    // as a semi-join, which have no limit on the number of keys.  The
+    // conjunct is then the join and is not kept in the WHERE.
+    if (exists_as_join(*inner_stmt, inner_table, inner_conjuncts, num_inner,
+                       is_not_exists))
     {
       continue;
     }
@@ -21899,6 +21966,11 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     case JoinOp::INNER:
     default:
       opts.setMatchType(NdbQueryOptions::MatchNonNull);
+      // The semi-join of an EXISTS (exists_as_join): the setter ORs, so
+      // the leaf is MatchNonNull | MatchFirst, an inner join that ends each
+      // range at its first row.  MatchFirst alone would be outer-joined.
+      if (op.first_match)
+        opts.setMatchType(NdbQueryOptions::MatchFirst);
       break;
     }
 
@@ -27142,7 +27214,9 @@ RonSQLPreparer::print_join_plan_ops(QueryScope& scope, const char* line_prefix)
       out << "[ROOT] ";
     } else {
       switch (op.match_type) {
-      case JoinOp::INNER:      out << "[INNER] ";      break;
+      case JoinOp::INNER:
+        out << (op.first_match ? "[SEMI] " : "[INNER] ");
+        break;
       case JoinOp::LEFT_OUTER: out << "[LEFT JOIN] ";   break;
       case JoinOp::ANTI_JOIN:  out << "[ANTI] ";        break;
       }
@@ -27568,12 +27642,30 @@ RonSQLPreparer::print()
            " rows, so the query runs over its tables and WHERE.\n\n";
   }
   // RONDB-1167: the NOT EXISTS subquery became an anti-join
-  // (not_exists_as_anti_join).
+  // (exists_as_join).
   if (m_anti_join_exists.c_str() != NULL) {
     out << "NOT EXISTS on '" << m_anti_join_exists.c_str()
         << "' runs as an anti-join: an index scan of '"
         << m_anti_join_exists.c_str() << "' as the last joined table, which"
            " gives the aggregation the rows without a match.\n\n";
+  }
+  // The EXISTS subquery became a semi-join or an inner join
+  // (exists_as_join).
+  if (m_semi_join_exists.c_str() != NULL) {
+    if (m_semi_join_lookup) {
+      out << "EXISTS on '" << m_semi_join_exists.c_str()
+          << "' runs as an inner join: its correlation columns are the"
+             " whole primary key or a unique index of '"
+          << m_semi_join_exists.c_str() << "', so the lookup of a row"
+             " finds at most one row.\n\n";
+    } else {
+      out << "EXISTS on '" << m_semi_join_exists.c_str()
+          << "' runs as a semi-join: an index scan of '"
+          << m_semi_join_exists.c_str() << "' as the last joined table,"
+             " pruned to one partition for each row, which ends at the"
+             " first matching row and gives the aggregation one row for"
+             " each row with a match.\n\n";
+    }
   }
   // RONDB-1167: the derived table became a CTE (derived_table_to_cte).
   if (m_derived_table_cte.c_str() != NULL) {

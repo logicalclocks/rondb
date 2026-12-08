@@ -7,7 +7,7 @@
 # on the correlation column(s), the main statement aggregates and reads one
 # table, and the subquery only filters the inner table, the inner table is
 # now the last joined table of the statement, as an anti-join
-# (RonSQLPreparer::not_exists_as_anti_join): an index scan that is the
+# (RonSQLPreparer::exists_as_join): an index scan that is the
 # aggregation leaf and gives the aggregation the rows of the outer table
 # without a match.  EXPLAIN reports it.  Anything else keeps the key list.
 #

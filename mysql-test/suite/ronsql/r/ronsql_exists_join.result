@@ -1,0 +1,314 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== ex-1: the shape of TPC-H Q4 ===
+== Query ==
+SELECT c_nat, COUNT(*) AS order_count FROM ex_cust WHERE c_acct >= 100 AND c_acct < 700 AND EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_commit < o_receipt) GROUP BY c_nat ORDER BY c_nat;
+
+Number of output lines, including header: 21
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	order_count
+1	54
+2	39
+3	45
+4	39
+6	54
+7	42
+8	46
+9	37
+11	58
+12	45
+13	49
+14	40
+16	58
+17	43
+18	50
+19	39
+21	56
+22	46
+23	48
+24	39
+== Explain Query ==
+
+=== ex-2: GROUP BY a column of the outer table ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id) GROUP BY c_nat;
+
+Number of output lines, including header: 21
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+1	100	51450
+11	100	48450
+12	100	49150
+13	100	47850
+14	100	49550
+16	100	49950
+17	100	48650
+18	100	50350
+19	100	49050
+2	100	52150
+21	100	49450
+22	100	51150
+23	100	49850
+24	100	51550
+3	100	50850
+4	100	51550
+6	100	50950
+7	100	49650
+8	100	50350
+9	100	49050
+== Explain Query ==
+
+=== ex-3: no GROUP BY ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s, MIN(c_id) AS lo, MAX(c_id) AS hi FROM ex_cust WHERE EXISTS (SELECT 1 FROM ex_ord WHERE o_cust = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s	lo	hi
+2000	1001000	1	2499
+
+=== ex-4: a condition on the inner table in the subquery ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat;
+
+Number of output lines, including header: 21
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+1	14	7493
+11	43	22901
+12	42	20023
+13	43	18483
+14	44	22342
+16	57	28944
+17	57	29103
+18	57	28262
+19	57	26421
+2	28	13247
+21	58	29166
+22	57	31548
+23	57	28707
+24	57	26866
+3	29	15469
+4	28	13969
+6	28	14941
+7	29	13936
+8	29	13634
+9	43	20419
+
+=== ex-5: a WHERE on the outer table beside the EXISTS ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE c_acct >= 500 AND c_nat <> 7 AND EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty < 10) GROUP BY c_nat;
+
+Number of output lines, including header: 20
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+1	30	22310
+11	15	12055
+12	13	9847
+13	13	9028
+14	14	10977
+16	15	10430
+17	15	11360
+18	20	15520
+19	19	13982
+2	32	23793
+21	23	16246
+22	25	19050
+23	21	15796
+24	20	14585
+3	33	25188
+4	29	23067
+6	25	18675
+8	32	24847
+9	28	21874
+
+=== ex-6: HAVING, ORDER BY and LIMIT of the main statement ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat HAVING COUNT(*) > 40 ORDER BY s DESC, c_nat LIMIT 5;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n	s
+22	57	31548
+21	58	29166
+17	57	29103
+16	57	28944
+23	57	28707
+
+=== ex-7: a subquery condition that no order passes ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 1000);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+0	NULL
+
+=== ex-8: two correlation columns, the partition key of ex_line ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n FROM ex_cust WHERE EXISTS (SELECT * FROM ex_line WHERE l_cust = c_id AND l_nat = c_nat) GROUP BY c_nat;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n
+0	50
+1	50
+10	50
+11	50
+12	50
+13	50
+14	50
+15	50
+16	50
+17	50
+18	50
+19	50
+2	50
+20	50
+21	50
+22	50
+23	50
+24	50
+3	50
+4	50
+5	50
+6	50
+7	50
+8	50
+9	50
+== Explain Query ==
+
+=== ex-9: a correlation column that is NULL in some rows ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_ref);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+1667	831068
+
+=== ex-10: the whole primary key of the inner table ===
+== Query ==
+SELECT c_nat, COUNT(*) AS n FROM ex_cust WHERE EXISTS (SELECT * FROM ex_vip WHERE v_cust = c_id AND v_level > 0) GROUP BY c_nat;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_nat	n
+0	17
+1	17
+10	16
+11	16
+12	16
+13	17
+14	17
+15	17
+16	17
+17	17
+18	17
+19	17
+2	17
+20	17
+21	16
+22	16
+23	16
+24	16
+3	17
+4	17
+5	17
+6	17
+7	17
+8	17
+9	16
+== Explain Query ==
+
+=== ex-11: a unique index of the inner table ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_tag WHERE t_cust = c_id AND t_kind <> 2);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+625	317463
+== Explain Query ==
+
+=== ex-12: the key list, for an inner table partitioned otherwise ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord_h WHERE o_cust = c_id);
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+450	227000

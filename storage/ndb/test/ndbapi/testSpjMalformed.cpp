@@ -121,6 +121,12 @@
  * the base-key columns of the table, constant or built from each parent
  * row (phase F2), which it must refuse before it reads them
  * (computeBasePartitionHash).
+ * P-63 sends a join aggregation whose leaf is a first-match child scan
+ * (NI_FIRST_MATCH, the semi-join of an EXISTS, semi_join_plan.md) that is
+ * not pruned to one fragment: each fragment would give the aggregation
+ * the first row of a parent row's range, so a parent row would count
+ * once for each fragment with a match.  The NDB API sends it pruned only
+ * (error 4581); DBSPJ must refuse it with 20025 (validateAggregateFlags).
  * Q-1 .. Q-5 send DBTC requests that carry the mark of a rate queue
  * re-send (passQueue), which only DBTC itself may set (RONDB-1124).
  * S-1 and S-2 send join aggregation signals that only data nodes send
@@ -3809,6 +3815,103 @@ class SpjMalformedChecker {
     return result;
   }
 
+  /* ---- P-63: a first-match aggregation leaf not pruned to one fragment *
+   * The child scan of makeScanChildScan (a constant prune key or none)
+   * made the aggregation leaf of a join aggregation, as P-35 does for a
+   * child lookup: the root gets NI_AGGREGATE, the child NI_AGGREGATE and
+   * NI_AGGREGATE_LEAF and, with firstMatch, NI_FIRST_MATCH, which the API
+   * sets for MatchFirst.  The program counts the rows of the leaf. */
+  void makeJoinAggScanChildScan(SpjReq &r, const ScanIndex &index,
+                                Uint32 pruneBits,
+                                const std::vector<Uint32> &pruneKey,
+                                bool firstMatch) {
+    /* No SF_PRUNE_LINKED here: without it the root keeps its size, so
+     * the child starts at m_childNodeTreeOffset. */
+    makeScanChildScan(r, index,
+                      pruneBits & ~Uint32(QN_ScanFragNode::SF_PRUNE_LINKED),
+                      pruneKey);
+    ((QueryNode *)&r.tree[1])->requestInfo |= DABits::NI_AGGREGATE;
+    ((QueryNode *)&r.tree[m_childNodeTreeOffset])->requestInfo |=
+        DABits::NI_AGGREGATE | DABits::NI_AGGREGATE_LEAF |
+        (firstMatch ? Uint32(DABits::NI_FIRST_MATCH) : 0u);
+    r.joinAgg = true;
+    r.scanParallelism = m_fragmentCount;
+    r.rcvIds.clear();
+    for (Uint32 i = 0; i < m_fragmentCount; i++) {
+      r.rcvIds.push_back(kReceiverId + i);
+    }
+    const std::vector<Uint32> leaf = countLeaf();
+    r.keyInfo.clear();
+    r.keyInfo.push_back(0);  /* boundsLen */
+    r.keyInfo.push_back(kAggReceiverId);
+    r.keyInfo.push_back((0x0722u << 16) | 1u);  /* one leaf */
+    r.keyInfo.push_back(Uint32(leaf.size()));
+    r.keyInfo.insert(r.keyInfo.end(), leaf.begin(), leaf.end());
+  }
+
+  /* t1Primary is T1's ordered index PRIMARY (KOL1).  Two controls must
+   * get SCAN_TABCONF: the first-match leaf with the constant prune key
+   * KOL1 = 1, which scans one fragment, and the leaf without first match
+   * and without a prune key, which every fragment scans.  The case, the
+   * first-match leaf without a prune key, must get SCAN_TABREF 20025. */
+  int runP63(const ScanIndex &t1Primary) {
+    const Uint32 pattern = QN_ScanFragNode::SF_PRUNE_PATTERN;
+    const std::vector<Uint32> noKey;
+    const std::vector<Uint32> t1Key = {1u}; /* KOL1 = 1 */
+    struct Case {
+      const char *id;
+      Uint32 pruneBits;
+      std::vector<Uint32> key;
+      bool firstMatch;
+    };
+    const Case controls[] = {
+        {("CONTROL (P-63 first-match aggregation leaf pruned to the "
+          "fragment of KOL1 = 1)"),
+         pattern, t1Key, true},
+        {"CONTROL (P-63 aggregation leaf without first match, not pruned)",
+         0, noKey, false}};
+    const Case refused = {"P-63 first-match aggregation leaf not pruned", 0,
+                          noKey, true};
+
+    for (const Case &c : controls) {
+      SpjReq r;
+      makeJoinAggScanChildScan(r, t1Primary, c.pruneBits, c.key,
+                               c.firstMatch);
+      const Reply control = sendScanTabReq(r);
+      printReply(c.id, control);
+      if (control.gsn != GSN_SCAN_TABCONF) {
+        g_err << c.id << " did not get SCAN_TABCONF (got "
+              << gsnName(control.gsn) << ", err " << control.errorCode
+              << ").  The raw join aggregation is wrong; fix this before "
+                 "trusting the result of P-63." << endl;
+        return clusterHealthy() ? NDBT_FAILED : failNodeDown(c.id);
+      }
+    }
+
+    SpjReq r;
+    makeJoinAggScanChildScan(r, t1Primary, refused.pruneBits, refused.key,
+                             refused.firstMatch);
+    const Reply rep = sendScanTabReq(r);
+    printReply(refused.id, rep);
+
+    /* Give a crash time to surface, then check status. */
+    NdbSleep_MilliSleep(SettleMillis);
+
+    if (!clusterHealthy()) {
+      return failNodeDown("P-63");
+    }
+    const Uint32 expected = Uint32(DbspjErr::UnprunedFirstMatchAggLeaf);
+    if (rep.gsn != GSN_SCAN_TABREF || rep.errorCode != expected) {
+      g_err << refused.id << ": FAIL -- expected SCAN_TABREF " << expected
+            << ", got " << gsnName(rep.gsn) << " " << rep.errorCode
+            << ": the request was not refused" << endl;
+      return NDBT_FAILED;
+    }
+    g_info << refused.id << ": PASS (all data nodes started; "
+           << "SCAN_TABREF " << rep.errorCode << ")" << endl;
+    return NDBT_OK;
+  }
+
   /* ---- Q cases: DBTC's rate queue re-send mark sent by the API -------- *
    * DBTC's rate queue handler re-sends a queued request to its own DBTC
    * instance with a mark: the passQueue flag of TCKEYREQ, TCINDXREQ and
@@ -4818,6 +4921,29 @@ int runP62(NDBT_Context *ctx, NDBT_Step *step) {
   return res;
 }
 
+/* P-63 reads T1 only: a root scan of it and a child scan of its ordered
+ * index PRIMARY. */
+int runP63(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = nullptr;
+  SignalSender *ss = nullptr;
+  NdbRestarter *restarter = nullptr;
+  SpjMalformedChecker *c = makeChecker(step, pNdb, ss, restarter);
+  if (c == nullptr) return NDBT_FAILED;
+  const NdbDictionary::Table *t1 = nullptr;
+  const NdbDictionary::Index *t1Primary = nullptr;
+  int res = NDBT_FAILED;
+  if (lookupT1(pNdb, T1OrderedIndexName, t1, t1Primary) == 0) {
+    SpjMalformedChecker::ScanIndex t1Index{
+        Uint32(t1Primary->getObjectId()),
+        Uint32(t1Primary->getObjectVersion())};
+    res = c->runP63(t1Index);
+  }
+  delete c;
+  delete ss;
+  delete restarter;
+  return res;
+}
+
 /* P-61 scans a table with TEXT and BLOB columns, which T1 does not have:
  * test.p61_agg, which the MTR test creates through MySQL. */
 int runP61(NDBT_Context *ctx, NDBT_Step *step) {
@@ -5045,6 +5171,12 @@ TESTCASE("P62",
          "(reads test.p62_fixed and test.p62_var, which the MTR test "
          "test_spj_malformed_p62 creates through MySQL)") {
   STEP(runP62);
+}
+TESTCASE("P63",
+         "join aggregation whose leaf is a first-match child scan not "
+         "pruned to one fragment (the semi-join of an EXISTS), which DBSPJ "
+         "must refuse with 20025") {
+  STEP(runP63);
 }
 TESTCASE("Q1", "TCKEYREQ with the rate queue flag from the API") {
   STEP(runQ1);

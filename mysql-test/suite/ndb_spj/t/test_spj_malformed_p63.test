@@ -1,0 +1,21 @@
+--source include/have_ndb.inc
+
+# P-63: a join aggregation whose leaf is a first-match child scan
+# (NI_FIRST_MATCH), the semi-join of an EXISTS (see
+# storage/ndb/claude_files/pushdown_join_aggregation/semi_join_plan.md),
+# not pruned to one fragment. Each fragment ends the range of a parent
+# row at its first row and gives that row to the aggregation, so a parent
+# row would be counted once for each fragment with a match. The NDB API
+# sends a first-match aggregation leaf only when it is pruned to one
+# fragment (error 4581), so only raw signals reach what DBSPJ refuses:
+# validateAggregateFlags, 20025. Two controls must get SCAN_TABCONF: the
+# first-match leaf with the constant prune key KOL1 = 1, and the leaf
+# without first match and without a prune key. The case is the
+# first-match leaf without a prune key. Every data node must still be
+# started.
+# One testSpjMalformed case per MTR test, see
+# suite/ndb_spj/include/spj_malformed_case.inc.
+
+--let $spj_case = P63
+--let $spj_case_title = P-63: join aggregation leaf with first match not pruned to one fragment
+--source suite/ndb_spj/include/spj_malformed_case.inc

@@ -187,6 +187,7 @@ ErrorBundle ErrorCodes[] = {
   { 20022, DMEC, IE, "Invalid aggregate flags in pushed query tree" },
   { 20023, DMEC, AE, "Query aborted due to a CTE group or lookup key longer than 4092 bytes" },
   { 20024, DMEC, TR, "Query aborted: the result of a scalar CTE that a CTE scan filter reads did not reach the data node" },
+  { 20025, DMEC, AE, "Query refused: a first-match aggregation leaf scan must be pruned to one fragment" },
 
   /**
    * DICT FK kernel and ndbapi error codes
@@ -980,6 +981,7 @@ ErrorBundle ErrorCodes[] = {
   { 4578, DMEC, AE, "A CTE scan filter that reads the result of another CTE (setCteScanLinkedCte) can only work with version >= 26.10.1" },
   { 4579, DMEC, AE, "The CTE that a CTE scan filter reads (setCteScanLinkedCte) must be another CTE of the query, without GROUP BY and defined with CTE_EXPORT_SCALAR" },
   { 4580, DMEC, AE, "A part of a date (EXTRACT) as a GROUP BY key can only work with version >= 26.10.1" },
+  { 4581, DMEC, AE, "A first-match (MatchFirst) aggregation leaf scan must be an index scan pruned to one fragment and can only work with version >= 26.10.1" },
 
   { 4200, DMEC, AE, "Status Error when defining an operation" },
   { 4201, DMEC, AE, "Variable Arrays not yet supported" },

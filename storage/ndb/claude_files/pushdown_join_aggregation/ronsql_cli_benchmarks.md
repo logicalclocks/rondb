@@ -519,7 +519,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q1 pricing summary | yes, the official text | yes (table scan asked for with `USE INDEX ()`) | same |
 | Q2 minimum cost supplier | no | yes, two CTEs, part read once; the main query scans the first, looks up the second and compares their costs ("Q2" below) | same |
 | Q3 shipping priority | yes, the official text | | |
-| Q4 order priority | no (fails at run time: EXISTS over 1000 keys) | yes, CTE | same |
+| Q4 order priority | yes, the official text (EXISTS as a semi-join, lineitem partitioned by `l_orderkey`) | | |
 | Q5 local supplier volume | yes, the official text | yes, region first | same |
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain, the year of `l_shipdate` as a GROUP BY key ("Q7 and Q9" below) | same |
@@ -539,32 +539,35 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q21 waiting suppliers | no | yes, two CTEs with a group per waiting line ("Q21" below) | same |
 | Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
 
-12 of 22 run in their original form (Q1, Q3, Q5, Q6, Q8, Q9, Q10, Q11,
-Q12, Q13, Q15, Q22), six of them as the official text (Q1, Q3, Q5, Q8,
-Q9, Q22). Q8 and Q9 do since 2026-12-08, when a derived table that
-selects EXTRACT and arithmetic over columns became one that is merged
-into its query ("Q8 and Q9: the official text" below); both lost their
-rewrite then. The other 10 have a rewrite, each with the columns and
-rows of the official text (Q2, Q4, Q7, Q14, Q16, Q17, Q18, Q19, Q20,
-Q21). Rewrites left a result for the client to finish until 2026-12-08:
-Q14 and Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a column for
-each year ("Q7 and Q9" below), and Q8 and Q19, whose last step was a
+13 of 22 run in their original form (Q1, Q3, Q4, Q5, Q6, Q8, Q9, Q10,
+Q11, Q12, Q13, Q15, Q22), seven of them as the official text (Q1, Q3,
+Q4, Q5, Q8, Q9, Q22). Q8 and Q9 do since 2026-12-08, when a derived
+table that selects EXTRACT and arithmetic over columns became one that
+is merged into its query ("Q8 and Q9: the official text" below); both
+lost their rewrite then. The other 9 have a rewrite, each with the
+columns and rows of the official text (Q2, Q7, Q14, Q16, Q17, Q18, Q19,
+Q20, Q21). Rewrites left a result for the client to finish until
+2026-12-08: Q14 and Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a
+column for each year ("Q7 and Q9" below), and Q8 and Q19, whose last
+step was a
 division and an addition ("Q8 and Q19" below). Q13 keeps a rewrite beside the
 original form because the rewrite is faster ("Q13" below), and so do
 Q10 since 2026-12-08 ("Q10" below) and Q9 since 2026-12-09 ("Join
 orders of 2026-12-09" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
-the two ("Q15" below). Until 2026-12-02 (RONDB-1167 in the registry) 7
-ran in their original form and no official text passed RonSQL's parser.
+the two ("Q15" below), and Q4 the same day, when its EXISTS became a
+semi-join (`semi_join_plan.md`, "Q4" below). Until 2026-12-02
+(RONDB-1167 in the registry) 7 ran in their original form and no
+official text passed RonSQL's parser.
 
 ### What RonSQL lacks
 
-Features that keep the 10 from running in their original form
+Features that keep the 9 from running in their original form
 (`.bench_tpch missing` prints this from the registry):
 
 | Feature | Queries |
 |---------|---------|
-| IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS has no semi-join) | Q2 Q4 Q17 Q20 Q21 |
+| IN / EXISTS / correlated subqueries returning more than 1000 rows (the result is substituted as constants; NOT EXISTS runs as an anti-join under conditions, EXISTS as a semi-join when the inner table is partitioned by the correlation columns, `semi_join_plan.md`) | Q2 Q17 Q20 Q21 |
 | Arithmetic over an aggregate in the SELECT list of a subquery (the main query computes it) | Q17 Q20 |
 | Correlated subqueries with a join inside, several correlations, a non-equality correlation, or arithmetic on the result | Q2 Q17 Q20 Q21 |
 | A subquery condition on a column of a joined table | Q2 Q18 Q21 |
@@ -1405,6 +1408,13 @@ dropped, `.bench_ronsql @<file> 1 100`):
     five statements of the cap test (`cte_batch_cap_cases.inc`).
 
 ### Q4: the CTE starts from the orders of the quarter
+
+Since the semi-join (`semi_join_plan.md`, 2026-12-08) Q4 runs as the
+official text and the registry has no rewritten form; this section is
+the history of the rewrite. Measured before the semi-join
+(2026-12-08, release build, scale factor 0.2, `.bench_ronsql @file 1
+200`): the rewrite 13.55 ms (73.8/s), the same query with NOT EXISTS,
+which does the work the semi-join does, 8.47 ms (118/s).
 
 Q4's rewritten form changed on 2026-12-02 (`64aeeab151d`). The first one
 started its CTE from `lineitem`, because a CTE body could compare two

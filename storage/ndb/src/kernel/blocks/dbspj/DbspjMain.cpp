@@ -3106,6 +3106,36 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
         if (!treeNodePtr.p->isLeaf()) {
           aggregate_leaf_all_are_leaves = false;
         }
+        /**
+         * A first-match fragment scan as the aggregation leaf (the
+         * semi-join of an EXISTS): each fragment ends a range at its
+         * first row and gives that row to the aggregation, so a parent
+         * row is aggregated once only when its range goes to a single
+         * fragment.  That is a scan pruned by a constant key or by a
+         * pattern, but not to a fanout interval: an interval spans
+         * several fragments, also for a constant key (T_CONST_PRUNE with
+         * T_PRUNE_INTERVAL).  An unpruned one would aggregate a parent
+         * row once for each fragment with a match.  The anti-join leaf
+         * (T_ANTI_JOIN, NOT EXISTS) aggregates no row of its scan and is
+         * not limited.  The bits come from the API, so the query is
+         * refused, not the node.
+         */
+        if (treeNodePtr.p->m_info == &g_ScanFragOpInfo &&
+            (treeNodePtr.p->m_bits & TreeNode::T_FIRST_MATCH) &&
+            !(treeNodePtr.p->m_bits & TreeNode::T_ANTI_JOIN)) {
+          const Uint32 bits = treeNodePtr.p->m_bits;
+          const bool oneFragment =
+              (bits & (TreeNode::T_CONST_PRUNE | TreeNode::T_PRUNE_PATTERN)) &&
+              !(bits & TreeNode::T_PRUNE_INTERVAL);
+          if (unlikely(!oneFragment)) {
+            jam();
+            g_eventLogger->debug(
+                "DBSPJ %u: first-match aggregation leaf, node %u, is not"
+                " pruned to one fragment",
+                instance(), treeNodePtr.p->m_node_no);
+            return DbspjErr::UnprunedFirstMatchAggLeaf;
+          }
+        }
       }
     }
 

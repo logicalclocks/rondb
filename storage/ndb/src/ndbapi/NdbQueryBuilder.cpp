@@ -2314,7 +2314,8 @@ NdbQueryIndexScanOperationDefImpl::NdbQueryIndexScanOperationDefImpl(
       m_extraRanges(noOfBounds > 1 ? noOfBounds - 1 : 0),
       m_rangeOperands(noOfBounds > 1 ? 2 * (noOfBounds - 1) : 0,
                       noOfBounds > 1 ? 2 * (noOfBounds - 1) : 0),
-      m_paramInPruneKey(false) {
+      m_paramInPruneKey(false),
+      m_prunedToOneFragment(false) {
   const NdbQueryIndexBound *const bound =
       (noOfBounds > 0) ? bounds[0] : nullptr;
   memset(&m_bound, 0, sizeof m_bound);
@@ -3216,6 +3217,7 @@ Uint32 NdbQueryIndexScanOperationDefImpl::appendPruneValue(
 Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
     Uint32Buffer &serializedDef, Uint32 minDbNodeVer) {
   Uint32 appendedPattern = 0;
+  m_prunedToOneFragment = false;
 
   /**
    * Bound value for root operation is constructed when query is instantiated
@@ -3315,6 +3317,8 @@ Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
     Uint32 len = serializedDef.getSize() - startPos - 1;
     serializedDef.put(startPos, (paramCnt << 16) | (len));
     appendedPattern |= QN_ScanFragNode::SF_PRUNE_PATTERN;
+    // One fragment for each parent row (a fanout table returned above).
+    m_prunedToOneFragment = true;
   }
   return appendedPattern;
 }  // NdbQueryIndexScanOperationDefImpl::appendPrunePattern

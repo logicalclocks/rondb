@@ -554,6 +554,7 @@ static const int Err_ExistenceJoinNotSupported = 4577;
 static const int Err_CteScanLinkedCteNotSupported = 4578;
 static const int Err_GroupKeyExtractNotSupported = 4580;
 static const int Err_CteScanLinkedCteNotScalar = 4579;
+static const int Err_SemiJoinNotSupported = 4581;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
 static const int Err_NodeFailCausedAbort = 4028;
@@ -4705,6 +4706,31 @@ int NdbQueryImpl::prepareAggregation() {
         !ndbd_support_existence_join_agg(
             m_transaction.getNdb()->getMinDbNodeVersion())) {
       setErrorCode(Err_ExistenceJoinNotSupported);
+      return -1;
+    }
+  }
+  /* A first-match (MatchFirst) scan as the aggregation leaf, the semi-join
+   * of an EXISTS (semi_join_plan.md): each fragment the leaf scans ends a
+   * range at its first row and gives that row to the aggregation, so a
+   * parent row is aggregated once only when its range goes to one
+   * fragment: an index scan whose prune pattern serialization made
+   * (isPrunedToOneFragment).  The data nodes do that from the version that
+   * ends such a range without ending the scan, and that refuses an
+   * unpruned one.  A lookup reads at most one row, so MatchFirst on it
+   * needs neither.  The anti-join (MatchNullOnly) is checked above. */
+  for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+    const NdbQueryOperationDefImpl &def = getQueryDef().getQueryOperation(i);
+    if (!def.isAggregateLeaf() ||
+        (def.getMatchType() & NdbQueryOptions::MatchFirst) == 0 ||
+        (def.getMatchType() & NdbQueryOptions::MatchNullOnly) != 0 ||
+        !def.isScanOperation()) {
+      continue;
+    }
+    if (def.getType() != NdbQueryOperationDef::OrderedIndexScan ||
+        !def.isPrunedToOneFragment() ||
+        !ndbd_support_semi_join_agg(
+            m_transaction.getNdb()->getMinDbNodeVersion())) {
+      setErrorCode(Err_SemiJoinNotSupported);
       return -1;
     }
   }

@@ -319,17 +319,12 @@ LIMIT 10;`,
 	{
 		Num:   4,
 		Title: "Order priority checking",
-		Blockers: []string{
-			"the EXISTS runs first, as its own statement over all of lineitem, and returns one key per order " +
-				"with a late line (about 1.4M at scale factor 1) against a limit of 1000: it prepares and then " +
-				"fails. NOT EXISTS runs as an anti-join, EXISTS has no semi-join",
-		},
-		Missing: []string{"subquery-cap"},
-		Note: "The rewrite holds the qualifying orders in a CTE and the main query regroups it by priority. The " +
-			"CTE starts from the orders of the quarter (idx_orders_orderdate) and compares the two dates on " +
-			"lineitem, the child, as MySQL reads the query; starting from lineitem, as the rewrite had to before a " +
-			"CTE body could compare two columns of a table other than its first, read every lineitem and looked " +
-			"up the order of each late one, about ten times slower.",
+		Note: "The official text runs as written. The EXISTS runs as a semi-join against lineitem, pushed with the " +
+			"aggregation: orders through idx_orders_orderdate, then lineitem through the ordered index of its " +
+			"primary key, which ends the range of each order at its first late line and gives that row to the " +
+			"aggregation. It needs lineitem partitioned by l_orderkey, as .load_tpch makes it, so that the range of " +
+			"an order goes to one partition, and data nodes of 26.10.1 or later; otherwise the EXISTS is a key list " +
+			"of the orders with a late line, over 1000 keys, and the statement fails.",
 		Official: `SELECT o_orderpriority, COUNT(*) AS order_count
 FROM orders
 WHERE o_orderdate >= DATE '1993-07-01'
@@ -339,18 +334,15 @@ WHERE o_orderdate >= DATE '1993-07-01'
     WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
 GROUP BY o_orderpriority
 ORDER BY o_orderpriority;`,
-		Rewritten: `WITH late AS (
-  SELECT o.o_orderkey AS ok, o.o_orderpriority AS pri, COUNT(*) AS n
-  FROM orders AS o
-  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
-  WHERE o.o_orderdate >= '1993-07-01'
-    AND o.o_orderdate < '1993-10-01'
-    AND l.l_commitdate < l.l_receiptdate
-  GROUP BY o.o_orderkey, o.o_orderpriority)
-SELECT late.pri AS o_orderpriority, COUNT(*) AS order_count
-FROM late
-GROUP BY late.pri
-ORDER BY late.pri;`,
+		Original: `SELECT o_orderpriority, COUNT(*) AS order_count
+FROM orders
+WHERE o_orderdate >= DATE '1993-07-01'
+  AND o_orderdate < DATE '1993-07-01' + INTERVAL '3' MONTH
+  AND EXISTS (
+    SELECT * FROM lineitem
+    WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+GROUP BY o_orderpriority
+ORDER BY o_orderpriority;`,
 	},
 	{
 		Num:     5,

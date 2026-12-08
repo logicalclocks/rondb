@@ -532,6 +532,13 @@ class NdbQueryOperationDefImpl {
    */
   virtual bool hasParamInPruneKey() const { return false; }
 
+  /**
+   * True if this is a child index scan that serialization gave a prune
+   * pattern to one fragment (not a fanout interval): the range of each
+   * parent row goes to one fragment.  Set by appendPrunePattern().
+   */
+  virtual bool isPrunedToOneFragment() const { return false; }
+
   // Return 'true' if query type is a multi-row scan
   virtual bool isScanOperation() const = 0;
 
@@ -740,6 +747,10 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
 
   bool hasParamInPruneKey() const override { return m_paramInPruneKey; }
 
+  bool isPrunedToOneFragment() const override {
+    return m_prunedToOneFragment;
+  }
+
  protected:
   // Append pattern for creating complete range bounds to serialized code
   Uint32 appendBoundPattern(Uint32Buffer &serializedDef) const override;
@@ -795,6 +806,12 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
    * prune key (the distribution key, or the base key on a fanout table).
    */
   bool m_paramInPruneKey;
+
+  /**
+   * True if appendPrunePattern() gave this child scan a prune pattern to
+   * one fragment (SF_PRUNE_PATTERN without SF_PRUNE_INTERVAL).
+   */
+  bool m_prunedToOneFragment;
 };  // class NdbQueryIndexScanOperationDefImpl
 
 class NdbQueryDefImpl {
