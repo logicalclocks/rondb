@@ -62,6 +62,8 @@ enum NdbAggregatorError {
   kErrStringArithmetic,
   kErrSubstrColumn,
   kErrSubstrRange,
+  kErrExtractColumn,
+  kErrExtractUnit,
   kErrMaxErrno
 };
 
@@ -86,6 +88,8 @@ static AggregationError g_errors_[] = {
   {kErrStringArithmetic, "Arithmetic on a string (CHAR/VARCHAR) register is not supported"},
   {kErrSubstrColumn, "SUBSTRING as a GROUP BY key needs a CHAR or VARCHAR column with a character set"},
   {kErrSubstrRange, "SUBSTRING as a GROUP BY key needs a position from 1 to 65535 and a length of at most 65535"},
+  {kErrExtractColumn, "A part of a date (EXTRACT) as a GROUP BY key needs a DATE column"},
+  {kErrExtractUnit, "A part of a date (EXTRACT) as a GROUP BY key is supported for the unit YEAR only"},
   {kErrMaxErrno, ""}
 };
 
@@ -304,6 +308,14 @@ class NdbAggregator {
   bool uses_group_key_substr() const {
     return uses_group_key_substr_;
   }
+  // True if a GROUP BY key is a part of the date in its column
+  // (GroupByExtract, or a program with kOpGroupKeyExtract words given
+  // to initForResults).  Such a program must only be sent to data nodes
+  // with ndbd_support_group_key_extract: a scan and a primary-key read
+  // with it fail with error 4580 otherwise.
+  bool uses_group_key_extract() const {
+    return uses_group_key_extract_;
+  }
 
   /* The bytes of a result record that holds one group whose strings are
    * short: the result and group headers, the GROUP BY key and the
@@ -458,6 +470,24 @@ class NdbAggregator {
   bool GroupByLinkedSubstr(Uint32 position,
                            const NdbDictionary::Column *parentCol,
                            Uint32 pos, Uint32 len);
+  /* GROUP BY EXTRACT(unit FROM column) (RONDB-1124).  unit is
+   * AGG_GB_EXTRACT_YEAR, the only one (kErrExtractUnit otherwise), and
+   * the column a DATE (kErrExtractColumn otherwise).  The key is the
+   * year MySQL's EXTRACT returns, from 0 to 9999, and NULL for a NULL
+   * column.  FetchGroupbyColumn() returns it as an Unsigned of four
+   * bytes, with the id of the column.  The column and a part of it can
+   * both be keys of one program.
+   * The word that tells the data node is added by Finalize().  Needs
+   * data nodes with ndbd_support_group_key_extract (error 4580).
+   * GroupByLinkedExtract is the same for a column of a parent table of
+   * a pushed join, at `position` of the linked projection, as
+   * GroupByLinked.  Not supported in a CTE, for the reason given at
+   * GroupBySubstr. */
+  bool GroupByExtract(const char* name, Uint32 unit);
+  bool GroupByExtract(Int32 col_id, Uint32 unit);
+  bool GroupByLinkedExtract(Uint32 position,
+                            const NdbDictionary::Column *parentCol,
+                            Uint32 unit);
 
   // Embedded interpreter support for CASE expressions
   bool EmbeddedInterp(Uint32 embedded_length);
@@ -603,6 +633,12 @@ class NdbAggregator {
   Uint16 gb_substr_len_[MAX_AGG_N_GROUPBY_COLS];
   bool uses_group_key_substr_;
   bool gb_substr_words_added_;  // Finalize() has written the words
+  /* GroupByExtract: the key of GROUP BY column i is the part
+   * gb_extract_unit_[i] of the date in the column, or the column when
+   * it is AGG_GB_EXTRACT_NONE.  gb_columns_[i] stays the column. */
+  Uint16 gb_extract_unit_[MAX_AGG_N_GROUPBY_COLS];
+  bool uses_group_key_extract_;
+  bool gb_extract_words_added_;  // Finalize() has written the words
 
   Uint32 n_gb_cols_;
   Uint32 gb_col_ids_[MAX_AGG_N_GROUPBY_COLS];
@@ -686,12 +722,15 @@ class NdbAggregator {
   void addGroupByKeyBytes(Uint32 type, Uint32 declared);
   /* The type and the declared size in bytes, length prefix included, of
    * GROUP BY key i, whose column gb_columns_[i] is known: those of the
-   * column, or of the SUBSTRING of it (GroupBySubstr). */
+   * column, of the SUBSTRING of it (GroupBySubstr) or of the part of
+   * its date (GroupByExtract). */
   void groupByKeyType(Uint32 i, Uint32* type, Uint32* declared) const;
   // col_id is the id in the GROUP BY word: the attribute id of a column
   // of the table, or a linked position with AGG_LINKED_COL_FLAG.
   bool groupBySubstrColumn(const NdbDictionary::Column* col, Uint32 col_id,
                            Uint32 pos, Uint32 len);
+  bool groupByExtractColumn(const NdbDictionary::Column* col, Uint32 col_id,
+                            Uint32 unit);
   bool disk_columns_;
   bool uses_wide_type_;   // any LoadColumn type > 31 (DATETIME2/TIMESTAMP2)
   bool single_row_mode_;  // single-row CTE projection program: GROUP BY

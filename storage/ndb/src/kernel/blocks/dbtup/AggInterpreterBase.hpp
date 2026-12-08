@@ -837,7 +837,9 @@ class AggInterpreterBase : public PushdownInterpreter {
    * set.  A column with a kOpGroupKeySubstr transform gets the type of
    * its key here (NdbSqlUtil::substr_result_type), whichever of the
    * initGBTypes functions described the column; it is refused unless it
-   * is a CHAR, VARCHAR or LONGVARCHAR with a collation. */
+   * is a CHAR, VARCHAR or LONGVARCHAR with a collation.  A column with
+   * a kOpGroupKeyExtract transform becomes an UNSIGNED; it is refused
+   * unless it is a DATE. */
   Int32 publishGBTypes(EmulatedJamBuffer *jamBuf);
 
   /* kOpGroupKeySubstr: replaces the value of GROUP BY column gb_index,
@@ -851,6 +853,16 @@ class AggInterpreterBase : public PushdownInterpreter {
    * the key does not fit the buffer or the value is not one of its type
    * (a linked value comes from a request). */
   Int32 applyGBKeySubstr(Uint32 gb_index, Uint32 col_pos);
+
+  /* kOpGroupKeyExtract: replaces the value of GROUP BY column gb_index,
+   * a DATE that the caller has just written at word col_pos of
+   * m_attr_read_buf, with its year as an UNSIGNED.  The key takes the
+   * word the date had, so m_attr_read_pos stays.  A NULL stays a NULL.
+   * Call it for a column whose extractUnit is not AGG_GB_EXTRACT_NONE,
+   * once the GROUP BY types are published.  Returns 0, or
+   * ZAGG_OTHER_ERROR when the value is not three bytes (a linked value
+   * comes from a request). */
+  Int32 applyGBKeyExtract(Uint32 gb_index, Uint32 col_pos);
 
   /* Step 3a-B — m_buf_block-resident pointer buffers.
    * `initBufBlock` allocates one combined block from RG_QUERY_MEMORY

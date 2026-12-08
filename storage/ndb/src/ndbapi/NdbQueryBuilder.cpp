@@ -1443,10 +1443,12 @@ int NdbQueryBuilder::defineCte(Uint32 cteId,
     ::setErrorCode(&m_impl, Err_FinaliseNotCalled);
     return Err_FinaliseNotCalled;
   }
-  /* NdbAggregator::GroupBySubstr: the GROUP BY keys of a CTE are its
-   * columns, typed from the columns they group by, and a SUBSTRING key
-   * has another type than its column. */
-  if (aggProgram.uses_group_key_substr()) {
+  /* NdbAggregator::GroupBySubstr, GroupByExtract: the GROUP BY keys of
+   * a CTE are its columns, typed from the columns they group by, and a
+   * SUBSTRING key or the year of a date has another type than its
+   * column. */
+  if (aggProgram.uses_group_key_substr() ||
+      aggProgram.uses_group_key_extract()) {
     ::setErrorCode(&m_impl, Err_FunctionNotImplemented);
     return Err_FunctionNotImplemented;
   }

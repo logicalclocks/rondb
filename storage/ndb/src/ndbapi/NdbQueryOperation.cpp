@@ -552,6 +552,7 @@ static const int Err_FunctionNotImplemented = 4003;
 static const int Err_SubstrNotSupported = 4576;
 static const int Err_ExistenceJoinNotSupported = 4577;
 static const int Err_CteScanLinkedCteNotSupported = 4578;
+static const int Err_GroupKeyExtractNotSupported = 4580;
 static const int Err_CteScanLinkedCteNotScalar = 4579;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
@@ -4675,6 +4676,14 @@ int NdbQueryImpl::prepareAggregation() {
       !ndbd_support_substr_pushdown(
           m_transaction.getNdb()->getMinDbNodeVersion())) {
     setErrorCode(Err_SubstrNotSupported);
+    return -1;
+  }
+  /* NdbAggregator::GroupByExtract / GroupByLinkedExtract: the same for
+   * a kOpGroupKeyExtract word. */
+  if (m_aggregator != nullptr && m_aggregator->uses_group_key_extract() &&
+      !ndbd_support_group_key_extract(
+          m_transaction.getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(Err_GroupKeyExtractNotSupported);
     return -1;
   }
   /* RONDB-1167: an anti-join (MatchNullOnly) as the aggregation leaf is an

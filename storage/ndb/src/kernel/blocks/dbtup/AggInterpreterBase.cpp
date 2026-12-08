@@ -463,17 +463,26 @@ void AggInterpreterBase::initSharedAfterAlloc(const Uint32* prog) {
     while (i < m_n_gb_cols && m_cur_pos < m_prog_len) {
       m_gb_cols[i++] = m_prog[m_cur_pos++];
     }
-    /* kOpGroupKeySubstr: the SUBSTRING each key is of its column,
-     * wherever the words are in the program.  checkProgram has checked
-     * them. */
+    /* kOpGroupKeySubstr and kOpGroupKeyExtract: the SUBSTRING each key
+     * is of its column, or the part of the date in it, wherever the
+     * words are in the program.  checkProgram has checked them. */
     m_gb_key_substr = false;
     for (i = 0; i < m_n_gb_cols; i++) {
       m_gb_types[i].substrPos = 0;
       m_gb_types[i].substrLen = 0;
+      m_gb_types[i].extractUnit = AGG_GB_EXTRACT_NONE;
     }
     for (Uint32 pos = m_cur_pos; pos < m_prog_len;
          pos += aggInstructionWords(m_prog[pos])) {
       const Uint32 word = m_prog[pos];
+      if (aggProgramOp(word) == kOpGroupKeyExtract) {
+        const Uint32 extract_index = aggGroupKeyExtractIndex(word);
+        if (likely(extract_index < m_n_gb_cols)) {
+          m_gb_types[extract_index].extractUnit =
+              aggGroupKeyExtractUnit(word);
+        }
+        continue;
+      }
       if (aggProgramOp(word) != kOpGroupKeySubstr) {
         continue;
       }
@@ -560,6 +569,9 @@ const char* AggInterpreterBase::checkProgram(const Uint32* prog,
    * position, bit 1 for a length. */
   Uint8 substr_parts[MAX_AGG_N_GROUPBY_COLS];
   memset(substr_parts, 0, sizeof(substr_parts));
+  /* The kOpGroupKeyExtract word of each GROUP BY column */
+  bool extract_word[MAX_AGG_N_GROUPBY_COLS];
+  memset(extract_word, 0, sizeof(extract_word));
 
   const Uint32 start = 8 + n_gb_cols;
   for (Uint32 pos = start; pos < prog_len;) {
@@ -672,6 +684,20 @@ const char* AggInterpreterBase::checkProgram(const Uint32* prog,
         substr_parts[gb_index] |= part_bit;
         break;
       }
+      case kOpGroupKeyExtract: {
+        const Uint32 gb_index = aggGroupKeyExtractIndex(word);
+        if (gb_index >= n_gb_cols) {
+          return "EXTRACT of a GROUP BY column out of range";
+        }
+        if (aggGroupKeyExtractUnit(word) != AGG_GB_EXTRACT_YEAR) {
+          return "EXTRACT of a GROUP BY column with a unit other than YEAR";
+        }
+        if (extract_word[gb_index]) {
+          return "two EXTRACT words for a GROUP BY column";
+        }
+        extract_word[gb_index] = true;
+        break;
+      }
       default:
         break;
     }
@@ -680,6 +706,9 @@ const char* AggInterpreterBase::checkProgram(const Uint32* prog,
   for (Uint32 i = 0; i < n_gb_cols; i++) {
     if (substr_parts[i] == 2) {
       return "SUBSTRING length without a position for a GROUP BY column";
+    }
+    if (substr_parts[i] != 0 && extract_word[i]) {
+      return "SUBSTRING and EXTRACT of one GROUP BY column";
     }
   }
 
@@ -2220,6 +2249,7 @@ Int32 AggInterpreterBase::executeStandardOpcode(
       return 0;
 
     case kOpGroupKeySubstr:
+    case kOpGroupKeyExtract:
       /* Declarative: initSharedAfterAlloc parsed it, and the group key
        * of this row was built with it before the program ran. */
       return 0;
@@ -2717,6 +2747,25 @@ Int32 AggInterpreterBase::publishGBTypes(EmulatedJamBuffer *jamBuf) {
       info.typeId = key_type.typeId;
       info.maxBytes = key_type.lb + key_type.maxPayload;
       info.cmpFn = NdbSqlUtil::getStringResultCmp(key_type.typeId);
+    } else if (m_gb_types[i].extractUnit != AGG_GB_EXTRACT_NONE) {
+      thrjam(jamBuf);
+      /* kOpGroupKeyExtract: the key is the year of the DATE that the
+       * caller described, an UNSIGNED.  As for a SUBSTRING, the hash
+       * table, DBSPJ and DBLQH see the type of the key, and
+       * applyGBKeyExtract keeps the column's. */
+      GBColTypeInfo &info = m_gb_types[i];
+      if (unlikely(info.typeId != NDB_TYPE_DATE ||
+                   info.extractUnit != AGG_GB_EXTRACT_YEAR)) {
+        g_eventLogger->debug("publishGBTypes: EXTRACT unit %u of GROUP BY "
+            "column %u of type %u, which is not the YEAR of a DATE",
+            info.extractUnit, i, info.typeId);
+        return ZAGG_OTHER_ERROR;
+      }
+      info.srcTypeId = info.typeId;
+      info.typeId = NDB_TYPE_UNSIGNED;
+      info.cs = nullptr;
+      info.maxBytes = sizeof(Uint32);
+      info.cmpFn = NdbSqlUtil::getStringResultCmp(NDB_TYPE_UNSIGNED);
     }
     /* A GROUP BY column needs a compare function: the group hash table
      * compares a column with a collation with it (findInBucket, DBLQH's
@@ -2799,6 +2848,28 @@ Int32 AggInterpreterBase::applyGBKeySubstr(Uint32 gb_index, Uint32 col_pos) {
   memset(value + byte_size, 0, padded - byte_size);
   AttributeHeader::init(header, ah.getAttributeId(), byte_size);
   m_attr_read_pos = col_pos + 1 + (padded >> 2);
+  return 0;
+}
+
+Int32 AggInterpreterBase::applyGBKeyExtract(Uint32 gb_index, Uint32 col_pos) {
+  Uint32 *const header = m_attr_read_buf + col_pos;
+  const AttributeHeader ah(*header);
+  if (ah.isNULL()) {
+    return 0;
+  }
+  /* A DATE is three bytes in one word, and the key is that one word:
+   * nothing after the value moves.  A linked value came in a request,
+   * so its size is checked for every row. */
+  if (unlikely(ah.getByteSize() != 3 || m_attr_read_pos != col_pos + 2)) {
+    g_eventLogger->debug("applyGBKeyExtract: GROUP BY column %u holds a "
+        "value of %u bytes, which is not a DATE (pos=%u end=%u)",
+        gb_index, ah.getByteSize(), col_pos, m_attr_read_pos);
+    return ZAGG_OTHER_ERROR;
+  }
+  const Uint32 year =
+      aggDateYear(reinterpret_cast<const unsigned char*>(header + 1));
+  header[1] = year;
+  AttributeHeader::init(header, ah.getAttributeId(), sizeof(Uint32));
   return 0;
 }
 

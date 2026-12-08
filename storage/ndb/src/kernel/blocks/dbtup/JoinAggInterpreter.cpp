@@ -1652,6 +1652,12 @@ Int32 JoinAggInterpreter::ProcessRec(Dbtup* block_tup,
            * column's type fails the row. */
           Int32 err = applyGBKeySubstr(i, col_pos);
           if (unlikely(err != 0)) return err;
+        } else if (m_gb_types[i].extractUnit != AGG_GB_EXTRACT_NONE) {
+          thrjamDebug(jamBuf);
+          /* kOpGroupKeyExtract: the key is the year of the linked
+           * date.  A value that is not a DATE fails the row. */
+          Int32 err = applyGBKeyExtract(i, col_pos);
+          if (unlikely(err != 0)) return err;
         }
       } else {
         if (m_null_local_columns) {
@@ -1691,6 +1697,12 @@ Int32 JoinAggInterpreter::ProcessRec(Dbtup* block_tup,
             /* kOpGroupKeySubstr: the key is a SUBSTRING of the column.
              * The NULL of a NULL-extended row, above, stays a NULL. */
             Int32 err = applyGBKeySubstr(i, col_pos);
+            if (unlikely(err != 0)) return err;
+          } else if (m_gb_types[i].extractUnit != AGG_GB_EXTRACT_NONE) {
+            thrjamDebug(jamBuf);
+            /* kOpGroupKeyExtract: the key is the year of the date.
+             * The NULL of a NULL-extended row, above, stays a NULL. */
+            Int32 err = applyGBKeyExtract(i, col_pos);
             if (unlikely(err != 0)) return err;
           }
         }

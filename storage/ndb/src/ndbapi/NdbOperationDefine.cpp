@@ -1649,6 +1649,12 @@ int NdbOperation::handleOperationOptions(const OperationType type,
             op->theNdbCon->getNdb()->getMinDbNodeVersion())) {
       return 4576;
     }
+    /* NdbAggregator::GroupByExtract */
+    if (agg->uses_group_key_extract() &&
+        !ndbd_support_group_key_extract(
+            op->theNdbCon->getNdb()->getMinDbNodeVersion())) {
+      return 4580;
+    }
     if (agg->disk_columns()) {
       op->m_flags &= ~Uint8(OF_NO_DISK);
     }

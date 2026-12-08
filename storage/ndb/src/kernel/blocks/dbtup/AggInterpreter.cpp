@@ -206,6 +206,10 @@ Int32 AggInterpreter::ProcessRec(Dbtup* block_tup,
         /* kOpGroupKeySubstr: the key is a SUBSTRING of the column */
         Int32 err = applyGBKeySubstr(i, col_pos);
         if (unlikely(err != 0)) return err;
+      } else if (m_gb_types[i].extractUnit != AGG_GB_EXTRACT_NONE) {
+        /* kOpGroupKeyExtract: the key is the year of the date */
+        Int32 err = applyGBKeyExtract(i, col_pos);
+        if (unlikely(err != 0)) return err;
       }
     }
 

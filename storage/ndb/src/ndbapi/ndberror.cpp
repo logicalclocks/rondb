@@ -979,6 +979,7 @@ ErrorBundle ErrorCodes[] = {
   { 4577, DMEC, AE, "An anti-join (MatchNullOnly) as aggregation leaf must be an index scan and can only work with version >= 26.10.1" },
   { 4578, DMEC, AE, "A CTE scan filter that reads the result of another CTE (setCteScanLinkedCte) can only work with version >= 26.10.1" },
   { 4579, DMEC, AE, "The CTE that a CTE scan filter reads (setCteScanLinkedCte) must be another CTE of the query, without GROUP BY and defined with CTE_EXPORT_SCALAR" },
+  { 4580, DMEC, AE, "A part of a date (EXTRACT) as a GROUP BY key can only work with version >= 26.10.1" },
 
   { 4200, DMEC, AE, "Status Error when defining an operation" },
   { 4201, DMEC, AE, "Variable Arrays not yet supported" },

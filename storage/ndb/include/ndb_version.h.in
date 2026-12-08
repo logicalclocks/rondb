@@ -1444,6 +1444,21 @@ ndbd_support_substr_pushdown(Uint32 x) {
 }
 
 /*
+ * A part of a date as a GROUP BY key (RONDB-1124): the kOpGroupKeyExtract
+ * word of an aggregation program, which makes the year of a DATE column
+ * the GROUP BY key (EXTRACT(YEAR FROM d)).  An older data node fails the
+ * word with error 1868 on the first row, so the API refuses to send such
+ * a program (error 4580).
+ */
+#define NDBD_GROUP_KEY_EXTRACT_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_group_key_extract(Uint32 x) {
+  return x >= NDBD_GROUP_KEY_EXTRACT_MIN_VERSION;
+}
+
+/*
  * Existence join as the leaf of a pushed aggregation (RONDB-1167): an
  * index scan with MatchNullOnly as the aggregation leaf, which gives the
  * aggregation the parent rows that have no match and none of the rows it
