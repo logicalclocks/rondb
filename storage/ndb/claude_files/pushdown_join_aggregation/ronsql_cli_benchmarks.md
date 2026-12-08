@@ -525,7 +525,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q7 volume shipping | no | yes, one chain | pivot: a revenue column per year |
 | Q8 market share | no | one chain of nine tables; needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below): the test of its condition passes, the form itself is not recorded as run with the fix | four sums, the client divides |
 | Q9 product type profit | no (EXTRACT as a GROUP BY key) | yes, the official FROM clause, the lookups chained | pivot: a profit column per year |
-| Q10 returned items | yes (nation first) | | |
+| Q10 returned items | yes (nation first) | yes, the revenue per customer in a CTE over the orders of the quarter, the 20 largest chosen in the CTE body ("Q10" below) | same |
 | Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
 | Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, a CTE over orders grouped again, without customer | the group `c_count` 0 is missing, the client adds it |
@@ -544,7 +544,8 @@ Q15, Q22), four of them as the official text (Q1, Q3, Q5, Q22). The
 other 12 have a rewrite: 6 with the same columns and rows (Q2, Q4, Q16,
 Q18, Q20, Q21) and 6 with a result the client has to finish or read
 differently (Q7, Q8, Q9, Q14, Q17, Q19). Q13 keeps a rewrite beside the
-original form because the rewrite is faster ("Q13" below). Q15 lost its
+original form because the rewrite is faster ("Q13" below), and so does
+Q10 since 2026-12-08 ("Q10" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
 the two ("Q15" below). Until 2026-12-02 (RONDB-1167 in the registry) 7
 ran in their original form and no official text passed RonSQL's parser.
@@ -1364,6 +1365,79 @@ MySQL 66.5 ms on the same form, 2.7x faster. The join alone outside a CTE
 (it counts late lines, not orders) took 49.7 ms on RonSQL and 89.0 ms on
 MySQL, one request each through the CLI.
 
+### Q10: the revenue per customer in a CTE, the 20 largest chosen in the data nodes
+
+Q10 has a rewritten form since 2026-12-08 (RONDB-1124). The original
+form starts at nation: the seven GROUP BY columns of customer and nation
+have to be on the join chain, so it reads every customer (30,000 at
+scale factor 0.2) and every order (300,000), and the seven columns
+travel to every lineitem read. The rewritten form:
+
+```sql
+WITH rev AS (
+  SELECT o.o_custkey AS ck,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
+  FROM orders AS o
+  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
+  WHERE o.o_orderdate >= DATE '1993-10-01'
+    AND o.o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
+    AND l.l_returnflag = 'R'
+  GROUP BY o.o_custkey
+  ORDER BY revenue DESC
+  LIMIT 20)
+SELECT c.c_custkey, c.c_name, rev.revenue, c.c_acctbal, n.n_name,
+       c.c_address, c.c_phone, c.c_comment
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC;
+```
+
+- The CTE starts at the orders of the quarter (`idx_orders_orderdate`,
+  about 11.4k) and groups by `o_custkey`, which determines the seven
+  columns.
+- The revenue is an aggregate over an expression as a CTE output
+  (a10204b2d26). Until that existed no query with this revenue could use
+  a CTE.
+- `ORDER BY revenue DESC LIMIT 20` in the CTE body: the data nodes choose
+  the 20 largest groups (`cte_orderby_limit_plan.md`).
+- The main query scans the 20 rows and reads customer and nation by
+  primary key for each.
+
+It has the official columns, names and order. The rows are the official
+ones; which customers come at place 20 on a tie is open in the official
+query too.
+
+Scale factor 0.2, one thread, 100 requests, 2026-12-08, the same
+statement on both engines:
+
+| Statement | RonSQL | MySQL |
+|-----------|--------|-------|
+| The rewritten form | 10.59 ms, p95 12.36 ms | 26.36 ms, p95 27.81 ms |
+| The original form on 2026-11-30 (the table under "Partitioning of lineitem and partsupp") | 131.0 ms | |
+
+Both engines returned 20 rows. RonSQL takes 40 % of MySQL's time for the
+statement. Against the original form it is about 12 times faster if the
+131 ms of 2026-11-30 still hold: the original form was not run again on
+2026-12-08. The estimate before the run was about 20 ms.
+
+Phases, averages of the 100 requests: 10.30 ms to the first batch (the
+CTE is built in it), 0.01 ms for the rest of the drain, 10.40 ms for the
+execution in all. Per request DBSPJ sends 40 primary key reads (customer
+and nation for the 20 rows), and 60 rows leave the data nodes. MySQL
+pushes the join of orders and lineitem and gets 58,003 rows to aggregate
+in the server.
+
+The benchmark compared row counts; `.bench_tpch verify q10` compares the
+rows. No MTR test has a join inside a CTE body with ORDER BY and LIMIT,
+nor a CTE with LIMIT that is scanned with lookups below it.
+
+What the form shows beyond Q10: a table that only gives output columns
+to the groups is read after the aggregation. The aggregation runs in a
+CTE grouped by the key, and the table is read by that key from the scan
+of the CTE. Q15's original form does the same with supplier, where the
+rewrite it replaced read supplier once per lineitem row.
+
 ### Q11: the join once, the parts filtered in the data nodes
 
 Q11's rewritten form changed on 2026-12-07 (RONDB-1124). The one before
@@ -1834,6 +1908,9 @@ as a difference from MySQL, not as an error:
   (Q7, Q8, Q19), and with atoms on two tables (Q19);
 - a WHERE comparison of two tables more than one level apart (Q5, Q7);
 - a join inside a scalar subquery (Q11);
+- a join inside a CTE body with ORDER BY and LIMIT, and a CTE with LIMIT
+  that is scanned with lookups below it (Q10 rewritten, run on
+  2026-12-08 with MySQL's row count);
 - a CTE scan joined to a CTE lookup inside a CTE body (none found by a
   text scan of the `ronsql*` suites, 2026-11-28), MIN over a looked-up CTE
   output, and DOUBLE = DOUBLE between two outputs of a CTE (Q2);

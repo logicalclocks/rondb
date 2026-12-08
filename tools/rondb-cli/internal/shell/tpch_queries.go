@@ -51,8 +51,8 @@ package shell
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
 // its ON equality turned around, and Q9's rewrite has the official FROM
 // clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
-// scalar subquery that reads a CTE) gave Q11 its rewritten form and Q15
-// its original one; both were run before they were entered.
+// scalar subquery that reads a CTE) gave Q10 and Q11 their rewritten
+// forms and Q15 its original one; each was run before it was entered.
 // .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
@@ -603,7 +603,13 @@ ORDER BY n.n_name;`,
 		Dialect: []string{"comma-join"},
 		Note: "Only one order puts the four tables on one chain: nation first. In the official order nation is " +
 			"joined from customer and becomes a branch beside orders and lineitem, and the aggregation is refused. " +
-			"Seven GROUP BY columns of customer and nation travel to every lineitem read.",
+			"Seven GROUP BY columns of customer and nation travel to every lineitem read, and the original form " +
+			"reads every customer and every order. The rewritten form has the revenue per customer in a CTE that " +
+			"starts at the orders of the quarter (idx_orders_orderdate); the 20 largest are chosen in the CTE " +
+			"body, in the data nodes, and customer and nation are read by primary key for those 20 (RONDB-1124: " +
+			"the revenue is an aggregate over an expression as a CTE output). o_custkey stands for the seven " +
+			"GROUP BY columns, which it determines. No MTR test has a join inside a CTE body with ORDER BY and " +
+			"LIMIT, nor a CTE with LIMIT that is scanned with lookups below it.",
 		Official: `SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
        c_acctbal, n_name, c_address, c_phone, c_comment
 FROM customer, orders, lineitem, nation
@@ -630,6 +636,23 @@ GROUP BY c.c_custkey, c.c_name, c.c_acctbal, c.c_phone, n.n_name,
          c.c_address, c.c_comment
 ORDER BY revenue DESC
 LIMIT 20;`,
+		Rewritten: `WITH rev AS (
+  SELECT o.o_custkey AS ck,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
+  FROM orders AS o
+  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
+  WHERE o.o_orderdate >= DATE '1993-10-01'
+    AND o.o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
+    AND l.l_returnflag = 'R'
+  GROUP BY o.o_custkey
+  ORDER BY revenue DESC
+  LIMIT 20)
+SELECT c.c_custkey, c.c_name, rev.revenue, c.c_acctbal, n.n_name,
+       c.c_address, c.c_phone, c.c_comment
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC;`,
 	},
 	{
 		Num:     11,
