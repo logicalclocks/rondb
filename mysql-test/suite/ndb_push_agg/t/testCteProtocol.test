@@ -5,7 +5,11 @@
 # ID-6: identity validation on forged peer signals (REDISTRIBUTE_REQ /
 # CONF / REF, FINAL_REP), CTE scan continuation tokens and the coordinator
 # check of consumer requests; ID-5 uses a second API node id when one is
-# free.  Needs error inserts 5136 and 5146 and the leak-check DUMPs 2361 /
+# free.  NR-1 / NR-2: JOIN_AGG_NULL_ROW_REQ batches (null_row_batch_plan.md)
+# sent straight to DBLQH on a state the test set up: malformed batches are
+# refused with 1255 / 1261 before any row is aggregated; the one-row form,
+# length 9 with rowCount 0 and batches of up to 32 rows are accepted.
+# Needs error inserts 5136 and 5146 and the leak-check DUMPs 2361 /
 # 2362 / 2363, which crash a node on a leak; the program prints PASSED or
 # FAILED.
 --source include/have_ndb.inc

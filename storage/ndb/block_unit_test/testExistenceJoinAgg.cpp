@@ -78,6 +78,33 @@
  *      API with error 4581: it would count a customer once for each
  *      fragment with one of its orders
  *
+ * Tests 13-18 are reserved for dynamic first match
+ * (dynamic_first_match_plan.md, DFM-3).
+ *
+ * NULL rows in batches (null_row_batch_plan.md): DBSPJ sends the
+ * NULL-extended rows of a leaf batch to DBLQH in JOIN_AGG_NULL_ROW_REQs of
+ * up to 32 rows (JoinAggNullRowReq::MaxBatchRows) each.  Tests 1-5 send
+ * many such batches already (1200 of the 6000 customers have no order,
+ * spread over the fragments of ej_cust); tests 19-20 fix how many rows
+ * one leaf batch has.
+ *
+ * ej_nb_cust has 100 customers, 70 of them without an order in
+ * ej_nb_ord.  It is partitioned by `part`, which is 0 in every row, so all
+ * 100 are in one fragment and one root scan batch holds them: the batch of
+ * the root scan is the API's BatchSize rows (DEF_BATCH_SIZE 384 by
+ * default, 990 in suite ndb_push_agg), and its bytes are far below the
+ * batch byte limit.  DBSPJ then sends the 100 ranges as one leaf batch,
+ * and the 70 unmatched customers go to DBLQH as batches of 32, 32 and 6
+ * rows: two full batches and a part one.  The expected counts and sums
+ * are computed from the data the test inserts (MySQL must agree with
+ * them), not taken from MySQL.
+ *  19  NOT EXISTS, GROUP BY grp, 70 of 100 customers without an order
+ *  20  the same with dynamic first match on the leaf
+ *      (NdbQueryOptions::setDynamicFirstMatch): ej_nb_ord is partitioned
+ *      by id, not by the join key, so DBSPJ sends the keys to one
+ *      fragment first and the keys it did not match to the others; the
+ *      NULL rows are those of the keys no fragment matched
+ *
  * Usage: testExistenceJoinAgg -c <connect_string> -m <mysql_port> [-v]
  */
 
@@ -108,8 +135,18 @@ static const char *EJ_ORD_IDX = "ix_ej_ord_cust";
 static const char *EJ_ORD_P = "ej_ord_p";
 static const char *EJ_ORD_P_IDX = "ix_ej_ord_p_cust";
 
+static const char *EJ_NB_CUST = "ej_nb_cust";
+static const char *EJ_NB_ORD = "ej_nb_ord";
+static const char *EJ_NB_ORD_IDX = "ix_ej_nb_ord_cust";
+
 static const int NUM_CUST = 6000;
 static const int NUM_GROUPS = 7;
+/* Tests 19-20: the customers of one fragment, and their groups. */
+static const int NB_CUST = 100;
+static const int NB_GROUPS = 7;
+/* The most NULL rows in one JOIN_AGG_NULL_ROW_REQ:
+ * JoinAggNullRowReq::MaxBatchRows in kernel/signaldata/JoinAgg.hpp. */
+static const Int64 NULL_ROW_BATCH_ROWS = 32;
 static const int Err_ExistenceJoinNotSupported = 4577;
 static const int Err_SemiJoinNotSupported = 4581;
 
@@ -164,9 +201,27 @@ numOrders(int id)
   return id % 3;
 }
 
+/* Tests 19-20: the orders of customer `id` of ej_nb_cust.  The customers
+ * whose id ends in 7, 8 or 9 (30 of 100) have one to three orders, the
+ * other 70 none. */
+static int
+nbNumOrders(int id)
+{
+  if (id % 10 < 7) return 0;
+  return 1 + id % 3;
+}
+
+static Int64
+nbBal(int id)
+{
+  return Int64(id) * Int64(3);
+}
+
 static int
 createTables(MYSQL *conn)
 {
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_nb_ord");
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_nb_cust");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord_p");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_cust");
@@ -194,6 +249,25 @@ createTables(MYSQL *conn)
               "  PRIMARY KEY (cust, id),"
               "  INDEX ix_ej_ord_p_cust (cust)"
               ") ENGINE=NDB PARTITION BY KEY (cust)") != 0)
+    return -1;
+  /* Tests 19-20: every customer has part 0, so all are in one fragment. */
+  if (sqlExec(conn,
+              "CREATE TABLE ej_nb_cust ("
+              "  id INT NOT NULL,"
+              "  part INT NOT NULL,"
+              "  grp INT NOT NULL,"
+              "  bal BIGINT NOT NULL,"
+              "  PRIMARY KEY (id, part)"
+              ") ENGINE=NDB PARTITION BY KEY (part)") != 0)
+    return -1;
+  /* Partitioned by id, not by the join key cust. */
+  if (sqlExec(conn,
+              "CREATE TABLE ej_nb_ord ("
+              "  id INT NOT NULL PRIMARY KEY,"
+              "  cust INT NOT NULL,"
+              "  qty INT NOT NULL,"
+              "  INDEX ix_ej_nb_ord_cust (cust)"
+              ") ENGINE=NDB") != 0)
     return -1;
   return 0;
 }
@@ -238,12 +312,37 @@ insertData(MYSQL *conn)
       != 0)
     return -1;
   V("Inserted %d customers and %d orders\n", NUM_CUST, ord_id);
+
+  /* Tests 19-20, one statement per table. */
+  stmt = "INSERT INTO ej_nb_cust VALUES ";
+  for (int id = 1; id <= NB_CUST; id++) {
+    snprintf(row, sizeof(row), "%s(%d,0,%d,%lld)", id == 1 ? "" : ",", id,
+             id % NB_GROUPS, (long long)nbBal(id));
+    stmt += row;
+  }
+  if (sqlExec(conn, stmt.c_str()) != 0) return -1;
+  int nb_ord_id = 0;
+  stmt = "INSERT INTO ej_nb_ord VALUES ";
+  for (int id = 1; id <= NB_CUST; id++) {
+    const int n = nbNumOrders(id);
+    for (int j = 0; j < n; j++) {
+      nb_ord_id++;
+      snprintf(row, sizeof(row), "%s(%d,%d,%d)", nb_ord_id == 1 ? "" : ",",
+               nb_ord_id, id, (id + j) % 20);
+      stmt += row;
+    }
+  }
+  if (sqlExec(conn, stmt.c_str()) != 0) return -1;
+  V("Inserted %d customers and %d orders for tests 19-20\n", NB_CUST,
+    nb_ord_id);
   return 0;
 }
 
 static void
 dropTables(MYSQL *conn)
 {
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_nb_ord");
+  sqlExec(conn, "DROP TABLE IF EXISTS ej_nb_cust");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord_p");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_ord");
   sqlExec(conn, "DROP TABLE IF EXISTS ej_cust");
@@ -284,22 +383,22 @@ runMysql(MYSQL *conn, const char *query, bool grouped, ResultMap &out)
 /* ------------------------------------------------------------------ */
 
 /*
- * The scan of ej_cust with the existence anti-join on ej_ord as its
- * aggregation leaf, or with `semi` the semi-join on ej_ord_p.
- * use_filter: the child scan keeps the orders with qty > min_qty.  The
- * result goes to `out`, as runMysql() stores it.
+ * The scan of the customers `custName` with the existence anti-join on
+ * the orders `ordName` (through the index `ordIdxName` on cust) as its
+ * aggregation leaf, or with `semi` the semi-join.  dfm: dynamic first
+ * match on the leaf.  use_filter: the child scan keeps the orders with
+ * qty > min_qty.  The result goes to `out`, as runMysql() stores it.
  */
 static int
-runPushed(Ndb *ndb, bool semi, bool grouped, bool use_filter, Int32 min_qty,
-          ResultMap &out)
+runPushed(Ndb *ndb, const char *custName, const char *ordName,
+          const char *ordIdxName, bool semi, bool dfm, bool grouped,
+          bool use_filter, Int32 min_qty, ResultMap &out)
 {
-  const char *ordName = semi ? EJ_ORD_P : EJ_ORD;
-  const char *ordIdxName = semi ? EJ_ORD_P_IDX : EJ_ORD_IDX;
   NdbDictionary::Dictionary *dict = ndb->getDictionary();
-  dict->invalidateTable(EJ_CUST);
+  dict->invalidateTable(custName);
   dict->invalidateTable(ordName);
   dict->invalidateIndex(ordIdxName, ordName);
-  const NdbDictionary::Table *custTab = dict->getTable(EJ_CUST);
+  const NdbDictionary::Table *custTab = dict->getTable(custName);
   const NdbDictionary::Table *ordTab = dict->getTable(ordName);
   const NdbDictionary::Index *ordIdx = dict->getIndex(ordIdxName, ordName);
   if (custTab == nullptr || ordTab == nullptr || ordIdx == nullptr) {
@@ -354,6 +453,11 @@ runPushed(Ndb *ndb, bool semi, bool grouped, bool use_filter, Int32 min_qty,
     ordOpts.setMatchType(NdbQueryOptions::MatchFirst);
   } else {
     ordOpts.setMatchType(NdbQueryOptions::MatchNullOnly);
+  }
+  if (dfm && ordOpts.setDynamicFirstMatch(true) != 0) {
+    printf("FAILED (setDynamicFirstMatch)\n");
+    qb->destroy();
+    return -1;
   }
   ordOpts.setAggregation(agg);
   if (grouped) ordOpts.addLinkedProjection(qb->linkedValue(custOp, "grp"));
@@ -523,7 +627,9 @@ runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool semi,
     return -1;
   }
   ResultMap actual;
-  if (runPushed(ndb, semi, grouped, use_filter, min_qty, actual) != 0)
+  if (runPushed(ndb, EJ_CUST, semi ? EJ_ORD_P : EJ_ORD,
+                semi ? EJ_ORD_P_IDX : EJ_ORD_IDX, semi, false, grouped,
+                use_filter, min_qty, actual) != 0)
     return -1;
   if (!grouped) {
     normalizeNoRows(expected);
@@ -556,6 +662,70 @@ runTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn, bool semi,
   }
   printf("OK (%zu groups, %lld customers)\n", expected.size(),
          (long long)total);
+  return 0;
+}
+
+/*
+ * Tests 19-20: NOT EXISTS, GROUP BY grp, over ej_nb_cust, whose 100
+ * customers are in one fragment and 70 of which have no order: more
+ * NULL-extended rows in one leaf batch than one JOIN_AGG_NULL_ROW_REQ
+ * holds.  The expected groups come from nbNumOrders() and nbBal(); MySQL
+ * must give them too (a check of the data), and so must the pushed query,
+ * with dynamic first match on the leaf when `dfm`.
+ */
+static int
+runNullRowBatchTest(int test_no, const char *title, Ndb *ndb, MYSQL *conn,
+                    bool dfm)
+{
+  printf("Test %d: %s ... ", test_no, title);
+  fflush(stdout);
+
+  ResultMap expected;
+  Int64 unmatched = 0;
+  for (int id = 1; id <= NB_CUST; id++) {
+    if (nbNumOrders(id) != 0) continue;
+    GroupResult &g = expected[id % NB_GROUPS];
+    g.count = g.count + Int64(1);
+    g.sum = g.sum + nbBal(id);
+    unmatched = unmatched + Int64(1);
+  }
+  /* Two full batches and a part one: 32 + 32 + 6. */
+  const Int64 batchRows = NULL_ROW_BATCH_ROWS;
+  if (unmatched <= Int64(2) * batchRows || unmatched % batchRows == 0) {
+    printf("FAILED (the test data gives %lld customers without an order,"
+           " which does not end in a part batch after two full ones)\n",
+           (long long)unmatched);
+    return -1;
+  }
+
+  char query[256];
+  snprintf(query, sizeof(query),
+           "SELECT c.grp, COUNT(*), SUM(c.bal) FROM %s c WHERE NOT EXISTS"
+           " (SELECT * FROM %s o WHERE o.cust = c.id) GROUP BY c.grp",
+           EJ_NB_CUST, EJ_NB_ORD);
+  ResultMap fromMysql;
+  if (runMysql(conn, query, true, fromMysql) != 0) {
+    printf("FAILED (MySQL)\n");
+    return -1;
+  }
+  int errors = compareResults(expected, fromMysql);
+  if (errors != 0) {
+    printf("\nFAILED (MySQL differs from the test data in %d groups)\n",
+           errors);
+    return -1;
+  }
+
+  ResultMap actual;
+  if (runPushed(ndb, EJ_NB_CUST, EJ_NB_ORD, EJ_NB_ORD_IDX, false, dfm, true,
+                false, 0, actual) != 0)
+    return -1;
+  errors = compareResults(expected, actual);
+  if (errors != 0) {
+    printf("\nFAILED (%d differences)\n", errors);
+    return -1;
+  }
+  printf("OK (%zu groups, %lld customers without an order)\n",
+         expected.size(), (long long)unmatched);
   return 0;
 }
 
@@ -855,6 +1025,13 @@ int main(int argc, char **argv)
                       conn, true, true, true, -1, EXPECT_SOME) != 0)
             exitCode = 1;
           if (testUnprunedSemiJoinRefused(&ndb) != 0) exitCode = 1;
+          /* Tests 13-18: dynamic_first_match_plan.md (DFM-3). */
+          if (runNullRowBatchTest(19, "NOT EXISTS, 70 NULL rows in one leaf"
+                                  " batch", &ndb, conn, false) != 0)
+            exitCode = 1;
+          if (runNullRowBatchTest(20, "the same with dynamic first match",
+                                  &ndb, conn, true) != 0)
+            exitCode = 1;
         }
         dropTables(conn);
         mysql_close(conn);
