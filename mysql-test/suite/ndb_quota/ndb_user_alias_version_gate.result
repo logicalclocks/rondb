@@ -3,23 +3,23 @@ USER ALIAS SET successfully executed
 # Node 2 reports a version without user aliases.
 The user alias gate is refused
 USER ALIAS SET command failed: Error:
-*  5072: Error
+*  5073: Error
 *        User aliases need every data node on a release that supports them: Permanent error: Application error
 USER ALIAS DROP command failed: Error:
-*  5072: Error
+*  5073: Error
 *        User aliases need every data node on a release that supports them: Permanent error: Application error
 USER ALIAS GET command failed: Error:
-*  5072: Error
+*  5073: Error
 *        Data node 2 does not support user aliases
 USER ALIAS LIST command failed: Error:
-*  5072: Error
+*  5073: Error
 *        Data node 2 does not support user aliases
 USER CAPACITY command failed: Error:
-*  5072: Error
+*  5073: Error
 *        Data node 2 does not support user aliases
 # USER BACKUP fails too, since it would leave the aliases out.
 USER BACKUP command failed: Error:
-*  5072: Error
+*  5073: Error
 *        Data node 2 does not support user aliases
 # Plain USER commands still run.
 User rate limits for rl_gate

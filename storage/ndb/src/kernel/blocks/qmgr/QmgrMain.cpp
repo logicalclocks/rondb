@@ -6604,7 +6604,7 @@ void Qmgr::sendApiRegConf(Signal *signal, Uint32 node) {
    * user aliases, to management servers only, so tests can check that
    * they gate user aliases on every data node's own version.
    */
-  if (ERROR_INSERTED(965) &&
+  if (ERROR_INSERTED(987) &&
       getNodeInfo(apiNodePtr.i).getType() == NodeInfo::MGM) {
     jam();
     apiRegConf->version = NDB_MAKE_VERSION(26, 4, 2);
