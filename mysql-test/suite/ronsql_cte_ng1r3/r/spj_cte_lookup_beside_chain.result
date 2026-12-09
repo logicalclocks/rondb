@@ -69,6 +69,59 @@ WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderke
 cnt	keysum
 200	40100
 
+=== cb-5: CTE body with a filtered lookup beside its last table, aggregating main query ===
+== Explain Query ==
+== RonSQL plan ==
+    Body root: TABLE_SCAN
+      ├─ 0: [ROOT] TABLE_SCAN orders AS o
+      ├─ 1: [INNER] PK_LOOKUP customer AS c2  <- o
+      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- o
+           ** Aggregation leaf **
+├─ 0: [ROOT] TABLE_SCAN customer AS c
+╰─ 1: [INNER] CTE_LOOKUP CTE:x AS x  <- c
+     ** Aggregation leaf **
+== RonSQL ==
+cnt	ordsum
+60	300
+== MySQL ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey) SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum FROM customer AS c JOIN x ON x.ck = c.c_custkey;
+cnt	ordsum
+60	300
+
+=== cb-6: the same body, the main query does not aggregate ===
+== Explain Query ==
+== RonSQL plan ==
+    Body root: TABLE_SCAN
+      ├─ 0: [ROOT] TABLE_SCAN orders AS o
+      ├─ 1: [INNER] PK_LOOKUP customer AS c2  <- o
+      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- o
+           ** Aggregation leaf **
+├─ 0: [ROOT] TABLE_SCAN customer AS c
+╰─ 1: [INNER] CTE_LOOKUP CTE:x AS x  <- c
+== RonSQL ==
+c_custkey	cnt
+1	5
+2	5
+3	5
+4	5
+25	5
+26	5
+27	5
+28	5
+29	5
+== MySQL ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey) SELECT c.c_custkey, x.cnt FROM customer AS c JOIN x ON x.ck = c.c_custkey WHERE c.c_custkey <= 30 ORDER BY c.c_custkey;
+c_custkey	cnt
+1	5
+2	5
+3	5
+4	5
+25	5
+26	5
+27	5
+28	5
+29	5
+
 ##### Part B: strict comparison #####
 
 === cb-1: CTE lookup and an index scan below the root ===
@@ -150,3 +203,51 @@ SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
 FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey|
 cnt	keysum
 200	40100
+
+=== cb-5: CTE body with a filtered lookup beside its last table, aggregating main query ===
+== Query ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum
+FROM customer AS c JOIN x ON x.ck = c.c_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum
+FROM customer AS c JOIN x ON x.ck = c.c_custkey|
+cnt	ordsum
+60	300
+
+=== cb-6: the same body, the main query does not aggregate ===
+== Query ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT c.c_custkey, x.cnt
+FROM customer AS c JOIN x ON x.ck = c.c_custkey WHERE c.c_custkey <= 30 ORDER BY c.c_custkey;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT c.c_custkey, x.cnt
+FROM customer AS c JOIN x ON x.ck = c.c_custkey WHERE c.c_custkey <= 30 ORDER BY c.c_custkey|
+c_custkey	cnt
+1	5
+2	5
+25	5
+26	5
+27	5
+28	5
+29	5
+3	5
+4	5

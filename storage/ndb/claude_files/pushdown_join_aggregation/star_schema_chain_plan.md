@@ -509,14 +509,21 @@ rejection pin.
   linked projections.
 - **Phase 4, CTE bodies.** Run `chainForAggregation` (and G1) on
   aggregating CTE-body scopes (`build_cte_scopes`, RonSQLPreparer.cpp:8220).
-  Found 2026-12-09: a body that is not a chain does not run at all. With
+  Found 2026-12-09: a body that is not a chain did not run at all. With
   a lookup beside the path to the body's last table (`orders, customer
   c2, customer c3`, a filter on c2, GROUP BY the order's customer) the
-  statement fails with error 1869, with and without an aggregating main
-  query. By reading, DBSPJ keeps only the tables between the body's root
-  and its last table out of the body's aggregation program
-  (`T_CTE_INDIRECT_FEED`, E-8b), not a table beside them. Open; chaining
-  the body would avoid the shape.
+  statement failed with error 1869, with and without an aggregating main
+  query. Every real table of a CTE body is `T_CTE_SCAN`, and DBSPJ marked
+  only the tables between the body's root and its last table to return
+  their rows to DBSPJ (`T_CTE_INDIRECT_FEED`, E-8b); a lookup beside that
+  path kept `T_CTE_SCAN` alone, and `lookup_send` sent its rows through
+  the body's aggregation program too. Fixed the same day in the build
+  loop of DBSPJ: when the last node of a CTE subtree is built and the
+  body has an aggregate leaf, every other real-table node of the body
+  gets `T_CTE_INDIRECT_FEED`. `spj_cte_lookup_beside_chain` cb-5 and
+  cb-6 are its test and pass with it. It relies on
+  the sequential plan for CTE bodies (§5a), in which the filtered lookup
+  stops the row.
 - **Phase 5, optional reordering.** Let the planner move fan-out scans
   last and filtered lookups first. That departs from query-defined join
   order, so it is your decision, and EXPLAIN must show it.

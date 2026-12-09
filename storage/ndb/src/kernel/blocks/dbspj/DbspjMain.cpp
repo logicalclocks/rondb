@@ -2712,6 +2712,47 @@ Dbspj::build(Build_context& ctx,
           }
         }
       }
+
+      /**
+       * The last node of the subtree.  In a body with an aggregate leaf
+       * only that leaf feeds the CTE's aggregation; every other
+       * real-table node returns its rows to DBSPJ.  The walk above marks
+       * the nodes between the root and the leaf.  A node beside that
+       * path, a lookup that is not above the last table, kept T_CTE_SCAN
+       * alone, so lookup_send() set JoinAggFlag on it and its rows went
+       * through the leaf's aggregation program as well:
+       * "orders JOIN customer c2 JOIN customer c3", both keyed from
+       * orders, in a CTE body failed with error 1869 (RONDB-1124).
+       */
+      if (ctx.m_cteSubtreeRemaining == 0) {
+        jam();
+        bool bodyHasAggLeaf = false;
+        for (Uint32 i = 0; i <= ctx.m_cnt; i++) {
+          const Ptr<TreeNode> memberPtr = ctx.m_node_list[i];
+          if (memberPtr.p->m_cteId == ctx.m_cteSubtreeCteId &&
+              (memberPtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) != 0) {
+            jam();
+            bodyHasAggLeaf = true;
+            break;
+          }
+        }
+        for (Uint32 i = 0; bodyHasAggLeaf && i <= ctx.m_cnt; i++) {
+          Ptr<TreeNode> memberPtr = ctx.m_node_list[i];
+          const bool realTable = (memberPtr.p->m_info == &g_LookupOpInfo ||
+                                  memberPtr.p->m_info == &g_ScanFragOpInfo);
+          if (memberPtr.p->m_cteId == ctx.m_cteSubtreeCteId && realTable &&
+              (memberPtr.p->m_bits & TreeNode::T_CTE_SCAN) != 0 &&
+              (memberPtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0 &&
+              (memberPtr.p->m_bits & TreeNode::T_CTE_INDIRECT_FEED) == 0) {
+            jam();
+            memberPtr.p->m_bits |= TreeNode::T_CTE_INDIRECT_FEED;
+            DEB_CTE(("(%u) build: mark T_CTE_INDIRECT_FEED on node %u "
+                     "beside the path to the agg leaf (cteId=%u)",
+                     instance(), memberPtr.p->m_node_no,
+                     ctx.m_cteSubtreeCteId));
+          }
+        }
+      }
     }
 
     /**
