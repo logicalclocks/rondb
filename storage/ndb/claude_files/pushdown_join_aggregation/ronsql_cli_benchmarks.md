@@ -537,7 +537,7 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q19 discounted revenue | no | yes, three `SUM(CASE)` added in the SELECT list ("Q8 and Q19" below) | same (in doubles) |
 | Q20 part promotion | no | yes, CTE scan and HAVING | same |
 | Q21 waiting suppliers | no | yes, two CTEs with a group per waiting line ("Q21" below) | same |
-| Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join) | | |
+| Q22 sales opportunity | yes, the official text (merged derived table, NOT EXISTS as an anti-join with dynamic first match, "Q22" below) | | |
 
 13 of 22 run in their original form (Q1, Q3, Q4, Q5, Q6, Q8, Q9, Q10,
 Q11, Q12, Q13, Q15, Q22), seven of them as the official text (Q1, Q3,
@@ -1924,6 +1924,30 @@ two dates as its condition, so that one CTE holds all four values; or an
 index scan below a scanned CTE, so that the second CTE reads the lines
 of the first one's orders instead of the chain. RonSQL has neither; the
 second is the unfinished data node path of `cte_filter_phase_n1.md`.
+
+### Q22: the NOT EXISTS with dynamic first match
+
+Q22's NOT EXISTS runs as an anti-join on orders through
+`idx_orders_custkey` (RONDB-1167). orders is partitioned by `o_orderkey`,
+so every customer key goes to all 4 fragments; under load the anti-join
+was half of Q22's cluster time. Since 2026-12-09 (`dynamic_first_match_plan.md`,
+the "Dynamic First Match" thesis, KTH 2020) DBSPJ sends each batch of
+keys to one fragment first and to the others only the keys it did not
+match. It is on by default (RDRS `RonSQL.DynamicFirstMatch`);
+`DYN_FIRST_MATCH = 0` before the statement turns it off for one query.
+
+Measured 2026-12-09 (release build, scale factor 0.2, `.bench_ronsql
+@file`):
+
+| Q22 | 1 thread | 8 threads |
+|---|---|---|
+| DFM off | 12.13 ms (82/s) | 144.1/s |
+| DFM on | 10.36 ms (96/s) | 178.8/s |
+
+The anti-join's cluster time under load fell from 3.46 to 2.11 ms per
+query (the statement without its NOT EXISTS takes 3.48 ms). What it
+still costs: one NULL row signal per customer without orders, and one
+round more per batch.
 
 ### Q7 and Q9: the year as a GROUP BY key
 

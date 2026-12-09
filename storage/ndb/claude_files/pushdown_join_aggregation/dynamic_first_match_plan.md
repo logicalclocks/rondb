@@ -1,8 +1,9 @@
 # Dynamic first match for the existence join
 
 Status: plan approved 2026-12-09 (e8ed8198bdd). DFM-1 implemented the
-same day (dd24dd80fc9), built and tested: all tests passed (section 10). Q22
-not measured yet. The switch is per query: the
+same day (dd24dd80fc9), built and tested: all tests passed (section 10).
+Q22 measured (section 11): 8 threads 144 → 179/s (+24%), 1 thread
+12.13 → 10.36 ms. The switch is per query: the
 RonSQL hint `DYN_FIRST_MATCH = 0|1`, the RDRS default
 `RonSQL.DynamicFirstMatch`, and the NDB API option
 `NdbQueryOptions::setDynamicFirstMatch` (D5). Branch
@@ -586,3 +587,48 @@ DFM-3 (the tests of section 5) come after it.
   should change.
 - The RDRS configuration page in rondb-docs needs `RonSQL.DynamicFirstMatch`,
   and the RonSQL page the `DYN_FIRST_MATCH` hint.
+
+## 11. Measured (2026-12-09)
+
+Release build, scale factor 0.2, 2 data nodes, 4 fragments per table,
+`.bench_ronsql @file T N` on the official Q22 text. DFM on is the RDRS
+default (`q22_official.sql`); off is the same statement with
+`DYN_FIRST_MATCH = 0` (`q22_dfm_off.sql`).
+
+| Q22 | 1 thread (100) | 8 threads (200 each) |
+|---|---|---|
+| DFM off | 12.13 ms avg, p95 15.51 ms (82/s) | 144.1/s, avg 55.2 ms, p95 68.8 ms |
+| DFM on | 10.36 ms avg, p95 13.90 ms (96/s) | 178.8/s, avg 44.5 ms, p95 56.8 ms |
+| Change | −1.77 ms (−15%) | +24% throughput, −19% latency |
+
+- **The off figures:** they agree with Q22 before DFM: 12.2 ms and
+  142/s, measured 2026-12-08.
+- **Where the time went** (RonSQL phases at 8 threads, off → on):
+  - the main query (`firstbatch`): 38.9 → 29.6 ms (−24%);
+  - the AVG statement that runs first (`subquery`): 16.0 → 14.7 ms. It has
+    no NOT EXISTS; it waits less for a cluster that is less busy.
+- **One thread, DFM on:** the AVG statement takes 3.8 ms and the main
+  query 6.4 ms.
+- **Cluster time per query under load** (1 / throughput at 8 threads):
+  - off 6.94 ms, on 5.59 ms;
+  - Q22 without the NOT EXISTS (`q22_floor`, 2026-12-08): 3.48 ms.
+
+  The anti-join thus cost 3.46 ms of cluster time per query off and
+  2.11 ms on, 39% less.
+- **Against the estimate** (section 1): 8 threads 179/s against about
+  190/s (+24% against +30%); 1 thread 10.36 ms, at the good end of the
+  10-12.5 ms range. Part of the anti-join's cost does not shrink with the
+  probes:
+  - one JOIN_AGG_NULL_ROW_REQ for each customer without orders (about
+    1.27k a query, unchanged by DFM);
+  - the extra round per batch;
+  - the copy of the key section in `removeMatchedKeys`.
+- **The rotor (D4) is not needed for latency here:** one thread is at the
+  good end without it, so the four first rounds of a query did not queue
+  on one fragment thread. Its value under load is for DFM-2 to measure.
+- **Next lever for Q22:**
+  - send the NULL rows of a batch in one signal, as the CTE lookup batches
+    do for a LEFT miss;
+  - single-threaded, the AVG statement (3.8 of 10.4 ms), which is a full
+    scan of customer before the main query starts.
+
