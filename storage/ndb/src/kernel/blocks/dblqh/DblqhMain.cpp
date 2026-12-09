@@ -30057,9 +30057,21 @@ void Dblqh::scanTupkeyRefLab(Signal* signal,
              scanPtr->m_agg_n_res_recs != 0) ||
             (scanPtr->m_vs_interpreter != nullptr && /* vector search */
              scanPtr->m_vs_interpreter->HasAnyVecResult()));
-  if (unlikely(rows && time_passed > 1) &&
+  /**
+   * Error insert 5168 (RONDB-1124): a first-match scan from DBSPJ sends
+   * the rows found so far at every row it rejects while the batch has
+   * rows, as it does when such a row comes more than 100 ms into the
+   * batch (time_passed > 10 below).  Makes that partial batch happen at
+   * will instead of on a loaded node only.
+   */
+  const bool forcePartialBatch =
+      ERROR_INSERTED(5168) && rows > 0 &&
+      scanPtr->m_first_match_flag != 0 &&
+      refToMain(scanPtr->scanApiBlockref) == DBSPJ;
+  if ((unlikely(rows && time_passed > 1) || forcePartialBatch) &&
       (scanPtr->m_continous_scan_state == ScanRecord::CONTINOUS_SCAN_IDLE) &&
-      (refToMain(scanPtr->scanApiBlockref) != DBSPJ || time_passed > 10 ) &&
+      (refToMain(scanPtr->scanApiBlockref) != DBSPJ || time_passed > 10 ||
+       forcePartialBatch) &&
       !can_skip_for_pushdown) {
     /* PA related
      * explains up if

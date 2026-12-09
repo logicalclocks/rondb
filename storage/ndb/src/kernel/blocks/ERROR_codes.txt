@@ -271,7 +271,11 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       (joinAggNullRowReqImpl, null_row_batch_plan.md), after the first
       row of the batch has been aggregated; the query fails with 1253
       (cleared when it fires)
-Next DBLQH 5168
+5168: A first-match range scan from DBSPJ (a pushed semi-join or
+      antijoin leaf) sends the rows found so far at every row its
+      filter rejects while the batch has rows (scanTupkeyRefLab), as
+      after 100 ms without a row.  While set; cleared by the test.
+Next DBLQH 5169
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135

@@ -1,0 +1,104 @@
+#
+# ndb_spj_first_match_partial_batch: a first-match range scan of a pushed
+# join that sends a partial batch must still read the ranges after it
+# (RONDB-1124).
+#
+# DBSPJ sets the first-match flag on the index scan of a pushed semi-join
+# or antijoin leaf (MatchFirst, MatchNullOnly).  DBLQH then ends each
+# range at its first row by taking that row for the last one (m_last_row,
+# scanTupkeyConfLab), closes the range and starts the next range of the
+# batch (accScanCloseConfLab).  Suspected bug: m_last_row is kept into the
+# next range.  If the batch is sent before that range has a row of its
+# own -- the scan's filter rejects a row while the batch has rows, more
+# than 100 ms into the batch (scanTupkeyRefLab) -- the SCAN_NEXTREQ that
+# follows ends the whole scan (continueScanNextReqLab), and the open range
+# and the ranges after it are never read.  Their parent rows look as if
+# they had no match: an antijoin returns them, a semi-join drops them.
+# Seen once as wrong MySQL reference values in testExistenceJoinAgg
+# Test 3 (NOT EXISTS with a filter on the child) on a loaded debug build.
+#
+# Error insert 5168 sends that partial batch at every rejected row, so
+# the case needs no load.  The rows of a range come in a known order, as
+# the child's index ends in k:
+#   id % 4 = 0  no order
+#   id % 4 = 1  k=1 qty=19              the first row matches
+#   id % 4 = 2  k=1 qty=5, k=2 qty=19   the first row is rejected, then one
+#                                       matches
+#   id % 4 = 3  k=1 qty=5               rejected, no match
+# The filter is qty > 17.  A customer with id % 4 = 2 or 3 whose range
+# follows a range that matched, in the same fragment batch, is the case.
+#
+# Each statement runs without and with ndb_join_pushdown, and the two
+# results are compared inside the test (ndb_spj_shapes_check.inc):
+#   o   partitioned by cust: the child scan is pruned, all rows of a
+#       customer are in one fragment, so a lost range loses the customer;
+#   o2  partitioned by its own id, as ej_ord in testExistenceJoinAgg:
+#       every key goes to every fragment.
+# Without error insert, then with 5168.  Every check must give the same
+# rows with and without the pushdown.
+#
+
+--source include/have_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+--source suite/ndb_opt/ndb_spj_shapes_init.inc
+
+# The ndb_mgm output goes to a file of this test, removed at the end.
+--let $spj_mgm_log = $MYSQLTEST_VARDIR/tmp/ndb_spj_first_match_partial_batch_mgm.log
+
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=NDB;
+CREATE TABLE o (cust INT NOT NULL, k INT NOT NULL, qty INT NOT NULL,
+PRIMARY KEY (cust, k)) ENGINE=NDB PARTITION BY KEY (cust);
+CREATE TABLE o2 (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL,
+k INT NOT NULL, qty INT NOT NULL, KEY ix_ck (cust, k)) ENGINE=NDB;
+INSERT INTO c
+WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000)
+SELECT n, n % 7 FROM s;
+INSERT INTO o SELECT id, 1, IF(id % 4 = 1, 19, 5) FROM c WHERE id % 4 <> 0;
+INSERT INTO o SELECT id, 2, 19 FROM c WHERE id % 4 = 2;
+INSERT INTO o2 SELECT cust * 10 + k, cust, k, qty FROM o;
+--disable_result_log
+ANALYZE TABLE c, o, o2;
+--enable_result_log
+
+let $fm_not_exists= SELECT c.id FROM c
+  WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.cust = c.id AND o.qty > 17);
+let $fm_in= SELECT c.id FROM c
+  WHERE c.id IN (SELECT /*+ SEMIJOIN(FIRSTMATCH) */ o.cust FROM o WHERE o.qty > 17);
+let $fm2_not_exists= SELECT c.id FROM c
+  WHERE NOT EXISTS (SELECT 1 FROM o2 WHERE o2.cust = c.id AND o2.qty > 17);
+let $fm2_in= SELECT c.id FROM c
+  WHERE c.id IN (SELECT /*+ SEMIJOIN(FIRSTMATCH) */ o2.cust FROM o2 WHERE o2.qty > 17);
+
+--echo # Without error insert
+let $spj_label= fm-1-not-exists-pruned;
+let $spj_query= $fm_not_exists;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-2-in-firstmatch-pruned;
+let $spj_query= $fm_in;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-3-not-exists;
+let $spj_query= $fm2_not_exists;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-4-in-firstmatch;
+let $spj_query= $fm2_in;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+
+--echo # Error insert 5168: a partial batch at every rejected row
+--exec $NDB_MGM -e "all error 5168" >> $spj_mgm_log
+let $spj_label= fm-5-not-exists-pruned;
+let $spj_query= $fm_not_exists;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-6-in-firstmatch-pruned;
+let $spj_query= $fm_in;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-7-not-exists;
+let $spj_query= $fm2_not_exists;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+let $spj_label= fm-8-in-firstmatch;
+let $spj_query= $fm2_in;
+--source suite/ndb_opt/ndb_spj_shapes_check.inc
+--exec $NDB_MGM -e "all error 0" >> $spj_mgm_log
+
+DROP TABLE c, o, o2;
+--remove_file $spj_mgm_log
+--source suite/ndb_opt/ndb_spj_shapes_end.inc
