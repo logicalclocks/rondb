@@ -4369,7 +4369,7 @@ int ndb_mgm_get_user(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(-1);
   }
@@ -4483,7 +4483,7 @@ int ndb_mgm_list_users(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(0);
   }
@@ -4597,7 +4597,7 @@ int ndb_mgm_backup_users(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(0);
   }
@@ -5146,7 +5146,7 @@ int ndb_mgm_get_quotas(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(-1);
   }
@@ -5260,7 +5260,7 @@ int ndb_mgm_list_quotas(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(0);
   }
@@ -5374,7 +5374,7 @@ int ndb_mgm_backup_quotas(NdbMgmHandle handle,
       } while (start < len);
     } while (false);
     delete reply;
-    free(buf64);
+    delete[] buf64;
     ndb_mgm_disconnect_quiet(handle);
     DBUG_RETURN(0);
   }

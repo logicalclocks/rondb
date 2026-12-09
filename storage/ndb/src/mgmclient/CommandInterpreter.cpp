@@ -4876,7 +4876,7 @@ int CommandInterpreter::executeUserGet(char* parameters) {
   result = ndb_mgm_get_user(m_mgmsrv, user_name, &result_buf);
   if (result == 0) {
     fprintf(stdout, "%s", result_buf);
-    free(result_buf);
+    delete[] result_buf;
   } else {
     ndbout << "USER GET" << " command failed: Error:" << endl;
     printError();
@@ -5002,7 +5002,7 @@ int CommandInterpreter::executeUserBackup(char* parameters) {
     result = ndb_mgm_backup_users(m_mgmsrv, &nextUserId, &result_buf);
     if (result == 0) {
       if (nextUserId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         break;
       }
       int res = fprintf(fd, "%s", result_buf);
@@ -5012,7 +5012,7 @@ int CommandInterpreter::executeUserBackup(char* parameters) {
         ndbout << endl;
         return -1;
       }
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "USER BACKUP" << " command failed: Error:" << endl;
       printError();
@@ -5065,12 +5065,12 @@ int CommandInterpreter::executeUserList(char* parameters) {
     result = ndb_mgm_list_users(m_mgmsrv, &nextUserId, &result_buf);
     if (result == 0) {
       if (nextUserId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "User List command completed\n");
         break;
       }
       fprintf(stdout, "%s", result_buf);
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "USER LIST" << " command failed: Error:" << endl;
       printError();
@@ -5418,7 +5418,7 @@ int CommandInterpreter::executeDatabaseQuotaGet(char* parameters) {
   result = ndb_mgm_get_quotas(m_mgmsrv, database_name, &result_buf);
   if (result == 0) {
     fprintf(stdout, "%s", result_buf);
-    free(result_buf);
+    delete[] result_buf;
   } else {
     ndbout << "DATABASE QUOTA GET"
            << " command failed: Error:" << endl;
@@ -5528,7 +5528,7 @@ int CommandInterpreter::executeDatabaseQuotaBackup(char* parameters) {
     result = ndb_mgm_backup_quotas(m_mgmsrv, &nextDatabaseId, &result_buf);
     if (result == 0) {
       if (nextDatabaseId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "Database Quota Backup command completed\n");
         break;
       }
@@ -5539,7 +5539,7 @@ int CommandInterpreter::executeDatabaseQuotaBackup(char* parameters) {
         ndbout << endl;
         return -1;
       }
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "DATABASE QUOTA BACKUP"
              << " command failed: Error:" << endl;
@@ -5572,12 +5572,12 @@ int CommandInterpreter::executeDatabaseQuotaList(char* parameters) {
     result = ndb_mgm_list_quotas(m_mgmsrv, &nextDatabaseId, &result_buf);
     if (result == 0) {
       if (nextDatabaseId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "Database Quota List command completed\n");
         break;
       }
       fprintf(stdout, "%s", result_buf);
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "DATABASE QUOTA LIST"
              << " command failed: Error:" << endl;
