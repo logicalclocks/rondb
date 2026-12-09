@@ -7,6 +7,30 @@ for now. Decided 2026-11-27:
 DBSPJ keeps executing stars as it does today; no parallel dimension group
 (§4.1).
 
+Phase 2(a), an index scan below lookups, was reopened on 2026-12-09 by
+the maintainer's decision, for every aggregating query, and is done
+(§5a); its tests are in §8 and passed in the maintainer's runs of that
+day. At the first run the block test passed, and in RonSQL the INNER
+cases and the LEFT scan as last table gave MySQL's rows. Two shapes did
+not (§5a):
+
+- a LEFT scan in the middle. Two faults in DBSPJ, neither of them Phase
+  2(a)'s, both fixed the same day (§5a). The first, a NULL where a
+  matched lookup's value belongs, applies to a LEFT lookup in the middle
+  too (confirmed on TPC-H data); fixed in `Dbspj::appendFromParent` and
+  `handleAggAncestorComplete`, and the block test passes for a LEFT
+  lookup in the middle. The second: a LEFT scan in the middle that takes
+  more than one batch got NULL-extended rows too many; fixed in
+  `Dbspj::cleanupBatch`, and the block test passes for it. A LEFT scan
+  in the middle moves.
+- any scan in a statement that joins a CTE. The fault is DBSPJ's and has
+  nothing to do with chaining: an aggregating main query with a CTE got
+  the parallel execution plan, in which an INNER CTE lookup beside the
+  path to the aggregation removes no row (§5a). Fixed in
+  `Dbspj::buildExecPlan`; `spj_cte_lookup_beside_chain.test` gave the
+  wrong figures before and passes with it. Scans still do not move in
+  such a statement, as a precaution.
+
 This replaces the F-fanout item in `cte_fix_plan.md` ("Deferred feature
 work") and the "Next phase: F-fanout and TPC-H Q9" item in
 `ronsql_exec_fixes_handoff.md` §4.4. It is a different design from
@@ -273,6 +297,162 @@ Audit of code that reads `tree_parent_op_idx` or ancestry for real tables:
 | `emit_child_ops` | Already pins the tree parent with `setParent` |
 | pass-through drain, `QueryPlanner` key checks | Not on this path, or key-source based |
 
+## 5a. Phase 2(a): an index scan joins the chain (written 2026-12-09)
+
+**Why.** With Phase 1a alone a scan had to be written before the lookups
+the aggregation reads, so each of them ran once for every row of the
+scan. Q9 had to be `part, lineitem, ...`: four lookups for each of about
+65,000 lineitem rows (SF 0.2). Written `part, partsupp, supplier, nation,
+lineitem, orders`, supplier and nation are read once for each partsupp
+row, about 8,600 times. Before Phase 2(a) that order was refused:
+lineitem is keyed from partsupp, so it stayed beside supplier and nation,
+and the aggregation on orders could not read nation.
+
+**The rule.** One more kind of op may move in the §5 algorithm, in a plan
+without a CTE op: an INDEX_SCAN that is INNER or LEFT. The line
+
+```
+  if i is not a PK_LOOKUP / UNIQUE_LOOKUP: continue           (stays put)
+```
+
+becomes "if i is not a PK or unique-key lookup and not an INNER or LEFT
+INDEX_SCAN". The rest is unchanged: every key source on the chain, and
+only INNER PK and unique-key lookups between the chain's end and the key
+source. The moved scan becomes the chain's end.
+
+- The lookups in between return at most one row per parent row, so the
+  scan runs as often as before, with the same key; an INNER lookup without
+  a match removes the row in both trees (§4).
+- A scan is not a lookup, so nothing written after a scan moves across
+  it. A lookup keyed from above the scan stays beside it (Phase 2(b),
+  sa-P2), and so does a second scan (Phase 2(c)).
+- A LEFT scan may move, like a LEFT lookup in Phase 1a. It gets no new
+  descendants: only ops keyed from it follow it.
+- **The match bits of a LEFT scan in the middle did not survive its
+  batches (found and fixed 2026-12-09).** For an outer-joined
+  scan that is not the leaf, DBSPJ finds the parent rows without a row by
+  a match bit on the row of the scan above (`execTRANSID_AI` sets it,
+  `handleAggAncestorComplete` reads it when the scan has completed all
+  fragments). `cleanupBatch` clears the bits of the active nodes on every
+  buffered row before a NEXTREQ, and the scan is active while it has more
+  batches. A parent row whose rows came in an earlier batch is then
+  without the bit and gets a NULL-extended row as well. In
+  `testJoinAggScanBelowLookup` C3 (6000 root rows, 13,500 fact rows)
+  COUNT(*) was too high in every group, by a number that changed between
+  runs, while COUNT and SUM of the last table's column were right. The
+  existing tests of the shape (`testMultiOuterJoinAggNdbApi` Tests 4, 6,
+  7, 13) have a few rows, one batch. The shape runs without Phase 2(a)
+  too: scan, LEFT scan, LEFT lookup, each keyed from the one before.
+  The fix: `cleanupBatch` keeps the bit of an outer-joined scan that is
+  an ancestor of the aggregation (not the root). The rows that carry the
+  bits are released when their own node gets more rows. The other
+  readers of the bit (`resumeBufferedNode`, the walk in `execTRANSID_AI`)
+  ask about a row of the scan that exists in the current batch, for which
+  the bit is set either way. Not looked at: a scan that is repeated for
+  the same parent rows (`T_SCAN_REPEATABLE`, sibling scans), where a
+  parent row that got its NULL-extended row now gets none on the repeat.
+  No version gate.
+- **The NULL-extended row below a matched lookup (found and fixed
+  2026-12-09).** When an outer-joined op that is not the leaf has no
+  match, DBSPJ builds the leaf's NULL-extended row from the row of the
+  nearest scan above that op (`handleAggAncestorComplete`,
+  `propagateNullToAggLeaf`). `appendFromParent` took every level between
+  that scan and the leaf's parent as NULL (`levels < parentLevelAdjust`),
+  without looking at which nodes are in `nullNodes`. A matched lookup
+  between the scan and the unmatched op is on those levels, so the leaf
+  read NULL for its columns:
+  - `customer, nation, LEFT orders, LEFT customer` with GROUP BY `n_name`
+    (a LEFT scan moved by Phase 2(a)) gave one group with a NULL name for
+    the customers without a matching order;
+  - `supplier, nation, LEFT customer, LEFT nation` on TPC-H data (a LEFT
+    lookup, no Phase 2(a) involved) gave 1358 suppliers in a NULL-name
+    group and only the matched suppliers in each nation.
+
+  The fix, in the data nodes only and with nothing new on the wire:
+  - `appendFromParent` gets the parent of the node that owns the pattern
+    (from `sendJoinAggNullRow`, through `expand`). For a level below the
+    row's node it finds the node the value comes from. In `nullNodes`: NULL
+    as before. Otherwise it is a lookup that found its row; a lookup row
+    has the row number of its parent row, so the row is in that node's map
+    at the row number of the scan's row.
+  - `handleAggAncestorComplete` sends no NULL row for a scan row that an
+    INNER lookup between the scan and the unmatched op removed (no match
+    bit of that lookup). By reading, it sent one before; no test had the
+    shape. CTE lookups are left out of this check.
+  - No version gate (maintainer's decision): an older data node keeps the
+    wrong NULLs.
+- **No scan moves in a plan with a CTE op (found 2026-12-09).**
+  `customer, nation, CTE, orders` with the scan of orders moved below
+  nation and the INNER CTE lookup beside the chain counted the orders of
+  every customer, also those the CTE has no row for (60 a nation where
+  MySQL has 40). Not explained: the API sends `NI_INNER_JOIN` for the CTE
+  lookup, and `planSequentialExec` should run customer, nation, CTE,
+  orders, where a miss in the CTE lookup stops the row. A lookup chained
+  past a CTE lookup (Phase 1a) has the same fault: `customer, nation, CTE,
+  region` on TPC-H data counted all 30,000 customers where 6,546 have a
+  row in the CTE. So does the plainest shape, `customer, CTE, orders`:
+  all four cases of
+  `mysql-test/suite/ronsql_cte/t/spj_cte_lookup_beside_chain.test` gave
+  the figures of all customers.
+
+  **Cause (found 2026-12-09 with the `DEBUG_CTE` trace).** The log had
+  `planParallelExec` for every request and no `planSequentialExec`.
+  `Dbspj::buildExecPlan` takes a request for a multi-leaf aggregation
+  (RONDB-1044) when it has more than one node with `T_AGGREGATE_LEAF`,
+  and it counted the leaf of the CTE body too, which aggregates into the
+  CTE. `validateAggregateFlags` counts with `m_cteId == RNIL`;
+  `buildExecPlan` did not. So every aggregating main query with a CTE
+  ran with the parallel plan: the children of a node run in parallel, and
+  the table that aggregates does so whether or not the CTE lookup beside
+  it found a row. With the CTE lookup above the aggregating table, or as
+  that table, a miss does stop the row, which is why the shapes tested
+  before were right. The existing test of the shape, s5-3, has a CTE
+  with a row for every customer.
+
+  **Fix:** the count takes `m_cteId == RNIL`. A main query with one leaf
+  then gets `planSequentialExec`, as it does without a CTE, and so do the
+  CTE bodies, as they do today when the main query does not aggregate. No
+  version gate. This changes the execution plan of every aggregating
+  main query with a CTE, so the `ronsql_cte` suites are its regression.
+  The scans of such statements still do not move (a precaution; the case
+  that failed, `sa-P7`, would be the test).
+- Not moved: an ANTI scan, a child without an index, and anything across
+  a LEFT lookup, a CTE lookup or a scan.
+- Join order stays the user's. This makes a better order possible to
+  write; the planner does not choose it.
+
+**What it relies on**, read from the code and not changed:
+
+- NDB API: a scan child is refused only when the root is a lookup
+  (`NdbQueryBuilder.cpp:1626`). `linkWithParent` (:2777) keeps a parent
+  set with `setParent` when every operation the bounds link to is that
+  parent or above it. A bound from further up is sent as `P_PARENT(n)`
+  before the `P_ATTRINFO` word (`appendBoundValue`, :3336).
+- DBSPJ: nothing checks the type of a scan's parent. Stepping up needs
+  the rows of the levels in between buffered (`T_BUFFER_ROW |
+  T_BUFFER_MAP`), which is set for every level when the pattern is
+  parsed, lookups included. A lookup row reuses the row number of its
+  parent row (`lookup_parent_row`), so the step works through lookups.
+  A chain runs in the order written (`planSequentialExec`).
+- No new wire element, so no version gate.
+- RonSQL: emit pins the tree parent of any op type, `assign_child_index_bounds`
+  runs after the chaining (a condition between the scan and a lookup it
+  now hangs below becomes a bound linked to an ancestor), and EXPLAIN
+  prints the tree parent.
+
+**What no test ran before.** An INNER aggregate request with a scan below
+a lookup and its bound from above that lookup. The closest were
+`testMultiOuterJoinAggNdbApi` Test 5 (LEFT, bound from the parent
+lookup), `ndb_spj_shapes_nulls` N14 (bound from parent and grandparent,
+no aggregation), `bench_q9_ndbapi` (lookups only) and the CTE body of
+Q21 (bound from the parent lookup, benchmark only). The block test in §8
+is there to run the shape before RonSQL produces it.
+
+**Recorded results.** A survey of the aggregating statements with three
+or more tables in `mysql-test/suite/ronsql*` (228 of them; 7 joined
+tables it could not parse) found none with an index scan written after a
+lookup it takes no key from, so no recorded tree should change.
+
 ## 6. Phase 1b: probe and close the off-path hole (needs your decision)
 
 1. The §1.1 probes, as value compares against mysqld, with data where the
@@ -307,6 +487,7 @@ rejection pin.
 - **Phase 2, scans in the chain.**
   - (a) An INDEX_SCAN child moves below lookups. This is a scan leaf
     below dimension lookups: `orders → customer → lineitem(scan)`.
+    Written 2026-12-09, see §5a.
   - (b) An INNER INDEX_SCAN becomes a new ancestor of lookups declared
     after it.
   - (c) Scan below scan, the cross product of two fan-outs:
@@ -325,6 +506,14 @@ rejection pin.
   linked projections.
 - **Phase 4, CTE bodies.** Run `chainForAggregation` (and G1) on
   aggregating CTE-body scopes (`build_cte_scopes`, RonSQLPreparer.cpp:8220).
+  Found 2026-12-09: a body that is not a chain does not run at all. With
+  a lookup beside the path to the body's last table (`orders, customer
+  c2, customer c3`, a filter on c2, GROUP BY the order's customer) the
+  statement fails with error 1869, with and without an aggregating main
+  query. By reading, DBSPJ keeps only the tables between the body's root
+  and its last table out of the body's aggregation program
+  (`T_CTE_INDIRECT_FEED`, E-8b), not a table beside them. Open; chaining
+  the body would avoid the shape.
 - **Phase 5, optional reordering.** Let the planner move fan-out scans
   last and filtered lookups first. That departs from query-defined join
   order, so it is your decision, and EXPLAIN must show it.
@@ -372,6 +561,55 @@ Regression: the `ronsql`, `ronsql_cte` (×5), `ronsql_fs` and
 `rdrs2-ronsqltpch` suites. Aggregate join EXPLAIN output changes only for
 queries that now chain, and `body_joins` J16/J17 stay rejections, since
 they are CTE shapes (Phase 3).
+
+### Phase 2(a)
+
+**Block test, to run first:** `block_unit_test/testJoinAggScanBelowLookup.cpp`
+(wrappers in `ndb_push_agg`, `ndb_push_agg_jit`, `ndb_push_agg_dist`). It
+builds each query as RonSQL does (`setParent` on the last lookup, bounds
+with `linkedValue` of the key source, `setParallelScans(0)`) and compares
+the groups with the same join run by mysqld with join pushdown off. 6000
+root rows and 13,500 fact rows, so both scan levels take several batches;
+every case runs again with error insert 4041.
+
+| Case | Tree |
+|------|------|
+| B0 | scan → lookup → scan, bound from the lookup (the control) |
+| B1 | scan → lookup → scan, bound from the root; keys from the lookup and the root |
+| B2 | scan → lookup → lookup → scan, a key from every level |
+| B3 | B1 where the lookup only removes rows |
+| B4 | scan → scan → lookup → lookup → scan → lookup: Q9 with partsupp first |
+| B5 | B1 and B2 with a LEFT scan last |
+| B6 | B1 with the scanned table partitioned on the bound column (pruned scan) |
+| B7 | B1 with a range bound from the lookup and the key from the root |
+| C1 | scan → lookup → LEFT lookup → LEFT lookup: the NULL-extended row reads the INNER lookup |
+| C2 | C1 with the first LEFT lookup keyed from the root |
+| C3 | scan → lookup → LEFT scan (several batches) → LEFT lookup |
+| C4 | C3 with two INNER lookups above the LEFT scan |
+
+In the C cases the INNER lookup has no row for a fifth of the root rows,
+which must get no NULL-extended row. C1 and C2 passed on 2026-12-09 with
+the `appendFromParent` fix; C3 and C4 failed then on the match bits and
+are the test of the `cleanupBatch` fix.
+
+**MTR**, in `body_star_agg.inc`. The local setup adds an ordered index on
+`sa_partsupp (ps_partkey)` and on `lineitem (l_partkey, l_suppkey)`, and
+the tables `sa_cut` and `sa_evt` for the bound case.
+
+| Case | Shape |
+|------|-------|
+| sa-8 | customer → nation → orders (scan keyed from customer), GROUP BY n_name |
+| sa-9 | two lookups in between, the second (region) filtered |
+| sa-10 | Q9 with partsupp first: p → ps → s → n → l → o; the same join as sa-2, so the same rows |
+| sa-11 | LEFT JOIN scan last below a lookup: COUNT(*) against COUNT(o_orderkey) |
+| sa-12 | filtering lookup the aggregation does not read, before the scan (ran before, as siblings) |
+| sa-13 | range bound on the scan from a lookup it now hangs below |
+| sa-14 | EXPLAIN pins: `INDEX_SCAN orders AS o  <- n`, the sa-10 chain, sa-13 |
+| sa-P2 | unchanged: a lookup after a scan is Phase 2(b) |
+| sa-P6 | an index scan does not move below a LEFT lookup: refused |
+| sa-15 | a LEFT lookup in the chain below a filtered INNER lookup, a LEFT lookup keyed from it: the NULL-extended row reads part |
+| sa-16 | a LEFT scan in the chain and a LEFT lookup keyed from it (one batch; C3 and C4 have the batches) |
+| sa-P7 | no scan moves in a statement that joins a CTE, so reading a lookup above the scan is refused |
 
 ### Phase 1b
 

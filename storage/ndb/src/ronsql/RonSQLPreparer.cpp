@@ -6261,10 +6261,11 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
-  // star_schema_chain_plan.md Phase 1a: the aggregation leaf reads other
-  // tables only through its tree ancestors, so chain the lookups of a
-  // star.  After the promotion above, which fixes the match types the
-  // chain depends on, and before the linked projections are registered.
+  // star_schema_chain_plan.md Phase 1a and 2(a): the aggregation leaf reads
+  // other tables only through its tree ancestors, so chain the lookups of
+  // a star and an index scan written after them.  After the promotion
+  // above, which fixes the match types the chain depends on, and before
+  // the index bounds are assigned and the linked projections registered.
   // Not for pass-through queries (the API joins sibling rows itself), nor
   // with merged select-list subqueries: DBSPJ requires their leaves to
   // share one parent.
@@ -21898,10 +21899,10 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
 
     // When the tree parent differs from the key-source parent (chained
     // CTE_LOOKUPs — see QueryPlanner tree_parent_op_idx assignment — and
-    // the lookups QueryPlanner::chainForAggregation chains for an
-    // aggregation), explicitly pin the tree parent. The implicit parent
-    // from linkedValue would otherwise point at the key source, yielding
-    // a sibling-CTE topology that the SPJ protocol rejects.
+    // the lookups and index scans QueryPlanner::chainForAggregation chains
+    // for an aggregation), explicitly pin the tree parent. The implicit
+    // parent from linkedValue would otherwise point at the key source,
+    // yielding a sibling-CTE topology that the SPJ protocol rejects.
     if (op.tree_parent_op_idx != op.parent_op_idx) {
       require_run(opts.setParent(opDefs[op.tree_parent_op_idx]) == 0,
                   "Failed to set tree parent override.");

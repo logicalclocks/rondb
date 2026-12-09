@@ -299,10 +299,482 @@ P	180	4060
 === sa-7: EXPLAIN pins the sa-2 chain ===
 == Explain Query ==
 
+=== sa-8: index scan last, below a lookup that the aggregation reads ===
+== Query ==
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name|
+n_name	cnt	keysum
+NATION0	60	45750
+NATION1	60	44310
+NATION10	60	44850
+NATION11	60	44910
+NATION12	60	44970
+NATION13	60	45030
+NATION14	60	45090
+NATION15	60	45150
+NATION16	60	45210
+NATION17	60	45270
+NATION18	60	45330
+NATION19	60	45390
+NATION2	60	44370
+NATION20	60	45450
+NATION21	60	45510
+NATION22	60	45570
+NATION23	60	45630
+NATION24	60	45690
+NATION3	60	44430
+NATION4	60	44490
+NATION5	60	44550
+NATION6	60	44610
+NATION7	60	44670
+NATION8	60	44730
+NATION9	60	44790
+
+=== sa-9: two lookups between the scan and its key source ===
+== Query ==
+SELECT r.r_name, n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE r.r_regionkey < 2
+GROUP BY r.r_name, n.n_name;
+
+Number of output lines, including header: 11
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT r.r_name, n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE r.r_regionkey < 2
+GROUP BY r.r_name, n.n_name|
+r_name	n_name	cnt	keysum
+AFRICA	NATION0	60	45750
+AFRICA	NATION10	60	44850
+AFRICA	NATION15	60	45150
+AFRICA	NATION20	60	45450
+AFRICA	NATION5	60	44550
+AMERICA	NATION1	60	44310
+AMERICA	NATION11	60	44910
+AMERICA	NATION16	60	45210
+AMERICA	NATION21	60	45510
+AMERICA	NATION6	60	44610
+
+=== sa-10: TPC-H Q9 shape with partsupp first ===
+== Query ==
+SELECT n.n_name, o.o_orderstatus,
+SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM part AS p
+JOIN sa_partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus;
+
+Number of output lines, including header: 76
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT n.n_name, o.o_orderstatus,
+SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM part AS p
+JOIN sa_partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus|
+n_name	o_orderstatus	amount	cnt
+NATION0	F	17640	10
+NATION0	O	17640	10
+NATION0	P	17640	10
+NATION1	F	6120	10
+NATION1	O	6120	10
+NATION1	P	6120	10
+NATION10	F	16640	10
+NATION10	O	16640	10
+NATION10	P	16640	10
+NATION11	F	11270	10
+NATION11	O	11270	10
+NATION11	P	11270	10
+NATION12	F	20560	10
+NATION12	O	20560	10
+NATION12	P	20560	10
+NATION13	F	35310	10
+NATION13	O	35310	10
+NATION13	P	35310	10
+NATION14	F	15070	10
+NATION14	O	15070	10
+NATION14	P	15070	10
+NATION15	F	21440	10
+NATION15	O	21440	10
+NATION15	P	21440	10
+NATION16	F	25590	15
+NATION16	O	25590	15
+NATION16	P	25590	15
+NATION17	F	19660	10
+NATION17	O	19660	10
+NATION17	P	19660	10
+NATION18	F	14460	10
+NATION18	O	14460	10
+NATION18	P	14460	10
+NATION19	F	16140	15
+NATION19	O	16140	15
+NATION19	P	16140	15
+NATION2	F	11320	15
+NATION2	O	11320	15
+NATION2	P	11320	15
+NATION20	F	26510	15
+NATION20	O	26510	15
+NATION20	P	26510	15
+NATION21	F	6720	10
+NATION21	O	6720	10
+NATION21	P	6720	10
+NATION22	F	5260	10
+NATION22	O	5260	10
+NATION22	P	5260	10
+NATION23	F	12810	15
+NATION23	O	12810	15
+NATION23	P	12810	15
+NATION24	F	22170	15
+NATION24	O	22170	15
+NATION24	P	22170	15
+NATION3	F	12370	15
+NATION3	O	12370	15
+NATION3	P	12370	15
+NATION4	F	10220	10
+NATION4	O	10220	10
+NATION4	P	10220	10
+NATION5	F	4890	10
+NATION5	O	4890	10
+NATION5	P	4890	10
+NATION6	F	18670	15
+NATION6	O	18670	15
+NATION6	P	18670	15
+NATION7	F	14760	10
+NATION7	O	14760	10
+NATION7	P	14760	10
+NATION8	F	1510	10
+NATION8	O	1510	10
+NATION8	P	1510	10
+NATION9	F	4420	10
+NATION9	O	4420	10
+NATION9	P	4420	10
+
+=== sa-11: LEFT JOIN index scan last, below a lookup ===
+== Query ==
+SELECT n.n_name, COUNT(*) AS cnt, COUNT(o.o_orderkey) AS matched,
+SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+AND o.o_orderkey > 1300
+GROUP BY n.n_name;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT n.n_name, COUNT(*) AS cnt, COUNT(o.o_orderkey) AS matched,
+SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+AND o.o_orderkey > 1300
+GROUP BY n.n_name|
+n_name	cnt	matched	keysum
+NATION0	12	8	11300
+NATION1	12	8	11108
+NATION10	12	8	11180
+NATION11	12	8	11188
+NATION12	12	8	11196
+NATION13	12	8	11204
+NATION14	12	8	11212
+NATION15	12	8	11220
+NATION16	12	8	11228
+NATION17	12	8	11236
+NATION18	12	8	11244
+NATION19	12	8	11252
+NATION2	12	8	11116
+NATION20	12	8	11260
+NATION21	12	8	11268
+NATION22	12	8	11276
+NATION23	12	8	11284
+NATION24	12	8	11292
+NATION3	12	8	11124
+NATION4	12	8	11132
+NATION5	12	8	11140
+NATION6	12	8	11148
+NATION7	12	8	11156
+NATION8	12	8	11164
+NATION9	12	8	11172
+
+=== sa-12: filtering lookup the aggregation does not read, before the scan ===
+== Query ==
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE n.n_regionkey = 2
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE n.n_regionkey = 2
+GROUP BY c.c_mktsegment|
+c_mktsegment	cnt	keysum
+FURNITURE	300	224850
+
+=== sa-13: range bound on the scan from a lookup on the chain ===
+== Query ==
+SELECT k.cu_day, COUNT(*) AS cnt, SUM(e.e_val) AS valsum
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE e.e_day >= k.cu_day
+GROUP BY k.cu_day;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT k.cu_day, COUNT(*) AS cnt, SUM(e.e_val) AS valsum
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE e.e_day >= k.cu_day
+GROUP BY k.cu_day|
+cu_day	cnt	valsum
+0	240	180300
+1	206	153021
+2	171	127397
+3	137	101941
+4	103	76612
+
+=== sa-14: EXPLAIN pins the chains of sa-8, sa-10 and sa-13 ===
+== Explain Query ==
+== Explain Query ==
+== Explain Query ==
+
+=== sa-15: LEFT lookup in the chain below a filtered INNER lookup ===
+== Query ==
+SELECT p.p_brand, s2.s_nationkey, COUNT(*) AS cnt,
+COUNT(d.d_code) AS matched
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+LEFT JOIN supplier AS s2 ON s2.s_suppkey = d.d_alt
+WHERE p.p_size < 30
+GROUP BY p.p_brand, s2.s_nationkey;
+
+Number of output lines, including header: 49
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT p.p_brand, s2.s_nationkey, COUNT(*) AS cnt,
+COUNT(d.d_code) AS matched
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+LEFT JOIN supplier AS s2 ON s2.s_suppkey = d.d_alt
+WHERE p.p_size < 30
+GROUP BY p.p_brand, s2.s_nationkey|
+p_brand	s_nationkey	cnt	matched
+BRAND#11	1	30	30
+BRAND#11	11	30	30
+BRAND#11	14	30	30
+BRAND#11	16	30	30
+BRAND#11	19	30	30
+BRAND#11	24	30	30
+BRAND#11	4	30	30
+BRAND#11	6	30	30
+BRAND#11	9	30	30
+BRAND#11	NULL	90	0
+BRAND#22	0	30	30
+BRAND#22	10	30	30
+BRAND#22	13	30	30
+BRAND#22	15	30	30
+BRAND#22	18	30	30
+BRAND#22	20	30	30
+BRAND#22	23	30	30
+BRAND#22	3	30	30
+BRAND#22	5	30	30
+BRAND#22	8	30	30
+BRAND#22	NULL	60	0
+BRAND#33	12	30	30
+BRAND#33	14	30	30
+BRAND#33	19	30	30
+BRAND#33	2	60	60
+BRAND#33	24	30	30
+BRAND#33	4	30	30
+BRAND#33	7	30	30
+BRAND#33	9	30	30
+BRAND#33	NULL	90	0
+BRAND#44	1	30	30
+BRAND#44	11	30	30
+BRAND#44	13	30	30
+BRAND#44	16	30	30
+BRAND#44	21	30	30
+BRAND#44	3	60	60
+BRAND#44	6	60	60
+BRAND#44	8	30	30
+BRAND#44	NULL	60	0
+BRAND#55	10	30	30
+BRAND#55	12	30	30
+BRAND#55	15	30	30
+BRAND#55	17	30	30
+BRAND#55	2	30	30
+BRAND#55	22	30	30
+BRAND#55	5	30	30
+BRAND#55	7	30	30
+BRAND#55	NULL	60	0
+
+=== sa-16: LEFT index scan in the chain, a LEFT lookup keyed from it ===
+== Query ==
+SELECT n.n_name, c2.c_nationkey, COUNT(*) AS cnt,
+COUNT(o.o_orderkey) AS matched
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+AND o.o_orderkey > 1300
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey
+GROUP BY n.n_name, c2.c_nationkey;
+
+Number of output lines, including header: 51
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT n.n_name, c2.c_nationkey, COUNT(*) AS cnt,
+COUNT(o.o_orderkey) AS matched
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+AND o.o_orderkey > 1300
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey
+GROUP BY n.n_name, c2.c_nationkey|
+n_name	c_nationkey	cnt	matched
+NATION0	0	8	8
+NATION0	NULL	4	0
+NATION1	1	8	8
+NATION1	NULL	4	0
+NATION10	10	8	8
+NATION10	NULL	4	0
+NATION11	11	8	8
+NATION11	NULL	4	0
+NATION12	12	8	8
+NATION12	NULL	4	0
+NATION13	13	8	8
+NATION13	NULL	4	0
+NATION14	14	8	8
+NATION14	NULL	4	0
+NATION15	15	8	8
+NATION15	NULL	4	0
+NATION16	16	8	8
+NATION16	NULL	4	0
+NATION17	17	8	8
+NATION17	NULL	4	0
+NATION18	18	8	8
+NATION18	NULL	4	0
+NATION19	19	8	8
+NATION19	NULL	4	0
+NATION2	2	8	8
+NATION2	NULL	4	0
+NATION20	20	8	8
+NATION20	NULL	4	0
+NATION21	21	8	8
+NATION21	NULL	4	0
+NATION22	22	8	8
+NATION22	NULL	4	0
+NATION23	23	8	8
+NATION23	NULL	4	0
+NATION24	24	8	8
+NATION24	NULL	4	0
+NATION3	3	8	8
+NATION3	NULL	4	0
+NATION4	4	8	8
+NATION4	NULL	4	0
+NATION5	5	8	8
+NATION5	NULL	4	0
+NATION6	6	8	8
+NATION6	NULL	4	0
+NATION7	7	8	8
+NATION7	NULL	4	0
+NATION8	8	8	8
+NATION8	NULL	4	0
+NATION9	9	8	8
+NATION9	NULL	4	0
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
 
 === sa-P2 (rejection): lookup after an INDEX_SCAN child, until Phase 2 ===
+Error handling: RPE
+ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
+
+=== sa-P6 (rejection): index scan after a LEFT lookup that the aggregation reads ===
+Error handling: RPE
+ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
+
+=== sa-P7 (rejection): index scan after a lookup, a CTE joined beside them ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

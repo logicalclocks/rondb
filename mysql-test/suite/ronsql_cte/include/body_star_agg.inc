@@ -1,5 +1,5 @@
 # body_star_agg.inc — star and snowflake joins with pushed aggregation
-# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a),
+# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a and 2(a)),
 # data-driven suite.
 #
 # A pushed join aggregation has one aggregating table, the last one, and
@@ -12,13 +12,27 @@
 # EXPLAIN greps are fatal from the first record; they pin the chain
 # ("<- previous alias").
 #
+# Phase 2(a): an INNER or LEFT index scan written after lookups joins the
+# chain the same way.  Not in a statement that joins a CTE: there no scan
+# moves.  It hangs below the last lookup and keeps its key source, so the
+# lookups are read once for each row above them and not once for each row
+# of the scan, and an aggregation below the scan reads them (TPC-H Q9
+# written part, partsupp, supplier, nation, lineitem, orders).
+#
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
 #                supplier with MOD(partkey + suppkey, 4) <> 0, so the
-#                INNER join removes a quarter of the lineitems
+#                INNER join removes a quarter of the lineitems.  An
+#                ordered index on ps_partkey for the scan from part
 #   sa_dim:      d_code 1..40 (hash PK) with a unique hash index on d_alt
 #                (= d_code); suppliers 41..50 have no row, so a LEFT JOIN
 #                NULL-extends them and an INNER join removes them
+#   sa_cut:      a row for the nations 0..19 with cu_day 0..4, so an INNER
+#                join removes the customers of five nations
+#   sa_evt:      a row for each order: e_cust, e_day 0..6 and e_val, with
+#                an ordered index on (e_cust, e_day)
+#   lineitem gets an ordered index on (l_partkey, l_suppkey) for the scan
+#   from sa_partsupp
 #
 # Case map (sa-N):
 #   1  star: lineitem -> part, orders; GROUP BY a column of each
@@ -33,10 +47,41 @@
 #      DBSPJ runs the INNER lookups of a scan query in sequence, p before
 #      o, so the filter held then too (plan §1.1)
 #   7  EXPLAIN pins on the sa-2 chain
+#   8  index scan last below one lookup: c -> n -> o, where o is keyed
+#      from c; the aggregation on o reads n
+#   9  two lookups in between, the second one filtered: c -> n -> r -> o
+#   10 Q9 with partsupp first: p -> ps -> s -> n -> l -> o, where l takes
+#      both keys from ps and the aggregation runs on a lookup below l.
+#      The same join as sa-2 in another order, so the same rows
+#   11 LEFT JOIN index scan last below a lookup: customers without a
+#      matching order count in COUNT(*) and not in COUNT(o_orderkey)
+#   12 filtering lookup the aggregation does not read, before the scan.
+#      This ran before Phase 2(a), with n and o beside each other
+#   13 a range bound on the scan from a lookup on the chain: the scan is
+#      keyed from c and bounded from k, which it hangs below
+#   14 EXPLAIN pins on the chains of sa-8, sa-10 and sa-13
+#   15 a LEFT lookup in the chain and a LEFT lookup keyed from it.
+#      sa_dim has no row for the suppliers 41..50: their lineitems give a
+#      row with the brand of their part and a NULL s2 key, since the
+#      NULL-extended row of the aggregation reads part, a matched lookup
+#      above the table without a row.  Before the fix of
+#      Dbspj::appendFromParent (RONDB-1124) that brand was NULL.  part is
+#      filtered, so an INNER lookup above the LEFT one removes rows, which
+#      must get no NULL-extended row
+#   16 the same with a LEFT index scan in the chain: the customers without
+#      a matching order give a row with the name of their nation and a
+#      NULL c2 key.  (The table is small: the scan takes one batch.  The
+#      batches of such a scan are in testJoinAggScanBelowLookup C3, C4.)
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
-#      until Phase 2 (scans in the chain)
+#      (Phase 2(b); Phase 2(a) moves scans below lookups, not lookups
+#      below scans)
+#   P6 rejection: an index scan does not move below a LEFT lookup
+#      (P3 to P5 are the names of the Phase 1b probes in the plan)
+#   P7 rejection: no index scan moves in a statement that joins a CTE.
+#      Run with the scan moved, the INNER CTE lookup beside the chain
+#      removed no row: the customers it has no row for were counted
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -70,6 +115,25 @@ INSERT INTO sa_dim
   SELECT s_suppkey, s_suppkey,
          ELT(MOD(s_suppkey, 4) + 1, 'red', 'green', 'blue', 'grey')
   FROM supplier WHERE s_suppkey <= 40;
+CREATE INDEX idx_sa_ps_partkey ON sa_partsupp (ps_partkey);
+CREATE INDEX idx_sa_l_part_supp ON lineitem (l_partkey, l_suppkey);
+CREATE TABLE sa_cut (
+  cu_nation TINYINT NOT NULL,
+  cu_day    INT NOT NULL,
+  PRIMARY KEY USING HASH (cu_nation)
+) ENGINE=NDB;
+CREATE TABLE sa_evt (
+  e_id   INT NOT NULL,
+  e_cust INT NOT NULL,
+  e_day  INT NOT NULL,
+  e_val  INT NOT NULL,
+  PRIMARY KEY USING HASH (e_id)
+) ENGINE=NDB;
+CREATE INDEX idx_sa_evt_cust_day ON sa_evt (e_cust, e_day);
+INSERT INTO sa_cut
+  SELECT n_nationkey, MOD(n_nationkey, 5) FROM nation WHERE n_nationkey < 20;
+INSERT INTO sa_evt
+  SELECT o_orderkey, o_custkey, MOD(o_orderkey, 7), o_orderkey FROM orders;
 --enable_warnings
 --enable_query_log
 
@@ -247,6 +311,225 @@ GROUP BY n.n_name, o.o_orderstatus;|
 --exec grep -qF '** Aggregation leaf **' $EXPLAIN_FILE
 --remove_file $EXPLAIN_FILE
 
+--echo
+--echo === sa-8: index scan last, below a lookup that the aggregation reads ===
+let $QUERY=
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name|
+
+--echo
+--echo === sa-9: two lookups between the scan and its key source ===
+let $QUERY=
+SELECT r.r_name, n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE r.r_regionkey < 2
+GROUP BY r.r_name, n.n_name;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT r.r_name, n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE r.r_regionkey < 2
+GROUP BY r.r_name, n.n_name|
+
+--echo
+--echo === sa-10: TPC-H Q9 shape with partsupp first ===
+let $QUERY=
+SELECT n.n_name, o.o_orderstatus,
+       SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM part AS p
+JOIN sa_partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+                  AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT n.n_name, o.o_orderstatus,
+       SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM part AS p
+JOIN sa_partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+                  AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus|
+
+--echo
+--echo === sa-11: LEFT JOIN index scan last, below a lookup ===
+let $QUERY=
+SELECT n.n_name, COUNT(*) AS cnt, COUNT(o.o_orderkey) AS matched,
+       SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+                     AND o.o_orderkey > 1300
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT n.n_name, COUNT(*) AS cnt, COUNT(o.o_orderkey) AS matched,
+       SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+                     AND o.o_orderkey > 1300
+GROUP BY n.n_name|
+
+--echo
+--echo === sa-12: filtering lookup the aggregation does not read, before the scan ===
+let $QUERY=
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE n.n_regionkey = 2
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+WHERE n.n_regionkey = 2
+GROUP BY c.c_mktsegment|
+
+--echo
+--echo === sa-13: range bound on the scan from a lookup on the chain ===
+let $QUERY=
+SELECT k.cu_day, COUNT(*) AS cnt, SUM(e.e_val) AS valsum
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE e.e_day >= k.cu_day
+GROUP BY k.cu_day;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT k.cu_day, COUNT(*) AS cnt, SUM(e.e_val) AS valsum
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE e.e_day >= k.cu_day
+GROUP BY k.cu_day|
+
+--echo
+--echo === sa-14: EXPLAIN pins the chains of sa-8, sa-10 and sa-13 ===
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_sa_14_8.out
+let $QUERY=
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'PK_LOOKUP nation AS n  <- c' $EXPLAIN_FILE
+--exec grep -qF 'INDEX_SCAN orders AS o  <- n' $EXPLAIN_FILE
+--exec grep -qF '** Aggregation leaf **' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_sa_14_10.out
+let $QUERY=
+SELECT n.n_name, o.o_orderstatus,
+       SUM(l.l_quantity * ps.ps_supplycost) AS amount, COUNT(*) AS cnt
+FROM part AS p
+JOIN sa_partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+                  AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_size < 30
+GROUP BY n.n_name, o.o_orderstatus;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'INDEX_SCAN sa_partsupp AS ps  <- p' $EXPLAIN_FILE
+--exec grep -qF 'PK_LOOKUP supplier AS s  <- ps' $EXPLAIN_FILE
+--exec grep -qF 'PK_LOOKUP nation AS n  <- s' $EXPLAIN_FILE
+--exec grep -qF 'INDEX_SCAN lineitem AS l  <- n' $EXPLAIN_FILE
+--exec grep -qF 'PK_LOOKUP orders AS o  <- l' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_sa_14_13.out
+let $QUERY=
+SELECT k.cu_day, COUNT(*) AS cnt, SUM(e.e_val) AS valsum
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE e.e_day >= k.cu_day
+GROUP BY k.cu_day;|
+--source suite/ronsql/include/ronsql_explain.inc
+--exec grep -qF 'PK_LOOKUP sa_cut AS k  <- c' $EXPLAIN_FILE
+--exec grep -qF 'INDEX_SCAN sa_evt AS e  <- k' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+
+--echo
+--echo === sa-15: LEFT lookup in the chain below a filtered INNER lookup ===
+let $QUERY=
+SELECT p.p_brand, s2.s_nationkey, COUNT(*) AS cnt,
+       COUNT(d.d_code) AS matched
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+LEFT JOIN supplier AS s2 ON s2.s_suppkey = d.d_alt
+WHERE p.p_size < 30
+GROUP BY p.p_brand, s2.s_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT p.p_brand, s2.s_nationkey, COUNT(*) AS cnt,
+       COUNT(d.d_code) AS matched
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey
+LEFT JOIN supplier AS s2 ON s2.s_suppkey = d.d_alt
+WHERE p.p_size < 30
+GROUP BY p.p_brand, s2.s_nationkey|
+
+--echo
+--echo === sa-16: LEFT index scan in the chain, a LEFT lookup keyed from it ===
+let $QUERY=
+SELECT n.n_name, c2.c_nationkey, COUNT(*) AS cnt,
+       COUNT(o.o_orderkey) AS matched
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+                     AND o.o_orderkey > 1300
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey
+GROUP BY n.n_name, c2.c_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT n.n_name, c2.c_nationkey, COUNT(*) AS cnt,
+       COUNT(o.o_orderkey) AS matched
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+                     AND o.o_orderkey > 1300
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey
+GROUP BY n.n_name, c2.c_nationkey|
+
 DELIMITER ;|
 
 --echo
@@ -260,14 +543,33 @@ DELIMITER ;|
 
 --echo
 --echo === sa-P2 (rejection): lookup after an INDEX_SCAN child, until Phase 2 ===
-# orders is an INDEX_SCAN child of customer (idx_o_custkey).  Phase 1a
-# moves lookups only below lookups, so nation stays a sibling of orders
-# and the aggregation cannot read orders from the leaf nation.
+# orders is an INDEX_SCAN child of customer (idx_o_custkey).  A lookup
+# moves only below lookups (Phase 2(b) would move it below a scan), so
+# nation stays a sibling of orders and the aggregation cannot read orders
+# from the leaf nation.  Written with nation before orders it is sa-8.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT n.n_name, SUM(o.o_shippriority) AS prio FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_name;' 2>&1
 
+--echo
+--echo === sa-P6 (rejection): index scan after a LEFT lookup that the aggregation reads ===
+# sa_dim is LEFT-joined before orders.  A NULL-extended LEFT op does not
+# run the ops below it, so the scan of orders cannot hang below it and
+# stays its sibling; the aggregation on orders reads sa_dim.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT d.d_label, COUNT(*) AS cnt FROM customer AS c LEFT JOIN sa_dim AS d ON d.d_code = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY d.d_label;' 2>&1
+
+--echo
+--echo === sa-P7 (rejection): index scan after a lookup, a CTE joined beside them ===
+# oc has a row for the customers 101..300.  With a CTE in the statement the
+# scan of orders stays beside nation, so the aggregation on orders cannot
+# read nation.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY n.n_name;' 2>&1
+
 --disable_query_log
 --disable_warnings
+DROP TABLE sa_evt;
+DROP TABLE sa_cut;
 DROP TABLE sa_dim;
 DROP TABLE sa_partsupp;
 --enable_warnings
