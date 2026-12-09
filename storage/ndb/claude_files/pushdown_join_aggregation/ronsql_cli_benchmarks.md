@@ -2228,6 +2228,44 @@ fails, where it was refused with a message before. Wide GROUP BY
 columns from the tables above a scan that is last are what to avoid
 until the scan's batch takes the size of those columns into account.
 
+**Q10, later the same day: it runs, and is the original form.** The
+scan's batch now takes the size of those columns into account: the NDB
+API gives the scan above a batch whose parameter blocks fit in the
+32768 words, and DBSPJ leaves that batch as it is
+(`star_schema_chain_plan.md`, "error 874"). The limit itself is
+unchanged. Scale factor 0.2, one thread, 100 requests, 20 rows from
+both, as the maintainer measured them:
+
+| Q10 form | Build | RonSQL avg | p95 | frags | MySQL avg | p95 |
+|----------|-------|-----------|-----|-------|-----------|-----|
+| nation first | before the batch limit | 100.06 ms | 116.74 ms | 452.0 | 123.64 ms | 129.47 ms |
+| nation first | with the batch limit | 103.99 ms | 109.59 ms | 735.6 | 123.65 ms | 130.70 ms |
+| orders first | with the batch limit | 35.54 ms | 38.14 ms | | 124.51 ms | 131.46 ms |
+| nation first | and one block a break | 105.33 ms | 114.66 ms | 742.2 | 123.85 ms | 131.82 ms |
+| orders first | and one block a break | 36.19 ms | 37.88 ms | 107.0 | 124.23 ms | 131.20 ms |
+
+- Orders first is 2.9 times faster than nation first and 3.5 times
+  faster than MySQL: it reads the orders of the quarter through
+  `idx_orders_orderdate`, not every customer and every order. It is
+  the original form in the registry from this day.
+- Nation first pays for the limit: its scan of orders has fewer rows a
+  batch, so the statement starts 63% more fragment scans (frags). The
+  average rose by 3.9 ms and the p95 fell by 7.2 ms, one run each, so
+  the cost in time is small and not established more closely than
+  that.
+- "One block a break" was a change that is not kept: DBTUP copying the
+  program and the parameter block of the current range at a real-time
+  break of a scan from DBSPJ, not the whole section. It gave nothing
+  that these runs show: 35.54
+  and 36.19 ms with orders first, 103.99 and 105.33 ms with nation
+  first, one run each, where the requests of one run spread over 33 to
+  40 ms. With orders first the statement starts 107 fragment scans:
+  about 102 batches of 114 orders, and one request to lineitem for
+  each, as lineitem is partitioned by `l_orderkey` like orders. Such a
+  request has 114 blocks, about 11,000 words at the real size of the
+  columns (estimated from the column sizes, not traced), and copying
+  that at a break is a few microseconds.
+
 Not recorded as run: `.bench_tpch verify` on the new forms of Q9 and
 Q11, and `go test ./internal/shell -run TestTPCH` on the registry.
 

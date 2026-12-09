@@ -599,12 +599,13 @@ ORDER BY n.n_name, o_year DESC;`,
 		Dialect: []string{"comma-join"},
 		Note: "With lookups only in the chain, one order put the four tables on one chain: nation first. In the " +
 			"official order nation is joined from customer and became a branch beside orders and lineitem, and the " +
-			"aggregation was refused. Since 2026-12-09 an index scan joins the chain, so orders, customer, nation, " +
-			"lineitem is accepted too and would read only the orders of the quarter, but it fails with error 874, too " +
-			"much attribute information for a scan: as far as read from the code, the seven GROUP BY columns of " +
-			"customer and nation travel with the lineitem scan for every order of a batch, and a scan takes 32768 " +
-			"words. So the original form stays nation first. Seven GROUP BY columns of customer and nation travel to " +
-			"every lineitem read, and the original form reads every customer and every order. The rewritten form has " +
+			"aggregation was refused. Since 2026-12-09 an index scan joins the chain, and the original form is orders, " +
+			"customer, nation, lineitem: it reads only the orders of the quarter (idx_orders_orderdate), where nation " +
+			"first read every customer and every order (35.54 ms against 103.99 ms at scale factor 0.2 on " +
+			"2026-12-09). The seven GROUP BY columns of customer and nation travel with the lineitem scan for every " +
+			"order of a batch, and a scan takes less than 32768 words of attribute information, so the NDB API gives " +
+			"the scan of orders a batch whose columns fit; before that this order failed with error 874. The " +
+			"rewritten form has " +
 			"the revenue per customer in a CTE that starts at the orders of the quarter (idx_orders_orderdate); the " +
 			"20 largest are chosen in the CTE body, in the data nodes, and customer and nation are read by primary " +
 			"key for those 20 (RONDB-1124: the revenue is an aggregate over an expression as a CTE output). o_custkey " +
@@ -625,9 +626,9 @@ LIMIT 20;`,
 		Original: `SELECT c.c_custkey, c.c_name,
        SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue,
        c.c_acctbal, n.n_name, c.c_address, c.c_phone, c.c_comment
-FROM nation AS n
-JOIN customer AS c ON c.c_nationkey = n.n_nationkey
-JOIN orders AS o ON o.o_custkey = c.c_custkey
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
 WHERE o.o_orderdate >= DATE '1993-10-01'
   AND o.o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
