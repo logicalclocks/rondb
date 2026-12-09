@@ -33481,6 +33481,19 @@ Dbdict::packDatabaseIntoPages(SimpleProperties::Writer & w,
   ndbrequire(s == SimpleProperties::Eof);
 }
 
+/**
+ * An alias has no budget, so every request that creates or confirms one
+ * carries 0 in each budget field.
+ */
+static bool aliasRequestHasBudget(const DictDatabaseInfo::Database &db) {
+  return db.RatePerSec != 0 ||
+         db.InMemorySize != 0 ||
+         db.DiskSpaceSize != 0 ||
+         db.MaxTransactionSize != 0 ||
+         db.MaxParallelTransactions != 0 ||
+         db.MaxParallelComplexQueries != 0;
+}
+
 void
 Dbdict::createDatabase_parse(Signal* signal, bool master,
                              SchemaOpPtr op_ptr,
@@ -33629,13 +33642,7 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
   Uint32 alias_target_id = RNIL;
   if (is_alias) {
     jam();
-    if (!is_user ||
-        db.RatePerSec != 0 ||
-        db.InMemorySize != 0 ||
-        db.DiskSpaceSize != 0 ||
-        db.MaxTransactionSize != 0 ||
-        db.MaxParallelTransactions != 0 ||
-        db.MaxParallelComplexQueries != 0) {
+    if (!is_user || aliasRequestHasBudget(db)) {
       jam();
       setError(error, CreateTableRef::InvalidFormat, __LINE__);
       return;
@@ -35400,14 +35407,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
      * alias existing confirms the target, and a different target is
      * refused, so moving an account to another USER is a DROP and a SET.
      */
-    if ((db.RatePerSec != RNIL && db.RatePerSec != 0) ||
-        (db.InMemorySize != RNIL && db.InMemorySize != 0) ||
-        (db.DiskSpaceSize != RNIL && db.DiskSpaceSize != 0) ||
-        (db.MaxTransactionSize != RNIL && db.MaxTransactionSize != 0) ||
-        (db.MaxParallelTransactions != RNIL &&
-         db.MaxParallelTransactions != 0) ||
-        (db.MaxParallelComplexQueries != RNIL &&
-         db.MaxParallelComplexQueries != 0)) {
+    if (aliasRequestHasBudget(db)) {
       jam();
       setError(error, CreateTableRef::InvalidFormat, __LINE__);
       return;

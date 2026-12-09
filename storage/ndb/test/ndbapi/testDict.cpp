@@ -11347,24 +11347,19 @@ class DictDatabaseClient {
                                    GSN_DROP_DATABASE_REF);
   }
 
-  int createAlias(const char *name, const char *target) {
+  /* budget fills every budget field; the management server sends 0. */
+  int createAlias(const char *name, const char *target, Uint32 budget = 0) {
     DictDatabaseInfo::Database db;
-    initAliasInfo(db, name, target);
+    initAliasInfo(db, name, target, budget);
     return sendOp<CreateDatabaseReq>(GSN_CREATE_DATABASE_REQ, db,
                                      GSN_CREATE_DATABASE_CONF,
                                      GSN_CREATE_DATABASE_REF);
   }
 
   /* The ALTER the management server sends when an alias SET finds it. */
-  int alterAlias(const char *name, const char *target) {
+  int alterAlias(const char *name, const char *target, Uint32 budget = 0) {
     DictDatabaseInfo::Database db;
-    initAliasInfo(db, name, target);
-    db.InMemorySize = RNIL;
-    db.DiskSpaceSize = RNIL;
-    db.RatePerSec = RNIL;
-    db.MaxTransactionSize = RNIL;
-    db.MaxParallelTransactions = RNIL;
-    db.MaxParallelComplexQueries = RNIL;
+    initAliasInfo(db, name, target, budget);
     return sendOp<AlterDatabaseReq>(GSN_ALTER_DATABASE_REQ, db,
                                     GSN_ALTER_DATABASE_CONF,
                                     GSN_ALTER_DATABASE_REF);
@@ -11416,10 +11411,16 @@ class DictDatabaseClient {
   }
 
   static void initAliasInfo(DictDatabaseInfo::Database &db, const char *name,
-                            const char *target) {
+                            const char *target, Uint32 budget = 0) {
     initDatabaseInfo(db, name, true);
     db.IsAlias = 1;
     strncpy(db.AliasTarget, target, MAX_DB_NAME_SIZE - 1);
+    db.InMemorySize = budget;
+    db.DiskSpaceSize = budget;
+    db.RatePerSec = budget;
+    db.MaxTransactionSize = budget;
+    db.MaxParallelTransactions = budget;
+    db.MaxParallelComplexQueries = budget;
   }
 
   /**
@@ -11535,7 +11536,8 @@ int runUserCreateAbortedInParse(NDBT_Context *ctx, NDBT_Step *step) {
 /**
  * A USER that a USER ALIAS resolves to cannot be dropped until the alias
  * is dropped; an alias SET repeated through ALTER confirms the target and
- * refuses another one; USER and alias operations do not cross kinds.
+ * refuses another one; an alias request carries 0 in every budget field;
+ * USER and alias operations do not cross kinds.
  */
 int runUserAliasDropProtection(NDBT_Context *ctx, NDBT_Step *step) {
   DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
@@ -11551,6 +11553,14 @@ int runUserAliasDropProtection(NDBT_Context *ctx, NDBT_Step *step) {
              CreateTableRef::AliasTargetConflict);
   DICTDB_ONE(dict.createAlias("rl_alias", "rl_target"),
              CreateTableRef::TableAlreadyExist);
+
+  /* An alias carries no budget: any budget field set, RNIL included. */
+  DICTDB_ONE(dict.createAlias("rl_budget", "rl_target", 1000),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.alterAlias("rl_alias", "rl_target", 1000),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.alterAlias("rl_alias", "rl_target", RNIL),
+             CreateTableRef::InvalidFormat);
 
   /* USER commands never act on an alias, alias commands never on a USER. */
   DICTDB_ONE(dict.dropDatabase("rl_alias", true),
