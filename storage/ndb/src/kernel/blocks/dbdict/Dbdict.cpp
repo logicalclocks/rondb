@@ -33494,6 +33494,64 @@ static bool aliasRequestHasBudget(const DictDatabaseInfo::Database &db) {
          db.MaxParallelComplexQueries != 0;
 }
 
+/**
+ * Unpacks the DictDatabaseInfo a database, USER or alias operation carries
+ * in section 0, which objInfoPtr is set to. Returns false with
+ * InvalidFormat set when it does not unpack.
+ */
+bool Dbdict::unpackDatabaseInfo(SectionHandle &handle,
+                                SegmentedSectionPtr &objInfoPtr,
+                                DictDatabaseInfo::Database &db,
+                                ErrorInfo &error) {
+  if (!handle.getSection(objInfoPtr, 0)) {
+    jam();
+    setError(error, CreateTableRef::InvalidFormat, __LINE__);
+    return false;
+  }
+  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
+  db.init();
+  if (SimpleProperties::unpack(it, &db,
+                               DictDatabaseInfo::Mapping,
+                               DictDatabaseInfo::MappingSize) !=
+      SimpleProperties::Eof) {
+    jam();
+    setError(error, CreateTableRef::InvalidFormat, __LINE__);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * USER and alias names are stored as "$name". The master parses the
+ * client's name, which must then fit MAX_DB_NAME_SIZE with the '$' and
+ * the NUL; one that already begins with '$' would be taken for the stored
+ * form, so it is refused, as the management server refuses it. CREATE and
+ * ALTER participants and restarts parse the name the master packed again,
+ * which has its '$', while DROP participants parse the client's name, so
+ * the '$' is added only when missing. Returns false with InvalidFormat set
+ * when the master refuses the name.
+ */
+bool Dbdict::toStoredUserName(bool master,
+                              DictDatabaseInfo::Database &db,
+                              ErrorInfo &error) {
+  if (master) {
+    const Uint32 name_len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE));
+    if (name_len == 0 ||
+        name_len > MAX_DB_NAME_SIZE - 2 ||
+        db.DatabaseName[0] == '$') {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return false;
+    }
+  }
+  if (db.DatabaseName[0] != '$') {
+    jam();
+    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
+    db.DatabaseName[0] = '$';
+  }
+  return true;
+}
+
 void
 Dbdict::createDatabase_parse(Signal* signal, bool master,
                              SchemaOpPtr op_ptr,
@@ -33505,32 +33563,15 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
   getOpRec(op_ptr, createDbPtr);
   CreateDatabaseReq* impl_req = &createDbPtr.p->m_request;
 
-  SegmentedSectionPtr objInfoPtr;
-  {
-    bool ok = handle.getSection(objInfoPtr, 0);
-    if (!ok) {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
-  }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
-
   DictObjectPtr obj_ptr;
   obj_ptr.setNull();
   DatabasePtr db_ptr;
   db_ptr.setNull();
 
+  SegmentedSectionPtr objInfoPtr;
   DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it, &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-
-  if (status != SimpleProperties::Eof) {
+  if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
     jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
     return;
   }
   /**
@@ -33540,22 +33581,9 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
    * recreates databases from packed pages where IsUser is stored.
    */
   bool is_user = db.IsUser;
-
-  if (is_user && master) {
-    /**
-     * The master parses the client's name, which gets its '$' below and
-     * must then fit MAX_DB_NAME_SIZE with the NUL; a name that already
-     * begins with '$' would be taken for the stored form. Participants
-     * and restarts parse the stored form the master packed.
-     */
-    const Uint32 name_len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE));
-    if (name_len == 0 ||
-        name_len > MAX_DB_NAME_SIZE - 2 ||
-        db.DatabaseName[0] == '$') {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
+  if (is_user && !toStoredUserName(master, db, error)) {
+    jam();
+    return;
   }
 
   if (rateAllocationRefused(m_current_allocated_rate,
@@ -33619,18 +33647,6 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
         return;
       }
     }
-  } else if (db.DatabaseName[0] != '$') {
-    /*
-     * Users are stored as $username. This conversion must be idempotent:
-     * the master converts the user-facing name from the fresh client request
-     * and then re-packs the converted name (packDatabaseIntoPages reads the
-     * stored rope, which already holds "$username") into the op section. The
-     * participants and the restart path therefore re-parse a name that is
-     * already prefixed, so only convert when it is not, otherwise a second
-     * "$" would be prepended ("$$username") on those nodes.
-     */
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
   }
 
   /**
@@ -34676,33 +34692,17 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
     db.IsAlias = restart_db_ptr.p->m_is_alias;
   } else {
     SegmentedSectionPtr objInfoPtr;
-    {
-      bool ok = handle.getSection(objInfoPtr, 0);
-      if (!ok) {
-        jam();
-        setError(error, CreateTableRef::InvalidFormat, __LINE__);
-        return;
-      }
-    }
-    SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
-    SimpleProperties::UnpackStatus status =
-      SimpleProperties::unpack(it,
-                               &db,
-                               DictDatabaseInfo::Mapping,
-                               DictDatabaseInfo::MappingSize);
-    if (status != SimpleProperties::Eof) {
+    if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
       jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
       return;
     }
     /* is_user travels in the packed properties, see createDatabase_parse */
-    if (db.IsUser) {
-      memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-      db.DatabaseName[0] = '$';
+    if (db.IsUser && !toStoredUserName(master, db, error)) {
+      jam();
+      return;
     }
-    Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-    Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-    obj_ptr = get_object(db.DatabaseName, len, hash);
+    obj_ptr = get_object(db.DatabaseName,
+                         Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1));
     if (obj_ptr == nullptr) {
       jam();
       setError(error, DropTableRef::NoSuchTable, __LINE__);
@@ -35332,43 +35332,20 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
   AlterDatabaseReq* impl_req = &alterDbPtr.p->m_request;
 
   SegmentedSectionPtr objInfoPtr;
-  {
-    bool ok = handle.getSection(objInfoPtr, 0);
-    if (!ok) {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
-  }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
   DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it, &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-  if (status != SimpleProperties::Eof) {
+  if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
     jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
     return;
   }
   /* is_user travels in the packed properties, see createDatabase_parse */
   bool is_user = db.IsUser;
-
-  /*
-   * Idempotent $-prefix conversion, see createDatabase_parse: the master
-   * re-packs the already-converted "$username" into the op section, so the
-   * participants and the restart path re-parse a name that is already
-   * prefixed. Only convert when it is not, otherwise the lookup below would
-   * search for "$$username" and fail with NoSuchTable on those nodes.
-   */
-  if (is_user && db.DatabaseName[0] != '$') {
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
+  if (is_user && !toStoredUserName(master, db, error)) {
+    jam();
+    return;
   }
-  Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-  Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-  DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
+  DictObject *obj_ptr =
+      get_object(db.DatabaseName,
+                 Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1));
   if (obj_ptr == nullptr) {
     jam();
     setError(error, DropTableRef::NoSuchTable, __LINE__);
