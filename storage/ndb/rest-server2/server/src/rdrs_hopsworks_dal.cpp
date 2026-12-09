@@ -1841,18 +1841,21 @@ RS_Status find_user_databases_int(
    */
   std::unordered_map<std::string, std::pair<std::string, int>> billing;
   for (const std::pair<std::string, int> &shared : shared_dbs) {
-    auto name_it = member_project_names.find(shared.second);
+    std::unordered_map<int, std::string>::const_iterator name_it =
+      member_project_names.find(shared.second);
     if (name_it == member_project_names.end()) {
       // Share to a project that is not a membership of this user: cannot
       // happen, the scan filtered on the owner's project ids.
       continue;
     }
-    auto existing = billing.find(shared.first);
+    std::unordered_map<std::string, std::pair<std::string, int>>::iterator
+      existing = billing.find(shared.first);
     if (existing == billing.end() || shared.second < existing->second.second) {
       billing[shared.first] = std::make_pair(name_it->second, shared.second);
     }
   }
-  for (const auto &kvp : billing) {
+  for (const std::pair<const std::string, std::pair<std::string, int>> &kvp :
+       billing) {
     HopsworksSharedDbBilling entry;
     entry.db = kvp.first;
     entry.recipient_project = kvp.second.first;

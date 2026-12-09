@@ -506,7 +506,7 @@ class PkBatchRun {
   RS_Status run(std::vector<PKReadParams> &readParams,
                 const std::vector<std::shared_ptr<FilterNode>> &opFilters,
                 size_t threadIndex,
-                const std::string &rl_identity) {
+                std::string_view rl_identity) {
     require(readParams.size() == m_noOps);
     for (PKReadParams &readParam : readParams) {
       RS_Status status = readParam.validate();
@@ -547,14 +547,14 @@ class PkBatchRun {
     }
     const std::vector<RS_RowSizeHint *> rowSizeHints =
       GetRowSizeHints(readParams);
-    status = pk_batch_read(
+    status = pk_batch_read_one_identity(
       (void*)&m_amalloc,
       static_cast<unsigned int>(m_noOps),
       true,
       m_reqChain.views(),
       &m_respChain,
       static_cast<unsigned int>(threadIndex),
-      rl_identity.empty() ? nullptr : rl_identity.c_str(),
+      rl_identity.empty() ? nullptr : rl_identity.data(),
       (unsigned int)rl_identity.size(),
       anyFilter ? static_cast<const void*>(opFilters.data()) : nullptr,
       nullptr,
@@ -733,7 +733,7 @@ static RS_Status assembleScanBatch(
   const std::string &rootFgKey,
   bool includeDetailedStatus,
   size_t threadIndex,
-  const std::string &rl_identity,
+  std::string_view rl_identity,
   bool &use_compressed,
   Uint32 &keyRequests,
   std::vector<RowResult> &out) {
@@ -837,7 +837,7 @@ static RS_Status assemblePkBatch(
   const std::string &rootFgKey,
   bool includeDetailedStatus,
   size_t threadIndex,
-  const std::string &rl_identity,
+  std::string_view rl_identity,
   uint64_t limit,
   bool &use_compressed,
   Uint32 &keyRequests,
@@ -1033,17 +1033,23 @@ void FeatureStoreScanCtrl::featureStoreScan(
   }
 
   // 5. Authenticate
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
     const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    status = authenticate(api_key, *metadata);
+    rlIdentity.db = metadata->featureStoreName;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
+    status = authenticate(api_key, *metadata, &rlIdentities);
     if (unlikely(status.http_code != SUCCESS)) {
       sendError(resp, callback,
                 static_cast<drogon::HttpStatusCode>(status.http_code),
                 status.message);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key);
+    // Billed to the feature view's own project (its store), as the
+    // feature store read is, even when constituent feature groups live
+    // in shared stores.
+    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
   }
 
   fsds::ScanOptions options = reqStruct.GetOptions();
@@ -1153,7 +1159,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
     RootRowSink sink(plan, limit);
     uint64_t rows_fetched = 0;
     status = scan_read_rows(reqStruct.scan, currentThreadIndex, &sink,
-                            rl_identity.empty() ? nullptr : rl_identity.c_str(),
+                            rl_identity.empty() ? nullptr : rl_identity.data(),
                             (unsigned int)rl_identity.size(),
                             &rows_fetched, timing_enabled ? &timing : nullptr);
     if (unlikely(status.http_code != SUCCESS)) {

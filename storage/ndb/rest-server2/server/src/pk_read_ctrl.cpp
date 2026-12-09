@@ -117,10 +117,12 @@ void PKReadCtrl::pkRead(const drogon::HttpRequestPtr &req,
   }
 
   // Authenticate
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    RateLimitIdentities rlIdentities;
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    rlIdentity.db = reqStruct.path.db;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
     status = authenticate(api_key, reqStruct, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
           drogon::HttpStatusCode::k200OK)) {
@@ -130,8 +132,7 @@ void PKReadCtrl::pkRead(const drogon::HttpRequestPtr &req,
       callback(resp);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key, rlIdentities,
-                                          reqStruct.path.db);
+    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
   }
 
   ArenaMalloc amalloc(64 * 1024);
@@ -172,7 +173,7 @@ void PKReadCtrl::pkRead(const drogon::HttpRequestPtr &req,
                            req_chain.views(),
                            &resp_chain,
                            currentThreadIndex,
-                           rl_identity.empty() ? nullptr : rl_identity.c_str(),
+                           rl_identity.empty() ? nullptr : rl_identity.data(),
                            (unsigned int)rl_identity.size());
 
     resp->setStatusCode(static_cast<drogon::HttpStatusCode>(status.http_code));
