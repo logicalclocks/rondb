@@ -6184,16 +6184,7 @@ void Dbtc::releaseDirtyRead(Signal *signal,
       release_count_parallel_transactions(apiConnectptr.p);
     }
     jam();
-    /**
-     * Operations of the transaction that wait in the rate queue, or that
-     * the queue handler has re-sent, are counted on the database record
-     * the transaction holds, so it keeps the record until the last of
-     * them has been sent.
-     */
-    if (apiConnectptr.p->m_num_queued == 0 &&
-        apiConnectptr.p->m_num_queued_outstanding == 0) {
-      release_api_ref(signal, apiConnectptr, __LINE__);
-    }
+    release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
     return;
   }
 
@@ -7381,7 +7372,7 @@ void Dbtc::diverify010Lab(Signal *signal,
     sendtckeyconf(signal, 1, apiConnectptr);
     regApiPtr->apiConnectstate = CS_CONNECTED;
     regApiPtr->m_transaction_nodes.clear();
-    release_api_ref(signal, apiConnectptr, __LINE__);
+    release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
     setApiConTimer(apiConnectptr, 0, __LINE__);
     if (apiConnectptr.p->m_count_parallel_transactions) {
       jam();
@@ -9317,7 +9308,7 @@ void Dbtc::releaseDirtyWrite(Signal *signal,
       regApiPtr->apiConnectstate = CS_CONNECTED;
       setApiConTimer(apiConnectptr, 0, __LINE__);
       sendtckeyconf(signal, 1, apiConnectptr);
-      release_api_ref(signal, apiConnectptr, __LINE__);
+      release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
       if (apiConnectptr.p->m_count_parallel_transactions) {
         jam();
         release_count_parallel_transactions(apiConnectptr.p);
@@ -29103,6 +29094,43 @@ void Dbtc::release_api_ref(Signal *signal,
   if (api_ref_count == 0) {
     check_drop_db_conf(signal, dbPtr);
   }
+}
+
+/**
+ * release_api_ref for an operation that completes the transaction's
+ * outstanding LQH operations: a dirty read (releaseDirtyRead), a dirty
+ * write or a commit without LQH operations. lqhkeyreqrec does not count a
+ * request that waits in the rate queue or that the queue handler has
+ * re-sent (m_num_queued_outstanding), so such a request can still be
+ * pending. It was queued under m_queuedDatabasePtrI, and the queue handler
+ * counted its re-send in that database's m_outstanding_queries. The
+ * re-sent request finds that database again only through
+ * m_queuedDatabasePtrI (check_tckey_queueing), and an abort releases the
+ * queued requests through it (release_queue_record_tc). So the reference
+ * is kept while such a request is pending. Before, a re-sent request of a
+ * transaction whose dirty read had released it was taken to its own
+ * table's database: a null database record when that database has no
+ * rate limit (a data node crash in execTCKEYREQ), and another database's
+ * m_outstanding_queries when it has one. The reference is released later
+ * by the operation that completes the transaction's work then, by the
+ * commit or the abort, or with the record.
+ */
+void Dbtc::release_api_ref_if_unqueued(Signal *signal,
+                                       ApiConnectRecordPtr apiPtr,
+                                       Uint32 line) {
+  if (unlikely(apiPtr.p->m_first_queued_req != nullptr ||
+               apiPtr.p->m_num_queued_outstanding > 0)) {
+    jam();
+    DEB_RATE_QUEUE_DROP(("(%u) Keep api_ref, queued: %p, outstanding: %u"
+                         ", LINE: %u, ApiPtr: %u",
+                         instance(),
+                         apiPtr.p->m_first_queued_req,
+                         apiPtr.p->m_num_queued_outstanding,
+                         line,
+                         apiPtr.i));
+    return;
+  }
+  release_api_ref(signal, apiPtr, line);
 }
 
 void Dbtc::debug_db_no_queue(DatabaseRecordPtr databaseRecordPtr,
