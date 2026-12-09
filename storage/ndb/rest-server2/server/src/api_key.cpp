@@ -778,7 +778,9 @@ static void to_lower(std::string &str) {
 
 std::string make_rate_limit_identity(const std::string &project,
                                      const std::string &username) {
-  std::string identity = project + "_" + username;
+  std::string identity;
+  identity.reserve(project.size() + 1 + username.size());
+  identity.append(project).append(1, '_').append(username);
   if (identity.size() > RATE_LIMIT_IDENTITY_MAX_LEN) {
     identity.resize(RATE_LIMIT_IDENTITY_MAX_LEN - 1);
   }
