@@ -4953,6 +4953,30 @@ void Dbspj::cleanupBatch(Ptr<Request> requestPtr, bool done) {
   Ptr<TreeNode> treeNodePtr;
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
 
+  /**
+   * The match bits cleared below are those of the nodes that get more
+   * rows.  The bit of an outer-joined scan above the aggregation
+   * (T_AGGREGATE_ANCESTOR) is kept.  When such a scan has completed all
+   * its fragments, handleAggAncestorComplete sends a NULL-extended row for
+   * every parent row without the bit, and a parent row whose rows came in
+   * an earlier batch of the scan must still have it then.  Cleared, a
+   * scan of several batches gave such parent rows a NULL-extended row as
+   * well: COUNT(*) too high by a number that changed from run to run
+   * (RONDB-1124, testJoinAggScanBelowLookup C3).  The other readers of
+   * the bit ask about a row of the scan that exists in the current batch,
+   * for which the bit is set either way.  The rows that carry the bits
+   * are released, bits and all, when their own node gets more rows.
+   */
+  TreeNodeBitMask clearMatches(requestPtr.p->m_active_tree_nodes);
+  for (list.first(treeNodePtr); !treeNodePtr.isNull(); list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_parentPtrI != RNIL && treeNodePtr.p->isScan() &&
+        (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) != 0 &&
+        (treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0) {
+      jam();
+      clearMatches.clear(treeNodePtr.p->m_node_no);
+    }
+  }
+
   for (list.first(treeNodePtr); !treeNodePtr.isNull(); list.next(treeNodePtr)) {
     /**
      * Release and re-init row buffer structures for those treeNodes getting
@@ -4975,7 +4999,7 @@ void Dbspj::cleanupBatch(Ptr<Request> requestPtr, bool done) {
         RowPtr row;
         setupRowPtr(treeNodePtr, row, iter.m_base.m_row_ptr);
 
-        row.m_matched->bitANDC(requestPtr.p->m_active_tree_nodes);
+        row.m_matched->bitANDC(clearMatches);
       }
     }
 
