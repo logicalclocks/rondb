@@ -43,14 +43,17 @@
  * - "username": the Hopsworks project-user of the key's owner acting in
  *   the project that owns target_db, using the online-FS MySQL account
  *   convention clip31(ProjectName + "_" + username) so REST and MySQL
- *   traffic of the same (project, member) share one bucket. rlIdentities
- *   is filled during authenticate(); target_db is the database the
- *   request is billed to - the URL database or the feature view's own
- *   feature store name, which are both the lowercased project name. A db
- *   the key's user reaches only through a store share is billed to the
- *   user's own project that received the share, the same account
- *   Hopsworks grants the share to in MySQL. A db reached by neither
- *   membership nor share (system dbs) yields an empty identity: unmetered.
+ *   traffic of the same (project, member) share one bucket. authenticate()
+ *   fills identity for the database the request is billed to - the URL
+ *   database or the feature view's own feature store name, which are both
+ *   the lowercased project name. A db the key's user reaches only through
+ *   a store share is billed to the user's own project that received the
+ *   share, the same account Hopsworks grants the share to in MySQL. A db
+ *   reached by neither membership nor share (system dbs) yields an empty
+ *   identity: unmetered.
+ *
+ * The result points into identity or api_key, so both must outlive the
+ * transactions it tags; nothing is allocated.
  */
 /**
  * Report that a database the API key can reach has no rate limit identity, so
@@ -65,34 +68,23 @@
  */
 void report_unmetered_database(const std::string &db);
 
-inline std::string get_rate_limit_identity(
+inline std::string_view get_rate_limit_identity(
   const std::string &api_key,
-  const RateLimitIdentities &rlIdentities,
-  std::string_view target_db) {
+  const RateLimitIdentity &identity) {
   if (!globalConfigs.rateLimit.enable || api_key.empty()) {
     return {};
   }
   if (globalConfigs.rateLimit.identity == "username") {
-    std::string lower_db(target_db);
-    std::transform(lower_db.begin(), lower_db.end(), lower_db.begin(),
-               [](unsigned char c) { return std::tolower(c); });
-    auto it = rlIdentities.per_db.find(lower_db);
-    if (it == rlIdentities.per_db.end()) {
-      // Unmetered. Deliberately silent: this is the request hot path and the
-      // condition is reported once at cache load instead
-      // (report_unmetered_database).
-      return {};
-    }
-    return it->second;
+    // len 0 is unmetered. Deliberately silent: this is the request hot path
+    // and the condition is reported once at cache load instead
+    // (report_unmetered_database).
+    return std::string_view(identity.name, identity.len);
   }
   if (globalConfigs.rateLimit.fullApiKey) {
     return api_key;
   }
-  size_t dot_pos = api_key.find('.');
-  if (dot_pos == std::string::npos) {
-    return api_key;
-  }
-  return api_key.substr(0, dot_pos);
+  // The whole key when it has no '.', as substr(0, npos) gives.
+  return std::string_view(api_key).substr(0, api_key.find('.'));
 }
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_RATE_LIMIT_HPP_

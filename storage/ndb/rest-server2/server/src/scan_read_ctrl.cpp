@@ -169,9 +169,10 @@ void ScanReadCtrl::ScanRead(
   }
 
   // Authenticate
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     // A scan with no explicit read columns returns whole rows, so the
     // whole table must be granted. Filter and index-key columns expose
     // data too (their values are compared), so they are checked as well.
@@ -203,7 +204,8 @@ void ScanReadCtrl::ScanRead(
     accessReq.db = reqStruct.path.db;
     accessReq.table = reqStruct.path.table;
     accessReq.columns = reqStruct.readColumns.empty() ? nullptr : &columns;
-    RateLimitIdentities rlIdentities;
+    rlIdentity.db = reqStruct.path.db;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
     status = authenticate(api_key,
                           std::vector<TableAccessRequest>{accessReq},
                           &rlIdentities);
@@ -214,8 +216,7 @@ void ScanReadCtrl::ScanRead(
       callback(resp);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key, rlIdentities,
-                                          reqStruct.path.db);
+    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
   }
 
   RJ_Document doc;
@@ -229,7 +230,7 @@ void ScanReadCtrl::ScanRead(
 
   uint64_t rows_fetched = 0;
   status = scan_read(reqStruct, currentThreadIndex, (void*)&buf,
-                     rl_identity.empty() ? nullptr : rl_identity.c_str(),
+                     rl_identity.empty() ? nullptr : rl_identity.data(),
                      (unsigned int)rl_identity.size(),
                      &rows_fetched, timing_enabled ? &timing : nullptr);
 

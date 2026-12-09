@@ -2222,16 +2222,17 @@ TEST(RateLimitIdentity, ShortNameIsProjectUnderscoreUsername) {
 
 TEST(RateLimitIdentity, ClipBoundaryMatchesHopsworks) {
   // project length -> total length before any clip, with an 8-char username
-  const struct {
+  struct ClipCase {
     const char *project;
     size_t total_len;
-  } cases[] = {
+  };
+  const ClipCase cases[] = {
     {"abcdefghijklmnopqrstuv",   31},  // 22 + 1 + 8, under the guard
     {"abcdefghijklmnopqrstuvw",  32},  // 23 + 1 + 8, ON the guard: kept whole
     {"abcdefghijklmnopqrstuvwx", 33},  // 24 + 1 + 8, first length that clips
     {"abcdefghijklmnopqrstuvwxy", 34}, // 25 + 1 + 8, longest possible
   };
-  for (const auto &c : cases) {
+  for (const ClipCase &c : cases) {
     const std::string project(c.project);
     const std::string raw = project + "_" + kUsername;
     ASSERT_EQ(raw.size(), c.total_len)
@@ -2256,6 +2257,37 @@ TEST(RateLimitIdentity, ClipIsExactlyOneShortOfTheMax) {
   const std::string p33("abcdefghijklmnopqrstuvwx");  // 24 chars -> total 33
   EXPECT_EQ(make_rate_limit_identity(p32, kUsername).size(), 32u);
   EXPECT_EQ(make_rate_limit_identity(p33, kUsername).size(), 31u);
+}
+
+TEST(RateLimitIdentity, IdentitiesAreSortedAndMembershipWins) {
+  HopsworksUserGrants grants;
+  grants.username = kUsername;
+  grants.member_projects = {"Beta", "alpha"};
+  HopsworksSharedDbBilling shared;
+  shared.db = "Gamma";
+  shared.recipient_project = "alpha";
+  grants.shared_db_billing.push_back(shared);
+  // A database that is both a membership and a share bills to the
+  // membership, as the share entry is added after it.
+  shared.db = "beta";
+  grants.shared_db_billing.push_back(shared);
+
+  const std::vector<std::pair<std::string, std::string>> identities =
+    make_rate_limit_identities(grants);
+  ASSERT_EQ(identities.size(), 3u);
+  EXPECT_EQ(identities[0].first, "alpha");
+  EXPECT_EQ(identities[1].first, "beta");
+  EXPECT_EQ(identities[2].first, "gamma");
+
+  const std::string *found = find_rate_limit_identity(identities, "beta");
+  ASSERT_NE(found, nullptr);
+  EXPECT_EQ(*found, "Beta_macho000");
+  found = find_rate_limit_identity(identities, "gamma");
+  ASSERT_NE(found, nullptr);
+  EXPECT_EQ(*found, "alpha_macho000");
+  EXPECT_EQ(find_rate_limit_identity(identities, "delta"), nullptr);
+  // The keys are lowercase: a request lowercases its database first.
+  EXPECT_EQ(find_rate_limit_identity(identities, "Beta"), nullptr);
 }
 
 int main(int argc, char **argv) {

@@ -196,7 +196,7 @@ struct RS_BufferChain;
  * leaves every transaction untagged; an identity of length 0 is
  * "unmetered" and its transactions are untagged as well. */
 typedef struct RS_RateLimitIdentities {
-  const char *const *names;  /* num NUL-terminated identities */
+  const char *const *names;  /* num identities of lens[i] bytes */
   const unsigned int *lens;
   unsigned int num;
   /* Per operation, an index into names. NULL: every operation bills to

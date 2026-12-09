@@ -364,9 +364,10 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   }
 
   // Authenticate
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     if (unlikely(err != nullptr)) {
       resp->setBody(err->Error());
       resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
@@ -375,8 +376,9 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     }
     // Validate access to the FV's store and to every constituent feature
     // group's table/columns (shared and restricted grants included)
-    RateLimitIdentities rlIdentities;
-    auto status = authenticate(api_key, *metadata, &rlIdentities);
+    rlIdentity.db = metadata->featureStoreName;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
+    RS_Status status = authenticate(api_key, *metadata, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
       resp->setBody(std::string(status.message));
@@ -385,8 +387,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       return;
     }
     // Billed to the feature view's own project - see feature_store_ctrl
-    rl_identity = get_rate_limit_identity(api_key, rlIdentities,
-                                          metadata->featureStoreName);
+    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
   }
 
   // Execute
@@ -516,7 +517,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                            req_chain.views(),
                            &resp_chain,
                            currentThreadIndex,
-                           rl_identity.empty() ? nullptr : rl_identity.c_str(),
+                           rl_identity.empty() ? nullptr : rl_identity.data(),
                            (unsigned int)rl_identity.size(),
                            nullptr,
                            &decoder,

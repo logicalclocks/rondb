@@ -28,6 +28,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -101,22 +102,46 @@ std::string make_rate_limit_identity(const std::string &project,
                                      const std::string &username);
 
 /*
-Rate limit identities resolved during authentication (username mode).
-Scoped to ONE api key, i.e. one owning user: each entry maps a database
-the request referenced to the identity of the KEY'S OWNER acting in
-that database's project ("<ProjectName>_<username>"). The key is the
-lowercased project name, which is simultaneously the project's online
-database name (pk-read/scan URLs) and its feature store name
-(feature-store requests) - Hopsworks derives both by lowercasing the
-project name. Every project the owner is a MEMBER of has an entry, and
-so has every database reached through a store share, mapped to the
-owner's project that received the share (the lowest-id recipient when
-several of the owner's projects did); membership wins when a database
-is both. Other databases (system dbs) are absent and their requests run
-unmetered.
+The identities of a key's owner (grants.username set), as
+UserDBs::rlIdentities holds them: (lowercased database, identity),
+sorted by database. Each member project has one, and so has each
+database reached through a store share, billed to the owner's project
+that received the share; a database that is both keeps its membership
+identity.
 */
+std::vector<std::pair<std::string, std::string>> make_rate_limit_identities(
+  const HopsworksUserGrants &grants);
+
+/* The identity of db in identities, sorted as above, or nullptr. */
+const std::string *find_rate_limit_identity(
+  const std::vector<std::pair<std::string, std::string>> &identities,
+  std::string_view db);
+
+/*
+One database a request bills, and the rate limit identity it bills it to
+(username mode): the identity of the api key's OWNER acting in that
+database's project ("<ProjectName>_<username>"). The caller sets db, one
+of the databases of its access requests, and authenticate copies the
+identity into name while it holds the key's cache entry, so the copy
+allocates nothing. The database is matched by its lowercased name, which
+is both a project's online database name (pk-read/scan URLs) and its
+feature store name (feature-store requests). A project the owner is a
+MEMBER of has an identity, and so has a database reached through a store
+share, billed to the owner's project that received the share (the
+lowest-id recipient when several of the owner's projects did);
+membership wins when a database is both. Any other database (system
+dbs) keeps len 0, and its requests run unmetered.
+*/
+struct RateLimitIdentity {
+  std::string_view db;
+  char name[RATE_LIMIT_IDENTITY_MAX_LEN];
+  Uint32 len = 0;
+};
+
+/* The databases a request bills: entries[0] to entries[count - 1]. */
 struct RateLimitIdentities {
-  std::unordered_map<std::string, std::string> per_db;
+  RateLimitIdentity *entries = nullptr;
+  Uint32 count = 0;
 };
 
 RS_Status authenticate_empty(const std::string &apiKey);
@@ -151,8 +176,10 @@ class UserDBs {
   // serves both the online db of pk-read/scan URLs and the feature store
   // name of feature-store requests. Value is
   // make_rate_limit_identity(ProjectName, username). RDRS never bills the
-  // Hive offline "<project>_featurestore" db, so it has no entry.
-  std::unordered_map<std::string, std::string> rlIdentities;
+  // Hive offline "<project>_featurestore" db, so it has no entry. Sorted by
+  // database, so a request finds one by binary search on a
+  // std::string_view without allocating.
+  std::vector<std::pair<std::string, std::string>> rlIdentities;
   NDB_TICKS m_lastUsed;
   NDB_TICKS m_lastUpdated;
   NdbMutex *m_waitLock;

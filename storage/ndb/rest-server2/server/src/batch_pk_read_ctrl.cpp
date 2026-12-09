@@ -27,6 +27,7 @@
 #include "src/constants.hpp"
 #include "rate_limit.hpp"
 #include "metrics.hpp"
+#include "error_strings.h"
 
 #include <algorithm>
 #include <cstring>
@@ -179,14 +180,15 @@ void BatchPKReadCtrl::batchPKRead(
     }
   }
 
+  ArenaMalloc amalloc(256 * 1024);
   // Authenticate
   // The distinct identities the operations bill to, in first-seen order,
-  // and per operation the index of its identity, filled only once a second
-  // identity appears (a batch over one identity needs no per-op index).
-  std::vector<std::string> identities;
-  std::vector<unsigned int> op_identity;
+  // and per operation the index of its identity, set only when there is
+  // more than one identity (a batch over one identity needs no per-op
+  // index). Every array lives in the request's arena.
+  RS_RateLimitIdentities rl_identities{};
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     // One access request per (db, table) of the batch. An operation with
     // no explicit read columns returns the whole row, so that table needs
     // a whole-table grant; otherwise the read and filter columns of all
@@ -221,7 +223,44 @@ void BatchPKReadCtrl::batchPKRead(
                                                  : &entry.second.columns;
       accessReqs.push_back(accessReq);
     }
-    RateLimitIdentities rlIdentities;
+    // A batch may mix databases but a transaction carries one identity, so
+    // each operation is billed to the identity its own database resolves
+    // to and pk_batch_read runs the operations of each identity in
+    // transactions of their own. Billing the whole batch to the first
+    // operation's database would let a caller meter reads of a capped
+    // project under an uncapped, or unmetered, project listed first.
+    // dbs holds the batch's distinct databases in first-seen order and
+    // op_db each operation's index into it.
+    const Uint32 noOps = (Uint32)reqStructs.size();
+    RateLimitIdentity *dbs = amalloc.alloc<RateLimitIdentity>(noOps);
+    Uint32 *op_db = amalloc.alloc<Uint32>(noOps);
+    const char **names = amalloc.alloc<const char *>(noOps);
+    unsigned int *lens = amalloc.alloc<unsigned int>(noOps);
+    unsigned int *db_identity = amalloc.alloc<unsigned int>(noOps);
+    unsigned int *op_identity = amalloc.alloc<unsigned int>(noOps);
+    if (unlikely(dbs == nullptr || op_db == nullptr || names == nullptr ||
+                 lens == nullptr || db_identity == nullptr ||
+                 op_identity == nullptr)) {
+      resp->setBody(
+        std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+      resp->setStatusCode(drogon::HttpStatusCode::k500InternalServerError);
+      callback(resp);
+      return;
+    }
+    Uint32 num_dbs = 0;
+    for (Uint32 i = 0; i < noOps; i++) {
+      std::string_view db = reqStructs[i].path.db;
+      Uint32 d = 0;
+      while (d < num_dbs && dbs[d].db != db) {
+        d++;
+      }
+      if (d == num_dbs) {
+        dbs[d] = RateLimitIdentity{db};
+        num_dbs++;
+      }
+      op_db[i] = d;
+    }
+    RateLimitIdentities rlIdentities{dbs, num_dbs};
     status = authenticate(api_key, accessReqs, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
         drogon::HttpStatusCode::k200OK)) {
@@ -230,54 +269,33 @@ void BatchPKReadCtrl::batchPKRead(
       callback(resp);
       return;
     }
-    // A batch may mix databases but a transaction carries one identity, so
-    // each operation is billed to the identity its own database resolves
-    // to and pk_batch_read runs the operations of each identity in
-    // transactions of their own. Billing the whole batch to the first
-    // operation's database would let a caller meter reads of a capped
-    // project under an uncapped, or unmetered, project listed first.
-    std::vector<std::pair<std::string_view, unsigned int>> db_identity;
-    for (size_t i = 0; i < reqStructs.size(); i++) {
-      std::string_view db = reqStructs[i].path.db;
-      unsigned int identity_idx;
-      auto known = std::find_if(db_identity.begin(), db_identity.end(),
-        [db](const auto &entry) { return entry.first == db; });
-      if (known != db_identity.end()) {
-        identity_idx = known->second;
-      } else {
-        std::string identity =
-          get_rate_limit_identity(api_key, rlIdentities, db);
-        auto seen = std::find(identities.begin(), identities.end(), identity);
-        identity_idx = (unsigned int)(seen - identities.begin());
-        if (seen == identities.end()) {
-          identities.push_back(std::move(identity));
+    unsigned int num_identities = 0;
+    for (Uint32 d = 0; d < num_dbs; d++) {
+      std::string_view identity = get_rate_limit_identity(api_key, dbs[d]);
+      unsigned int k = 0;
+      while (k < num_identities &&
+             std::string_view(names[k], lens[k]) != identity) {
+        k++;
+      }
+      if (k == num_identities) {
+        names[k] = identity.data();
+        lens[k] = (unsigned int)identity.size();
+        num_identities++;
+      }
+      db_identity[d] = k;
+    }
+    if (num_identities > 1 || (num_identities == 1 && lens[0] != 0)) {
+      rl_identities.names = names;
+      rl_identities.lens = lens;
+      rl_identities.num = num_identities;
+      if (num_identities > 1) {
+        for (Uint32 i = 0; i < noOps; i++) {
+          op_identity[i] = db_identity[op_db[i]];
         }
-        db_identity.emplace_back(db, identity_idx);
-      }
-      if (identity_idx != 0 && op_identity.empty()) {
-        op_identity.assign(i, 0);
-      }
-      if (!op_identity.empty()) {
-        op_identity.push_back(identity_idx);
+        rl_identities.op_identity = op_identity;
       }
     }
   }
-  RS_RateLimitIdentities rl_identities{};
-  std::vector<const char*> identity_names;
-  std::vector<unsigned int> identity_lens;
-  if (identities.size() > 1 || (identities.size() == 1 &&
-                                !identities[0].empty())) {
-    for (const std::string &identity : identities) {
-      identity_names.push_back(identity.c_str());
-      identity_lens.push_back((unsigned int)identity.size());
-    }
-    rl_identities.names = identity_names.data();
-    rl_identities.lens = identity_lens.data();
-    rl_identities.num = (unsigned int)identity_names.size();
-    rl_identities.op_identity =
-      op_identity.empty() ? nullptr : op_identity.data();
-  }
-  ArenaMalloc amalloc(256 * 1024);
   // Execute
   {
     auto noOps = reqStructs.size();

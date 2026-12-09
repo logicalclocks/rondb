@@ -518,6 +518,21 @@ static RS_Status check_access(const UserDBs *userDBs,
   return CRS_Status::SUCCESS.status;
 }
 
+const std::string *find_rate_limit_identity(
+  const std::vector<std::pair<std::string, std::string>> &identities,
+  std::string_view db) {
+  std::vector<std::pair<std::string, std::string>>::const_iterator it =
+    std::lower_bound(identities.begin(), identities.end(), db,
+                     [](const std::pair<std::string, std::string> &entry,
+                        std::string_view key) {
+                       return std::string_view(entry.first) < key;
+                     });
+  if (it == identities.end() || it->first != db) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
 RS_Status APIKeyCache::find_and_validate(const std::string &prefix,
                                          const std::string &clientSecret,
                                          bool &keyFoundInCache,
@@ -609,23 +624,28 @@ RS_Status APIKeyCache::find_and_validate(const std::string &prefix,
       break;
     }
   }
-  // Copy out the project-user rate limit identities for the requested
-  // databases while we still hold the lock (username mode; the map is
-  // empty otherwise). Databases without an identity - reached by neither
-  // membership nor a store share, such as system dbs - are simply absent
-  // and run unmetered.
+  // Copy the project-user rate limit identities of the databases the
+  // request bills into its fixed buffers while we still hold the lock
+  // (username mode; the map is empty otherwise), so nothing is allocated
+  // here. Keys are lowercased project and feature store names, which fit
+  // PROJECT_PROJECTNAME_SIZE, so a longer name has no identity.
   if (rlIdentities != nullptr && db_access_ok &&
       !userDBs->rlIdentities.empty()) {
-    for (const TableAccessRequest &accessReq : accessReqs) {
-      std::string lower_db = std::string(accessReq.db);
-      if (contains_upper(lower_db)) {
-        std::transform(lower_db.begin(), lower_db.end(), lower_db.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
+    for (Uint32 i = 0; i < rlIdentities->count; i++) {
+      RateLimitIdentity &identity = rlIdentities->entries[i];
+      char lower_db[PROJECT_PROJECTNAME_SIZE];
+      if (identity.db.size() > sizeof(lower_db)) {
+        continue;
       }
-      auto identity_it = userDBs->rlIdentities.find(lower_db);
-      if (identity_it != userDBs->rlIdentities.end()) {
-        rlIdentities->per_db.emplace(std::move(lower_db),
-                                     identity_it->second);
+      for (size_t c = 0; c < identity.db.size(); c++) {
+        lower_db[c] = (char)std::tolower((unsigned char)identity.db[c]);
+      }
+      const std::string *found = find_rate_limit_identity(
+        userDBs->rlIdentities, std::string_view(lower_db, identity.db.size()));
+      if (found != nullptr) {
+        require(found->size() <= sizeof(identity.name));
+        memcpy(identity.name, found->data(), found->size());
+        identity.len = (Uint32)found->size();
       }
     }
   }
@@ -765,36 +785,56 @@ std::string make_rate_limit_identity(const std::string &project,
   return identity;
 }
 
+std::vector<std::pair<std::string, std::string>> make_rate_limit_identities(
+  const HopsworksUserGrants &grants) {
+  std::vector<std::pair<std::string, std::string>> identities;
+  // One entry per member project, keyed by the project's lowercased name,
+  // which is both its online database name and its feature store name
+  // (FeaturestoreController.setName lowercases the project name), so every
+  // endpoint resolves with the same lookup.
+  for (const std::string &project : grants.member_projects) {
+    std::string db = project;
+    to_lower(db);
+    identities.emplace_back(std::move(db),
+                            make_rate_limit_identity(project, grants.username));
+  }
+  // Databases reached only through a store share are billed to the owner's
+  // project that received the share - the same MySQL account Hopsworks
+  // grants the share to, so shared-store reads land in the bucket their SQL
+  // equivalent already uses instead of running unmetered.
+  for (const HopsworksSharedDbBilling &shared : grants.shared_db_billing) {
+    std::string db = shared.db;
+    to_lower(db);
+    identities.emplace_back(
+      std::move(db),
+      make_rate_limit_identity(shared.recipient_project, grants.username));
+  }
+  // Sorted for find_rate_limit_identity. A database that is both keeps its
+  // membership entry, which is the stronger relationship: the stable sort
+  // keeps it ahead of the share entry added after it, and unique keeps the
+  // first of the two.
+  std::stable_sort(identities.begin(), identities.end(),
+                   [](const std::pair<std::string, std::string> &a,
+                      const std::pair<std::string, std::string> &b) {
+                     return a.first < b.first;
+                   });
+  identities.erase(
+    std::unique(identities.begin(), identities.end(),
+                [](const std::pair<std::string, std::string> &a,
+                   const std::pair<std::string, std::string> &b) {
+                  return a.first == b.first;
+                }),
+    identities.end());
+  return identities;
+}
+
 RS_Status APIKeyCache::update_record(HopsworksUserGrants &grants,
                                      UserDBs *userDBs) {
   NDB_TICKS lastUpdated = NdbTick_getCurrentTicks();
-  // Project-user rate limit identities (RONDB-978, username mode): one
-  // entry per member project of this key's owner, keyed by the project's
-  // lowercased name - which is both its online database name and its
-  // feature store name (FeaturestoreController.setName lowercases the
-  // project name), so every endpoint resolves with the same lookup.
+  // Project-user rate limit identities (RONDB-978, username mode).
   userDBs->rlIdentities.clear();
   if (!grants.username.empty()) {
-    for (const std::string &project : grants.member_projects) {
-      std::string identity =
-        make_rate_limit_identity(project, grants.username);
-      std::string db = project;
-      to_lower(db);
-      userDBs->rlIdentities.emplace(std::move(db), std::move(identity));
-    }
-    // Databases reached only through a store share are billed to the owner's
-    // project that received the share - the same MySQL account Hopsworks
-    // grants the share to, so shared-store reads land in the bucket their SQL
-    // equivalent already uses instead of running unmetered. emplace() keeps
-    // the membership entry above when a database is both, which is the
-    // stronger relationship.
-    for (const HopsworksSharedDbBilling &shared : grants.shared_db_billing) {
-      std::string identity =
-        make_rate_limit_identity(shared.recipient_project, grants.username);
-      std::string db = shared.db;
-      to_lower(db);
-      userDBs->rlIdentities.emplace(std::move(db), std::move(identity));
-    }
+    userDBs->rlIdentities = make_rate_limit_identities(grants);
   }
   userDBs->userDBs.clear();
   for (std::string &db : grants.full_dbs) {
@@ -837,18 +877,21 @@ RS_Status APIKeyCache::update_record(HopsworksUserGrants &grants,
       globalConfigs.rateLimit.enable &&
       globalConfigs.rateLimit.identity == "username") {
     for (const std::string &db : userDBs->userDBs) {
-      if (userDBs->rlIdentities.find(db) == userDBs->rlIdentities.end()) {
+      if (find_rate_limit_identity(userDBs->rlIdentities, db) == nullptr) {
         report_unmetered_database(db);
       }
     }
     for (const std::string &db : userDBs->visibleDBs) {
-      if (userDBs->rlIdentities.find(db) == userDBs->rlIdentities.end()) {
+      if (find_rate_limit_identity(userDBs->rlIdentities, db) == nullptr) {
         report_unmetered_database(db);
       }
     }
-    for (const auto &kvp : userDBs->fineGrants) {
-      if (userDBs->rlIdentities.find(kvp.first) ==
-            userDBs->rlIdentities.end()) {
+    for (const std::pair<const std::string,
+                         std::unordered_map<std::string,
+                           std::unordered_set<std::string>>> &kvp :
+         userDBs->fineGrants) {
+      if (find_rate_limit_identity(userDBs->rlIdentities, kvp.first) ==
+            nullptr) {
         report_unmetered_database(kvp.first);
       }
     }
