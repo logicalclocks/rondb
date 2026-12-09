@@ -73,3 +73,9 @@ INSERT INTO
     table1
 VALUES
     ('"7"', "abc");
+
+-- empty value, which a CHAR column stores as spaces only
+INSERT INTO
+    table1
+VALUES
+    ("8", "");

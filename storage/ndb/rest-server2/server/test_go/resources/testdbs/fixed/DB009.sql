@@ -36,6 +36,12 @@ INSERT INTO
 VALUES
     (0, 0, 0);
 
+-- Values whose text needs MySQL's layout (RONDB-1170)
+INSERT INTO
+    float_table1
+VALUES
+    (3, 1234567, 0.00001);
+
 -- NULL values for non primary columns
 INSERT INTO
     float_table1

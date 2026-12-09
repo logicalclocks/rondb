@@ -27,6 +27,7 @@
 #include "src/rdrs_rondb_connection_pool.hpp"
 #include "src/ttl_purge.hpp"
 #include "src/status.hpp"
+#include "src/time_util.hpp"
 #include "storage/ndb/plugin/ndb_schema_dist.h"
 #include "include/my_murmur3.h"
 #include "include/my_systime.h"
@@ -44,38 +45,6 @@ extern EventLogger *g_eventLogger;
 #endif
 
 namespace {
-/*
- * TTL related
- * Lock-free UTC epoch-seconds -> broken-down MYSQL_TIME; twin of
- * Dbtup::ttl_utc_sec_to_TIME in DbtupExecQuery.cpp. glibc's gmtime_r() takes
- * the process-global tzset_lock on every call (even for UTC); this uses only
- * in-tree calendar arithmetic (get_date_from_daynr), so the purge worker never
- * touches that lock. Field-for-field equivalent to MySQL's
- * sec_to_TIME(out, t, 0) (the Time_zone_offset / my_tz_OFFSET0 path).
- */
-inline void ttl_utc_sec_to_TIME(time_t t, MYSQL_TIME *out) {
-  /* calc_daynr(1970, 1, 1) == 719528 (days from year 0 to the Unix epoch) */
-  const int64_t EPOCH_DAYNR = 719528;
-  int64_t days = t / 86400;
-  int32_t secs = static_cast<int32_t>(t % 86400);
-  if (secs < 0) { /* t < 0: normalize into [0, 86400) */
-    secs += 86400;
-    days -= 1;
-  }
-  unsigned int year, month, day;
-  get_date_from_daynr(days + EPOCH_DAYNR, &year, &month, &day);
-  out->neg = false;
-  out->second_part = 0;
-  out->year = year;
-  out->month = month;
-  out->day = day;
-  out->hour = secs / 3600;
-  out->minute = (secs % 3600) / 60;
-  out->second = secs % 60;
-  out->time_zone_displacement = 0;
-  out->time_type = MYSQL_TIMESTAMP_DATETIME;
-}
-
 /*
  * Partition-level shard ownership (sharded mode, i.e. mysql.ttl_purge_nodes
  * in use): shard s owns partition p of a table with hash h iff
@@ -1938,12 +1907,12 @@ retry_trx:
                   0);
               /*
                * TTL related
-               * Lock-free UTC conversion (see ttl_utc_sec_to_TIME) keeps the
+               * Lock-free UTC conversion (see utc_sec_to_TIME) keeps the
                * per-row purge loop off glibc's global tzset_lock.
                */
               const time_t tmp_t = (time_t)timestamp.m_tv_sec;
               MYSQL_TIME tmp;
-              ttl_utc_sec_to_TIME(tmp_t, &tmp);
+              utc_sec_to_TIME(tmp_t, &tmp);
               my_datetime_packed_to_binary(
                   TIME_to_longlong_datetime_packed(tmp),
                   encoded_curr_purge, 0);
@@ -2783,10 +2752,10 @@ Int64 TTLPurger::GetNow(unsigned char* encoded_now, bool timestamp,
   t_now = (t_now > (time_t)minus_sec) ? (t_now - (time_t)minus_sec) : 0;
   /*
    * TTL related
-   * Lock-free UTC conversion (see ttl_utc_sec_to_TIME) avoids glibc's
+   * Lock-free UTC conversion (see utc_sec_to_TIME) avoids glibc's
    * global tzset_lock.
    */
-  ttl_utc_sec_to_TIME(t_now, &curr_dt);
+  utc_sec_to_TIME(t_now, &curr_dt);
   packed_now = TIME_to_longlong_datetime_packed(curr_dt);
 
   if (timestamp) {
@@ -2896,10 +2865,10 @@ bool TTLPurger::IsNodeAlive(const unsigned char* encoded_last_active) {
   time_t t_now = (time_t)my_micro_time() / 1000000; /* second */
   /*
    * TTL related
-   * Lock-free UTC conversion (see ttl_utc_sec_to_TIME) avoids glibc's
+   * Lock-free UTC conversion (see utc_sec_to_TIME) avoids glibc's
    * global tzset_lock.
    */
-  ttl_utc_sec_to_TIME(t_now, &curr_dt);
+  utc_sec_to_TIME(t_now, &curr_dt);
 
   int res = my_time_compare(last_active_dt, curr_dt);
   if (res >= 0) {

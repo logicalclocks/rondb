@@ -51,7 +51,8 @@ class ScanRowSink {
 
 
 // Convert one column of a scanned row to JSON text, exactly as the /scan endpoint.
-void ScanColumnToJson(const NdbRecord *table_rec,
+// Returns false, with out empty, for DECIMAL bytes that are not a valid decimal.
+bool ScanColumnToJson(const NdbRecord *table_rec,
                       const char *row,
                       const NdbDictionary::Column *column,
                       std::vector<char> &out);

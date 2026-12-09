@@ -29,8 +29,22 @@
     */
 std::size_t extra_space(const std::string &s) noexcept;
 
+/*
+ * Writes the JSON string text of byte c to out, which must have room for 6
+ * bytes: c itself, a two-character escape (\" \\ \b \f \n \r \t), or \u00XX
+ * for any other byte below 0x20. Returns the number of bytes written.
+ */
+std::size_t escape_char(char c, char *out) noexcept;
+
 std::string escape_string(const std::string &s) noexcept;
 
-std::string unescape_string(const std::string &s) noexcept;
+/*
+ * Decodes the JSON escapes in s, the text between the quotes of a JSON
+ * string, into out. A \uXXXX escape, or a UTF-16 surrogate pair written as
+ * two of them, becomes the UTF-8 encoding of its code point. Returns false,
+ * leaving out unspecified, for a \u escape without 4 hex digits or with an
+ * unpaired surrogate. Any other escaped character stands for itself.
+ */
+bool unescape_string(const std::string &s, std::string &out) noexcept;
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_MYSTRING_HPP_

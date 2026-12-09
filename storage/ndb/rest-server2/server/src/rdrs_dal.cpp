@@ -29,6 +29,7 @@
 #include "pk_data_structs.hpp"
 #include "scan_metrics.hpp"
 #include "scan_row_sink.hpp"
+#include "time_util.hpp"
 
 #include <storage/ndb/include/ndb_global.h>
 #include <util/require.h>
@@ -1405,10 +1406,12 @@ typedef rapidjson::PrettyWriter<RJ_StringBuffer, RJ_Encoding, RJ_Encoding,
 
 using RJ_Writer = rapidjson::Writer<RJ_StringBuffer, RJ_Encoding, RJ_Encoding,
                                     RJ_Allocator, 0>;
-void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionary::Column* col,
+/* Returns false, having written nothing, for DECIMAL bytes that are not a
+ * valid decimal of the column's precision and scale. */
+bool WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionary::Column* col,
                           const char* binary) {
   if (unlikely(binary == nullptr)) {
-    return;
+    return true;
   }
   Uint16 varchar_len = 0;
   Int64 value_int64 = 0;
@@ -1491,27 +1494,10 @@ void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionar
       break;
     case NdbDictionary::Column::Timestamp2: {
       ///< 4 bytes + 0-3 fraction
-      uint32_t precision = col->getPrecision();
-      my_timeval myTV{};
-      my_timestamp_from_binary(&myTV, (const unsigned char *)field, precision);
-      Int64 epochIn = myTV.m_tv_sec;
-      time_t stdtime(epochIn);
-      struct tm time_info;
-      gmtime_r(&stdtime, &time_info);
-      MYSQL_TIME lTime  = {};
-      lTime.year        = time_info.tm_year + 1900;
-      lTime.month       = time_info.tm_mon + 1;
-      lTime.day         = time_info.tm_mday;
-      lTime.hour        = time_info.tm_hour;
-      lTime.minute      = time_info.tm_min;
-      lTime.second      = time_info.tm_sec;
-      lTime.second_part = myTV.m_tv_usec;
-      lTime.time_type   = MYSQL_TIMESTAMP_DATETIME;
-      char to[MAX_DATE_STRING_REP_LENGTH];
-      memset(to, 0, MAX_DATE_STRING_REP_LENGTH);
-      my_TIME_to_str(lTime, to, precision);
-      std::string time_str(to);
-      writer.String(time_str.data(), time_str.length());
+      char time_str[MAX_DATE_STRING_REP_LENGTH];
+      int time_len = timestamp2_to_str(
+        (const unsigned char *)field, col->getPrecision(), time_str);
+      writer.String(time_str, time_len);
       DEB_SCAN(time_str);
       break;
     }
@@ -1522,7 +1508,10 @@ void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionar
       int precision = col->getPrecision();
       int scale = col->getScale();
       int binLen = col->getSizeInBytesForRecord();
-      decimal_bin2str((void*)field, binLen, precision, scale, decStr, DECIMAL_MAX_STR_LEN_IN_BYTES);
+      if (unlikely(decimal_bin2str((void*)field, binLen, precision, scale, decStr,
+                                   DECIMAL_MAX_STR_LEN_IN_BYTES) != E_DEC_OK)) {
+        return false;
+      }
       writer.String(decStr);
       DEB_SCAN(decStr);
       break;
@@ -1627,7 +1616,7 @@ void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionar
           break;
         default:
           writer.String("Error: unknown array type");
-          return;
+          return true;
       }
       // Base64 output size: 4 * ceil(input_size / 3) + 1 for null terminator
       size_t base64_len = 4 * ((attrBytes + 2) / 3) + 1;
@@ -1676,10 +1665,10 @@ void WriteColumnData2Json(RJ_Writer& writer, Uint32 attrType, const NdbDictionar
       writer.String("Unexpected column type");
       break;
   }
-  return;
+  return true;
 }
 
-void ScanColumnToJson(const NdbRecord *table_rec,
+bool ScanColumnToJson(const NdbRecord *table_rec,
                       const char *row,
                       const NdbDictionary::Column *column,
                       std::vector<char> &out) {
@@ -1688,13 +1677,17 @@ void ScanColumnToJson(const NdbRecord *table_rec,
   if (NdbDictionary::isNull(table_rec, row, attrId)) {
     static const char kNull[] = "null";
     out.assign(kNull, kNull + 4);
-    return;
+    return true;
   }
   RJ_StringBuffer buffer;
   RJ_Writer writer(buffer);
   const char *field = NdbDictionary::getValuePtr(table_rec, row, attrId);
-  WriteColumnData2Json(writer, column->getType(), column, field);
+  if (unlikely(!WriteColumnData2Json(writer, column->getType(), column,
+                                     field))) {
+    return false;
+  }
   out.assign(buffer.GetString(), buffer.GetString() + buffer.GetSize());
+  return true;
 }
 
 bool ScanColumnRawBytes(const NdbRecord *table_rec,
@@ -2250,8 +2243,17 @@ RS_Status perform_scan(ScanReadParams& scan_params, Ndb* ndb_object, void* json_
             writer->Null();
           } else {
             const char* field = NdbDictionary::getValuePtr(table_rec, row_ptr, attrId);
-            WriteColumnData2Json(*writer, attrType, column, field);
+            if (unlikely(!WriteColumnData2Json(*writer, attrType, column, field))) {
+              status = RS_SERVER_ERROR(
+                  std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
+                  std::string(" Column: ") + column->getName());
+              break;
+            }
           }
+        }
+        if (unlikely(status.http_code != HTTP_CODE::SUCCESS)) {
+          // the row is incomplete; the response is the error
+          break;
         }
         writer->EndObject();
       }
@@ -2271,7 +2273,7 @@ RS_Status perform_scan(ScanReadParams& scan_params, Ndb* ndb_object, void* json_
       phase_start = NdbTick_getCurrentTicks();
     }
 
-    if (sink == nullptr) {
+    if (sink == nullptr && status.http_code == HTTP_CODE::SUCCESS) {
       writer->EndArray();
       writer->Key("rows");
       writer->Uint64(rows);
@@ -2409,8 +2411,17 @@ RS_Status perform_scan(ScanReadParams& scan_params, Ndb* ndb_object, void* json_
             writer->Null();
           } else {
             const char* field = NdbDictionary::getValuePtr(table_rec, row_ptr, attrId);
-            WriteColumnData2Json(*writer, attrType, column, field);
+            if (unlikely(!WriteColumnData2Json(*writer, attrType, column, field))) {
+              status = RS_SERVER_ERROR(
+                  std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
+                  std::string(" Column: ") + column->getName());
+              break;
+            }
           }
+        }
+        if (unlikely(status.http_code != HTTP_CODE::SUCCESS)) {
+          // the row is incomplete; the response is the error
+          break;
         }
         writer->EndObject();
       }
@@ -2430,7 +2441,7 @@ RS_Status perform_scan(ScanReadParams& scan_params, Ndb* ndb_object, void* json_
       phase_start = NdbTick_getCurrentTicks();
     }
 
-    if (sink == nullptr) {
+    if (sink == nullptr && status.http_code == HTTP_CODE::SUCCESS) {
       writer->EndArray();
       writer->Key("rows");
       writer->Uint64(rows);

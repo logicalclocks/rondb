@@ -1,0 +1,47 @@
+/*
+ * Copyright (C) 2026 Hopsworks AB
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301,
+ * USA.
+ */
+
+#ifndef STORAGE_NDB_REST_SERVER2_SERVER_SRC_TIME_UTIL_HPP_
+#define STORAGE_NDB_REST_SERVER2_SERVER_SRC_TIME_UTIL_HPP_
+
+#include <mysql_time.h>
+
+#include <ctime>
+
+/*
+ * UTC epoch seconds -> broken-down MYSQL_TIME, field-for-field equivalent to
+ * MySQL's sec_to_TIME(out, t, 0) (the Time_zone_offset / my_tz_OFFSET0
+ * path); second_part is 0. Thread-safe and lock-free: gmtime() returns one
+ * struct tm shared by all threads, and glibc's gmtime_r() takes the
+ * process-global tzset_lock on every call, even for UTC. This uses only
+ * in-tree calendar arithmetic (get_date_from_daynr).
+ */
+void utc_sec_to_TIME(time_t t, MYSQL_TIME *out);
+
+/*
+ * Writes the text of a TIMESTAMP2 column value as NDB stores it in a row (4
+ * bytes of seconds plus 0-3 fraction bytes) to `to`, which must hold
+ * MAX_DATE_STRING_REP_LENGTH bytes: "YYYY-MM-DD hh:mm:ss" in UTC, followed
+ * by `precision` fractional digits when precision > 0, NUL-terminated.
+ * Returns the length without the NUL. Thread-safe; does not allocate.
+ */
+int timestamp2_to_str(const unsigned char *data, unsigned int precision,
+                      char *to);
+
+#endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_TIME_UTIL_HPP_

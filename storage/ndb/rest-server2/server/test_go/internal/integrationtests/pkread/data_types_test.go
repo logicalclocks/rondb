@@ -601,6 +601,18 @@ func TestDataTypesFloat(t *testing.T) {
 			RespKVs:        validateColumns,
 		},
 
+		"selectLayout": {
+			PkReq: api.PKReadBody{
+				Filters:     testclient.NewFiltersKVs("id0", 3),
+				ReadColumns: testclient.NewReadColumns("col", 2),
+			},
+			Table:          "float_table1",
+			Db:             testDb,
+			HttpCode:       http.StatusOK,
+			ErrMsgContains: "",
+			RespKVs:        validateColumns,
+		},
+
 		"nullVals": {
 			PkReq: api.PKReadBody{
 				Filters:     testclient.NewFiltersKVs("id0", 2),
@@ -651,6 +663,18 @@ func TestDataTypesDouble(t *testing.T) {
 		"simple2": {
 			PkReq: api.PKReadBody{
 				Filters:     testclient.NewFiltersKVs("id0", 1),
+				ReadColumns: testclient.NewReadColumns("col", 2),
+			},
+			Table:          "double_table1",
+			Db:             testDb,
+			HttpCode:       http.StatusOK,
+			ErrMsgContains: "",
+			RespKVs:        validateColumns,
+		},
+
+		"fullPrecision": {
+			PkReq: api.PKReadBody{
+				Filters:     testclient.NewFiltersKVs("id0", 3),
 				ReadColumns: testclient.NewReadColumns("col", 2),
 			},
 			Table:          "double_table1",
@@ -1128,6 +1152,19 @@ func ArrayColumnTest(t *testing.T, table string, database string, isBinary bool,
 		"quotedPK": {
 			PkReq: api.PKReadBody{
 				Filters:     testclient.NewFiltersKVs("id0", testclient.EncodePkValue("\"7\"", isBinary, colWidth, padding)),
+				ReadColumns: testclient.NewReadColumns("col", 1),
+				OperationID: testclient.NewOperationID(5),
+			},
+			Table:          testTable,
+			Db:             testDb,
+			HttpCode:       http.StatusOK,
+			ErrMsgContains: "",
+			RespKVs:        validateColumns,
+		},
+
+		"emptyValue": { // spaces only in a CHAR column
+			PkReq: api.PKReadBody{
+				Filters:     testclient.NewFiltersKVs("id0", testclient.EncodePkValue("8", isBinary, colWidth, padding)),
 				ReadColumns: testclient.NewReadColumns("col", 1),
 				OperationID: testclient.NewOperationID(5),
 			},

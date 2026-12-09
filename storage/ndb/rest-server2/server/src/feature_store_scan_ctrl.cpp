@@ -444,8 +444,11 @@ class RootRowSink : public ScanRowSink {
       const NdbDictionary::Column *column = read_columns[i];
       bool needJson = !plan.entryNames.empty() ||
                       (plan.featureIndex >= 0 && plan.decoder == nullptr);
-      if (needJson) {
-        ScanColumnToJson(table_rec, row, column, json);
+      if (needJson &&
+          unlikely(!ScanColumnToJson(table_rec, row, column, json))) {
+        return RS_SERVER_ERROR(
+          std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
+          std::string(" Column: ") + column->getName());
       }
       for (const std::string &name : plan.entryNames) {
         out.entries[name] = json;

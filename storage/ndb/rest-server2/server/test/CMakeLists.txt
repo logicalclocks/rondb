@@ -80,6 +80,26 @@ NDB_ADD_EXECUTABLE(buffer_chain_test buffer_chain_test.cpp
 NDB_ADD_EXECUTABLE(json_parser_test json_parser_test.cpp
                    STATIC_NDBCLIENT)
 
+# RONDB-1169: TIMESTAMP2 to text, single-threaded and concurrent.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(time_util_test time_util_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1170: DOUBLE and FLOAT column text equals MySQL's SELECT text.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(float_format_test float_format_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1171: \uXXXX escapes in primary-key values decode to UTF-8;
+# malformed ones are rejected. Cluster-free.
+NDB_ADD_EXECUTABLE(pk_value_unescape_test pk_value_unescape_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1172: DATETIME, TIME, DECIMAL, integer and CHAR/VARCHAR column text
+# as MySQL's SELECT, written without operator new. Cluster-free.
+NDB_ADD_EXECUTABLE(pkr_append_test pkr_append_test.cpp
+                   STATIC_NDBCLIENT)
+
 TARGET_LINK_LIBRARIES(
   buffer_chain_test
   gtest_main
@@ -90,6 +110,39 @@ TARGET_LINK_LIBRARIES(
 
 TARGET_LINK_LIBRARIES(
   json_parser_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  time_util_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+  pthread
+)
+
+TARGET_LINK_LIBRARIES(
+  float_format_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  pk_value_unescape_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  pkr_append_test
   gtest_main
   ndbgeneral
   rdrs2_lib
@@ -176,6 +229,10 @@ add_test(NAME process_setup_test COMMAND process_setup_test)
 add_test(NAME buffer_manager_test COMMAND buffer_manager_test)
 add_test(NAME limits_test COMMAND limits_test)
 add_test(NAME buffer_chain_test COMMAND buffer_chain_test)
+add_test(NAME time_util_test COMMAND time_util_test)
+add_test(NAME float_format_test COMMAND float_format_test)
+add_test(NAME pk_value_unescape_test COMMAND pk_value_unescape_test)
+add_test(NAME pkr_append_test COMMAND pkr_append_test)
 add_test(NAME api_key_test COMMAND api_key_test)
 add_test(NAME feature_store_test COMMAND feature_store_test)
 add_test(NAME feature_store_scan_test COMMAND feature_store_scan_test)
