@@ -21129,6 +21129,35 @@ void Dblqh::execJOIN_AGG_NULL_ROW_REQ(Signal *signal) {
   }
 }
 
+Int32 Dblqh::joinAggFeedNullRow(Signal *signal, JoinAggregationState *state,
+                                JoinAggInterpreter *interp,
+                                const LeafProgram *leaf,
+                                const Uint32 *linked, Uint32 linkedLen) {
+  for (;;) {
+    const Int32 ret =
+        interp->processNullExtendedRow(c_tup->getAggAttrReadBuf(),
+                                       linked,
+                                       linkedLen,
+                                       getThreadId(),
+                                       jamBuffer(),
+                                       c_tup->getAggXfrmBuf(),  // D26
+                                       c_tup->getAggXfrmBufLen(),
+                                       c_tup,  // E-4
+                                       leaf);
+    if (likely(ret != AGG_EVICT_NEEDED)) {
+      return ret;
+    }
+    jam();
+    /* No eviction from a CTE materialization or an empty table: out of
+     * query memory. */
+    if (unlikely(state->m_cte_mode ||
+                 !sendEvictedAggGroup(signal, interp, state))) {
+      jam();
+      return ZJOIN_AGG_ALLOC_MEM_FAILED;
+    }
+  }
+}
+
 /* Test hook 5148 (PK-4): treat the park pool as exhausted once it holds
  * at least `extra` records, so the consumer error path runs with the
  * real pool far from full. */
@@ -21224,6 +21253,12 @@ void Dblqh::joinAggNullRowReqImpl(Signal *signal) {
   const Uint32 requestPtrI = req->requestPtrI;
   const Uint32 treeNodePtrI = req->treeNodePtrI;
   const Uint32 identWord = req->identWord;
+  /* null_row_batch_plan.md: the batch form carries rowCount
+   * [length][row] entries in section 0; rowCount 0 is the one-row form. */
+  const Uint32 rowCount =
+      (signal->getLength() >= JoinAggNullRowReq::BatchSignalLength)
+          ? req->rowCount
+          : 0;
 
   // The local DBSPJ or a parked replay may outlive the coordinator.
   // Reject before resolving or dereferencing shared aggregation state.
@@ -21337,7 +21372,7 @@ void Dblqh::joinAggNullRowReqImpl(Signal *signal) {
              getThreadId(), aggStateKey, requestPtrI, treeNodePtrI));
 
   /* Read linked attribute data from long section 0 (if present) */
-  if (unlikely(handle.m_cnt > 1)) {
+  if (unlikely(handle.m_cnt > 1 || (rowCount > 0 && handle.m_cnt != 1))) {
     jam();
     releaseSections(handle);
     JoinAggNullRowRef *ref =
@@ -21354,15 +21389,58 @@ void Dblqh::joinAggNullRowReqImpl(Signal *signal) {
   }
 
   Uint32 linked_len = 0;
+  Uint32 batchErr = 0;
   if (handle.m_cnt == 1) {
     jam();
     SegmentedSectionPtr sec_ptr;
     ndbrequire(handle.getSection(sec_ptr, 0));
     linked_len = sec_ptr.sz;
-    ndbrequire(linked_len <= sizeof(cattrInfoBuffer) / sizeof(Uint32));
-    copy(cattrInfoBuffer, sec_ptr.i);
+    if (rowCount == 0) {
+      jam();
+      ndbrequire(linked_len <= sizeof(cattrInfoBuffer) / sizeof(Uint32));
+      copy(cattrInfoBuffer, sec_ptr.i);
+    } else if (likely(rowCount <= JoinAggNullRowReq::MaxBatchRows &&
+                      linked_len <= ZATTR_BUFFER_SIZE)) {
+      jam();
+      /* The whole batch side by side in cattrInfoBuffer, as a CTE lookup
+       * batch keeps its sections there: an eviction uses cevictBuffer
+       * only.  Check that the rowCount entries fill the section exactly
+       * before any row is aggregated. */
+      copy(cattrInfoBuffer, sec_ptr.i);
+      Uint32 pos = 0;
+      for (Uint32 r = 0; r < rowCount; r++) {
+        if (unlikely(pos >= linked_len ||
+                     cattrInfoBuffer[pos] > linked_len - pos - 1)) {
+          jam();
+          batchErr = ZJOIN_AGG_PARENT_DATA_ERROR;
+          break;
+        }
+        pos += 1 + cattrInfoBuffer[pos];
+      }
+      if (unlikely(batchErr == 0 && pos != linked_len)) {
+        jam();
+        batchErr = ZJOIN_AGG_PARENT_DATA_ERROR;
+      }
+    } else {
+      jam();
+      batchErr = ZJOIN_AGG_PARENT_DATA_ERROR;
+    }
   }
   releaseSections(handle);
+  if (unlikely(batchErr != 0)) {
+    jam();
+    JoinAggNullRowRef *ref =
+      (JoinAggNullRowRef *)signal->getDataPtrSend();
+    ref->senderRef = reference();
+    ref->aggStateKey = aggStateKey;
+    ref->requestPtrI = requestPtrI;
+    ref->treeNodePtrI = treeNodePtrI;
+    ref->errorCode = batchErr;
+    ref->errorLine = __LINE__;
+    sendSignal(senderRef, GSN_JOIN_AGG_NULL_ROW_REF,
+               signal, JoinAggNullRowRef::SignalLength, JBB);
+    return;
+  }
 
   /* Select interpreter based on strategy.
    * Use instance 1 (thread 0) since this signal is routed to instance 1. */
@@ -21390,27 +21468,36 @@ void Dblqh::joinAggNullRowReqImpl(Signal *signal) {
   }
 
   Int32 ret = leafErr;
-retry:
   if (likely(leafErr == 0)) {
-    ret = interp->processNullExtendedRow(c_tup->getAggAttrReadBuf(),
-                                         cattrInfoBuffer,
-                                         linked_len,
-                                         getThreadId(),
-                                         jamBuffer(),
-                                         c_tup->getAggXfrmBuf(),  // D26
-                                         c_tup->getAggXfrmBufLen(),
-                                         c_tup,  // E-4
-                                         leaf);
-  }
-  if (ret == AGG_EVICT_NEEDED) {
-    jam();
-    /* No eviction from a CTE materialization or an empty table: out of
-     * query memory. */
-    if (likely(!state->m_cte_mode &&
-               sendEvictedAggGroup(signal, interp, state))) {
-      goto retry;
+    if (rowCount == 0) {
+      jam();
+      ret = joinAggFeedNullRow(signal, state, interp, leaf, cattrInfoBuffer,
+                               linked_len);
+    } else {
+      jam();
+      /* The entries were checked above.  A failing row ends the batch
+       * with a REF, which aborts the query, so the rows before it do not
+       * matter. */
+      Uint32 pos = 0;
+      for (Uint32 r = 0; r < rowCount; r++) {
+        if (ERROR_INSERTED(5167) && r == 1) {
+          jam();
+          /* Test hook: REF the second row of a batch, after one row of
+           * it has been aggregated. */
+          CLEAR_ERROR_INSERT_VALUE;
+          ret = ZJOIN_AGG_INTERPRETER_ERROR;
+          break;
+        }
+        const Uint32 rowLen = cattrInfoBuffer[pos];
+        ret = joinAggFeedNullRow(signal, state, interp, leaf,
+                                 &cattrInfoBuffer[pos + 1], rowLen);
+        if (unlikely(ret != 0)) {
+          jam();
+          break;
+        }
+        pos += 1 + rowLen;
+      }
     }
-    ret = ZJOIN_AGG_ALLOC_MEM_FAILED;
   }
   if (unlikely(ret != 0)) {
     jam();

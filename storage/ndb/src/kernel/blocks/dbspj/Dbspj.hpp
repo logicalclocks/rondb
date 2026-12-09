@@ -1064,6 +1064,12 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_statDfmBatches;
     Uint64 m_statKeysRemoved;
     /**
+     * NULL-extended rows sent for this scan, and the JOIN_AGG_NULL_ROW_REQ
+     * signals that carried them (null_row_batch_plan.md).
+     */
+    Uint64 m_statNullRows;
+    Uint32 m_statNullRowSignals;
+    /**
      * The query asked for dynamic first match on this scan
      * (QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH, set by
      * NdbQueryOptions::setDynamicFirstMatch). appendTreeNode uses it on an
@@ -1122,6 +1128,8 @@ class Dbspj : public SimulatedBlock {
           m_statBytes(0),
           m_statDfmBatches(0),
           m_statKeysRemoved(0),
+          m_statNullRows(0),
+          m_statNullRowSignals(0),
           m_dfmAsked(false),
           m_rangeCntSave(0),
           m_rangePtrISave(RNIL),
@@ -2213,6 +2221,30 @@ class Dbspj : public SimulatedBlock {
                             const RowPtr &,
                             Uint32 parentLevelAdjust = 0,
                             Uint64 nullNodes = 0);
+  /**
+   * RONDB-1124 (null_row_batch_plan.md): the NULL-extended rows that
+   * handleAggLeafScanComplete() collects for one JOIN_AGG_NULL_ROW_REQ
+   * of the batch form, as [length][row] entries in one section.
+   * m_sectionI is RNIL while the batch is empty; m_signals counts the
+   * batches sent so far.
+   */
+  struct NullRowBatch {
+    Uint32 m_sectionI;
+    Uint32 m_rows;
+    Uint32 m_words;
+    Uint32 m_signals;
+    NullRowBatch() : m_sectionI(RNIL), m_rows(0), m_words(0), m_signals(0) {}
+  };
+  Uint32 buildJoinAggNullRow(Ptr<Request>, Ptr<TreeNode>, const RowPtr &,
+                             Uint32 &sectionI, Uint32 parentLevelAdjust,
+                             Uint64 nullNodes);
+  Uint32 sendJoinAggNullRowReq(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                               Uint32 sectionI, Uint32 rowCount);
+  Uint32 appendJoinAggNullRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                              const RowPtr &, NullRowBatch &);
+  Uint32 flushJoinAggNullRows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                              NullRowBatch &);
+  void releaseJoinAggNullRows(NullRowBatch &);
   Uint32 propagateNullToAggLeaf(Signal *, Ptr<Request>, Ptr<TreeNode>,
                                 const RowPtr &);
   Uint32 handleAggAncestorComplete(Signal *, Ptr<Request>, Ptr<TreeNode>);

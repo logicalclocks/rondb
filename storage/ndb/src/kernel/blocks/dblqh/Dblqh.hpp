@@ -3632,6 +3632,15 @@ private:
                                     JoinAggregationState *state);
   void execJOIN_AGG_NULL_ROW_REQ(Signal* signal);
   void joinAggNullRowReqImpl(Signal* signal);
+  /* One NULL-extended row of a JOIN_AGG_NULL_ROW_REQ through the leaf
+   * program, evicting a group and trying again when the interpreter asks
+   * for it.  Returns 0, or what the interpreter returned
+   * (ZJOIN_AGG_ALLOC_MEM_FAILED when it may not evict) for the caller's
+   * joinAggFeedError(). */
+  Int32 joinAggFeedNullRow(Signal* signal, JoinAggregationState *state,
+                           JoinAggInterpreter *interp,
+                           const struct LeafProgram *leaf,
+                           const Uint32 *linked, Uint32 linkedLen);
   void execJOIN_AGG_SEND_CONF(Signal* signal);
   void execCTE_LOOKUP_REQ(Signal* signal);
   void cteLookupReqImpl(Signal* signal);

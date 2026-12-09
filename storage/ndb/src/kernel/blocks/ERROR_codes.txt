@@ -267,7 +267,11 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       takes one after an estimated 10 microseconds: every key is probed
       from a CONTINUEB of its own (continueCteLookupBatch). Cleared by
       the test.
-Next DBLQH 5167
+5167: REF the second row of a JOIN_AGG_NULL_ROW_REQ batch
+      (joinAggNullRowReqImpl, null_row_batch_plan.md), after the first
+      row of the batch has been aggregated; the query fails with 1253
+      (cleared when it fires)
+Next DBLQH 5168
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135
@@ -282,7 +286,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17547 (17530-17546 RonDB)
+Next DBSPJ 17549 (17530-17548 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1393,3 +1397,11 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
        SCAN_FRAGREQ is refused as with 17110 (schema version), and the
        request aborts with the first round's fragment closed (cleared when
        it fires)
+17547: appendJoinAggNullRow, the NULL rows of an aggregate scan leaf in
+       batches (null_row_batch_plan.md): batches of 3 rows as with 17548,
+       and OutOfSectionMemory on the first row after a batch has been
+       sent, so the request fails with NULL rows outstanding (cleared when
+       it fires)
+17548: appendJoinAggNullRow: at most 3 NULL rows per JOIN_AGG_NULL_ROW_REQ
+       batch instead of 32, so that small tables cross the batch boundary
+       (while set)

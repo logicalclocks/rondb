@@ -12845,6 +12845,12 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
 
   // Fast path: if all ranges matched, no NULL injection needed.
   Uint32 null_rows_sent = 0;
+  /**
+   * The unmatched rows go to DBLQH in batches, up to
+   * JoinAggNullRowReq::MaxBatchRows per JOIN_AGG_NULL_ROW_REQ
+   * (null_row_batch_plan.md). The last batch is sent after the walk.
+   */
+  NullRowBatch batch;
   if (treeNodePtr.p->m_agg_match_bitmask != nullptr && num_ranges > 0) {
     bool all_matched = true;
     Uint32 full_words = num_ranges / 32;
@@ -12920,9 +12926,12 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
                           corr_rows[ci].row_ptr);
               parentRow.m_src_correlation = target_corr;
               null_rows_sent++;
-              Uint32 err = sendJoinAggNullRow(signal, requestPtr,
-                                              treeNodePtr, parentRow);
+              Uint32 err = appendJoinAggNullRow(signal, requestPtr,
+                                                treeNodePtr, parentRow,
+                                                batch);
               if (unlikely(err != 0)) {
+                jam();
+                releaseJoinAggNullRows(batch);
                 return err;
               }
               break;
@@ -12958,17 +12967,27 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
       if (!matched) {
         jam();
         null_rows_sent++;
-        Uint32 err = sendJoinAggNullRow(signal, requestPtr,
-                                        treeNodePtr, parentRow);
+        Uint32 err = appendJoinAggNullRow(signal, requestPtr,
+                                          treeNodePtr, parentRow, batch);
         if (unlikely(err != 0)) {
+          jam();
+          releaseJoinAggNullRows(batch);
           return err;
         }
       }
       range_no++;
     }
   }
-  DEB_MATCH(("(%u)DBSPJ: total ranges=%u null_rows_sent=%u",
-             instance(), num_ranges, null_rows_sent));
+  {
+    const Uint32 err =
+        flushJoinAggNullRows(signal, requestPtr, treeNodePtr, batch);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+  DEB_MATCH(("(%u)DBSPJ: total ranges=%u null_rows_sent=%u signals=%u",
+             instance(), num_ranges, null_rows_sent, batch.m_signals));
 
 skip_null_row_injection:
   // Reset for next batch. Both bitmask and range_corrs are kept allocated
@@ -13321,6 +13340,104 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
                                  Uint32 parentLevelAdjust,
                                  Uint64 nullNodes) {
   jam();
+  Uint32 linkedPtrI = RNIL;
+  const Uint32 err = buildJoinAggNullRow(requestPtr, treeNodePtr, rowRef,
+                                         linkedPtrI, parentLevelAdjust,
+                                         nullNodes);
+  if (unlikely(err != 0)) {
+    jam();
+    releaseSection(linkedPtrI);
+    return err;
+  }
+  return sendJoinAggNullRowReq(signal, requestPtr, treeNodePtr, linkedPtrI,
+                               0);
+}
+
+/**
+ * buildJoinAggNullRow
+ *
+ * Append the NULL-extended row of 'rowRef' for the aggregate leaf
+ * 'treeNodePtr' to the section 'sectionI' (RNIL starts a new one): the
+ * leaf's attrParamPattern expanded from the parent row with table
+ * metadata, and for a CTE lookup a NULL entry for each of its result
+ * columns. On an error the section may hold part of the row; the caller
+ * releases it.
+ */
+Uint32 Dbspj::buildJoinAggNullRow(Ptr<Request> requestPtr,
+                                  Ptr<TreeNode> treeNodePtr,
+                                  const RowPtr &rowRef,
+                                  Uint32 &sectionI,
+                                  Uint32 parentLevelAdjust,
+                                  Uint64 nullNodes) {
+  DEB_MATCH(("(%u)DBSPJ buildJoinAggNullRow: treeNode=%u corr=0x%x",
+             instance(),
+             treeNodePtr.p->m_node_no,
+             rowRef.m_src_correlation));
+
+  if (ERROR_INSERTED(17537)) {  // See ERROR_codes.txt
+    jam();
+    errorInsertFired(treeNodePtr, "OutOfSectionMemory before the NULL row");
+    return DbspjErr::OutOfSectionMemory;
+  }
+
+  /* Expand attrParamPattern to get linked attribute data */
+  {
+    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
+                                               m_dependency_map_pool);
+    Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
+    bool hasNull;
+    const Uint32 err = expand(sectionI, pattern, rowRef, hasNull,
+                              true /* addTableMeta */, parentLevelAdjust,
+                              nullNodes, treeNodePtr.p->m_parentPtrI);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+
+  /* CTE_LOOKUP agg-feed null path: the success path's cteLookupAggFeed
+   * appends the source CTE's GB-key and aggregate-result columns to the
+   * linked buffer after the parent-expanded pattern.  On GROUP_NOT_FOUND
+   * there is no source row, so synthesize m_numResultCols NULL
+   * AttributeHeader entries here so that the downstream mainAgg's
+   * LoadLinkedColumn instructions find their positions. */
+  if (treeNodePtr.p->m_info == &g_CteLookupOpInfo) {
+    jam();
+    const Uint32 nCols = treeNodePtr.p->m_cteLookup_data.m_numResultCols;
+    const Uint32 *virtTypeInfo =
+        treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo;
+    if (unlikely(nCols > 0 && virtTypeInfo == nullptr)) {
+      jam();
+      return DbspjErr::InvalidTreeNodeSpecification;
+    }
+    for (Uint32 i = 0; i < nCols; i++) {
+      Uint32 entry[3];
+      entry[0] = virtTypeInfo[i * 2];
+      entry[1] = virtTypeInfo[i * 2 + 1];
+      AttributeHeader::init(&entry[2], i, 0);  // byteSize=0 → NULL
+      if (unlikely(!appendToSection(sectionI, entry, 3))) {
+        jam();
+        return DbspjErr::OutOfSectionMemory;
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * sendJoinAggNullRowReq
+ *
+ * Send the NULL-extended rows in 'sectionI' (RNIL: an empty row) to one
+ * of the DBLQH/DBQLQH instances of this node, in turn, and count the
+ * reply that the request now waits for. rowCount 0 sends the one-row form
+ * of JOIN_AGG_NULL_ROW_REQ, rowCount > 0 the batch form, whose section
+ * holds that many [length][row] entries. The section is the signal's, or
+ * released, also on an error.
+ */
+Uint32 Dbspj::sendJoinAggNullRowReq(Signal *signal, Ptr<Request> requestPtr,
+                                    Ptr<TreeNode> treeNodePtr,
+                                    Uint32 sectionI, Uint32 rowCount) {
+  jam();
   Uint32 nodeId = getOwnNodeId();
   /**
    * A TreeNode inside a CTE body feeds that CTE's aggregation, as its
@@ -13343,6 +13460,7 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     if (unlikely(cteIdx == RNIL ||
                  requestPtr.p->m_cteAggStateKeys == nullptr)) {
       jam();
+      releaseSection(sectionI);
       return DbspjErr::InternalError;
     }
     // Legacy keyed form; DBLQH resolves an RNIL key by the identity word
@@ -13353,64 +13471,12 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     ndbrequire(requestPtr.p->m_aggNodes.get(nodeId));
     aggStateKey = requestPtr.p->m_aggStateKeys[nodeId];
   }
-  DEB_MATCH(("(%u)DBSPJ sendJoinAggNullRow: treeNode=%u nodeId=%u "
-             "corr=0x%x",
+  DEB_MATCH(("(%u)DBSPJ sendJoinAggNullRowReq: treeNode=%u nodeId=%u "
+             "rows=%u",
              instance(),
              treeNodePtr.p->m_node_no,
              nodeId,
-             rowRef.m_src_correlation));
-
-  if (ERROR_INSERTED(17537)) {  // See ERROR_codes.txt
-    jam();
-    errorInsertFired(treeNodePtr, "OutOfSectionMemory before the NULL row");
-    return DbspjErr::OutOfSectionMemory;
-  }
-
-  /* Expand attrParamPattern to get linked attribute data */
-  Uint32 linkedPtrI = RNIL;
-  {
-    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
-                                               m_dependency_map_pool);
-    Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
-    bool hasNull;
-    Uint32 err = expand(linkedPtrI, pattern, rowRef, hasNull,
-                        true /* addTableMeta */, parentLevelAdjust,
-                        nullNodes, treeNodePtr.p->m_parentPtrI);
-    if (unlikely(err != 0)) {
-      jam();
-      releaseSection(linkedPtrI);
-      return err;
-    }
-  }
-
-  /* CTE_LOOKUP agg-feed null path: the success path's cteLookupAggFeed
-   * appends the source CTE's GB-key and aggregate-result columns to the
-   * linked buffer after the parent-expanded pattern.  On GROUP_NOT_FOUND
-   * there is no source row, so synthesize m_numResultCols NULL
-   * AttributeHeader entries here so that the downstream mainAgg's
-   * LoadLinkedColumn instructions find their positions. */
-  if (treeNodePtr.p->m_info == &g_CteLookupOpInfo) {
-    jam();
-    const Uint32 nCols = treeNodePtr.p->m_cteLookup_data.m_numResultCols;
-    const Uint32 *virtTypeInfo =
-        treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo;
-    if (unlikely(nCols > 0 && virtTypeInfo == nullptr)) {
-      jam();
-      releaseSection(linkedPtrI);
-      return DbspjErr::InvalidTreeNodeSpecification;
-    }
-    for (Uint32 i = 0; i < nCols; i++) {
-      Uint32 entry[3];
-      entry[0] = virtTypeInfo[i * 2];
-      entry[1] = virtTypeInfo[i * 2 + 1];
-      AttributeHeader::init(&entry[2], i, 0);  // byteSize=0 → NULL
-      if (unlikely(!appendToSection(linkedPtrI, entry, 3))) {
-        jam();
-        releaseSection(linkedPtrI);
-        return DbspjErr::OutOfSectionMemory;
-      }
-    }
-  }
+             rowCount));
 
   /* Build and send JOIN_AGG_NULL_ROW_REQ */
   JoinAggNullRowReq *req =
@@ -13434,13 +13500,19 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
             requestPtr.p->m_joinAggQueryTag, cteId,
             treeNodePtr.p->m_agg_leaf_index)
       : RNIL;
+  Uint32 signalLength = JoinAggNullRowReq::SignalLength;
+  if (rowCount > 0) {
+    jam();
+    req->rowCount = rowCount;
+    signalLength = JoinAggNullRowReq::BatchSignalLength;
+  }
 
   SectionHandle handle(this);
-  if (linkedPtrI != RNIL) {
+  if (sectionI != RNIL) {
     jam();
-    handle.m_ptr[0].i = linkedPtrI;
+    handle.m_ptr[0].i = sectionI;
     SegmentedSectionPtr ptr;
-    getSection(ptr, linkedPtrI);
+    getSection(ptr, sectionI);
     handle.m_ptr[0].p = ptr.p;
     handle.m_ptr[0].sz = ptr.sz;
     handle.m_cnt = 1;
@@ -13455,8 +13527,8 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
   }
   Uint32 ref = get_lqhkeyreq_ref(&c_tc->m_distribution_handle,
                                  m_round_robin_instance);
-  sendSignal(ref, GSN_JOIN_AGG_NULL_ROW_REQ, signal,
-             JoinAggNullRowReq::SignalLength, JBB, &handle);
+  sendSignal(ref, GSN_JOIN_AGG_NULL_ROW_REQ, signal, signalLength, JBB,
+             &handle);
 
   /* Track outstanding: one CONF expected */
   requestPtr.p->m_outstanding++;
@@ -13466,11 +13538,100 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     treeNodePtr.p->m_lookup_data.m_outstanding++;
   } else {
     jamDebug();
-    treeNodePtr.p->m_scanFrag_data.m_null_row_outstanding++;
-    jamDataDebug(treeNodePtr.p->m_scanFrag_data.m_null_row_outstanding);
+    ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+    data.m_null_row_outstanding++;
+    jamDataDebug(data.m_null_row_outstanding);
+    data.m_statNullRows += (rowCount > 0) ? rowCount : 1;
+    data.m_statNullRowSignals++;
   }
 
   return 0;
+}
+
+/**
+ * appendJoinAggNullRow
+ *
+ * Add the NULL-extended row of 'rowRef' to 'batch' as a [length][row]
+ * entry, and send the batch when it has MaxBatchRows rows or
+ * MaxBatchWords words. On an error the batch may hold part of a row; the
+ * caller releases it with releaseJoinAggNullRows().
+ */
+Uint32 Dbspj::appendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr,
+                                   const RowPtr &rowRef,
+                                   NullRowBatch &batch) {
+  if (ERROR_INSERTED(17547) && batch.m_signals > 0) {  // See ERROR_codes.txt
+    jam();
+    errorInsertFired(treeNodePtr,
+                     "OutOfSectionMemory after a batch of NULL rows");
+    return DbspjErr::OutOfSectionMemory;
+  }
+  const Uint32 lengthPos = batch.m_words;
+  const Uint32 placeholder = 0;
+  if (unlikely(!appendToSection(batch.m_sectionI, &placeholder, 1))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  const Uint32 err = buildJoinAggNullRow(requestPtr, treeNodePtr, rowRef,
+                                         batch.m_sectionI, 0, 0);
+  if (unlikely(err != 0)) {
+    jam();
+    return err;
+  }
+  SegmentedSectionPtr ptr;
+  getSection(ptr, batch.m_sectionI);
+  const Uint32 rowWords = ptr.sz - lengthPos - 1;
+  writeToSection(batch.m_sectionI, lengthPos, &rowWords, 1);
+  batch.m_words = ptr.sz;
+  batch.m_rows++;
+
+  Uint32 maxRows = JoinAggNullRowReq::MaxBatchRows;
+  if (ERROR_INSERTED(17548) || ERROR_INSERTED(17547)) {  // ERROR_codes.txt
+    jam();
+    maxRows = 3;
+  }
+  if (batch.m_rows >= maxRows ||
+      batch.m_words >= JoinAggNullRowReq::MaxBatchWords) {
+    jam();
+    return flushJoinAggNullRows(signal, requestPtr, treeNodePtr, batch);
+  }
+  return 0;
+}
+
+/**
+ * flushJoinAggNullRows
+ *
+ * Send the rows of 'batch', if any, in one JOIN_AGG_NULL_ROW_REQ of the
+ * batch form, and empty it.
+ */
+Uint32 Dbspj::flushJoinAggNullRows(Signal *signal, Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr,
+                                   NullRowBatch &batch) {
+  if (batch.m_rows == 0) {
+    jam();
+    ndbassert(batch.m_sectionI == RNIL);
+    return 0;
+  }
+  const Uint32 sectionI = batch.m_sectionI;
+  const Uint32 rows = batch.m_rows;
+  batch.m_sectionI = RNIL;
+  batch.m_rows = 0;
+  batch.m_words = 0;
+  batch.m_signals++;
+  return sendJoinAggNullRowReq(signal, requestPtr, treeNodePtr, sectionI,
+                               rows);
+}
+
+/**
+ * releaseJoinAggNullRows
+ *
+ * Drop the rows of 'batch' not sent yet, after an error.
+ */
+void Dbspj::releaseJoinAggNullRows(NullRowBatch &batch) {
+  releaseSection(batch.m_sectionI);
+  batch.m_sectionI = RNIL;
+  batch.m_rows = 0;
+  batch.m_words = 0;
 }
 
 /**
@@ -18643,7 +18804,8 @@ void Dbspj::scanFrag_printBatchStats(Ptr<Request> requestPtr,
       " fragment requests %u, continuations %u;"
       " rows %llu, bytes %llu, rows per round %llu;"
       " more: %u on rows, %u on bytes, %u other;"
-      " first match: %u batches on one fragment first, %llu keys removed",
+      " first match: %u batches on one fragment first, %llu keys removed;"
+      " NULL rows %llu in %u signals",
       instance(), requestPtr.i, treeNodePtr.p->m_node_no, kind,
       (treeNodePtr.p->m_cteId != RNIL) ? ", in a CTE body" : "",
       treeNodePtr.p->m_tableOrIndexId, data.m_fragCount,
@@ -18651,7 +18813,8 @@ void Dbspj::scanFrag_printBatchStats(Ptr<Request> requestPtr,
       data.m_statStarts, data.m_statNextRounds, rounds, data.m_statFragReqs,
       data.m_statNextReqs, data.m_statRows, data.m_statBytes, rowsPerRound,
       data.m_statMoreRows, data.m_statMoreBytes, data.m_statMoreOther,
-      data.m_statDfmBatches, data.m_statKeysRemoved);
+      data.m_statDfmBatches, data.m_statKeysRemoved, data.m_statNullRows,
+      data.m_statNullRowSignals);
 }
 
 void Dbspj::scanFrag_cleanup(Ptr<Request> requestPtr,

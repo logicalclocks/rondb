@@ -150,8 +150,9 @@ events arrive, and are not part of v1 (§6):
   - 17537 keeps its meaning: it fails the first row, in either form.
     `ndb_spj_robust_joinagg_null_row` covers the batch form through its
     scan query.
-  - **17547 (new):** OutOfSectionMemory on the first row after a flush,
-    so the request fails with rows outstanding.
+  - **17547 (new):** batches of 3 rows as with 17548, and
+    OutOfSectionMemory on the first row after a flush, so the request
+    fails with rows outstanding.
   - **17548 (new):** at most 3 rows per batch, so that small test tables
     cross the batch boundary.
 
@@ -162,20 +163,23 @@ events arrive, and are not part of v1 (§6):
   or identity, and parking.
 - **One-row form** (length 8): unchanged.
 - **Batch form** (length 9 and `rowCount` > 0):
-  1. **Check the whole section before aggregating any row:**
+  1. **Copy the section and check it before aggregating any row:**
+     - exactly one section, of at most `ZATTR_BUFFER_SIZE` words, copied
+       whole into `cattrInfoBuffer` and released, as a CTE lookup batch
+       does;
      - `rowCount` ≤ `MaxBatchRows`;
-     - the row lengths fill the section exactly;
-     - no row is longer than `cattrInfoBuffer`.
+     - the row lengths fill the section exactly.
 
      If any check fails, send REF with `ZJOIN_AGG_PARENT_DATA_ERROR`
-     (1255).
-  2. **Aggregate each row:** read it with a `SectionReader` into
-     `cattrInfoBuffer`, then run `processNullExtendedRow` with the same
-     leaf and the same evict-and-retry as the one-row form.
+     (1255), or `ZJOIN_AGG_INVALID_SECTION_COUNT` (1261) for a batch
+     without its section.
+  2. **Aggregate each row** from `cattrInfoBuffer` with
+     `joinAggFeedNullRow`: `processNullExtendedRow` with the same leaf and
+     the same evict-and-retry as the one-row form, which now uses it too.
      - Eviction uses `cevictBuffer` and the fields of the request are
        already in locals, as today.
-     - On the first error, release the section and send REF. The rows
-       before it are aggregated, but the REF aborts the query.
+     - On the first error, send REF. The rows before it are aggregated,
+       but the REF aborts the query.
   3. **Answer:** one CONF for the signal.
 - **Error insert 5167 (new):** REF at the second row of a batch, after
   one row has been aggregated.
@@ -252,7 +256,34 @@ events arrive, and are not part of v1 (§6):
 - Compare with 179/s and 10.36 ms. If the gain is small, the 5.8 ms was
   mostly the extra round, and the rotor (DFM-2 D4) comes next.
 
-## 8. Steps
+## 8. NB-1 (2026-12-09, not built yet)
+
+**Files:**
+- `JoinAgg.hpp`: `JoinAggNullRowReq::rowCount`, `BatchSignalLength`,
+  `MaxBatchRows`, `MaxBatchWords`.
+- `Dbspj.hpp` / `DbspjMain.cpp`:
+  - `NullRowBatch`;
+  - `sendJoinAggNullRow` split into `buildJoinAggNullRow` and
+    `sendJoinAggNullRowReq`;
+  - `appendJoinAggNullRow`, `flushJoinAggNullRows`,
+    `releaseJoinAggNullRows`;
+  - both walks of `handleAggLeafScanComplete`;
+  - `m_statNullRows` and `m_statNullRowSignals` in the DUMP 2651 line.
+- `Dblqh.hpp` / `DblqhMain.cpp`: the batch form in
+  `joinAggNullRowReqImpl`, and `joinAggFeedNullRow` for both forms.
+- `ERROR_codes.txt`: 5167, 17547, 17548.
+
+**Deviations from the plan:**
+- DBLQH copies the whole batch into `cattrInfoBuffer` instead of reading
+  row by row (N3). The batch is at most 4095 words plus one row, well
+  within `ZATTR_BUFFER_SIZE`.
+- 17547 also makes batches of 3 rows, since one error insert value is
+  set at a time and a flush must come before it fires.
+
+**To build and run:** the tests of §5 are NB-2. NB-1 alone needs the
+existing ones of §5.
+
+## 9. Steps
 
 - **NB-1:** N1-N3, the error inserts and the statistics (one commit).
 - **NB-2:** the tests of §5.
