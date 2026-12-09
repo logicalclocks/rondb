@@ -856,6 +856,10 @@ func TestTPCHSplitRonSQLHints(t *testing.T) {
 		{"frags_per_worker=2\n  PARALLEL_SCANS = 16\nWITH c AS (SELECT 1) SELECT 2;",
 			"frags_per_worker=2\n  PARALLEL_SCANS = 16", "WITH c AS (SELECT 1) SELECT 2;"},
 		{"SELECT 'PARALLEL_SCANS = 8 x' FROM part;", "", "SELECT 'PARALLEL_SCANS = 8 x' FROM part;"},
+		{"DYN_FIRST_MATCH = 0\nSELECT COUNT(*) FROM part;",
+			"DYN_FIRST_MATCH = 0", "SELECT COUNT(*) FROM part;"},
+		{"PARALLEL_SCANS = 8 dyn_first_match=1 WITH c AS (SELECT 1) SELECT 2;",
+			"PARALLEL_SCANS = 8 dyn_first_match=1", "WITH c AS (SELECT 1) SELECT 2;"},
 	} {
 		hints, statement := tpchSplitRonSQLHints(c.sql)
 		if hints != c.hints || statement != c.statement {

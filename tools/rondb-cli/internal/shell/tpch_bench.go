@@ -414,9 +414,10 @@ func tpchUsage() string {
                                             Queries: scan_agg, scan_rows, join_agg, join_rows
   .bench_tpch @<file> [T] [N] [engine]             The one statement of a file, run as a form is: a
                                             rewrite to try.  RonSQL hints the statement starts with
-                                            (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n) stay
-                                            off the MySQL side.  RonSQL only, in a database of
-                                            choice: .bench_ronsql @<file> [T] [N] [database]
+                                            (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n,
+                                            DYN_FIRST_MATCH = 0|1) stay off the MySQL side.
+                                            RonSQL only, in a database of choice:
+                                            .bench_ronsql @<file> [T] [N] [database]
   qN: the queries to run (q4, q4 q18 or q4,q18).  Every query when none is named.
   --outside: with indexes, also create the indexes that help a query and that the TPC-H rules do
               not allow (the order date as an index bound for Q3, Q5, Q8 and Q10).  A run warns
@@ -2120,11 +2121,12 @@ const tpchFileUsage = "usage: .bench_tpch @<file> [T] [N] [engine]"
 // tpchRonSQLHints matches the RonSQL statement hints a statement starts
 // with, which the MySQL server does not parse.
 var tpchRonSQLHints = regexp.MustCompile(
-	`(?is)^((?:\s*(?:FRAGS_PER_WORKER|PARALLEL_SCANS)\s*=\s*\d+)+)\s+(.*)$`)
+	`(?is)^((?:\s*(?:FRAGS_PER_WORKER|PARALLEL_SCANS|DYN_FIRST_MATCH)\s*=\s*\d+)+)\s+(.*)$`)
 
 // tpchSplitRonSQLHints returns the RonSQL statement hints a statement
-// starts with (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n) and the
-// statement without them, which is what the MySQL server takes.
+// starts with (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n,
+// DYN_FIRST_MATCH = 0|1) and the statement without them, which is what the
+// MySQL server takes.
 func tpchSplitRonSQLHints(sql string) (hints, statement string) {
 	m := tpchRonSQLHints.FindStringSubmatch(sql)
 	if m == nil {

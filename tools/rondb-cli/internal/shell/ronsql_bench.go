@@ -1473,10 +1473,13 @@ const ronsqlBenchFileUsage = "usage: .bench_ronsql @<file> [T] [N] [database]"
 // registry yet, a rewrite to try: the run has the warmup request, the loop
 // and the statistics of a named query, so its figures compare with theirs.
 //
-// The file holds one statement.  It is sent as written, with a semicolon
-// added when it ends without one (RonSQL wants one, executeRonSQL): no
-// placeholder is filled in.  A path may start with ~/ and has no blanks
-// (the shell splits a command at them).
+// The file holds one statement, with a semicolon added when it ends
+// without one (RonSQL wants one, executeRonSQL): no placeholder is filled
+// in.  RonSQL gets it as written; the MySQL server gets it without the
+// RonSQL hints it starts with (FRAGS_PER_WORKER, PARALLEL_SCANS,
+// DYN_FIRST_MATCH), which go into RonSQLPrefix as .bench_tpch @<file> does
+// (tpchSplitRonSQLHints).  A path may start with ~/ and has no blanks (the
+// shell splits a command at them).
 func ronsqlBenchFileQuery(path, database string) (*RonSQLBenchQuery, error) {
 	file := path
 	if strings.HasPrefix(file, "~/") {
@@ -1497,11 +1500,13 @@ func ronsqlBenchFileQuery(path, database string) (*RonSQLBenchQuery, error) {
 	if !strings.HasSuffix(sql, ";") {
 		sql += ";"
 	}
+	hints, statement := tpchSplitRonSQLHints(sql)
 	return &RonSQLBenchQuery{
-		Name:        filepath.Base(file),
-		Description: fmt.Sprintf("The statement of %s, in database %s", path, database),
-		Database:    database,
-		SQL:         sql,
+		Name:         filepath.Base(file),
+		Description:  fmt.Sprintf("The statement of %s, in database %s", path, database),
+		Database:     database,
+		SQL:          statement,
+		RonSQLPrefix: hints,
 	}, nil
 }
 
