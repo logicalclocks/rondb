@@ -4837,6 +4837,13 @@ class Dbdict : public SimulatedBlock {
 
   void packDatabaseIntoPages(SimpleProperties::Writer & w,
                              DatabasePtr db_ptr);
+  bool unpackDatabaseInfo(SectionHandle &handle,
+                          SegmentedSectionPtr &objInfoPtr,
+                          DictDatabaseInfo::Database &db,
+                          ErrorInfo &error);
+  bool toStoredUserName(bool master,
+                        DictDatabaseInfo::Database &db,
+                        ErrorInfo &error);
   Uint32 resolveAliasTarget(SchemaOpPtr op_ptr,
                             const char *alias_name,
                             const char *target,

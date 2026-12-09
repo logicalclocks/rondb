@@ -11743,8 +11743,8 @@ int runTransactionReleaseClearsUser(NDBT_Context *ctx, NDBT_Step *step) {
 /**
  * A user or alias name is stored as "$name" in MAX_DB_NAME_SIZE bytes with
  * its NUL, so DBDICT itself refuses a client name longer than
- * MAX_DB_NAME_SIZE - 2 or one that begins with '$', whatever the
- * management server checks first.
+ * MAX_DB_NAME_SIZE - 2 or one that begins with '$', in a CREATE, an ALTER
+ * or a DROP, whatever the management server checks first.
  */
 int runUserNameLimits(NDBT_Context *ctx, NDBT_Step *step) {
   DictDatabaseClient dict(&GETNDB(step)->get_ndb_cluster_connection());
@@ -11762,6 +11762,14 @@ int runUserNameLimits(NDBT_Context *ctx, NDBT_Step *step) {
   DICTDB_ONE(dict.createAlias("rl_alias", too_long),
              CreateTableRef::InvalidFormat);
   DICTDB_ONE(dict.createAlias("rl_alias", longest), 0);
+  /* ALTER and DROP refuse the same names: "$rl_alias" is not rl_alias. */
+  DICTDB_ONE(dict.alterAlias("$rl_alias", longest),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.dropAlias("$rl_alias"), CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.alterAlias(too_long, longest),
+             CreateTableRef::InvalidFormat);
+  DICTDB_ONE(dict.dropDatabase(too_long, true),
+             CreateTableRef::InvalidFormat);
   DICTDB_ONE(dict.dropAlias("rl_alias"), 0);
   DICTDB_ONE(dict.dropDatabase(longest, true), 0);
 

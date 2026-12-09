@@ -23,7 +23,7 @@
 # transaction are refused in either order, and the abort leaves no alias
 # and no count behind.
 # UserNameLimits: DBDICT itself refuses user and alias names longer than
-# 126 bytes or beginning with '$'.
+# 126 bytes or beginning with '$', in a CREATE, an ALTER or a DROP.
 # TransactionReleaseClearsUser: a closed NdbTransaction keeps no pointer to
 # the rate limit name its caller passed to setUserId.
 # UserRateChangeOncePerTrans: a schema transaction changes the allocated
