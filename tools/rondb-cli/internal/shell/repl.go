@@ -987,8 +987,10 @@ func (s *Shell) executeSQL(line string) error {
 
 	lower := strings.ToLower(strings.TrimSpace(line))
 
-	// Check if it's a SELECT or SHOW (returns rows)
-	if strings.HasPrefix(lower, "select") || strings.HasPrefix(lower, "show") || strings.HasPrefix(lower, "describe") || strings.HasPrefix(lower, "explain") {
+	// Check if it's a SELECT or SHOW (returns rows). A statement that starts
+	// with WITH is a SELECT over CTEs: run as an execute it printed
+	// "OK, 0 rows affected" and no rows.
+	if strings.HasPrefix(lower, "select") || strings.HasPrefix(lower, "with") || strings.HasPrefix(lower, "show") || strings.HasPrefix(lower, "describe") || strings.HasPrefix(lower, "explain") {
 		columns, rows, duration, err := s.mysqlClient.Query(line)
 		if err != nil {
 			return err
