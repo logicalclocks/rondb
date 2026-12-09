@@ -13,8 +13,7 @@
 # ("<- previous alias").
 #
 # Phase 2(a): an INNER or LEFT index scan written after lookups joins the
-# chain the same way.  Not in a statement that joins a CTE: there no scan
-# moves.  It hangs below the last lookup and keeps its key source, so the
+# chain the same way.  It hangs below the last lookup and keeps its key source, so the
 # lookups are read once for each row above them and not once for each row
 # of the scan, and an aggregation below the scan reads them (TPC-H Q9
 # written part, partsupp, supplier, nation, lineitem, orders).
@@ -72,6 +71,11 @@
 #      a matching order give a row with the name of their nation and a
 #      NULL c2 key.  (The table is small: the scan takes one batch.  The
 #      batches of such a scan are in testJoinAggScanBelowLookup C3, C4.)
+#   17 a CTE lookup beside the chain while the scan moves below nation.
+#      oc has a row for the customers 101..300, so the join with it
+#      removes a third of the customers.  Before the fix of
+#      Dbspj::buildExecPlan (RONDB-1124) it removed none: 60 orders a
+#      nation where MySQL has 40
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
@@ -79,9 +83,6 @@
 #      below scans)
 #   P6 rejection: an index scan does not move below a LEFT lookup
 #      (P3 to P5 are the names of the Phase 1b probes in the plan)
-#   P7 rejection: no index scan moves in a statement that joins a CTE.
-#      Run with the scan moved, the INNER CTE lookup beside the chain
-#      removed no row: the customers it has no row for were counted
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -530,6 +531,29 @@ LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
 LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey
 GROUP BY n.n_name, c2.c_nationkey|
 
+--echo
+--echo === sa-17: CTE lookup beside the chain, the scan moved below the lookup ===
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name|
+
 DELIMITER ;|
 
 --echo
@@ -557,14 +581,6 @@ DELIMITER ;|
 # stays its sibling; the aggregation on orders reads sa_dim.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT d.d_label, COUNT(*) AS cnt FROM customer AS c LEFT JOIN sa_dim AS d ON d.d_code = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY d.d_label;' 2>&1
-
---echo
---echo === sa-P7 (rejection): index scan after a lookup, a CTE joined beside them ===
-# oc has a row for the customers 101..300.  With a CTE in the statement the
-# scan of orders stays beside nation, so the aggregation on orders cannot
-# read nation.
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY n.n_name;' 2>&1
 
 --disable_query_log
 --disable_warnings

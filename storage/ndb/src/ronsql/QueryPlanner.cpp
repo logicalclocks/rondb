@@ -587,40 +587,22 @@ isChainableLookup(const JoinOp &op)
  * (star_schema_chain_plan.md Phase 2(a)): an INNER or LEFT scan.  An ANTI
  * scan stays below its key source.
  *
- * A LEFT scan in the middle of the chain needs data nodes with two fixes
- * of RONDB-1124 in DBSPJ, for which there is no version gate.  Without
- * them the aggregation reads NULL for the columns of a matched lookup
- * above a table without a row (Dbspj::appendFromParent), and a LEFT scan
- * of several batches gets NULL-extended rows too many
- * (Dbspj::cleanupBatch).  Both faults are there without this move too.
- *
- * No scan moves in a plan with a CTE op (Phase 3 of the plan).  With an
- * INNER CTE lookup beside the chain, customer, nation, CTE, orders, the
- * moved scan of orders ran for the customers the CTE has no row for too
- * (first run, 2026-12-09).  That was a fault of DBSPJ and not of the
- * move: an aggregating main query with a CTE got the parallel execution
- * plan, in which such a CTE lookup removes no row (Dbspj::buildExecPlan,
- * fixed in RONDB-1124).  The scan still stays, until a statement with a
- * CTE and a moved scan has been run on the fixed data nodes. */
+ * The shapes this makes rely on three fixes of RONDB-1124 in DBSPJ, for
+ * which there is no version gate:
+ *  - a LEFT scan in the middle of the chain: the aggregation read NULL
+ *    for the columns of a matched lookup above a table without a row
+ *    (Dbspj::appendFromParent), and a LEFT scan of several batches got
+ *    NULL-extended rows too many (Dbspj::cleanupBatch);
+ *  - a scan moved in a statement that joins a CTE: an aggregating main
+ *    query with a CTE got the parallel execution plan, in which an INNER
+ *    CTE lookup beside the chain removes no row (Dbspj::buildExecPlan).
+ * All three faults are there without this move too. */
 static bool
-isChainableScan(const JoinOp &op, bool plan_has_cte_op)
+isChainableScan(const JoinOp &op)
 {
-  if (op.type != JoinOp::INDEX_SCAN || plan_has_cte_op)
-    return false;
-  return op.match_type == JoinOp::INNER ||
-         op.match_type == JoinOp::LEFT_OUTER;
-}
-
-static bool
-planHasCteOp(const JoinPlan &plan)
-{
-  for (Uint32 i = 0; i < plan.num_ops; i++)
-  {
-    if (plan.ops[i].type == JoinOp::CTE_LOOKUP ||
-        plan.ops[i].type == JoinOp::CTE_SCAN)
-      return true;
-  }
-  return false;
+  return op.type == JoinOp::INDEX_SCAN &&
+         (op.match_type == JoinOp::INNER ||
+          op.match_type == JoinOp::LEFT_OUTER);
 }
 
 /* True if anc is op_idx or one of its tree ancestors. */
@@ -661,8 +643,7 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  * nation, lineitem`, where lineitem is keyed from partsupp and the
  * aggregation reads nation).  What moves:
  *  - a PK or unique-key lookup (Phase 1a);
- *  - an INNER or LEFT index scan, in a plan without a CTE op (Phase 2(a);
- *    isChainableScan says why not with a CTE).
+ *  - an INNER or LEFT index scan (Phase 2(a)).
  *    It becomes the chain's end, and since a scan is not a lookup, nothing
  *    written after it moves across it: a lookup keyed from above the scan
  *    stays beside it (Phase 2(b)), and so does a second scan (Phase 2(c)).
@@ -671,7 +652,6 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 void
 QueryPlanner::chainForAggregation(JoinPlan &plan)
 {
-  const bool has_cte_op = planHasCteOp(plan);
   Uint32 tail = 0;
   for (Uint32 i = 1; i < plan.num_ops; i++)
   {
@@ -681,7 +661,7 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
       tail = i;
       continue;
     }
-    if ((!isChainableLookup(op) && !isChainableScan(op, has_cte_op)) ||
+    if ((!isChainableLookup(op) && !isChainableScan(op)) ||
         op.num_key_cols == 0)
       continue;
     /* Every key source must be the chain's end or above it. */

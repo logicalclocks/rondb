@@ -764,6 +764,60 @@ NATION8	NULL	4	0
 NATION9	9	8	8
 NATION9	NULL	4	0
 
+=== sa-17: CTE lookup beside the chain, the scan moved below the lookup ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_name|
+n_name	cnt	keysum
+NATION0	40	32500
+NATION1	40	31540
+NATION10	40	31900
+NATION11	40	31940
+NATION12	40	31980
+NATION13	40	32020
+NATION14	40	32060
+NATION15	40	32100
+NATION16	40	32140
+NATION17	40	32180
+NATION18	40	32220
+NATION19	40	32260
+NATION2	40	31580
+NATION20	40	32300
+NATION21	40	32340
+NATION22	40	32380
+NATION23	40	32420
+NATION24	40	32460
+NATION3	40	31620
+NATION4	40	31660
+NATION5	40	31700
+NATION6	40	31740
+NATION7	40	31780
+NATION8	40	31820
+NATION9	40	31860
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
@@ -773,10 +827,6 @@ Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
 
 === sa-P6 (rejection): index scan after a LEFT lookup that the aggregation reads ===
-Error handling: RPE
-ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
-
-=== sa-P7 (rejection): index scan after a lookup, a CTE joined beside them ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)

@@ -28,8 +28,9 @@ not (§5a):
   the parallel execution plan, in which an INNER CTE lookup beside the
   path to the aggregation removes no row (§5a). Fixed in
   `Dbspj::buildExecPlan`; `spj_cte_lookup_beside_chain.test` gave the
-  wrong figures before and passes with it. Scans still do not move in
-  such a statement, as a precaution.
+  wrong figures before and passes with it. The precaution that kept
+  scans unmoved in such a statement was lifted after that (sa-17, which
+  passes).
 
 This replaces the F-fanout item in `cte_fix_plan.md` ("Deferred feature
 work") and the "Next phase: F-fanout and TPC-H Q9" item in
@@ -308,8 +309,8 @@ row, about 8,600 times. Before Phase 2(a) that order was refused:
 lineitem is keyed from partsupp, so it stayed beside supplier and nation,
 and the aggregation on orders could not read nation.
 
-**The rule.** One more kind of op may move in the §5 algorithm, in a plan
-without a CTE op: an INDEX_SCAN that is INNER or LEFT. The line
+**The rule.** One more kind of op may move in the §5 algorithm: an
+INDEX_SCAN that is INNER or LEFT. The line
 
 ```
   if i is not a PK_LOOKUP / UNIQUE_LOOKUP: continue           (stays put)
@@ -381,7 +382,9 @@ source. The moved scan becomes the chain's end.
     shape. CTE lookups are left out of this check.
   - No version gate (maintainer's decision): an older data node keeps the
     wrong NULLs.
-- **No scan moves in a plan with a CTE op (found 2026-12-09).**
+- **A scan moved in a statement with a CTE gave wrong rows at first
+  (found 2026-12-09), and no scan moved in a plan with a CTE op until
+  the cause was fixed.**
   `customer, nation, CTE, orders` with the scan of orders moved below
   nation and the INNER CTE lookup beside the chain counted the orders of
   every customer, also those the CTE has no row for (60 a nation where
@@ -414,8 +417,8 @@ source. The moved scan becomes the chain's end.
   CTE bodies, as they do today when the main query does not aggregate. No
   version gate. This changes the execution plan of every aggregating
   main query with a CTE, so the `ronsql_cte` suites are its regression.
-  The scans of such statements still do not move (a precaution; the case
-  that failed, `sa-P7`, would be the test).
+  With it the scans of such statements move like any other; the case
+  that failed is the value case `sa-17`.
 - Not moved: an ANTI scan, a child without an index, and anything across
   a LEFT lookup, a CTE lookup or a scan.
 - Join order stays the user's. This makes a better order possible to
@@ -609,7 +612,7 @@ the tables `sa_cut` and `sa_evt` for the bound case.
 | sa-P6 | an index scan does not move below a LEFT lookup: refused |
 | sa-15 | a LEFT lookup in the chain below a filtered INNER lookup, a LEFT lookup keyed from it: the NULL-extended row reads part |
 | sa-16 | a LEFT scan in the chain and a LEFT lookup keyed from it (one batch; C3 and C4 have the batches) |
-| sa-P7 | no scan moves in a statement that joins a CTE, so reading a lookup above the scan is refused |
+| sa-17 | a CTE lookup beside the chain while the scan moves below a lookup (the case that failed before the fix of `buildExecPlan`) |
 
 ### Phase 1b
 
