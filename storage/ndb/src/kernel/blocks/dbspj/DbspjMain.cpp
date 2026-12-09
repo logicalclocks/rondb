@@ -17158,7 +17158,13 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
             for (Uint32 i = 0; i < handle.m_cnt; i++) {
               signal_size += handle.m_ptr[i].sz;
             }
-            signal_size += NDB_ARRAY_SIZE(data.m_scanFragReq) + 1;
+            /* The length the signal is sent with below, user id and
+             * join aggregation words included.  With a fixed 1 for them
+             * a request up to two words longer was sent to a query
+             * thread and then fragmented, which sendFirstFragment
+             * refuses for a data node (RONDB-1124). */
+            signal_size +=
+                NDB_ARRAY_SIZE(data.m_scanFragReq) + var_index + agg_extra;
 
             if (signal_size <= MAX_SIZE_SINGLE_SIGNAL) {
               jam();
