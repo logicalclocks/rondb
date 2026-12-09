@@ -40876,7 +40876,8 @@ Dblqh::update_memory_usage(Uint32 tableId,
    * reach it through m_ldm_instance_used), so m_is_query_block is never set
    * here. The owning thread and the query threads update these records and
    * append quota reports concurrently, so the hash mutex is taken under the
-   * rule update_rate_usage and the execSEND_PACKED drain follow. */
+   * rule update_rate_usage and the execSEND_PACKED drain follow. No jam is
+   * recorded: this block's jam buffer belongs to the owning thread. */
   lock_database_hash();
   Uint32 tab_in_memory_page8k =
     tabPtr.p->m_in_memory_page8k += change_num_page8k;
@@ -40916,7 +40917,6 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40977,7 +40977,6 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
