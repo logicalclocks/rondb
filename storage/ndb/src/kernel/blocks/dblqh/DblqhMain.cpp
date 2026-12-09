@@ -40512,7 +40512,8 @@ Dblqh::update_memory_usage(Uint32 tableId,
    * reach it through m_ldm_instance_used), so m_is_query_block is never set
    * here. The owning thread and the query threads update these records and
    * append quota reports concurrently, so the hash mutex is taken under the
-   * rule update_rate_usage and the execSEND_PACKED drain follow. */
+   * rule update_rate_usage and the execSEND_PACKED drain follow, and no jam
+   * is recorded, for the reason update_rate_usage gives. */
   lock_database_hash();
   Uint32 tab_in_memory_page8k =
     tabPtr.p->m_in_memory_page8k += change_num_page8k;
@@ -40552,7 +40553,6 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40613,7 +40613,6 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jamNoBlock();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40631,13 +40630,13 @@ Dblqh::update_rate_usage(Uint32 tableId,
    * instance's records concurrently with each other, with the owning LDM
    * thread's charges and with its CREATE/DROP mutations of the hash and
    * pool. Every charge therefore takes the instance's database hash mutex,
-   * the convention the transaction hash follows, and records its jam in
-   * the executing thread's buffer (jamNoBlock), never in this block's,
-   * which belongs to the owning thread. The user is resolved by
-   * its raw id here, under the same mutex, instead of trusting a pool
-   * index cached at operation setup: a cached index could outlive a
-   * concurrent USER DROP and charge a released or reused record (the
-   * pool's magic check makes that a node failure).
+   * the convention the transaction hash follows. It records no jam: this
+   * block's jam buffer belongs to the owning thread, and the jam macro's
+   * owner check stops the node when another thread writes to it. The user
+   * is resolved by its raw id here, under the same mutex, instead of
+   * trusting a pool index cached at operation setup: a cached index could
+   * outlive a concurrent USER DROP and charge a released or reused record
+   * (the pool's magic check makes that a node failure).
    */
   lock_database_hash();
   DatabaseRecordPtr dbPtr;
@@ -40679,7 +40678,6 @@ Dblqh::update_rate_usage(Uint32 tableId,
         ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
         (milli_secs >= 50))) {
     /* Send report about changes to DBTC */
-    jamNoBlock();
     send_database_quota_rep(dbPtr, now);
   }
   unlock_database_hash();
