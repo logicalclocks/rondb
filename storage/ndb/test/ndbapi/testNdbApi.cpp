@@ -8015,6 +8015,86 @@ int runIgnoreDisconnectFromInvalidNodeTypes(NDBT_Context *ctx,
   return NDBT_OK;
 }
 
+enum WorkAfterCommit { WacKeyOp, WacKeyOpAsynch, WacScan, WacNone };
+static const char *const WorkAfterCommitName[] = {
+    "key operation", "asynch key operation", "scan", "nothing"};
+
+static void executeAfterCommitCallback(int res, NdbTransaction *,
+                                       void *data_ptr) {
+  *static_cast<int *>(data_ptr) = res;
+}
+
+/*
+ * Commits a write of row rowId, defines work on the committed transaction
+ * and executes it. Fails unless the execute returns -1 with error code
+ * expectedError.
+ */
+static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
+                                   int rowId, WorkAfterCommit work,
+                                   int expectedError) {
+  const NdbRecord *rec = tab->getDefaultRecord();
+  const Uint32 len = NdbDictionary::getRecordRowLength(rec);
+  std::unique_ptr<Uint8[]> row(new Uint8[len]());
+  HugoCalculator calc(*tab);
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHECKE(trans != nullptr, (*ndb));
+  CHECK(calc.setValues(row.get(), rec, rowId, 0) == 0);
+  CHECKE(trans->writeTuple(rec, (const char *)row.get(), rec,
+                           (const char *)row.get()) != nullptr,
+         (*trans));
+  CHECKE(trans->execute(NdbTransaction::Commit) == 0, (*trans));
+
+  if (work == WacKeyOp || work == WacKeyOpAsynch) {
+    CHECK(calc.setValues(row.get(), rec, rowId + 1, 0) == 0);
+    CHECKE(trans->insertTuple(rec, (const char *)row.get()) != nullptr,
+           (*trans));
+  } else if (work == WacScan) {
+    NdbScanOperation *sop = trans->getNdbScanOperation(tab);
+    CHECKE(sop != nullptr, (*trans));
+    CHECKE(sop->readTuples() == 0, (*sop));
+  }
+
+  int res;
+  if (work == WacKeyOpAsynch) {
+    res = 1;  // The callback sets 0 or -1
+    trans->executeAsynch(NdbTransaction::Commit, executeAfterCommitCallback,
+                         &res);
+    for (int i = 0; res == 1 && i < 100; i++) ndb->pollNdb(100);
+    CHECK(res != 1);
+  } else {
+    res = trans->execute(work == WacScan ? NdbTransaction::NoCommit
+                                         : NdbTransaction::Commit);
+  }
+  const int err = trans->getNdbError().code;
+  ndb->closeTransaction(trans);
+  if (res != -1 || err != expectedError) {
+    g_err << "Execute of " << WorkAfterCommitName[work]
+          << " after the commit returned " << res << " with error " << err
+          << ", expected -1 with error " << expectedError << endl;
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+int runExecuteAfterCommit(NDBT_Context *ctx, NDBT_Step *step) {
+  // Work defined on a committed transaction can never be sent. With
+  // nothing pending the execute keeps error 0, which ClusterJ's
+  // handleError takes as success
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  int result = NDBT_OK;
+  if (checkExecuteAfterCommit(ndb, tab, 0, WacKeyOp, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 2, WacKeyOpAsynch, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 4, WacScan, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 6, WacNone, 0) != NDBT_OK)
+    result = NDBT_FAILED;
+  return result;
+}
+
 NDBT_TESTSUITE(testNdbApi);
 TESTCASE("MaxNdb", "Create Ndb objects until no more can be created\n") {
   INITIALIZER(runTestMaxNdb);
@@ -8454,6 +8534,12 @@ TESTCASE("IgnoreDisconnectFromInvalidNodeTypes",
          "Test if disconnecting API nodes unknown to data nodes are"
          "ignored and does not make them crash") {
   STEP(runIgnoreDisconnectFromInvalidNodeTypes);
+}
+TESTCASE("ExecuteAfterCommit",
+         "Check that an execute of a key operation or scan defined on a "
+         "committed transaction fails with 4114, and of nothing with 0") {
+  STEP(runExecuteAfterCommit);
+  FINALIZER(runClearTable);
 }
 
 NDBT_TESTSUITE_END(testNdbApi)

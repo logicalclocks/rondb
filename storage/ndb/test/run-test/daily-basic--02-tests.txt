@@ -36,6 +36,10 @@ cmd: testNdbApi
 args: -n NdbRecordCICharPKUpdate T1
 max-time: 180
 
+cmd: testNdbApi
+args: -n ExecuteAfterCommit T1
+max-time: 180
+
 cmd: test_event
 args: -n Bug18703871 T1
 max-time: 180

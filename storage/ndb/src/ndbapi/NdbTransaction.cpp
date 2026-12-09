@@ -1345,6 +1345,17 @@ void NdbTransaction::executeAsynchPrepare(
       }
     } else {
       theSendStatus = sendABORTfail;
+      /*
+       * Work defined after the commit can never be sent, and without a
+       * code the execute fails with error 0. Only pending work gets 4114:
+       * an execute with nothing pending keeps error 0, which callers such
+       * as ClusterJ's handleError take as success.
+       */
+      if (theCommitStatus == Committed &&
+          (theFirstOpInList != nullptr || m_theFirstScanOperation != nullptr ||
+           m_firstQuery != nullptr)) {
+        setErrorCode(4114);
+      }
     }  // if
     if (theCommitStatus == Aborted) {
       DBUG_PRINT("exit", ("theCommitStatus: Aborted"));
