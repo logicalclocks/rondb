@@ -1,0 +1,173 @@
+# spj_cte_lookup_beside_chain
+#
+# An INNER CTE lookup that the aggregation does not read, joined beside
+# the path of tables that leads to the aggregation (RONDB-1124, found
+# 2026-12-09).  The CTE has a row for a part of the root rows only, so the
+# join with it removes root rows.
+#
+# The fault: Dbspj::buildExecPlan counted the aggregation leaves of the
+# whole request to tell a multi-leaf aggregation.  The leaf of a CTE body
+# was counted too, so every aggregating main query with a CTE had two and
+# was run by planParallelExec: the tables below one parent run in
+# parallel, and the CTE lookup without a row did not stop the table that
+# aggregates.  Seen on TPC-H data: customer, nation, CTE, region counted
+# all 30000 customers where 6546 have a row in the CTE.  Before the fix
+# all four cases below gave the figures of all 300 customers.
+#
+# oc has a row for the customers 101..300 (those with an order above
+# 1300): 200 of 300, the sum of their keys is 40100.  Without the CTE's
+# filter the counts are those of all 300 customers, key sum 45150.
+#
+#   cb-1  customer, CTE, orders: the CTE lookup and an index scan below
+#         the root; 5 orders a customer, so 1000 rows, key sum 200500
+#   cb-2  customer, CTE, nation: the CTE lookup and a lookup below the root
+#   cb-3  customer, CTE, nation, region: the CTE lookup first, region
+#         below nation
+#   cb-4  customer, nation, CTE, region: the CTE lookup after nation,
+#         region below nation
+#
+# Not here: the same inside a CTE body, a lookup beside the path to the
+# body's last table (orders, customer c2, customer c3 with a filter on
+# c2).  That fails with error 1869, with and without an aggregating main
+# query, for a reason of its own: only the tables between the body's root
+# and its last table are kept out of the body's aggregation program (E-8b
+# in storage/ndb/claude_files/dbspj/README.md), not a table beside them.
+#
+# Part A prints, for every case, the tables of RonSQL's plan and the rows
+# RonSQL and MySQL give, and does not stop at a difference.  Part B
+# compares, and fails at the first case that differs.
+#
+# For the data node's own view of the plan, build with DEBUG_CTE defined
+# in DbspjMain.cpp (line 83): it logs planSequentialExec or
+# planParallelExec for every request.
+#
+# Run:    ./mtr --suite=ronsql_cte spj_cte_lookup_beside_chain
+# Record: ./mtr --suite=ronsql_cte --record spj_cte_lookup_beside_chain
+
+--source include/have_ndb.inc
+
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--let $strict_diff=yes
+
+--source suite/ronsql_cte/include/cte_schema.inc
+--source suite/ronsql_cte/include/cte_data.inc
+
+--echo
+--echo ##### Part A: what RonSQL and MySQL give, case by case #####
+
+--echo
+--echo === cb-1: CTE lookup and an index scan below the root ===
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_1.out
+--let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey;
+--source suite/ronsql/include/ronsql_explain.inc
+--echo == RonSQL plan ==
+--exec grep -E "LOOKUP|SCAN|leaf" $EXPLAIN_FILE || true
+--remove_file $EXPLAIN_FILE
+--echo == RonSQL ==
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey;' 2>&1 || true
+--echo == MySQL ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey;
+
+--echo
+--echo === cb-2: CTE lookup and a lookup below the root ===
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_2.out
+--let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;
+--source suite/ronsql/include/ronsql_explain.inc
+--echo == RonSQL plan ==
+--exec grep -E "LOOKUP|SCAN|leaf" $EXPLAIN_FILE || true
+--remove_file $EXPLAIN_FILE
+--echo == RonSQL ==
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;' 2>&1 || true
+--echo == MySQL ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;
+
+--echo
+--echo === cb-3: CTE lookup first, then a lookup and a lookup below that one ===
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_3.out
+--let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
+--source suite/ronsql/include/ronsql_explain.inc
+--echo == RonSQL plan ==
+--exec grep -E "LOOKUP|SCAN|leaf" $EXPLAIN_FILE || true
+--remove_file $EXPLAIN_FILE
+--echo == RonSQL ==
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;' 2>&1 || true
+--echo == MySQL ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
+
+--echo
+--echo === cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_4.out
+--let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
+--source suite/ronsql/include/ronsql_explain.inc
+--echo == RonSQL plan ==
+--exec grep -E "LOOKUP|SCAN|leaf" $EXPLAIN_FILE || true
+--remove_file $EXPLAIN_FILE
+--echo == RonSQL ==
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;' 2>&1 || true
+--echo == MySQL ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
+
+--echo
+--echo ##### Part B: strict comparison #####
+
+DELIMITER |;
+
+--echo
+--echo === cb-1: CTE lookup and an index scan below the root ===
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey|
+
+--echo
+--echo === cb-2: CTE lookup and a lookup below the root ===
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey|
+
+--echo
+--echo === cb-3: CTE lookup first, then a lookup and a lookup below that one ===
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey|
+
+--echo
+--echo === cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
+FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey|
+
+DELIMITER ;|
+
+--source suite/ronsql_cte/include/cte_drop.inc

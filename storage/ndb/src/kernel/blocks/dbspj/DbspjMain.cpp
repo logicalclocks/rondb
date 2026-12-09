@@ -3410,13 +3410,25 @@ Uint32 Dbspj::buildExecPlan(Ptr<Request> requestPtr) {
    * ALL root-level nodes so each subtree gets its m_next_nodes
    * chains populated. Each root's subtree is disjoint.
    */
+  /**
+   * A multi-leaf aggregation is a main query with several aggregation
+   * leaves (validateAggregateFlags).  The leaf of a CTE body, which
+   * aggregates into the CTE, is not one of them.  Counted, it made every
+   * aggregating main query that has a CTE a multi-leaf one, run by
+   * planParallelExec: an INNER CTE lookup beside the path to the
+   * aggregation then ran in parallel with it and removed no row.
+   * `customer, CTE, orders` counted the orders of every customer, also of
+   * those the CTE has no row for (RONDB-1124,
+   * spj_cte_lookup_beside_chain.test).
+   */
   bool multiLeafAgg = false;
   if (requestPtr.p->isScan() &&
       (requestPtr.p->m_bits & Request::RT_AGGREGATE)) {
     Uint32 leafCount = 0;
     Ptr<TreeNode> tn;
     for (list.first(tn); !tn.isNull(); list.next(tn)) {
-      if (tn.p->m_bits & TreeNode::T_AGGREGATE_LEAF)
+      if ((tn.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
+          tn.p->m_cteId == RNIL)
         leafCount++;
     }
     multiLeafAgg = (leafCount > 1);
