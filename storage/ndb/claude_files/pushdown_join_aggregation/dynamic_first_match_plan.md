@@ -308,6 +308,12 @@ fragments in one round. D2 makes the rounds.
 - Query threads may share the scans of one fragment, so how much this
   matters is measured in P1, with a switch for the rotor that DFM-2
   adds (a DUMP for tests only).
+- **Note (2026-12-09): the premise does not hold, and the rotor is not
+  pursued.** `execDIH_SCAN_TAB_CONF` already offsets each request's
+  fragment list by `m_rootFragId × m_rootFragCnt` (`DbspjMain.cpp:15176`),
+  so the 4 requests of a Q22 start round 1 on 4 different orders
+  fragments. Only the heavy fragments per node stay the same from query to
+  query (`null_row_batch_plan.md` §10).
 
 ### D5 DBSPJ: switch, statistics, error inserts (DFM-1)
 
