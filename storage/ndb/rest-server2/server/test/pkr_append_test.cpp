@@ -280,6 +280,9 @@ TEST(PkrAppendTest, CharTrimsTrailingSpacesOnly) {
   EXPECT_EQ(char_text("  a b  ", latin1, true), "  a b");
   EXPECT_EQ(char_text("a\n  ", latin1, true), "a\\n");
   EXPECT_EQ(char_text("abc   ", latin1, false), "abc   ");
+  // a CHAR holding '' is stored as spaces only; SELECT returns ''
+  EXPECT_EQ(char_text("     ", latin1, true), "");
+  EXPECT_EQ(char_text("     ", latin1, false), "     ");
 }
 
 TEST(PkrAppendTest, LongCharCrossesConversionChunks) {

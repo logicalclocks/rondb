@@ -1161,6 +1161,19 @@ func ArrayColumnTest(t *testing.T, table string, database string, isBinary bool,
 			ErrMsgContains: "",
 			RespKVs:        validateColumns,
 		},
+
+		"emptyValue": { // spaces only in a CHAR column
+			PkReq: api.PKReadBody{
+				Filters:     testclient.NewFiltersKVs("id0", testclient.EncodePkValue("8", isBinary, colWidth, padding)),
+				ReadColumns: testclient.NewReadColumns("col", 1),
+				OperationID: testclient.NewOperationID(5),
+			},
+			Table:          testTable,
+			Db:             testDb,
+			HttpCode:       http.StatusOK,
+			ErrMsgContains: "",
+			RespKVs:        validateColumns,
+		},
 	}
 
 	pkTestMultiple(t, tests, isBinary)

@@ -396,12 +396,12 @@ static inline bool is_plain_json_ascii(const char *buff, Uint32 len) {
   return bad == 0;
 }
 
-/* Length after Append_char's trailing-space trim: trailing ' ' removed, but
- * an all-space (or empty) value is kept whole, as the general path does. */
+/* Length after Append_char's trailing-space trim; a value of spaces only
+ * trims to empty, as MySQL returns it. */
 static inline Uint32 trimmed_len(const char *buff, Uint32 len) {
   Uint32 end = len;
   while (end > 0 && buff[end - 1] == ' ') end--;
-  return end == 0 ? len : end;
+  return end;
 }
 
 /* The common case of FormatChar/Append_char: plain ASCII in an ASCII-based
@@ -569,12 +569,6 @@ RS_Status PKRResponse::Append_char(const char *fromBuff,
       len += escaped_len;
     }
     from = from_end_pos;
-  }
-  if (held_spaces > 0 && len == 0) {
-    if (held_spaces < remaining) {
-      memset(dst, ' ', held_spaces);
-    }
-    len = held_spaces;
   }
   // +1 for null terminator
   if (unlikely(len + 1 > remaining)) {
