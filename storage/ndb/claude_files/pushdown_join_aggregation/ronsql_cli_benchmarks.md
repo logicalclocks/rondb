@@ -524,9 +524,9 @@ text; rows in order when the statement has an ORDER BY, as a set otherwise.
 | Q6 revenue change | yes | | |
 | Q7 volume shipping | no | yes, one chain, the year of `l_shipdate` as a GROUP BY key ("Q7 and Q9" below) | same |
 | Q8 market share | yes, the official text: the derived table is merged, part first ("Q8 and Q9: the official text" below); needs the data node fix of 2026-11-30 (error 1872 with utf8mb4 without it, see "Q8" below) | | |
-| Q9 product type profit | yes, the official text: the derived table is merged ("Q8 and Q9: the official text" below) | | |
+| Q9 product type profit | yes, the official text: the derived table is merged ("Q8 and Q9: the official text" below) | yes, the same join with partsupp second, so that supplier and nation are read once for a partsupp row ("Join orders of 2026-12-09" below) | same |
 | Q10 returned items | yes (nation first) | yes, the revenue per customer in a CTE over the orders of the quarter, the 20 largest chosen in the CTE body ("Q10" below) | same |
-| Q11 important stock | yes (the 0.0001 moved out of the subquery) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
+| Q11 important stock | yes (the 0.0001 moved out of the subquery; both joins nation first since 2026-12-09, "Join orders of 2026-12-09" below) | yes, nation first, the join once in a CTE that the subquery reads ("Q11" below) | same (columns named `pk` and `v`) |
 | Q12 shipping modes | yes | | |
 | Q13 customer distribution | yes (the ON equality turned around; the derived table runs as a CTE) | yes, a CTE over orders grouped again, without customer | the group `c_count` 0 is missing, the client adds it |
 | Q14 promotion effect | no | yes, two CTEs without GROUP BY and their quotient in one aggregate ("Q14" below) | same (in doubles) |
@@ -550,8 +550,9 @@ Q21). Rewrites left a result for the client to finish until 2026-12-08:
 Q14 and Q17 ("Q14" and "Q17" below), Q7 and Q9, which had a column for
 each year ("Q7 and Q9" below), and Q8 and Q19, whose last step was a
 division and an addition ("Q8 and Q19" below). Q13 keeps a rewrite beside the
-original form because the rewrite is faster ("Q13" below), and so does
-Q10 since 2026-12-08 ("Q10" below). Q15 lost its
+original form because the rewrite is faster ("Q13" below), and so do
+Q10 since 2026-12-08 ("Q10" below) and Q9 since 2026-12-09 ("Join
+orders of 2026-12-09" below). Q15 lost its
 rewrite on 2026-12-08, when its original form ran and was the faster of
 the two ("Q15" below). Until 2026-12-02 (RONDB-1167 in the registry) 7
 ran in their original form and no official text passed RonSQL's parser.
@@ -2144,6 +2145,92 @@ texts of Q9 and Q8 on small tables.
 
 Not recorded as run: `.bench_tpch verify q8 q9` on the original forms.
 
+### Join orders of 2026-12-09: Q9 and Q11 faster, Q8 and Q10 tried
+
+RonSQL joins in the order written, so the order is part of the
+statement. A pass over the 22 queries on 2026-12-09 (RONDB-1124) looked
+for a better one. Two were found and entered, and two were tried and
+not entered. Scale factor 0.2, one thread, 100 requests, as the
+maintainer measured them that day:
+
+| Query | Form | Time | Before |
+|-------|------|------|--------|
+| Q9 | rewritten, new: part, partsupp, supplier, nation, lineitem, orders | 54.19 ms (p95 62.88), 175 rows; MySQL 250.04 ms | the official text, 104.97 ms on 2026-12-08 |
+| Q11 | original, both joins nation first | 5.72 ms (p95 6.72), 3415 rows; MySQL 7.13 ms | 221.86 ms with partsupp first, 2026-12-08 |
+| Q8 | part, partsupp, supplier, nation, lineitem, ...: not entered | 8.40 ms (p95 9.43), 2 rows | the official text, 9.45 ms on 2026-12-08 |
+| Q10 | original with orders first: fails | error 874 | 95.06 ms with nation first, 2026-12-08 |
+
+The "before" figures are of the day before and of other data node
+builds; no registry form was measured again in the runs of 2026-12-09.
+
+**Q11.** The original form followed the official FROM order, partsupp
+first: each of its two joins, the query and its scalar subquery,
+scanned the 160,000 rows of partsupp and looked up supplier and nation
+for every row. With the nation first each reads 80 suppliers through
+`idx_supplier_nationkey` and their partsupp rows through
+`idx_partsupp_suppkey`. Nothing but the FROM order changed, and the
+form went from 28 times MySQL's time to below it. The rewritten form
+(3.92 ms on 2026-12-08) runs the join once and stays.
+
+**Q9.** In the official order the tables after lineitem are four
+lookups for every lineitem of a part with "green" in its name. With
+partsupp second, supplier and nation are read once for a partsupp row,
+and lineitem takes both keys from partsupp through
+`idx_lineitem_partkey_suppkey`. That order was refused until
+2026-12-09: lineitem is keyed from partsupp, so it stayed beside
+supplier and nation in the join tree, and the aggregation on orders
+could not read nation. Since that day an index scan joins the chain of
+an aggregating join like a lookup does (`star_schema_chain_plan.md`,
+Phase 2(a)): lineitem hangs below nation and keeps partsupp as its key
+source. The time halves. The official text stays the original form, so
+Q9 has a rewrite again, with the rows and columns of the official text.
+
+```sql
+SELECT n.n_name AS nation,
+       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount)
+           - ps.ps_supplycost * l.l_quantity) AS sum_profit
+FROM part AS p
+JOIN partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey
+                  AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_name LIKE '%green%'
+GROUP BY n.n_name, o_year
+ORDER BY n.n_name, o_year DESC;
+```
+
+**Q8, not entered.** The same change of order saves the supplier and
+nation lookups of Q8 too, but its part type keeps one part in 150 and
+few lineitems are left to save on. 8.40 ms against the 9.45 ms of the
+day before is within what two days and two builds differ by, so the
+official text stays alone.
+
+**Q10, fails.** With an index scan in the chain, orders, customer,
+nation, lineitem is accepted: orders bounded by the quarter through
+`idx_orders_orderdate`, customer and nation by primary key, lineitem
+last. It fails at run time with error 874, "Too much attrinfo (e.g.
+scan filter) for scan in tuple manager". DBTUP refuses a scan with
+32768 words of attribute information or more (`ZATTR_BUFFER_SIZE`). As
+far as read from the code, and not confirmed by a trace: the seven
+GROUP BY columns of customer and nation, about 230 bytes with the
+address and the comment, are sent with the lineitem scan once for every
+parent row of a batch, and a batch of the orders of a quarter has too
+many. The original form, nation first, sends the same columns and runs,
+with lineitem below a scan of orders by customer. Q10's original form
+stays as it is, and its rewrite, which groups by `o_custkey` alone,
+stays the fast one.
+
+What this leaves open: a statement of this shape is accepted and then
+fails, where it was refused with a message before. Wide GROUP BY
+columns from the tables above a scan that is last are what to avoid
+until the scan's batch takes the size of those columns into account.
+
+Not recorded as run: `.bench_tpch verify` on the new forms of Q9 and
+Q11, and `go test ./internal/shell -run TestTPCH` on the registry.
+
 ### Partitioning of lineitem and partsupp
 
 Decided 2026-11-30: `.load_tpch` partitions `lineitem` by `l_orderkey` and
@@ -2381,7 +2468,7 @@ for Q10, so Q10 loses the most.
 | Index | For |
 |-------|-----|
 | `lineitem(l_partkey, l_suppkey)` | lineitem from part (Q9, Q17, Q19, Q20) |
-| `partsupp(ps_suppkey)` | partsupp from supplier (Q11 rewritten) |
+| `partsupp(ps_suppkey)` | partsupp from supplier (Q11, both forms) |
 | `nation(n_regionkey)` | nation from region (Q5 rewritten, Q8) |
 | `lineitem(l_receiptdate)` | Q12's receipt-date range instead of a scan of lineitem |
 

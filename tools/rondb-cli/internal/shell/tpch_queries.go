@@ -532,16 +532,22 @@ ORDER BY all_nations.o_year;`,
 		Num:     9,
 		Title:   "Product type profit",
 		Indexes: []string{"idx_lineitem_partkey_suppkey"},
-		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects a column, the " +
-			"year of o_orderdate and an arithmetic expression and only filters rows, so it is merged into the " +
-			"query: the year is a GROUP BY key and the expression the argument of the sum. Part comes first, " +
-			"filtered by its LIKE, then lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, " +
-			"orders and nation by their primary keys. partsupp and orders take their keys from lineitem and " +
-			"nation from supplier, so they would be branches; RonSQL chains them below supplier for the " +
-			"aggregation (star_schema_chain_plan.md, Phase 1a), and nation, the last table, has every table it " +
-			"reads above it. It took 104.97 ms (scale factor 0.2, one thread, 100 requests, 175 rows). The " +
-			"rewrite it replaces was the same statement without the derived table (106.19 ms) and was removed. " +
-			"ronsql_derived_expr dx-12 has the shape.",
+		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects a column, the year " +
+			"of o_orderdate and an arithmetic expression and only filters rows, so it is merged into the query: the " +
+			"year is a GROUP BY key and the expression the argument of the sum. Part comes first, filtered by its " +
+			"LIKE, then lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, orders and nation by " +
+			"their primary keys. partsupp and orders take their keys from lineitem and nation from supplier, so they " +
+			"would be branches; RonSQL chains them below supplier for the aggregation (star_schema_chain_plan.md, " +
+			"Phase 1a), and nation, the last table, has every table it reads above it. It took 104.97 ms (scale " +
+			"factor 0.2, one thread, 100 requests, 175 rows). The rewrite it replaced was the same statement without " +
+			"the derived table (106.19 ms) and was removed. ronsql_derived_expr dx-12 has the shape. The rewritten " +
+			"form of 2026-12-09 is the same join in another order: part, partsupp, supplier, nation, lineitem, " +
+			"orders. In the official order supplier, partsupp and nation are read once for every lineitem of a green " +
+			"part; here partsupp is scanned from part by its primary key, supplier and nation are read once for a " +
+			"partsupp row, and lineitem takes both keys from partsupp through idx_lineitem_partkey_suppkey. lineitem " +
+			"hangs below nation in the join tree, which an index scan can since that day (star_schema_chain_plan.md, " +
+			"Phase 2(a)); before, the order was refused. It took 54.19 ms (p95 62.88, 175 rows; the official text was " +
+			"not measured in the same run). ronsql_cte_dd_star_agg sa-10 has the shape.",
 		Official: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
 FROM (
   SELECT n.n_name AS nation,
@@ -574,20 +580,36 @@ FROM (
 ) AS profit
 GROUP BY profit.nation, profit.o_year
 ORDER BY profit.nation, profit.o_year DESC;`,
+		Rewritten: `SELECT n.n_name AS nation,
+       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS sum_profit
+FROM part AS p
+JOIN partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_name LIKE '%green%'
+GROUP BY n.n_name, o_year
+ORDER BY n.n_name, o_year DESC;`,
 	},
 	{
 		Num:     10,
 		Title:   "Returned item reporting",
 		Dialect: []string{"comma-join"},
-		Note: "Only one order puts the four tables on one chain: nation first. In the official order nation is " +
-			"joined from customer and becomes a branch beside orders and lineitem, and the aggregation is refused. " +
-			"Seven GROUP BY columns of customer and nation travel to every lineitem read, and the original form " +
-			"reads every customer and every order. The rewritten form has the revenue per customer in a CTE that " +
-			"starts at the orders of the quarter (idx_orders_orderdate); the 20 largest are chosen in the CTE " +
-			"body, in the data nodes, and customer and nation are read by primary key for those 20 (RONDB-1124: " +
-			"the revenue is an aggregate over an expression as a CTE output). o_custkey stands for the seven " +
-			"GROUP BY columns, which it determines. ronsql_cte_dd_orderby_limit_cte obc-22 and obc-23 have the " +
-			"shape.",
+		Note: "With lookups only in the chain, one order put the four tables on one chain: nation first. In the " +
+			"official order nation is joined from customer and became a branch beside orders and lineitem, and the " +
+			"aggregation was refused. Since 2026-12-09 an index scan joins the chain, so orders, customer, nation, " +
+			"lineitem is accepted too and would read only the orders of the quarter, but it fails with error 874, too " +
+			"much attribute information for a scan: as far as read from the code, the seven GROUP BY columns of " +
+			"customer and nation travel with the lineitem scan for every order of a batch, and a scan takes 32768 " +
+			"words. So the original form stays nation first. Seven GROUP BY columns of customer and nation travel to " +
+			"every lineitem read, and the original form reads every customer and every order. The rewritten form has " +
+			"the revenue per customer in a CTE that starts at the orders of the quarter (idx_orders_orderdate); the " +
+			"20 largest are chosen in the CTE body, in the data nodes, and customer and nation are read by primary " +
+			"key for those 20 (RONDB-1124: the revenue is an aggregate over an expression as a CTE output). o_custkey " +
+			"stands for the seven GROUP BY columns, which it determines. ronsql_cte_dd_orderby_limit_cte obc-22 and " +
+			"obc-23 have the shape.",
 		Official: `SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
        c_acctbal, n_name, c_address, c_phone, c_comment
 FROM customer, orders, lineitem, nation
@@ -637,14 +659,15 @@ ORDER BY rev.revenue DESC;`,
 		Title:   "Important stock identification",
 		Dialect: []string{"comma-join", "keyword-alias", "subquery-factor"},
 		Indexes: []string{"idx_partsupp_suppkey"},
-		Note: "In the original form the scalar subquery runs first, as its own statement; HAVING takes arithmetic " +
-			"on its result, a SELECT list does not, so the 0.0001 moves out of the subquery. That form scans " +
-			"partsupp twice (800k rows each at scale factor 1), and no MTR test has a join inside a scalar " +
-			"subquery. The rewritten form starts at the nation and runs the join once, in a CTE: the subquery " +
-			"reads the CTE, and the data nodes compare each part with its result, so only the parts that pass " +
-			"leave them (RONDB-1124; ronsql_cte_dd_subquery_cte has the shape). The columns are named pk and v. " +
-			"The comparison is made in doubles, MySQL's in DECIMAL: a part exactly at the limit can fall on the " +
-			"other side.",
+		Note: "In the original form the scalar subquery runs first, as its own statement; HAVING takes arithmetic on " +
+			"its result, a SELECT list does not, so the 0.0001 moves out of the subquery. Both of its joins start at " +
+			"the nation since 2026-12-09: 80 suppliers and their partsupp rows through idx_partsupp_suppkey, 5.72 ms " +
+			"at scale factor 0.2. In the official order, partsupp first, each join scanned partsupp and looked up " +
+			"supplier and nation for every row, and the form took 221.86 ms. No MTR test has a join inside a scalar " +
+			"subquery. The rewritten form runs the join once, in a CTE: the subquery reads the CTE, and the data " +
+			"nodes compare each part with its result, so only the parts that pass leave them (RONDB-1124; " +
+			"ronsql_cte_dd_subquery_cte has the shape). The columns are named pk and v. The comparison is made in " +
+			"doubles, MySQL's in DECIMAL: a part exactly at the limit can fall on the other side.",
 		Official: `SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS value
 FROM partsupp AS ps, supplier AS s, nation AS n
 WHERE ps.ps_suppkey = s.s_suppkey AND s.s_nationkey = n.n_nationkey
@@ -657,16 +680,16 @@ HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
     AND n2.n_name = 'GERMANY')
 ORDER BY value DESC;`,
 		Original: "SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS `value`" + `
-FROM partsupp AS ps
-JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
-JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+FROM nation AS n
+JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
 WHERE n.n_name = 'GERMANY'
 GROUP BY ps.ps_partkey
 HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
   SELECT SUM(ps2.ps_supplycost * ps2.ps_availqty)
-  FROM partsupp AS ps2
-  JOIN supplier AS s2 ON s2.s_suppkey = ps2.ps_suppkey
-  JOIN nation AS n2 ON n2.n_nationkey = s2.s_nationkey
+  FROM nation AS n2
+  JOIN supplier AS s2 ON s2.s_nationkey = n2.n_nationkey
+  JOIN partsupp AS ps2 ON ps2.ps_suppkey = s2.s_suppkey
   WHERE n2.n_name = 'GERMANY') * 0.0001
 ` + "ORDER BY `value` DESC;",
 		Rewritten: `WITH stock AS (
