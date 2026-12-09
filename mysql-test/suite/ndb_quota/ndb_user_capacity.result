@@ -1,6 +1,6 @@
-# Each node's threads, as ndbinfo counts them.
+# Each node's block threads, as ndbinfo counts them.
 SELECT node_id, COUNT(*) AS threads FROM ndbinfo.threads
-GROUP BY node_id ORDER BY node_id;
+WHERE thread_name <> 'send' GROUP BY node_id ORDER BY node_id;
 node_id	threads
 1	2
 2	4

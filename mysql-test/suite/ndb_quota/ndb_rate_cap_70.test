@@ -5,7 +5,7 @@
 # (create 50%, alter 70%) needed a create followed by an alter, and one
 # unit more is refused. See ndb_rate_cap.test for the default.
 
-let $threads = `SELECT MIN(n) FROM (SELECT node_id, COUNT(*) AS n FROM ndbinfo.threads GROUP BY node_id) AS t`;
+let $threads = `SELECT MIN(n) FROM (SELECT node_id, COUNT(*) AS n FROM ndbinfo.threads WHERE thread_name <> 'send' GROUP BY node_id) AS t`;
 let $cap = `SELECT $threads * 700000`;
 
 --exec $NDB_MGM -e "USER SET rl_big --rate-per-sec=$cap"

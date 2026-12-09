@@ -18,11 +18,12 @@
 # fallback used to assert at commit on such a node), a lowering that stays
 # over the cap, a lowering under it, and a drop.
 #
-# The pool is one million units per block and send thread of a node, one
-# ndbinfo.threads row each; every data node checks against its own, so the
-# smallest one is the cluster's.
+# The pool is one million units per block thread of a node, one
+# ndbinfo.threads row each; send threads, which run no metered work, are
+# not counted. Every data node checks against its own, so the smallest one
+# is the cluster's.
 
-let $threads = `SELECT MIN(n) FROM (SELECT node_id, COUNT(*) AS n FROM ndbinfo.threads GROUP BY node_id) AS t`;
+let $threads = `SELECT MIN(n) FROM (SELECT node_id, COUNT(*) AS n FROM ndbinfo.threads WHERE thread_name <> 'send' GROUP BY node_id) AS t`;
 let $cap = `SELECT $threads * 500000`;
 let $quarter = `SELECT $cap DIV 4`;
 let $rest = `SELECT $cap - $quarter`;

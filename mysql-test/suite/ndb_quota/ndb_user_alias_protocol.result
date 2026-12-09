@@ -13,12 +13,12 @@
 <<< num_rows: 10
 <<< 
 <<< Data node 1
-<<<   NumThreads = 13
+<<<   NumThreads = 11
 <<<   RateLimitBudgetPercent = 50
 <<<   AllocatedRatePerSec = <rate>
 <<< 
 <<< Data node 2
-<<<   NumThreads = 13
+<<<   NumThreads = 11
 <<<   RateLimitBudgetPercent = 50
 <<<   AllocatedRatePerSec = <rate>
 <<< 

@@ -2710,14 +2710,19 @@ void Dbdict::initCommonData() {
 
 }  // Dbdict::initCommonData()
 
-/* The block and send threads of this node, one ndbinfo.threads row each. */
+/**
+ * The block threads of this node (LDM, TC, receive, main and rep), one
+ * ndbinfo.threads row each: each hosts a query block that charges rate,
+ * and with no LDM threads the receive threads host DBLQH too. Send
+ * threads host no block and charge nothing, so they are not counted.
+ */
 Uint32 Dbdict::rateLimitThreadCount() {
-  return getNumThreads() + getNumSendThreads();
+  return getNumThreads();
 }
 
 /**
- * The pool is one million rate units per block and send thread of this
- * node; USER and DATABASE QUOTA objects may allocate percent of it.
+ * The pool is one million rate units per block thread of this node; USER
+ * and DATABASE QUOTA objects may allocate percent of it.
  */
 void Dbdict::setRateLimitBudget(Uint32 percent) {
   Uint32 tot_rates = rateLimitThreadCount() * 1000000;
