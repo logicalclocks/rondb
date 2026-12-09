@@ -284,6 +284,27 @@ static constexpr Uint32 LocalBatchRows = 990;
 static constexpr Uint32 LocalBatchBytes = 131072;
 
 /**
+ * RONDB-1124: the attribute information of one SCAN_FRAGREQ.
+ *
+ * DBTUP stores it as the scan's stored procedure and refuses 32768 words
+ * or more (ZATTR_BUFFER_SIZE in Dbtup.hpp, error 874,
+ * ZSTORED_TOO_MUCH_ATTRINFO_ERROR).  A scan with a parent that takes
+ * values from its parents gets a block of them with every range, one for
+ * each parent row, and the blocks of a fragment go in that fragment's
+ * request (scanFrag_appendRange, scanFrag_send).  No request gathers
+ * more than DBTUP takes:
+ * - the NDB API gives the scan above a batch whose rows fit at the
+ *   largest size of the values (NdbQueryOperationImpl::
+ *   calculateBatchedRows), and setLocalBatchSizes leaves that batch as
+ *   it is;
+ * - scanFrag_appendRange stops the query with DBTUP's error when a
+ *   fragment's blocks reach the limit all the same, as with a client
+ *   that set no such batch, before the request is built and sent.
+ */
+static constexpr Uint32 MaxScanAttrInfoWords = 32768;
+static constexpr Uint32 ScanAttrInfoTooLongError = 874;
+
+/**
  * The most rows of a batch of a scan of a CTE whose rows go to the NDB
  * API, and of any scan of a CTE on a node whose DBLQH sends all rows of a
  * batch from one signal (ndbd_support_cte_scan_rt_break).
@@ -2946,6 +2967,36 @@ void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
 
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
   Ptr<TreeNode> treeNodePtr;
+
+  /**
+   * The scans whose rows are the parent rows of a scan that gets a block
+   * of values with every range (T_ATTRINFO_CONSTRUCTED): the nearest
+   * scan above such a scan.  The NDB API has given each of them a batch
+   * whose rows fit in one request of the scan below
+   * (MaxScanAttrInfoWords), so its rows are taken as they are and not
+   * raised to LocalBatchRows.
+   */
+  TreeNodeBitMask feedsBlocks;
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_info != &g_ScanFragOpInfo ||
+        (treeNodePtr.p->m_bits & TreeNode::T_ATTRINFO_CONSTRUCTED) == 0) {
+      continue;
+    }
+    Uint32 parentPtrI = treeNodePtr.p->m_parentPtrI;
+    while (parentPtrI != RNIL) {
+      jam();
+      Ptr<TreeNode> parentPtr;
+      ndbrequire(m_treenode_pool.getPtr(parentPtr, parentPtrI));
+      if (parentPtr.p->isScan()) {
+        jam();
+        feedsBlocks.set(parentPtr.p->m_node_no);
+        break;
+      }
+      parentPtrI = parentPtr.p->m_parentPtrI;
+    }
+  }
+
   for (list.first(treeNodePtr); !treeNodePtr.isNull();
        list.next(treeNodePtr)) {
     const bool cteScan = (treeNodePtr.p->m_info == &g_CteScanOpInfo);
@@ -2986,6 +3037,11 @@ void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
         treeNodePtr.p->m_scanFrag_data.m_scanFragReq);
 
     Uint32 rows = MAX(req->batch_size_rows, LocalBatchRows);
+    if (feedsBlocks.get(treeNodePtr.p->m_node_no) &&
+        req->batch_size_rows != 0 && req->batch_size_rows < rows) {
+      jam();
+      rows = req->batch_size_rows;
+    }
     if (rows > budget) {
       jam();
       rows = budget;
@@ -15933,12 +15989,28 @@ Uint32 Dbspj::scanFrag_appendRange(Ptr<Request> requestPtr,
     /**
      * Set size of this parameter. Note that parameter 'isNull' is OK.
      */
+    Uint32 paramWords = 0;
     {
       SegmentedSectionPtr ptr;
       getSection(ptr, paramPtrI);
+      paramWords = ptr.sz;
       paramLen = ptr.sz - org_size;
     }
     writeToSection(paramPtrI, org_size, &paramLen, 1);
+
+    /* The request of this fragment will have the scan's own attribute
+     * information and these blocks (scanFrag_send).  Stop here when that
+     * is more than DBTUP takes (MaxScanAttrInfoWords). */
+    Uint32 programWords = 0;
+    if (treeNodePtr.p->m_send.m_attrInfoPtrI != RNIL) {
+      SegmentedSectionPtr attrInfoPtr;
+      getSection(attrInfoPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+      programWords = attrInfoPtr.sz;
+    }
+    if (unlikely(programWords + paramWords >= MaxScanAttrInfoWords)) {
+      jam();
+      return ScanAttrInfoTooLongError;
+    }
   }
   return 0;
 }

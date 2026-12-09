@@ -818,6 +818,54 @@ NATION7	40	31780
 NATION8	40	31820
 NATION9	40	31860
 
+=== sa-18: wide GROUP BY columns from a lookup above the scan ===
+== Query ==
+SELECT w.w_first, w.w_second, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN sa_wide AS w ON w.w_nation = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY w.w_first, w.w_second;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+SELECT w.w_first, w.w_second, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN sa_wide AS w ON w.w_nation = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY w.w_first, w.w_second|
+w_first	w_second	cnt	keysum
+first text of NATION0	second text of NATION0	60	45750
+first text of NATION1	second text of NATION1	60	44310
+first text of NATION10	second text of NATION10	60	44850
+first text of NATION11	second text of NATION11	60	44910
+first text of NATION12	second text of NATION12	60	44970
+first text of NATION13	second text of NATION13	60	45030
+first text of NATION14	second text of NATION14	60	45090
+first text of NATION15	second text of NATION15	60	45150
+first text of NATION16	second text of NATION16	60	45210
+first text of NATION17	second text of NATION17	60	45270
+first text of NATION18	second text of NATION18	60	45330
+first text of NATION19	second text of NATION19	60	45390
+first text of NATION2	second text of NATION2	60	44370
+first text of NATION20	second text of NATION20	60	45450
+first text of NATION21	second text of NATION21	60	45510
+first text of NATION22	second text of NATION22	60	45570
+first text of NATION23	second text of NATION23	60	45630
+first text of NATION24	second text of NATION24	60	45690
+first text of NATION3	second text of NATION3	60	44430
+first text of NATION4	second text of NATION4	60	44490
+first text of NATION5	second text of NATION5	60	44550
+first text of NATION6	second text of NATION6	60	44610
+first text of NATION7	second text of NATION7	60	44670
+first text of NATION8	second text of NATION8	60	44730
+first text of NATION9	second text of NATION9	60	44790
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

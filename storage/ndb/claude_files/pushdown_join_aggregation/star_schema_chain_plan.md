@@ -419,6 +419,43 @@ source. The moved scan becomes the chain's end.
   main query with a CTE, so the `ronsql_cte` suites are its regression.
   With it the scans of such statements move like any other; the case
   that failed is the value case `sa-17`.
+- **A scan that is last with wide values from above: error 874 (found
+  2026-12-09).** A scan with a parent gets a block of the values it
+  takes from its parents with every range, one for each parent row
+  (`Dbspj::scanFrag_appendRange`), and the blocks of a fragment go in
+  that fragment's request. DBTUP takes less than 32768 words of
+  attribute information for a scan (`ZATTR_BUFFER_SIZE`). With the scan
+  below lookups, the values of those lookups are in the block too: Q10
+  written orders, customer, nation, lineitem has the seven GROUP BY
+  columns of customer and nation in it, 250 words at their largest
+  size, for each of 990 orders a batch.
+  The limit stays (the maintainer's decision: no request gathers more
+  than 32768 words). The batch of the scan above is made to fit:
+  - the NDB API computes the largest block of a scan and the rows that
+    fit, with 4096 words set aside for the scan's own program
+    (`maxRangesOfScanRequest` in `NdbQueryOperation.cpp`), and the
+    nearest scan above takes the minimum in `calculateBatchedRows`;
+  - `Dbspj::setLocalBatchSizes` takes the API's rows for such a scan as
+    they are, and the API sends it at least DBSPJ's 990 when the blocks
+    allow, so a scan with narrow blocks has the batch it had;
+  - `Dbspj::scanFrag_appendRange` stops the query with 874 when a
+    fragment's blocks reach the limit all the same.
+
+  A wide block costs batch size: Q10's is 114 rows where 990 was the
+  rule. No wire change. `testJoinAggScanBelowLookup` D1 and
+  `ronsql_cte_dd_star_agg` sa-18 are the tests. Measured 2026-12-09 at
+  scale factor 0.2: Q10 with orders first runs in 35.54 ms, and Q10
+  with nation first went from 100.06 to 103.99 ms with 63% more
+  fragment scans (`ronsql_cli_benchmarks.md`).
+
+  Tried and not kept (2026-12-09): `Dbtup::scanCopyAttrinfo` puts the
+  whole cached section in the interpreter's buffer at every real-time
+  break of a scan, the program and the blocks of all ranges. A change
+  that copied the program and the block of the current range only, for
+  a scan from DBSPJ, gave no gain on Q10 (36.19 ms with it, 35.54 ms
+  without): with the batch limit a request has about 11,000 words, and
+  copying them is a few microseconds. The maintainer dropped it. A
+  request near the limit still copies about 128 kB at every break.
 - Not moved: an ANTI scan, a child without an index, and anything across
   a LEFT lookup, a CTE lookup or a scan.
 - Join order stays the user's. This makes a better order possible to

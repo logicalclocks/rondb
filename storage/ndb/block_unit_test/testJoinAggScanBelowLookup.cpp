@@ -85,6 +85,15 @@
  *   C4  C3 with two INNER lookups above the LEFT scan, the second of
  *       which also removes rows
  *
+ * A scan with a parent gets a block of the values it takes from its
+ * parents with every range, one for each parent row, and DBTUP takes
+ * less than 32768 words of attribute information for one scan request.
+ *
+ *   D1  B1 with a key of 240 bytes from the lookup: 990 parent rows a
+ *       batch, 68 words a block, are 67,000 words, more than DBTUP
+ *       takes (error 874).  The NDB API gives the scan above a batch
+ *       whose blocks fit (NdbQueryOperationImpl::calculateBatchedRows)
+ *
  * The tables are large enough for several batches at both scan levels.
  * All cases are run again with error insert 4041, which makes the data
  * nodes send groups before the scan is done, so that the API merges them.
@@ -209,7 +218,9 @@ class RowInserter {
  * sbl_root   6000 rows, each below one sbl_top row.  dim_id runs over
  *            0..49 and sbl_dim has 0..39, so an INNER join with sbl_dim
  *            removes a fifth of the rows.
- * sbl_dim    dim2_id runs over 0..9 and sbl_dim2 has 0..7.
+ * sbl_dim    dim2_id runs over 0..9 and sbl_dim2 has 0..7.  d_text is a
+ *            CHAR(60) in utf8mb4, 240 bytes in every row, with a text
+ *            for each d_label.
  * sbl_fact   1 to 5 rows for each root row whose id 4 does not divide;
  *            the others have none.  f_val is different in every row, so
  *            the COUNT and the SUM of a group tell which rows are in it.
@@ -237,7 +248,8 @@ static int setupSchema(MYSQL *conn) {
         "  id INT NOT NULL PRIMARY KEY,"
         "  d_label INT NOT NULL,"
         "  dim2_id INT NOT NULL,"
-        "  d_cut INT NOT NULL"
+        "  d_cut INT NOT NULL,"
+        "  d_text CHAR(60) CHARACTER SET utf8mb4 NOT NULL"
         ") ENGINE=NDB") != 0) return -1;
   if (runQuery(conn,
         "CREATE TABLE sbl_dim2 ("
@@ -276,8 +288,9 @@ static int setupSchema(MYSQL *conn) {
 
   RowInserter dim(conn, "sbl_dim");
   for (int id = 0; id < numDims; id++) {
-    snprintf(row, sizeof(row), "(%d, %d, %d, %d)", id, id % 5, id % 10,
-             id % 4);
+    snprintf(row, sizeof(row),
+             "(%d, %d, %d, %d, 'label %d %s')", id, id % 5, id % 10, id % 4,
+             id % 5, "of the dimension, forty characters long");
     if (dim.add(row) != 0) return -1;
   }
   if (dim.flush() != 0) return -1;
@@ -401,6 +414,18 @@ static int fetchGroups(NdbAggregator *agg, int numKeys,
       }
       if (col.is_null()) {
         text += "NULL|";
+        continue;
+      }
+      if (col.type() == NdbDictionary::Column::Char) {
+        /* A CHAR is padded with spaces to its full length; mysqld shows
+         * it without them. */
+        const char *bytes = col.data();
+        Uint32 len = col.byte_size();
+        while (len > 0 && (bytes[len - 1] == ' ' || bytes[len - 1] == 0)) {
+          len--;
+        }
+        text.append(bytes, len);
+        text += "|";
         continue;
       }
       if (col.type() != NdbDictionary::Column::Int) {
@@ -807,6 +832,15 @@ static const CaseSpec allCases[] = {
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id AND f.f_seq >= d.d_cut "
    "GROUP BY d.d_label, r.r_grp"},
+
+  {"D1 wide key", "sbl_root", 2,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   2, {{1, "d_text"}, {0, "r_grp"}},
+   2, "f_val", 30,
+   "SELECT d.d_text, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY d.d_text, r.r_grp"},
 
   /* C1: sbl_dim2 has no row for dim2_id 8 and 9. */
   {"C1 LEFT lookup in middle", "sbl_root", 3,

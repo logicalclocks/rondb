@@ -6440,6 +6440,91 @@ int NdbQueryOperationImpl::serializeParams(
   return 0;
 }  // NdbQueryOperationImpl::serializeParams
 
+/**
+ * RONDB-1124: the parent rows that fit in one request of a scan with a
+ * parent.
+ *
+ * DBSPJ sends such a scan, with every range, a block of the values the
+ * scan takes from its parents: the parameters of its filter and the
+ * linked projections of an aggregation (Dbspj::scanFrag_appendRange).  A
+ * block is a length word and, for each value, the table id, the schema
+ * version, an AttributeHeader and the value.  The blocks of all ranges of
+ * a fragment are in the attribute information of its SCAN_FRAGREQ, and
+ * DBTUP takes less than 32768 words of that (ZATTR_BUFFER_SIZE, error
+ * 874).  A scan gets a range for each row in a batch of the nearest scan
+ * above it, so that batch must not have more rows than fit.  TPC-H Q10
+ * with orders first, 990 orders a batch and seven columns of customer and
+ * nation for each, failed with 874.
+ *
+ * MaxScanAttrInfoWords is DBTUP's limit.  ScanProgramReserveWords is set
+ * aside for the scan's own program; a longer one can still get 874.
+ * LocalBatchRowsOfDbspj is DBSPJ's LocalBatchRows, the rows it gives a
+ * scan whose rows stay in the data nodes.
+ */
+static const Uint32 MaxScanAttrInfoWords = 32768;
+static const Uint32 ScanProgramReserveWords = 4096;
+static const Uint32 LocalBatchRowsOfDbspj = 990;
+static const Uint32 NoRowLimit = 0xffffffff;
+
+/* The words of a value in a block of DBSPJ, at the column's largest size */
+static Uint32 blockValueWords(const NdbLinkedOperandImpl &value) {
+  const NdbColumnImpl &column = value.getParentColumn();
+  const Uint32 valueWords = (column.m_attrSize * column.m_arraySize + 3) / 4;
+  return 3 + valueWords;
+}
+
+/**
+ * The ranges, one for each parent row, whose blocks fit in one request of
+ * the scan 'def' at the largest size of every value.  NoRowLimit for an
+ * operation that gets no block: a lookup, a scan without a parent, and a
+ * scan that takes no value from its parents.
+ */
+static Uint32 maxRangesOfScanRequest(const NdbQueryOperationDefImpl &def) {
+  if (!def.isScanOperation() || def.getParentOperation() == nullptr) {
+    return NoRowLimit;
+  }
+  const Vector<const NdbQueryOperandImpl *> &params =
+      def.getInterpretedParams();
+  const Vector<const NdbLinkedOperandImpl *> &linked =
+      def.getOptions().getLinkedProjection();
+  if (params.size() == 0 && linked.size() == 0) {
+    return NoRowLimit;
+  }
+  Uint32 blockWords = 1;
+  for (Uint32 i = 0; i < params.size(); i++) {
+    assert(params[i]->getKind() == NdbQueryOperandImpl::Linked);
+    blockWords += blockValueWords(
+        *static_cast<const NdbLinkedOperandImpl *>(params[i]));
+  }
+  for (Uint32 i = 0; i < linked.size(); i++) {
+    blockWords += blockValueWords(*linked[i]);
+  }
+  const Uint32 rows =
+      (MaxScanAttrInfoWords - ScanProgramReserveWords) / blockWords;
+  return (rows == 0) ? 1 : rows;
+}
+
+/**
+ * The rows a batch of the scan 'op' may have for the scans that get their
+ * ranges from it: its scan children and those of its lookup children.
+ * The least of maxRangesOfScanRequest() over them, NoRowLimit when none
+ * of them gets a block.
+ */
+static Uint32 maxRowsForChildScans(const NdbQueryOperationImpl &op) {
+  Uint32 rows = NoRowLimit;
+  for (Uint32 i = 0; i < op.getNoOfChildOperations(); i++) {
+    const NdbQueryOperationImpl &child = op.getChildOperation(i);
+    const NdbQueryOperationDefImpl &childDef = child.getQueryOperationDef();
+    const Uint32 childRows = childDef.isScanOperation()
+                                 ? maxRangesOfScanRequest(childDef)
+                                 : maxRowsForChildScans(child);
+    if (childRows < rows) {
+      rows = childRows;
+    }
+  }
+  return rows;
+}
+
 Uint32 NdbQueryOperationImpl ::calculateBatchedRows(
     const NdbQueryOperationImpl *closestScan) {
   const NdbQueryOperationImpl *myClosestScan;
@@ -6523,6 +6608,20 @@ Uint32 NdbQueryOperationImpl ::calculateBatchedRows(
   }
 
   if (m_operationDef.isScanOperation()) {
+    /**
+     * RONDB-1124: a scan below that gets a block of values with every
+     * range has a range for each row of a batch of this scan.  As for the
+     * 12-bit parent correlation id above, this is the rows of a fragment,
+     * and a request has fragsPerWorker of them.
+     */
+    const Uint32 blockRows = maxRowsForChildScans(*this);
+    if (blockRows != NoRowLimit) {
+      Uint32 rows = blockRows / getQuery().m_fragsPerWorker;
+      if (rows == 0) {
+        rows = 1;
+      }
+      maxBatchRows = MIN(maxBatchRows, rows);
+    }
     // Use this value for current op and all lookup descendants.
     m_maxBatchRows = maxBatchRows;
     // Return max(Unit32) to avoid interfering with batch size calculation
@@ -6764,6 +6863,30 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
         const Uint32 fragsPerWorker = getQuery().m_fragsPerWorker;
         batchRows = getMaxBatchRows() * fragsPerWorker;
         batchByteSize = getMaxBatchBytes() * fragsPerWorker;
+      }
+      /**
+       * RONDB-1124: the rows of this scan are the parent rows of a scan
+       * that gets a block of values with every range
+       * (maxRangesOfScanRequest).  DBSPJ takes the rows sent here as they
+       * are for such a scan, where it otherwise gives a scan whose rows
+       * stay in the data nodes at least its LocalBatchRows
+       * (Dbspj::setLocalBatchSizes).  So send what DBSPJ would have
+       * taken, within what fits.  A scan whose rows come to the API
+       * already has the limit in getMaxBatchRows().
+       */
+      {
+        const Uint32 blockRows = maxRowsForChildScans(*this);
+        if (blockRows != NoRowLimit) {
+          if (!def.isCteEmbedded() && def.isQueryAggregation()) {
+            batchRows = MAX(batchRows, LocalBatchRowsOfDbspj);
+          }
+          if (def.isCteEmbedded() || def.isQueryAggregation()) {
+            batchRows = MIN(batchRows, blockRows);
+            if (batchByteSize < batchRows) {
+              batchByteSize = batchRows;
+            }
+          }
+        }
       }
       assert(batchRows <= batchByteSize);
       assert(m_parallelism == Parallelism_max ||

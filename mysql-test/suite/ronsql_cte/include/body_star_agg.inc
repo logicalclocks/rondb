@@ -30,6 +30,8 @@
 #                join removes the customers of five nations
 #   sa_evt:      a row for each order: e_cust, e_day 0..6 and e_val, with
 #                an ordered index on (e_cust, e_day)
+#   sa_wide:     a row for each nation with two CHAR(60) columns in
+#                utf8mb4, 240 bytes each in every row
 #   lineitem gets an ordered index on (l_partkey, l_suppkey) for the scan
 #   from sa_partsupp
 #
@@ -76,6 +78,13 @@
 #      removes a third of the customers.  Before the fix of
 #      Dbspj::buildExecPlan (RONDB-1124) it removed none: 60 orders a
 #      nation where MySQL has 40
+#   18 wide GROUP BY columns from a lookup above the scan.  The scan of
+#      orders gets a block of the values it takes from its parents with
+#      every range, one for each customer: the two columns of sa_wide,
+#      127 words.  300 customers in one batch are 38,100 words, more
+#      than the 32768 DBTUP takes for one scan request (error 874, as
+#      TPC-H Q10 with orders first gave).  The NDB API gives the scan
+#      above a batch whose blocks fit, here 225 customers
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
@@ -135,6 +144,16 @@ INSERT INTO sa_cut
   SELECT n_nationkey, MOD(n_nationkey, 5) FROM nation WHERE n_nationkey < 20;
 INSERT INTO sa_evt
   SELECT o_orderkey, o_custkey, MOD(o_orderkey, 7), o_orderkey FROM orders;
+CREATE TABLE sa_wide (
+  w_nation TINYINT NOT NULL,
+  w_first  CHAR(60) CHARACTER SET utf8mb4 NOT NULL,
+  w_second CHAR(60) CHARACTER SET utf8mb4 NOT NULL,
+  PRIMARY KEY USING HASH (w_nation)
+) ENGINE=NDB;
+INSERT INTO sa_wide
+  SELECT n_nationkey, CONCAT('first text of ', n_name),
+         CONCAT('second text of ', n_name)
+  FROM nation;
 --enable_warnings
 --enable_query_log
 
@@ -554,6 +573,23 @@ JOIN oc ON oc.ck = c.c_custkey
 JOIN orders AS o ON o.o_custkey = c.c_custkey
 GROUP BY n.n_name|
 
+--echo
+--echo === sa-18: wide GROUP BY columns from a lookup above the scan ===
+let $QUERY=
+SELECT w.w_first, w.w_second, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN sa_wide AS w ON w.w_nation = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY w.w_first, w.w_second;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+--sorted_result
+SELECT w.w_first, w.w_second, COUNT(*) AS cnt, SUM(o.o_orderkey) AS keysum
+FROM customer AS c
+JOIN sa_wide AS w ON w.w_nation = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY w.w_first, w.w_second|
+
 DELIMITER ;|
 
 --echo
@@ -584,6 +620,7 @@ DELIMITER ;|
 
 --disable_query_log
 --disable_warnings
+DROP TABLE sa_wide;
 DROP TABLE sa_evt;
 DROP TABLE sa_cut;
 DROP TABLE sa_dim;
