@@ -74,6 +74,7 @@ NDB_ADD_EXECUTABLE(testInterpreterTypedRegs testInterpreterTypedRegs.cpp NDBTEST
 NDB_ADD_EXECUTABLE(testOuterJoinAggNdbApi testOuterJoinAggNdbApi.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
 NDB_ADD_EXECUTABLE(testMultiOuterJoinAggNdbApi testMultiOuterJoinAggNdbApi.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
 NDB_ADD_EXECUTABLE(testJoinAggScanScan testJoinAggScanScan.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
+NDB_ADD_EXECUTABLE(testJoinAggScanBelowLookup testJoinAggScanBelowLookup.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
 NDB_ADD_EXECUTABLE(testExistenceJoinAgg testExistenceJoinAgg.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
 NDB_ADD_EXECUTABLE(testStarJoinAgg testStarJoinAgg.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
 NDB_ADD_EXECUTABLE(testStarJoinAggSpj testStarJoinAggSpj.cpp NDBTEST NDBCLIENT MYSQLCLIENT)
