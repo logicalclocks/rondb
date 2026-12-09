@@ -60,14 +60,16 @@ EOF
 
 # The statistics lines the statement's RonSQL runs printed.  Wait up to
 # 30 s for as many as there were runs, then a little longer for more.
---let NB_CASE = $nb_case
---let NB_RUNS = $_nb_runs
+# mysqltest variable names ignore case: NB_CASE would be $nb_case itself,
+# and would reach the environment as nb_case.
+--let NB_STAT_CASE = $nb_case
+--let NB_STAT_RUNS = $_nb_runs
 --perl
 use strict;
 use warnings;
 use Time::HiRes qw(sleep time);
-my $case = $ENV{NB_CASE};
-my $runs = $ENV{NB_RUNS};
+my $case = $ENV{NB_STAT_CASE};
+my $runs = $ENV{NB_STAT_RUNS};
 my $file = "$ENV{MYSQL_TMP_DIR}/nb-log-offsets";
 open(my $in, '<', $file)
   or die "ronsql_null_row_batch_case.inc: $file: $!\n";
