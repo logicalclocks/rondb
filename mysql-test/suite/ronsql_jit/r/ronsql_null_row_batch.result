@@ -1,0 +1,680 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+##### At most 3 rows a batch (error insert 17548) #####
+
+=== nb-0-a: 0 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 100 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+== Explain Query ==
+nb-0-a: NULL rows 0 in 0 signals
+
+=== nb-0-b: 0 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 100 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 0
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nb-0-b: NULL rows 0 in 0 signals
+
+=== nb-0-c: 0 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 100 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	4	4	116
+1	1	1	87
+2	6	6	297
+== Explain Query ==
+nb-0-c: NULL rows 0 in 0 signals
+nb-0-c: NULL rows 0 in 0 signals
+
+=== nb-1-a: 1 row without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 101 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	1	1
+nb-1-a: NULL rows 1 in 1 signals
+
+=== nb-1-b: 1 row without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 101 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	1	1
+nb-1-b: NULL rows 1 in 1 signals
+
+=== nb-1-c: 1 row without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 101 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	4	3	231
+1	4	4	152
+2	1	1	96
+nb-1-c: NULL rows 1 in 1 signals
+nb-1-c: NULL rows 1 in 1 signals
+
+=== nb-3-a: 3 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 103 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	1	5
+1	1	3
+2	1	1
+nb-3-a: NULL rows 3 in 1 signals
+
+=== nb-3-b: 3 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 103 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	1	5
+1	1	3
+2	1	1
+nb-3-b: NULL rows 3 in 1 signals
+
+=== nb-3-c: 3 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 103 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	5	4	224
+1	2	1	17
+2	4	3	285
+nb-3-c: NULL rows 3 in 1 signals
+nb-3-c: NULL rows 3 in 1 signals
+
+=== nb-4-a: 4 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 104 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	2	8
+1	1	5
+2	1	3
+nb-4-a: NULL rows 4 in 2 signals
+
+=== nb-4-b: 4 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 104 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	2	8
+1	1	5
+2	1	3
+nb-4-b: NULL rows 4 in 2 signals
+
+=== nb-4-c: 4 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 104 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	5	3	21
+1	5	4	260
+2	2	1	26
+nb-4-c: NULL rows 4 in 2 signals
+nb-4-c: NULL rows 4 in 2 signals
+
+=== nb-6-a: 6 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 106 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	2	16
+1	2	12
+2	2	8
+nb-6-a: NULL rows 6 in 2 signals
+
+=== nb-6-b: 6 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 106 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	2	16
+1	2	12
+2	2	8
+nb-6-b: NULL rows 6 in 2 signals
+
+=== nb-6-c: 6 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 106 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	6	4	138
+1	3	1	44
+2	5	3	75
+nb-6-c: NULL rows 6 in 2 signals
+nb-6-c: NULL rows 6 in 2 signals
+
+=== nb-7-a: 7 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	3	21
+1	2	16
+2	2	12
+nb-7-a: NULL rows 7 in 3 signals
+
+=== nb-7-b: 7 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	3	21
+1	2	16
+2	2	12
+nb-7-b: NULL rows 7 in 3 signals
+
+=== nb-7-c: 7 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 107 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	6	3	102
+1	6	4	174
+2	3	1	53
+nb-7-c: NULL rows 7 in 3 signals
+nb-7-c: NULL rows 7 in 3 signals
+
+##### At most 32 rows a batch (the default) #####
+
+=== nb-31-a: 31 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 131 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	341
+1	10	320
+2	10	300
+nb-31-a: NULL rows 31 in 1 signals
+
+=== nb-31-b: 31 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 131 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	341
+1	10	320
+2	10	300
+nb-31-b: NULL rows 31 in 1 signals
+
+=== nb-31-c: 31 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 131 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	14	3	168
+1	14	4	262
+2	11	1	75
+nb-31-c: NULL rows 31 in 1 signals
+nb-31-c: NULL rows 31 in 1 signals
+
+=== nb-32-a: 32 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 132 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	363
+1	11	341
+2	10	320
+nb-32-a: NULL rows 32 in 1 signals
+
+=== nb-32-b: 32 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 132 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	363
+1	11	341
+2	10	320
+nb-32-b: NULL rows 32 in 1 signals
+
+=== nb-32-c: 32 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 132 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	12	1	84
+1	14	3	195
+2	14	4	104
+nb-32-c: NULL rows 32 in 1 signals
+nb-32-c: NULL rows 32 in 1 signals
+
+=== nb-33-a: 33 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 133 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	385
+1	11	363
+2	11	341
+nb-33-a: NULL rows 33 in 2 signals
+
+=== nb-33-b: 33 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 133 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	11	385
+1	11	363
+2	11	341
+nb-33-b: NULL rows 33 in 2 signals
+
+=== nb-33-c: 33 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 133 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	15	4	140
+1	12	1	93
+2	14	3	222
+nb-33-c: NULL rows 33 in 2 signals
+nb-33-c: NULL rows 33 in 2 signals
+
+=== nb-65-a: 65 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 1 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 165 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	22	1452
+1	22	1408
+2	21	1365
+nb-65-a: NULL rows 65 in 3 signals
+
+=== nb-65-b: 65 rows without a match, NOT EXISTS, DYN_FIRST_MATCH = 0 ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 165 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+RonSQL-side prefix: DYN_FIRST_MATCH = 0
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	22	1452
+1	22	1408
+2	21	1365
+nb-65-b: NULL rows 65 in 3 signals
+
+=== nb-65-c: 65 rows without a match, LEFT JOIN ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 165 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	23	1	90
+1	25	3	213
+2	25	4	128
+nb-65-c: NULL rows 65 in 3 signals
+nb-65-c: NULL rows 65 in 3 signals
+
+##### At most 4096 words a batch: a 2800-byte GROUP BY key of the parent #####
+
+=== nb-wa: 14 rows without a match, GROUP BY p_w, NOT EXISTS ===
+== Query ==
+SELECT COUNT(*) AS n, SUM(p_a) AS s, MIN(p_id) AS lo FROM nb_par WHERE p_g = 200 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_w;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s	lo
+4	56	200005
+5	65	200001
+5	75	200003
+== Explain Query ==
+nb-wa: NULL rows 14 in 3 signals
+nb-wa: NULL rows 14 in 3 signals
+
+=== nb-wc: 14 rows without a match, GROUP BY p_w, LEFT JOIN ===
+== Query ==
+SELECT COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s, MIN(p_id) AS lo FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 200 GROUP BY p_w;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	m	s	lo
+6	1	17	200003
+8	3	285	200001
+8	4	224	200002
+== Explain Query ==
+nb-wc: NULL rows 14 in 3 signals
+nb-wc: NULL rows 14 in 3 signals
+
+##### Errors while NULL rows are outstanding #####
+
+=== nb-e1: 17547, the row after the first batch fails (NDB error 20006) ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+== RDRS, error insert 17547 armed on every data node ==
+HTTP 200
+== Diff with mysqld ==
+== The NDB error RDRS retried, and the attempts (must be 20006, and more than one) ==
+retry_ndb=20006
+more than one attempt
+== Expected result ==
+p_k	n	s
+0	3	21
+1	2	16
+2	2	12
+
+=== nb-e2: 5167, DBLQH refuses the second row of a batch (NDB error 1253) ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 107 GROUP BY p_k;
+== RDRS, error insert 5167 armed on every data node ==
+HTTP 500
+x-ronsql-error-class: internal
+x-ronsql-ndb-error: 1253
+
+=== nb-e3: nothing is left behind ===
+No fragment scan is open and no DIH scan is registered
+structural leak checks acknowledged by all 2 data nodes
+
+=== nb-e4a: the statement of nb-e1 again, without error inserts ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	s
+0	3	21
+1	2	16
+2	2	12
+nb-e4a: NULL rows 7 in 1 signals
+nb-e4a: NULL rows 7 in 1 signals
+
+=== nb-e4c: the statement of nb-e2 again, without error inserts ===
+== Query ==
+SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 107 GROUP BY p_k;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+p_k	n	m	s
+0	6	3	102
+1	6	4	174
+2	3	1	53
+nb-e4c: NULL rows 7 in 1 signals
+nb-e4c: NULL rows 7 in 1 signals
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_null_row_batch_jit_fallback_delta;
+ronsql_null_row_batch_jit_fallback_delta
+0
