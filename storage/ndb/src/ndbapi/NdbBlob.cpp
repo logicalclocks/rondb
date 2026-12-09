@@ -2529,7 +2529,14 @@ NdbBlob::BlobAction NdbBlob::preExecute(NdbTransaction::ExecType anExecType) {
       rc = BA_EXEC;
     }
   }
-  if (isInsertOp() && theSetFlag) {
+  /*
+   * TTL related: an insert on a TTL table has blob work even when no value
+   * was set, since the old length is unknown (see initBlobTask): the NULL
+   * head rewrite and the part probe. That work must start before a Commit
+   * batch, here or through the BA_EXEC below, which makes the batch
+   * NoCommit: a postExecute after the commit can no longer send it.
+   */
+  if (isInsertOp() && (theSetFlag || theTable->isTTLEnabled())) {
     /* If the main operation uses AbortOnError then
      * we can add operations to insert parts and update
      * the Blob head+inline here.
@@ -2767,10 +2774,7 @@ int NdbBlob::initBlobTask(NdbTransaction::ExecType anExecType
      * all-miss probe). Non-TTL tables keep old length 0 -- an insert there
      * can never land on an existing row.
      */
-    const Uint64 insert_old_len =
-        (theTable->m_ttl_sec != RNIL && theTable->m_ttl_col_no != RNIL)
-            ? ~Uint64(0)
-            : 0;
+    const Uint64 insert_old_len = theTable->isTTLEnabled() ? ~Uint64(0) : 0;
 
     /* Define Set op */
     if (theNdbRecordFlag) {
