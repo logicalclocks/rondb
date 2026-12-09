@@ -1,0 +1,59 @@
+#
+# Batch reads while a data node restarts (RONDB-1165).
+#
+# The Go test TestBatchReadsDuringNodeRestart
+# (batchfeaturestore/node_restart_test.go) runs batch feature reads of 512
+# entries and batch pk-reads of 27 KB rows against rdrs.2.1 in closed
+# loops, and restarts data node 2 twice: gracefully, then aborted
+# (`restart -a`), which fails the reads it had in flight. It fails on any
+# wrong result (a row that differs from the one read before the restarts,
+# or reported missing), on an error outside the restarts, and when the
+# requests per second do not recover to at least half.
+#
+
+--source include/have_ndb.inc
+--source include/not_windows.inc
+
+perl END_OF_PERL;
+use strict;
+use warnings;
+use File::Spec;
+
+my $TEST_GO_DIR = File::Spec->catdir($ENV{'MYSQL_BASEDIR'}, 'storage', 'ndb',
+                                     'rest-server2', 'server', 'test_go');
+chdir $TEST_GO_DIR or die "Cannot change directory to $TEST_GO_DIR: $!";
+my $pkg = 'hopsworks.ai/rdrs2/internal/integrationtests/batchfeaturestore';
+my $test = 'TestBatchReadsDuringNodeRestart';
+
+my $log_dir = $ENV{'MYSQLTEST_VARDIR'} ? "$ENV{'MYSQLTEST_VARDIR'}/log"
+                                       : $ENV{'MYSQL_TMP_DIR'};
+my $log = "$log_dir/rdrs2-golang_batch_node_restart.output.log";
+
+$ENV{'RDRS_CONFIG_FILE'} = $ENV{'RDRS_CONFIG_FILE_TLS'};
+$ENV{'BATCH_NODE_RESTART'} = '1';
+system("go test -v -count 1 -timeout 20m -run '^${test}\$' $pkg " .
+       "> \"$log\" 2>&1");
+my $exit_code = $? >> 8;
+my $out = '';
+if (open(my $fh, '<', $log)) { local $/; $out = <$fh>; close($fh); }
+# `go test -run` matching no test passes too: require its PASS line.
+if ($exit_code != 0 || $out !~ /^--- PASS: \Q$test\E /m) {
+    print "FAIL: $test (exit code $exit_code)\n";
+    print "Full log: $log\n";
+    print $out;
+    exit 1;
+}
+print "PASS\n";
+exit 0;
+END_OF_PERL
+
+# The node is running again; make sure both mysqlds have reconnected
+# before the cleanup and the post-test checks.
+--source include/ndb_wait_connected.inc
+connect(mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1);
+connection mysqld2;
+--source include/ndb_wait_connected.inc
+--disconnect mysqld2
+connection default;
+
+--source suite/rdrs2-golang/include/cleanup_testdbs.inc

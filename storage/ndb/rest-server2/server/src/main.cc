@@ -58,6 +58,8 @@ constexpr const char* const usageHelp =
 #include "buffer_manager.hpp"
 #include "buffer_sizes.hpp"
 #include "logger.hpp"
+#include "parallel_for.hpp"
+#include "metadata.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -141,6 +143,7 @@ static void do_exit() {
     stop_api_key_cache();
   if (g_did_start_fs_cache)
     stop_fs_cache();
+  rdrs_parallel::stop();
   cleanupScanMetrics();
   if (g_rondbConnection != nullptr) {
     delete g_rondbConnection;
@@ -544,6 +547,10 @@ int main(int argc, char *argv[]) {
     apiKeyCachePtr->start_background_threads();
   }
 
+  /* Before the preload below registers the first Avro schemas. */
+  metadata::AvroDecoder::setNativeDecoderEnabled(
+      globalConfigs.featureStore.nativeAvroDecoder);
+
   // Preload feature view metadata cache and start event watcher
   if (g_fs_metadata_cache != nullptr) {
     g_fs_metadata_cache->preload_all_feature_views();
@@ -729,6 +736,7 @@ int main(int argc, char *argv[]) {
   drogon::app().setTermSignalHandler([]() {
     handle_signal(SIGTERM);
   });
+  rdrs_parallel::start(globalConfigs.featureStore.decodeThreads);
   g_drogon_running = true;
   drogon::app().run();
   g_drogon_running = false;

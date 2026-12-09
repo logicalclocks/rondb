@@ -137,11 +137,22 @@ CLASS
     " pool does. A batch of wide rows can take most of the pool on its own"
     " and leave concurrent requests with HTTP 503: for workloads that read"
     " large batches, raise the memory limit beyond 2 GiB.")
- CM(Uint32, maxOperationsPerNdbExecute, MaxOperationsPerNdbExecute, 128,
-    "Number of a batch request's operations the data access layer prepares"
-    " and sends to NDB in one execute round (up to 50 more in the last"
-    " round). Not a cap on the batch request; see"
-    " MaxOperationsPerBatchRequest.")
+ CM(Uint32, maxOperationsPerNdbExecute, MaxOperationsPerNdbExecute, 256,
+    "Most operations of a batch request in flight to NDB at a time. With"
+    " one transaction per operation (UseSingleTransaction false, the"
+    " default), more are sent each time half of them have completed. With"
+    " one transaction per batch, the operations sent in one execute round"
+    " (up to 50 more in the last round). Not a cap on the batch request;"
+    " see MaxOperationsPerBatchRequest.")
+ CM(Uint32, maxBytesPerNdbExecute, MaxBytesPerNdbExecute, 1048576,
+    "Most bytes of rows a batch request has in flight to NDB at a time,"
+    " next to MaxOperationsPerNdbExecute: fewer reads are sent at once when"
+    " rows are large, so that a batch cannot fill the data nodes' send"
+    " buffers towards this server (8 MB by default, shared by every"
+    " request). A read is charged the declared maximum of the columns it"
+    " reads until rows of its feature group (or table) have been read, then"
+    " their actual size plus a quarter. At least one read is always in"
+    " flight. Also bounds the rounds of a batch read in one transaction.")
  CM(Uint32, operationIdMaxSize, OperationIDMaxSize, 256,
     "Maximum length of operation ID strings.")
  CM(Uint32, featureStoreScanDefaultLimit, FeatureStoreScanDefaultLimit, 1000,
@@ -184,6 +195,10 @@ CLASS
          "MaxOperationsPerNdbExecute should be <= 512")
  PROBLEM(maxOperationsPerNdbExecute < 50,
          "MaxOperationsPerNdbExecute should be >= 50")
+ PROBLEM(maxBytesPerNdbExecute < 65536,
+         "MaxBytesPerNdbExecute should be >= 65536")
+ PROBLEM(maxBytesPerNdbExecute > 67108864,
+         "MaxBytesPerNdbExecute should be <= 67108864")
  PROBLEM(featureStoreScanDefaultLimit < 1,
          "FeatureStoreScanDefaultLimit should be >= 1")
  PROBLEM(featureStoreScanMaxLimit < featureStoreScanDefaultLimit,
@@ -222,8 +237,13 @@ CLASS
     " authenticates, so this setting is rejected at startup unless"
     " ProbeEnable is false; see ProbeEnable.")
  ALIAS(pingRequiresAuth, PingRequiresAuth, PingRequiresAPIKey)
- CM(bool, useSingleTransaction, UseSingleTransaction, true,
-    "Set to true to use single transaction for entire batch.")
+ CM(bool, useSingleTransaction, UseSingleTransaction, false,
+    "Set to true to read all operations of a batch in one transaction."
+    " false (the default) gives every operation its own transaction, so"
+    " the reads of a batch are coordinated by the data nodes that own"
+    " them instead of one transaction coordinator; that makes large"
+    " batches faster. A batch that reads BLOB or TEXT columns always uses"
+    " one transaction.")
  CM(unsigned, maxKeepaliveRequests, MaxKeepaliveRequests, 0,
     "Maximum number of requests served over one keep-alive connection on"
     " the main port before the server closes it; 0 (the default) disables"
@@ -534,6 +554,24 @@ CLASS
 CLASS
 (FeatureStore,
  CM(FeatureStoreMetadataCache, featureStoreMetadataCache, FeatureStoreMetadataCache, FeatureStoreMetadataCache(), "")
+ CM(unsigned, decodeThreads, DecodeThreads, 8,
+    "Helper threads that decode the rows of one batch feature-vector"
+    " or feature store scan request in parallel, to cut its latency (Avro"
+    " decoding of complex features dominates large batches). The request thread always works"
+    " too and helpers only join it, so a request is never slower than"
+    " decoding serially. 8 gives most of the latency gain on 8 to 32"
+    " cores; more helpers add little latency gain and, on a saturated"
+    " server, cost throughput (16 or 32 on 32 cores: about 10 percent)."
+    " 0 decodes every request on its own thread.")
+ CM(bool, nativeAvroDecoder, NativeAvroDecoder, true,
+    "Decode the Avro values of complex features (array, map, struct) with"
+    " the native C++ decoder. A value it declines (malformed data, among"
+    " others) is decoded by the Go layer when that gives the same JSON for"
+    " the schema, and fails otherwise. false uses only the Go layer, as"
+    " before the native decoder existed: Avro map features are then not"
+    " supported, and a decimal inside a complex feature is returned as the"
+    " base64 of its unscaled bytes.")
+ PROBLEM(decodeThreads > 256, "Number of feature store decode threads too high")
 )
 
 CLASS

@@ -42,6 +42,9 @@ run_mtr --suite=ndb_opt
 run_mtr --suite=ndbcluster
 run_mtr --suite=ndb_rpl ndb_rpl_basic
 run_mtr --suite=innodb innodb-index
+# Includes feature_store_batch_load, a short /batch_feature_store load at
+# batch sizes 1-512: it gives the PGO profile the hot paths of production
+# feature serving, which the functional tests hardly exercise.
 run_mtr --suite=rdrs2-golang
 #run_mtr --suite=ronsql ronsql_constants ronsql_date_sub ronsql_dbt3_1_2 ronsql_filtering ronsql_regressions
 

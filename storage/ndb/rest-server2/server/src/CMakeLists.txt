@@ -23,6 +23,8 @@
 
 file(GLOB_RECURSE SRC
         api_key.cpp
+        avro_json.cpp
+        parallel_for.cpp
         batch_feature_store_ctrl.cpp
         batch_pk_read_ctrl.cpp
         buffer_chain.cpp

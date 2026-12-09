@@ -23,6 +23,7 @@
 #include "buffer_manager.hpp"
 #include "buffer_sizes.hpp"
 #include "config_structs.hpp"
+#include "read_window.hpp"
 
 #include <drogon/HttpTypes.h>
 #include <prometheus/text_serializer.h>
@@ -740,6 +741,8 @@ constexpr int kPoolEventCount = 4;   // rejected, retry, shrunk, allocated
 prometheus::Gauge *bufferPoolGauge[kPoolCount][kPoolStateCount] = {};
 prometheus::Counter *bufferPoolEvent[kPoolCount][kPoolEventCount] = {};
 std::atomic<Int64> bufferPoolEventLast[kPoolCount][kPoolEventCount] = {};
+prometheus::Counter *readWindowByteCap = nullptr;
+std::atomic<Int64> readWindowByteCapLast{0};
 }  // namespace
 
 void initMetrics() {
@@ -1157,6 +1160,16 @@ void initMetrics() {
     }
   }
 
+  readWindowByteCap =
+    &prometheus::BuildCounter()
+       .Name("rdrs_read_window_byte_cap_total")
+       .Help("Times a batch read sent fewer reads to NDB than it could"
+             " because the bytes of their rows would exceed"
+             " MaxBytesPerNdbExecute")
+       .Register(*registry)
+       .Add({});
+  readWindowByteCapLast.store(0);
+
   prometheus::Family<prometheus::Gauge> *limitsFamily =
     &prometheus::BuildGauge()
       .Name("rdrs_limits")
@@ -1176,6 +1189,8 @@ void initMetrics() {
      static_cast<double>(globalConfigs.internal.maxOperationsPerBatchRequest)},
     {"max_operations_per_ndb_execute",
      static_cast<double>(globalConfigs.internal.maxOperationsPerNdbExecute)},
+    {"max_bytes_per_ndb_execute",
+     static_cast<double>(globalConfigs.internal.maxBytesPerNdbExecute)},
     {"max_blob_text_value_bytes",
      static_cast<double>(globalConfigs.internal.maxBlobTextValueBytes)},
     {"max_buffers", static_cast<double>(rsBufferArrayManager.max_buffers())},
@@ -1475,6 +1490,16 @@ void writeMetrics(drogon::HttpResponsePtr resp) {
           bufferPoolEvent[pool][event]->Increment(static_cast<double>(delta));
         }
       }
+    }
+  }
+
+  {
+    const Int64 delta = claim_counter_delta(
+      readWindowByteCapLast,
+      static_cast<Int64>(rdrs_read_window::g_byte_cap_holds.load(
+        std::memory_order_relaxed)));
+    if (delta > 0) {
+      readWindowByteCap->Increment(static_cast<double>(delta));
     }
   }
 
