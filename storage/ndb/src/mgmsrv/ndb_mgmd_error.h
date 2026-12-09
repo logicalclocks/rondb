@@ -50,7 +50,7 @@
 #define FAILED_SET_HOSTNAME_REQUEST 5067
 #define FAILED_SET_DOMAIN_ID_REQUEST 5069
 #define FAILED_SET_CONFIG_PARAM_REQUEST 5070
-/* 5071 is taken on newer release lines. */
-#define USER_ALIAS_NOT_SUPPORTED 5072
+/* 5071 and 5072 are taken on newer release lines. */
+#define USER_ALIAS_NOT_SUPPORTED 5073
 
 #endif

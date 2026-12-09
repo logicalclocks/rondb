@@ -11,7 +11,7 @@
 # database record once the alias was dropped, and failed the ndbrequire on
 # that record's outstanding count, which also stops a release build.
 #
-# DBTC error insert 8319 queues every read of a started transaction and
+# DBTC error insert 8324 queues every read of a started transaction and
 # keeps each re-sent read in flight for 10 s: the batch's first read
 # completes, the rest wait, and the alias is dropped in that window. The
 # database has a quota, so its tables have a database record.
@@ -39,7 +39,7 @@ connect (quinn, 127.0.0.1, quinn, pw, lifeq, $MASTER_MYPORT);
 --echo # A batch of primary key reads, the transaction's first statement:
 --echo # its first read completes, the others wait in the rate queue.
 connection default;
---exec $NDB_MGM -e "ALL ERROR 8319" > /dev/null
+--exec $NDB_MGM -e "ALL ERROR 8324" > /dev/null
 connection quinn;
 BEGIN;
 send SELECT a, c FROM lifeq.t WHERE a IN (1,2,3,4);

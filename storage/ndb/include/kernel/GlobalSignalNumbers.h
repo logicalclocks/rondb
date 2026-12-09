@@ -37,7 +37,7 @@
  * version there signal may be sent. The signal number must remain reserved and
  * handled by receiver until that version is no longer supported.
  */
-const GlobalSignalNumber MAX_GSN = 988;
+const GlobalSignalNumber MAX_GSN = 989;
 
 struct GsnName {
   GlobalSignalNumber gsn;
@@ -1294,8 +1294,8 @@ extern const GlobalSignalNumber NO_OF_SIGNAL_NAMES;
 
 /**
  * USER CAPACITY: mgmd reads the rate pool of each data node from DBDICT
- * (RONDB-1158). 952 to 986 are taken on newer release lines.
+ * (RONDB-1158). 952 to 987 are taken on newer release lines.
  */
-#define GSN_GET_RATE_CAPACITY_REQ       987
-#define GSN_GET_RATE_CAPACITY_CONF      988
+#define GSN_GET_RATE_CAPACITY_REQ       988
+#define GSN_GET_RATE_CAPACITY_CONF      989
 #endif

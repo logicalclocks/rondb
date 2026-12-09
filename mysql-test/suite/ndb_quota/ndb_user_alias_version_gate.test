@@ -7,7 +7,7 @@
 # what an older line's latest release has. A check of the cluster's
 # minimum version passes such a cluster, so mgmd checks each data node.
 #
-# QMGR error 965 makes node 2 report 26.04.2 to management servers, a
+# QMGR error 987 makes node 2 report 26.04.2 to management servers, a
 # version that sorts above this build's but whose line has no user
 # aliases yet. The minimum stays this build's version, so only the
 # per-node check refuses. Plain USER commands are not gated.
@@ -21,7 +21,7 @@
 --exec $NDB_MGM -e "USER ALIAS SET rl_gate_alias --target=rl_gate"
 
 --echo # Node 2 reports a version without user aliases.
---exec $NDB_MGM -e "2 ERROR 965" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "2 ERROR 987" >> $NDB_TOOLS_OUTPUT
 --exec perl $MYSQL_TEST_DIR/suite/ndb_quota/include/wait_user_alias_gate.pl refused
 --error 255,65280
 --exec $NDB_MGM -e "USER ALIAS SET rl_gate_alias2 --target=rl_gate"
