@@ -26,6 +26,9 @@
 #include <mysql.h>
 #include <mysql/strings/dtoa.h>
 #include <sql_string.h>
+#include <decimal_utils.hpp>
+#include <my_time.h>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -138,38 +141,34 @@ RS_Status PKRResponse::SetColumnData(const char *value, Uint32 type,
   return this->SetColumnDataInt(value, type, len);
 }
 
-void PKRResponse::SetBlobLen(Uint32 slot, Uint32 len) {
+Uint32 *PKRResponse::ColumnEntry(Uint32 slot) {
   Uint32 *b = reinterpret_cast<Uint32 *>(m_home.buffer);
   Uint32 start = b[PK_RESP_COLS_IDX];
   start += ADDRESS_SIZE;  // skip the count
-  int indexWritten = (start + (slot * 4 * ADDRESS_SIZE)) / ADDRESS_SIZE;
-  b[indexWritten] = len;
+  return b + (start + (slot * 4 * ADDRESS_SIZE)) / ADDRESS_SIZE;
+}
+
+void PKRResponse::SetBlobLen(Uint32 slot, Uint32 len) {
+  ColumnEntry(slot)[0] = len;
 }
 
 RS_Status PKRResponse::SetColumnDataInt(const char *value, Uint32 type,
                                         Uint32 len) {
-  // first index is for value length
-  // second index is for value address
-  // third index is for isNULL
-  // fourth index is for data type, e.g., string, int, date etc
-  Uint32 *b = reinterpret_cast<Uint32 *>(m_home.buffer);
-  Uint32 start = b[PK_RESP_COLS_IDX];
-  start += ADDRESS_SIZE;  // skip the count
-  int indexWritten = (start + (m_slot * 4 * ADDRESS_SIZE)) / ADDRESS_SIZE;
-  b[indexWritten] = len;
+  Uint32 *entry = ColumnEntry(m_slot);
+  entry[0] = len;
   if (value == nullptr) {
-    b[indexWritten + 1] = 0;                      // value address not set
-    b[indexWritten + 2] = 1;                      // isNULL
-    b[indexWritten + 3] = RDRS_UNKNOWN_DATATYPE;  // data type
+    entry[1] = 0;                      // value address not set
+    entry[2] = 1;                      // isNULL
+    entry[3] = RDRS_UNKNOWN_DATATYPE;  // data type
   } else {
     Uint32 valueAddress = this->writeHeader;
     RS_Status status = Append_cstring(value, len);
     if (unlikely(status.http_code != SUCCESS)) {
       return status;
     }
-    b[indexWritten + 1] = valueAddress;  // value address
-    b[indexWritten + 2] = 0;             // isNULL
-    b[indexWritten + 3] = type;          // data type
+    entry[1] = valueAddress;  // value address
+    entry[2] = 0;             // isNULL
+    entry[3] = type;          // data type
   }
   return RS_OK;
 }
@@ -186,14 +185,11 @@ RS_Status PKRResponse::BeginRawColumn(Uint32 type) {
   if (unlikely(offset > 0xFFFFFFFFULL)) {
     return Overflow("raw column start", offset);
   }
-  Uint32 *b = reinterpret_cast<Uint32 *>(m_home.buffer);
-  Uint32 start = b[PK_RESP_COLS_IDX];
-  start += ADDRESS_SIZE;
-  int indexWritten = (start + (m_slot * 4 * ADDRESS_SIZE)) / ADDRESS_SIZE;
-  b[indexWritten] = 0;                             // length, set by SetBlobLen
-  b[indexWritten + 1] = static_cast<Uint32>(offset);
-  b[indexWritten + 2] = 0;                         // not NULL
-  b[indexWritten + 3] = type;
+  Uint32 *entry = ColumnEntry(m_slot);
+  entry[0] = 0;                             // length, set by SetBlobLen
+  entry[1] = static_cast<Uint32>(offset);
+  entry[2] = 0;                             // not NULL
+  entry[3] = type;
   return RS_OK;
 }
 
@@ -274,14 +270,6 @@ void PKRResponse::AdvanceWritePointer(Uint32 add) {
   writeHeader += add;
 }
 
-RS_Status PKRResponse::Append_string(std::string value, Uint32 type) {
-  // +1 null terminator
-  if (unlikely((value.length() + 1) > GetRemainingCapacity())) {
-    return Overflow("string value", value.length() + 1);
-  }
-  return SetColumnData(value.c_str(), type, value.size());
-}
-
 RS_Status PKRResponse::Append_bin(const char *buffer, Uint32 value_len,
                                   Uint32 type) {
   if (unlikely(value_len + 1 > GetRemainingCapacity())) {
@@ -352,26 +340,46 @@ RS_Status PKRResponse::Append_d64(double num) {
   return this->SetColumnData(text, RDRS_FLOAT_DATATYPE, len);
 }
 
+RS_Status PKRResponse::Append_datetime2(const unsigned char *bin,
+                                        Uint32 precision) {
+  longlong numericDate = my_datetime_packed_from_binary(bin, precision);
+  MYSQL_TIME lTime;
+  TIME_from_longlong_datetime_packed(&lTime, numericDate);
+  char to[MAX_DATE_STRING_REP_LENGTH];
+  int len = my_TIME_to_str(lTime, to, precision);
+  return this->SetColumnData(to, RDRS_DATETIME_DATATYPE, len);
+}
+
+RS_Status PKRResponse::Append_time2(const unsigned char *bin,
+                                    Uint32 precision) {
+  longlong numericTime = my_time_packed_from_binary(bin, precision);
+  MYSQL_TIME lTime;
+  TIME_from_longlong_time_packed(&lTime, numericTime);
+  char to[MAX_DATE_STRING_REP_LENGTH];
+  int len = my_TIME_to_str(lTime, to, precision);
+  return this->SetColumnData(to, RDRS_DATETIME_DATATYPE, len);
+}
+
+RS_Status PKRResponse::Append_decimal(const void *bin, int bin_len,
+                                      int precision, int scale) {
+  char decStr[DECIMAL_MAX_STR_LEN_IN_BYTES];
+  decimal_bin2str(bin, bin_len, precision, scale, decStr,
+                  DECIMAL_MAX_STR_LEN_IN_BYTES);
+  return this->SetColumnData(decStr, RDRS_FLOAT_DATATYPE, strlen(decStr));
+}
+
 RS_Status PKRResponse::Append_iu64(Uint64 num) {
-  try {
-    std::string numStr = std::to_string(num);
-    return this->SetColumnData(numStr.c_str(),
-                               RDRS_INTEGER_DATATYPE,
-                               numStr.size());
-  } catch (...) {
-    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)));
-  }
+  char text[20];  // UINT64_MAX is 20 digits
+  const std::to_chars_result end =
+      std::to_chars(text, text + sizeof(text), num);
+  return this->SetColumnData(text, RDRS_INTEGER_DATATYPE, end.ptr - text);
 }
 
 RS_Status PKRResponse::Append_i64(Int64 num) {
-  try {
-    std::string numStr = std::to_string(num);
-    return this->SetColumnData(numStr.c_str(),
-                               RDRS_INTEGER_DATATYPE,
-                               numStr.size());
-  } catch (...) {
-    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)));
-  }
+  char text[20];  // INT64_MIN is 20 characters with its sign
+  const std::to_chars_result end =
+      std::to_chars(text, text + sizeof(text), num);
+  return this->SetColumnData(text, RDRS_INTEGER_DATATYPE, end.ptr - text);
 }
 
 /* True when every byte is printable ASCII that JSON does not escape
@@ -388,8 +396,8 @@ static inline bool is_plain_json_ascii(const char *buff, Uint32 len) {
   return bad == 0;
 }
 
-/* Length after FormatChar's trailing-space trim: trailing ' ' removed, but an
- * all-space (or empty) value is kept whole, as find_last_not_of does there. */
+/* Length after Append_char's trailing-space trim: trailing ' ' removed, but
+ * an all-space (or empty) value is kept whole, as the general path does. */
 static inline Uint32 trimmed_len(const char *buff, Uint32 len) {
   Uint32 end = len;
   while (end > 0 && buff[end - 1] == ' ') end--;
@@ -409,11 +417,43 @@ static inline bool plain_ascii_char(const char *fromBuff, Uint32 fromBuffLen,
   return true;
 }
 
+namespace {
+/* utf8mb4 bytes Append_char converts at a time, on the stack. Several
+ * characters long, so well_formed_copy_nchars() tells a character cut at
+ * the end of the chunk from a malformed one. */
+constexpr Uint32 CHAR_CONVERSION_CHUNK = 4096;
+
+/* A value with bytes at error_pos that are not valid in from_cs or have
+ * no utf8mb4 form. */
+RS_Status invalid_string(const char *error_pos, const char *from_end,
+                         CHARSET_INFO *from_cs) {
+  char printable_buff[32];
+  convert_to_printable(printable_buff,
+                       sizeof(printable_buff),
+                       error_pos,
+                       from_end - error_pos,
+                       from_cs,
+                       6);
+  return RS_SERVER_ERROR(
+    std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
+    std::string(" Invalid string: ") +
+    std::string(printable_buff));
+}
+
+RS_Status buffer_too_small(Uint64 buffer_size, Uint64 bytes_left) {
+  return RS_SERVER_ERROR(
+    std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)) +
+    std::string(" Buffer size: ") +
+    std::to_string(buffer_size) +
+    std::string(". Bytes left to copy: ") +
+    std::to_string(bytes_left));
+}
+}  // namespace
+
 RS_Status PKRResponse::FormatChar(const char *fromBuff, Uint32 fromBuffLen,
-                                  CHARSET_INFO *fromCS, bool trimSpaces,
-                                  std::string &out) {
+                                  CHARSET_INFO *fromCS, std::string &out) {
   Uint32 plainLen;
-  if (likely(plain_ascii_char(fromBuff, fromBuffLen, fromCS, trimSpaces,
+  if (likely(plain_ascii_char(fromBuff, fromBuffLen, fromCS, false,
                               &plainLen))) {
     out.assign(fromBuff, plainLen);
     return RS_OK;
@@ -448,37 +488,15 @@ RS_Status PKRResponse::FormatChar(const char *fromBuff, Uint32 fromBuffLen,
   error_pos = well_formed_error_pos ?
     well_formed_error_pos : cannot_convert_error_pos;
   if (unlikely(error_pos)) {
-    char printable_buff[32];
-    convert_to_printable(printable_buff,
-                         sizeof(printable_buff),
-                         error_pos,
-                         fromBuff + fromBuffLen - error_pos,
-                         fromCS,
-                         6);
-    return RS_SERVER_ERROR(
-      std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
-      std::string(" Invalid string: ") +
-      std::string(printable_buff));
+    return invalid_string(error_pos, fromBuff + fromBuffLen, fromCS);
   } else if (unlikely(from_end_pos < fromBuff + fromBuffLen)) {
     /*
       result is longer than UINT_MAX32 and doesn't fit into String
     */
-    return RS_SERVER_ERROR(
-      std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)) +
-      std::string(" Buffer size: ") +
-      std::to_string(estimated_bytes) +
-      std::string(". Bytes left to copy: ") +
-      std::to_string((fromBuff + fromBuffLen) - from_end_pos));
+    return buffer_too_small(estimated_bytes,
+                            (fromBuff + fromBuffLen) - from_end_pos);
   }
-  std::string wellFormedString = std::string(tempBuff.get(), bytesFormed);
-  if (trimSpaces) {
-    // remove blank spaces that are padded to the string
-    size_t endpos = wellFormedString.find_last_not_of(" ");
-    if (std::string::npos != endpos) {
-      wellFormedString = wellFormedString.substr(0, endpos + 1);
-    }
-  }
-  out = escape_string(wellFormedString);
+  out = escape_string(std::string(tempBuff.get(), bytesFormed));
   return RS_OK;
 }
 
@@ -495,17 +513,79 @@ RS_Status PKRResponse::Append_char(const char *fromBuff,
     }
     return this->SetColumnData(fromBuff, RDRS_STRING_DATATYPE, plainLen);
   }
-  std::string escapedstr;
-  RS_Status status = FormatChar(fromBuff, fromBuffLen, fromCS, trimSpaces,
-                                escapedstr);
-  if (unlikely(status.http_code != SUCCESS)) {
-    return status;
+  /* Converted a chunk at a time on the stack and escaped straight into the
+   * response buffer, so the value is not copied anywhere else. A piece is
+   * written only if it fits with a NUL after it; len counts on past that,
+   * so an overflow reports the whole size. Trailing spaces of a CHAR value
+   * are held back and dropped at the end: only the trimmed value has to
+   * fit. */
+  const Uint64 remaining = GetRemainingCapacity();
+  char *dst = m_home.buffer + writeHeader;
+  Uint64 len = 0;
+  Uint64 held_spaces = 0;
+  char chunk[CHAR_CONVERSION_CHUNK];
+  const char *from = fromBuff;
+  const char *from_end = fromBuff + fromBuffLen;
+  while (from < from_end) {
+    const char *well_formed_error_pos = nullptr;
+    const char *cannot_convert_error_pos = nullptr;
+    const char *from_end_pos = nullptr;
+    size_t converted = well_formed_copy_nchars(&my_charset_utf8mb4_bin,
+                                               chunk,
+                                               sizeof(chunk),
+                                               fromCS,
+                                               from,
+                                               from_end - from,
+                                               UINT32_MAX,
+                                               &well_formed_error_pos,
+                                               &cannot_convert_error_pos,
+                                               &from_end_pos);
+    const char *error_pos = well_formed_error_pos ?
+      well_formed_error_pos : cannot_convert_error_pos;
+    if (unlikely(error_pos)) {
+      return invalid_string(error_pos, from_end, fromCS);
+    }
+    if (unlikely(from_end_pos == from)) {
+      // an incomplete character at the end of the value
+      return buffer_too_small(sizeof(chunk), from_end - from);
+    }
+    for (size_t i = 0; i < converted; i++) {
+      if (trimSpaces && chunk[i] == ' ') {
+        held_spaces++;
+        continue;
+      }
+      if (held_spaces > 0) {
+        if (len + held_spaces < remaining) {
+          memset(dst + len, ' ', held_spaces);
+        }
+        len += held_spaces;
+        held_spaces = 0;
+      }
+      char escaped[6];
+      size_t escaped_len = escape_char(chunk[i], escaped);
+      if (len + escaped_len < remaining) {
+        memcpy(dst + len, escaped, escaped_len);
+      }
+      len += escaped_len;
+    }
+    from = from_end_pos;
+  }
+  if (held_spaces > 0 && len == 0) {
+    if (held_spaces < remaining) {
+      memset(dst, ' ', held_spaces);
+    }
+    len = held_spaces;
   }
   // +1 for null terminator
-  if (unlikely((escapedstr.length() + 1) > GetRemainingCapacity())) {
-    return Overflow("character value", escapedstr.length() + 1);
+  if (unlikely(len + 1 > remaining)) {
+    return Overflow("character value", len + 1);
   }
-  return this->SetColumnData(escapedstr.c_str(),
-                             RDRS_STRING_DATATYPE,
-                             escapedstr.size());
+  dst[len] = '\0';
+  Uint32 *entry = ColumnEntry(m_slot);
+  entry[0] = static_cast<Uint32>(len);
+  entry[1] = writeHeader;
+  entry[2] = 0;
+  entry[3] = RDRS_STRING_DATATYPE;
+  writeHeader += static_cast<Uint32>(len) + 1;
+  return RS_OK;
 }

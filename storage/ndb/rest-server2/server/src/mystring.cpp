@@ -32,37 +32,60 @@
     */
 std::size_t extra_space(const std::string &s) noexcept {
   std::size_t result = 0;
-
-  for (const auto &c : s) {
-    Int8 ci = (Int8)c;
-    switch (ci) {
-    case '"':
-    case '\\':
-    case '\b':
-    case '\f':
-    case '\n':
-    case '\r':
-    case '\t': {
-      // from c (1 byte) to \x (2 bytes)
-      result += 1;
-      break;
-    }
-
-    default: {
-      if (ci >= 0x00 && ci <= 0x1f) {
-        // from c (1 byte) to \uxxxx (6 bytes)
-        result += 5;
-      }
-      break;
-    }
-    }
+  char escaped[6];
+  for (const char c : s) {
+    result += escape_char(c, escaped) - 1;
   }
-
   return result;
 }
 
 // https://github.com/nlohmann/json/blob/ec7a1d834773f9fee90d8ae908a0c9933c5646fc/src/
 // json.hpp#L4604-L4697
+std::size_t escape_char(char c, char *out) noexcept {
+  char escaped;
+  switch (c) {
+  case '"':
+    escaped = '"';
+    break;
+  case '\\':
+    escaped = '\\';
+    break;
+  case '\b':
+    escaped = 'b';
+    break;
+  case '\f':
+    escaped = 'f';
+    break;
+  case '\n':
+    escaped = 'n';
+    break;
+  case '\r':
+    escaped = 'r';
+    break;
+  case '\t':
+    escaped = 't';
+    break;
+  default: {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte <= 0x1f) {
+      static const char hex[] = "0123456789abcdef";
+      out[0] = '\\';
+      out[1] = 'u';
+      out[2] = '0';
+      out[3] = '0';
+      out[4] = hex[byte >> 4];
+      out[5] = hex[byte & 0xf];
+      return 6;
+    }
+    out[0] = c;
+    return 1;
+  }
+  }
+  out[0] = '\\';
+  out[1] = escaped;
+  return 2;
+}
+
 /*!
     @brief escape a string
     Escape a string by replacing certain special characters by a sequence of an
@@ -82,78 +105,9 @@ std::string escape_string(const std::string &s) noexcept {
   // create a result string of necessary size
   std::string result(s.size() + space, '\\');
   std::size_t pos = 0;
-
-  for (size_t i = 0; i < s.size(); i++) {
-    const char c = s[i];
-    Int8 ci      = (Int8)c;
-    switch (ci) {
-    // quotation mark (0x22)
-    case '"': {
-      result[pos + 1] = '"';
-      pos += 2;
-      break;
-    }
-
-    // reverse solidus (0x5c)
-    case '\\': {
-      // nothing to change
-      pos += 2;
-      break;
-    }
-
-    // backspace (0x08)
-    case '\b': {
-      result[pos + 1] = 'b';
-      pos += 2;
-      break;
-    }
-
-    // formfeed (0x0c)
-    case '\f': {
-      result[pos + 1] = 'f';
-      pos += 2;
-      break;
-    }
-
-    // newline (0x0a)
-    case '\n': {
-      result[pos + 1] = 'n';
-      pos += 2;
-      break;
-    }
-
-    // carriage return (0x0d)
-    case '\r': {
-      result[pos + 1] = 'r';
-      pos += 2;
-      break;
-    }
-
-    // horizontal tab (0x09)
-    case '\t': {
-      result[pos + 1] = 't';
-      pos += 2;
-      break;
-    }
-
-    default: {
-      if (ci >= 0x00 && ci <= 0x1f) {
-        int len = 7;  // print character c as \uxxxx. +1 or null character
-        snprintf(&result[pos + 1], len, "u%04x", static_cast<int>(c));
-        pos += 6;
-        // overwrite trailing null character
-        if (i + 1 != s.size()) {
-          result[pos] = '\\';
-        }
-      } else {
-        // all other characters are added as-is
-        result[pos++] = c;
-      }
-      break;
-    }
-    }
+  for (const char c : s) {
+    pos += escape_char(c, &result[pos]);
   }
-
   return result;
 }
 

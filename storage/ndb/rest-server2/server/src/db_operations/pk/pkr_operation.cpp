@@ -54,7 +54,6 @@
 #include <ArenaMalloc.hpp>
 #include <util/require.h>
 #include "my_byteorder.h"
-#include <decimal_utils.hpp>
 #include <my_time.h>
 #include <libbase64.h>
 #include <EventLogger.hpp>
@@ -1399,21 +1398,10 @@ RS_Status KeyOperation::write_col_to_resp(Uint32 colIdx,
     ///< MySQL >= 5.0 signed decimal,  Precision, Scale
     [[fallthrough]];
   case NdbDictionary::Column::Decimalunsigned: {
-    char decStr[DECIMAL_MAX_STR_LEN_IN_BYTES];
-    int precision = col->getPrecision();
-    int scale = col->getScale();
-    void *bin = (void*)col_ptr;
-    int binLen = col->getSizeInBytesForRecord();
-    decimal_bin2str(bin,
-                    binLen,
-                    precision,
-                    scale,
-                    decStr,
-                    DECIMAL_MAX_STR_LEN_IN_BYTES);
-    DEB_NDB_BE("col_name: %s Decimal column, decStr: %s, binLen: %u",
-               col_name, std::string(decStr).c_str(), binLen);
-    return response->Append_string(std::string(decStr),
-                                   RDRS_FLOAT_DATATYPE);
+    return response->Append_decimal(col_ptr,
+                                    col->getSizeInBytesForRecord(),
+                                    col->getPrecision(),
+                                    col->getScale());
   }
   case NdbDictionary::Column::Char:
     ///< Len. A fixed array of 1-byte chars
@@ -1522,8 +1510,8 @@ RS_Status KeyOperation::write_col_to_resp(Uint32 colIdx,
     MYSQL_TIME lTime;
     my_unpack_date(&lTime, (char*)col_ptr);
     char to[MAX_DATE_STRING_REP_LENGTH];
-    my_date_to_str(lTime, to);
-    return response->Append_string(std::string(to), RDRS_DATETIME_DATATYPE);
+    int len = my_date_to_str(lTime, to);
+    return response->SetColumnData(to, RDRS_DATETIME_DATATYPE, len);
   }
   case NdbDictionary::Column::Blob: {
     ///< Binary large object (see NdbBlob)
@@ -1736,7 +1724,6 @@ RS_Status KeyOperation::write_col_to_resp(Uint32 colIdx,
     RS_Status text_status = response->FormatChar(staging,
                                                  static_cast<Uint32>(length),
                                                  col->getCharset(),
-                                                 false,
                                                  escaped);
     if (unlikely(text_status.http_code != SUCCESS)) {
       return text_status;
@@ -1813,25 +1800,13 @@ RS_Status KeyOperation::write_col_to_resp(Uint32 colIdx,
   // */
   case NdbDictionary::Column::Time2: {
     ///< 3 bytes + 0-3 fraction
-    uint precision = col->getPrecision();
-    longlong numericTime =
-      my_time_packed_from_binary((const unsigned char *)col_ptr, precision);
-    MYSQL_TIME lTime;
-    TIME_from_longlong_time_packed(&lTime, numericTime);
-    char to[MAX_DATE_STRING_REP_LENGTH];
-    my_TIME_to_str(lTime, to, precision);
-    return response->Append_string(std::string(to), RDRS_DATETIME_DATATYPE);
+    return response->Append_time2((const unsigned char *)col_ptr,
+                                  col->getPrecision());
   }
   case NdbDictionary::Column::Datetime2: {
     ///< 5 bytes plus 0-3 fraction
-    uint precision = col->getPrecision();
-    longlong numericDate =
-      my_datetime_packed_from_binary((const unsigned char *)col_ptr, precision);
-    MYSQL_TIME lTime;
-    TIME_from_longlong_datetime_packed(&lTime, numericDate);
-    char to[MAX_DATE_STRING_REP_LENGTH];
-    my_TIME_to_str(lTime, to, precision);
-    return response->Append_string(std::string(to), RDRS_DATETIME_DATATYPE);
+    return response->Append_datetime2((const unsigned char *)col_ptr,
+                                      col->getPrecision());
   }
   case NdbDictionary::Column::Timestamp2: {
     ///< 4 bytes + 0-3 fraction

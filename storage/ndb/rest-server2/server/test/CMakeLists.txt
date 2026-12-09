@@ -95,6 +95,11 @@ NDB_ADD_EXECUTABLE(float_format_test float_format_test.cpp
 NDB_ADD_EXECUTABLE(pk_value_unescape_test pk_value_unescape_test.cpp
                    STATIC_NDBCLIENT)
 
+# RONDB-1172: DATETIME, TIME, DECIMAL, integer and CHAR/VARCHAR column text
+# as MySQL's SELECT, written without operator new. Cluster-free.
+NDB_ADD_EXECUTABLE(pkr_append_test pkr_append_test.cpp
+                   STATIC_NDBCLIENT)
+
 TARGET_LINK_LIBRARIES(
   buffer_chain_test
   gtest_main
@@ -130,6 +135,14 @@ TARGET_LINK_LIBRARIES(
 
 TARGET_LINK_LIBRARIES(
   pk_value_unescape_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  pkr_append_test
   gtest_main
   ndbgeneral
   rdrs2_lib
@@ -219,6 +232,7 @@ add_test(NAME buffer_chain_test COMMAND buffer_chain_test)
 add_test(NAME time_util_test COMMAND time_util_test)
 add_test(NAME float_format_test COMMAND float_format_test)
 add_test(NAME pk_value_unescape_test COMMAND pk_value_unescape_test)
+add_test(NAME pkr_append_test COMMAND pkr_append_test)
 add_test(NAME api_key_test COMMAND api_key_test)
 add_test(NAME feature_store_test COMMAND feature_store_test)
 add_test(NAME feature_store_scan_test COMMAND feature_store_scan_test)

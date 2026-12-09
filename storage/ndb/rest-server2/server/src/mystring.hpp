@@ -29,6 +29,13 @@
     */
 std::size_t extra_space(const std::string &s) noexcept;
 
+/*
+ * Writes the JSON string text of byte c to out, which must have room for 6
+ * bytes: c itself, a two-character escape (\" \\ \b \f \n \r \t), or \u00XX
+ * for any other byte below 0x20. Returns the number of bytes written.
+ */
+std::size_t escape_char(char c, char *out) noexcept;
+
 std::string escape_string(const std::string &s) noexcept;
 
 /*
