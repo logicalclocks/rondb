@@ -875,36 +875,22 @@ namespace label and <code>RonDbManagementClient</code> predate the design
     count: with 20 threads, 20% &rarr; 4,000,000 (section 14). The thread count, the
     configured cap percent and the allocated total are read
     once per pass from the cluster itself and never cached across passes,
-    so a resized cluster is reconverted by the next pass that reads it, with one guard:
-    after a restart onto <em>fewer</em> threads the already-allocated total can exceed
-    the new cap, a state the restart itself permits (an upgrade to the single cap,
-    <code>RateLimitBudgetPercent</code> at its default 50, over a larger total, or a
-    lowered cap, creates the same state, section 14), and in that state a data node of a
-    release without the single cap
-    asserts on any schema change whose post-change total still exceeds the cap: an alter
-    that does not land under it (<code>Dbdict.cpp:36034-36037</code>), and every
-    create&rsquo;s commit, a zero-rate alias included, whose assertion exempts only restart
-    (<code>:34687</code>); a repeated alias <code>SET</code> reaches the same assertion
-    through the management server&rsquo;s alter fallback. (A defect recorded in section
-    16.) The pass
-    therefore compares the observed allocated total, every <code>USER</code> allocation
-    including operator-owned ones plus database quotas,
-    against the cluster&rsquo;s configured cap before issuing anything, and when it is
-    exceeded issues no capacity-consuming or altering command there, membership
-    recomputes included, marks the cluster&rsquo;s
-    groups <em>refused</em> naming the condition, and leaves it to intervention until
-    capacity drains. Pure drops, alias <code>DROP</code> and <code>USER DROP</code>,
-    stay allowed: they strictly drain the pool and are assert-safe on every kernel, the
-    drop path&rsquo;s only rate assertion being the subtraction guard
-    (<code>Dbdict.cpp:35399-35400</code>), so deleting a group drains an oversubscribed
-    cluster without hand intervention. The single cap (section 14) closes the assert with parse-time
-    refusals on this branch; the guard stays regardless, since deployed clusters run
-    older kernels for a long time, and on fixed kernels a slipped command gets error
-    1235 (create) or 1236 (alter) instead of killing a node. That refusal is deliberately
-    broader than the exact kernel behavior (an older kernel passes a single lowering
-    straight to under the cap, a fixed one passes every lowering), because
-    predicting which command sequence survives is the kernel&rsquo;s job, not the
-    installer&rsquo;s. The read is one new management command (decided 2026-11-19):
+    so a resized cluster is reconverted by the next pass that reads it. After a restart
+    onto <em>fewer</em> threads, or with a lowered cap, the already-allocated total can
+    exceed the new cap, a state the restart itself permits, and every data node then
+    refuses whatever would grow its total, with error 1235 (create) or 1236 (alter), and
+    accepts everything else (section 14). The pass compares the observed allocated total,
+    every <code>USER</code> allocation including operator-owned ones plus database
+    quotas, against the cluster&rsquo;s configured cap before issuing anything, and
+    while it is exceeded issues no raise and no create of a rated <code>USER</code>
+    there and marks those groups <em>refused</em> naming the condition. Drops,
+    decreases and alias <code>SET</code>s, which never grow the total, still run,
+    membership recomputes included, so lowering or deleting a group brings the cluster
+    back under its cap without hand intervention, and the next pass issues the raises
+    (decided 2026-12-09). Kernels without the single cap assert on such changes past the
+    cap (section 16), but they cannot answer <code>USER CAPACITY</code>, and a cluster
+    whose capacity cannot be read gets no command at all (below). The read is one new
+    management command (decided 2026-11-19):
     <code>USER CAPACITY</code> (13.3), answered by each
     cluster&rsquo;s management server from Dbdict, returns the per-node thread count, the
     configured cap percent (section 14) and the currently allocated total, the
@@ -935,7 +921,7 @@ USER ALIAS SET Recommender2_rosa9e1f --target=recommender2_rl</code></pre>
     no longer covered loses its alias; an account that moved between groups gets
     <code>USER ALIAS DROP</code> then <code>SET</code> (13.3). A group that is
     <em>refused</em> on a cluster (a wrong-kind name collision, the sum rule of section
-    11 or the oversubscription freeze of step 4) never removes metering an account
+    11 or a raise held while a node is over its cap, step 4) never removes metering an account
     already has. A refused group naming the cluster is narrowed to what it holds there,
     the accounts aliased to its existing <code>USER</code> and none without one, and the
     coverage of step 2 is recomputed with it so narrowed: the every-cluster group
@@ -1400,7 +1386,7 @@ configuration the layout follows each host&rsquo;s CPUs, so nodes can differ eve
 one configuration file; no existing signal exposes any of it (<code>GET</code> and
 <code>LIST DATABASE</code> carry per-database fields only). The management server
 therefore asks the Dbdict of <em>every</em> active data node with a new request/reply
-pair (<code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code>, GSN 987/988). The protocol
+pair (<code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code>, GSN 988/989). The protocol
 command is <code>user capacity</code> with no arguments, the mgmapi function
 <code>ndb_mgm_get_user_capacity</code>. The reply is <code>result: Ok</code>,
 <code>num_rows: </code><em>5 &times; data nodes</em>, a blank line, then one block per
@@ -1442,7 +1428,7 @@ cluster&rsquo;s minimum version cannot decide: the management server checks each
 data node&rsquo;s own version on every <code>USER ALIAS</code> command, on the alias part
 of <code>USER BACKUP</code> (<code>USER RESTORE</code> replays through
 <code>USER ALIAS SET</code>) and on <code>USER CAPACITY</code>, and refuses with
-management error 5072. Dbdict also refuses an alias create with 794 while a live data
+management error 5073. Dbdict also refuses an alias create with 794 while a live data
 node lacks support, so a client that skips the management server&rsquo;s check cannot
 put an alias into a schema transaction an older node joins; restarts replay without the
 check. A data node that rejoins on an older release is a downgrade, which requires
@@ -1464,7 +1450,7 @@ then the Hopsworks installer.</p>
     <tr><td>1276</td><td>The rate allocation was already changed in this schema transaction: one rate-changing database operation per schema transaction.</td></tr>
     <tr><td>1277</td><td>No more schema object ids for users and user aliases; increase <code>MaxNoOfUserObjects</code> (13.5).</td></tr>
     <tr><td>794</td><td>Dbdict refuses an alias create while a live data node lacks alias support.</td></tr>
-    <tr><td>5072</td><td>The management server refuses: user aliases need every data node on a release that supports them.</td></tr>
+    <tr><td>5073</td><td>The management server refuses: user aliases need every data node on a release that supports them.</td></tr>
     <tr><td>5000</td><td><code>USER CAPACITY</code>: a data node is not started or failed before it answered.</td></tr>
     <tr><td>4572</td><td>The cluster does not support quotas or rate limits (data nodes before 24.10.0).</td></tr>
   </tbody>
@@ -1504,7 +1490,7 @@ defect:</p>
   members &times; projects per member, hundreds to a few thousand in a large deployment,
   so they would eat the headroom tables and indexes need. <strong>Decided 2026-11-18: a
   dedicated <code>MaxNoOfUserObjects</code> configuration parameter</strong> (data node,
-  config id 712, range 0 to 1,000,000), so alias capacity has its
+  config id 714, range 0 to 1,000,000), so alias capacity has its
   own labeled budget instead of overloading <code>MaxNoOfTables</code> (which also
   sizes trigger pools through the index parameters). <code>USER</code> and
   <code>USER ALIAS</code> objects take schema-object ids from the
@@ -1690,8 +1676,11 @@ budget is a slice of that. In RonDB&rsquo;s unit, a node with 20 worker threads 
 small key reads, or about 1 million writes, or about 5 million rows scanned. Each node
 enforces the full rate on its own work; there is no cluster-wide counter.</p>
 <h3>The rate cap, and why it exists</h3>
-<p>At start, Dbdict sizes a pool of 1,000,000 units per block and send thread, i.e. 100%
-of the node&rsquo;s CPU. In 26.02 configured rates may sum to 50% of it on create and 70% on
+<p>At start, Dbdict sizes a pool of 1,000,000 units per block thread (LDM, TC, receive,
+main and rep): every block thread hosts a query block that charges rate, and with no LDM
+threads the receive threads host DBLQH too. Send threads run no metered work and are
+not counted (decided 2026-12-09; 26.02 counts them, so its pool is the node&rsquo;s CPU
+count under automatic thread configuration). In 26.02 configured rates may sum to 50% of it on create and 70% on
 alter (<code>Dbdict::initCommonData</code>, <code>Dbdict.cpp:2702-2709</code>); a restart
 never refuses. A rate of 0 means unlimited and consumes nothing. <strong>Decided
 2026-11-19, built on this branch:</strong> a single cap replaces the two limits, the
@@ -1845,7 +1834,7 @@ targeted RonDB.</p>
   threads), the commit-time cap checks were <code>ndbrequire</code>s that killed the
   data node instead of refusing the command (<code>Dbdict.cpp:34687</code>,
   <code>:36034-36037</code> in 26.02; the single cap&rsquo;s parse-time refusals close it,
-  section 14, and the installer&rsquo;s guard in section 10 stays for older kernels);
+  section 14, and the installer holds only raises on an over-cap cluster, section 10);
   exhausting the dictionary object pool with repeated creates escalated per refused
   attempt until the watchdog killed the data node (13.5; now error 1277); and a
   127-byte <code>USER</code> name overran <code>DatabaseName</code> (the management
