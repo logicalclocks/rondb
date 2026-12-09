@@ -658,6 +658,31 @@ WHERE c.c_note >= p.p_grp|
 c
 29
 
+=== nb-8c: the bounding table is written after the scan -> filter ===
+== Query ==
+SELECT COUNT(*) AS cnt, SUM(c.c_seq) AS seqsum
+FROM nb_p AS p
+JOIN nb_c AS c ON c.c_pid = p.p_id
+JOIN nb_p AS q ON q.p_id = c.c_seq
+WHERE c.c_note > q.p_grp;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Explain Query ==
+== Expected result ==
+SELECT COUNT(*) AS cnt, SUM(c.c_seq) AS seqsum
+FROM nb_p AS p
+JOIN nb_c AS c ON c.c_pid = p.p_id
+JOIN nb_p AS q ON q.p_id = c.c_seq
+WHERE c.c_note > q.p_grp|
+cnt	seqsum
+10	50
+
 === nb-9: ORDER BY interplay, bound kept + index-order stream ===
 == Query ==
 SELECT o_clerk FROM orders WHERE o_clerk <= 5

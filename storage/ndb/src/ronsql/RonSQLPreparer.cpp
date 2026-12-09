@@ -7281,6 +7281,11 @@ RonSQLPreparer::assign_child_index_bounds(QueryScope& scope)
                                  &child_col_name, &parent_col_name,
                                  &parent_op);
         if (filter_op == (TokenKind)0) continue;
+        // A bound operand links to an operation that is defined before
+        // this one (emit_child_ops defines them in the order written), so
+        // the other table must be written before this one.  A condition
+        // on a table written after it stays a filter.
+        if (parent_op >= op_idx) continue;
         bool assigned = false;
 
         if (filter_op == T_GT || filter_op == T_GE || filter_op == T_EQUALS)
