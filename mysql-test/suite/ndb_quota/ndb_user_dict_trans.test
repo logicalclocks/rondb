@@ -11,8 +11,9 @@
 # created again.
 # UserAliasDropProtection: a USER that aliases resolve to cannot be
 # dropped until they are; a repeated alias SET (the ALTER fallback)
-# confirms the target and refuses another; USER and alias operations do
-# not cross kinds.
+# confirms the target and refuses another; an alias request with any
+# budget field set (RNIL included) is refused; USER and alias operations
+# do not cross kinds.
 # UserAliasTargetValidation: the target may not be the alias itself,
 # another alias, or a '$' name.
 # UserAliasTargetMissing: an alias is refused while its USER does not

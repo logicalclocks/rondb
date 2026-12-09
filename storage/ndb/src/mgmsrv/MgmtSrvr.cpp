@@ -7035,15 +7035,7 @@ int MgmtSrvr::user_alias_schema_op(Uint32 req_gsn,
   db_obj.IsUser = true;
   db_obj.IsAlias = 1;
   strcpy(db_obj.AliasTarget, target_name);
-  if (req_gsn == GSN_ALTER_DATABASE_REQ) {
-    /* An alias has no budget; RNIL keeps every quota field unchanged. */
-    db_obj.InMemorySize = RNIL;
-    db_obj.DiskSpaceSize = RNIL;
-    db_obj.RatePerSec = RNIL;
-    db_obj.MaxTransactionSize = RNIL;
-    db_obj.MaxParallelTransactions = RNIL;
-    db_obj.MaxParallelComplexQueries = RNIL;
-  }
+  /* An alias has no budget: every command sends the 0s init() set. */
 
   UtilBuffer util_buffer;
   UtilBufferWriter w(util_buffer);
