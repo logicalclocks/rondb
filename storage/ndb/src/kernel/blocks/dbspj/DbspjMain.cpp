@@ -13019,6 +13019,14 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
    * us and the scan ancestor.
    */
   Uint32 parentNodeNo = RNIL;
+  /**
+   * The INNER lookups between this node and that parent (or the scan
+   * ancestor).  When one of them found no row for a parent row, the row
+   * is not in the join: this node never ran for it, so it has no match
+   * bit, but it must get no NULL row either.  CTE lookups are left out:
+   * a batched one sends its rows in a CONF.
+   */
+  TreeNodeBitMask innerLookups;
   {
     Ptr<TreeNode> walkPtr;
     Uint32 parentPtrI = treeNodePtr.p->m_parentPtrI;
@@ -13030,6 +13038,11 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
         jam();
         parentNodeNo = walkPtr.p->m_node_no;
         break;
+      }
+      if ((walkPtr.p->m_bits & TreeNode::T_INNER_JOIN) &&
+          walkPtr.p->m_info == &g_LookupOpInfo) {
+        jam();
+        innerLookups.set(walkPtr.p->m_node_no);
       }
       parentPtrI = walkPtr.p->m_parentPtrI;
     }
@@ -13074,6 +13087,17 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
                    parentRow.m_src_correlation,
                    parentNodeNo));
         continue;  // Parent didn't match - skip, parent handles it
+      }
+
+      if (!innerLookups.isclear() &&
+          (parentRow.m_matched == nullptr ||
+           !parentRow.m_matched->contains(innerLookups))) {
+        jam();
+        DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: "
+                   "skip corr=0x%x, an INNER lookup above found no row",
+                   instance(),
+                   parentRow.m_src_correlation));
+        continue;  // The row is not in the join
       }
 
       null_rows_sent++;
@@ -13168,7 +13192,7 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     bool hasNull;
     Uint32 err = expand(linkedPtrI, pattern, rowRef, hasNull,
                         true /* addTableMeta */, parentLevelAdjust,
-                        nullNodes);
+                        nullNodes, treeNodePtr.p->m_parentPtrI);
     if (unlikely(err != 0)) {
       jam();
       releaseSection(linkedPtrI);
@@ -18917,7 +18941,8 @@ Uint32 Dbspj::appendFromParent(Uint32 &dst, Local_pattern_store &pattern,
                                Uint32 levels, const RowPtr &rowptr,
                                bool &hasNull, bool addTableMeta,
                                Uint32 parentLevelAdjust,
-                               Uint64 nullNodes) {
+                               Uint64 nullNodes,
+                               Uint32 nullOwnerParentPtrI) {
   jam();
   Ptr<TreeNode> treeNodePtr;
   ndbrequire(m_treenode_pool.getPtr(treeNodePtr, rowptr.m_src_node_ptrI));
@@ -18932,28 +18957,87 @@ Uint32 Dbspj::appendFromParent(Uint32 &dst, Local_pattern_store &pattern,
    * compensate. If levels becomes 0, read from rowRef directly.
    *
    * If levels < parentLevelAdjust, the referenced node is between the
-   * rowRef source and the leaf's parent — in the null zone. The column
-   * should be NULL.
+   * rowRef source and the leaf's parent.  That does not make it NULL:
+   * only the nodes in nullNodes have no row, the unmatched node and those
+   * below it.  A node above the unmatched one is a lookup that found its
+   * row, since the rowRef comes from the nearest scan above the unmatched
+   * node and handleAggAncestorComplete sends no NULL row when a lookup in
+   * between has no match.  Taking it as NULL gave `supplier, nation, LEFT
+   * customer, LEFT nation` one group with a NULL nation name for the
+   * suppliers without a customer (RONDB-1124).
    */
   if (unlikely(nullNodes != 0 && levels < parentLevelAdjust)) {
-    return emitNullFromParent(dst, pattern, it, hasNull, addTableMeta);
+    jam();
+    /* The node the value comes from: `levels` above the parent of the
+     * node that owns the pattern. */
+    Ptr<TreeNode> refPtr;
+    if (unlikely(nullOwnerParentPtrI == RNIL)) {
+      DEBUG_CRASH();
+      return DbspjErr::InvalidPattern;
+    }
+    ndbrequire(m_treenode_pool.getPtr(refPtr, nullOwnerParentPtrI));
+    for (Uint32 i = 0; i < levels; i++) {
+      jam();
+      if (unlikely(refPtr.p->m_parentPtrI == RNIL)) {
+        DEBUG_CRASH();
+        return DbspjErr::InvalidPattern;
+      }
+      ndbrequire(m_treenode_pool.getPtr(refPtr, refPtr.p->m_parentPtrI));
+    }
+    ndbassert(refPtr.p->m_node_no < 64);
+    const Uint32 *refRow = nullptr;
+    if ((nullNodes & (1ULL << refPtr.p->m_node_no)) == 0) {
+      jam();
+      /**
+       * A lookup row has the row number of its parent row
+       * (lookup_parent_row), so the row of this node is in its map at the
+       * row number of the scan's row.  The node buffers its rows: this
+       * pattern steps into it, which made expand() set T_BUFFER_ROW and
+       * T_BUFFER_MAP when the request was built.
+       */
+      const Uint32 pos = corrVal & 0xFFFF;
+      if (refPtr.p->m_rows.m_type == RowCollection::COLLECTION_MAP &&
+          !refPtr.p->m_rows.m_map.isNull() &&
+          pos < refPtr.p->m_rows.m_map.m_size) {
+        jam();
+        RowRef ref;
+        refPtr.p->m_rows.m_map.copyto(ref);
+        const Uint32 *const mapptr = get_row_ptr(ref);
+        if (!RowMap::isNull(mapptr, pos)) {
+          jam();
+          refPtr.p->m_rows.m_map.load(mapptr, pos, ref);
+          refRow = get_row_ptr(ref);
+        }
+      }
+      /* Without a row there (a CTE lookup that sent none, for one) the
+       * value is NULL, as it was before this node's row was looked for. */
+    }
+    if (refRow == nullptr) {
+      jam();
+      return emitNullFromParent(dst, pattern, it, hasNull, addTableMeta);
+    }
+    setupRowPtr(refPtr, targetRow, refRow);
+    targetRow.m_src_node_ptrI = refPtr.i;
+    treeNodePtr = refPtr;
+    levels = 0;
+  } else {
+    ndbassert(levels >= parentLevelAdjust);
+    levels -= parentLevelAdjust;
+
+    if (levels == 0) {
+      /**
+       * After level adjustment, levels=0 means the column we need is on
+       * the rowRef's own node. Set up targetRow from the rowRef directly.
+       */
+      jam();
+      targetRow.m_row_data = rowptr.m_row_data;
+      targetRow.m_src_node_ptrI = rowptr.m_src_node_ptrI;
+    }
   }
-  ndbassert(levels >= parentLevelAdjust);
-  levels -= parentLevelAdjust;
 
   DEBUG("appendFromParent-of"
         << " node: " << treeNodePtr.p->m_node_no
         << " levels: " << levels);
-
-  if (levels == 0) {
-    /**
-     * After level adjustment, levels=0 means the column we need is on
-     * the rowRef's own node. Set up targetRow from the rowRef directly.
-     */
-    jam();
-    targetRow.m_row_data = rowptr.m_row_data;
-    targetRow.m_src_node_ptrI = rowptr.m_src_node_ptrI;
-  }
 
   while (levels--) {
     jam();
@@ -19118,7 +19202,8 @@ Uint32 Dbspj::expand(Uint32 &_dst, Local_pattern_store &pattern,
                      const RowPtr &row, bool &hasNull,
                      bool addTableMeta,
                      Uint32 parentLevelAdjust,
-                     Uint64 nullNodes) {
+                     Uint64 nullNodes,
+                     Uint32 nullOwnerParentPtrI) {
   Uint32 err;
   Uint32 dst = _dst;
   hasNull = false;
@@ -19184,7 +19269,7 @@ Uint32 Dbspj::expand(Uint32 &_dst, Local_pattern_store &pattern,
         // val is no of levels to move up the tree
         err = appendFromParent(dst, pattern, it, val, row, hasNull,
                                addTableMeta, parentLevelAdjust,
-                               nullNodes);
+                               nullNodes, nullOwnerParentPtrI);
         break;
         // PARAM's was converted to DATA by ::expand(pattern...)
       case QueryPattern::P_PARAM:

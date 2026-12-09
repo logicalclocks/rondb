@@ -2104,12 +2104,20 @@ class Dbspj : public SimulatedBlock {
   Uint32 appendDataToSection(Uint32 &ptrI, Local_pattern_store &,
                              Local_pattern_store::ConstDataBufferIterator &,
                              Uint32 len, bool &hasNull);
+  /**
+   * parentLevelAdjust, nullNodes and nullOwnerParentPtrI are for the
+   * NULL-extended row of an aggregation (sendJoinAggNullRow): the row
+   * comes from parentLevelAdjust levels above the parent of the node that
+   * owns the pattern, nullNodes are the nodes without a row, and
+   * nullOwnerParentPtrI is that parent.
+   */
   Uint32 appendFromParent(Uint32 &ptrI, Local_pattern_store &,
                           Local_pattern_store::ConstDataBufferIterator &,
                           Uint32 level, const RowPtr &, bool &hasNull,
                           bool addTableMeta = false,
                           Uint32 parentLevelAdjust = 0,
-                          Uint64 nullNodes = 0);
+                          Uint64 nullNodes = 0,
+                          Uint32 nullOwnerParentPtrI = RNIL);
   /**
    * Emit a NULL attribute entry.  When addTableMeta is true, prepend
    * the per-entry 2-word CteLinkedAttr typed-NULL header.  Real table
@@ -2124,7 +2132,8 @@ class Dbspj : public SimulatedBlock {
   Uint32 expand(Uint32 &ptrI, Local_pattern_store &p, const RowPtr &r,
                 bool &hasNull, bool addTableMeta = false,
                 Uint32 parentLevelAdjust = 0,
-                Uint64 nullNodes = 0);
+                Uint64 nullNodes = 0,
+                Uint32 nullOwnerParentPtrI = RNIL);
   Uint32 expand(Uint32 &ptrI, DABuffer &pattern, Uint32 len, DABuffer &param,
                 Uint32 cnt, bool &hasNull);
   Uint32 expand(Local_pattern_store &dst, Ptr<TreeNode> treeNodePtr,
