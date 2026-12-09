@@ -1840,7 +1840,7 @@ RS_Status find_user_databases_int(
    * across cache reloads and servers.
    */
   std::unordered_map<std::string, std::pair<std::string, int>> billing;
-  for (const std::pair<std::string, int> &shared : shared_dbs) {
+  for (std::pair<std::string, int> &shared : shared_dbs) {
     std::unordered_map<int, std::string>::const_iterator name_it =
       member_project_names.find(shared.second);
     if (name_it == member_project_names.end()) {
@@ -1850,15 +1850,20 @@ RS_Status find_user_databases_int(
     }
     std::unordered_map<std::string, std::pair<std::string, int>>::iterator
       existing = billing.find(shared.first);
-    if (existing == billing.end() || shared.second < existing->second.second) {
-      billing[shared.first] = std::make_pair(name_it->second, shared.second);
+    if (existing == billing.end()) {
+      billing.emplace(std::move(shared.first),
+                      std::make_pair(name_it->second, shared.second));
+    } else if (shared.second < existing->second.second) {
+      existing->second = std::make_pair(name_it->second, shared.second);
     }
   }
-  for (const std::pair<const std::string, std::pair<std::string, int>> &kvp :
-       billing) {
+  // shared_dbs and billing are not used again, so their strings move.
+  while (!billing.empty()) {
+    std::unordered_map<std::string, std::pair<std::string, int>>::node_type
+      node = billing.extract(billing.begin());
     HopsworksSharedDbBilling entry;
-    entry.db = kvp.first;
-    entry.recipient_project = kvp.second.first;
+    entry.db = std::move(node.key());
+    entry.recipient_project = std::move(node.mapped().first);
     grants->shared_db_billing.push_back(std::move(entry));
   }
   return find_fine_grained_grants_int(ndb_object, uid, &member_vec, grants);
