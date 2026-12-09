@@ -2238,6 +2238,9 @@ RonSQLPreparer::throw_parse_error(int parse_result)
   case ErrState::INVALID_PARALLEL_SCANS:
     msg = "PARALLEL_SCANS must be an integer from 1 to 65535.";
     break;
+  case ErrState::INVALID_DYN_FIRST_MATCH:
+    msg = "DYN_FIRST_MATCH must be 0 or 1.";
+    break;
   case ErrState::UNKNOWN_FUNCTION:
     msg = "Unknown function. The only non-aggregate function RonSQL supports in the SELECT list is AVRO(column).";
     break;
@@ -13572,6 +13575,9 @@ RonSQLPreparer::execute_subqueries()
       // rate limits like the main query's.
       inner_params.rate_limit_identity = m_conf.rate_limit_identity;
       inner_params.rate_limit_identity_len = m_conf.rate_limit_identity_len;
+      // Dynamic first match as the outer statement has it (its hint, or
+      // the default it was given).
+      inner_params.dynamic_first_match = dynamic_first_match();
       // X-15: the subquery takes its index lists from the schema cache, as
       // the outer statement does, instead of listing them through DICT,
       // and invalidates a stale entry there.  The allocation test hook
@@ -21892,6 +21898,19 @@ RonSQLPreparer::check_cte_join_key_types(
   }
 }
 
+/**
+ * Dynamic first match (dynamic_first_match_plan.md) for the NOT EXISTS
+ * leaves of this statement: the DYN_FIRST_MATCH hint, or without it
+ * RonSQLExecParams::dynamic_first_match (RDRS: RonSQL.DynamicFirstMatch).
+ */
+bool
+RonSQLPreparer::dynamic_first_match() const
+{
+  if (m_context.ast_root.dynamic_first_match >= 0)
+    return m_context.ast_root.dynamic_first_match == 1;
+  return m_conf.dynamic_first_match;
+}
+
 /*
  * Parallel scans of a pushed join (RONDB-1124).
  *
@@ -21959,6 +21978,12 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     switch (op.match_type) {
     case JoinOp::ANTI_JOIN:
       opts.setMatchType(NdbQueryOptions::MatchNullOnly);
+      // Dynamic first match (dynamic_first_match_plan.md): the data nodes
+      // use it on this leaf when its keys go to every fragment.
+      if (dynamic_first_match()) {
+        require_run(opts.setDynamicFirstMatch(true) == 0,
+                    "Failed to ask for dynamic first match.");
+      }
       break;
     case JoinOp::LEFT_OUTER:
       // MatchAll is the default (outer join) — no setMatchType needed
@@ -27618,6 +27643,16 @@ RonSQLPreparer::print()
            " with more fragments than one data node holds, a worker runs"
            " on one node for fragments of several)\n\n";
   }
+  if (m_context.ast_root.dynamic_first_match >= 0) {
+    out << "DYN_FIRST_MATCH = " << m_context.ast_root.dynamic_first_match
+        << " (a NOT EXISTS joined to its inner table, when the inner table"
+           " is not partitioned by the join key: "
+        << (m_context.ast_root.dynamic_first_match == 1
+                ? "each batch of keys to one fragment first, the keys it did"
+                  " not match to the others"
+                : "every key to every fragment at once")
+        << ")\n\n";
+  }
   if (m_context.ast_root.parallel_scans > 0) {
     out << "PARALLEL_SCANS = " << m_context.ast_root.parallel_scans
         << " (the fragment scans the statement may run at once; its workers"
@@ -29300,9 +29335,11 @@ RonSQLPreparer::Context::inner_select(
   stmt->having_expression = having;
   stmt->orderby_columns = orderby;
   stmt->limit = limit;
-  /* FRAGS_PER_WORKER and PARALLEL_SCANS are main-statement-only hints. */
+  /* FRAGS_PER_WORKER, PARALLEL_SCANS and DYN_FIRST_MATCH are
+   * main-statement-only hints. */
   stmt->frags_per_worker = 0;
   stmt->parallel_scans = 0;
+  stmt->dynamic_first_match = -1;
   stmt->is_single_row_cte = false;
   stmt->is_scalar_subquery_cte = false;
   // The scope the body was parsed in: enter_subquery() made it, and

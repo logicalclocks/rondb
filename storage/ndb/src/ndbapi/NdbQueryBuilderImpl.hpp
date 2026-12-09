@@ -296,6 +296,7 @@ class NdbQueryOptionsImpl {
         m_fragsPerWorker(0),
         m_hasParallelScans(false),
         m_parallelScans(0),
+        m_dynamicFirstMatch(false),
         m_hasCteKeyPositions(false),
         m_numCteKeyPositions(0),
         m_hasCteScanLinkedCte(false),
@@ -308,6 +309,7 @@ class NdbQueryOptionsImpl {
   Uint32 getFragsPerWorker() const { return m_fragsPerWorker; }
   bool hasParallelScans() const { return m_hasParallelScans; }
   Uint32 getParallelScans() const { return m_parallelScans; }
+  bool isDynamicFirstMatch() const { return m_dynamicFirstMatch; }
 
   bool hasCteKeyPositions() const { return m_hasCteKeyPositions; }
   Uint32 getNumCteKeyPositions() const { return m_numCteKeyPositions; }
@@ -370,6 +372,10 @@ class NdbQueryOptionsImpl {
   // NdbQueryOptions::setParallelScans().
   bool m_hasParallelScans;
   Uint32 m_parallelScans;
+
+  // Dynamic first match asked for (NdbQueryOptions::setDynamicFirstMatch):
+  // QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH on a scan operation.
+  bool m_dynamicFirstMatch;
 
   // Single-row CTE subset keys (cte_single_row_kernel_plan.md):
   // projected-column position bound by each lookupCte key operand,

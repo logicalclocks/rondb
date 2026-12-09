@@ -298,6 +298,11 @@ struct RonSQLExecParams
   RonSQLAvroDecoder* avro_decoder = NULL;   // Optional: enables AVRO() in the
                                             // SELECT list (RONDB-1135), only
                                             // used with RDRS
+  // RONDB-1124 (dynamic_first_match_plan.md): dynamic first match on the
+  // leaf of a NOT EXISTS joined to the inner table, for a statement
+  // without the DYN_FIRST_MATCH hint.  RDRS sets it from
+  // RonSQL.DynamicFirstMatch.
+  bool dynamic_first_match = true;
   // RONDB-1124 (output): set by ronsql_op when the statement fails
   // permanently, so the HTTP layer can report the error class (status code,
   // X-RonSQL-Error-Class) and the NDB error code (X-RonSQL-NDB-Error)
@@ -580,6 +585,8 @@ struct SelectStatement
                               // 0 = unset; the NDB API normalizes and clamps.
   Int64 parallel_scans = 0; // PARALLEL_SCANS hint: fragment scans
                                  // the statement may run at once.  0 = unset.
+  Int64 dynamic_first_match = -1; // DYN_FIRST_MATCH hint: 1 or 0, -1 =
+                                  // unset (RonSQLExecParams decides).
   Int32 sentinel_agg_slot = -1; // Hidden COUNT slot for cross-table filter
                                 // semantics: groups where this is 0 had no
                                 // rows pass the filter and must be suppressed.

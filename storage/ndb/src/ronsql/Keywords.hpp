@@ -49,6 +49,7 @@ static const struct { const char* text; const TokenKind value; } keywords_implem
   kwdef(DAY_SECOND),
   kwdef(DESC),
   kwdef(DIV),
+  kwdef(DYN_FIRST_MATCH),
   kwdef(ELSE),
   kwdef(END),
   kwdef(EXISTS),

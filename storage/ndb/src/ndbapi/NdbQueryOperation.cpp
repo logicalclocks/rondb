@@ -6923,6 +6923,11 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
       if (def.hasParamInPruneKey()) {
         requestInfo |= QN_ScanFragParameters::SFP_PRUNE_PARAMS;
       }
+      if (def.getOptions().isDynamicFirstMatch()) {
+        // NdbQueryOptions::setDynamicFirstMatch(): DBSPJ acts on it only
+        // for the leaf of an existence join, and an older one ignores it.
+        requestInfo |= QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH;
+      }
       if (getOrdering() != NdbQueryOptions::ScanOrdering_unordered) {
         if (def.isCteEmbedded()) {
           // CTE-embedded scans: pass descending flag via SFP_DESCENDING

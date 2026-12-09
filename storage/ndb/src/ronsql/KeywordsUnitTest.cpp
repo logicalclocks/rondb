@@ -91,11 +91,12 @@ static const char* mysql_operators[] =
 static const Uint32 mysql_operators_len = ARRAY_LEN(mysql_operators);
 
 // Keywords implemented in RonSQL that are not keywords in any MySQL version:
-// two RonSQL statement options, and two functions that MySQL parses as
+// three RonSQL statement options, and two functions that MySQL parses as
 // identifiers. Like every implemented keyword, they cannot be used as
 // unquoted identifiers in RonSQL.
 static const char* ronsql_extensions[] =
 {
+  "DYN_FIRST_MATCH",
   "FRAGS_PER_WORKER",
   "GREATEST",
   "LEAST",

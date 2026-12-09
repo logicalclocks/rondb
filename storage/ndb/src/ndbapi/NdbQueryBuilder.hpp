@@ -340,6 +340,23 @@ class NdbQueryOptions {
   int setParallelScans(Uint32 scans);
 
   /**
+   * Dynamic first match (RONDB-1124, dynamic_first_match_plan.md) on a
+   * scan operation that is the leaf of an existence join: the anti-join
+   * (setMatchType(MatchNullOnly)) of an aggregation, NOT EXISTS.  When
+   * the inner table is not partitioned by the join key, every key goes to
+   * every fragment.  With this option DBSPJ sends each batch of keys to
+   * one fragment first and to the other fragments only the keys that
+   * fragment did not match: fewer index probes, one more round per batch.
+   *
+   * It has no effect on any other operation, and data nodes that do not
+   * know it ignore it.  Off by default.
+   *
+   * @param enable true to ask for it.
+   * @return 0 if ok, -1 in case of error.
+   */
+  int setDynamicFirstMatch(bool enable);
+
+  /**
    * Declare which projected columns of a SINGLE-ROW CTE the key
    * operands of a lookupCte() bind (cte_single_row_kernel_plan.md).
    * positions[i] is the 0-based projected-column position bound by

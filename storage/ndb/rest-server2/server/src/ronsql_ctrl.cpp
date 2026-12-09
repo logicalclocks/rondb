@@ -723,6 +723,9 @@ RS_Status ronsql_validate_and_init_params(RonSQLParams& req,
   else {
     return RS_CLIENT_ERROR("Invalid explainMode");
   }
+  // RonSQL.DynamicFirstMatch -> ep.dynamic_first_match, for a statement
+  // without the DYN_FIRST_MATCH hint
+  ep.dynamic_first_match = globalConfigs.ronsql.dynamicFirstMatch;
   // out_stream -> ep.out_stream
   assert(ep.out_stream == NULL);
   assert(out_stream != NULL);

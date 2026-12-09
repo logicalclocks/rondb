@@ -3993,17 +3993,37 @@ Uint32 Dbspj::appendTreeNode(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
         treeNodePtr.p->isLeaf() &&
         (treeNodePtr.p->m_bits & TreeNode::T_FIRST_MATCH);
     /**
-     * Not for an aggregation leaf (RONDB-1167, the existence join):
-     * removeMatchedKeys() finds the parent row of a range by the row id in
-     * the range header and reads its match bit there.  The rows of an
-     * aggregation leaf stay in DBLQH, so no match bit is ever set, and an
-     * outer-joined aggregation leaf numbers its ranges 0, 1, 2, ...
+     * Not this way for an aggregation leaf (RONDB-1167, the existence
+     * join): removeMatchedKeys() finds the parent row of a range by the
+     * row id in the range header and reads its match bit there.  The rows
+     * of an aggregation leaf stay in DBLQH, so no match bit is ever set,
+     * and an outer-joined aggregation leaf numbers its ranges 0, 1, 2, ...
      * (scanFrag_parent_row), which are not row ids of the scan ancestor.
-     * Each fragment ends a range at its first row instead.
+     * Each fragment ends a range at its first row, and the existence leaf
+     * reduces its keys from DBLQH's match bitmask instead (below).
      */
     const bool aggregateLeaf =
         (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) != 0;
-    if (leafAndFirstMatch && !pruned && !aggregateLeaf) {
+    if (leafAndFirstMatch && !pruned && aggregateLeaf &&
+        (treeNodePtr.p->m_bits & TreeNode::T_ANTI_JOIN) &&
+        treeNodePtr.p->m_info == &g_ScanFragOpInfo &&
+        treeNodePtr.p->m_scanFrag_data.m_dfmAsked) {
+      /**
+       * Dynamic first match (dynamic_first_match_plan.md, D1): the leaf of
+       * an existence join whose keys go to every fragment takes the keys
+       * matched in an earlier round out of the later rounds, as below,
+       * but reads the matches from the bitmask merged from the
+       * SCAN_FRAGCONFs that closed the earlier fragments
+       * (m_agg_match_bitmask), at the range number of each range header.
+       * No parent row is read, so the scan ancestor buffers nothing for
+       * it. scanFrag_send() starts each batch on one fragment, so that
+       * there is a later round. Only when the query asked for it on this
+       * scan (NdbQueryOptions::setDynamicFirstMatch, RonSQL's
+       * DYN_FIRST_MATCH and RDRS's RonSQL.DynamicFirstMatch).
+       */
+      jam();
+      treeNodePtr.p->m_bits |= TreeNode::T_REDUCE_KEYS;
+    } else if (leafAndFirstMatch && !pruned && !aggregateLeaf) {
       /**
        * firstMatch execution 'REDUCE_KEYS' to remove already found matches.
        * Only relevant if not 'pruned', else there are different keys sent
@@ -14295,6 +14315,10 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
     const Uint32 batchBytes = param->batch_size_bytes;
     const Uint32 indexId = node->tableId;
     treeNodePtr.p->m_info = &g_ScanFragOpInfo;
+    /* Dynamic first match asked for (dynamic_first_match_plan.md); acted
+     * on by appendTreeNode only for an existence join leaf. */
+    treeNodePtr.p->m_scanFrag_data.m_dfmAsked =
+        (paramBits & QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH) != 0;
     treeNodePtr.p->m_tableOrIndexId = indexId;
     treeNodePtr.p->m_schemaVersion = node->tableVersion;
 
@@ -16344,7 +16368,15 @@ Uint32 Dbspj::scanFrag_parallelism(Ptr<Request> requestPtr,
     }
     return MIN(share, maxParallelism);
   }
-  if (treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) {
+  /**
+   * A dynamic first match leaf (dynamic_first_match_plan.md) sends its
+   * later round to all the fragments left at once: scanFrag_send() starts
+   * each batch on one fragment, and its later rounds must be sent in
+   * scanFrag_execSCAN_FRAGCONF, in the batch, where the batch's range
+   * count is still known (scanFrag_execSCAN_NEXTREQ resets it).
+   */
+  if ((treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) ||
+      isDynamicFirstMatchLeaf(treeNodePtr.p)) {
     jam();
     return maxParallelism;
   }
@@ -16554,6 +16586,19 @@ void Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
              batchRows,
              data.m_frags_not_started));
     return;
+  }
+
+  /**
+   * Dynamic first match (dynamic_first_match_plan.md, D2): the first round
+   * of a batch goes to one fragment. When it has closed,
+   * scanFrag_execSCAN_FRAGCONF takes the keys it matched out of the key
+   * set (removeMatchedKeys) and sends the others to the fragments left.
+   */
+  if (isDynamicFirstMatchLeaf(treeNodePtr.p) &&
+      data.m_frags_not_started > 1) {
+    jam();
+    data.m_parallelism = 1;
+    data.m_statDfmBatches++;
   }
 
   // Cap batchSize-rows to avoid exceeding MAX_PARALLEL_OP_PER_SCAN_SPJ
@@ -17106,6 +17151,20 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
         // Provoke 'Invalid schema version' in order to receive SCAN_FRAGREF
         req->schemaVersion++;
       }
+      if (ERROR_INSERTED(17546) &&  // ERROR_codes.txt
+          isDynamicFirstMatchLeaf(treeNodePtr.p) &&
+          treeNodePtr.p->m_state == TreeNode::TN_ACTIVE) {
+        /**
+         * A later round of a dynamic first match batch (the first round
+         * is sent with the tree node inactive): the fragment refuses it
+         * as with 17110, and the request aborts with the first round's
+         * fragment closed.
+         */
+        jam();
+        errorInsertFired(treeNodePtr,
+                         "SCAN_FRAGREQ of a later first match round refused");
+        req->schemaVersion++;
+      }
 
       Uint32 instance_no = refToInstance(ref);
       if (ScanFragReq::getNoDiskFlag(req->requestInfo))
@@ -17364,26 +17423,64 @@ void Dbspj::scanFrag_parent_batch_repeat(Signal *signal,
 }
 
 /**
+ * A dynamic first match leaf (dynamic_first_match_plan.md): the leaf of an
+ * existence join whose keys go to every fragment, when the query asked for
+ * dynamic first match on it (SFP_DYNAMIC_FIRST_MATCH). appendTreeNode sets
+ * T_REDUCE_KEYS on an aggregation leaf only for that.
+ */
+bool Dbspj::isDynamicFirstMatchLeaf(const TreeNode *treeNode) {
+  const Uint32 bits = TreeNode::T_REDUCE_KEYS | TreeNode::T_AGGREGATE_LEAF;
+  return (treeNode->m_bits & bits) == bits;
+}
+
+/**
  * Remove keys from a prepared SCAN_FRAGREQ where a match was already found in
  * some previous fragment scan(s). Relates to semi-join-firstMatch evaluation
  * of queries, where the matched row value will not be a part of the query
  * result itself, and the query can be concluded when a single match has
  * been found.
  * Relevant queries taking advantage of this are the TPC-H queries Q4, Q21, Q22
+ *
+ * A dynamic first match leaf (an existence join leaf, an aggregation leaf;
+ * dynamic_first_match_plan.md) reads the matches from the bitmask of the
+ * batch merged from the SCAN_FRAGCONFs of the fragments that have closed
+ * (mergeAggMatchBitmask), at the range number of the range header
+ * (scanFrag_parent_row numbers the ranges of a batch 0, 1, 2, ...). DBLQH
+ * sets the bit of that number, and every SCAN_FRAGREQ of the batch carries
+ * the batch's full range count, so the ranges kept keep their numbers.
  */
 void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr,
                               Ptr<ScanFragHandle> fragPtr) {
   jam();
   ndbassert(treeNodePtr.p->m_scanAncestorPtrI != RNIL);
+  const bool aggLeaf = isDynamicFirstMatchLeaf(treeNodePtr.p);
+  const Uint32 *matchBitmask = nullptr;
+  Uint32 matchRanges = 0;
   Ptr<TreeNode> scanAncestorPtr;
-  ndbrequire(m_treenode_pool.getPtr(scanAncestorPtr,
-                                    treeNodePtr.p->m_scanAncestorPtrI));
-  ndbassert(scanAncestorPtr.p->m_rows.m_type == RowCollection::COLLECTION_MAP);
-
   RowRef ref;
-  scanAncestorPtr.p->m_rows.m_map.copyto(ref);
-  const Uint32 *const mapptr = get_row_ptr(ref);
+  const Uint32 *mapptr = nullptr;
+  if (aggLeaf) {
+    jam();
+    /**
+     * m_agg_num_ranges is 0 until a fragment of this batch has merged its
+     * bitmask; the buffer then holds an earlier batch's bits. Nothing
+     * matched yet: every key stays.
+     */
+    matchRanges = treeNodePtr.p->m_agg_num_ranges;
+    matchBitmask = treeNodePtr.p->m_agg_match_bitmask;
+    if (matchRanges == 0 || matchBitmask == nullptr) {
+      jam();
+      return;
+    }
+  } else {
+    ndbrequire(m_treenode_pool.getPtr(scanAncestorPtr,
+                                      treeNodePtr.p->m_scanAncestorPtrI));
+    ndbassert(scanAncestorPtr.p->m_rows.m_type ==
+              RowCollection::COLLECTION_MAP);
+    scanAncestorPtr.p->m_rows.m_map.copyto(ref);
+    mapptr = get_row_ptr(ref);
+  }
 
   /**
    * Note that only non-pruned scans will removeMatchedKeys().
@@ -17411,28 +17508,43 @@ void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
     const Uint32 length = rangeHead >> 16;
     const Uint32 rowId = (rangeHead & 0xFFF0) >> 4;
 
-    /**
-     * We have the rowId of the row this key was constructed from.
-     * Relocate the row to check if matches were found for it
-     */
-    scanAncestorPtr.p->m_rows.m_map.load(mapptr, rowId, ref);
-    const Uint32 *const rowptr = get_row_ptr(ref);
+    bool foundMatches = false;
+    if (aggLeaf) {
+      /* rowId is the range number here, the bit of the match bitmask */
+      foundMatches =
+          rowId < matchRanges &&
+          (matchBitmask[rowId / 32] & (Uint32(1) << (rowId % 32))) != 0;
+    } else {
+      /**
+       * We have the rowId of the row this key was constructed from.
+       * Relocate the row to check if matches were found for it
+       */
+      scanAncestorPtr.p->m_rows.m_map.load(mapptr, rowId, ref);
+      const Uint32 *const rowptr = get_row_ptr(ref);
 
-    RowPtr row;
-    setupRowPtr(scanAncestorPtr, row, rowptr);
+      RowPtr row;
+      setupRowPtr(scanAncestorPtr, row, rowptr);
 
-    const bool foundMatches = row.m_matched->get(treeNodePtr.p->m_node_no);
-    DEBUG("removeMatchedKeys?"
-          << ", ancestor:" << scanAncestorPtr.p->m_node_no
-          << ", rowId:" << rowId << ", 'matched':" << row.m_matched->rep.data[0]
-          << ", foundMatches:" << foundMatches);
+      foundMatches = row.m_matched->get(treeNodePtr.p->m_node_no);
+      DEBUG("removeMatchedKeys?"
+            << ", ancestor:" << scanAncestorPtr.p->m_node_no << ", rowId:"
+            << rowId << ", 'matched':" << row.m_matched->rep.data[0]
+            << ", foundMatches:" << foundMatches);
+    }
 
     if (foundMatches)  // skip this key range
     {
       jamDebug();
       if (!rangeInfo.step(length)) break;
     } else {
-      const Uint32 err = appendReaderToSection(newRangePtrI, rangeInfo, length);
+      Uint32 err = appendReaderToSection(newRangePtrI, rangeInfo, length);
+      if (unlikely(err == 0 && aggLeaf &&
+                   ERROR_INSERTED(17545))) {  // ERROR_codes.txt
+        jam();
+        errorInsertFired(treeNodePtr,
+                         "OutOfSectionMemory removing the matched keys");
+        err = DbspjErr::OutOfSectionMemory;
+      }
       if (unlikely(err != 0)) {
         /* In case of out of section memory, just keep the existing keys */
         jam();
@@ -17473,6 +17585,7 @@ void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
 
   // As the scan might be 'repeated' we need to save the full key range.
   ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+  data.m_statKeysRemoved += fragPtr.p->m_rangeCnt - newRangeCnt;
   if (data.m_rangePtrISave == RNIL) {
     data.m_rangePtrISave = fragPtr.p->m_rangePtrI;
     data.m_rangeCntSave = fragPtr.p->m_rangeCnt;
@@ -17765,8 +17878,17 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
       data.m_recSizeStat.sample(recSize);
     }
 
+    /**
+     * A dynamic first match leaf (an aggregation leaf) gets the matches of
+     * a fragment with the SCAN_FRAGCONF that closes it, so it reduces its
+     * keys only when every fragment started has closed, just before the
+     * next round is sent below.
+     */
     if (treeNodePtr.p->m_bits & TreeNode::T_REDUCE_KEYS &&
-        data.m_frags_not_started > 0) {
+        data.m_frags_not_started > 0 &&
+        (!isDynamicFirstMatchLeaf(treeNodePtr.p) ||
+         data.m_frags_not_started ==
+             (data.m_fragCount - data.m_frags_complete))) {
       jam();
       /**
        * Reduce ranges needed in later scanFrag_send().
@@ -17811,11 +17933,22 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
     const bool all_started_completed =
         (data.m_frags_not_started ==
          (data.m_fragCount - data.m_frags_complete));
+    /**
+     * A dynamic first match leaf sends the fragments not started also when
+     * a fragment of its first round answered before its end (a
+     * SCAN_FRAGCONF without done, which DBLQH should not send for an
+     * existence leaf): with every key, as without dynamic first match, as
+     * that fragment's matches come only when it closes. Its batch must not
+     * end with fragments not started: scanFrag_execSCAN_NEXTREQ, which
+     * would go on with them, resets the batch's range count, and
+     * cleanupBatch can release its keys.
+     */
+    const bool dfmSendRest = isDynamicFirstMatchLeaf(treeNodePtr.p);
 
     if (state != ScanFragHandle::SFH_WAIT_CLOSE &&  // Not closing the scan
         pendingErr == 0 &&                          // Nor aborting it (R-4b)
         (requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
-        all_started_completed &&                    // All fragments 'done'
+        (all_started_completed || dfmSendRest) &&   // All fragments 'done'
         data.m_frags_not_started > 0)               // Pending scanFrag_send()
     {
       jam();
@@ -17824,8 +17957,11 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
           treeNodePtr, availableBatchBytes, availableBatchRows);
       if (batchRows > 0)  // Batch buffer left
       {
+        /* At most the fragments not started: with dfmSendRest a started
+         * fragment may not be complete (scanFrag_parallelism counts it). */
         const Uint32 parallelism =
-            scanFrag_parallelism(requestPtr, treeNodePtr, batchRows);
+            MIN(scanFrag_parallelism(requestPtr, treeNodePtr, batchRows),
+                Uint32(data.m_frags_not_started));
         /**
          * Check if it is worthwhile to scan more fragments given the
          * remaining available batch size. We should be able to complete
@@ -17837,9 +17973,13 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
          * those of a batch. Ending the batch here would make a scan that
          * returns no rows (an aggregation leaf) take a batch per group of
          * fragments.
+         *
+         * A dynamic first match leaf always goes on here: its later rounds
+         * belong to this batch (scanFrag_parallelism).
          */
         if (parallelism >= data.m_frags_not_started ||
-            data.m_fixedParallelism != 0) {
+            data.m_fixedParallelism != 0 ||
+            isDynamicFirstMatchLeaf(treeNodePtr.p)) {
           jam();
           Uint32 bs_rows = availableBatchRows / parallelism;
           Uint32 bs_bytes = availableBatchBytes / parallelism;
@@ -18502,14 +18642,16 @@ void Dbspj::scanFrag_printBatchStats(Ptr<Request> requestPtr,
       " started %u, continued %u, rounds %u;"
       " fragment requests %u, continuations %u;"
       " rows %llu, bytes %llu, rows per round %llu;"
-      " more: %u on rows, %u on bytes, %u other",
+      " more: %u on rows, %u on bytes, %u other;"
+      " first match: %u batches on one fragment first, %llu keys removed",
       instance(), requestPtr.i, treeNodePtr.p->m_node_no, kind,
       (treeNodePtr.p->m_cteId != RNIL) ? ", in a CTE body" : "",
       treeNodePtr.p->m_tableOrIndexId, data.m_fragCount,
       data.m_fixedParallelism, org->batch_size_rows, org->batch_size_bytes,
       data.m_statStarts, data.m_statNextRounds, rounds, data.m_statFragReqs,
       data.m_statNextReqs, data.m_statRows, data.m_statBytes, rowsPerRound,
-      data.m_statMoreRows, data.m_statMoreBytes, data.m_statMoreOther);
+      data.m_statMoreRows, data.m_statMoreBytes, data.m_statMoreOther,
+      data.m_statDfmBatches, data.m_statKeysRemoved);
 }
 
 void Dbspj::scanFrag_cleanup(Ptr<Request> requestPtr,

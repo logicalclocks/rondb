@@ -163,6 +163,7 @@ public:
     TOO_LONG_UNALIASED_OUTPUT,
     INVALID_FRAGS_PER_WORKER,
     INVALID_PARALLEL_SCANS,
+    INVALID_DYN_FIRST_MATCH,
     UNKNOWN_FUNCTION,
     PARSER_ERROR,
   };
@@ -1813,6 +1814,7 @@ private:
   // not identically declared (see the definition).
   void check_cte_join_key_types(const JoinPlan& plan, Uint32 op_idx,
                                 NdbDictionary::Table** cteVirtualTables);
+  bool dynamic_first_match() const;
   void emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
                       const NdbQueryOperationDef** opDefs,
                       NdbAggregator* singleAgg,

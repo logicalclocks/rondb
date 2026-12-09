@@ -282,7 +282,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17545 (17530-17544 RonDB)
+Next DBSPJ 17547 (17530-17546 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1385,3 +1385,11 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
        of CTE lookups with rows (a lookup in the middle of an aggregation
        chain), where a signal normally runs 20: every row after the first
        comes from a CONTINUEB (while set).
+17545: removeMatchedKeys, a dynamic first match leaf
+       (dynamic_first_match_plan.md): OutOfSectionMemory building the key
+       set of the later round, after the first key kept; every key is kept
+       and the result does not change (cleared when it fires)
+17546: scanFrag_send, a later round of a dynamic first match batch: the
+       SCAN_FRAGREQ is refused as with 17110 (schema version), and the
+       request aborts with the first round's fragment closed (cleared when
+       it fires)

@@ -274,6 +274,14 @@ CLASS
     "Maximum number of /ronsql requests waiting for a RonSQL worker. A"
     " request arriving when the queue is full fails at once with 503 and"
     " error class 'resource' (temporary; retry later).")
+ CM(bool, dynamicFirstMatch, DynamicFirstMatch, true,
+    "Dynamic first match for a statement without the DYN_FIRST_MATCH"
+    " hint. A NOT EXISTS joined to its inner table, when the inner table"
+    " is not partitioned by the join key, sends each batch of keys to one"
+    " fragment first and to the other fragments only the keys it did not"
+    " match: fewer index probes, one more round per batch. false sends"
+    " every key to every fragment at once. DYN_FIRST_MATCH = 0 or 1"
+    " decides for one statement.")
  PROBLEM(numThreads > 991, "Number of RonSQL threads too high")
  PROBLEM(numThreads > 0 && maxQueuedRequests == 0,
          "RonSQL.MaxQueuedRequests must be at least 1 when"

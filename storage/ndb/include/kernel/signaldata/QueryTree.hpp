@@ -489,6 +489,18 @@ struct QN_ScanFragParameters {
      */
     SFP_DESCENDING = 0x80000,
 
+    /**
+     * Dynamic first match (RONDB-1124, dynamic_first_match_plan.md): when
+     * this scan is the leaf of an existence join (NOT EXISTS pushed with
+     * an aggregation) whose keys go to every fragment, DBSPJ starts each
+     * batch on one fragment and sends the other fragments only the keys
+     * that fragment did not match. Ignored on any other scan. A data node
+     * that does not know the bit ignores it and sends every key to every
+     * fragment, so no version check is needed.
+     * Set by NdbQueryOptions::setDynamicFirstMatch().
+     */
+    SFP_DYNAMIC_FIRST_MATCH = 0x100000,
+
     SFP_END = 0
   };
 

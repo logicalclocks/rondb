@@ -1,8 +1,12 @@
 # Dynamic first match for the existence join
 
-Status: PLAN, not approved (2026-12-09). Branch `RONDB-1124-dfm`, on top
-of `RONDB-1124-semi-join` (536a7a5ea35), worktree `.claude/worktrees/dfm`.
-Line numbers are as of 536a7a5ea35.
+Status: plan approved 2026-12-09 (e8ed8198bdd). DFM-1 written the same
+day, not built or tested (section 10), with the switch per query: the
+RonSQL hint `DYN_FIRST_MATCH = 0|1`, the RDRS default
+`RonSQL.DynamicFirstMatch`, and the NDB API option
+`NdbQueryOptions::setDynamicFirstMatch` (D5). Branch
+`RONDB-1124-dfm`, on top of `RONDB-1124-semi-join` (536a7a5ea35), worktree
+`.claude/worktrees/dfm`. Line numbers are as of 536a7a5ea35.
 
 ## 1. Goal
 
@@ -221,16 +225,22 @@ fragments in one round. D2 makes the rounds.
 - **Second round:** the continuation in `scanFrag_execSCAN_FRAGCONF`
   (`:17631`) sends it once the first-round fragments close. D1 has removed
   the matched keys by then.
+  - For this leaf the continuation always goes on, whatever the statistics
+    say, and `scanFrag_parallelism` treats it as `T_SCAN_PARALLEL` when it
+    has no share. The later rounds must be sent in the batch: a
+    `scanFrag_execSCAN_NEXTREQ` resets `m_agg_range_cnt`, so a round sent
+    from there would carry a range count of 0.
   - The rest of the fragments start under the same share as today, so all
     of them at once when the share allows.
   - With a smaller share, round 2 itself runs in rounds, and D1 reduces
     keys between those too.
   - p never exceeds the share.
-- **New `ScanFragData` fields:**
+- **New `ScanFragData` fields:** DFM-1, with p always 1, needs none for the
+  rounds; the batch start sets `m_parallelism` to 1. D3 adds the per-batch
+  ones (DFM-2):
   - `Uint8 m_dfmRound`: 0 no DFM in this batch, 1 first round, 2 the rest;
   - `Uint16 m_dfmFirstRoundFrags`: p for this batch;
-  - `Uint32 m_dfmKeys`: keys sent this batch, the measured cost for D3;
-  - `Uint32 m_dfmRemovedKeys`: keys removed before round 2.
+  - `Uint32 m_dfmKeys`: keys sent this batch, the measured cost for D3.
 
   They are reset in `scanFrag_parent_batch_complete` and
   `scanFrag_execSCAN_NEXTREQ`, like `m_agg_range_cnt`.
@@ -294,20 +304,42 @@ fragments in one round. D2 makes the rounds.
     probe time per query falls with the probes.
   - Without it, the fragment that goes first does as many probes as today.
 - Query threads may share the scans of one fragment, so how much this
-  matters is measured in P1 (DUMP 2653 2).
+  matters is measured in P1, with a switch for the rotor that DFM-2
+  adds (a DUMP for tests only).
 
 ### D5 DBSPJ: switch, statistics, error inserts (DFM-1)
 
-- **DUMP 2653 `SpjDynamicFirstMatch <0|1|2>`:**
-  - 0: off;
-  - 1: on, the default;
-  - 2: on without the rotor of D4.
-
-  As with 2652 (`DumpStateOrd.hpp`), it applies to requests built after the
-  change, every instance has the setting, and instance 1 prints it. The
-  field is `c_dynamicFirstMatch`, next to `c_localBatchSize`.
-- **DUMP 2651 batch statistics:** the line for an existence leaf adds the
-  DFM batches, the keys sent, the keys removed and the last p.
+- **The switch, per query** (decided 2026-12-09: a query that does not do
+  well with DFM must be able to run without it, chosen per query; a data
+  node parameter, written first, was dropped for this):
+  - NDB API: `NdbQueryOptions::setDynamicFirstMatch(bool)` on a scan
+    operation, off by default. It sets the new bit
+    `QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH` (0x100000) in the scan
+    parameters.
+  - DBSPJ: `scanFrag_build` keeps the bit in `ScanFragData::m_dfmAsked`;
+    `appendTreeNode` sets `T_REDUCE_KEYS` on the existence leaf only when
+    it is set. Any other scan ignores it.
+  - No version gate: a data node that does not know the bit ignores it
+    (DBSPJ does not check unknown scan parameter bits) and sends every key
+    to every fragment; an API that does not set it gets that too.
+  - RonSQL: `emit_child_ops` asks for it on every `JoinOp::ANTI_JOIN` leaf,
+    of the main query and of CTE bodies, when the statement has it:
+    - the hint `DYN_FIRST_MATCH = 0|1` in the statement head, after
+      `PARALLEL_SCANS` and before `WITH`/`SELECT` (`dynamic_first_match_opt`
+      in `RonSQLParser.y`; another value is refused with "DYN_FIRST_MATCH
+      must be 0 or 1."), main statement only, as the other hints;
+    - without the hint, `RonSQLExecParams::dynamic_first_match`, true by
+      default (also for `ronsql_cli`);
+    - EXPLAIN prints a `DYN_FIRST_MATCH = n (...)` line when the hint is
+      given, as for `PARALLEL_SCANS`;
+    - the subqueries RonSQL runs as statements of their own get the outer
+      statement's setting.
+  - RDRS: `RonSQL.DynamicFirstMatch` (bool, default true) sets
+    `RonSQLExecParams::dynamic_first_match` on `/ronsql` and on the MySQL
+    router path; the hint decides for one statement.
+- **DUMP 2651 batch statistics:** the line of every scan adds
+  "first match: N batches on one fragment first, K keys removed". DFM-2
+  adds the last p.
 - **Error inserts** (ERROR_codes.txt, "Next DBSPJ 17547"):
   - 17545 `removeMatchedKeys`, aggregation case: OutOfSectionMemory while
     building the reduced key set. Every key is kept and the result is
@@ -326,9 +358,9 @@ fragments in one round. D2 makes the rounds.
   With DFM on by default, they cover DFM. A customer with orders in one
   fragment only is a key that round 1 can miss and round 2 must find.
 - New tests:
-  - **13 DFM off and on give the same result.** Tests 1-5 run with DUMP
-    2653 0 and then 1; each result equals MySQL's. Uses
-    `ndb_mgm_dump_state`, as `JoinAggTestUtil.hpp:221` does.
+  - **13 DFM off and on give the same result.** Tests 1-5 run without
+    and with `setDynamicFirstMatch(true)` on the leaf; each result equals
+    MySQL's.
   - **14 every key matched in round 1.** A new table `ej_ord_all` has one
     order per customer in every fragment. The order ids are chosen with
     `Ndb::computeHash` and `Table::getPartitionId` until each fragment has
@@ -354,9 +386,12 @@ fragments in one round. D2 makes the rounds.
   - mixed: no orders, orders in one fragment, many orders;
   - every customer with an order in every fragment;
   - no matches.
-- Each case runs through `ronsql_spj_frag_scans.inc` with DUMP 2653 1 and
-  0: rows equal to mysqld's and the fragment scans printed. The second case
-  prints fewer with DFM on.
+- Each case runs through `ronsql_spj_frag_scans.inc` with
+  `DYN_FIRST_MATCH = 1` and `= 0` in the statement: rows equal to mysqld's
+  and the fragment scans printed. The second case prints fewer with DFM
+  on.
+- The hint: EXPLAIN with `DYN_FIRST_MATCH = 0` and `= 1`, and
+  `DYN_FIRST_MATCH = 2` refused.
 
 **Before recording:** grep the result files that print fragment scans for
 an anti-join (`ronsql_spj_frag_scans.inc`, `body_parallel_scans.inc`
@@ -412,26 +447,30 @@ read-backup, which decides what the rotor of D4 is worth:
 ndb_desc -d tpch orders -pn
 ```
 
-**P1, after DFM-1 and again after DFM-2.** For each of DUMP 2653 0, 1 and
-2:
+**P1, after DFM-1 and again after DFM-2.** `q22_official.sql` runs with
+DFM (the RDRS default), `q22_dfm_off.sql` is the same statement with
+`DYN_FIRST_MATCH = 0`:
 
 ```
+.bench_ronsql @/Users/mikael/mysql_trees/rondb_2610_main/.claude/bench/q22_dfm_off.sql 1 100
 .bench_ronsql @/Users/mikael/mysql_trees/rondb_2610_main/.claude/bench/q22_official.sql 1 100
+.bench_ronsql @/Users/mikael/mysql_trees/rondb_2610_main/.claude/bench/q22_dfm_off.sql 8 200
 .bench_ronsql @/Users/mikael/mysql_trees/rondb_2610_main/.claude/bench/q22_official.sql 8 200
 ```
 
 What to expect:
 - `q22_floor` stays the reference: 6.84 ms and 287/s.
 - Expected: 8 threads about 190/s; 1 thread between 10 and 12.5 ms.
-- DUMP 2653 2 against 1 shows what the rotor is worth.
+- After DFM-2, the rotor switch against 1 shows what the rotor is worth.
 - Q3 and Q4 do not change, since neither has an unpruned existence leaf;
   `q4_official` is the sanity check.
 
 ## 8. Verification (the maintainer runs these)
 
-Build the data nodes. The NDB API and RDRS do not change.
+Build the data nodes, the NDB API library, RonSQL and RDRS.
 
 ```
+ctest -R KeywordsUnitTest                         # the new keyword, from the build dir
 ./mtr --suite=ndb_push_agg testExistenceJoinAgg
 ./mtr --suite=ndb_push_agg_jit testExistenceJoinAgg
 ./mtr --suite=ronsql ronsql_anti_join_dfm ronsql_not_exists_join
@@ -460,3 +499,68 @@ Build the data nodes. The NDB API and RDRS do not change.
 - **Statistics.** An existence leaf returns no rows, so `m_recsPrKeyStat`
   samples 0 rows per key whatever the rounds. Batch sizes and parallelism
   of later batches are unchanged.
+
+
+## 10. DFM-1 (2026-12-09, written, not built or tested)
+
+D1, D2 with p = 1, and D5 with the switch per query. DFM-2 (D3, D4) and
+DFM-3 (the tests of section 5) come after it.
+
+**Files**
+- `dbspj/Dbspj.hpp`, `DbspjMain.cpp`:
+  - `ScanFragData::m_dfmAsked` from the scan parameters (`scanFrag_build`);
+  - `appendTreeNode` sets `T_REDUCE_KEYS` on the existence leaf when asked;
+  - `isDynamicFirstMatchLeaf()` (`T_REDUCE_KEYS` with `T_AGGREGATE_LEAF`);
+  - `removeMatchedKeys()` reads the match bitmask, with error insert 17545;
+  - `scanFrag_parallelism` treats the leaf as parallel;
+  - `scanFrag_send` starts a batch on one fragment;
+  - error insert 17546 in the later round's send;
+  - the reduction in `scanFrag_execSCAN_FRAGCONF` waits for every started
+    fragment, and the continuation always goes on for this leaf;
+  - statistics `m_statDfmBatches` and `m_statKeysRemoved` in the DUMP 2651
+    line.
+- `include/kernel/signaldata/QueryTree.hpp`: `SFP_DYNAMIC_FIRST_MATCH`.
+- NDB API: `NdbQueryBuilder.hpp/.cpp`, `NdbQueryBuilderImpl.hpp`
+  (`setDynamicFirstMatch`, `isDynamicFirstMatch`, the copy constructor),
+  `NdbQueryOperation.cpp` (the bit in the scan parameters).
+- RonSQL: `Keywords.hpp` and `KeywordsUnitTest.cpp` (`DYN_FIRST_MATCH`, a
+  RonSQL extension, 15 characters), `RonSQLParser.y`
+  (`dynamic_first_match_opt`), `RonSQLCommon.hpp`
+  (`SelectStatement::dynamic_first_match`, -1 unset;
+  `RonSQLExecParams::dynamic_first_match`, default true),
+  `RonSQLPreparer.hpp/.cpp` (`dynamic_first_match()`, the error message,
+  `emit_child_ops`, EXPLAIN, CTE bodies reset the hint, subqueries take
+  the outer setting).
+- RDRS: `config_structs_def.hpp` (`RonSQL.DynamicFirstMatch`),
+  `ronsql_ctrl.cpp` and `main.cc` (the default into the execution
+  parameters).
+- `ERROR_codes.txt`: 17545, 17546, "Next DBSPJ 17547".
+
+**Deviations from the plan**
+- The switch is per query (D5), not DUMP 2653. A data node parameter
+  changeable online was written first and dropped the same day for this.
+- No per-batch fields for the rounds (D2); they come with D3.
+- The continuation always goes on for the leaf, and `scanFrag_parallelism`
+  treats it as parallel without a share (D2, the `m_agg_range_cnt` reset in
+  `scanFrag_execSCAN_NEXTREQ`).
+- A first-round fragment that answers before its end (a SCAN_FRAGCONF
+  without done) makes the leaf send the fragments not started at once,
+  with every key, as without DFM: that fragment's matches come only when it
+  closes, and the batch must not end with fragments not started, because
+  `scanFrag_execSCAN_NEXTREQ` resets `m_agg_range_cnt` (the later
+  SCAN_FRAGREQs would carry a range count of 0, which DBLQH refuses with
+  `ndbrequire`) and `cleanupBatch` can release the keys. DBLQH should not
+  answer an existence leaf before its end (RONDB-1167 closes the range
+  instead), so this is a guard.
+
+**Not changed, to watch**
+- Without DFM, an existence leaf without a parallel share can also start
+  its first batch on one fragment (`minParallelism`) and continue through
+  `scanFrag_execSCAN_NEXTREQ` if that fragment answers before its end,
+  with the same `m_agg_range_cnt` reset. With DFM asked, the guard above
+  covers the leaf; without it the path is as before.
+- No recorded MTR result prints fragment scans for an anti-join, and
+  EXPLAIN prints nothing new without the hint, so no existing result
+  should change.
+- The RDRS configuration page in rondb-docs needs `RonSQL.DynamicFirstMatch`,
+  and the RonSQL page the `DYN_FIRST_MATCH` hint.

@@ -234,6 +234,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
 %token T_PARALLEL_SCANS
+%token T_DYN_FIRST_MATCH
 %token T_DATE
 /* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
  * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
@@ -301,7 +302,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_COMMA
 
 %type<bval> explain_opt sort_direction_opt
-%type<bival> frags_per_worker_opt parallel_scans_opt
+%type<bival> frags_per_worker_opt parallel_scans_opt dynamic_first_match_opt
 %type<str> identifier
 %type<str_c> identifier_c
 %type<column_ref_value> column_ref
@@ -340,30 +341,31 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %%
 
 selectstatement:
-  explain_opt frags_per_worker_opt parallel_scans_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
+  explain_opt frags_per_worker_opt parallel_scans_opt dynamic_first_match_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
   {
     context->ast_root.do_explain = $1;
     context->ast_root.frags_per_worker = $2;
     context->ast_root.parallel_scans = $3;
-    context->ast_root.cte_list = $4.head;
-    context->ast_root.outputs = $6.head;
+    context->ast_root.dynamic_first_match = $4;
+    context->ast_root.cte_list = $5.head;
+    context->ast_root.outputs = $7.head;
     context->ast_root.select_list_sql =
-        LexString{(@6).begin, size_t((@6).end - (@6).begin)};
-    context->ast_root.root_table = $7.root_table;
-    if ($7.root_table != NULL) {
-      context->ast_root.table = $7.root_table->name;
+        LexString{(@7).begin, size_t((@7).end - (@7).begin)};
+    context->ast_root.root_table = $8.root_table;
+    if ($8.root_table != NULL) {
+      context->ast_root.table = $8.root_table->name;
     }
-    if ($7.joins != NULL) {
-      context->ast_root.joins = $7.joins;
+    if ($8.joins != NULL) {
+      context->ast_root.joins = $8.joins;
     }
-    context->ast_root.derived_table = $7.derived;
-    context->ast_root.derived_alias = $7.derived_alias;
-    context->ast_root.derived_columns = $7.derived_columns;
-    context->ast_root.where_expression = $8;
-    context->ast_root.groupby_columns = $9;
-    context->ast_root.having_expression = $10;
-    context->ast_root.orderby_columns = $11;
-    context->ast_root.limit = $12;
+    context->ast_root.derived_table = $8.derived;
+    context->ast_root.derived_alias = $8.derived_alias;
+    context->ast_root.derived_columns = $8.derived_columns;
+    context->ast_root.where_expression = $9;
+    context->ast_root.groupby_columns = $10;
+    context->ast_root.having_expression = $11;
+    context->ast_root.orderby_columns = $12;
+    context->ast_root.limit = $13;
     /*
      * These asserts make sure the definition of TokenKind matches both the
      * yychar variable in RonSQLzparser.y.cpp:rsqlp_parse() and the underlying
@@ -521,6 +523,30 @@ parallel_scans_opt:
     {
       context->set_err_state(
         RonSQLPreparer::ErrState::INVALID_PARALLEL_SCANS,
+        (@$).begin,
+        (@$).end - (@$).begin
+      );
+      YYERROR;
+    }
+    $$ = $3;
+  }
+
+/* Statement-level execution hint (RONDB-1124, dynamic_first_match_plan.md):
+ * 1 asks for dynamic first match on the leaf of each NOT EXISTS of the
+ * statement that is joined to the inner table (an anti-join): when the
+ * inner table is not partitioned by the join key, the data nodes send each
+ * batch of keys to one fragment first and to the others only the keys it
+ * did not match.  0 asks for every key to every fragment at once.
+ * -1 = unset: RonSQLExecParams::dynamic_first_match decides (RDRS takes it
+ * from RonSQL.DynamicFirstMatch, on by default). */
+dynamic_first_match_opt:
+  %empty                                { $$ = -1; }
+| T_DYN_FIRST_MATCH T_EQUALS T_INT
+  {
+    if ($3 != 0 && $3 != 1)
+    {
+      context->set_err_state(
+        RonSQLPreparer::ErrState::INVALID_DYN_FIRST_MATCH,
         (@$).begin,
         (@$).end - (@$).begin
       );

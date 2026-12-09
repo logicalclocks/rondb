@@ -1055,6 +1055,22 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_statMoreOther;   // ... neither
     Uint64 m_statRows;        // Rows of all answers
     Uint64 m_statBytes;       // Bytes of all answers
+    /**
+     * Dynamic first match (dynamic_first_match_plan.md): the batches
+     * started on one fragment, and the keys removeMatchedKeys() took out
+     * of the later rounds (a key taken out is not sent to any of the
+     * fragments of those rounds).
+     */
+    Uint32 m_statDfmBatches;
+    Uint64 m_statKeysRemoved;
+    /**
+     * The query asked for dynamic first match on this scan
+     * (QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH, set by
+     * NdbQueryOptions::setDynamicFirstMatch). appendTreeNode uses it on an
+     * existence join leaf whose keys go to every fragment, and ignores it
+     * on any other scan.
+     */
+    bool m_dfmAsked;
 
     /**
      * Non-pruned firstMatch may save their original range and param's
@@ -1104,6 +1120,9 @@ class Dbspj : public SimulatedBlock {
           m_statMoreOther(0),
           m_statRows(0),
           m_statBytes(0),
+          m_statDfmBatches(0),
+          m_statKeysRemoved(0),
+          m_dfmAsked(false),
           m_rangeCntSave(0),
           m_rangePtrISave(RNIL),
           m_paramPtrISave(RNIL),
@@ -2011,6 +2030,7 @@ class Dbspj : public SimulatedBlock {
   void cleanup_common(Ptr<Request>, Ptr<TreeNode>);
 
   void removeMatchedKeys(Ptr<Request>, Ptr<TreeNode>, Ptr<ScanFragHandle>);
+  static bool isDynamicFirstMatchLeaf(const TreeNode *treeNode);
 
   /**
    * The per-row part of execTRANSID_AI, for a row of tree node

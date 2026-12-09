@@ -663,6 +663,17 @@ int NdbQueryOptions::setParallelScans(Uint32 scans) {
   return 0;
 }
 
+int NdbQueryOptions::setDynamicFirstMatch(bool enable) {
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_dynamicFirstMatch = enable;
+  return 0;
+}
+
 int NdbQueryOptions::setCteKeyColumns(const Uint32 positions[],
                                       Uint32 count) {
   static_assert(sizeof(NdbQueryOptionsImpl::m_cteKeyPositions) /
@@ -758,6 +769,7 @@ NdbQueryOptionsImpl::NdbQueryOptionsImpl(const NdbQueryOptionsImpl &src)
       m_fragsPerWorker(src.m_fragsPerWorker),
       m_hasParallelScans(src.m_hasParallelScans),
       m_parallelScans(src.m_parallelScans),
+      m_dynamicFirstMatch(src.m_dynamicFirstMatch),
       m_hasCteKeyPositions(src.m_hasCteKeyPositions),
       m_numCteKeyPositions(src.m_numCteKeyPositions),
       m_hasCteScanLinkedCte(src.m_hasCteScanLinkedCte),
