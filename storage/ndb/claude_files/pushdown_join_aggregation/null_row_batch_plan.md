@@ -1,8 +1,9 @@
 # NULL rows of an aggregated outer join or anti-join, in batches
 
-Status: plan approved 2026-12-09. Branch `RONDB-1124-null-batch`, on top of
-`RONDB-1124-dfm` (55e74778b06), worktree `.claude/worktrees/nullbatch`.
-Line numbers are as of 55e74778b06.
+Status: plan approved 2026-12-09. NB-1 and NB-2 built, tested and pushed
+the same day (b4d43a7c6ab, 4440af1a5c6, b8932ec2a18, 971ead94a11); Q22
+measured in §10. Branch `RONDB-1124-null-batch`, on top of
+`RONDB-1124-dfm` (55e74778b06). Line numbers are as of 55e74778b06.
 
 ## 1. Goal
 
@@ -256,7 +257,7 @@ events arrive, and are not part of v1 (§6):
 - Compare with 179/s and 10.36 ms. If the gain is small, the 5.8 ms was
   mostly the extra round, and the rotor (DFM-2 D4) comes next.
 
-## 8. NB-1 (2026-12-09, not built yet)
+## 8. NB-1 (2026-12-09, b4d43a7c6ab, built and tested)
 
 **Files:**
 - `JoinAgg.hpp`: `JoinAggNullRowReq::rowCount`, `BatchSignalLength`,
@@ -286,5 +287,83 @@ existing ones of §5.
 ## 9. Steps
 
 - **NB-1:** N1-N3, the error inserts and the statistics (one commit).
-- **NB-2:** the tests of §5.
-- Then the measurement of §7.
+  Done, b4d43a7c6ab.
+- **NB-2:** the tests of §5. Done, 4440af1a5c6 and b8932ec2a18, with the
+  fix 971ead94a11 from the first run (§10).
+- Then the measurement of §7. Done, §10.
+
+## 10. Tested and measured (2026-12-09)
+
+**Tests run, all passed** (debug build on the Mac):
+
+```
+./mtr --suite=ronsql,ronsql_jit,ndb_push_agg,ndb_push_agg_jit ronsql.ronsql_null_row_batch ronsql_jit.ronsql_null_row_batch ndb_push_agg.testCteProtocol ndb_push_agg.testExistenceJoinAgg ndb_push_agg_jit.testExistenceJoinAgg
+```
+
+- The first run failed only on the case id in front of every statistics
+  line. mysqltest variable names ignore case, so `--let NB_CASE =
+  $nb_case` set `$nb_case` itself, and the environment got `nb_case`,
+  not `NB_CASE`. Fixed in 971ead94a11 (`NB_STAT_CASE`, `NB_STAT_RUNS`).
+- Every count written by hand before the first run was right: the
+  batch boundaries under 17548, 31/32/33/65 rows in 1/1/2/3 signals,
+  the word limit at 14 rows in 3 signals, 17547 (RDRS retries 20006),
+  5167 (1253), the JIT fallback deltas.
+
+**Q22.** Release build, scale factor 0.2, 2 data nodes, 4 fragments per
+table, `.bench_ronsql @file T N` on the official Q22 text with DFM on
+(the RDRS default), as in `dynamic_first_match_plan.md` §11. The
+afternoon run used the DFM binary, as the release data nodes had not
+been rebuilt yet; it shows how far two runs of one binary differ.
+
+| Q22 | 1 thread (100) | 8 threads (200 each) |
+|---|---|---|
+| DFM, morning (DFM §11) | 10.36 ms (96/s) | 178.8/s, avg 44.5 ms |
+| DFM, afternoon | 11.02 ms (91/s) | 170.8/s, avg 46.6 ms |
+| NB-1 | 10.88 ms (92/s) | 181.4/s, avg 43.9 ms |
+
+RonSQL phases, average in ms, main query (`firstbatch`) / AVG statement
+(`subquery`):
+
+| Q22 | 1 thread | 8 threads |
+|---|---|---|
+| DFM, morning | 6.4 / 3.8 | 29.6 / 14.7 |
+| DFM, afternoon | 6.75 / 4.00 | 30.83 / 15.52 |
+| NB-1 | 6.81 / 3.81 | 29.30 / 14.32 |
+
+- **The gain is within the noise.** The two DFM runs differ by 4.5% at
+  8 threads. NB-1 is 1.5% above the better one and 6.2% above the other.
+- **One thread does not gain.** The main query takes 6.81 ms against
+  6.75 and 6.4 ms. Waiting for the NULL rows' CONFs before the next
+  parent batch did not cost measurable latency.
+- **What the NULL rows cost.** Cluster time per query under load
+  (1 / throughput at 8 threads) went from 5.59 or 5.86 ms to 5.51 ms,
+  so the 1.27k request/confirm pairs were at most about 0.1-0.35 ms of it.
+  The anti-join costs 2.11 ms (DFM §11). The aim in §1 (up to about
+  200/s) assumed the 5.8 ms of thread time left after the probes was
+  mostly NULL rows. It was not.
+- **The rest of the 5.8 ms is elsewhere:**
+  - the extra round of a DFM batch;
+  - the copy of the key section in `removeMatchedKeys`;
+  - uneven probes per fragment: on each node, round 1 of the node's
+    requests lands on the same fragments in every query. DBSPJ already
+    offsets each request's fragment list by its root fragment
+    (`execDIH_SCAN_TAB_CONF`), so the four requests start on four
+    fragments. The rotor of DFM-2 D4 would only move the heavy ones from
+    query to query; it was not pursued (2026-12-09);
+  - the error of the one-cost-per-probe fit itself.
+- **Kept anyway:** about 2.5k signals a query become about 80, and no
+  cost was measured. Shapes with more NULL rows per probe than Q22, such
+  as a LEFT JOIN aggregation with many misses, may gain more; that is
+  not measured.
+- **Not taken yet:** the DUMP 2651 line of Q22 itself. The MTR test
+  checks the counts on its own tables. To see them on Q22:
+
+  ```
+  ndb_mgm -e "ALL DUMP 2651 1"
+  .bench_ronsql @/Users/mikael/mysql_trees/rondb_2610_main/.claude/bench/q22_official.sql 1 1
+  ndb_mgm -e "ALL DUMP 2651 0"
+  ```
+
+  Each "aggregated table" line of the orders index should show about
+  320 NULL rows in 10 signals, about 1.27k rows in about 40 signals a
+  query.
