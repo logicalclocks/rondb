@@ -363,8 +363,13 @@ RS_Status PKRResponse::Append_time2(const unsigned char *bin,
 RS_Status PKRResponse::Append_decimal(const void *bin, int bin_len,
                                       int precision, int scale) {
   char decStr[DECIMAL_MAX_STR_LEN_IN_BYTES];
-  decimal_bin2str(bin, bin_len, precision, scale, decStr,
-                  DECIMAL_MAX_STR_LEN_IN_BYTES);
+  int ret = decimal_bin2str(bin, bin_len, precision, scale, decStr,
+                            DECIMAL_MAX_STR_LEN_IN_BYTES);
+  if (unlikely(ret != E_DEC_OK)) {
+    return RS_SERVER_ERROR(
+      std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
+      std::string(" Invalid decimal, error ") + std::to_string(ret));
+  }
   return this->SetColumnData(decStr, RDRS_FLOAT_DATATYPE, strlen(decStr));
 }
 

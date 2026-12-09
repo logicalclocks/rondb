@@ -232,6 +232,17 @@ TEST(PkrAppendTest, DecimalMatchesSelectText) {
   }
 }
 
+TEST(PkrAppendTest, DecimalThatDoesNotConvertIsAnError) {
+  /* DECIMAL(18,0) is two 4-byte groups of 9 digits. All bytes 0xff give a
+   * group of 2147483647, above 999999999, which bin2decimal() rejects. */
+  std::vector<unsigned char> bin(decimal_bin_size(18, 0), 0xff);
+  OneColumn col;
+  RS_Status status = col.resp.Append_decimal(
+      bin.data(), static_cast<int>(bin.size()), 18, 0);
+  EXPECT_NE(status.http_code, SUCCESS);
+  EXPECT_FALSE(col.resp.Overflowed());
+}
+
 TEST(PkrAppendTest, IntegersMatchSelectText) {
   const Int64 int64_min = std::numeric_limits<Int64>::min();
   const Int64 int64_max = std::numeric_limits<Int64>::max();

@@ -120,7 +120,8 @@ class PKRResponse {
   RS_Status Append_f32(float num);
   RS_Status Append_d64(double num);
   /* DATETIME2, TIME2 and DECIMAL values as NDB stores them in a row, as
-   * the text MySQL's SELECT returns. */
+   * the text MySQL's SELECT returns. DECIMAL bytes that are not a valid
+   * decimal of that precision and scale are an error. */
   RS_Status Append_datetime2(const unsigned char *bin, Uint32 precision);
   RS_Status Append_time2(const unsigned char *bin, Uint32 precision);
   RS_Status Append_decimal(const void *bin, int bin_len, int precision,
