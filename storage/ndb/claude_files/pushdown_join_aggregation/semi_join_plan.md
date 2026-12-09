@@ -242,7 +242,7 @@ Build: data nodes, the NDB API library, RDRS (RonSQL), rondb-cli. Then:
 ./mtr --suite=ronsql_jit ronsql_exists_join ronsql_not_exists_join
 ./mtr --suite=ndb_push_agg testSpjMalformed       # S2
 ./mtr --suite=ronsql --suite=ronsql_cte           # regression
-./mtr --suite=ndb ndb_join_pushdown_default       # DBLQH/DBSPJ first match
+./mtr --suite=ndb_opt join_pushdown_default       # DBLQH/DBSPJ first match
 ```
 
 and in rondb-cli `.bench_tpch` Q4 official, expected about 8.5 ms at scale

@@ -1,7 +1,8 @@
 # Dynamic first match for the existence join
 
-Status: plan approved 2026-12-09 (e8ed8198bdd). DFM-1 written the same
-day, not built or tested (section 10), with the switch per query: the
+Status: plan approved 2026-12-09 (e8ed8198bdd). DFM-1 implemented the
+same day (dd24dd80fc9), built and tested: all tests passed (section 10). Q22
+not measured yet. The switch is per query: the
 RonSQL hint `DYN_FIRST_MATCH = 0|1`, the RDRS default
 `RonSQL.DynamicFirstMatch`, and the NDB API option
 `NdbQueryOptions::setDynamicFirstMatch` (D5). Branch
@@ -476,7 +477,7 @@ ctest -R KeywordsUnitTest                         # the new keyword, from the bu
 ./mtr --suite=ronsql ronsql_anti_join_dfm ronsql_not_exists_join
 ./mtr --suite=ronsql_jit ronsql_anti_join_dfm ronsql_not_exists_join
 ./mtr --suite=ronsql --suite=ronsql_cte           # regression: CTE-body anti-joins too
-./mtr --suite=ndb ndb_join_pushdown_default       # upstream T_REDUCE_KEYS unchanged
+./mtr --suite=ndb_opt join_pushdown_default       # upstream T_REDUCE_KEYS unchanged
 ./mtr --suite=ndb_push_agg testSpjMalformed
 ```
 
@@ -501,10 +502,31 @@ ctest -R KeywordsUnitTest                         # the new keyword, from the bu
   of later batches are unchanged.
 
 
-## 10. DFM-1 (2026-12-09, written, not built or tested)
+## 10. DFM-1 (2026-12-09, dd24dd80fc9, built and tested)
 
 D1, D2 with p = 1, and D5 with the switch per query. DFM-2 (D3, D4) and
 DFM-3 (the tests of section 5) come after it.
+
+**Tests run, all passed (2026-12-09, debug build on the Mac):**
+`KeywordsUnitTest`; `ndb_push_agg.testExistenceJoinAgg` and
+`ndb_push_agg_jit.testExistenceJoinAgg`; `ronsql.ronsql_not_exists_join`,
+`ronsql_jit.ronsql_not_exists_join`, `ronsql.ronsql_parser_cte`; the
+`ronsql` and `ronsql_cte` suites; `ndb_opt.join_pushdown_default`.
+- **What ran with DFM:**
+  - `ronsql_not_exists_join` ne-1 to ne-7 run through RDRS, where it is on
+    by default. Its `ne_ord` is partitioned by `o_id` and joined on
+    `o_cust` through an index, so those anti-joins are unpruned and ran
+    with DFM, results equal to mysqld's.
+  - Customers have 1 to 3 orders, so a batch has keys matched in the first
+    fragment and keys only the later round finds.
+  - ne-7 (a subquery condition no order passes) sends every key to the
+    later round.
+- **What ran without it:** `testExistenceJoinAgg` does not set the option,
+  so it covered the path with DFM off.
+- **Not covered yet** (DFM-3): DFM off against on for the same statement,
+  every key matched in the first fragment (the later fragments completed
+  without a SCAN_FRAGREQ), the batch boundary at 4096 ranges, error
+  inserts 17545 and 17546, the hint itself.
 
 **Files**
 - `dbspj/Dbspj.hpp`, `DbspjMain.cpp`:
