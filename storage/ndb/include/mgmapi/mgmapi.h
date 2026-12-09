@@ -1877,7 +1877,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    *
    * @param   handle        Management handle.
    * @param   database_name Database name
-   * @param   result_buf    The result of the Get Database Quota
+   * @param   result_buf    The result of the Get Database Quota, free with
+   *                        delete[]
    */
   int ndb_mgm_get_quotas(NdbMgmHandle handle,
                          const char *database_name,
@@ -1889,7 +1890,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextDatabaseId Next database id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the List Database Quota
+   * @param   result_buf    The result of the List Database Quota, free with
+   *                        delete[]
    */
   int ndb_mgm_list_quotas(NdbMgmHandle handle,
                           Uint32 *nextDatabaseId,
@@ -1901,7 +1903,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextDatabaseId Next database id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the Backup Database Quota
+   * @param   result_buf    The result of the Backup Database Quota, free
+   *                        with delete[]
    */
   int ndb_mgm_backup_quotas(NdbMgmHandle handle,
                             Uint32 *nextDatabaseId,
@@ -1963,7 +1966,7 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    *
    * @param   handle        Management handle.
    * @param   user_name     Username
-   * @param   result_buf    The result of the Get User
+   * @param   result_buf    The result of the Get User, free with delete[]
    */
   int ndb_mgm_get_user(NdbMgmHandle handle,
                        const char *user_name,
@@ -1975,7 +1978,7 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextUserId    Next user id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the List User
+   * @param   result_buf    The result of the List User, free with delete[]
    */
   int ndb_mgm_list_users(NdbMgmHandle handle,
                          Uint32 *nextUserId,
@@ -1987,7 +1990,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextUserId    Next user id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the Backup User
+   * @param   result_buf    The result of the Backup User, free with
+   *                        delete[]
    */
   int ndb_mgm_backup_users(NdbMgmHandle handle,
                            Uint32 *nextUserId,
