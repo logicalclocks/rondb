@@ -5291,6 +5291,31 @@ void Dbspj::reportAncestorsComplete(Signal *signal, Ptr<Request> requestPtr,
           (this->*(nextTreeNodePtr.p->m_info->m_parent_batch_complete))(
               signal, requestPtr, nextTreeNodePtr);
         }
+        /**
+         * RONDB-1124: the NULL-row sweep of an outer-joined lookup in an
+         * aggregation waits until the nodes run before it have answered
+         * (handleAggAncestorComplete).  When they have and the lookup
+         * itself has nothing outstanding, nothing else may come to run
+         * it: run it here.  After the resume above, which starts the
+         * lookup's buffered parent rows, so that it does not run before
+         * them.  It sends a row's NULL row only once.
+         */
+        if ((requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
+            nextTreeNodePtr.p->isLookup() &&
+            (nextTreeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) &&
+            !(nextTreeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN) &&
+            nextTreeNodePtr.p->m_scanAncestorPtrI != RNIL &&
+            requestPtr.p->m_completed_tree_nodes.get(
+                nextTreeNodePtr.p->m_node_no)) {
+          jam();
+          const Uint32 err =
+              handleAggAncestorComplete(signal, requestPtr, nextTreeNodePtr);
+          if (unlikely(err != 0)) {
+            jam();
+            abort(signal, requestPtr, err);
+            return;
+          }
+        }
         reportAncestorsComplete(signal, requestPtr, nextTreeNodePtr);
       }
     }
@@ -13251,13 +13276,31 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
   if (treeNodePtr.p->isLookup() && scanAncestorPtr.p->isScan()) {
     jam();
     const ScanFragData &sfData = scanAncestorPtr.p->m_scanFrag_data;
-    if (sfData.m_frags_complete < sfData.m_fragCount &&
-        !(requestPtr.p->m_completed_tree_nodes.get(
+    /**
+     * RONDB-1124: also once the scan ancestor has completed all its
+     * fragments, this node and the nodes run before it below the scan
+     * ancestor must have answered for the scan's rows first.  Without
+     * this wait the sweep at the scan ancestor's completion
+     * (scanFrag_aggScanComplete) ran before the lookups of its last
+     * rows: a batched CTE lookup above this node sends the keys of a
+     * batch only when the batch is complete, after that sweep, so this
+     * node had not run for those rows, every row got a NULL row, and
+     * the NULL rows read the CTE lookup's columns as NULL
+     * (testCteNdbApiOuterJoin Test 16).  When those nodes complete,
+     * reportAncestorsComplete runs the sweep again.  While the scan
+     * ancestor still has fragments to scan, its own batch must be
+     * complete too, as before.
+     */
+    TreeNodeBitMask waitFor(treeNodePtr.p->m_predecessors);
+    if (sfData.m_frags_complete == sfData.m_fragCount) {
+      jam();
+      waitFor.bitANDC(scanAncestorPtr.p->m_predecessors);
+      waitFor.clear(scanAncestorPtr.p->m_node_no);
+    }
+    if (!(requestPtr.p->m_completed_tree_nodes.get(
               treeNodePtr.p->m_node_no) &&
-          requestPtr.p->m_completed_tree_nodes.contains(
-              treeNodePtr.p->m_predecessors) &&
-          !requestPtr.p->m_suspended_tree_nodes.overlaps(
-              treeNodePtr.p->m_predecessors))) {
+          requestPtr.p->m_completed_tree_nodes.contains(waitFor) &&
+          !requestPtr.p->m_suspended_tree_nodes.overlaps(waitFor))) {
       jam();
       DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: node=%u deferred, "
                  "scan ancestor node=%u frags %u/%u",
@@ -13284,8 +13327,10 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
    * The INNER lookups between this node and that parent (or the scan
    * ancestor).  When one of them found no row for a parent row, the row
    * is not in the join: this node never ran for it, so it has no match
-   * bit, but it must get no NULL row either.  CTE lookups are left out:
-   * a batched one sends its rows in a CONF.
+   * bit, but it must get no NULL row either.  A CTE lookup counts too
+   * (RONDB-1124): its row sets its match bit on the scan ancestor's row
+   * in handleReceivedRow, also when it comes in a batch reply, and the
+   * wait above holds this sweep until the CTE lookup has answered.
    */
   TreeNodeBitMask innerLookups;
   {
@@ -13301,7 +13346,8 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
         break;
       }
       if ((walkPtr.p->m_bits & TreeNode::T_INNER_JOIN) &&
-          walkPtr.p->m_info == &g_LookupOpInfo) {
+          (walkPtr.p->m_info == &g_LookupOpInfo ||
+           walkPtr.p->m_info == &g_CteLookupOpInfo)) {
         jam();
         innerLookups.set(walkPtr.p->m_node_no);
       }
@@ -13319,18 +13365,19 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
    * high by one for each of them (customer LEFT JOIN orders, JOIN sa_cut
    * on the customer's nation, LEFT JOIN sa_evt on the order's customer;
    * ronsql_cte_dd_star_agg sa-23).  Such a lookup's row sets its match
-   * bit on the scan ancestor's row (execTRANSID_AI), since
-   * d153e6d12f3 also when it reads nothing.  Only a lookup under the same
-   * scan ancestor, reached from it through INNER nodes: below an
-   * outer-joined node a missing row does not remove the scan-ancestor
-   * row.
+   * bit on the scan ancestor's row (handleReceivedRow), a real lookup's
+   * since d153e6d12f3 also when it reads nothing, a CTE lookup's also in
+   * a batch reply.  Only a lookup under the same scan ancestor, reached
+   * from it through INNER nodes: below an outer-joined node a missing row
+   * does not remove the scan-ancestor row.
    */
   {
     Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
     Ptr<TreeNode> nodePtr;
     for (list.first(nodePtr); !nodePtr.isNull(); list.next(nodePtr)) {
       if (!treeNodePtr.p->m_predecessors.get(nodePtr.p->m_node_no) ||
-          nodePtr.p->m_info != &g_LookupOpInfo ||
+          (nodePtr.p->m_info != &g_LookupOpInfo &&
+           nodePtr.p->m_info != &g_CteLookupOpInfo) ||
           (nodePtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0 ||
           nodePtr.p->m_scanAncestorPtrI != scanAncestorPtr.i) {
         continue;
