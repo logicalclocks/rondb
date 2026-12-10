@@ -7,15 +7,17 @@
 # or antijoin leaf (MatchFirst, MatchNullOnly).  DBLQH then ends each
 # range at its first row by taking that row for the last one (m_last_row,
 # scanTupkeyConfLab), closes the range and starts the next range of the
-# batch (accScanCloseConfLab).  Suspected bug: m_last_row is kept into the
-# next range.  If the batch is sent before that range has a row of its
+# batch (accScanCloseConfLab).  The bug: m_last_row was kept into the
+# next range.  If the batch was sent before that range had a row of its
 # own -- the scan's filter rejects a row while the batch has rows, more
 # than 100 ms into the batch (scanTupkeyRefLab) -- the SCAN_NEXTREQ that
-# follows ends the whole scan (continueScanNextReqLab), and the open range
-# and the ranges after it are never read.  Their parent rows look as if
-# they had no match: an antijoin returns them, a semi-join drops them.
-# Seen once as wrong MySQL reference values in testExistenceJoinAgg
+# followed ended the whole scan (continueScanNextReqLab), and the open
+# range and the ranges after it were never read.  Their parent rows looked
+# as if they had no match: an antijoin returned them, a semi-join dropped
+# them.  Seen once as wrong MySQL reference values in testExistenceJoinAgg
 # Test 3 (NOT EXISTS with a filter on the child) on a loaded debug build.
+# Fixed by clearing m_last_row when accScanCloseConfLab starts the next
+# range.  Before the fix fm-5 .. fm-8 failed every time.
 #
 # Error insert 5168 sends that partial batch at every rejected row, so
 # the case needs no load.  The rows of a range come in a known order, as
