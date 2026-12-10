@@ -125,7 +125,12 @@ class Encoder {
       return;
     }
     if (t == "record") {
-      for (simdjson::dom::element f : obj["fields"].get_array().value()) {
+      /* Named, not iterated in place: value() on the temporary
+       * simdjson_result returns a reference into it, and a range-for
+       * expression's temporaries die before the loop body runs (C++20),
+       * so the loop would walk freed memory. */
+      simdjson::dom::array fields = obj["fields"].get_array().value();
+      for (simdjson::dom::element f : fields) {
         value(f["type"].value(), out, depth + 1);
       }
       return;
