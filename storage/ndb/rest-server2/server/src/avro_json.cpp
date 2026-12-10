@@ -305,6 +305,16 @@ inline bool putFloat(std::vector<char> &out, F f) {
   return false;  // not reached: compile() declines float schemas
 #else
   if (!std::isfinite(f)) return false;  // Go/sonic reject NaN and Inf
+#if defined(__aarch64__)
+  /* sonic's arm64 encoder writes negative zero as 0 (amd64 and
+   * encoding/json write -0; still so in sonic 1.16.0). Match the Go layer
+   * on each architecture, so an answer does not depend on which path
+   * decoded it, and arm64 keeps the output it had before this decoder. */
+  if (f == 0) {
+    out.push_back('0');
+    return true;
+  }
+#endif
   F a = std::fabs(f);
   bool sci = a != 0 && (a < F(1e-6) || a >= F(1e21));
   char buf[64];
