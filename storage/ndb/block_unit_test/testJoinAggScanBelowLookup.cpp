@@ -99,11 +99,14 @@
  * JOIN lineitem.  After each round of the last scan,
  * Dbspj::handleAggLeafScanComplete looks for the parent rows without a
  * row of an outer-joined scan above it (handleAggAncestorComplete)
- * whenever that scan has completed a batch; the wait until such a scan
- * has completed all its fragments is for lookups only.  Suspected from
- * the code (2026-12-10): a root row whose fact rows come in a later batch
- * of the fact scan gets a NULL-extended row before them, so COUNT(*) is
- * too high.  COUNT and SUM are over a column of the last table, sbl_det.
+ * whenever that scan had completed a batch; the wait until such a scan
+ * has completed all its fragments was for lookups only.  A root row whose
+ * fact rows came in a later batch of the fact scan got a NULL-extended
+ * row as well, so COUNT(*) was too high, by a number that changed from
+ * run to run (L1 and L2 failed on 2026-12-10, L0 passed).  Fixed in
+ * Dbspj::handleAggAncestorComplete: a scan is swept only when it has
+ * completed all its fragments.  COUNT and SUM are over a column of the
+ * last table, sbl_det.
  *
  *   L0  scan -> scan -> scan, INNER, each bounded from the one before:
  *       the control (no aggregate test had a scan below a scan below

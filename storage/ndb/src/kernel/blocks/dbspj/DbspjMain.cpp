@@ -13172,6 +13172,34 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
                                     treeNodePtr.p->m_scanAncestorPtrI));
 
   /**
+   * RONDB-1124: an outer-joined scan is swept only when it has completed
+   * all its fragments for the rows of its scan ancestor, as
+   * handleScanAggAncestorComplete does.  The walk of a scan leaf
+   * (handleAggLeafScanComplete) comes here after each round of the leaf,
+   * when this scan may have completed only its current batch: a parent
+   * row whose rows come in a later batch has no match bit yet, and got a
+   * NULL-extended row as well as its rows, so COUNT(*) was too high
+   * (customer LEFT JOIN orders LEFT JOIN lineitem;
+   * testJoinAggScanBelowLookup L1, L2).  The parent rows stay buffered
+   * until this scan has completed its fragments, and its match bits
+   * survive its batches (cleanupBatch).  The walk still sweeps this scan
+   * when the leaf completes after it, the case it is there for.
+   */
+  if (treeNodePtr.p->isScan()) {
+    const ScanFragData &ownData = treeNodePtr.p->m_scanFrag_data;
+    if (ownData.m_frags_complete < ownData.m_fragCount) {
+      jam();
+      DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: scan node=%u "
+                 "deferred, frags %u/%u",
+                 instance(),
+                 treeNodePtr.p->m_node_no,
+                 ownData.m_frags_complete,
+                 ownData.m_fragCount));
+      return 0;
+    }
+  }
+
+  /**
    * For lookup nodes whose scan ancestor hasn't fully completed its scan,
    * defer null injection while rows of the scan ancestor's current batch
    * can still arrive, or lookups of this node are still to come for them.
