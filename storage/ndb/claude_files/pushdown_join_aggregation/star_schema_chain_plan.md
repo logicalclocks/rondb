@@ -7,13 +7,16 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   scan moves below lookups (`919bc4ad35c`, `7644683c09e`, 2026-12-09),
   with the DBSPJ faults found on the way fixed (§3.2). TPC-H Q9 runs as
   written, and Q10 can be written with orders first.
-- **Open, wrong results today.** A scan off the path from the root to the
-  aggregating table (§4.1). RonSQL accepts it when the aggregation reads
-  none of its columns, and DBSPJ then never runs the scan (lookup leaf) or
-  does not multiply by its rows (scan leaf). Read from the code on
-  2026-12-10, not yet run; no test or benchmark query has the shape. A
-  second fault is suspected in a chain that is legal today: a LEFT scan
-  leaf below a LEFT scan of several batches (§4.2).
+- **Wrong results found and closed, 2026-12-10.**
+  - A scan off the path from the root to the aggregating table (§4.1):
+    RonSQL accepted it when the aggregation read none of its columns, and
+    DBSPJ never ran the scan (lookup leaf) or did not multiply by its
+    rows (scan leaf). The probes confirmed it with the predicted figures;
+    guard G1 in RonSQL and a refusal in DBSPJ (error 20026) now refuse
+    the shape.
+  - A LEFT scan leaf below a LEFT scan of several batches got
+    NULL-extended rows too many (§4.2): confirmed (testJoinAggScanBelowLookup
+    L1, L2) and fixed in DBSPJ (`bceed015331`).
 - **Open, features.** A lookup below a scan (§4.3, Phase 2(b)), a scan
   below a scan (§4.4, Phase 2(c)), CTE lookups in the chain (§4.5,
   Phase 3), chaining in CTE bodies (§4.6, Phase 4), join reordering
@@ -259,7 +262,19 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
 
 ## 4. What remains
 
-### 4.1 Scans off the leaf's path (was Phase 1b): wrong results today
+### 4.1 Scans off the leaf's path (was Phase 1b): refused since 2026-12-10
+
+**Result.** The probes ran on 2026-12-10 (then as
+`ronsql_cte_star_offpath_p3/p4/p5`) and gave RonSQL's figures to the unit
+as read from the code: sa-P3 60 customers a region where mysqld has 40,
+sa-P4 214/215 rows a day where mysqld has 642-645 (×1, the orders of a
+customer came in one batch), sa-P5 the same ×1 figures where mysqld has
+1085-1145. Guard G1 (`check_aggregation_scans_on_path`) and the DBSPJ
+refusal (`DbspjErr::OffPathAggScan`, 20026) now refuse the shape; the
+probes are rejection pins in `body_star_agg.inc` (sa-P3, P4, P5, and
+sa-P7 in a CTE body), and `testJoinAggScanBelowLookup` X1-X3 build the
+trees through the NDB API (X1, a lookup beside the path, runs; X2, X3 are
+refused with 20026). The text below is the analysis as it stood before.
 
 **What RonSQL accepts.** The emit guards check only the linked values the
 aggregation reads (RonSQLPreparer.cpp:22076, :22093, :22116). A WHERE
@@ -331,12 +346,34 @@ The nearest are sa-P2 (refused) and `ronsql_feature_view` R22/R37
    an ancestor of the last table, or the last table. Lookups and CTE ops
    off the path stay legal: an INNER one runs before the scan branch and
    its miss stops the row (sa-6, cb-1), a LEFT one returns at most one row.
-3. **Refusal in DBSPJ, optional (a decision).** `validateAggregateFlags`
-   refuses a main-query scan that is neither the leaf nor its ancestor,
-   with a new DbspjErr, for other NDB API users that build the tree
-   themselves. Data nodes only, no wire change. Same exemptions as G1.
+3. **Refusal in DBSPJ** (chosen by the maintainer, with G1).
+   `validateAggregateFlags` refuses a main-query scan that is neither the
+   leaf nor its ancestor, with a new DbspjErr, for other NDB API users that
+   build the tree themselves. Data nodes only, no wire change. Same
+   exemptions as G1; CTE bodies are left to G1.
 
-### 4.2 Suspected: a LEFT scan leaf below a LEFT scan of several batches
+As built (2026-12-10): G1 runs after `load()` for the main query when it
+aggregates over a join and for every aggregating CTE body, skips
+multi-leaf plans, and refuses the first INDEX_SCAN or TABLE_SCAN that is
+not the last table and not its tree ancestor, with an UNSUPPORTED error
+that names the scan and the last table. sa-P2, refused before by the emit
+guard because the aggregation reads the scan, now gets G1's message. The
+DBSPJ check runs after the ancestor marking in `validateAggregateFlags`,
+for a single leaf, on main-query scan nodes with neither
+`T_AGGREGATE_LEAF` nor `T_AGGREGATE_ANCESTOR`.
+
+### 4.2 Fixed: a LEFT scan leaf below a LEFT scan of several batches
+
+**Result.** Confirmed on 2026-12-10 by `testJoinAggScanBelowLookup` L1
+(`root → LEFT fact → LEFT det`) and L2 (the same below an INNER lookup),
+with and without error insert 4041: COUNT(*) too high by a number that
+changed from run to run, COUNT and SUM of the leaf's column right. L0,
+the INNER control, passed. Fixed in `bceed015331`:
+`handleAggAncestorComplete` returns for a scan that has not completed all
+its fragments, as its deferral already did for lookups; the final sweep
+is `handleScanAggAncestorComplete`'s, and the walk still sweeps the scan
+when the leaf completes after it. L0-L2 and the outer-join regression
+passed with it. The analysis as it stood before follows.
 
 The shape `R → LEFT S1 → LEFT S2`, S2 the leaf, is a plain chain, legal
 today and not moved by anything, e.g.
@@ -499,15 +536,15 @@ That work is tracked there.
 
 ## 5. Order of work and decisions
 
-1. §4.1 probes and the §4.2 block test. No code change; they confirm or
-   refute the two faults read from the code.
-2. G1 (§4.1), and the fix of §4.2 if the test fails.
+1. §4.1 probes and the §4.2 block test. Done 2026-12-10: both faults
+   confirmed.
+2. G1 and the DBSPJ refusal (§4.1), and the fix of §4.2. Done
+   2026-12-10 (the §4.2 fix tested; G1 and the refusal to be tested).
 3. Phase 2(b): block tests E1-E3, then the RonSQL rule.
 4. Phase 2(c): block tests F1-F4, then the rule.
 5. Phase 3 and Phase 4, each with its block test or MTR cases first.
 6. Phase 5 when decided.
 
 Decisions needed:
-- §4.1 item 3: also refuse off-path scans in DBSPJ, or G1 only.
 - §4.3: which lookups move below a scan, (a) all or (b) only those needed.
 - §4.7: whether RonSQL may reorder joins.
