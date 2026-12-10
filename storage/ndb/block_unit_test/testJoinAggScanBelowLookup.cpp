@@ -121,14 +121,23 @@
  * not pinned below it.  A scan there is not joined as SQL joins it:
  * beside a lookup leaf it never runs, beside a scan leaf the leaf is not
  * multiplied by its rows.  DBSPJ refuses such a tree
- * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path is joined
- * right and stays legal.
+ * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path was taken
+ * to be joined right.
  *
  *   X1  scan -> lookup, and a scan leaf beside the lookup: B3 with the
- *       scan not pinned below the lookup (the control: runs, compared
- *       with mysqld)
+ *       scan not pinned below the lookup.  Gave no group at all on
+ *       2026-12-10, where mysqld has 7 (B3, the same chained, is right):
+ *       an INNER lookup beside the path is not joined right either.
+ *       Being diagnosed (star_schema_chain_plan.md §4.1)
  *   X2  scan -> scan, and a lookup leaf beside the scan: refused
  *   X3  scan -> scan, and a scan leaf beside it: refused
+ *   X4  X1 with the lookup LEFT.  DBSPJ plans an outer-joined lookup
+ *       after the scan, so the scan starts from the root's rows and not
+ *       from the lookup's: tells whether X1's fault is in starting a
+ *       scan from the rows of a lookup beside it
+ *
+ * SBL_CASES in the environment runs only the cases whose label starts
+ * with one of its comma-separated prefixes, e.g. SBL_CASES=X1,X4.
  *
  * The tables are large enough for several batches at both scan levels.
  * All cases are run again with error insert 4041, which makes the data
@@ -1041,12 +1050,43 @@ static const CaseSpec allCases[] = {
     {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, true}},
    1, {{0, "r_grp"}},
    2, "f_val", 0, nullptr, offPathAggScan},
+
+  {"X4 scan leaf beside LEFT lookup", "sbl_root", 2,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 7,
+   "SELECT r.r_grp, " SBL_AGGS " FROM sbl_root AS r "
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY r.r_grp", 0},
 };
+
+/* True if the case is to run: SBL_CASES unset or empty, or a prefix of
+ * the label among its comma-separated prefixes */
+static bool caseSelected(const char *label) {
+  const char *selected = getenv("SBL_CASES");
+  if (selected == nullptr || *selected == '\0') return true;
+  const std::string list(selected);
+  size_t start = 0;
+  while (start <= list.size()) {
+    size_t end = list.find(',', start);
+    if (end == std::string::npos) end = list.size();
+    const std::string prefix = list.substr(start, end - start);
+    if (!prefix.empty() &&
+        strncmp(label, prefix.c_str(), prefix.size()) == 0) {
+      return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
 
 static int runCases(Ndb *ndb, MYSQL *conn) {
   const int numCases = sizeof(allCases) / sizeof(allCases[0]);
   int failed = 0;
   for (int c = 0; c < numCases; c++) {
+    if (!caseSelected(allCases[c].label)) continue;
     if (checkCase(ndb, conn, allCases[c]) != 0) failed++;
   }
   if (failed != 0) {
