@@ -13308,6 +13308,50 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
       parentPtrI = walkPtr.p->m_parentPtrI;
     }
   }
+  /**
+   * RONDB-1124: and the INNER lookups beside this node that the execution
+   * plan runs before it.  planSequentialExec runs the INNER lookups below
+   * a scan first and starts the outer-joined branches from their rows, so
+   * a scan-ancestor row that such a lookup found no row for never reached
+   * this node either.  The walk above saw only the lookups on the path:
+   * the rows an INNER lookup beside an outer-joined scan had removed got
+   * a NULL-extended row of the scan all the same, so COUNT(*) was too
+   * high by one for each of them (customer LEFT JOIN orders, JOIN sa_cut
+   * on the customer's nation, LEFT JOIN sa_evt on the order's customer;
+   * ronsql_cte_dd_star_agg sa-23).  Such a lookup's row sets its match
+   * bit on the scan ancestor's row (execTRANSID_AI), since
+   * d153e6d12f3 also when it reads nothing.  Only a lookup under the same
+   * scan ancestor, reached from it through INNER nodes: below an
+   * outer-joined node a missing row does not remove the scan-ancestor
+   * row.
+   */
+  {
+    Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+    Ptr<TreeNode> nodePtr;
+    for (list.first(nodePtr); !nodePtr.isNull(); list.next(nodePtr)) {
+      if (!treeNodePtr.p->m_predecessors.get(nodePtr.p->m_node_no) ||
+          nodePtr.p->m_info != &g_LookupOpInfo ||
+          (nodePtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0 ||
+          nodePtr.p->m_scanAncestorPtrI != scanAncestorPtr.i) {
+        continue;
+      }
+      bool innerPath = true;
+      Uint32 ptrI = nodePtr.p->m_parentPtrI;
+      while (ptrI != RNIL && ptrI != scanAncestorPtr.i) {
+        Ptr<TreeNode> pathPtr;
+        ndbrequire(m_treenode_pool.getPtr(pathPtr, ptrI));
+        if ((pathPtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0) {
+          innerPath = false;
+          break;
+        }
+        ptrI = pathPtr.p->m_parentPtrI;
+      }
+      if (innerPath && ptrI == scanAncestorPtr.i) {
+        jam();
+        innerLookups.set(nodePtr.p->m_node_no);
+      }
+    }
+  }
 
   Uint32 null_rows_sent = 0;
   RowIterator iter;

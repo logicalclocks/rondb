@@ -697,7 +697,10 @@ GROUP BY e.e_day;|
 --echo === sa-23: an INNER lookup that reads nothing beside a LEFT scan branch ===
 # sa-22 with orders and sa_evt LEFT, orders joined by o_clerk.  The
 # lookup does not move below a LEFT scan, so it stays beside it, reads
-# nothing, and the scan branch starts after it.
+# nothing, and the scan branch starts after it.  The first run
+# (2026-12-10) gave COUNT(*) 12 too high a segment: the 60 customers of
+# nations 20..24, which sa_cut removes, each got a NULL-extended row of
+# orders (fixed in Dbspj::handleAggAncestorComplete).
 let $explain_greps=
 [INNER] PK_LOOKUP sa_cut AS k  <- c
 [LEFT JOIN] INDEX_SCAN orders AS o  <- c
