@@ -21,13 +21,19 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
     child, no filter), beside a scan leaf below the same parent: its rows
     never came back to DBSPJ, so the scan the execution plan starts from
     them never ran and nothing was aggregated (§4.1, X1). Fixed in DBSPJ
-    (`d153e6d12f3`); RonSQL does not make this tree (a NOT EXISTS with a
-    join runs as NOT IN, sa-19).
+    (`d153e6d12f3`). RonSQL made this tree for a lookup written after an
+    INNER index scan, keyed from above it, that the aggregation does not
+    read, with a table below the scan last (§4.1); since Phase 2(b) such a
+    lookup moves below the scan, and the tree stays only with a LEFT scan
+    (sa-23).
   - All tested on 2026-12-10.
-- **Open, features.** A lookup below a scan (§4.3, Phase 2(b)), a scan
-  below a scan (§4.4, Phase 2(c)), CTE lookups in the chain (§4.5,
-  Phase 3), chaining in CTE bodies (§4.6, Phase 4), join reordering
-  (§4.7, Phase 5, a decision).
+- **Phase 2(b), not yet run (2026-12-10).** An INNER or LEFT lookup
+  written after an INNER index scan and keyed from above it moves below
+  the scan, every such lookup (decision (a)); block tests E1-E3, MTR
+  sa-20 to sa-23 (§4.3).
+- **Open, features.** A scan below a scan (§4.4, Phase 2(c)), CTE
+  lookups in the chain (§4.5, Phase 3), chaining in CTE bodies (§4.6,
+  Phase 4), join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -257,10 +263,14 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
     partsupp first, a LEFT scan last, a range bound from a lookup, LEFT
     lookups and LEFT scans in the chain, a CTE lookup beside the chain,
     the 874 batch case) and sa-P6 (no move below a LEFT lookup: refused).
-  - §4.1: sa-P3, P4, P5 and P7 (a scan beside the path, refused by G1;
-    P7 in a CTE body); sa-P2 now gets G1's message; sa-19 (NOT EXISTS
-    with an INNER lookup the aggregation does not read: runs as NOT IN,
-    compared with mysqld, the plan pinned).
+  - §4.1: sa-P4, P5 and P7 (a scan beside the path, refused by G1; P7
+    in a CTE body); sa-19 (NOT EXISTS with an INNER lookup the
+    aggregation does not read: runs as NOT IN, compared with mysqld, the
+    plan pinned).
+  - Phase 2(b), §4.3: sa-20 and sa-21 (were the rejections sa-P2 and
+    sa-P3), sa-22 (a lookup the aggregation does not read moves below
+    the scan, a scan below it), sa-23 (the same with LEFT scans: the
+    lookup stays beside, X1's tree through RonSQL).
 - **MTR** `ronsql_cte/t/spj_cte_lookup_beside_chain.test`: an INNER CTE
   lookup beside the chain (four cases, wrong before `876e2678acf`) and
   cb-5/cb-6, a CTE body with a lookup beside its path (`d3727cf994d`).
@@ -272,7 +282,10 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
   L0-L2 (a scan below a scan below the root, INNER and LEFT, §4.2), X1-X4
   (an op beside the one before it below the root: X1 a scan leaf beside
   an INNER lookup, X4 beside a LEFT lookup, both compared with mysqld; X2
-  and X3 a scan beside the path, refused with 20026). `SBL_CASES` in the
+  and X3 a scan beside the path, refused with 20026), E1-E3 (a lookup
+  below an INNER scan that is not the root, keyed from the root: an
+  INNER and a LEFT lookup leaf, and a lookup in the middle, INNER and
+  LEFT; §4.3). `SBL_CASES` in the
   environment limits a run to the cases whose label starts with one of
   its comma-separated prefixes (when run directly; MTR does not pass it).
 - **Go** `rdrs2-ronsqltpch`: Q9 and Q10 forms compared with mysqld.
@@ -309,11 +322,16 @@ it. So its rows never came back to DBSPJ, and the scan that
 parent row. Fixed in `d153e6d12f3`: such a lookup reads its correlation
 factor, as it does in a query that is not aggregating (every op there
 has a user projection). The same gap had been closed for CTE lookups by
-`cteAggOuterIntermediate`. RonSQL does not make the tree: chaining moves
-an INNER or LEFT scan below the lookups, and the one scan that stays, the
-anti-join of a NOT EXISTS, is not made when the main query has a join
-(RonSQL runs the NOT EXISTS as NOT IN over a subquery that runs first;
-sa-19 pins that plan). So the fix is for NDB API users.
+`cteAggOuterIntermediate`. RonSQL made the tree too, though the first
+reading here said it did not: a lookup written after an INNER index
+scan and keyed from above it stayed beside the scan, and when the
+aggregation did not read it and a table below the scan came last, the
+tree was X1's one level deeper, `customer, orders, sa_cut, sa_evt` with
+sa_evt keyed from orders. sa-19 looked for it through an anti-join and
+missed it (RonSQL runs a NOT EXISTS with a join as NOT IN over a
+subquery that runs first). Since Phase 2(b) (§4.3) such a lookup moves
+below the scan (sa-22); the tree stays when the scan is LEFT, which
+sa-23 compares with mysqld.
 
 The text below is the analysis as it stood before the probes.
 
@@ -446,6 +464,22 @@ variants depend on it.
 
 ### 4.3 Phase 2(b): a lookup below an INNER scan
 
+**Status, 2026-12-10: written, decision (a), not yet run.** Block tests
+E1-E3 (`97729cca3c2`); the RonSQL rule and MTR sa-20 to sa-23 in the
+commit after it. The text below the "As built" paragraph is the plan.
+
+**As built.** `chainForAggregation` accepts an INNER INDEX_SCAN that is
+not a semi-join (`first_match`) as a new ancestor of a moving INNER or
+LEFT lookup (`isInnerScanAncestor`, `mayMoveBelowScan`); an ANTI lookup,
+which E1-E3 do not run, stays, and a scan still moves only below
+lookups. Every such lookup moves (decision (a)). The rejection pins
+sa-P2 and sa-P3 became sa-20 and sa-21, value compares with EXPLAIN
+pins of the lookup below the scan; sa-22 is a lookup the aggregation
+does not read, with a scan below it, which moves as well, and sa-23 is
+the same with LEFT scans, where it stays beside (§4.1, X1). sa-P4, P5
+and P7 stay refused (a scan beside a scan, a LEFT scan, a CTE body).
+No existing EXPLAIN pin or printed join plan has a lookup that moves.
+
 **Makes legal:** sa-P2 (a lookup the aggregation reads, written after a
 scan and keyed from above it) and sa-P3 (§4.1).
 
@@ -467,7 +501,8 @@ row, and its miss no longer saves the scan. So:
 Recommended: (b). It needs the set of tables the aggregation reads before
 chaining runs; the GROUP BY and aggregate columns are resolved by then,
 but the linked values are registered later, so where to take the set from
-is to be settled when it is written.
+is to be settled when it is written. **Decided 2026-12-10 by the
+maintainer: (a).**
 
 **Kernel: should need no change** (read from the code, medium-high
 confidence). The scan's branch picks the lookup up in step 1 of
@@ -583,11 +618,15 @@ That work is tracked there.
    confirmed.
 2. G1 and the DBSPJ refusal (§4.1), the fix of §4.2 and the fix of the
    lookup that reads nothing (§4.1, X1). Done and tested 2026-12-10.
-3. Phase 2(b): block tests E1-E3, then the RonSQL rule.
+3. Phase 2(b): block tests E1-E3, then the RonSQL rule. Written
+   2026-12-10 with decision (a), not yet run.
 4. Phase 2(c): block tests F1-F4, then the rule.
 5. Phase 3 and Phase 4, each with its block test or MTR cases first.
 6. Phase 5 when decided.
 
+Decisions made:
+- §4.3: every lookup the rule allows moves below a scan, (a)
+  (2026-12-10).
+
 Decisions needed:
-- §4.3: which lookups move below a scan, (a) all or (b) only those needed.
 - §4.7: whether RonSQL may reorder joins.

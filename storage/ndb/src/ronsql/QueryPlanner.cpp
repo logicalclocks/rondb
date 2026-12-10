@@ -607,6 +607,25 @@ isChainableScan(const JoinOp &op)
           op.match_type == JoinOp::LEFT_OUTER);
 }
 
+/* An index scan below which chainForAggregation may hang a lookup
+ * (star_schema_chain_plan.md Phase 2(b)): an INNER scan that is not the
+ * semi-join of an EXISTS, which ends each range at its first row. */
+static bool
+isInnerScanAncestor(const JoinOp &op)
+{
+  return op.type == JoinOp::INDEX_SCAN && op.match_type == JoinOp::INNER &&
+         !op.first_match;
+}
+
+/* A lookup that may move below such a scan: an INNER or LEFT one, the
+ * kinds testJoinAggScanBelowLookup E1-E3 run.  An ANTI lookup stays. */
+static bool
+mayMoveBelowScan(const JoinOp &op)
+{
+  return isChainableLookup(op) && (op.match_type == JoinOp::INNER ||
+                                   op.match_type == JoinOp::LEFT_OUTER);
+}
+
 /* True if anc is op_idx or one of its tree ancestors. */
 static bool
 isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
@@ -624,7 +643,7 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 }
 
 /*
- * star_schema_chain_plan.md Phase 1a and Phase 2(a).  A pushed join
+ * star_schema_chain_plan.md Phase 1a, 2(a) and 2(b).  A pushed join
  * aggregation has one aggregating table, the last op, and it reads the
  * columns of other tables only through its tree ancestors.  In a star
  * every dimension takes its key from the fact table, so the dimensions are
@@ -639,17 +658,26 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  * removes the row both ways.  A LEFT OUTER or ANTI op must not get new
  * descendants, since an op below it does not run when it is NULL-extended.
  *
- * An op moves only below INNER PK and unique-key lookups.  They return at
- * most one row per parent row, so no op runs more often than before; that
- * holds for a moved index scan too (Phase 2(a): `part, partsupp, supplier,
- * nation, lineitem`, where lineitem is keyed from partsupp and the
- * aggregation reads nation).  What moves:
- *  - a PK or unique-key lookup (Phase 1a);
- *  - an INNER or LEFT index scan (Phase 2(a)).
- *    It becomes the chain's end, and since a scan is not a lookup, nothing
- *    written after it moves across it: a lookup keyed from above the scan
- *    stays beside it (Phase 2(b)), and so does a second scan (Phase 2(c)).
- * Everything else stays where plan() put it.
+ * What moves, and below what:
+ *  - a PK or unique-key lookup (Phase 1a) and an INNER or LEFT index scan
+ *    (Phase 2(a)) move below INNER PK and unique-key lookups.  These return
+ *    at most one row per parent row, so the op runs no more often than
+ *    before (Phase 2(a): `part, partsupp, supplier, nation, lineitem`,
+ *    where lineitem is keyed from partsupp and the aggregation reads
+ *    nation);
+ *  - an INNER or LEFT lookup also moves below an INNER index scan that is
+ *    not a semi-join (Phase 2(b): `customer, orders, nation`, where nation
+ *    is keyed from customer and the aggregation reads orders).  It then
+ *    runs once for each row of the scan, with the same key for all the
+ *    rows of one parent row, where beside the scan it ran once for the
+ *    parent row, and an INNER one that finds no row no longer saves the
+ *    scan.  Every such lookup moves, also one that only removes rows
+ *    (decision (a) of the plan, 2026-12-10); one beside the scan would
+ *    leave the aggregation unable to read it, and a scan beside the last
+ *    table is refused (G1).
+ * A scan does not move below a scan (Phase 2(c)), so a second scan keyed
+ * from above the first one stays beside it.  Everything else stays where
+ * plan() put it.
  */
 void
 QueryPlanner::chainForAggregation(JoinPlan &plan)
@@ -678,13 +706,16 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
     /* The new ancestors: the chain from its end up to, but not including,
      * the deepest key source.  The walk stops there, since keys_on_chain
      * put parent_op_idx above tail; the root check is a guard. */
+    const bool below_scan_allowed = mayMoveBelowScan(op);
     bool transparent = true;
     for (Uint32 a = tail; a != op.parent_op_idx;
          a = plan.ops[a].tree_parent_op_idx)
     {
       const JoinOp &anc = plan.ops[a];
-      if (anc.is_root || anc.match_type != JoinOp::INNER ||
-          !isChainableLookup(anc))
+      const bool lookup_anc =
+          anc.match_type == JoinOp::INNER && isChainableLookup(anc);
+      const bool scan_anc = below_scan_allowed && isInnerScanAncestor(anc);
+      if (anc.is_root || (!lookup_anc && !scan_anc))
       {
         transparent = false;
         break;

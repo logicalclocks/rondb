@@ -6265,9 +6265,10 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
-  // star_schema_chain_plan.md Phase 1a and 2(a): the aggregation leaf reads
-  // other tables only through its tree ancestors, so chain the lookups of
-  // a star and an index scan written after them.  After the promotion
+  // star_schema_chain_plan.md Phase 1a, 2(a) and 2(b): the aggregation
+  // leaf reads other tables only through its tree ancestors, so chain the
+  // lookups of a star, an index scan written after them, and the lookups
+  // written after an INNER index scan.  After the promotion
   // above, which fixes the match types the chain depends on, and before
   // the index bounds are assigned and the linked projections registered.
   // Not for pass-through queries (the API joins sibling rows itself), nor

@@ -1,6 +1,6 @@
 # body_star_agg.inc — star and snowflake joins with pushed aggregation
-# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a and 2(a)),
-# data-driven suite.
+# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a, 2(a) and
+# 2(b)), data-driven suite.
 #
 # A pushed join aggregation has one aggregating table, the last one, and
 # it reads other tables only through its tree ancestors.  In a star every
@@ -17,6 +17,12 @@
 # lookups are read once for each row above them and not once for each row
 # of the scan, and an aggregation below the scan reads them (TPC-H Q9
 # written part, partsupp, supplier, nation, lineitem, orders).
+#
+# Phase 2(b): an INNER or LEFT lookup written after an INNER index scan
+# and keyed from above it hangs below the scan, so the aggregation reads
+# the scan (customer, orders, nation).  The lookup then runs once for each
+# row of the scan.  Every such lookup moves, also one the aggregation
+# does not read (decision (a) of the plan).
 #
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
@@ -93,26 +99,36 @@
 #      RonSQL runs the NOT EXISTS as NOT IN over a subquery that runs
 #      first, and the lookup is the aggregating table.  The EXPLAIN pins
 #      that plan, so that a change to an anti-join here is seen
+#   20 Phase 2(b), was the rejection sa-P2: c -> o -> n, where n is keyed
+#      from c and the aggregation on n reads o
+#   21 Phase 2(b), was the rejection sa-P3: sa-20 with a filter on the
+#      scan and an aggregation that reads only c and n.  Refused by G1
+#      from 2026-12-10; before that it gave 60 customers a region where
+#      mysqld has 40, since DBSPJ never ran the scan beside the lookup leaf
+#   22 Phase 2(b), a lookup the aggregation does not read: c -> o -> k ->
+#      e, where k is keyed from c and e from o.  Before Phase 2(b) k stayed
+#      beside the scan, c -> {o -> e, k}: the tree of
+#      testJoinAggScanBelowLookup X1 one level deeper, an INNER lookup
+#      that reads nothing beside the scan that the execution plan starts
+#      after it (fixed in Dbspj::parseDA, d153e6d12f3)
+#   23 the tree of sa-22 before Phase 2(b), which RonSQL still makes when
+#      the scan is LEFT: c -> {o (LEFT) -> e (LEFT), k}.  Customers 1..40
+#      are the clerk of some orders, the other customers of k's nations
+#      give a NULL-extended row
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
-#   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
-#      (Phase 2(b); Phase 2(a) moves scans below lookups, not lookups
-#      below scans).  The scan is then beside the last table, which G1
-#      refuses before the aggregation's reads are checked
 #   P6 rejection: an index scan does not move below a LEFT lookup
-#   P3 to P5, P7: guard G1 (plan §4.1).  A scan beside the path to the
-#      last table is not joined as SQL joins it, even when the
-#      aggregation reads none of its columns: beside a lookup leaf DBSPJ
-#      never runs it, beside a scan leaf the leaf is not multiplied by its
-#      rows.  These ran with wrong results until G1 (2026-12-10: P3 gave
-#      60 customers a region where mysqld has 40, P4 and P5 1500 rows
-#      where mysqld has 4500 and 7730)
-#   P3 rejection: a lookup leaf with a filtering INNER index scan beside it
+#   P4, P5, P7: guard G1 (plan §4.1).  A scan beside the path to the last
+#      table is not joined as SQL joins it, even when the aggregation
+#      reads none of its columns: beside a lookup leaf DBSPJ never runs
+#      it, beside a scan leaf the leaf is not multiplied by its rows.
+#      These ran with wrong results until G1 (2026-12-10: P4 and P5 1500
+#      rows where mysqld has 4500 and 7730)
 #   P4 rejection: a scan leaf with an INNER index scan beside it, three
-#      rows a customer
+#      rows a customer (Phase 2(c) would move the leaf below the scan)
 #   P5 rejection: P4 with a LEFT index scan (stays refused: the leaf
 #      cannot move below a LEFT op)
-#   P7 rejection: P3 in a CTE body
+#   P7 rejection: sa-21's tables in a CTE body, which is not chained
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -626,6 +642,76 @@ WHERE NOT EXISTS (SELECT * FROM orders WHERE o_clerk = c_custkey)
 GROUP BY c.c_mktsegment;|
 --source suite/ronsql/include/ronsql_check.inc
 
+--echo
+--echo === sa-20: lookup below an INNER index scan, the aggregation reads the scan ===
+# Was the rejection sa-P2.  nation is keyed from customer and written
+# after orders; it hangs below orders, so the aggregation on nation reads
+# o_shippriority.  Five orders a customer, 12 customers a nation.
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] PK_LOOKUP nation AS n  <- o
+** Aggregation leaf **|
+let $QUERY=
+SELECT n.n_name, COUNT(*) AS cnt, SUM(o.o_shippriority) AS prio
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-21: lookup leaf below a filtered INNER index scan ===
+# Was the rejection sa-P3.  Customers 101..300 have one order with
+# o_orderkey > 1300; the aggregation reads only customer and nation.
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] PK_LOOKUP nation AS n  <- o|
+let $QUERY=
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+WHERE o.o_orderkey > 1300
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-22: a lookup the aggregation does not read moves below the scan ===
+# sa_cut removes the customers of nations 20..24; for each of the other
+# customers, each of its 5 orders meets the 5 sa_evt rows of the
+# customer.  sa_evt is keyed from orders and moves below sa_cut.
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] PK_LOOKUP sa_cut AS k  <- o
+[INNER] INDEX_SCAN sa_evt AS e  <- k|
+let $QUERY=
+SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+JOIN sa_evt AS e ON e.e_cust = o.o_custkey
+GROUP BY e.e_day;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-23: an INNER lookup that reads nothing beside a LEFT scan branch ===
+# sa-22 with orders and sa_evt LEFT, orders joined by o_clerk.  The
+# lookup does not move below a LEFT scan, so it stays beside it, reads
+# nothing, and the scan branch starts after it.
+let $explain_greps=
+[INNER] PK_LOOKUP sa_cut AS k  <- c
+[LEFT JOIN] INDEX_SCAN orders AS o  <- c
+[LEFT JOIN] INDEX_SCAN sa_evt AS e  <- o|
+let $QUERY=
+SELECT c.c_mktsegment, COUNT(*) AS cnt, COUNT(e.e_val) AS ce,
+       SUM(e.e_val) AS vs
+FROM customer AS c
+LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+LEFT JOIN sa_evt AS e ON e.e_cust = o.o_custkey
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_check.inc
+
 DELIMITER ;|
 
 --echo
@@ -638,16 +724,6 @@ DELIMITER ;|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT p.p_brand, o.o_orderstatus, COUNT(*) AS cnt FROM lineitem AS l LEFT JOIN sa_dim AS d ON d.d_code = l.l_suppkey JOIN part AS p ON p.p_partkey = l.l_partkey JOIN orders AS o ON o.o_orderkey = l.l_orderkey GROUP BY p.p_brand, o.o_orderstatus;' 2>&1
 
 --echo
---echo === sa-P2 (rejection): lookup after an INDEX_SCAN child, until Phase 2 ===
-# orders is an INDEX_SCAN child of customer (idx_o_custkey).  A lookup
-# moves only below lookups (Phase 2(b) would move it below a scan), so
-# nation stays a sibling of orders and the aggregation cannot read orders
-# from the leaf nation.  Written with nation before orders it is sa-8.
-# Since G1 the scan beside the last table is refused first.
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT n.n_name, SUM(o.o_shippriority) AS prio FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_name;' 2>&1
-
---echo
 --echo === sa-P6 (rejection): index scan after a LEFT lookup that the aggregation reads ===
 # sa_dim is LEFT-joined before orders.  A NULL-extended LEFT op does not
 # run the ops below it, so the scan of orders cannot hang below it and
@@ -656,18 +732,10 @@ DELIMITER ;|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT d.d_label, COUNT(*) AS cnt FROM customer AS c LEFT JOIN sa_dim AS d ON d.d_code = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY d.d_label;' 2>&1
 
 --echo
---echo === sa-P3 (rejection, G1): lookup leaf, a filtering INNER index scan beside it ===
-# Customers 101..300 have one order with o_orderkey > 1300.  The
-# aggregation reads only customer and nation, so no other check refuses
-# the statement; it gave 60 customers a region instead of 40.  Written
-# with orders last (nation, then orders below it, Phase 2(a)) it runs.
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey WHERE o.o_orderkey > 1300 GROUP BY n.n_regionkey;' 2>&1
-
---echo
 --echo === sa-P4 (rejection, G1): scan leaf, an INNER index scan beside it ===
 # Three orders with o_orderkey > 600 for each customer: mysqld counts
-# each sa_evt row three times (4500), RonSQL gave 1500.
+# each sa_evt row three times (4500), RonSQL gave 1500.  sa_evt is keyed
+# from customer: moving it below orders is Phase 2(c).
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey WHERE o.o_orderkey > 600 GROUP BY e.e_day;' 2>&1
 
@@ -679,9 +747,9 @@ DELIMITER ;|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;' 2>&1
 
 --echo
---echo === sa-P7 (rejection, G1): the tables of sa-P3 in a CTE body ===
+--echo === sa-P7 (rejection, G1): the tables of sa-21 in a CTE body ===
 # A CTE body is not chained (plan §4.6), so its last table, nation, is
-# beside the scan of orders.  Without sa-P3's filter: the scan's rows
+# beside the scan of orders.  Without sa-21's filter: the scan's rows
 # per customer are lost all the same.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH sp7 AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_regionkey) SELECT sp7.rk, sp7.cnt FROM sp7;' 2>&1

@@ -139,8 +139,9 @@
  *       scan from the rows of a lookup beside it
  *
  * A lookup below an INNER scan that is not the root, keyed from the root
- * above the scan (star_schema_chain_plan.md §4.3, Phase 2(b); RonSQL does
- * not make these trees yet, it moves a lookup only below INNER lookups).
+ * above the scan (star_schema_chain_plan.md §4.3, Phase 2(b): RonSQL moves
+ * an INNER or LEFT lookup written after an INNER scan below it; MTR
+ * ronsql_cte_dd_star_agg sa-20 to sa-22).
  * The lookup runs once for each row of the scan, and its key comes from
  * the row of the root, which DBSPJ keeps while the scan runs in several
  * batches.  An outer-joined lookup without a row gets a NULL-extended row
