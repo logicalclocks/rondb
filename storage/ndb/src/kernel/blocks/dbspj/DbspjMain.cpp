@@ -20276,10 +20276,32 @@ Uint32 Dbspj::parseDA(Build_context &ctx, Ptr<Request> requestPtr,
         (treeNodePtr.p->m_bits &
          (TreeNode::T_AGGREGATE_LEAF | TreeNode::T_INNER_JOIN)) == 0;
 
+    /**
+     * RONDB-1124: an INNER or first-match lookup of an aggregating main
+     * query that is not the aggregation leaf, has no child that reads it
+     * and no filter, has nothing for this section: the API gives it no
+     * user projection (only the leaf sends rows to the API) and no
+     * linked attributes.  The execution plan may still start other nodes
+     * from its rows: planSequentialExec runs the INNER lookups in one
+     * sequence and the scan branch after it.  So it reads its
+     * correlation factor below, as an INNER lookup of a scan request
+     * with a user projection does.  Without it its rows never came back
+     * to DBSPJ, and a scan leaf beside it, below the same parent, was
+     * never started and aggregated nothing (testJoinAggScanBelowLookup
+     * X1).
+     */
+    const bool aggInnerLookupWithoutReads =
+        treeNodePtr.p->m_info == &g_LookupOpInfo &&
+        (requestPtr.p->m_bits & Request::RT_AGGREGATE) != 0 &&
+        requestPtr.p->isScan() && ctx.m_cteSubtreeRemaining == 0 &&
+        (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0 &&
+        (treeNodePtr.p->m_bits &
+         (TreeNode::T_INNER_JOIN | TreeNode::T_FIRST_MATCH)) != 0;
+
     if ((((treeBits & mask) |
           (paramBits & (DABits::PI_ATTR_LIST | DABits::PI_ATTR_INTERPRET)))
          != 0) ||
-        cteAggOuterIntermediate) {
+        cteAggOuterIntermediate || aggInnerLookupWithoutReads) {
       jam();
       /**
        * OPTIONAL PART 3: attrinfo handling

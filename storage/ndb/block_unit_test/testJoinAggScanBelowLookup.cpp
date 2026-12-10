@@ -121,14 +121,16 @@
  * not pinned below it.  A scan there is not joined as SQL joins it:
  * beside a lookup leaf it never runs, beside a scan leaf the leaf is not
  * multiplied by its rows.  DBSPJ refuses such a tree
- * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path was taken
- * to be joined right.
+ * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path is joined
+ * right.
  *
  *   X1  scan -> lookup, and a scan leaf beside the lookup: B3 with the
  *       scan not pinned below the lookup.  Gave no group at all on
  *       2026-12-10, where mysqld has 7 (B3, the same chained, is right):
- *       an INNER lookup beside the path is not joined right either.
- *       Being diagnosed (star_schema_chain_plan.md §4.1)
+ *       the lookup, with no child, filter or user projection, read
+ *       nothing, so its rows never came back to DBSPJ to start the scan
+ *       that the execution plan puts after it.  Fixed in Dbspj::parseDA:
+ *       such a lookup reads its correlation factor
  *   X2  scan -> scan, and a lookup leaf beside the scan: refused
  *   X3  scan -> scan, and a scan leaf beside it: refused
  *   X4  X1 with the lookup LEFT.  DBSPJ plans an outer-joined lookup
