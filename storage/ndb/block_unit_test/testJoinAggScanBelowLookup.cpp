@@ -116,6 +116,20 @@
  *       L1 below an INNER lookup, the chain RonSQL makes for customer,
  *       nation, LEFT orders, LEFT lineitem
  *
+ * Tables beside the path to the last table (star_schema_chain_plan.md
+ * §4.1): an operation joined below the root beside the one before it,
+ * not pinned below it.  A scan there is not joined as SQL joins it:
+ * beside a lookup leaf it never runs, beside a scan leaf the leaf is not
+ * multiplied by its rows.  DBSPJ refuses such a tree
+ * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path is joined
+ * right and stays legal.
+ *
+ *   X1  scan -> lookup, and a scan leaf beside the lookup: B3 with the
+ *       scan not pinned below the lookup (the control: runs, compared
+ *       with mysqld)
+ *   X2  scan -> scan, and a lookup leaf beside the scan: refused
+ *   X3  scan -> scan, and a scan leaf beside it: refused
+ *
  * The tables are large enough for several batches at both scan levels.
  * All cases are run again with error insert 4041, which makes the data
  * nodes send groups before the scan is done, so that the API merges them.
@@ -406,6 +420,9 @@ struct OpSpec {
   int rangeOp;
   const char *rangeCol;
   bool leftJoin;
+  /* Beside the operation before it: the child of its key source, not
+   * pinned below the operation before it (the X cases) */
+  bool beside;
 };
 
 /* A GROUP BY key: a column of an operation.  Keys of operations above the
@@ -430,7 +447,14 @@ struct CaseSpec {
   /* The same query for mysqld: the keys, COUNT(*), and COUNT and
    * COALESCE(SUM, 0) of the value column */
   const char *sql;
+  /* 0, or the error the data nodes must refuse the query with; sql is
+   * then not run */
+  int expectError;
 };
+
+/* DbspjErr::OffPathAggScan: a scan that is neither the aggregation leaf
+ * nor its ancestor */
+static const int offPathAggScan = 20026;
 
 /* A column of another operation that the aggregation reads */
 struct LinkSpec {
@@ -563,7 +587,8 @@ static const NdbQueryOperationDef *defineJoined(
     return nullptr;
   }
   /* RonSQL pins the tree parent when it is not the key source */
-  if (op.keyOp != opNo - 1 && opts.setParent(opDefs[opNo - 1]) != 0) {
+  if (!op.beside && op.keyOp != opNo - 1 &&
+      opts.setParent(opDefs[opNo - 1]) != 0) {
     fprintf(stderr, "setParent failed\n");
     return nullptr;
   }
@@ -626,10 +651,13 @@ static const NdbQueryOperationDef *defineJoined(
   return def;
 }
 
-/* Runs the pushed join of a case and returns its groups */
+/* Runs the pushed join of a case and returns its groups.  ndbError gets
+ * the error code when the query fails to execute; that failure is printed
+ * only when the case does not expect it. */
 static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
-                         std::vector<std::string> &groups) {
+                         std::vector<std::string> &groups, int &ndbError) {
   groups.clear();
+  ndbError = 0;
   NdbDictionary::Dictionary *dict = ndb->getDictionary();
   const NdbDictionary::Table *tabs[maxJoined + 1];
   tabs[0] = dict->getTable(cs.rootTable);
@@ -704,8 +732,11 @@ static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
       break;
     }
     if (trans->execute(NdbTransaction::NoCommit) != 0) {
-      fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
-              trans->getNdbError().message);
+      ndbError = trans->getNdbError().code;
+      if (cs.expectError == 0) {
+        fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
+                trans->getNdbError().message);
+      }
       break;
     }
     NdbQuery::NextResultOutcome outcome;
@@ -713,8 +744,11 @@ static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
            NdbQuery::NextResult_gotRow) {
     }
     if (outcome == NdbQuery::NextResult_error) {
-      fprintf(stderr, "nextResult failed: %d %s\n",
-              query->getNdbError().code, query->getNdbError().message);
+      ndbError = query->getNdbError().code;
+      if (cs.expectError == 0) {
+        fprintf(stderr, "nextResult failed: %d %s\n",
+                query->getNdbError().code, query->getNdbError().message);
+      }
       break;
     }
     NdbAggregator *resultAgg = query->getAggregator();
@@ -742,12 +776,26 @@ static void printGroups(const char *what,
   fprintf(stderr, "\n");
 }
 
-/* Runs a case in mysqld and as a pushed join, and compares the groups */
+/* Runs a case in mysqld and as a pushed join, and compares the groups.
+ * A case that expects an error only runs the pushed join, which the data
+ * nodes must refuse with that error. */
 static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
   std::vector<std::string> expected;
   std::vector<std::string> actual;
+  int ndbError = 0;
+  if (cs.expectError != 0) {
+    const int rc = runPushedJoin(ndb, cs, actual, ndbError);
+    if (rc == 0 || ndbError != cs.expectError) {
+      fprintf(stderr, "FAIL %s: the data nodes must refuse the query with "
+              "error %d; it gave %s %d\n", cs.label, cs.expectError,
+              rc == 0 ? "groups, error" : "error", ndbError);
+      return -1;
+    }
+    V("  OK  %-22s refused, error %d\n", cs.label, ndbError);
+    return 0;
+  }
   if (runRowsQuery(conn, cs.sql, expected) != 0) return -1;
-  if (runPushedJoin(ndb, cs, actual) != 0) {
+  if (runPushedJoin(ndb, cs, actual, ndbError) != 0) {
     fprintf(stderr, "FAIL %s: the pushed join failed (%s)\n", cs.label,
             cs.sql);
     return -1;
@@ -970,6 +1018,29 @@ static const CaseSpec allCases[] = {
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
    "GROUP BY d.d_label, r.r_grp"},
+
+  /* X1-X3: the last operation is beside the one before it, below the
+   * root.  The aggregation reads the root only. */
+  {"X1 scan leaf beside lookup", "sbl_root", 2,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 7,
+   "SELECT r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY r.r_grp"},
+
+  {"X2 lookup leaf beside scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "d_cut", 0, nullptr, offPathAggScan},
+
+  {"X3 scan leaf beside scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 0, nullptr, offPathAggScan},
 };
 
 static int runCases(Ndb *ndb, MYSQL *conn) {

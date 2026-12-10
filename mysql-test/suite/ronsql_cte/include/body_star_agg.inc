@@ -89,9 +89,22 @@
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
 #      (Phase 2(b); Phase 2(a) moves scans below lookups, not lookups
-#      below scans)
+#      below scans).  The scan is then beside the last table, which G1
+#      refuses before the aggregation's reads are checked
 #   P6 rejection: an index scan does not move below a LEFT lookup
-#      (P3 to P5 are the names of the Phase 1b probes in the plan)
+#   P3 to P5, P7: guard G1 (plan §4.1).  A scan beside the path to the
+#      last table is not joined as SQL joins it, even when the
+#      aggregation reads none of its columns: beside a lookup leaf DBSPJ
+#      never runs it, beside a scan leaf the leaf is not multiplied by its
+#      rows.  These ran with wrong results until G1 (2026-12-10: P3 gave
+#      60 customers a region where mysqld has 40, P4 and P5 1500 rows
+#      where mysqld has 4500 and 7730)
+#   P3 rejection: a lookup leaf with a filtering INNER index scan beside it
+#   P4 rejection: a scan leaf with an INNER index scan beside it, three
+#      rows a customer
+#   P5 rejection: P4 with a LEFT index scan (stays refused: the leaf
+#      cannot move below a LEFT op)
+#   P7 rejection: P3 in a CTE body
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -607,6 +620,7 @@ DELIMITER ;|
 # moves only below lookups (Phase 2(b) would move it below a scan), so
 # nation stays a sibling of orders and the aggregation cannot read orders
 # from the leaf nation.  Written with nation before orders it is sa-8.
+# Since G1 the scan beside the last table is refused first.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT n.n_name, SUM(o.o_shippriority) AS prio FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_name;' 2>&1
 
@@ -617,6 +631,37 @@ DELIMITER ;|
 # stays its sibling; the aggregation on orders reads sa_dim.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT d.d_label, COUNT(*) AS cnt FROM customer AS c LEFT JOIN sa_dim AS d ON d.d_code = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY d.d_label;' 2>&1
+
+--echo
+--echo === sa-P3 (rejection, G1): lookup leaf, a filtering INNER index scan beside it ===
+# Customers 101..300 have one order with o_orderkey > 1300.  The
+# aggregation reads only customer and nation, so no other check refuses
+# the statement; it gave 60 customers a region instead of 40.  Written
+# with orders last (nation, then orders below it, Phase 2(a)) it runs.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey WHERE o.o_orderkey > 1300 GROUP BY n.n_regionkey;' 2>&1
+
+--echo
+--echo === sa-P4 (rejection, G1): scan leaf, an INNER index scan beside it ===
+# Three orders with o_orderkey > 600 for each customer: mysqld counts
+# each sa_evt row three times (4500), RonSQL gave 1500.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey WHERE o.o_orderkey > 600 GROUP BY e.e_day;' 2>&1
+
+--echo
+--echo === sa-P5 (rejection, G1): scan leaf, a LEFT index scan beside it ===
+# Customers 1..40 are the clerk of 31 to 33 orders each: mysqld counts
+# 7730 rows, RonSQL gave 1500.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;' 2>&1
+
+--echo
+--echo === sa-P7 (rejection, G1): the tables of sa-P3 in a CTE body ===
+# A CTE body is not chained (plan §4.6), so its last table, nation, is
+# beside the scan of orders.  Without sa-P3's filter: the scan's rows
+# per customer are lost all the same.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH sp7 AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_regionkey) SELECT sp7.rk, sp7.cnt FROM sp7;' 2>&1
 
 --disable_query_log
 --disable_warnings

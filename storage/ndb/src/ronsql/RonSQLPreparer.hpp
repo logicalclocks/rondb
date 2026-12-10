@@ -1387,6 +1387,16 @@ private:
    */
   void validate_cte_execution_shapes();
   /**
+   * RONDB-1124 G1 (star_schema_chain_plan.md §4.1): refuse an aggregating
+   * join, in the main query or a CTE body, with an index or table scan
+   * that is neither the last table, on which the aggregation runs, nor
+   * above it in the join tree.  DBSPJ does not join such a scan as SQL
+   * does (wrong results).  After load(), so after chainForAggregation.
+   */
+  void check_aggregation_scans_on_path();
+  void check_scans_on_aggregation_path(const JoinPlan& plan,
+                                       const CteDefinition* body);
+  /**
    * RONSQL-39 through CTEs (X-14): refuse, as unsupported, a GROUP BY
    * key of a CTE body or of the main query that is a CTE output whose
    * type, followed down the CTE chain, is BLOB or TEXT.

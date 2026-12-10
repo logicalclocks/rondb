@@ -3237,6 +3237,37 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
     }
 
     /**
+     * RONDB-1124 (star_schema_chain_plan.md §4.1): with one aggregation
+     * leaf, a scan of the main query that is neither the leaf nor one of
+     * its ancestors is not joined as SQL joins it.  planSequentialExec
+     * plans it after the INNER lookups, so beside a lookup leaf, whose
+     * rows go to the aggregation and never come back here to start it,
+     * it never runs; beside a scan leaf, the leaf runs once for each
+     * parent row and not once for each row of the scan.  The tree comes
+     * from the API, so the query is refused.  Lookups beside the leaf's
+     * path are joined right (an INNER one runs before the scans and its
+     * miss stops the row, a LEFT one has at most one row), and the leaves
+     * of a multi-leaf aggregation are beside each other by design.
+     */
+    if (aggregate_leaf_count == 1) {
+      jam();
+      for (list.first(treeNodePtr); !treeNodePtr.isNull();
+           list.next(treeNodePtr)) {
+        if (treeNodePtr.p->m_cteId == RNIL && treeNodePtr.p->isScan() &&
+            (treeNodePtr.p->m_bits & (TreeNode::T_AGGREGATE_LEAF |
+                                      TreeNode::T_AGGREGATE_ANCESTOR)) ==
+                0) {
+          jam();
+          g_eventLogger->debug(
+              "DBSPJ %u: scan node %u is neither the aggregation leaf nor"
+              " its ancestor",
+              instance(), treeNodePtr.p->m_node_no);
+          return DbspjErr::OffPathAggScan;
+        }
+      }
+    }
+
+    /**
      * Enable match tracking on the scan ancestor for intermediate
      * outer join aggregate ancestors. When such a node gets LQHKEYREF(626),
      * DBSPJ doesn't have the parent rowRef. Instead, we track which parent
