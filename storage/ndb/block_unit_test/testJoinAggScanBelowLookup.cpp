@@ -835,49 +835,49 @@ static const CaseSpec allCases[] = {
    * the facts of the root rows 1..39 are read, once for each root row
    * with that dim_id. */
   {"B0 bound from parent", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 20,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = d.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B1 bound from root", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B2 two lookups", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    3, "f_val", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
 
   {"B3 filtering lookup", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    1, {{0, "r_grp"}},
    2, "f_val", 7,
    "SELECT r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY r.r_grp"},
+   "GROUP BY r.r_grp", 0},
 
   {"B4 Q9 shape", "sbl_top", 5,
-   {{"sbl_root", "idx_sbl_root_top", 0, "id", -1, nullptr, false},
-    {"sbl_dim", nullptr, 1, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false},
-    {"sbl_leaf", nullptr, 4, "leaf_id", -1, nullptr, false}},
+   {{"sbl_root", "idx_sbl_root_top", 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 1, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 4, "leaf_id", -1, nullptr, false, false}},
    3, {{0, "t_zone"}, {3, "a_area"}, {5, "l_w"}},
    4, "f_val", 30,
    "SELECT t.t_zone, d2.a_area, l.l_w, " SBL_AGGS " "
@@ -886,138 +886,138 @@ static const CaseSpec allCases[] = {
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
    "JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY t.t_zone, d2.a_area, l.l_w"},
+   "GROUP BY t.t_zone, d2.a_area, l.l_w", 0},
 
   {"B5 LEFT scan", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B5 LEFT scan, 2 lookups", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    3, "f_val", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
 
   {"B6 pruned scan", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_factp AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B7 bound from 2 levels", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", 1, "d_cut", false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", 1, "d_cut", false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id AND f.f_seq >= d.d_cut "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"D1 wide key", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_text"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_text, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_text, r.r_grp"},
+   "GROUP BY d.d_text, r.r_grp", 0},
 
   /* C1: sbl_dim2 has no row for dim2_id 8 and 9. */
   {"C1 LEFT lookup in middle", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_leaf AS l ON l.id = d2.a_area "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   /* C2: sbl_dim2 has a row for the root rows with dim_id 0..7 only. */
   {"C2 the same, key from root", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 0, "dim_id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_dim2 AS d2 ON d2.id = r.dim_id "
    "LEFT JOIN sbl_leaf AS l ON l.id = d2.a_area "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   /* C3: a root row whose id 4 divides has no fact row, and sbl_leaf has
    * no row for leaf_id 25..29. */
   {"C3 LEFT scan in middle", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"C4 the same, 2 lookups", "sbl_root", 4,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 3, "leaf_id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 3, "leaf_id", -1, nullptr, true, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    4, "l_w", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
 
   /* L0-L2: the keys are root columns, 350 groups for L0 and L1.  A root
    * row whose id 4 divides has no fact row, and a fact row whose id 3
    * divides has no sbl_det row. */
   {"L0 scan below scan", "sbl_root", 2,
-   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false},
-    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false}},
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false, false}},
    2, {{0, "r_grp"}, {0, "dim_id"}},
    2, "x_amt", 300,
    "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
    "FROM sbl_root AS r JOIN sbl_fact AS f ON f.root_id = r.id "
    "JOIN sbl_det AS x ON x.fact_id = f.id "
-   "GROUP BY r.r_grp, r.dim_id"},
+   "GROUP BY r.r_grp, r.dim_id", 0},
 
   {"L1 LEFT scan below LEFT scan", "sbl_root", 2,
-   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, true}},
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, true, false}},
    2, {{0, "r_grp"}, {0, "dim_id"}},
    2, "x_amt", 300,
    "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
    "FROM sbl_root AS r LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
-   "GROUP BY r.r_grp, r.dim_id"},
+   "GROUP BY r.r_grp, r.dim_id", 0},
 
   {"L2 the same below a lookup", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "x_amt", 30,
    "SELECT d.d_label, r.r_grp, " SBL_DET_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   /* X1-X3: the last operation is beside the one before it, below the
    * root.  The aggregation reads the root only. */
@@ -1028,7 +1028,7 @@ static const CaseSpec allCases[] = {
    2, "f_val", 7,
    "SELECT r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY r.r_grp"},
+   "GROUP BY r.r_grp", 0},
 
   {"X2 lookup leaf beside scan", "sbl_root", 2,
    {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
