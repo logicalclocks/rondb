@@ -145,6 +145,7 @@ GBHashEntryCmp::operator()(const GBHashEntry &n1,
 NdbAggregator::NdbAggregator(const NdbDictionary::Table* table) :
   table_impl_(nullptr),
   uses_group_key_substr_(false), gb_substr_words_added_(false),
+  uses_group_key_extract_(false), gb_extract_words_added_(false),
   n_gb_cols_(0), n_agg_results_(0),
   agg_results_(nullptr), result_pos_(0), gb_cmp_(nullptr),
   gb_float_keys_(false),
@@ -172,6 +173,7 @@ NdbAggregator::NdbAggregator(const NdbDictionary::Table* table) :
     memset(gb_columns_, 0, sizeof(gb_columns_));
     memset(gb_substr_pos_, 0, sizeof(gb_substr_pos_));
     memset(gb_substr_len_, 0, sizeof(gb_substr_len_));
+    memset(gb_extract_unit_, 0, sizeof(gb_extract_unit_));
     memset(reg_columns_, 0, sizeof(reg_columns_));
     memset(agg_columns_, 0, sizeof(agg_columns_));
     memset(agg_arm_bytes_, 0, sizeof(agg_arm_bytes_));
@@ -246,14 +248,17 @@ void NdbAggregator::initForResults(const Uint32 *programBuffer,
 
   // Record the aggregate function of each slot, which the merge of the
   // partial results and the COUNT NULL->0 fixup use, and the SUBSTRING a
-  // GROUP BY key is of its column (kOpGroupKeySubstr), which the
-  // comparison of the keys and FetchGroupbyColumn() use.  Instructions
+  // GROUP BY key is of its column (kOpGroupKeySubstr) or the part of the
+  // date in it (kOpGroupKeyExtract), which the comparison of the keys
+  // and FetchGroupbyColumn() use.  Instructions
   // start at PROGRAM_HEADER_SIZE + n_gb_cols_.  Step over the operand
   // words of each instruction: a constant's data word can look like any
   // opcode (E-1).
   memset(gb_substr_pos_, 0, sizeof(gb_substr_pos_));
   memset(gb_substr_len_, 0, sizeof(gb_substr_len_));
   uses_group_key_substr_ = false;
+  memset(gb_extract_unit_, 0, sizeof(gb_extract_unit_));
+  uses_group_key_extract_ = false;
   Uint32 pos = PROGRAM_HEADER_SIZE + n_gb_cols_;
   while (pos < programLen) {
     const Uint32 word = programBuffer[pos];
@@ -273,6 +278,13 @@ void NdbAggregator::initForResults(const Uint32 *programBuffer,
         } else {
           gb_substr_len_[gb_index] = part_value;
         }
+      }
+    } else if (op == kOpGroupKeyExtract) {
+      const Uint32 gb_index = aggGroupKeyExtractIndex(word);
+      if (gb_index < n_gb_cols_ && gb_index < MAX_AGG_N_GROUPBY_COLS &&
+          aggGroupKeyExtractUnit(word) != AGG_GB_EXTRACT_NONE) {
+        gb_extract_unit_[gb_index] = Uint16(aggGroupKeyExtractUnit(word));
+        uses_group_key_extract_ = true;
       }
     }
     pos += aggInstructionWords(word);
@@ -612,7 +624,8 @@ void NdbAggregator::setupGroupByCompare() {
       continue;
     }
     /* A key that is a SUBSTRING of its column (GroupBySubstr) is a
-     * VARCHAR or LONGVARCHAR in the column's collation. */
+     * VARCHAR or LONGVARCHAR in the column's collation, and one that is
+     * a part of the date in its column (GroupByExtract) an UNSIGNED. */
     Uint32 type_id = 0;
     Uint32 declared = 0;
     groupByKeyType(i, &type_id, &declared);
@@ -1703,6 +1716,13 @@ void NdbAggregator::groupByKeyType(Uint32 i, Uint32* type,
       *type = key_type.typeId;
       *declared = key_type.lb + key_type.maxPayload;
     }
+  } else if (gb_extract_unit_[i] != AGG_GB_EXTRACT_NONE &&
+             *type == NDB_TYPE_DATE) {
+    /* The rule the data node uses for the key (publishGBTypes).  A
+     * column that is not a DATE came with a program given to
+     * initForResults, and keeps its own type. */
+    *type = NDB_TYPE_UNSIGNED;
+    *declared = sizeof(Uint32);
   }
 }
 
@@ -1779,6 +1799,74 @@ bool NdbAggregator::GroupByLinkedSubstr(Uint32 position,
   }
   return groupBySubstrColumn(parentCol, position | AGG_LINKED_COL_FLAG, pos,
                              len);
+}
+
+bool NdbAggregator::groupByExtractColumn(const NdbDictionary::Column* col,
+                                         Uint32 col_id, Uint32 unit) {
+  if (unit != AGG_GB_EXTRACT_YEAR) {
+    SetError(kErrExtractUnit);
+    return false;
+  }
+  if (col->getType() != NdbDictionary::Column::Date) {
+    SetError(kErrExtractColumn);
+    return false;
+  }
+  if (!HasGroupByRoom()) return false;
+  /* The GROUP BY word names the column.  Finalize() adds the
+   * kOpGroupKeyExtract word: the GROUP BY words of all columns come
+   * first in the program. */
+  buffer_[curr_prog_pos_++] =
+      (col_id << 16) | (col->getType() & AGG_GB_COL_TYPE_MASK);
+
+  gb_col_ids_[n_gb_cols_] = col_id;
+  gb_columns_[n_gb_cols_] = col;
+  gb_extract_unit_[n_gb_cols_] = static_cast<Uint16>(unit);
+  uses_group_key_extract_ = true;
+  n_gb_cols_++;
+  addGroupByKeyBytes(NDB_TYPE_UNSIGNED, sizeof(Uint32));
+
+  if (col->getStorageType() == NDB_STORAGETYPE_DISK) {
+    disk_columns_ = true;
+  }
+  return true;
+}
+
+bool NdbAggregator::GroupByExtract(const char* name, Uint32 unit) {
+  if (name == nullptr) {
+    SetError(kErrInvalidColumnName);
+    return false;
+  }
+  const NdbDictionary::Column* col = table_impl_->getColumn(name);
+  if (col == nullptr) {
+    SetError(kErrInvalidColumnName);
+    return false;
+  }
+  return groupByExtractColumn(col, static_cast<Uint32>(col->getAttrId()),
+                              unit);
+}
+
+bool NdbAggregator::GroupByExtract(Int32 col_id, Uint32 unit) {
+  if (col_id & AGG_LINKED_COL_FLAG) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  const NdbDictionary::Column* col = table_impl_->getColumn(col_id);
+  if (col == nullptr) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  return groupByExtractColumn(col, static_cast<Uint32>(col->getAttrId()),
+                              unit);
+}
+
+bool NdbAggregator::GroupByLinkedExtract(
+    Uint32 position, const NdbDictionary::Column *parentCol, Uint32 unit) {
+  if (parentCol == nullptr || position >= AGG_LINKED_COL_FLAG) {
+    SetError(kErrInvalidColumnId);
+    return false;
+  }
+  return groupByExtractColumn(parentCol, position | AGG_LINKED_COL_FLAG,
+                              unit);
 }
 
 bool NdbAggregator::GroupBy(const char* name) {
@@ -1996,6 +2084,19 @@ bool NdbAggregator::Finalize() {
       }
     }
     gb_substr_words_added_ = true;
+  }
+  if (uses_group_key_extract_ && !gb_extract_words_added_) {
+    /* GroupByExtract: tell the data node which keys are a part of the
+     * date in their column, as for a SUBSTRING above. */
+    for (Uint32 i = 0; i < n_gb_cols_; i++) {
+      if (gb_extract_unit_[i] == AGG_GB_EXTRACT_NONE) {
+        continue;
+      }
+      if (!HasRoom(1)) return false;
+      buffer_[curr_prog_pos_++] =
+          aggGroupKeyExtractWord(i, gb_extract_unit_[i]);
+    }
+    gb_extract_words_added_ = true;
   }
   instructions_length_ = curr_prog_pos_;
   if (instructions_length_ >= MAX_AGG_PROGRAM_WORD_SIZE) {
@@ -2216,8 +2317,9 @@ NdbAggregator::Column NdbAggregator::ResultRecord::FetchGroupbyColumn() {
           ? aggregator_->gb_columns_[gb_idx] : nullptr;
   NdbDictionary::Column::Type type;
   if (gb_col != nullptr) {
-    /* The type of the key: the column's, or a Varchar / Longvarchar
-     * when the key is a SUBSTRING of the column (GroupBySubstr). */
+    /* The type of the key: the column's, a Varchar / Longvarchar when
+     * the key is a SUBSTRING of the column (GroupBySubstr), or an
+     * Unsigned when it is a part of its date (GroupByExtract). */
     Uint32 key_type = 0;
     Uint32 declared = 0;
     aggregator_->groupByKeyType(gb_idx, &key_type, &declared);

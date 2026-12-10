@@ -15,8 +15,10 @@
 # either the key is provably unique per group (SUM(o_totalprice) and
 # AVG(o_totalprice) are strictly increasing in o_custkey; MIN(o_orderdate)
 # = 1995-01-01 + k days; GROUP BY keys are unique by definition) or a
-# unique tie-breaker ends the list (obc-5).  Main SELECTs never ORDER,
-# so the default sorted compare of ronsql_compare.inc applies.
+# unique tie-breaker ends the list (obc-5).  Main SELECTs do not ORDER,
+# so the default sorted compare of ronsql_compare.inc applies; the two
+# cases in the shape of TPC-H Q10 (obc-22, obc-23) do, with a total
+# order, and are compared in the order they come.
 #
 # ENVELOPE NOTES:
 #   * ORDER BY targets must be body OUTPUT columns (GROUP BY columns or
@@ -59,6 +61,11 @@
 #   19 single-row body + ORDER BY DESC LIMIT 1 + EXPLAIN pins
 #   20 single-row body + LIMIT 0: comma probe drops every parent row
 #   21 scalar body + ORDER BY / LIMIT 1: validated no-op
+#   22 a join inside the body (customer, orders), ORDER BY the SUM of an
+#      expression DESC and the GROUP BY key, LIMIT 7; the main sorts
+#   23 TPC-H Q10 on this schema: the body of 22 with a date range and a
+#      CHAR filter, LIMIT 20, scanned with customer and nation read by
+#      primary key below it, the main sorts
 #   P1 non-output ORDER BY column (rejection)
 #   P2 string MIN/MAX output as ORDER BY key (rejection)
 #   P3 scalar body LIMIT 0 (rejection)
@@ -471,7 +478,91 @@ WITH m AS (SELECT MAX(o_orderkey) AS mx FROM orders
 SELECT COUNT(*) AS c FROM orders AS o2, m
 WHERE o2.o_orderkey < m.mx|
 
+# ============================================================
+# E: a join inside the body, and a LIMIT CTE with lookups below it
+# (TPC-H Q10, RONDB-1124).  Q10 joins orders to lineitem; here lineitem
+# has a hash primary key and no index on l_orderkey, so the join is
+# customer to orders through idx_o_custkey: a scanned table, an index
+# scan below it, GROUP BY a column of the upper table and the SUM of an
+# expression over the lower one.
+# ============================================================
+
+--echo
+--echo === obc-22: a join inside the body, ORDER BY SUM(expression) DESC + key, LIMIT 7 ===
+# 120 customers are in the nations below 10, each with three orders up
+# to 900 and another revenue.  The largest are those of customers 300,
+# 284, 283, 282, 281, 280 and 279.
+let $QUERY=
+WITH rev AS (
+  SELECT cu.c_custkey AS ck,
+         SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+  FROM customer AS cu
+  JOIN orders AS o ON o.o_custkey = cu.c_custkey
+  WHERE cu.c_nationkey < 10 AND o.o_orderkey <= 900
+  GROUP BY cu.c_custkey
+  ORDER BY revenue DESC, ck
+  LIMIT 7)
+SELECT rev.ck, rev.revenue FROM rev
+ORDER BY rev.revenue DESC, rev.ck;|
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH rev AS (
+  SELECT cu.c_custkey AS ck,
+         SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+  FROM customer AS cu
+  JOIN orders AS o ON o.o_custkey = cu.c_custkey
+  WHERE cu.c_nationkey < 10 AND o.o_orderkey <= 900
+  GROUP BY cu.c_custkey
+  ORDER BY revenue DESC, ck
+  LIMIT 7)
+SELECT rev.ck, rev.revenue FROM rev
+ORDER BY rev.revenue DESC, rev.ck|
+
 DELIMITER ;|
+
+# The DATE and CHAR literals are single-quoted: the statement goes
+# through the QUERY_FILE path.  184 orders are in the quarter, 62 of them
+# with status F, each of another customer and with another revenue.  The
+# 20 largest are those of customers 73, 76, ... 130; the next is 133.
+--echo
+--echo === obc-23: TPC-H Q10 on this schema: a LIMIT CTE scanned with two lookups below it ===
+--let QUERY_FILE=$MYSQL_TMP_DIR/q_obc_23.sql
+--write_file $QUERY_FILE
+WITH rev AS (
+  SELECT cu.c_custkey AS ck,
+         SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+  FROM customer AS cu
+  JOIN orders AS o ON o.o_custkey = cu.c_custkey
+  WHERE o.o_orderdate >= DATE '1995-10-01'
+    AND o.o_orderdate < DATE '1995-10-01' + INTERVAL '3' MONTH
+    AND o.o_orderstatus = 'F'
+  GROUP BY cu.c_custkey
+  ORDER BY revenue DESC, ck
+  LIMIT 20)
+SELECT c.c_custkey, c.c_mktsegment, rev.revenue, c.c_acctbal, n.n_name
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC, c.c_custkey;
+EOF
+--source suite/ronsql/include/ronsql_compare.inc
+--echo == Expected result ==
+WITH rev AS (
+  SELECT cu.c_custkey AS ck,
+         SUM(o.o_totalprice * (2000 - o.o_orderkey)) AS revenue
+  FROM customer AS cu
+  JOIN orders AS o ON o.o_custkey = cu.c_custkey
+  WHERE o.o_orderdate >= DATE '1995-10-01'
+    AND o.o_orderdate < DATE '1995-10-01' + INTERVAL '3' MONTH
+    AND o.o_orderstatus = 'F'
+  GROUP BY cu.c_custkey
+  ORDER BY revenue DESC, ck
+  LIMIT 20)
+SELECT c.c_custkey, c.c_mktsegment, rev.revenue, c.c_acctbal, n.n_name
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC, c.c_custkey;
 
 # ============================================================
 # P: rejection probes (prepare-time errors, no data touched).

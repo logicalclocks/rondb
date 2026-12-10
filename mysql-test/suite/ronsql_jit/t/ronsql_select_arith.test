@@ -1,0 +1,19 @@
+# Mirror of suite/ronsql/t/ronsql_select_arith.test with the JIT active
+# (CompiledInterpreter=ON) — the JIT arm of the RONDB-1056 RonSQL
+# differential. Test logic lives ONLY in the sourced original.
+#
+# Not strict-armed: sa-16 and sa-17 have the CASE sums of TPC-H Q8 and
+# Q19, SUM(CASE WHEN ... THEN price * (1 - disc) ELSE 0 END), whose slot
+# is updated from a DOUBLE arm and from an integer arm.  It has no single
+# type, so the bridge rejects those programs (reason 8, a type mismatch)
+# and the interpreter runs them, as in ronsql_case_arm_types.  The
+# arithmetic over the aggregates is done in the REST server and runs no
+# program.  The recorded fallback delta below is the coverage pin for
+# this test: 32 at the first recording (2026-12-08), all of the one
+# family "aggregation bridge reason=8 detail=10 first_word=24" in the
+# logs of both data nodes.  A change in EITHER direction is a coverage
+# change: investigate, then re-record deliberately.
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+--source suite/ronsql/t/ronsql_select_arith.test
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+       AS ronsql_select_arith_jit_fallback_delta;

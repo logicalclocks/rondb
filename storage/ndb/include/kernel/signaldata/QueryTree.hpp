@@ -424,11 +424,42 @@ struct QN_ScanFragParameters {
   Uint32 batch_size_rows;
   Uint32 batch_size_bytes;
 
-  Uint32 unused0;  // Future
-  Uint32 unused1;
+  /**
+   * The parallel fragment scans of this scan (was 'unused0').
+   *
+   * 0: not asked for. The scan starts all its fragments with SFP_PARALLEL
+   * and is adaptive without it. This is what an API that does not know the
+   * word sends, and a data node that does not know it scans that way.
+   *
+   * With ParallelScansAsked: the query may run a number of fragment scans
+   * at once, counted over all its DBSPJ requests, and the request scans
+   * its share of them at once on this scan, at least one. It holds for the
+   * root scan too, SFP_PARALLEL or not: a request with more root fragments
+   * than its share scans them a share at a time.
+   *
+   * The share of a request that DBTC started with a SCAN_FRAGREQ comes
+   * from DBTC, which knows the requests of the query
+   * (ScanFragReq::getParallelScansShare). A request that came as a key
+   * lookup is the only one of its query, and its share is the whole
+   * number: the low bits of this word, or with 0 there the data nodes' own
+   * number (Dbtc::parallelScansBudget).
+   */
+  Uint32 parallelScans;
+  Uint32 unused1;  // Future
   Uint32 maxRows;  // Per-fragment row limit (0 = unlimited)
 
   static constexpr Uint32 NodeSize = 8;
+
+  static constexpr Uint32 ParallelScansAsked = 0x80000000;
+  static constexpr Uint32 ParallelScansBudgetMask = 0xFFFF;
+
+  static Uint32 makeParallelScans(Uint32 budget) {
+    if (budget > ParallelScansBudgetMask) budget = ParallelScansBudgetMask;
+    return ParallelScansAsked | budget;
+  }
+  static Uint32 getParallelScansBudget(Uint32 parallelScans) {
+    return parallelScans & ParallelScansBudgetMask;
+  }
 
   enum ScanFragParamBits {
     /**
@@ -457,6 +488,18 @@ struct QN_ScanFragParameters {
      * SCAN_FRAGREQ sent to DBLQH.
      */
     SFP_DESCENDING = 0x80000,
+
+    /**
+     * Dynamic first match (RONDB-1124, dynamic_first_match_plan.md): when
+     * this scan is the leaf of an existence join (NOT EXISTS pushed with
+     * an aggregation) whose keys go to every fragment, DBSPJ starts each
+     * batch on one fragment and sends the other fragments only the keys
+     * that fragment did not match. Ignored on any other scan. A data node
+     * that does not know the bit ignores it and sends every key to every
+     * fragment, so no version check is needed.
+     * Set by NdbQueryOptions::setDynamicFirstMatch().
+     */
+    SFP_DYNAMIC_FIRST_MATCH = 0x100000,
 
     SFP_END = 0
   };
@@ -496,7 +539,7 @@ struct QN_CteSubtreeNode  // Is a QueryNode subclass
                           // spec (carried in the aggregation program trailer)
                           // and truncates before CTE_READY.  Probes route to
                           // the constant owner; dropped groups are misses.
-    CTE_SINGLE_GROUP = 0x4 // Single-group CTE (cte_single_group_plan.md):
+    CTE_SINGLE_GROUP = 0x4, // Single-group CTE (cte_single_group_plan.md):
                           // every GROUP BY column is equality-bound to a
                           // constant in the body WHERE, so the body
                           // materializes AT MOST one group (with REAL
@@ -504,6 +547,13 @@ struct QN_CteSubtreeNode  // Is a QueryNode subclass
                           // Per-node partials ship to the constant DBTC-node
                           // owner (no group hashing); probes route to the
                           // constant owner; an empty state is a probe miss.
+    CTE_EXPORT_SCALAR = 0x8 // RONDB-1124: a CTE without GROUP BY whose
+                          // result the filter of a CTE scan reads as linked
+                          // columns (QN_CteScanNode::LINKED_CTE_FLAG).  When
+                          // the CTE is complete DBTC gets its result from
+                          // the DBLQH owner on its own node and sends it to
+                          // every DBSPJ worker with the READY signals
+                          // (CteStartMainReq::ScalarValuesSectionNum).
   };
 
   Uint32 optional[1];   // Embedded QueryNode structures follow
@@ -575,10 +625,24 @@ struct QN_CteScanNode  // Is a QueryNode subclass
   Uint32 len;           // (length << 16) | QN_CTE_SCAN
   Uint32 requestInfo;   // DABits::NodeInfoBits flags
   Uint32 cteId;         // Which CTE's hash table to scan
-  Uint32 numResultCols; // GROUP BY cols + aggregate result cols
+  Uint32 numResultCols; // Bits 0-15: GROUP BY cols + aggregate result cols.
+                        // Bit 31 (LINKED_CTE_FLAG, RONDB-1124): one word
+                        // follows the per-column virt-type block, the id
+                        // of a CTE without GROUP BY (defined with
+                        // QN_CteSubtreeNode::CTE_EXPORT_SCALAR).  The
+                        // scan's filter reads that CTE's P visible
+                        // aggregates as linked columns 0 to P-1, and the
+                        // scanned CTE's own columns follow at P.  Only the
+                        // filter sees them: the rows the scan sends, and
+                        // an aggregation it feeds, are as without the
+                        // flag.  A node of a CTE body must have the CTE in
+                        // that body's dependency mask.
   static constexpr Uint32 NodeSize = 4;
+  static constexpr Uint32 NUM_RESULT_COLS_MASK = 0xFFFF;
+  static constexpr Uint32 LINKED_CTE_FLAG = 0x80000000;
 
-  Uint32 optional[1];   // NI_LINKED_ATTR etc. (same format as scan nodes)
+  Uint32 optional[1];   // [virt-type block][linked CTE id]
+                        // then NI_LINKED_ATTR etc. (as for scan nodes)
 };
 
 /**

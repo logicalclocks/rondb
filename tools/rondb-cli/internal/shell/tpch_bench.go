@@ -377,7 +377,7 @@ func tpchBenchCompletions() []readline.PrefixCompleterInterface {
 		readline.PcItem("missing"),
 		readline.PcItem("show", queries...),
 		readline.PcItem("explain", queries...),
-		readline.PcItem("indexes"),
+		readline.PcItem("indexes", readline.PcItem(tpchOutsideFlag)),
 		readline.PcItem("check", run...),
 		readline.PcItem("verify", run...),
 		readline.PcItem("original", run...),
@@ -398,7 +398,7 @@ func tpchUsage() string {
   .bench_tpch missing                       RonSQL features the official queries need, by query
   .bench_tpch show <qN> [form]              Print the SQL of a query (official | original | rewritten)
   .bench_tpch explain <qN> [form] [engine]  EXPLAIN through RonSQL (default) or mysql
-  .bench_tpch indexes                       Create the secondary indexes the RonSQL forms join through
+  .bench_tpch indexes [--outside]           Create the secondary indexes the RonSQL forms join through
   .bench_tpch check [qN ...]                Parse and plan the RonSQL forms (EXPLAIN, nothing executes)
   .bench_tpch verify [qN ...] [original|rewritten]  Run once on both engines and compare the results
   .bench_tpch original [qN ...] [T] [N] [engine]   Phase 1: the queries RonSQL runs as they are
@@ -412,7 +412,16 @@ func tpchUsage() string {
                                             table on it (z2, z4 ...) and one partitioned by its whole
                                             primary key (pk); default every layout, 1 x 100.
                                             Queries: scan_agg, scan_rows, join_agg, join_rows
+  .bench_tpch @<file> [T] [N] [engine]             The one statement of a file, run as a form is: a
+                                            rewrite to try.  RonSQL hints the statement starts with
+                                            (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n,
+                                            DYN_FIRST_MATCH = 0|1) stay off the MySQL side.
+                                            RonSQL only, in a database of choice:
+                                            .bench_ronsql @<file> [T] [N] [database]
   qN: the queries to run (q4, q4 q18 or q4,q18).  Every query when none is named.
+  --outside: with indexes, also create the indexes that help a query and that the TPC-H rules do
+              not allow (the order date as an index bound for Q3, Q5, Q8 and Q10).  A run warns
+              while one is there: its timings are not those of a run by the rules.
   --show: with check, verify or a run, print the SQL of each statement.
   --straight: with verify, a run or explain ... mysql, the MySQL server joins in the order
               of the statement (SELECT STRAIGHT_JOIN in every SELECT), as RonSQL does.
@@ -430,6 +439,9 @@ func (s *Shell) runBenchTPCH(args []string) error {
 	}
 	sub := strings.ToLower(args[0])
 	rest := args[1:]
+	if strings.HasPrefix(args[0], ronsqlBenchFilePrefix) {
+		return s.tpchBenchFile(strings.TrimPrefix(args[0], ronsqlBenchFilePrefix), rest)
+	}
 	switch sub {
 	case "list":
 		s.listTPCH()
@@ -445,7 +457,14 @@ func (s *Shell) runBenchTPCH(args []string) error {
 	case "explain":
 		return s.explainTPCH(rest)
 	case "indexes":
-		return s.tpchCreateIndexes()
+		outside := false
+		for _, arg := range rest {
+			if !strings.EqualFold(arg, tpchOutsideFlag) {
+				return fmt.Errorf("%s", tpchIndexesUsage)
+			}
+			outside = true
+		}
+		return s.tpchCreateIndexes(outside)
 	case "check":
 		return s.tpchCheck(rest)
 	case "verify":
@@ -863,6 +882,30 @@ func (s *Shell) tpchWarnMissingIndexes() {
 	fmt.Println()
 }
 
+// tpchWarnIndexesOutsideRules tells, before a run, that the database has an
+// index TPC-H does not allow (tpchIndexesOutsideRules): the engines use it,
+// so the timings are not those of a run by the rules.  It never fails the
+// run and drops nothing.
+func (s *Shell) tpchWarnIndexesOutsideRules() {
+	if s.mysqlClient == nil {
+		return
+	}
+	existing, err := s.tpchIndexColumns()
+	if err != nil {
+		return
+	}
+	for _, idx := range tpchIndexesOutsideRules {
+		if !tpchIndexPresent(existing, idx) {
+			continue
+		}
+		fmt.Println(ui.Warning(fmt.Sprintf(
+			"An index outside the TPC-H rules is there: %s (%s), %s. RonSQL and the MySQL server use it (%s), so "+
+				"the timings are not those of a run by the rules. Drop it with: DROP INDEX %s ON %s.%s",
+			idx.Table, idx.Columns, idx.Outside, idx.Why, idx.Name, tpchDatabase, idx.Table)))
+		fmt.Println()
+	}
+}
+
 // tpchWarnNulFilledChars tells when the loaded data has CHAR values filled
 // with NUL bytes: what .load_tpch stored before it filled them with spaces
 // itself (tpchPadChars).  The MySQL server and RonSQL return such a value
@@ -1012,10 +1055,14 @@ func (s *Shell) tpchNotePartitioning() {
 }
 
 // tpchLayoutNote is the layout line of a summary heading, empty when the
-// layout cannot be read.
+// layout cannot be read.  Tables that are not NDB tables have no layout:
+// the line names their storage engine (tpchOtherEngine).
 func (s *Shell) tpchLayoutNote() string {
 	if s.mysqlClient == nil {
 		return ""
+	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Sprintf("Tables: %s, not NDB tables (no layout, no pushed joins)", engine)
 	}
 	layouts, err := s.tpchLayouts()
 	if err != nil {
@@ -1026,15 +1073,27 @@ func (s *Shell) tpchLayoutNote() string {
 
 // tpchPreflight warns, before a run, about what will make it fail or
 // change its timings: data that needs a reload, indexes that are missing,
-// tables with an older partitioning.  It never fails the run.
+// an index TPC-H does not allow, tables with an older partitioning.  It
+// never fails the run.
 func (s *Shell) tpchPreflight() {
 	s.tpchWarnNulFilledChars()
 	s.tpchWarnMissingIndexes()
+	s.tpchWarnIndexesOutsideRules()
 	s.tpchNotePartitioning()
 }
 
-// tpchCreateIndexes creates the extra indexes that are missing.
-func (s *Shell) tpchCreateIndexes() error {
+// tpchOutsideFlag is the argument of .bench_tpch indexes that also creates
+// the indexes TPC-H does not allow (tpchIndexesOutsideRules).
+const tpchOutsideFlag = "--outside"
+
+// tpchIndexesUsage is the form of .bench_tpch indexes.
+const tpchIndexesUsage = "usage: .bench_tpch indexes [" + tpchOutsideFlag + "]"
+
+// tpchCreateIndexes creates the extra indexes that are missing: those the
+// TPC-H rules allow, and with outside also those they do not allow
+// (tpchIndexesOutsideRules), for a run that shows what such an index gives.
+// Without outside it says which of those the database has.
+func (s *Shell) tpchCreateIndexes(outside bool) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Cannot create indexes.")
 	}
@@ -1042,27 +1101,43 @@ func (s *Shell) tpchCreateIndexes() error {
 	if err != nil {
 		return fmt.Errorf("cannot read the indexes of the %s database (run .load_tpch first?): %w", tpchDatabase, err)
 	}
+	wanted := len(tpchExtraIndexes)
+	if outside {
+		existing, err := s.tpchIndexColumns()
+		if err != nil {
+			return fmt.Errorf("cannot read the indexes of the %s database: %w", tpchDatabase, err)
+		}
+		for _, idx := range tpchIndexesOutsideRules {
+			wanted++
+			if !tpchIndexPresent(existing, idx) {
+				missing = append(missing, idx)
+			}
+		}
+	}
 	fmt.Println()
 	if len(missing) == 0 {
-		fmt.Println(ui.Success(fmt.Sprintf("All %d indexes of .bench_tpch are in place", len(tpchExtraIndexes))))
+		fmt.Println(ui.Success(fmt.Sprintf("All %d indexes of .bench_tpch are in place", wanted)))
 		fmt.Println()
-		return nil
-	}
-	for _, idx := range missing {
-		ddl := fmt.Sprintf("CREATE INDEX %s ON %s.%s (%s)", idx.Name, tpchDatabase, idx.Table, idx.Columns)
-		fmt.Printf("%s\n   for %s\n", ddl, idx.Why)
-		if idx.Outside != "" {
-			fmt.Printf("   outside the TPC-H rules: %s\n", idx.Outside)
+	} else {
+		for _, idx := range missing {
+			ddl := fmt.Sprintf("CREATE INDEX %s ON %s.%s (%s)", idx.Name, tpchDatabase, idx.Table, idx.Columns)
+			fmt.Printf("%s\n   for %s\n", ddl, idx.Why)
+			if idx.Outside != "" {
+				fmt.Printf("   outside the TPC-H rules: %s\n", idx.Outside)
+			}
+			_, duration, err := s.mysqlClient.Execute(ddl)
+			if err != nil {
+				return fmt.Errorf("%s failed: %w", ddl, err)
+			}
+			fmt.Printf("   done in %v\n", duration.Round(time.Millisecond))
 		}
-		_, duration, err := s.mysqlClient.Execute(ddl)
-		if err != nil {
-			return fmt.Errorf("%s failed: %w", ddl, err)
-		}
-		fmt.Printf("   done in %v\n", duration.Round(time.Millisecond))
+		fmt.Println()
+		fmt.Println(ui.Success(fmt.Sprintf("Created %d indexes", len(missing))))
+		fmt.Println()
 	}
-	fmt.Println()
-	fmt.Println(ui.Success(fmt.Sprintf("Created %d indexes", len(missing))))
-	fmt.Println()
+	if !outside {
+		s.tpchWarnIndexesOutsideRules()
+	}
 	return nil
 }
 
@@ -1133,6 +1208,9 @@ func (s *Shell) tpchCheck(args []string) error {
 	}
 	if s.restClient == nil {
 		return fmt.Errorf("REST API not connected. Cannot check the RonSQL forms.")
+	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot check the RonSQL forms.", engine)
 	}
 	what := "every RonSQL form of the TPC-H queries"
 	if len(sel) > 0 {
@@ -1477,6 +1555,9 @@ func (s *Shell) tpchVerify(args []string) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Verification compares RonSQL with the MySQL server.")
 	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot verify the RonSQL forms.", engine)
+	}
 	session, err := s.tpchMySQLSession(joinAgg)
 	if err != nil {
 		return err
@@ -1584,6 +1665,10 @@ type tpchRunOpts struct {
 	// layout is the layout line of the summary heading (tpchLayoutNote),
 	// read when the run starts.
 	layout string
+	// otherEngine is the storage engine of the tpch tables when it is not
+	// NDB (tpchOtherEngine): RonSQL does not read such tables, and a run on
+	// them has no DBSPJ counters to read.
+	otherEngine string
 }
 
 // parseTPCHRunArgs reads "[qN ...] [T] [N] [ronsql|mysql|both] [--show]
@@ -1657,6 +1742,16 @@ func (s *Shell) parseTPCHRunOpts(args []string, mysqlOnly bool) (tpchRunOpts, er
 	}
 	if mysqlOnly {
 		o.ronsql, o.mysql = false, true
+	}
+	o.otherEngine = s.tpchOtherEngine()
+	if o.ronsql && o.otherEngine != "" {
+		if engineGiven {
+			return o, fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot run the RonSQL side.",
+				o.otherEngine)
+		}
+		fmt.Println(ui.Warning(fmt.Sprintf(
+			"The tpch tables are %s tables, which RonSQL does not read: running the MySQL side only", o.otherEngine)))
+		o.ronsql = false
 	}
 	if o.ronsql && s.restClient == nil {
 		if engineGiven {
@@ -1862,12 +1957,14 @@ func (s *Shell) tpchRunSides(entry *RonSQLBenchQuery, runRonSQL bool, o tpchRunO
 		if o.joinAgg {
 			onMySQL.Description += fmt.Sprintf(", %s = ON", tpchJoinAggVar)
 		}
-		res.mysqlSPJ = &tpchSPJRun{}
-		onMySQL.TimedRunProbe = s.tpchSPJProbe(res.mysqlSPJ)
+		if o.otherEngine == "" {
+			res.mysqlSPJ = &tpchSPJRun{}
+			onMySQL.TimedRunProbe = s.tpchSPJProbe(res.mysqlSPJ)
+		}
 		res.mysql, res.mysqlErr = s.benchSQLQuery(&onMySQL, o.threads, o.requests)
 		if res.mysqlErr != nil {
 			fmt.Println(ui.Error(fmt.Sprintf("MySQL %s failed: %v", entry.Name, res.mysqlErr)))
-		} else {
+		} else if res.mysqlSPJ != nil {
 			fmt.Println(ui.Info(res.mysqlSPJ.text()))
 			fmt.Println()
 		}
@@ -1922,9 +2019,11 @@ func tpchPrintSummary(title string, results []tpchResult, o tpchRunOpts) {
 	if o.layout != "" {
 		fmt.Println(ui.Info(o.layout))
 	}
-	fmt.Println(ui.Info("frags: the fragment scans the pushed joins started per request " +
-		"(DBSPJ LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT + LOCAL_TABLE_SCANS_SENT in ndbinfo.counters, " +
-		"the whole cluster during the timed requests)"))
+	if o.otherEngine == "" {
+		fmt.Println(ui.Info("frags: the fragment scans the pushed joins started per request " +
+			"(DBSPJ LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT + LOCAL_TABLE_SCANS_SENT in ndbinfo.counters, " +
+			"the whole cluster during the timed requests)"))
+	}
 	fmt.Println()
 	fmt.Printf("  %-5s %-10s %12s %12s %8s %12s %12s %8s  %-11s %s\n",
 		"query", "form", "RonSQL avg", "RonSQL p95", "frags", "MySQL avg", "MySQL p95", "frags", "rows R/M", "RonSQL vs MySQL")
@@ -2044,6 +2143,74 @@ func (s *Shell) tpchBenchPhases(phase string, o tpchRunOpts) error {
 
 // tpchBenchQueries implements .bench_tpch <qN> ...: every form of the
 // selected queries, the official one on the MySQL server.
+// tpchFileUsage is the form of .bench_tpch that takes a file.
+const tpchFileUsage = "usage: .bench_tpch @<file> [T] [N] [engine]"
+
+// tpchRonSQLHints matches the RonSQL statement hints a statement starts
+// with, which the MySQL server does not parse.
+var tpchRonSQLHints = regexp.MustCompile(
+	`(?is)^((?:\s*(?:FRAGS_PER_WORKER|PARALLEL_SCANS|DYN_FIRST_MATCH)\s*=\s*\d+)+)\s+(.*)$`)
+
+// tpchSplitRonSQLHints returns the RonSQL statement hints a statement
+// starts with (FRAGS_PER_WORKER = n, PARALLEL_SCANS = n,
+// DYN_FIRST_MATCH = 0|1) and the statement without them, which is what the
+// MySQL server takes.
+func tpchSplitRonSQLHints(sql string) (hints, statement string) {
+	m := tpchRonSQLHints.FindStringSubmatch(sql)
+	if m == nil {
+		return "", sql
+	}
+	return strings.TrimSpace(m[1]), m[2]
+}
+
+// tpchBenchFile runs the one statement a file holds as a form of a query is
+// run: on RonSQL and on the MySQL server, with the warmup request, the
+// loop, the figures and the DBSPJ counters of a run.  It is for a statement
+// that is no form of the registry, a rewrite to try.  RonSQL gets the
+// statement as written; the MySQL server gets it without the RonSQL hints
+// it starts with.  (.bench_ronsql @<file> runs a file on RonSQL only, in a
+// database of choice.)
+func (s *Shell) tpchBenchFile(path string, args []string) error {
+	if path == "" {
+		return fmt.Errorf("%s", tpchFileUsage)
+	}
+	o, err := s.parseTPCHRunOpts(args, false)
+	if err != nil {
+		return err
+	}
+	if len(o.queries) > 0 {
+		return fmt.Errorf("a file runs alone, without %s\n%s", o.queries.labels(), tpchFileUsage)
+	}
+	entry, err := ronsqlBenchFileQuery(path, tpchDatabase)
+	if err != nil {
+		return err
+	}
+	fmt.Println()
+	fmt.Println(strings.TrimSpace(entry.SQL))
+	entry.RonSQLPrefix, entry.SQL = tpchSplitRonSQLHints(entry.SQL)
+	entry.QuietSQL = true
+	if o.ronsql {
+		s.tpchPreflight()
+	}
+	sides := s.tpchRunSides(entry, o.ronsql, o)
+
+	fmt.Println(ui.Info(fmt.Sprintf("%s: %d threads x %d requests, average and p95 latency",
+		entry.Name, o.threads, o.requests)))
+	if sides.ronsql != nil {
+		fmt.Printf("  RonSQL  %10s  %10s  %d rows\n", formatLatency(sides.ronsql.Avg),
+			formatLatency(sides.ronsql.P95), sides.ronsql.WarmupRows)
+	}
+	if sides.mysql != nil {
+		fmt.Printf("  MySQL   %10s  %10s  %d rows\n", formatLatency(sides.mysql.Avg),
+			formatLatency(sides.mysql.P95), sides.mysql.WarmupRows)
+	}
+	fmt.Println()
+	if sides.ronsqlErr != nil || sides.mysqlErr != nil {
+		return fmt.Errorf("the run of %s failed", path)
+	}
+	return nil
+}
+
 func (s *Shell) tpchBenchQueries(o tpchRunOpts) error {
 	if o.ronsql {
 		s.tpchPreflight()

@@ -284,6 +284,14 @@ int NdbScanOperation::addAggregationCode() {
     setErrorCode(4576);
     return -1;
   }
+  /* NdbAggregator::GroupByExtract: the same for a kOpGroupKeyExtract
+   * word. */
+  if (code->uses_group_key_extract() &&
+      !ndbd_support_group_key_extract(
+          theNdbCon->getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(4580);
+    return -1;
+  }
   int res = insertATTRINFOData_NdbRecord((const char*)code->buffer(),
                                           code->instructions_length() << 2);
   theAggregationSize = code->instructions_length();

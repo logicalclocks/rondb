@@ -1,0 +1,393 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== sa-1: SUM(decimal) / 7.0 ===
+== Query ==
+SELECT SUM(price) / 7.0 AS avg_yearly FROM sa_t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+avg_yearly
+352.194286
+== Explain Query ==
+
+=== sa-2: 100.00 * SUM(a) / SUM(b) ===
+== Query ==
+SELECT 100.00 * SUM(price) / SUM(qty) AS a, 100.00 * SUM(disc) / SUM(price) AS b FROM sa_t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	b
+5136.16666667	0.05191940
+
+=== sa-3: each operator, with GROUP BY; a division by zero ===
+== Query ==
+SELECT grp, SUM(price) + SUM(qty) AS p, SUM(price) - SUM(qty) AS m, SUM(price) * SUM(qty) AS t, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	p	m	t	q
+1	46.52	30.52	308.16	4.815000
+2	147.34	119.34	1866.76	9.524286
+3	2308.00	2256.00	59332.00	87.769231
+4	11.50	11.50	0.00	NULL
+
+=== sa-4: integers ===
+== Query ==
+SELECT grp, SUM(qty) / COUNT(*) AS q, SUM(qty) + COUNT(*) AS p, COUNT(*) * 2 AS c2, SUM(qty) - 1 AS m1, COUNT(*) / 3 AS third FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	q	p	c2	m1	third
+1	2.6667	11	6	7	1.0000
+2	4.6667	17	6	13	1.0000
+3	6.5000	30	8	25	1.3333
+4	0.0000	2	4	-1	0.6667
+
+=== sa-5: AVG as an operand ===
+== Query ==
+SELECT grp, 0.2 * AVG(price) AS a, AVG(qty) + 1 AS b, AVG(price) / 2 AS c, AVG(disc) * 100 AS d FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	a	b	c	d
+1	2.5680000	3.6667	6.4200000000	5.000000
+2	8.8893333	5.6667	22.2233333330	13.500000
+3	114.1000000	7.5000	285.2500000000	21.500000
+4	1.1500000	1.0000	2.8750000000	NULL
+
+=== sa-6: unary minus and parentheses ===
+== Query ==
+SELECT -SUM(price) AS n, (SUM(price) + SUM(qty)) / 2 AS h, -(SUM(qty) - 100) AS x, (SUM(price)) AS p, SUM(qty) - -COUNT(*) AS y FROM sa_t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	h	x	p	y
+-2465.36	1256.680000	52	2465.36	60
+
+=== sa-7: a NULL aggregate ===
+== Query ==
+SELECT grp, SUM(disc) * 2 AS a, SUM(price) + SUM(disc) AS b, -SUM(disc) AS c FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	a	b	c
+1	0.30	38.67	-0.15
+2	0.54	133.61	-0.27
+3	1.72	2282.86	-0.86
+4	NULL	NULL	NULL
+
+=== sa-8: MIN and MAX ===
+== Query ==
+SELECT grp, MAX(price) - MIN(price) AS spread, MAX(qty) * 1.5 AS m, MIN(qty) + MAX(qty) AS s FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	spread	m	s
+1	12.48	6.0	5
+2	99.99	10.5	9
+3	1232.56	13.5	12
+4	1.50	0.0	0
+
+=== sa-9: constants on both sides ===
+== Query ==
+SELECT 1 + SUM(qty) * 2 - 3 AS a, 2 * (SUM(qty) + 1) AS b, SUM(price) * 0.0001 AS c, 0.5 * SUM(qty) AS d FROM sa_t;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	b	c	d
+94	98	0.246536	24.0
+
+=== sa-10: ORDER BY the alias, descending, with LIMIT ===
+== Query ==
+SELECT grp, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp ORDER BY q DESC LIMIT 3;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	q
+3	87.769231
+2	9.524286
+1	4.815000
+
+=== sa-11: ORDER BY the alias, ascending, then a column ===
+== Query ==
+SELECT grp, COUNT(*) / 2 AS half, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp ORDER BY q, grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	half	q
+4	1.0000	NULL
+1	1.5000	4.815000
+2	1.5000	9.524286
+3	2.0000	87.769231
+
+=== sa-12: beside a plain aggregate and HAVING ===
+== Query ==
+SELECT grp, SUM(qty) AS s, SUM(qty) / 2 AS h, COUNT(*) AS c FROM sa_t GROUP BY grp HAVING SUM(qty) > 0 ORDER BY grp;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	s	h	c
+1	8	4.0000	3
+2	14	7.0000	3
+3	26	13.0000	4
+
+=== sa-13: doubles ===
+== Query ==
+SELECT grp, SUM(w) / 2 AS a, SUM(w) * SUM(qty) AS b, SUM(w) + 0.5 AS c FROM sa_t GROUP BY grp;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	a	b	c
+1	1.875	30	4.25
+2	6.625	185.5	13.75
+3	9.6875	503.75	19.875
+4	2	0	4.5
+
+=== sa-14: in a join ===
+== Query ==
+SELECT g.label, SUM(t.price) / SUM(t.qty) AS q, SUM(t.qty) * 2 AS d FROM sa_g AS g JOIN sa_t AS t ON t.grp = g.g WHERE g.g < 4 GROUP BY g.label ORDER BY g.label;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+label	q	d
+one	4.815000	16
+three	87.769231	52
+two	9.524286	28
+
+=== sa-15: in a main query over a CTE ===
+== Query ==
+WITH x AS (SELECT grp AS k, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) SELECT SUM(x.q) + SUM(x.n) AS a, MAX(x.q) - MIN(x.q) AS spread FROM x;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	spread
+60	26
+
+=== sa-16: the shape of TPC-H Q8, compared at six decimals ===
+== Query ==
+SELECT grp, SUM(CASE WHEN qty > 3 THEN price * (1 - disc) ELSE 0 END) / SUM(price * (1 - disc)) AS mkt_share FROM sa_t WHERE disc IS NOT NULL GROUP BY grp ORDER BY grp;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+grp	mkt_share
+1	0.527669
+2	0.000116
+3	0.975204
+
+=== sa-17: the shape of TPC-H Q19, compared at four decimals ===
+== Query ==
+SELECT SUM(CASE WHEN grp = 1 THEN price * (1 - disc) ELSE 0 END) + SUM(CASE WHEN grp = 2 THEN price * (1 - disc) ELSE 0 END) + SUM(CASE WHEN grp = 3 THEN price * (1 - disc) ELSE 0 END) AS revenue FROM sa_t WHERE disc IS NOT NULL;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+revenue
+1766.1419
+
+=== sa-18: with the year of a date as the GROUP BY key ===
+== Query ==
+SELECT EXTRACT(YEAR FROM d) AS y, SUM(qty) / COUNT(*) AS a, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY y ORDER BY y;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+y	a	q
+1995	2.3333	5.107143
+1996	2.6667	17.637500
+1997	7.3333	101.570909
+1998	3.6667	4.904545
+
+=== sa-19: in a query on a derived table ===
+== Query ==
+SELECT s.g, SUM(s.q) / 2 AS h, SUM(s.q) / COUNT(*) AS a FROM (SELECT grp AS g, qty AS q FROM sa_t WHERE id <> 7) AS s GROUP BY s.g ORDER BY s.g;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+g	h	a
+1	4.0000	2.6667
+2	7.0000	4.6667
+3	8.5000	5.6667
+4	0.0000	0.0000
+== Query ==
+SELECT SUM(s.q) + SUM(s.n) AS a, MAX(s.q) - MIN(s.q) AS spread FROM (SELECT grp AS g, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) AS s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+a	spread
+60	26
+
+=== sa-e1: in a CTE body ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+
+=== sa-e2: in a subquery ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+
+=== sa-e3: in a derived table ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic over aggregates in the SELECT list is only supported in the outer query, not in a CTE body, a derived table or a subquery.
+
+=== sa-e4: an expression without an aggregate ===
+Error handling: RPE
+ronsql_cli caught exception: An expression in the SELECT list needs an aggregate function, as in SUM(x) / 7.
+Error handling: RPE
+ronsql_cli caught exception: An expression in the SELECT list needs an aggregate function, as in SUM(x) / 7.
+
+=== sa-e5: a column outside an aggregate ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT grp, SUM(qty) / grp AS a FROM sa_t GROUP BY grp;
+!                        ^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+
+=== sa-e6: DIV and % ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT SUM(qty) DIV 2 AS a FROM sa_t;
+!                 ^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+Syntax error in SQL statement: Unexpected at this point
+> SELECT SUM(qty) % 2 AS a FROM sa_t;
+!                 ^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.
+
+=== sa-e7: a MAX of a string column and of a date column as operand ===
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
+Error handling: RPE
+ronsql_cli caught exception: Arithmetic in the SELECT list is supported over numeric aggregates only, not over a MIN or MAX of a string, date or time column.
+
+=== sa-e8: the alias of the output in HAVING ===
+HAVING can only reference aggregate functions, such as COUNT(*) or SUM(col), and constants; 'h' is not an aggregate. Filter GROUP BY columns in WHERE, and repeat an aggregate instead of using its output alias.
+Error handling: RPE
+ronsql_cli caught exception: HAVING can only reference aggregate functions.
+
+=== sa-e9: a constant with a fraction inside an aggregate ===
+Syntax error in SQL statement: Unexpected at this point
+> SELECT SUM(qty * 0.5) AS a FROM sa_t;
+!                  ^^^
+Error handling: RPE
+ronsql_cli caught exception: Syntax error.

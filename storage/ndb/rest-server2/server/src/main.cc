@@ -262,6 +262,8 @@ static bool mysql_router_ronsql_handler(
   params.amalloc = &amalloc;
   params.explain_mode = RonSQLExecParams::ExplainMode::ALLOW;
   params.output_format = RonSQLExecParams::OutputFormat::TEXT;
+  // For a statement without the DYN_FIRST_MATCH hint, as on /ronsql.
+  params.dynamic_first_match = globalConfigs.ronsql.dynamicFirstMatch;
 
   // Internal.MaxRespSize bounds the accumulated result here just like
   // on the /ronsql REST endpoint (see ronsql_ctrl.cpp): past the cap,

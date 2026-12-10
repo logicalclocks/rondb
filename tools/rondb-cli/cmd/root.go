@@ -257,7 +257,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&rdrsAPIKey, "rdrs-api-key", "", "API key for RDRS/REST API authentication")
 	rootCmd.PersistentFlags().IntVar(&verbose, "verbose", 0, "Verbose level (0=normal, 1=connection info, 2=debug)")
 	rootCmd.PersistentFlags().BoolVar(&noMySQL, "no-mysql", false, "Disable MySQL connection")
-	rootCmd.PersistentFlags().BoolVar(&noRDRS, "no-rdrs", false, "Disable RDRS/REST API connection")
+	rootCmd.PersistentFlags().BoolVar(&noRDRS, "no-rdrs", false, "Disable RDRS/REST API connection (.load_tpch then loads through MySQL)")
 	rootCmd.PersistentFlags().BoolVar(&noRondis, "no-rondis", false, "Disable Rondis connection")
 	rootCmd.Flags().StringVarP(&execCmd, "execute", "e", "", "Execute command and exit (non-interactive mode)")
 	rootCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress timing and info messages (for scripted usage)")

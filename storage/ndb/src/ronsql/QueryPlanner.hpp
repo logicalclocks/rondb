@@ -42,9 +42,11 @@ struct JoinOp
 {
   enum Type { TABLE_SCAN, INDEX_SCAN, PK_LOOKUP, UNIQUE_LOOKUP, CTE_LOOKUP,
               CTE_SCAN };
-  // T-20: no SEMI_JOIN, which nothing made: QueryPlanner::plan makes a child
-  // INNER or LEFT_OUTER, and promote_left_to_inner_for_where turns a
-  // LEFT_OUTER into INNER, or into ANTI_JOIN for LEFT JOIN ... WHERE IS NULL.
+  // QueryPlanner::plan makes a child INNER or LEFT_OUTER, ANTI_JOIN from
+  // JoinClause::ANTI_JOIN (NOT EXISTS), and promote_left_to_inner_for_where
+  // turns a LEFT_OUTER into INNER, or into ANTI_JOIN for LEFT JOIN ...
+  // WHERE IS NULL.  A semi-join (JoinClause::SEMI_JOIN, EXISTS) is INNER
+  // with first_match set.
   enum MatchType { INNER, LEFT_OUTER, ANTI_JOIN };
   Type type;
   MatchType match_type;
@@ -108,6 +110,11 @@ struct JoinOp
   // in the linked-attr buffer and the filter reads them by projection
   // index.  Set by classify_where_by_table.
   bool needs_parent_linked_attrs;
+  // The semi-join of an EXISTS (JoinClause::SEMI_JOIN,
+  // RonSQLPreparer::exists_as_join): an INNER index scan that ends each
+  // range at its first matching row (MatchFirst), pruned to one fragment
+  // per parent row, so each parent row with a match counts once.
+  bool first_match;
 };
 
 struct JoinPlan
@@ -162,10 +169,11 @@ public:
       const char *database = nullptr,
       const CteDefinition *cte_list = nullptr);
 
-  // star_schema_chain_plan.md Phase 1a: for an aggregating join, move the
-  // PK and unique-key lookups of a star into one chain in declaration
-  // order, so that the aggregation leaf (the last op) has them as tree
-  // ancestors.  Changes only tree_parent_op_idx; key sources stay.
+  // star_schema_chain_plan.md Phase 1a and 2(a): for an aggregating join,
+  // move the PK and unique-key lookups of a star, and an index scan written
+  // after them, into one chain in declaration order, so that the
+  // aggregation leaf (the last op) has them as tree ancestors.  Changes
+  // only tree_parent_op_idx; key sources stay.
   static void chainForAggregation(JoinPlan &plan);
 
   static const NdbDictionary::Index *

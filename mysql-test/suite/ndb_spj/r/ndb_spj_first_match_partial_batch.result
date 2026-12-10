@@ -1,0 +1,23 @@
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=NDB;
+CREATE TABLE o (cust INT NOT NULL, k INT NOT NULL, qty INT NOT NULL,
+PRIMARY KEY (cust, k)) ENGINE=NDB PARTITION BY KEY (cust);
+CREATE TABLE o2 (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL,
+k INT NOT NULL, qty INT NOT NULL, KEY ix_ck (cust, k)) ENGINE=NDB;
+INSERT INTO c
+WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000)
+SELECT n, n % 7 FROM s;
+INSERT INTO o SELECT id, 1, IF(id % 4 = 1, 19, 5) FROM c WHERE id % 4 <> 0;
+INSERT INTO o SELECT id, 2, 19 FROM c WHERE id % 4 = 2;
+INSERT INTO o2 SELECT cust * 10 + k, cust, k, qty FROM o;
+ANALYZE TABLE c, o, o2;
+# Without error insert
+# fm-1-not-exists-pruned: rows=1000 pushed=2 exec=1
+# fm-2-in-firstmatch-pruned: rows=1000 pushed=2 exec=1
+# fm-3-not-exists: rows=1000 pushed=2 exec=1
+# fm-4-in-firstmatch: rows=1000 pushed=2 exec=1
+# Error insert 5168: a partial batch at every rejected row
+# fm-5-not-exists-pruned: rows=1000 pushed=2 exec=1
+# fm-6-in-firstmatch-pruned: rows=1000 pushed=2 exec=1
+# fm-7-not-exists: rows=1000 pushed=2 exec=1
+# fm-8-in-firstmatch: rows=1000 pushed=2 exec=1
+DROP TABLE c, o, o2;

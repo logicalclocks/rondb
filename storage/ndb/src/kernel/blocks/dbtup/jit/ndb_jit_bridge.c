@@ -110,6 +110,7 @@
 #define BR_kOpLimit         33
 #define BR_kOpDropZeroCount 34
 #define BR_kOpGroupKeySubstr 35
+#define BR_kOpGroupKeyExtract 36
 
 /* From storage/ndb/include/ndb_constants.h. */
 #define BR_NDB_TYPE_TINYINT          1
@@ -326,6 +327,7 @@ const char *ndb_jit_bridge_agg_op_name(uint32_t op) {
     case BR_kOpLimit:          return "kOpLimit";
     case BR_kOpDropZeroCount:  return "kOpDropZeroCount";
     case BR_kOpGroupKeySubstr: return "kOpGroupKeySubstr";
+    case BR_kOpGroupKeyExtract: return "kOpGroupKeyExtract";
     default:                   return "kOp?";
   }
 }
@@ -4529,10 +4531,12 @@ JitBridgeReason ndb_jit_bridge_translate_ex(const uint32_t *ndb_prog,
         break;
 
       case BR_kOpGroupKeySubstr:
-        /* Declarative: the SUBSTRING a GROUP BY key is of its column.
-         * The interpreter applies it when it builds the group key of a
-         * row, before it runs the compiled program, so the word has no
-         * per-row work here either. */
+      case BR_kOpGroupKeyExtract:
+        /* Declarative: the SUBSTRING a GROUP BY key is of its column,
+         * or the part of the date in it (RONDB-1124).  The interpreter
+         * applies it when it builds the group key of a row, before it
+         * runs the compiled program, so the word has no per-row work
+         * here either. */
         pos += 1;
         break;
 

@@ -1,0 +1,248 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== csp-1: rows from a CTE, routing table with 2 fragments ===
+== Query ==
+WITH s AS (
+SELECT g AS k, COUNT(*) AS c, SUM(v) AS t
+FROM csp2 GROUP BY g)
+SELECT k, c, t
+FROM s;
+
+Number of output lines, including header: 301
+
+== Diff ==
+==========
+
+
+
+
+=== csp-2: aggregate over a CTE, routing table with 2 fragments ===
+== Query ==
+WITH s AS (
+SELECT g AS k, COUNT(*) AS c, SUM(v) AS t
+FROM csp2 GROUP BY g)
+SELECT COUNT(*), SUM(s.c), SUM(s.t), MAX(s.t)
+FROM s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-3: a CTE that reads a CTE, routing table with 2 fragments ===
+== Query ==
+WITH a AS (
+SELECT g AS k, COUNT(*) AS n
+FROM csp2 GROUP BY g),
+c AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k)
+SELECT COUNT(*) AS cnt, SUM(c.n2) AS sn
+FROM csp2 AS x
+JOIN c ON c.k = x.g;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-4: rows from a CTE, routing table with 1 fragment ===
+== Query ==
+WITH s AS (
+SELECT g AS k, COUNT(*) AS c, SUM(v) AS t
+FROM csp1 GROUP BY g)
+SELECT k, c, t
+FROM s;
+
+Number of output lines, including header: 301
+
+== Diff ==
+==========
+
+
+
+
+=== csp-5: aggregate over a CTE, routing table with 1 fragment ===
+== Query ==
+WITH s AS (
+SELECT g AS k, COUNT(*) AS c, SUM(v) AS t
+FROM csp1 GROUP BY g)
+SELECT COUNT(*), SUM(s.c), SUM(s.t), MAX(s.t)
+FROM s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-6: rows from a CTE, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH s AS (
+SELECT o_custkey AS k, COUNT(*) AS c, SUM(o_shippriority) AS t
+FROM orders GROUP BY o_custkey)
+SELECT k, c, t
+FROM s;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 301
+
+== Diff ==
+==========
+
+
+
+
+=== csp-7: rows from a CTE over several batches, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH s AS (
+SELECT o_orderkey AS k, COUNT(*) AS c, SUM(o_custkey) AS t
+FROM orders GROUP BY o_orderkey)
+SELECT k, c, t
+FROM s;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 1501
+
+== Diff ==
+==========
+
+
+
+
+=== csp-8: aggregate over a CTE, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH s AS (
+SELECT o_custkey AS k, COUNT(*) AS c, SUM(o_shippriority) AS t
+FROM orders GROUP BY o_custkey)
+SELECT COUNT(*), SUM(s.c), SUM(s.t), MAX(s.c)
+FROM s;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-9: a CTE that reads a CTE, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+c AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k)
+SELECT COUNT(*) AS cnt, SUM(c.n2) AS sn
+FROM customer AS cu
+JOIN c ON c.k = cu.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-10: two CTEs without a dependency, PARALLEL_SCANS = 1 ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, COUNT(*) AS n
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT o_custkey AS bk, SUM(o_shippriority) AS spr
+FROM orders GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM customer AS cu
+JOIN a ON a.k = cu.c_custkey
+JOIN b ON b.bk = cu.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-11: two CTEs with joined scans at the same time, PARALLEL_SCANS = 8 ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey),
+b AS (
+SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 8
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-12: two CTEs with joined scans at the same time, PARALLEL_SCANS = 2 ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey),
+b AS (
+SELECT c.c_nationkey AS bk, SUM(o.o_shippriority) AS spr
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(b.spr) AS sp
+FROM nation AS na
+JOIN a ON a.k = na.n_nationkey
+JOIN b ON b.bk = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 2
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== csp-13: one worker with PARALLEL_SCANS = 1, two with 2 ===
+SET @spj0 = (SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'));
+SELECT CAST((SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'))
+- @spj0 AS SIGNED) AS workers_of_a_cte_scan_with_parallel_scans_1;
+workers_of_a_cte_scan_with_parallel_scans_1
+1
+SET @spj0 = (SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'));
+SELECT CAST((SELECT SUM(val) FROM ndbinfo.counters
+WHERE block_name = 'DBSPJ' AND
+counter_name IN ('RANGE_SCANS_RECEIVED', 'TABLE_SCANS_RECEIVED'))
+- @spj0 AS SIGNED) AS workers_of_a_cte_scan_with_parallel_scans_2;
+workers_of_a_cte_scan_with_parallel_scans_2
+2

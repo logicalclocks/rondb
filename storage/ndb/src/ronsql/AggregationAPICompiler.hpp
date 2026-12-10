@@ -102,6 +102,14 @@ public:
     return op == ExprOp::Add || op == ExprOp::Minus || op == ExprOp::Mul ||
            op == ExprOp::Div || op == ExprOp::DivInt || op == ExprOp::Rem;
   }
+  // Which of them: the type of the result depends on it (RONDB-1124,
+  // RonSQLPreparer::resolve_expr_result_type).
+  bool isAdd() const { return op == ExprOp::Add; }
+  bool isMinus() const { return op == ExprOp::Minus; }
+  bool isMul() const { return op == ExprOp::Mul; }
+  bool isDiv() const { return op == ExprOp::Div; }        // a / b
+  bool isDivInt() const { return op == ExprOp::DivInt; }  // a DIV b
+  bool isRem() const { return op == ExprOp::Rem; }        // a % b
   Uint32 getLoadIdx() const { return idx; }
   Uint32 getConstantIdx() const { return idx; }
   AggregationAPICompiler_Expr* getLeft() const { return left; }

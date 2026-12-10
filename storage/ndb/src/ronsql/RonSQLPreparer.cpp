@@ -810,6 +810,7 @@ condition_children(Expression& ce)
     return {ce.corr_scalar.cmp_expr, ce.corr_scalar.key_expr};
   case T_EXISTS:
   case I_SUBQUERY:
+  case I_CTE_SCALAR:
   case T_IDENTIFIER:
   case T_INT:
   case T_FLOAT:
@@ -1196,6 +1197,12 @@ RonSQLPreparer::register_main_outputs()
       // Don't set has_aggregate_outputs (avoids m_main_scope.agg != NULL assert).
       has_subquery_agg_outputs = true;
       break;
+    case Outputs::Type::EXPRESSION:
+      // RONDB-1124: its aggregates were registered when they were parsed,
+      // as those of HAVING are (Context::expression_output() has checked
+      // that it has one).
+      has_aggregate_outputs = true;
+      break;
     default:
       ronsql_bug("A SELECT output has an unknown type.");
     }
@@ -1220,6 +1227,279 @@ RonSQLPreparer::register_main_outputs()
   }
   return has_aggregate_outputs || has_having_aggregates ||
          has_subquery_agg_outputs;
+}
+
+/*
+ * RONDB-1124: a scalar subquery that reads a CTE.
+ *
+ * A subquery of the WHERE runs before the statement, as a statement of
+ * its own without the WITH list, so one that reads a CTE was refused
+ * (reject_cte_references_in_subqueries()).  This makes it part of the
+ * statement instead:
+ *
+ *   WITH stock AS (...)
+ *   SELECT ... FROM stock
+ *   WHERE stock.v > (SELECT SUM(v) FROM stock) * 0.0001
+ *
+ * The subquery's statement becomes the body of a CTE at the end of the
+ * WITH list (is_scalar_subquery_cte), where it sees every CTE of the
+ * statement, and its node becomes an I_CTE_SCALAR that stands for that
+ * CTE's one result.  The CTE is emitted with CTE_EXPORT_SCALAR and the
+ * scan of the main query's first table with setCteScanLinkedCte(): the
+ * data nodes hand the result to the scan's filter as a linked column,
+ * and emit_cte_scalar_comparison() writes the comparison.  The subquery
+ * machinery (analyze_subqueries(), execute_subqueries()) never sees the
+ * node.
+ *
+ * Rewritten when, as written:
+ *  - the first table of the main FROM is a CTE (its scan gets the filter);
+ *  - the subquery is one side of a comparison that is a top-level AND
+ *    term of the main WHERE, alone or with a numeric constant by + - * /
+ *    (a division only as subquery / constant), and the other side is a
+ *    column;
+ *  - the subquery reads one CTE and nothing else, has one output, an
+ *    aggregate, and no GROUP BY, HAVING, ORDER BY, LIMIT or subquery;
+ *  - it is the only such subquery of the statement: a scan takes the
+ *    result of one CTE.
+ * Any other subquery that reads a CTE keeps the refusal.  What the
+ * rewrite cannot see here (the column must be an output of the scanned
+ * CTE, the root must be scanned, the types numeric) is checked where
+ * the plan is known, and refused there.
+ */
+static bool
+is_numeric_constant_ce(const ConditionalExpression* ce)
+{
+  return ce != NULL && (ce->op == T_INT || ce->op == T_FLOAT);
+}
+
+/* The I_SUBQUERY of a comparison operand that is a scalar subquery alone
+ * or with a numeric constant by + - * /; NULL for any other operand. */
+static ConditionalExpression*
+scalar_subquery_operand(ConditionalExpression* ce)
+{
+  if (ce == NULL) return NULL;
+  if (ce->op == I_SUBQUERY) return ce;
+  if (ce->op != T_PLUS && ce->op != T_MINUS && ce->op != T_MULTIPLY &&
+      ce->op != T_SLASH)
+    return NULL;
+  ConditionalExpression* l = ce->args.left;
+  ConditionalExpression* r = ce->args.right;
+  if (l == NULL || r == NULL) return NULL;  // unary minus
+  if (l->op == I_SUBQUERY && is_numeric_constant_ce(r)) return l;
+  if (r->op == I_SUBQUERY && is_numeric_constant_ce(l) && ce->op != T_SLASH)
+    return r;
+  return NULL;
+}
+
+void
+RonSQLPreparer::rewrite_cte_scalar_subqueries()
+{
+  SelectStatement& root = m_context.ast_root;
+  if (root.cte_list == NULL || root.derived_table != NULL ||
+      root.root_table == NULL || root.where_expression == NULL)
+    return;
+  if (root.root_table->database.str != NULL ||
+      find_cte_definition(root.root_table->name) == NULL)
+    return;
+
+  ConditionalExpression* conjuncts[MAX_WHERE_CONJUNCTS];
+  Uint32 num_conjuncts = 0;
+  flatten_and_conjuncts(root.where_expression, conjuncts, &num_conjuncts);
+
+  ConditionalExpression* found = NULL;
+  for (Uint32 i = 0; i < num_conjuncts; i++)
+  {
+    ConditionalExpression* cmp = conjuncts[i];
+    if (cmp->op != T_EQUALS && cmp->op != T_NOT_EQUALS &&
+        cmp->op != T_LT && cmp->op != T_LE &&
+        cmp->op != T_GT && cmp->op != T_GE)
+      continue;
+    ConditionalExpression* left = cmp->args.left;
+    ConditionalExpression* right = cmp->args.right;
+    if (left == NULL || right == NULL) continue;
+    ConditionalExpression* node = NULL;
+    if (left->op == T_IDENTIFIER)
+      node = scalar_subquery_operand(right);
+    else if (right->op == T_IDENTIFIER)
+      node = scalar_subquery_operand(left);
+    if (node == NULL) continue;
+
+    const SelectStatement* s = node->subquery.stmt;
+    if (s == NULL || s->access_scope == 0 ||
+        s->access_scope >= m_access_scopes.size())
+      continue;
+    if (s->root_table == NULL || s->root_table->database.str != NULL ||
+        find_cte_definition(s->root_table->name) == NULL)
+      continue;  // reads a stored table: an ordinary subquery
+    if (s->joins != NULL || s->groupby_columns != NULL ||
+        s->having_expression != NULL || s->orderby_columns != NULL ||
+        s->limit >= 0)
+      continue;
+    if (s->outputs == NULL || s->outputs->next != NULL ||
+        (s->outputs->type != Outputs::Type::AGGREGATE &&
+         s->outputs->type != Outputs::Type::AVG))
+      continue;
+    if (ce_has_subquery(s->where_expression)) continue;
+    if (found != NULL) return;  // two of them: neither is rewritten
+    found = node;
+  }
+  if (found == NULL) return;
+
+  SelectStatement* body = found->subquery.stmt;
+
+  // A name no CTE of the statement has.  It is shown by EXPLAIN and in
+  // the messages about the body.
+  char* name = m_amalloc->alloc_exc<char>(32);
+  Uint32 n = 1;
+  do
+  {
+    snprintf(name, 32, "ronsql_subquery_%u", n++);
+  } while (find_cte_definition(LexCString{name, strlen(name)}) != NULL);
+
+  CteDefinition* def =
+      new (m_amalloc->alloc_exc<CteDefinition>(1)) CteDefinition();
+  def->name = LexCString{name, strlen(name)};
+  def->stmt = body;
+  def->next = NULL;
+  CteDefinition* last = root.cte_list;
+  while (last->next != NULL) last = last->next;
+  last->next = def;
+  body->is_scalar_subquery_cte = true;
+
+  // In the authorization inventory the body is a CTE body now: it reads
+  // CTEs, and it sees all of the WITH list as written (the names were
+  // entered before this ran; a statement with a derived table is not
+  // rewritten, so they are the WITH list alone).
+  AccessScope& scope = m_access_scopes[body->access_scope];
+  scope.is_cte_body = true;
+  scope.visible_ctes = m_access_cte_names.size();
+
+  found->op = I_CTE_SCALAR;
+}
+
+/* Whether the expression has an I_CTE_SCALAR (in the same SELECT scope). */
+bool
+RonSQLPreparer::ce_has_cte_scalar(const ConditionalExpression* ce)
+{
+  return find_cte_scalar(ce) != NULL;
+}
+
+const ConditionalExpression*
+RonSQLPreparer::find_cte_scalar(const ConditionalExpression* ce)
+{
+  if (ce == NULL) return NULL;
+  if (ce->op == I_CTE_SCALAR) return ce;
+  const ConditionChildren children = condition_children(*ce);
+  const ConditionalExpression* found = find_cte_scalar(children.first);
+  if (found != NULL) return found;
+  return find_cte_scalar(children.second);
+}
+
+/* RONDB-1124: whether the expression names a result column of the CTE
+ * that is operation op_idx of the scope's join plan. */
+bool
+RonSQLPreparer::ce_reads_cte_column_of_op(const QueryScope& scope,
+                                          const ConditionalExpression* ce,
+                                          Uint32 op_idx) const
+{
+  if (ce == NULL || scope.resolved_columns == NULL) return false;
+  if (ce->op == T_IDENTIFIER)
+  {
+    const QueryScope::ResolvedColumnRef& ref =
+        scope.resolved_columns[ce->col_idx];
+    return ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+           ref.join_op_idx == op_idx;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  return ce_reads_cte_column_of_op(scope, children.first, op_idx) ||
+         ce_reads_cte_column_of_op(scope, children.second, op_idx);
+}
+
+/*
+ * RONDB-1124: a comparison between the outputs of two CTEs.
+ *
+ *   FROM li JOIN part_avg ON part_avg.pk = li.pk
+ *   WHERE li.q5 < part_avg.aq
+ *
+ * The comparison is written into the filter of the CTE that is looked
+ * up (classify_where_by_table sends it there, as it sends a comparison
+ * with a stored column of a table above the lookup).  The column of the
+ * first table's CTE travels as a linked projection of the lookup
+ * (register_cte_filter_linked_projs): DBSPJ expands it from the row of
+ * the scan, and DBLQH puts the projections in front of the looked-up
+ * CTE's own columns in the filter's buffer.  So the column's position is
+ * its projection index, and its type is that of the first CTE's virtual
+ * column.  The data nodes and the NDB API needed no change
+ * (testCteNdbApiFilter Test 41).
+ *
+ * This returns the virtual column of a column of the first table's CTE
+ * that the filter of operation op_idx names, and its position.  It
+ * refuses every other shape: the block test covers a scanned CTE as the
+ * parent only, so a first CTE that is looked up by its GROUP BY columns
+ * or has no GROUP BY, a CTE that is itself joined below another table,
+ * and a CTE body are not accepted.
+ */
+const NdbDictionary::Column*
+RonSQLPreparer::upper_cte_filter_column(QueryScope& scope, Uint32 op_idx,
+                                        Uint32 col_idx,
+                                        NdbDictionary::Table** all_virt_tabs,
+                                        Uint32& position)
+{
+  const JoinPlan& jplan = scope.join_plan;
+  const QueryScope::ResolvedColumnRef& ref = scope.resolved_columns[col_idx];
+  require_unsupported(
+      &scope == &m_main_scope && op_idx != 0 && ref.join_op_idx == 0 &&
+          jplan.ops[0].type == JoinOp::CTE_SCAN &&
+          jplan.ops[0].cte_def != NULL &&
+          jplan.ops[0].cte_def->stmt->groupby_columns != NULL &&
+          scope.root_is_scanned_cte &&
+          linked_source_is_leaf_ancestor(jplan, op_idx, 0),
+      "A comparison between the outputs of two CTEs is supported only in "
+      "the WHERE of the main query, between an output of the CTE that is "
+      "first in FROM and an output of a CTE joined below it. The first "
+      "CTE must be scanned: it must have a GROUP BY, and the WHERE must "
+      "not select its groups by its GROUP BY columns with equalities.");
+  require_prm(all_virt_tabs != NULL && all_virt_tabs[0] != NULL,
+              "CTE_LOOKUP filter: the first table's CTE has no virtual "
+              "table.");
+  const NdbDictionary::Column* vc =
+      all_virt_tabs[0]->getColumn((int)ref.cte_result_idx);
+  require_prm(vc != NULL,
+              "CTE_LOOKUP filter: the first table's CTE has no column "
+              "descriptor for a compared column.");
+  const char* name = m_columns[col_idx].c_str();
+  for (Uint32 j = 0; j < jplan.num_linked_projs; j++)
+  {
+    if (jplan.linked_projs[j].source_op_idx == 0 &&
+        strcmp(jplan.linked_projs[j].column_name, name) == 0)
+    {
+      position = j;
+      return vc;
+    }
+  }
+  ronsql_bug("A column of the first table's CTE in the filter of a CTE "
+             "lookup has no linked projection.");
+  return NULL;  // unreachable
+}
+
+/* The index in the WITH list of the CTE an I_CTE_SCALAR node stands for:
+ * the one whose body is the node's statement. */
+Uint32
+RonSQLPreparer::cte_scalar_def_idx(const ConditionalExpression* node) const
+{
+  ronsql_require_bug(node != NULL && node->op == I_CTE_SCALAR,
+                     "A CTE index was asked for a node that is no "
+                     "I_CTE_SCALAR.");
+  Uint32 idx = 0;
+  for (const CteDefinition* cte = m_context.ast_root.cte_list;
+       cte != NULL; cte = cte->next, idx++)
+  {
+    if (cte->stmt == node->subquery.stmt) return idx;
+  }
+  ronsql_require_bug(false,
+                     "The CTE of a subquery that reads a CTE is not in the "
+                     "WITH list.");
+  return 0;  // unreachable
 }
 
 void
@@ -1553,6 +1833,24 @@ has_substring_key(const SelectStatement& stmt)
   return false;
 }
 
+// True if a SELECT output or a GROUP BY key of the statement is an
+// EXTRACT of a column (RONDB-1124).
+static bool
+has_extract_key(const SelectStatement& stmt)
+{
+  for (const Outputs* o = stmt.outputs; o != NULL; o = o->next)
+  {
+    if (o->type == Outputs::Type::COLUMN && o->column.extract_unit != 0)
+      return true;
+  }
+  for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
+       gb = gb->next)
+  {
+    if (gb->extract_unit != 0) return true;
+  }
+  return false;
+}
+
 /*
  * RONDB-1167: a SUBSTRING output or GROUP BY key is the GROUP BY key of a
  * pushed aggregation, of one table or of a join
@@ -1565,11 +1863,35 @@ has_substring_key(const SelectStatement& stmt)
  * is refused when it is parsed (Context::substring_key), and a statement
  * without an aggregate function after its outputs are registered
  * (parse()).
+ *
+ * RONDB-1124: the same holds for an EXTRACT(YEAR FROM column) output or
+ * GROUP BY key (NdbAggregator::GroupByExtract, GroupByLinkedExtract).
+ * A derived table that is merged into the statement takes it, in its own
+ * SELECT list and in the query on it (merge_derived_table()).
  */
 void
 RonSQLPreparer::check_substring_keys()
 {
   const SelectStatement& ast = m_context.ast_root;
+  if (has_extract_key(ast))
+  {
+    require_unsupported(
+        m_derived_table_cte.c_str() == NULL,
+        "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
+        "query on a derived table that has aggregate functions, GROUP BY, "
+        "ORDER BY or LIMIT.");
+    require_unsupported(
+        ast.cte_list == NULL,
+        "EXTRACT in the SELECT list or in GROUP BY is not supported in a "
+        "statement with a WITH clause.");
+    for (const Outputs* o = ast.outputs; o != NULL; o = o->next)
+    {
+      require_unsupported(
+          o->type != Outputs::Type::SUBQUERY_AGG,
+          "EXTRACT in the SELECT list or in GROUP BY is not supported "
+          "together with a subquery in the SELECT list.");
+    }
+  }
   if (!has_substring_key(ast)) return;
   // The statement has a WITH clause too when its derived table became a
   // CTE (derived_table_to_cte()).
@@ -1603,6 +1925,7 @@ void
 RonSQLPreparer::check_substring_key_columns()
 {
   const SelectStatement& ast = m_context.ast_root;
+  check_extract_key_columns();
   if (!has_substring_key(ast)) return;
   const QueryScope::ResolvedColumnRef* resolved =
       m_main_scope.resolved_columns;
@@ -1650,6 +1973,59 @@ RonSQLPreparer::check_substring_key_columns()
       "26.10.1 or later.");
 }
 
+/*
+ * RONDB-1124: the columns of the EXTRACT outputs and GROUP BY keys, as
+ * check_substring_key_columns() checks those of the SUBSTRINGs: the year
+ * is taken of a DATE column of a table, by data nodes that group by it.
+ */
+void
+RonSQLPreparer::check_extract_key_columns()
+{
+  const SelectStatement& ast = m_context.ast_root;
+  if (!has_extract_key(ast)) return;
+  const QueryScope::ResolvedColumnRef* resolved =
+      m_main_scope.resolved_columns;
+  ronsql_require_bug(resolved != NULL,
+                     "EXTRACT keys are checked before the columns are "
+                     "resolved.");
+  const Outputs* o = ast.outputs;
+  const GroupbyColumns* gb = ast.groupby_columns;
+  while (o != NULL || gb != NULL)
+  {
+    // The outputs first, then the GROUP BY keys
+    Uint32 col_idx = 0;
+    bool is_extract = false;
+    if (o != NULL)
+    {
+      is_extract = o->type == Outputs::Type::COLUMN &&
+                   o->column.extract_unit != 0;
+      if (is_extract) col_idx = o->column.col_idx;
+      o = o->next;
+    }
+    else
+    {
+      is_extract = gb->extract_unit != 0;
+      col_idx = gb->col_idx;
+      gb = gb->next;
+    }
+    if (!is_extract) continue;
+    ronsql_require_bug(col_idx < m_columns.size(),
+                       "An EXTRACT key has a column index out of range.");
+    const QueryScope::ResolvedColumnRef& ref = resolved[col_idx];
+    const NdbDictionary::Column* col =
+        ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn
+            ? ref.dict_column : NULL;
+    require_unsupported(
+        col != NULL && col->getType() == NdbDictionary::Column::Date,
+        "EXTRACT in the SELECT list or in GROUP BY is supported on DATE "
+        "columns only.");
+  }
+  require_unsupported(
+      ndbd_support_group_key_extract(m_conf.ndb->getMinDbNodeVersion()),
+      "EXTRACT in the SELECT list or in GROUP BY is not supported until "
+      "every data node runs RonDB 26.10.1 or later.");
+}
+
 void
 RonSQLPreparer::parse()
 {
@@ -1690,6 +2066,9 @@ RonSQLPreparer::parse()
     }
     // Before the rewrites below resolve CTE names without the qualifier.
     reject_qualified_cte_references();
+    // RONDB-1124: before the refusal below, which the subquery it makes
+    // a CTE then passes.
+    rewrite_cte_scalar_subqueries();
     reject_cte_references_in_subqueries();
     // RONDB-1167: FROM (SELECT ...) alias becomes the statement over the
     // tables of the derived table, or a statement over a CTE.  First, so
@@ -1712,6 +2091,10 @@ RonSQLPreparer::parse()
     require_unsupported(
         uses_aggregate_execution || !has_substring_key(m_context.ast_root),
         "SUBSTRING in the SELECT list is supported only as a GROUP BY key of "
+        "a query with an aggregate function, such as COUNT(*).");
+    require_unsupported(
+        uses_aggregate_execution || !has_extract_key(m_context.ast_root),
+        "EXTRACT in the SELECT list is supported only as a GROUP BY key of "
         "a query with an aggregate function, such as COUNT(*).");
     // Part B (join_nest_semantics_plan.md): LEFT->INNER promotion must
     // run before the non-aggregate gate (whose INNER-below-LEFT check
@@ -1851,6 +2234,12 @@ RonSQLPreparer::throw_parse_error(int parse_result)
     break;
   case ErrState::INVALID_FRAGS_PER_WORKER:
     msg = "FRAGS_PER_WORKER must be a positive integer.";
+    break;
+  case ErrState::INVALID_PARALLEL_SCANS:
+    msg = "PARALLEL_SCANS must be an integer from 1 to 65535.";
+    break;
+  case ErrState::INVALID_DYN_FIRST_MATCH:
+    msg = "DYN_FIRST_MATCH must be 0 or 1.";
     break;
   case ErrState::UNKNOWN_FUNCTION:
     msg = "Unknown function. The only non-aggregate function RonSQL supports in the SELECT list is AVRO(column).";
@@ -2059,7 +2448,7 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
   for (GroupbyColumns* gb = m_context.ast_root.groupby_columns; gb != NULL;
        gb = gb->next)
   {
-    if (gb->substr_pos != 0) continue;
+    if (gb->substr_pos != 0 || gb->extract_unit != 0) continue;
     const Uint32 col_idx = gb->col_idx;
     // Only unqualified names can be aliases
     if (m_column_qualifiers.size() > col_idx &&
@@ -2073,7 +2462,8 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
     if (out == NULL || out->type != Outputs::Type::COLUMN) continue;
     // An output without an alias has the name of its column, which is
     // the registry entry of this GROUP BY name: nothing to resolve.
-    if (out->column.substr_pos == 0 && out->column.col_idx == col_idx)
+    if (out->column.substr_pos == 0 && out->column.extract_unit == 0 &&
+        out->column.col_idx == col_idx)
       continue;
     // The entry of the name stays a column when it is also the column of
     // the output (SUBSTRING(c ...) AS c, without a dictionary).
@@ -2081,6 +2471,7 @@ RonSQLPreparer::resolve_groupby_aliases(bool have_tables)
     gb->col_idx = out->column.col_idx;
     gb->substr_pos = out->column.substr_pos;
     gb->substr_len = out->column.substr_len;
+    gb->extract_unit = out->column.extract_unit;
     if (!shares_entry_with_column)
     {
       while (m_col_is_alias.size() <= col_idx)
@@ -2142,12 +2533,13 @@ RonSQLPreparer::canonicalize_orderby_columns()
     Uint32 ob_idx = ob->col_idx;
     if (ob_idx >= num_cols)
       continue;
-    // A GROUP BY SUBSTRING(col ...) is not a GROUP BY col: ORDER BY col
-    // does not name it, under any spelling.
+    // A GROUP BY SUBSTRING(col ...) or EXTRACT(... FROM col) is not a
+    // GROUP BY col: ORDER BY col does not name it, under any spelling.
     bool literal_match = false;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->substr_pos == 0 && gb->col_idx == ob_idx)
+      if (gb->substr_pos == 0 && gb->extract_unit == 0 &&
+          gb->col_idx == ob_idx)
       {
         literal_match = true;
         break;
@@ -2161,7 +2553,8 @@ RonSQLPreparer::canonicalize_orderby_columns()
       continue;
     for (GroupbyColumns* gb = gb_head; gb != NULL; gb = gb->next)
     {
-      if (gb->substr_pos != 0 || gb->col_idx >= num_cols)
+      if (gb->substr_pos != 0 || gb->extract_unit != 0 ||
+          gb->col_idx >= num_cols)
         continue;
       if (same_resolved_column(obr, resolved[gb->col_idx]))
       {
@@ -3382,6 +3775,7 @@ RonSQLPreparer::rewrite_lastn_cte_bodies()
       gb->col_idx = o->column.col_idx;
       gb->substr_pos = 0;
       gb->substr_len = 0;
+      gb->extract_unit = 0;
       gb->next = NULL;
       if (gb_tail == NULL) gb_head = gb;
       else gb_tail->next = gb;
@@ -3982,16 +4376,35 @@ RonSQLPreparer::derived_table_output(const SelectStatement& body,
 void
 RonSQLPreparer::take_derived_table_output(const Outputs* out, Uint32& col_idx,
                                           Uint32& substr_pos,
-                                          Uint32& substr_len)
+                                          Uint32& substr_len,
+                                          Uint32& extract_unit)
 {
+  require_unsupported(
+      out->type == Outputs::Type::COLUMN,
+      "An output of a derived table that is an arithmetic expression is "
+      "supported in the argument of an aggregate function of the query on "
+      "the derived table, as in SUM(s.x), and nowhere else.");
   if (out->column.substr_pos != 0)
   {
     require_unsupported(
         substr_pos == 0,
         "SUBSTRING of an output of a derived table that is a SUBSTRING is "
         "not supported.");
+    require_unsupported(
+        extract_unit == 0,
+        "EXTRACT of an output of a derived table that is a SUBSTRING is not "
+        "supported.");
     substr_pos = out->column.substr_pos;
     substr_len = out->column.substr_len;
+  }
+  if (out->column.extract_unit != 0)
+  {
+    // RONDB-1124: the output is the year of a date already.
+    require_unsupported(
+        substr_pos == 0 && extract_unit == 0,
+        "SUBSTRING or EXTRACT of an output of a derived table that is an "
+        "EXTRACT is not supported.");
+    extract_unit = out->column.extract_unit;
   }
   col_idx = out->column.col_idx;
 }
@@ -4020,7 +4433,9 @@ RonSQLPreparer::merge_derived_table_condition(
         derived_table_output(body, alias, arg->col_idx, /*required=*/true);
     Uint32 substr_pos = ce->substring.pos;
     Uint32 substr_len = ce->substring.len;
-    take_derived_table_output(out, arg->col_idx, substr_pos, substr_len);
+    Uint32 extract_unit = 0;  // stays 0: a SUBSTRING of an EXTRACT throws
+    take_derived_table_output(out, arg->col_idx, substr_pos, substr_len,
+                              extract_unit);
     return;
   }
   if (ce->op == T_IDENTIFIER)
@@ -4028,6 +4443,17 @@ RonSQLPreparer::merge_derived_table_condition(
     outer[ce->col_idx] = true;
     const Outputs* out =
         derived_table_output(body, alias, ce->col_idx, /*required=*/true);
+    require_unsupported(
+        out->type == Outputs::Type::COLUMN,
+        "An output of a derived table that is an arithmetic expression is "
+        "supported in the argument of an aggregate function of the query on "
+        "the derived table, as in SUM(s.x), and nowhere else.");
+    // RONDB-1124: a condition does not evaluate EXTRACT.
+    require_unsupported(
+        out->column.extract_unit == 0,
+        "An output of a derived table that is an EXTRACT is supported in "
+        "the SELECT list, GROUP BY and ORDER BY of the query on the derived "
+        "table, not in WHERE.");
     if (out->column.substr_pos == 0)
     {
       ce->col_idx = out->column.col_idx;
@@ -4121,6 +4547,12 @@ RonSQLPreparer::mark_statement_column_refs(bool* refs,
       if (o->subquery_agg.stmt != NULL)
         mark_statement_column_refs(refs, *o->subquery_agg.stmt);
       break;
+    case Outputs::Type::EXPRESSION:
+      mark_having_aggregate_refs(refs, o->expression.expr);
+      break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      mark_scope_column_refs_expr(refs, o->column_expression.arg);
+      break;
     }
   }
   for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
@@ -4175,15 +4607,23 @@ RonSQLPreparer::rewrite_derived_table()
     }
   }
 
+  // RONDB-1124: an output of the body can also be arithmetic over columns
+  // (COLUMN_EXPRESSION).  Such expressions are all that the aggregate
+  // compiler of a body without aggregate functions holds.
   bool selects_and_filters =
       body->outputs != NULL && body->groupby_columns == NULL &&
       body->having_expression == NULL && body->orderby_columns == NULL &&
-      body->limit < 0 && body->agg == NULL;
+      body->limit < 0;
+  bool has_column_expression = false;
   for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
   {
-    if (bo->type != Outputs::Type::COLUMN)
+    if (bo->type == Outputs::Type::COLUMN_EXPRESSION)
+      has_column_expression = true;
+    else if (bo->type != Outputs::Type::COLUMN)
       selects_and_filters = false;
   }
+  if (body->agg != NULL && !has_column_expression)
+    selects_and_filters = false;
   if (selects_and_filters)
     merge_derived_table();
   else
@@ -4313,6 +4753,23 @@ RonSQLPreparer::derived_table_to_cte()
       "supported only when the derived table selects columns and filters "
       "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
       "LIMIT.");
+  // RONDB-1124: the columns of a CTE are typed from the columns its body
+  // selects and groups by.
+  require_unsupported(
+      !has_extract_key(*body),
+      "EXTRACT in the SELECT list or in GROUP BY of a derived table is "
+      "supported only when the derived table selects columns and filters "
+      "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
+      "LIMIT.");
+  for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
+  {
+    require_unsupported(
+        bo->type != Outputs::Type::COLUMN_EXPRESSION,
+        "Arithmetic over columns in the SELECT list of a derived table is "
+        "supported only when the derived table selects columns and filters "
+        "rows: without aggregate functions, GROUP BY, HAVING, ORDER BY and "
+        "LIMIT.");
+  }
 
   CteDefinition* last = NULL;
   for (CteDefinition* cte = root.cte_list; cte != NULL; cte = cte->next)
@@ -4365,6 +4822,211 @@ RonSQLPreparer::derived_table_to_cte()
 }
 
 void
+RonSQLPreparer::mark_case_condition_refs_expr(
+    bool* refs, const AggregationAPICompiler::Expr* e) const
+{
+  if (e == NULL)
+    return;
+  if (e->isCase())
+    mark_scope_column_refs_ce(refs, e->getCaseCondition());
+  mark_case_condition_refs_expr(refs, e->getLeft());
+  mark_case_condition_refs_expr(refs, e->getRight());
+}
+
+void
+RonSQLPreparer::mark_case_condition_refs_ce(
+    bool* refs, const ConditionalExpression* ce) const
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    mark_case_condition_refs_expr(refs, ce->having_agg.arg);
+    return;
+  default:
+    break;
+  }
+  const ConditionChildren children = condition_children(*ce);
+  mark_case_condition_refs_ce(refs, children.first);
+  mark_case_condition_refs_ce(refs, children.second);
+}
+
+/*
+ * RONDB-1124: a derived table with outputs that are arithmetic over
+ * columns, as the derived tables of TPC-H Q7, Q8 and Q9 have:
+ *
+ *   SELECT s.y, SUM(s.x) FROM (SELECT a * (1 - b) AS x, ... FROM t) AS s
+ *
+ * The aggregate functions of the query load the output, here as the
+ * column reference s.x.  For an output that is a column the merge renames
+ * that reference to the column.  For an expression there is no column to
+ * name, so every aggregate argument of the query is built again, with the
+ * expression of the output where it loads the output.
+ *
+ * They are built in a new aggregate compiler, which becomes the compiler
+ * of the main query: an expression belongs to the compiler it was built
+ * in, the body's expressions are in the body's compiler, and the
+ * expressions that the old compiler would keep without an aggregate over
+ * them would fail its compile() (every expression must be used).  The
+ * aggregates that were registered when they were parsed, those of HAVING
+ * and of arithmetic over aggregates in the SELECT list, are registered
+ * again and take their new numbers.
+ */
+AggregationAPICompiler::Expr*
+RonSQLPreparer::copy_merged_expr(AggregationAPICompiler* to,
+                                 AggregationAPICompiler* from,
+                                 const AggregationAPICompiler::Expr* e,
+                                 const Outputs* const* expr_output)
+{
+  ronsql_require_bug(to != NULL && from != NULL && e != NULL,
+                     "An aggregate argument of a query on a derived table "
+                     "has no expression or no compiler.");
+  if (e->isLoad())
+  {
+    const Uint32 col_idx = e->getLoadIdx();
+    if (expr_output != NULL && expr_output[col_idx] != NULL)
+    {
+      const Outputs* out = expr_output[col_idx];
+      // The columns of the body's expression are columns of its tables.
+      return copy_merged_expr(to, out->column_expression.agg,
+                              out->column_expression.arg, NULL);
+    }
+    return to->Load(col_idx);
+  }
+  if (e->isLoadConstantInt())
+    return to->ConstantInteger(
+        from->m_constants[e->getConstantIdx()].int_64);
+  // The preparer keeps the loads under GREATEST and LEAST by pointer
+  // (m_greatest_least_pair_loads), which a new compiler would not own.
+  require_unsupported(
+      !e->isGreatest2() && !e->isLeast2(),
+      "GREATEST and LEAST are not supported in a query on a derived table "
+      "that selects an arithmetic expression, nor in that expression.");
+  AggregationAPICompiler::Expr* left =
+      copy_merged_expr(to, from, e->getLeft(), expr_output);
+  AggregationAPICompiler::Expr* right =
+      copy_merged_expr(to, from, e->getRight(), expr_output);
+  if (e->isCase())
+    return to->CaseExpr(e->getCaseCondition(), left, right);
+  if (e->isAdd()) return to->Add(left, right);
+  if (e->isMinus()) return to->Minus(left, right);
+  if (e->isMul()) return to->Mul(left, right);
+  if (e->isDiv()) return to->Div(left, right);
+  if (e->isDivInt()) return to->DivInt(left, right);
+  if (e->isRem()) return to->Rem(left, right);
+  ronsql_bug("An aggregate argument of a query on a derived table has an "
+             "expression of an unknown kind.");
+}
+
+void
+RonSQLPreparer::reregister_merged_aggregates(
+    AggregationAPICompiler* to, AggregationAPICompiler* from,
+    ConditionalExpression* ce, const Outputs* const* expr_output)
+{
+  if (ce == NULL)
+    return;
+  switch (ce->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+  {
+    // COUNT(*) has no argument and counts the constant 1, as the grammar
+    // registers it.  A node can be under two parents (the value of a
+    // BETWEEN is one node under both of its comparisons): its argument is
+    // built once, and registering it again gives the same number.
+    AggregationAPICompiler::Expr* arg = NULL;
+    if (ce->having_agg.arg == NULL)
+    {
+      arg = to->ConstantInteger(1);
+    }
+    else if (to->owns_expr(ce->having_agg.arg))
+    {
+      arg = ce->having_agg.arg;
+    }
+    else
+    {
+      arg = copy_merged_expr(to, from, ce->having_agg.arg, expr_output);
+      ce->having_agg.arg = arg;
+    }
+    switch (ce->op)
+    {
+    case T_SUM:
+      ce->having_agg.agg_index = to->Sum(arg);
+      break;
+    case T_MIN:
+      ce->having_agg.agg_index = to->Min(arg);
+      break;
+    case T_MAX:
+      ce->having_agg.agg_index = to->Max(arg);
+      break;
+    case T_COUNT:
+      ce->having_agg.agg_index = to->Count(arg);
+      break;
+    default:
+      // AVG: the sum and the count
+      ce->having_agg.agg_index = to->Sum(arg);
+      ce->having_agg.agg_index2 = to->Count(arg);
+      break;
+    }
+    return;
+  }
+  default:
+    break;
+  }
+  const MutableConditionChildren children = condition_children(*ce);
+  reregister_merged_aggregates(to, from, children.first, expr_output);
+  reregister_merged_aggregates(to, from, children.second, expr_output);
+}
+
+void
+RonSQLPreparer::rebuild_main_aggregates_for_merge(
+    const Outputs* const* expr_output)
+{
+  SelectStatement& root = m_context.ast_root;
+  AggregationAPICompiler* from = m_main_scope.agg;
+  ronsql_require_bug(from != NULL,
+                     "A query that loads an output of a derived table in an "
+                     "aggregate function has no aggregate compiler.");
+  require_unsupported(
+      m_greatest_least_pair_loads.size() == 0,
+      "GREATEST and LEAST are not supported in a query on a derived table "
+      "that selects an arithmetic expression, nor in that expression.");
+  AggregationAPICompiler* to = make_aggregation_compiler();
+  for (Outputs* o = root.outputs; o != NULL; o = o->next)
+  {
+    switch (o->type)
+    {
+    case Outputs::Type::AGGREGATE:
+      o->aggregate.arg =
+          copy_merged_expr(to, from, o->aggregate.arg, expr_output);
+      break;
+    case Outputs::Type::AVG:
+      o->avg.arg = copy_merged_expr(to, from, o->avg.arg, expr_output);
+      break;
+    case Outputs::Type::EXPRESSION:
+      reregister_merged_aggregates(to, from, o->expression.expr,
+                                   expr_output);
+      break;
+    case Outputs::Type::COLUMN:
+    case Outputs::Type::SUBQUERY_AGG:
+    case Outputs::Type::COLUMN_EXPRESSION:
+      break;
+    }
+  }
+  reregister_merged_aggregates(to, from, root.having_expression,
+                               expr_output);
+  m_main_scope.agg = to;
+}
+
+void
 RonSQLPreparer::merge_derived_table()
 {
   SelectStatement& root = m_context.ast_root;
@@ -4397,7 +5059,12 @@ RonSQLPreparer::merge_derived_table()
   bool* body_refs = new_column_flags(m_amalloc, num_cols);
   bool* subquery_refs = new_column_flags(m_amalloc, num_cols);
   for (const Outputs* bo = body->outputs; bo != NULL; bo = bo->next)
-    mark_scope_column_ref(body_refs, bo->column.col_idx);
+  {
+    if (bo->type == Outputs::Type::COLUMN_EXPRESSION)
+      mark_scope_column_refs_expr(body_refs, bo->column_expression.arg);
+    else
+      mark_scope_column_ref(body_refs, bo->column.col_idx);
+  }
   mark_scope_column_refs_ce(body_refs, body->where_expression);
   for (const JoinClause* jc = body->joins; jc != NULL; jc = jc->next)
     mark_scope_column_refs_ce(body_refs, jc->on_expression);
@@ -4405,8 +5072,11 @@ RonSQLPreparer::merge_derived_table()
 
   // ---- SELECT list.  `outer` gets the columns the query names outside
   // aggregate functions, `load_refs` those its aggregate functions load.
+  // `case_refs` gets the columns that the CASE conditions inside the
+  // aggregate functions name (they are in `load_refs` too).
   bool* outer = new_column_flags(m_amalloc, num_cols);
   bool* load_refs = new_column_flags(m_amalloc, num_cols);
+  bool* case_refs = new_column_flags(m_amalloc, num_cols);
   for (Outputs* o = root.outputs; o != NULL; o = o->next)
   {
     switch (o->type)
@@ -4418,20 +5088,34 @@ RonSQLPreparer::merge_derived_table()
                                                 o->column.col_idx,
                                                 /*required=*/true);
       take_derived_table_output(out, o->column.col_idx, o->column.substr_pos,
-                                o->column.substr_len);
+                                o->column.substr_len,
+                                o->column.extract_unit);
       break;
     }
     case Outputs::Type::AGGREGATE:
       mark_scope_column_refs_expr(load_refs, o->aggregate.arg);
+      mark_case_condition_refs_expr(case_refs, o->aggregate.arg);
       break;
     case Outputs::Type::AVG:
       mark_scope_column_refs_expr(load_refs, o->avg.arg);
+      mark_case_condition_refs_expr(case_refs, o->avg.arg);
       break;
     case Outputs::Type::SUBQUERY_AGG:
       break;  // Refused above
+    case Outputs::Type::EXPRESSION:
+      // RONDB-1124: the aggregates of arithmetic over aggregates
+      mark_having_aggregate_refs(load_refs, o->expression.expr);
+      mark_case_condition_refs_ce(case_refs, o->expression.expr);
+      break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      // Context::column_expression_output() refuses it outside the body
+      // of a derived table.
+      ronsql_bug("A query on a derived table has a column expression "
+                 "output.");
     }
   }
   mark_having_aggregate_refs(load_refs, root.having_expression);
+  mark_case_condition_refs_ce(case_refs, root.having_expression);
 
   // ---- GROUP BY: an output of the derived table, else an alias of the
   // SELECT list, whose column is already the body's.
@@ -4444,12 +5128,13 @@ RonSQLPreparer::merge_derived_table()
     if (out != NULL)
     {
       take_derived_table_output(out, gb->col_idx, gb->substr_pos,
-                                gb->substr_len);
+                                gb->substr_len, gb->extract_unit);
       continue;
     }
     Uint32 output_pos = 0;
     const Outputs* aliased =
-        (m_column_qualifiers[col_idx].c_str() == NULL && gb->substr_pos == 0)
+        (m_column_qualifiers[col_idx].c_str() == NULL &&
+         gb->substr_pos == 0 && gb->extract_unit == 0)
             ? find_orderby_output(root.outputs, m_columns[col_idx].c_str(),
                                   output_pos)
             : NULL;
@@ -4463,11 +5148,12 @@ RonSQLPreparer::merge_derived_table()
     gb->col_idx = aliased->column.col_idx;
     gb->substr_pos = aliased->column.substr_pos;
     gb->substr_len = aliased->column.substr_len;
+    gb->extract_unit = aliased->column.extract_unit;
   }
 
   // ---- ORDER BY: an alias of the SELECT list first, else an output of the
-  // derived table.  A SUBSTRING is ordered by through the SELECT output
-  // that is it (Context::orderby_substring()).
+  // derived table.  A SUBSTRING or an EXTRACT is ordered by through the
+  // SELECT output that is it (Context::orderby_substring()).
   for (OrderbyColumns* ob = root.orderby_columns; ob != NULL; ob = ob->next)
   {
     if (ob->kind != OrderbyColumns::Kind::TABLE_COLUMN) continue;
@@ -4484,7 +5170,12 @@ RonSQLPreparer::merge_derived_table()
     }
     const Outputs* out = derived_table_output(*body, alias, col_idx,
                                               /*required=*/true);
-    if (out->column.substr_pos == 0)
+    require_unsupported(
+        out->type == Outputs::Type::COLUMN,
+        "An output of a derived table that is an arithmetic expression is "
+        "supported in the argument of an aggregate function of the query on "
+        "the derived table, as in SUM(s.x), and nowhere else.");
+    if (out->column.substr_pos == 0 && out->column.extract_unit == 0)
     {
       ob->col_idx = out->column.col_idx;
       continue;
@@ -4497,12 +5188,17 @@ RonSQLPreparer::merge_derived_table()
       if (o->type == Outputs::Type::COLUMN &&
           o->column.col_idx == out->column.col_idx &&
           o->column.substr_pos == out->column.substr_pos &&
-          o->column.substr_len == out->column.substr_len)
+          o->column.substr_len == out->column.substr_len &&
+          o->column.extract_unit == out->column.extract_unit)
       {
         selected = true;
         break;
       }
     }
+    require_unsupported(
+        selected || out->column.extract_unit == 0,
+        "ORDER BY an output of a derived table that is an EXTRACT is "
+        "supported only when the SELECT list has that output.");
     require_unsupported(
         selected,
         "ORDER BY an output of a derived table that is a SUBSTRING is "
@@ -4518,13 +5214,38 @@ RonSQLPreparer::merge_derived_table()
 
   // ---- Arguments of aggregate functions.  Collect the entries to rename
   // first: a name is taken from an entry as the body spelled it.
+  // RONDB-1124: an output that is an arithmetic expression has no entry
+  // to rename to.  The aggregate arguments that load it are built again
+  // with the expression in its place (rebuild_main_aggregates_for_merge).
   Uint32* rename_to = m_amalloc->alloc_exc<Uint32>(num_cols > 0 ? num_cols : 1);
+  const Outputs** expr_output =
+      m_amalloc->alloc_exc<const Outputs*>(num_cols > 0 ? num_cols : 1);
+  bool has_expr_output = false;
   for (Uint32 i = 0; i < num_cols; i++)
   {
     rename_to[i] = i;
+    expr_output[i] = NULL;
     if (!load_refs[i]) continue;
     const Outputs* out = derived_table_output(*body, alias, i,
                                               /*required=*/true);
+    if (out->type == Outputs::Type::COLUMN_EXPRESSION)
+    {
+      require_unsupported(
+          !case_refs[i],
+          "An output of a derived table that is an arithmetic expression is "
+          "supported in the argument of an aggregate function, not in the "
+          "condition of a CASE.");
+      expr_output[i] = out;
+      has_expr_output = true;
+      // The query named it; nothing loads the entry afterwards.
+      outer[i] = true;
+      continue;
+    }
+    require_unsupported(
+        out->column.extract_unit == 0,
+        "An output of a derived table that is an EXTRACT is supported in "
+        "the SELECT list, GROUP BY and ORDER BY of the query on the derived "
+        "table, not in an aggregate function.");
     require_unsupported(
         out->column.substr_pos == 0,
         "An output of a derived table that is a SUBSTRING is supported in "
@@ -4561,6 +5282,8 @@ RonSQLPreparer::merge_derived_table()
     m_columns[i] = name;
     m_column_qualifiers[i] = qualifier;
   }
+  if (has_expr_output)
+    rebuild_main_aggregates_for_merge(expr_output);
 
   // ---- The statement over the body's tables.
   root.root_table = body->root_table;
@@ -4604,7 +5327,8 @@ RonSQLPreparer::merge_derived_table()
  * pass therefore runs after load_join's GB block and dedups via
  * find_or_add_linked_proj.  Walks every identifier in the routed
  * filter CE; StoredColumn refs on other ops are ancestors by the
- * routing gate's construction.
+ * routing gate's construction.  RONDB-1124: so is a result column of
+ * the first table's CTE (a comparison between two CTEs).
  */
 void
 RonSQLPreparer::register_cte_filter_linked_projs(QueryScope& scope)
@@ -4625,6 +5349,16 @@ RonSQLPreparer::register_cte_filter_linked_projs(QueryScope& scope)
             r.join_op_idx != i) {
           find_or_add_linked_proj(plan, r.join_op_idx,
                                   m_columns[e->col_idx].c_str());
+        }
+        // RONDB-1124: a column of the first table's CTE, compared with
+        // an output of this one.  A virtual column is named by its
+        // output name, as the aggregation's linked columns of a CTE
+        // parent are.  Whether the shape is accepted is decided where
+        // the filter is written (upper_cte_filter_column()).
+        if (r.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+            r.join_op_idx != i && r.join_op_idx == 0 &&
+            plan.ops[0].type == JoinOp::CTE_SCAN) {
+          find_or_add_linked_proj(plan, 0, m_columns[e->col_idx].c_str());
         }
         return;
       }
@@ -5530,10 +6264,11 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
-  // star_schema_chain_plan.md Phase 1a: the aggregation leaf reads other
-  // tables only through its tree ancestors, so chain the lookups of a
-  // star.  After the promotion above, which fixes the match types the
-  // chain depends on, and before the linked projections are registered.
+  // star_schema_chain_plan.md Phase 1a and 2(a): the aggregation leaf reads
+  // other tables only through its tree ancestors, so chain the lookups of
+  // a star and an index scan written after them.  After the promotion
+  // above, which fixes the match types the chain depends on, and before
+  // the index bounds are assigned and the linked projections registered.
   // Not for pass-through queries (the API joins sibling rows itself), nor
   // with merged select-list subqueries: DBSPJ requires their leaves to
   // share one parent.
@@ -5658,6 +6393,21 @@ RonSQLPreparer::classify_where_by_table(QueryScope& scope,
   for (Uint32 i = 0; i < num_conjuncts; i++)
   {
     Int32 table_idx = classify_ce_table_resolved(scope, conjuncts[i]);
+
+    // RONDB-1124: the result of a subquery that reads a CTE reaches the
+    // filter of a scanCte root only (rewrite_cte_scalar_subqueries()).
+    // The conjunct must be one of the first table, a CTE; whether that
+    // CTE is scanned is checked when its access is decided
+    // (emit_root_op, emit_cte_scalar_comparison).
+    if (ce_has_cte_scalar(conjuncts[i]))
+    {
+      require_unsupported(
+          table_idx == 0 && scope.join_plan.num_ops > 0 &&
+              scope.join_plan.ops[0].type == JoinOp::CTE_SCAN,
+          "A subquery that reads a CTE is supported only in a comparison "
+          "with an output column of the first table of the main FROM, "
+          "which must be a CTE.");
+    }
 
     // A subquery's result replaces its node only at execution time
     // (substitute_subquery_results), after this split and after the
@@ -5787,6 +6537,44 @@ RonSQLPreparer::classify_where_by_table(QueryScope& scope,
               routable = false;
             }
           }
+        }
+        // RONDB-1124: a comparison between the outputs of two CTEs that
+        // the filter of the lower one does not take keeps a refusal
+        // that names it.  (Below it would be refused as a comparison of
+        // two stored tables, which it is not.)  One that is taken is
+        // checked again where the filter is written
+        // (upper_cte_filter_column()).
+        if (!routable &&
+            ce_reads_cte_column_of_op(scope, ce, parent_t) &&
+            ce_reads_cte_column_of_op(scope, ce, child_t)) {
+          require_unsupported(
+              &scope == &m_main_scope,
+              "A comparison between the outputs of two CTEs is supported "
+              "only in the WHERE of the main query, not in a CTE body.");
+          bool bare_sides = true;
+          for (Uint32 a = 0; a < num_atoms && bare_sides; a++) {
+            const ConditionalExpression* l = or_atoms[a]->args.left;
+            const ConditionalExpression* r = or_atoms[a]->args.right;
+            const bool l_ok =
+                l->op == T_IDENTIFIER || l->op == T_INT ||
+                l->op == T_FLOAT || l->op == T_STRING || l->op == T_NULL;
+            const bool r_ok =
+                r->op == T_IDENTIFIER || r->op == T_INT ||
+                r->op == T_FLOAT || r->op == T_STRING || r->op == T_NULL;
+            bare_sides = l_ok && r_ok;
+          }
+          require_unsupported(
+              bare_sides,
+              "A comparison between the outputs of two CTEs takes one "
+              "column on each side. Put a factor or an offset into the "
+              "CTE output, as in SUM(5 * x) AS x5.");
+          require_unsupported(
+              false,
+              "A comparison between the outputs of two CTEs is supported "
+              "only between an output of the CTE that is first in FROM, "
+              "when it is scanned, and an output of a CTE joined below it; "
+              "in a query that aggregates, the CTE joined below must be "
+              "the last table.");
         }
         if (routable) {
           // Only mark + route here.  The ancestor columns' linked
@@ -6496,6 +7284,11 @@ RonSQLPreparer::assign_child_index_bounds(QueryScope& scope)
                                  &child_col_name, &parent_col_name,
                                  &parent_op);
         if (filter_op == (TokenKind)0) continue;
+        // A bound operand links to an operation that is defined before
+        // this one (emit_child_ops defines them in the order written), so
+        // the other table must be written before this one.  A condition
+        // on a table written after it stays a filter.
+        if (parent_op >= op_idx) continue;
         bool assigned = false;
 
         if (filter_op == T_GT || filter_op == T_GE || filter_op == T_EQUALS)
@@ -7625,8 +8418,11 @@ RonSQLPreparer::orderby_stored_column(
     const Outputs* o = ast_root.outputs;
     for (Uint32 i = 0; o != NULL && i < ob->output_idx; i++) o = o->next;
     if (o == NULL || o->type != Outputs::Type::COLUMN) return NULL;
-    // A SUBSTRING of the column does not sort as the column does.
-    if (o->column.substr_pos != 0) return NULL;
+    // A SUBSTRING of the column does not sort as the column does.  The
+    // year of a date does, but the index gives rows, not groups, in that
+    // order, so its ORDER BY is sorted like that of any other key.
+    if (o->column.substr_pos != 0 || o->column.extract_unit != 0)
+      return NULL;
     col_idx = o->column.col_idx;
   } else {
     col_idx = ob->col_idx;
@@ -8476,9 +9272,9 @@ RonSQLPreparer::qualify_exists_condition(ConditionalExpression* ce,
 }
 
 bool
-RonSQLPreparer::not_exists_as_anti_join(
+RonSQLPreparer::exists_as_join(
     SelectStatement& inner_stmt, const NdbDictionary::Table* inner_table,
-    ConditionalExpression** inner_conjuncts, Uint32 num_inner)
+    ConditionalExpression** inner_conjuncts, Uint32 num_inner, bool negated)
 {
   SelectStatement& ast = m_context.ast_root;
 
@@ -8486,7 +9282,8 @@ RonSQLPreparer::not_exists_as_anti_join(
   // the last check has passed.
   if (!m_is_aggregate_query || m_has_select_subqueries ||
       ast.cte_list != NULL || ast.joins != NULL || ast.root_table == NULL ||
-      m_anti_join_exists.c_str() != NULL)
+      m_anti_join_exists.c_str() != NULL ||
+      m_semi_join_exists.c_str() != NULL)
     return false;
   if (inner_stmt.root_table == NULL ||
       inner_stmt.root_table->hint_kind != TableRef::HintKind::HINT_NONE ||
@@ -8495,7 +9292,8 @@ RonSQLPreparer::not_exists_as_anti_join(
       inner_stmt.orderby_columns != NULL || inner_stmt.limit >= 0 ||
       inner_stmt.agg != NULL)
     return false;
-  if (!ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
+  if (negated &&
+      !ndbd_support_existence_join_agg(m_conf.ndb->getMinDbNodeVersion()))
     return false;
   const LexCString inner_alias = inner_stmt.root_table->alias;
   const LexCString outer_alias = ast.root_table->alias;
@@ -8557,16 +9355,45 @@ RonSQLPreparer::not_exists_as_anti_join(
   if (num_keys == 0)
     return false;
 
-  // ---- The key must make the inner table an index scan.
+  // ---- The key.  NOT EXISTS: an ordered index scan, the existence join
+  // (a lookup would aggregate the row it finds).  EXISTS: a lookup of the
+  // whole primary key or a whole unique index finds at most one row, so a
+  // plain inner join is the semi-join; else an ordered index scan that
+  // ends each range at its first row, which counts a row once only when
+  // the range goes to one fragment: the inner table is partitioned by
+  // correlation columns.
   const char* db = m_conf.ndb->getDatabaseName();
   DynamicArray<QueryPlanner::JoinIndex> indexes(m_amalloc);
   QueryPlanner::collectJoinIndexes(m_dict, inner_table, m_conf.schema_cache,
                                    db, indexes);
   bool chosen[MAX_JOIN_KEY_COLS];
-  if (QueryPlanner::selectJoinKey(inner_table, indexes, 0, indexes.size(),
-                                  key_cols, num_keys, chosen) !=
-      QueryPlanner::KEY_ORDERED_INDEX)
+  const QueryPlanner::KeyAccess access = QueryPlanner::selectJoinKey(
+      inner_table, indexes, 0, indexes.size(), key_cols, num_keys, chosen);
+  JoinClause::JoinType join_type;
+  bool lookup = false;
+  if (negated)
+  {
+    if (access != QueryPlanner::KEY_ORDERED_INDEX)
+      return false;
+    join_type = JoinClause::ANTI_JOIN;
+  }
+  else if (access == QueryPlanner::KEY_PRIMARY ||
+           access == QueryPlanner::KEY_UNIQUE_INDEX)
+  {
+    join_type = JoinClause::INNER_JOIN;
+    lookup = true;
+  }
+  else if (access == QueryPlanner::KEY_ORDERED_INDEX)
+  {
+    if (!ndbd_support_semi_join_agg(m_conf.ndb->getMinDbNodeVersion()) ||
+        !exists_key_prunes(inner_table, key_cols, num_keys))
+      return false;
+    join_type = JoinClause::SEMI_JOIN;
+  }
+  else
+  {
     return false;
+  }
   for (Uint32 k = 0; k < num_keys; k++)
   {
     if (!chosen[k])
@@ -8616,11 +9443,48 @@ RonSQLPreparer::not_exists_as_anti_join(
     filter = append_condition(m_amalloc, T_AND, filter, filters[f]);
   }
   JoinClause* clause = m_context.make_join_clause(
-      JoinClause::ANTI_JOIN, *inner_stmt.root_table, conditions);
+      join_type, *inner_stmt.root_table, conditions);
   clause->on_expression = filter;
   ast.joins = clause;
-  m_anti_join_exists = inner_alias;
+  if (negated)
+  {
+    m_anti_join_exists = inner_alias;
+  }
+  else
+  {
+    m_semi_join_exists = inner_alias;
+    m_semi_join_lookup = lookup;
+  }
   return true;
+}
+
+bool
+RonSQLPreparer::exists_key_prunes(const NdbDictionary::Table* inner_table,
+                                  const char* const* key_cols,
+                                  Uint32 num_keys) const
+{
+  // A partition hash fanout spreads the rows of one key over the
+  // fragments of an interval.
+  if (inner_table->getPartitionHashFanout() > 1)
+    return false;
+  bool has_partition_key = false;
+  for (int c = 0; c < inner_table->getNoOfColumns(); c++)
+  {
+    const NdbDictionary::Column* col = inner_table->getColumn(c);
+    if (!col->getPartitionKey())
+      continue;
+    has_partition_key = true;
+    bool bound = false;
+    for (Uint32 k = 0; k < num_keys && !bound; k++)
+    {
+      const NdbDictionary::Column* key_col =
+          inner_table->getColumn(key_cols[k]);
+      bound = (key_col != NULL && key_col->getColumnNo() == c);
+    }
+    if (!bound)
+      return false;
+  }
+  return has_partition_key;
 }
 
 void
@@ -8712,12 +9576,11 @@ RonSQLPreparer::decorrelate_exists()
                 "EXISTS subquery must have a WHERE clause with "
                 "correlation predicates.");
 
-    // RONDB-1167: NOT EXISTS as an anti-join of the statement, which has
-    // no limit on the number of keys.  The conjunct is then the join and is
-    // not kept in the WHERE.
-    if (is_not_exists &&
-        not_exists_as_anti_join(*inner_stmt, inner_table, inner_conjuncts,
-                                num_inner))
+    // RONDB-1167: NOT EXISTS as an anti-join of the statement, and EXISTS
+    // as a semi-join, which have no limit on the number of keys.  The
+    // conjunct is then the join and is not kept in the WHERE.
+    if (exists_as_join(*inner_stmt, inner_table, inner_conjuncts, num_inner,
+                       is_not_exists))
     {
       continue;
     }
@@ -11158,6 +12021,13 @@ RonSQLPreparer::collect_scope_column_refs(const SelectStatement& stmt)
       break;
     case Outputs::Type::SUBQUERY_AGG:
       break;
+    case Outputs::Type::EXPRESSION:
+      // Its aggregates are expressions of the aggregate compiler, which
+      // are marked below.
+      break;
+    case Outputs::Type::COLUMN_EXPRESSION:
+      mark_scope_column_refs_expr(refs, o->column_expression.arg);
+      break;
     }
   }
   for (const GroupbyColumns* gb = stmt.groupby_columns; gb != NULL;
@@ -11995,6 +12865,7 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
     gb->col_idx = outer_col_idx;
     gb->substr_pos = 0;
     gb->substr_len = 0;
+    gb->extract_unit = 0;
     gb->next = NULL;
     ast.groupby_columns = gb;
 
@@ -12008,6 +12879,7 @@ RonSQLPreparer::rewrite_select_subqueries_as_joins()
         extra->col_idx = out->column.col_idx;
         extra->substr_pos = 0;
         extra->substr_len = 0;
+        extra->extract_unit = 0;
         extra->next = NULL;
         // Append to end of GROUP BY list
         GroupbyColumns *last = ast.groupby_columns;
@@ -12703,6 +13575,9 @@ RonSQLPreparer::execute_subqueries()
       // rate limits like the main query's.
       inner_params.rate_limit_identity = m_conf.rate_limit_identity;
       inner_params.rate_limit_identity_len = m_conf.rate_limit_identity_len;
+      // Dynamic first match as the outer statement has it (its hint, or
+      // the default it was given).
+      inner_params.dynamic_first_match = dynamic_first_match();
       // X-15: the subquery takes its index lists from the schema cache, as
       // the outer statement does, instead of listing them through DICT,
       // and invalidates a stale entry there.  The allocation test hook
@@ -16052,6 +16927,15 @@ RonSQLPreparer::execute_join()
         }
         require_run(rootOpts.setAggregation(*cteAgg) == 0,
                     "Failed to attach aggregator to CTE body scan root.");
+        // Parallel scans (the comment above emit_child_ops): the scan of
+        // a single-table CTE body shares the statement's number as any
+        // first table does.  emit_root_op asks for the other bodies;
+        // without this a statement whose only scans are single-table CTE
+        // bodies (WITH s AS (... FROM t GROUP BY ...) SELECT ... FROM s)
+        // did not ask at all, and PARALLEL_SCANS did nothing for it.
+        require_run(rootOpts.setParallelScans(
+                        Uint32(m_context.ast_root.parallel_scans)) == 0,
+                    "Failed to ask for parallel scans of a CTE body scan.");
         cteOpDefs[0] = qb->scanTable(srcTab, &rootOpts);
         require_qb(qb, cteOpDefs[0] != NULL,
                    "Failed to create CTE body scan root.");
@@ -16111,6 +16995,12 @@ RonSQLPreparer::execute_join()
           // come from emit_index_scan_root.
           require_run(rootOpts.setAggregation(*cteAgg) == 0,
                       "Failed to attach aggregator to CTE body scan root.");
+          // Parallel scans, as in the TABLE_SCAN branch above.  The
+          // MIN/MAX scan of the branch before this one does not ask: it
+          // is an ordered scan that stops after one row.
+          require_run(rootOpts.setParallelScans(
+                          Uint32(m_context.ast_root.parallel_scans)) == 0,
+                      "Failed to ask for parallel scans of a CTE body scan.");
           cteOpDefs[0] = emit_index_scan_root(qb, cs, srcTab, idx, rootOpts);
         }
       } else if (cp.num_ops == 1 && cp.ops[0].type == JoinOp::CTE_SCAN) {
@@ -16163,6 +17053,11 @@ RonSQLPreparer::execute_join()
           (cteHasLimit ? QN_CteSubtreeNode::CTE_LIMIT : 0) |
           (is_single_group_cte_body(cs, cte->stmt)
                ? QN_CteSubtreeNode::CTE_SINGLE_GROUP
+               : 0) |
+          // RONDB-1124: the body was a subquery of the main WHERE: the
+          // filter of the main query's CTE scan reads its result.
+          (cte->stmt->is_scalar_subquery_cte
+               ? QN_CteSubtreeNode::CTE_EXPORT_SCALAR
                : 0);
       require_qb(qb, qb->defineCte(c, defineSrcTab, *cteAgg, cteDepMask,
                                    cteFlags) == 0,
@@ -17514,9 +18409,12 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   // SPJ worker for aggregate pushed queries.  Applied to the main-query
   // root options only (rootOpts is shared with emit_index_scan_root);
   // CTE-body emission is deliberately untouched — the value is
-  // query-global, carried in SCAN_TABREQ.  The NDB API normalizes
-  // (power of two, cap 8), clamps to the per-node fragment count, and
-  // ignores it for non-aggregate queries, ordered/pruned scans and
+  // query-global, carried in SCAN_TABREQ.  The NDB API normalizes it to
+  // a power of two and clamps it to a divisor of the first table's
+  // fragments (RonSQL always asks for parallel scans, so a worker may
+  // hold fragments of several data nodes, up to all of them, which puts
+  // the DBSPJ work of the statement on fewer data nodes), and ignores it
+  // for non-aggregate queries, ordered/pruned scans and
   // scanCte-containing queries (see frags_per_worker_plan.md).
   if (m_context.ast_root.frags_per_worker > 0)
   {
@@ -17532,6 +18430,23 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   RootAccess ra;
   decide_root_access(scope, singleAgg != NULL || scope.agg != NULL, cte_vt,
                      &lookup_residual_code, ra);
+  // RONDB-1124: read by upper_cte_filter_column() when the filter of a
+  // CTE joined below names a column of this one.
+  scope.root_is_scanned_cte = (ra.kind == RootAccess::Kind::CTE_SCAN);
+
+  // Parallel scans (the comment above emit_child_ops): a table that is
+  // scanned as the first table shares the statement's number with the
+  // scanned joined tables.  On the main-query root a number below the
+  // table's fragments also makes DBTC put the fragments into no more
+  // workers than the number.
+  if (ra.kind == RootAccess::Kind::INDEX_SCAN ||
+      ra.kind == RootAccess::Kind::PK_INDEX_SCAN ||
+      ra.kind == RootAccess::Kind::TABLE_SCAN)
+  {
+    require_run(rootOpts.setParallelScans(
+                    Uint32(m_context.ast_root.parallel_scans)) == 0,
+                "Failed to ask for parallel scans of the first table.");
+  }
 
   // The aggregator goes on the root when the root is the aggregation
   // leaf.  scope.agg is the per-scope aggregator (main scope OR per-CTE
@@ -17573,8 +18488,38 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
     }
     else if (ra.filter != NULL)
     {
+      // RONDB-1124: the filter compares with the result of a subquery
+      // that reads a CTE (rewrite_cte_scalar_subqueries()).  The scan is
+      // given that CTE: the data nodes put its outputs in front of the
+      // scanned CTE's columns in the filter's linked buffer, and
+      // emit_cte_lookup_filter counts the positions from there.
+      const ConditionalExpression* linked_scalar =
+          find_cte_scalar(ra.filter);
+      if (linked_scalar != NULL)
+      {
+        const Uint32 linked_cte = cte_scalar_def_idx(linked_scalar);
+        Uint32 linked_cols = 0;
+        for (const Outputs* o = linked_scalar->subquery.stmt->outputs;
+             o != NULL; o = o->next) linked_cols++;
+        require_run(rootOpts.setCteScanLinkedCte(linked_cte) == 0,
+                    "Failed to give the CTE_SCAN root the CTE its filter "
+                    "reads.");
+        m_filter_linked_cte = Int32(linked_cte);
+        m_filter_linked_cte_cols = linked_cols;
+      }
       // emit_cte_lookup_filter finalises the program.
-      emit_cte_lookup_filter(code, scope, /*op_idx=*/0, cte_vt, ra.filter);
+      try
+      {
+        emit_cte_lookup_filter(code, scope, /*op_idx=*/0, cte_vt, ra.filter);
+      }
+      catch (...)
+      {
+        m_filter_linked_cte = -1;
+        m_filter_linked_cte_cols = 0;
+        throw;
+      }
+      m_filter_linked_cte = -1;
+      m_filter_linked_cte_cols = 0;
       require_run(rootOpts.setInterpretedCode(code) == 0,
                   "Failed to set interpreted code on CTE_SCAN root.");
     }
@@ -17773,6 +18718,292 @@ RonSQLPreparer::emit_root_op(NdbQueryBuilder* qb, QueryScope& scope,
   ronsql_bug("The root access of a join plan was not decided.");
 }
 
+/* The digits MySQL counts for an integer column type, as the precision of
+ * an exact value. */
+static Int32
+integer_type_precision(NdbDictionary::Column::Type type)
+{
+  switch (type) {
+  case NdbDictionary::Column::Tinyint:
+  case NdbDictionary::Column::Tinyunsigned:
+    return 3;
+  case NdbDictionary::Column::Smallint:
+  case NdbDictionary::Column::Smallunsigned:
+    return 5;
+  case NdbDictionary::Column::Mediumint:
+    return 7;
+  case NdbDictionary::Column::Mediumunsigned:
+    return 8;
+  case NdbDictionary::Column::Int:
+  case NdbDictionary::Column::Unsigned:
+    return 10;
+  case NdbDictionary::Column::Bigint:
+    return 19;
+  case NdbDictionary::Column::Bigunsigned:
+    return 20;
+  default:
+    return 0;
+  }
+}
+
+/**
+ * RONDB-1124: the type of an arithmetic expression in the data node.
+ *
+ * The rules are the data node's own, read from its code; a change there
+ * must be made here too:
+ *
+ * - a column (aggAlignedType, AggColumnLoad.hpp): an integer type is
+ *   BIGINT, unsigned as the column; FLOAT and DOUBLE are DOUBLE; DECIMAL
+ *   is BIGINT at scale 0 and DOUBLE otherwise.  An output of another CTE
+ *   has the type of its virtual column;
+ * - an integer constant is a signed BIGINT;
+ * - a + b, a - b, a * b (RegPlusReg, RegMinusReg, RegMulReg,
+ *   InterpreterCommonOp.hpp): DOUBLE if either is, else BIGINT, unsigned
+ *   if either is;
+ * - a % b (RegModReg): DOUBLE if either is, else BIGINT, unsigned as a;
+ * - a / b (RegDivReg): DOUBLE;
+ * - a DIV b (RegDivReg): BIGINT, unsigned if either is and both are
+ *   BIGINT, else signed.
+ *
+ * Scale and precision are MySQL's for exact arithmetic (+ - %: the
+ * larger scale; *: the sum; /: the left scale plus 4; DIV: 0), and only
+ * say how the value is shown.
+ */
+bool
+RonSQLPreparer::resolve_expr_result_type(
+    QueryScope& scope,
+    const AggregationAPICompiler::Expr* e,
+    ExprResultType& out)
+{
+  out.is_double = false;
+  out.is_unsigned = false;
+  out.exact = true;
+  out.scale = 0;
+  out.precision = 0;
+  if (e == NULL)
+    return false;
+
+  if (e->isLoadConstantInt())
+  {
+    if (scope.agg == NULL ||
+        e->getConstantIdx() >= scope.agg->m_constants.size())
+      return false;
+    Int64 value = scope.agg->m_constants[e->getConstantIdx()].int_64;
+    Int32 digits = 1;
+    for (value /= 10; value != 0; value /= 10)
+      digits++;
+    out.precision = digits;
+    return true;
+  }
+
+  if (e->isLoad())
+  {
+    NdbDictionary::Column::Type type;
+    Uint32 length = 1;
+    const void* cs = NULL;
+    Int32 scale = 0;
+    Int32 precision = 0;
+    if (!resolve_chained_column_type(scope, e->getLoadIdx(), type, length,
+                                      cs, scale, precision))
+      return false;
+    switch (type) {
+    case NdbDictionary::Column::Tinyunsigned:
+    case NdbDictionary::Column::Smallunsigned:
+    case NdbDictionary::Column::Mediumunsigned:
+    case NdbDictionary::Column::Unsigned:
+    case NdbDictionary::Column::Bigunsigned:
+      out.is_unsigned = true;
+      [[fallthrough]];
+    case NdbDictionary::Column::Tinyint:
+    case NdbDictionary::Column::Smallint:
+    case NdbDictionary::Column::Mediumint:
+    case NdbDictionary::Column::Int:
+    case NdbDictionary::Column::Bigint:
+      out.precision = integer_type_precision(type);
+      return true;
+    case NdbDictionary::Column::Float:
+    case NdbDictionary::Column::Double:
+    {
+      out.is_double = true;
+      /* A DOUBLE output of another CTE that stands for an exact value (a
+       * SUM over a DECIMAL, an AVG) carries its scale and precision; a
+       * stored FLOAT or DOUBLE column is not exact. */
+      const bool exact_cte_output =
+          type == NdbDictionary::Column::Double &&
+          scope.resolved_columns != NULL &&
+          scope.resolved_columns[e->getLoadIdx()].kind ==
+              QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+          scale > 0 && scale <= 30 && precision > 0;
+      if (exact_cte_output)
+      {
+        out.scale = scale;
+        out.precision = precision;
+      }
+      else
+      {
+        out.exact = false;
+      }
+      return true;
+    }
+    case NdbDictionary::Column::Decimal:
+    case NdbDictionary::Column::Decimalunsigned:
+      require_prm(decimal_minmax_fits_64bit(type, precision, scale),
+                  "An aggregate over an expression with a scale-zero DECIMAL"
+                  " wider than the 64-bit integer range is not yet"
+                  " supported.");
+      if (scale == 0)
+      {
+        out.is_unsigned = (type == NdbDictionary::Column::Decimalunsigned);
+      }
+      else
+      {
+        out.is_double = true;
+        out.scale = scale;
+      }
+      out.precision = precision;
+      return true;
+    default:
+      return false;  // A string, a temporal type or one without arithmetic
+    }
+  }
+
+  if (!e->isArithmetic())
+    return false;  // CASE, GREATEST, LEAST: the type can differ by row
+
+  ExprResultType l;
+  ExprResultType r;
+  if (!resolve_expr_result_type(scope, e->getLeft(), l) ||
+      !resolve_expr_result_type(scope, e->getRight(), r))
+    return false;
+
+  const bool either_double = l.is_double || r.is_double;
+  const Int32 larger_scale = (l.scale > r.scale) ? l.scale : r.scale;
+  if (e->isAdd() || e->isMinus())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned || r.is_unsigned;
+    const Int32 l_int = l.precision - l.scale;
+    const Int32 r_int = r.precision - r.scale;
+    out.scale = larger_scale;
+    out.precision = ((l_int > r_int) ? l_int : r_int) + 1 + larger_scale;
+  }
+  else if (e->isMul())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned || r.is_unsigned;
+    out.scale = l.scale + r.scale;
+    out.precision = l.precision + r.precision;
+  }
+  else if (e->isRem())
+  {
+    out.is_double = either_double;
+    out.is_unsigned = l.is_unsigned;
+    out.scale = larger_scale;
+    out.precision = (l.precision > r.precision) ? l.precision : r.precision;
+  }
+  else if (e->isDiv())
+  {
+    out.is_double = true;
+    out.scale = l.scale + 4;
+    out.precision = l.precision + r.scale + 4;
+  }
+  else if (e->isDivInt())
+  {
+    out.is_double = false;
+    out.is_unsigned = !either_double && (l.is_unsigned || r.is_unsigned);
+    out.scale = 0;
+    out.precision = l.precision - l.scale;
+  }
+  else
+  {
+    return false;
+  }
+  if (out.is_double)
+    out.is_unsigned = false;
+
+  out.exact = l.exact && r.exact;
+  if (!out.exact)
+  {
+    out.scale = 0;
+    out.precision = 0;
+    return true;
+  }
+  if (out.scale > 30)
+    out.scale = 30;
+  if (out.precision > 65)
+    out.precision = 65;
+  if (out.precision <= out.scale)
+    out.precision = out.scale + 1;
+  return true;
+}
+
+bool
+RonSQLPreparer::resolve_expr_aggregate_type(
+    QueryScope& body_scope, const Outputs* o,
+    NdbDictionary::Column::Type& out_type,
+    Int32& out_scale, Int32& out_precision)
+{
+  out_scale = 0;
+  out_precision = 0;
+  if (o == NULL)
+    return false;
+  const bool is_avg = (o->type == Outputs::Type::AVG);
+  const AggregationAPICompiler::Expr* arg = NULL;
+  if (is_avg)
+  {
+    arg = o->avg.arg;
+  }
+  else if (o->type == Outputs::Type::AGGREGATE &&
+           (o->aggregate.fun == T_SUM || o->aggregate.fun == T_MIN ||
+            o->aggregate.fun == T_MAX))
+  {
+    arg = o->aggregate.arg;
+  }
+  if (arg == NULL || !arg->isArithmetic())
+    return false;
+
+  ExprResultType et;
+  if (!resolve_expr_result_type(body_scope, arg, et))
+    return false;
+
+  if (is_avg)
+  {
+    /* The data node's AVG is a DOUBLE whatever it sums.  Shown as MySQL
+     * shows an AVG of an exact value: 4 more digits of scale, as for a
+     * column (see the AVG arm of build_cte_virtual_tables). */
+    out_type = NdbDictionary::Column::Double;
+    if (et.exact && !et.is_double)
+    {
+      out_scale = 4;
+      out_precision = 15;
+    }
+    else if (et.exact)
+    {
+      out_scale = (et.scale + 4 > 30) ? 30 : et.scale + 4;
+      out_precision =
+          (et.precision <= 15)
+              ? 15
+              : ((et.precision + 4 > 65) ? 65 : et.precision + 4);
+    }
+    return true;
+  }
+
+  /* SUM, MIN and MAX keep the type of what they aggregate. */
+  if (!et.is_double)
+  {
+    out_type = et.is_unsigned ? NdbDictionary::Column::Bigunsigned
+                              : NdbDictionary::Column::Bigint;
+    return true;
+  }
+  out_type = NdbDictionary::Column::Double;
+  if (et.exact && et.scale > 0)
+  {
+    out_scale = et.scale;
+    out_precision = et.precision;
+  }
+  return true;
+}
+
 // Recursively resolve the (Type, length, charset) tuple for a column
 // reference, walking through chained CTE output descriptors. Mirrors the
 // aggregate widening rules in build_cte_virtual_tables so chained CTE layers
@@ -17826,7 +19057,14 @@ RonSQLPreparer::resolve_chained_column_type(
       return true;
     }
     AggregationAPICompiler::Expr* arg = o->aggregate.arg;
-    if (arg == NULL || !arg->isLoad()) return false;
+    if (arg == NULL) return false;
+    if (!arg->isLoad()) {
+      // RONDB-1124: an aggregate over an arithmetic expression.
+      out_length = 1;
+      out_cs = NULL;
+      return resolve_expr_aggregate_type(*cs, o, out_type, out_scale,
+                                         out_precision);
+    }
     NdbDictionary::Column::Type arg_type;
     Uint32 arg_length;
     const void* arg_cs;
@@ -18020,7 +19258,14 @@ RonSQLPreparer::resolve_chained_column_type(
     // false here — build_cte_virtual_tables raises the clean
     // per-type messages.
     AggregationAPICompiler::Expr* arg = o->avg.arg;
-    if (arg == NULL || !arg->isLoad()) return false;
+    if (arg == NULL) return false;
+    if (!arg->isLoad()) {
+      // RONDB-1124: an AVG over an arithmetic expression.
+      out_length = 1;
+      out_cs = NULL;
+      return resolve_expr_aggregate_type(*cs, o, out_type, out_scale,
+                                         out_precision);
+    }
     NdbDictionary::Column::Type arg_type;
     Uint32 arg_length = 1;
     const void* arg_cs = NULL;
@@ -18416,9 +19661,26 @@ RonSQLPreparer::build_cte_virtual_tables(const JoinPlan& plan,
                 "Unsupported aggregate function in CTE output.");
           }
         } else {
-          throw RonSQLPermanentError(
+          // RONDB-1124: SUM, MIN or MAX of an arithmetic expression gets
+          // the type the data node gives the expression.  CASE, GREATEST
+          // and LEAST have none that holds for every row.
+          require_prm(
+              resolve_expr_aggregate_type(*cte_scope, o, derived_type,
+                                          derived_scale, derived_precision),
               "CTE aggregate over complex expression not yet supported.");
+          derived_length = 1;
+          have_derived = true;
         }
+      } else if (o->type == Outputs::Type::AVG &&
+                 o->avg.arg != NULL && o->avg.arg->isArithmetic()) {
+        // RONDB-1124: AVG of an arithmetic expression.
+        require_prm(
+            resolve_expr_aggregate_type(*cte_scope, o, derived_type,
+                                        derived_scale, derived_precision),
+            "AVG over this expression in a CTE output is not supported:"
+            " its operands must be numeric columns and integer constants.");
+        derived_length = 1;
+        have_derived = true;
       } else if (o->type == Outputs::Type::AVG) {
         // cte_avg_plan.md V4 (C5): an AVG output is one DOUBLE virt
         // column.  The kernel's kOpAvg accumulates SUM into this slot
@@ -18430,9 +19692,13 @@ RonSQLPreparer::build_cte_virtual_tables(const JoinPlan& plan,
         // virt column like the D15 DECIMAL-widening display metadata;
         // FLOAT / DOUBLE args keep the compact double formatting.
         AggregationAPICompiler::Expr* arg = o->avg.arg;
+        // RONDB-1124: arithmetic took the branch above; what gets here is
+        // a CASE, GREATEST or LEAST, whose type can differ by row.
         require_prm(arg != NULL && arg->isLoad(),
-                    "AVG over an expression in a CTE output is not yet "
-                    "supported — the argument must be a plain column.");
+                    "AVG over this expression in a CTE output is not "
+                    "supported: the argument must be a column, or "
+                    "arithmetic (+ - * / DIV %) over numeric columns and "
+                    "integer constants.");
         Uint32 src_col_idx = arg->getLoadIdx();
         NdbDictionary::Column::Type st;
         Uint32 src_length = 1;
@@ -19270,6 +20536,242 @@ RonSQLPreparer::emit_cte_temporal_filter_atom(
   require_prm(rc == 0, "CTE_LOOKUP filter: failed to emit temporal branch.");
 }
 
+/*
+ * RONDB-1124: one comparison of the filter of a scanCte root, between an
+ * output of the scanned CTE and the result of a subquery that reads a CTE
+ * (an I_CTE_SCALAR, see rewrite_cte_scalar_subqueries()), alone or with a
+ * numeric constant by + - * /.
+ *
+ * The data nodes put the result of the subquery's CTE in front of the
+ * scanned CTE's own columns in the filter's linked buffer
+ * (NdbQueryOptions::setCteScanLinkedCte): the result is at position 0
+ * and the column at linked_base + its position, where linked_base is the
+ * number of outputs of the subquery's CTE (one).  Both are loaded into
+ * typed registers, the constant is applied as a DOUBLE, and the
+ * registers are compared: the data node compares integers and doubles
+ * that way.  A NULL on either side (a SUM, MIN, MAX or AVG over no row)
+ * rejects the row, as an unknown comparison does.
+ *
+ * Known difference: MySQL computes a DECIMAL result times a DECIMAL
+ * constant exactly; here it is a DOUBLE, so a value exactly at the limit
+ * can fall on the other side.
+ */
+/* The types emit_cte_scalar_comparison() loads into a typed register and
+ * compares as numbers: the integers, FLOAT and DOUBLE. */
+static bool
+cte_scalar_number_type(NdbDictionary::Column::Type t)
+{
+  switch (t) {
+  case NdbDictionary::Column::Tinyint:
+  case NdbDictionary::Column::Tinyunsigned:
+  case NdbDictionary::Column::Smallint:
+  case NdbDictionary::Column::Smallunsigned:
+  case NdbDictionary::Column::Mediumint:
+  case NdbDictionary::Column::Mediumunsigned:
+  case NdbDictionary::Column::Int:
+  case NdbDictionary::Column::Unsigned:
+  case NdbDictionary::Column::Bigint:
+  case NdbDictionary::Column::Bigunsigned:
+  case NdbDictionary::Column::Float:
+  case NdbDictionary::Column::Double:
+    return true;
+  default:
+    return false;
+  }
+}
+
+void
+RonSQLPreparer::emit_cte_scalar_comparison(NdbInterpretedCode& code,
+                                           QueryScope& scope,
+                                           Uint32 op_idx,
+                                           NdbDictionary::Table* virtTab,
+                                           ConditionalExpression* atom,
+                                           Uint32 linked_base,
+                                           Uint32 fail_label)
+{
+  static const char* const where_msg =
+      "A comparison with a subquery that reads a CTE is supported only in "
+      "the WHERE of a main query whose first table is a CTE that is "
+      "scanned: the WHERE must not select the groups of that CTE by its "
+      "GROUP BY columns with equalities, and the CTE must have a GROUP BY.";
+  static const char* const shape_msg =
+      "A subquery that reads a CTE is supported only when a comparison has "
+      "an output column of the first table's CTE on one side and, on the "
+      "other, the subquery alone or with a numeric constant by +, -, * or "
+      "/ (a division only as subquery / constant).";
+  static const char* const type_msg =
+      "A comparison with a subquery that reads a CTE is supported only "
+      "between numbers: integer, FLOAT and DOUBLE columns, COUNT, and SUM, "
+      "MIN, MAX and AVG over them, and SUM and AVG over DECIMAL. A DECIMAL "
+      "MIN or MAX, a string or a temporal value is not supported.";
+
+  require_unsupported(m_filter_linked_cte >= 0 && op_idx == 0, where_msg);
+  require_run(scope.resolved_columns != NULL,
+              "CTE scalar filter: missing resolved columns.");
+
+  ConditionalExpression* left = atom->args.left;
+  ConditionalExpression* right = atom->args.right;
+  const bool col_is_left = (left->op == T_IDENTIFIER);
+  ConditionalExpression* col_side = col_is_left ? left : right;
+  ConditionalExpression* expr_side = col_is_left ? right : left;
+  require_unsupported(col_side->op == T_IDENTIFIER, shape_msg);
+
+  // The column: an output of the scanned CTE.
+  const QueryScope::ResolvedColumnRef& ref =
+      scope.resolved_columns[col_side->col_idx];
+  require_unsupported(
+      ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+          ref.join_op_idx == op_idx,
+      shape_msg);
+  const NdbDictionary::Column* col_vc =
+      virtTab->getColumn((int)ref.cte_result_idx);
+  require_prm(col_vc != NULL,
+              "CTE scalar filter: virt-table missing column descriptor.");
+  const Uint32 col_pos = linked_base + ref.cte_result_idx;
+  const NdbDictionary::Column::Type col_type = col_vc->getType();
+
+  // The other side: the result alone, or with one constant.
+  const ConditionalExpression* scalar = NULL;
+  const ConditionalExpression* constant = NULL;
+  bool scalar_is_first = true;
+  TokenKind arith = I_CTE_SCALAR;  // no arithmetic
+  if (expr_side->op == I_CTE_SCALAR)
+  {
+    scalar = expr_side;
+  }
+  else if ((expr_side->op == T_PLUS || expr_side->op == T_MINUS ||
+            expr_side->op == T_MULTIPLY || expr_side->op == T_SLASH) &&
+           expr_side->args.left != NULL && expr_side->args.right != NULL)
+  {
+    const ConditionalExpression* l = expr_side->args.left;
+    const ConditionalExpression* r = expr_side->args.right;
+    arith = expr_side->op;
+    if (l->op == I_CTE_SCALAR && is_numeric_constant_ce(r))
+    {
+      scalar = l;
+      constant = r;
+    }
+    else if (r->op == I_CTE_SCALAR && is_numeric_constant_ce(l))
+    {
+      scalar = r;
+      constant = l;
+      scalar_is_first = false;
+    }
+  }
+  require_unsupported(scalar != NULL, shape_msg);
+
+  double constant_value = 0.0;
+  if (constant != NULL)
+  {
+    if (constant->op == T_INT)
+    {
+      // Exact as a DOUBLE up to 2^53.
+      const Int64 v = constant->constant_integer;
+      require_unsupported(v >= -(Int64(1) << 53) && v <= (Int64(1) << 53),
+                          "An integer constant beyond 2^53 with a subquery "
+                          "that reads a CTE is not supported.");
+      constant_value = double(v);
+    }
+    else
+    {
+      constant_value = constant->constant_float.dbl;
+    }
+    if (arith == T_SLASH)
+    {
+      require_unsupported(scalar_is_first, shape_msg);
+      require_unsupported(constant_value != 0.0,
+                          "A division by zero with a subquery that reads a "
+                          "CTE is not supported.");
+    }
+  }
+
+  // The type of the result: that of the one column of its CTE, as the
+  // data nodes send it.
+  const Uint32 linked_cte = cte_scalar_def_idx(scalar);
+  ronsql_require_bug(Int32(linked_cte) == m_filter_linked_cte,
+                     "The filter of a CTE scan reads another CTE than the "
+                     "one the scan was given.");
+  NdbDictionary::Column::Type scalar_type = NdbDictionary::Column::Bigint;
+  {
+    CteDefinition* linked_def = m_context.ast_root.cte_list;
+    for (Uint32 i = 0; i < linked_cte; i++) linked_def = linked_def->next;
+    JoinPlan* one_op = new (m_amalloc->alloc_exc<JoinPlan>(1)) JoinPlan();
+    one_op->num_ops = 1;
+    one_op->ops[0].type = JoinOp::CTE_SCAN;
+    one_op->ops[0].cte_def = linked_def;
+    one_op->ops[0].cte_def_idx = linked_cte;
+    NdbDictionary::Table* linked_vt[1] = {NULL};
+    build_cte_virtual_tables(*one_op, linked_vt);
+    require_prm(linked_vt[0] != NULL &&
+                    linked_vt[0]->getColumn(0) != NULL,
+                "CTE scalar filter: no column descriptor for the result of "
+                "the subquery.");
+    scalar_type = linked_vt[0]->getColumn(0)->getType();
+    linked_vt[0]->~Table();
+  }
+
+  require_unsupported(cte_scalar_number_type(col_type) &&
+                          cte_scalar_number_type(scalar_type),
+                      type_msg);
+
+  // UNKNOWN rejects the row: guard both NULL flags before the typed
+  // loads (the load of a NULL entry is an error, not a rejection).
+  const Uint32 scalar_pos = 0;
+  const Uint32 R_COL = 1, R_SCALAR = 2, R_CONST = 3;
+  require_prm(code.branch_linked_isnull(col_pos, fail_label) == 0 &&
+                  code.branch_linked_isnull(scalar_pos, fail_label) == 0,
+              "CTE scalar filter: failed to emit a NULL guard.");
+  require_prm(code.read_linked_column_to_reg(R_COL, col_pos,
+                                             (Uint32)col_type) == 0 &&
+                  code.read_linked_column_to_reg(R_SCALAR, scalar_pos,
+                                                 (Uint32)scalar_type) == 0,
+              "CTE scalar filter: a typed load failed.");
+  if (constant != NULL)
+  {
+    int rc = code.load_double_const(R_CONST, constant_value);
+    if (rc == 0)
+    {
+      switch (arith) {
+      case T_PLUS:
+        rc = code.add_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_MULTIPLY:
+        rc = code.mul_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_SLASH:
+        rc = code.div_reg(R_SCALAR, R_SCALAR, R_CONST);
+        break;
+      case T_MINUS:
+        rc = scalar_is_first ? code.sub_reg(R_SCALAR, R_SCALAR, R_CONST)
+                             : code.sub_reg(R_SCALAR, R_CONST, R_SCALAR);
+        break;
+      default:
+        rc = -1;
+      }
+    }
+    require_prm(rc == 0,
+                "CTE scalar filter: failed to emit the arithmetic.");
+  }
+
+  // The register branches are named for what they test, so each rejects
+  // on the opposite of the SQL operator, as the column against column
+  // comparisons of emit_cte_lookup_filter do.
+  const Uint32 RL = col_is_left ? R_COL : R_SCALAR;
+  const Uint32 RR = col_is_left ? R_SCALAR : R_COL;
+  int rc = -1;
+  switch (atom->op) {
+  case T_EQUALS:     rc = code.branch_ne(RL, RR, fail_label); break;
+  case T_NOT_EQUALS: rc = code.branch_eq(RL, RR, fail_label); break;
+  case T_LT:         rc = code.branch_ge(RL, RR, fail_label); break;
+  case T_LE:         rc = code.branch_gt(RL, RR, fail_label); break;
+  case T_GT:         rc = code.branch_le(RL, RR, fail_label); break;
+  case T_GE:         rc = code.branch_lt(RL, RR, fail_label); break;
+  default:
+    require_prm(false, "CTE scalar filter: unsupported operator.");
+  }
+  require_prm(rc == 0, "CTE scalar filter: failed to emit the branch.");
+}
+
 // Compile a main-query WHERE filter on a CTE_LOOKUP child into an
 // NdbInterpretedCode program of branch_linked_* instructions.  The
 // filter evaluates against DBLQH's linked-attr buffer for the CTE
@@ -19306,7 +20808,8 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
                                        QueryScope& scope,
                                        Uint32 op_idx,
                                        NdbDictionary::Table* virtTab,
-                                       ConditionalExpression* where_ce)
+                                       ConditionalExpression* where_ce,
+                                       NdbDictionary::Table** all_virt_tabs)
 {
   require_run(virtTab != NULL,
               "CTE_LOOKUP filter requires a virtual table descriptor.");
@@ -19349,6 +20852,14 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     if (has_linked_attach) {
       linked_base = jplan.num_linked_projs;
     }
+  }
+  // RONDB-1124: the filter of a scanCte root that reads the result of
+  // another CTE (emit_root_op set m_filter_linked_cte): DBLQH puts that
+  // CTE's outputs in front of the scanned CTE's own columns.
+  if (m_filter_linked_cte >= 0 && op_idx == 0) {
+    ronsql_require_bug(linked_base == 0,
+                       "A scanCte root has linked parent columns.");
+    linked_base = m_filter_linked_cte_cols;
   }
 
   // Find-only linked-projection position for an ancestor column
@@ -19472,6 +20983,14 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     require_prm(left != NULL && right != NULL,
                 "CTE_LOOKUP filter: comparison has NULL operand.");
 
+    // RONDB-1124: an output of the scanned CTE against the result of a
+    // subquery that reads a CTE.
+    if (ce_has_cte_scalar(left) || ce_has_cte_scalar(right)) {
+      emit_cte_scalar_comparison(code, scope, op_idx, virtTab, atom,
+                                 linked_base, fail_label);
+      return;
+    }
+
     // Phase I.3 → i26 (W2 typed upgrade + W6 parent sides):
     // column-vs-column via typed register loads.  Each side is either
     // an output of THIS CTE (buffer position = linked_base +
@@ -19488,6 +21007,9 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
     // This flips rpr-P1 (CTE-own-output col-vs-col beyond Bigint),
     // sc-P1 (real-vs-scalar-CTE watermarks) and srb-P11 (DATE
     // watermark).
+    // RONDB-1124: a side may also be an output of the first table's
+    // CTE, a linked projection too, typed by that CTE's virtual column:
+    // a comparison between the outputs of two CTEs.
     if (left->op == T_IDENTIFIER && right->op == T_IDENTIFIER) {
       require_run(scope.resolved_columns != NULL,
                   "CTE_LOOKUP filter: missing resolved columns.");
@@ -19527,11 +21049,23 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
           out_col = ref.dict_column;
           return;
         }
+        // RONDB-1124: an output of the first table's CTE, which rides
+        // the linked projections like a stored column of a table above
+        // (upper_cte_filter_column(), which refuses any other CTE).
+        if (ref.kind ==
+                QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+            ref.join_op_idx != op_idx) {
+          const NdbDictionary::Column* vc = upper_cte_filter_column(
+              scope, op_idx, cidx, all_virt_tabs, out_pos);
+          out_type = vc->getType();
+          out_col = vc;
+          return;
+        }
         require_prm(false,
                     "CTE_LOOKUP filter col-vs-col: column must be an "
-                    "output of this CTE or a tree-ancestor real-table "
-                    "column.  Cross-CTE and sibling-branch comparisons "
-                    "not yet supported.");
+                    "output of this CTE, an output of the first table's "
+                    "CTE or a column of a table above this CTE.  "
+                    "Sibling-branch comparisons are not yet supported.");
       };
       Uint32 pos_l = 0, pos_r = 0;
       NdbDictionary::Column::Type type_l = NdbDictionary::Column::Bigint;
@@ -19837,6 +21371,78 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
       }
       require_prm(anc_rc == 0,
                   "CTE_LOOKUP filter: failed to emit ancestor branch.");
+      return;
+    }
+
+    // RONDB-1124: a column of the first table's CTE against a constant.
+    // classify_where_by_table sends such an atom here only inside a
+    // conjunct that also compares the two CTEs (an OR).  The column is
+    // loaded into a typed register, as in the column-against-column arm,
+    // and the constant as a DOUBLE: the data node compares integers and
+    // doubles that way.  A string, a temporal value and a DECIMAL GROUP
+    // BY column are refused.
+    if (col_ref.kind == QueryScope::ResolvedColumnRef::Kind::CteResultColumn &&
+        col_ref.join_op_idx != op_idx) {
+      Uint32 upper_pos = 0;
+      const NdbDictionary::Column* upper_vc = upper_cte_filter_column(
+          scope, op_idx, col_idx, all_virt_tabs, upper_pos);
+      const NdbDictionary::Column::Type upper_type = upper_vc->getType();
+      bool upper_packed = false;
+      require_unsupported(
+          is_typed_reg_loadable(upper_type) &&
+              upper_type != NdbDictionary::Column::Date &&
+              temporal_cte_source(scope, col_idx, upper_packed) == NULL &&
+              (const_side->op == T_INT || const_side->op == T_FLOAT),
+          "Beside a comparison between the outputs of two CTEs in an OR, a "
+          "column of the first CTE is compared with a numeric constant "
+          "only, and the column must be an integer, FLOAT or DOUBLE.");
+      double upper_const = 0.0;
+      if (const_side->op == T_INT) {
+        // Exact as a DOUBLE up to 2^53.
+        const Int64 v = const_side->constant_integer;
+        require_unsupported(v >= -(Int64(1) << 53) && v <= (Int64(1) << 53),
+                            "An integer constant beyond 2^53 beside a "
+                            "comparison between the outputs of two CTEs is "
+                            "not supported.");
+        upper_const = double(v);
+      } else {
+        upper_const = const_side->constant_float.dbl;
+      }
+      const Uint32 UR1 = 1, UR2 = 2;
+      require_prm(code.branch_linked_isnull(upper_pos, fail_label) == 0 &&
+                      code.read_linked_column_to_reg(
+                          UR1, upper_pos, (Uint32)upper_type) == 0 &&
+                      code.load_double_const(UR2, upper_const) == 0,
+                  "CTE_LOOKUP filter: failed to load a column of the first "
+                  "table's CTE or its constant.");
+      TokenKind upper_op = atom->op;
+      if (swapped) {
+        switch (upper_op) {
+        case T_LT: upper_op = T_GT; break;
+        case T_LE: upper_op = T_GE; break;
+        case T_GT: upper_op = T_LT; break;
+        case T_GE: upper_op = T_LE; break;
+        default: break;
+        }
+      }
+      // The register branches are not inverted: branch_ne(L, R) rejects
+      // when L != R, which keeps =.
+      int upper_rc = -1;
+      switch (upper_op) {
+      case T_EQUALS:     upper_rc = code.branch_ne(UR1, UR2, fail_label); break;
+      case T_NOT_EQUALS: upper_rc = code.branch_eq(UR1, UR2, fail_label); break;
+      case T_LT:         upper_rc = code.branch_ge(UR1, UR2, fail_label); break;
+      case T_LE:         upper_rc = code.branch_gt(UR1, UR2, fail_label); break;
+      case T_GT:         upper_rc = code.branch_le(UR1, UR2, fail_label); break;
+      case T_GE:         upper_rc = code.branch_lt(UR1, UR2, fail_label); break;
+      default:
+        require_prm(false,
+                    "CTE_LOOKUP filter: unsupported operator on a column of "
+                    "the first table's CTE.");
+      }
+      require_prm(upper_rc == 0,
+                  "CTE_LOOKUP filter: failed to emit the branch on a column "
+                  "of the first table's CTE.");
       return;
     }
 
@@ -20292,6 +21898,68 @@ RonSQLPreparer::check_cte_join_key_types(
   }
 }
 
+/**
+ * Dynamic first match (dynamic_first_match_plan.md) for the NOT EXISTS
+ * leaves of this statement: the DYN_FIRST_MATCH hint, or without it
+ * RonSQLExecParams::dynamic_first_match (RDRS: RonSQL.DynamicFirstMatch).
+ */
+bool
+RonSQLPreparer::dynamic_first_match() const
+{
+  if (m_context.ast_root.dynamic_first_match >= 0)
+    return m_context.ast_root.dynamic_first_match == 1;
+  return m_conf.dynamic_first_match;
+}
+
+/*
+ * Parallel scans of a pushed join (RONDB-1124).
+ *
+ * DBSPJ runs a pushed join with one worker per fragment of the first table
+ * (an aggregating join; FRAGS_PER_WORKER bundles them), and a worker scans
+ * one table at a time: the first table for a batch of rows, then a joined
+ * table for that batch, and the scans of one joined table and those of the
+ * next never run at the same time.  When the NDB API asks for nothing, a
+ * worker starts all its fragments of the first table, and the scan of a
+ * joined table is "adaptive": DBSPJ starts with as many fragments as the
+ * worker has root fragments, one, and then follows its estimate of the
+ * rows the batch can take, which keeps a scan whose rows go on to another
+ * table at one fragment (TPC-H Q3: orders, about 990 rows a batch, about
+ * eight batches a worker; 55 ms, and 41 ms with four fragments at once).
+ *
+ * RonSQL asks for parallel scans of every table it scans, the first table
+ * (emit_root_op, and for a single-table CTE body the CTE loop of
+ * execute_join) and each scanned joined table
+ * (NdbQueryOptions::setParallelScans()): the statement may run a number
+ * of fragment scans at once, counted over all its workers.  The one scan
+ * that does not ask is the ordered one-row scan of a scalar MIN/MAX CTE
+ * body.  The number
+ * is PARALLEL_SCANS = n of the statement, a hint, or without the hint the
+ * data nodes' own: two per CPU of a data node times the data nodes
+ * (Dbtc::parallelScansBudget).
+ *
+ * DBTC, in the data node, decides the workers: no more than the number,
+ * so that each can scan one fragment at least.  With a number below the
+ * fragments of the first table it puts those fragments into fewer workers
+ * (an aggregating join), and the NDB API workers it does not use end with
+ * an empty result.  Each worker then scans number / workers fragments at
+ * once, on the first table and on each scanned joined table.  A first
+ * table that needs one worker (pruned to one fragment, or read by key)
+ * leaves the whole number to the joined tables.
+ *
+ * With a number below the data nodes that hold the first table, a worker
+ * holds fragments of several nodes, so PARALLEL_SCANS = 1 is one worker
+ * that scans one fragment at a time; each fragment is still scanned on a
+ * node that holds it.  The workers are not reduced for a statement whose
+ * main query scans a CTE.
+ *
+ * FRAGS_PER_WORKER, when given, is a lower bound on the fragments of the
+ * first table per worker.  It is the way to have few workers that each
+ * scan several fragments at once, and, with more fragments than one data
+ * node holds, to have the DBSPJ work of the statement on fewer data
+ * nodes: with all the fragments in one worker, on the node that
+ * coordinates the transaction when it holds one of them.
+ */
+
 // Emit every non-root op in scope.join_plan: linked keys from the parent,
 // optional WHERE filter, optional aggregator attachment (multi-leaf if
 // leafAggs[i] is non-null, else single-leaf at plan.agg_leaf_idx), and
@@ -20310,6 +21978,12 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     switch (op.match_type) {
     case JoinOp::ANTI_JOIN:
       opts.setMatchType(NdbQueryOptions::MatchNullOnly);
+      // Dynamic first match (dynamic_first_match_plan.md): the data nodes
+      // use it on this leaf when its keys go to every fragment.
+      if (dynamic_first_match()) {
+        require_run(opts.setDynamicFirstMatch(true) == 0,
+                    "Failed to ask for dynamic first match.");
+      }
       break;
     case JoinOp::LEFT_OUTER:
       // MatchAll is the default (outer join) — no setMatchType needed
@@ -20317,18 +21991,32 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
     case JoinOp::INNER:
     default:
       opts.setMatchType(NdbQueryOptions::MatchNonNull);
+      // The semi-join of an EXISTS (exists_as_join): the setter ORs, so
+      // the leaf is MatchNonNull | MatchFirst, an inner join that ends each
+      // range at its first row.  MatchFirst alone would be outer-joined.
+      if (op.first_match)
+        opts.setMatchType(NdbQueryOptions::MatchFirst);
       break;
     }
 
     // When the tree parent differs from the key-source parent (chained
     // CTE_LOOKUPs — see QueryPlanner tree_parent_op_idx assignment — and
-    // the lookups QueryPlanner::chainForAggregation chains for an
-    // aggregation), explicitly pin the tree parent. The implicit parent
-    // from linkedValue would otherwise point at the key source, yielding
-    // a sibling-CTE topology that the SPJ protocol rejects.
+    // the lookups and index scans QueryPlanner::chainForAggregation chains
+    // for an aggregation), explicitly pin the tree parent. The implicit
+    // parent from linkedValue would otherwise point at the key source,
+    // yielding a sibling-CTE topology that the SPJ protocol rejects.
     if (op.tree_parent_op_idx != op.parent_op_idx) {
       require_run(opts.setParent(opDefs[op.tree_parent_op_idx]) == 0,
                   "Failed to set tree parent override.");
+    }
+
+    // Parallel scans of a scanned joined table (the comment above this
+    // function): PARALLEL_SCANS = n of the statement, or 0, which leaves
+    // the number to the data nodes.
+    if (op.type == JoinOp::INDEX_SCAN) {
+      require_run(opts.setParallelScans(
+                      Uint32(m_context.ast_root.parallel_scans)) == 0,
+                  "Failed to ask for parallel scans of a joined table.");
     }
 
     // Per-key parent sources (non_aggregate_phase_6.md): each key links
@@ -20371,7 +22059,8 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
                   "CTE_LOOKUP filter requires a virtual table; missing "
                   "in emit context.");
       emit_cte_lookup_filter(cte_filter_code_storage, scope, i,
-                             cteVirtualTables[i], scope.join_where_ce[i]);
+                             cteVirtualTables[i], scope.join_where_ce[i],
+                             cteVirtualTables);
       set_where_filter(opts, cte_filter_code_storage,
                        "Failed to set interpreted code on CTE_LOOKUP "
                        "child.");
@@ -23291,6 +24980,15 @@ RonSQLPreparer::programAggregator(NdbAggregator* aggregator)
                                                 groupby->substr_len),
                       "Failed writing aggregation program. Please report a bug.");
     }
+    else if (groupby->extract_unit != 0)
+    {
+      // RONDB-1124: the data nodes group by the year of the date.
+      // check_extract_key_columns() has checked the column.
+      groupby_or_fail(aggregator,
+                      aggregator->GroupByExtract((Int32)col_ref.attr_id,
+                                                 groupby->extract_unit),
+                      "Failed writing aggregation program. Please report a bug.");
+    }
     else
     {
       groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
@@ -23955,6 +25653,12 @@ RonSQLPreparer::emit_cte_orderby_limit(QueryScope& scope,
       throw RonSQLPermanentError(
           RonSQLErrorClass::UNSUPPORTED,
           "CTE body ORDER BY over a subquery output.");
+    case Outputs::Type::EXPRESSION:
+      // Context::expression_output() refuses it in a CTE body.
+      ronsql_bug("A CTE body has an expression output.");
+    case Outputs::Type::COLUMN_EXPRESSION:
+      // Context::column_expression_output() refuses it in a CTE body.
+      ronsql_bug("A CTE body has a column expression output.");
     }
 
     program_write_or_fail(cteAgg,
@@ -24171,6 +25875,16 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
                           "Failed writing aggregation program. "
                           "Please report a bug.");
         }
+        else if (groupby->extract_unit != 0)
+        {
+          // RONDB-1124: the data nodes group by the year of the date.
+          // check_extract_key_columns() has checked the column.
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByExtract((Int32)col_ref.attr_id,
+                                                     groupby->extract_unit),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
         else
         {
           groupby_or_fail(aggregator, aggregator->GroupBy(col_ref.attr_id),
@@ -24211,6 +25925,16 @@ RonSQLPreparer::programAggregator_join(QueryScope& scope,
                           aggregator->GroupByLinkedSubstr(
                               linked_proj_pos, col_ref.dict_column,
                               groupby->substr_pos, groupby->substr_len),
+                          "Failed writing aggregation program. "
+                          "Please report a bug.");
+        }
+        else if (groupby->extract_unit != 0)
+        {
+          // RONDB-1124, as for a column of the leaf above
+          groupby_or_fail(aggregator,
+                          aggregator->GroupByLinkedExtract(
+                              linked_proj_pos, col_ref.dict_column,
+                              groupby->extract_unit),
                           "Failed writing aggregation program. "
                           "Please report a bug.");
         }
@@ -25515,7 +27239,9 @@ RonSQLPreparer::print_join_plan_ops(QueryScope& scope, const char* line_prefix)
       out << "[ROOT] ";
     } else {
       switch (op.match_type) {
-      case JoinOp::INNER:      out << "[INNER] ";      break;
+      case JoinOp::INNER:
+        out << (op.first_match ? "[SEMI] " : "[INNER] ");
+        break;
       case JoinOp::LEFT_OUTER: out << "[LEFT JOIN] ";   break;
       case JoinOp::ANTI_JOIN:  out << "[ANTI] ";        break;
       }
@@ -25912,8 +27638,28 @@ RonSQLPreparer::print()
 
   if (m_context.ast_root.frags_per_worker > 0) {
     out << "FRAGS_PER_WORKER = " << m_context.ast_root.frags_per_worker
-        << " (requested; the NDB API normalizes to a power of two <= 8 and"
-           " may clamp or ignore it)\n\n";
+        << " (requested; the NDB API normalizes to a power of two that"
+           " divides the fragments of the first table and may ignore it;"
+           " with more fragments than one data node holds, a worker runs"
+           " on one node for fragments of several)\n\n";
+  }
+  if (m_context.ast_root.dynamic_first_match >= 0) {
+    out << "DYN_FIRST_MATCH = " << m_context.ast_root.dynamic_first_match
+        << " (a NOT EXISTS joined to its inner table, when the inner table"
+           " is not partitioned by the join key: "
+        << (m_context.ast_root.dynamic_first_match == 1
+                ? "each batch of keys to one fragment first, the keys it did"
+                  " not match to the others"
+                : "every key to every fragment at once")
+        << ")\n\n";
+  }
+  if (m_context.ast_root.parallel_scans > 0) {
+    out << "PARALLEL_SCANS = " << m_context.ast_root.parallel_scans
+        << " (the fragment scans the statement may run at once; its workers"
+           " share them for each table that is scanned, and below the"
+           " fragments of the first table the data node puts those into"
+           " fewer workers. Without the hint the data nodes take two per"
+           " CPU times their number)\n\n";
   }
 
   // RONDB-1124 M1.3: the collect form ran as its body (collapse_collect_cte).
@@ -25931,12 +27677,30 @@ RonSQLPreparer::print()
            " rows, so the query runs over its tables and WHERE.\n\n";
   }
   // RONDB-1167: the NOT EXISTS subquery became an anti-join
-  // (not_exists_as_anti_join).
+  // (exists_as_join).
   if (m_anti_join_exists.c_str() != NULL) {
     out << "NOT EXISTS on '" << m_anti_join_exists.c_str()
         << "' runs as an anti-join: an index scan of '"
         << m_anti_join_exists.c_str() << "' as the last joined table, which"
            " gives the aggregation the rows without a match.\n\n";
+  }
+  // The EXISTS subquery became a semi-join or an inner join
+  // (exists_as_join).
+  if (m_semi_join_exists.c_str() != NULL) {
+    if (m_semi_join_lookup) {
+      out << "EXISTS on '" << m_semi_join_exists.c_str()
+          << "' runs as an inner join: its correlation columns are the"
+             " whole primary key or a unique index of '"
+          << m_semi_join_exists.c_str() << "', so the lookup of a row"
+             " finds at most one row.\n\n";
+    } else {
+      out << "EXISTS on '" << m_semi_join_exists.c_str()
+          << "' runs as a semi-join: an index scan of '"
+          << m_semi_join_exists.c_str() << "' as the last joined table,"
+             " pruned to one partition for each row, which ends at the"
+             " first matching row and gives the aggregation one row for"
+             " each row with a match.\n\n";
+    }
   }
   // RONDB-1167: the derived table became a CTE (derived_table_to_cte).
   if (m_derived_table_cte.c_str() != NULL) {
@@ -26194,6 +27958,8 @@ RonSQLPreparer::print()
           if (outputs->column.substr_len != 0)
             out << " for " << outputs->column.substr_len;
         }
+        if (outputs->column.extract_unit != 0)
+          out << " EXTRACT YEAR";
         out << '\n';
       }
       break;
@@ -26202,6 +27968,12 @@ RonSQLPreparer::print()
       // AGGREGATE output; one that was not rewritten prints as written.
       out << "SELECT-LIST ";
       print_subquery_source(outputs->subquery_agg.stmt);
+      break;
+    case Outputs::Type::EXPRESSION:
+      // RONDB-1124: computed from the aggregate results of each group.
+      out << "CLIENT-SIDE CALCULATION: ";
+      print_output_expression(out, outputs->expression.expr);
+      out << '\n';
       break;
     default:
       // E-1: fail the statement, not the process.
@@ -26233,6 +28005,8 @@ RonSQLPreparer::print()
         if (groupby->substr_len != 0)
           out << " for " << groupby->substr_len;
       }
+      if (groupby->extract_unit != 0)
+        out << " EXTRACT YEAR";
       out << '\n';
       groupby = groupby->next;
     }
@@ -26707,6 +28481,16 @@ RonSQLPreparer::print(struct ConditionalExpression* ce,
     out << "SCALAR ";
     print_subquery_source(ce->subquery.stmt);
     return;
+  case I_CTE_SCALAR:
+    {
+      // RONDB-1124: the subquery is a CTE of the statement; the filter
+      // of the main query's CTE scan reads its result.
+      const CteDefinition* cte = m_context.ast_root.cte_list;
+      for (Uint32 i = cte_scalar_def_idx(ce); i > 0; i--) cte = cte->next;
+      out << "RESULT OF CTE " << quoted_identifier(LexString(cte->name))
+          << '\n';
+    }
+    return;
   case T_EXISTS:
     out << "EXISTS ";
     print_subquery_source(ce->subquery.stmt);
@@ -26798,6 +28582,62 @@ RonSQLPreparer::print_arg_list(struct ConditionalExpression* list,
       ? prefix.concat(LexString{"   ", 3}, m_amalloc)
       : prefix.concat(LexString{"│  ", 5}, m_amalloc);
   print(list->args.left, prefix_arg);
+}
+
+void
+RonSQLPreparer::print_output_expression(std::basic_ostream<char>& out,
+                                        const ConditionalExpression* expr)
+{
+  ronsql_require_bug(expr != NULL && m_main_scope.agg != NULL,
+                     "EXPLAIN: an expression output has no tree or no "
+                     "aggregate compiler.");
+  switch (expr->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+    out << "A" << expr->having_agg.agg_index << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index);
+    return;
+  case T_AVG:
+    out << "(A" << expr->having_agg.agg_index << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index);
+    out << " / A" << expr->having_agg.agg_index2 << ":";
+    m_main_scope.agg->print_aggregate(expr->having_agg.agg_index2);
+    out << ")";
+    return;
+  case T_INT:
+    out << expr->constant_integer;
+    return;
+  case T_FLOAT:
+    out << expr->constant_float.ls;
+    return;
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+  {
+    const char* op_text = " + ";
+    if (expr->op == T_MINUS) op_text = " - ";
+    if (expr->op == T_MULTIPLY) op_text = " * ";
+    if (expr->op == T_SLASH) op_text = " / ";
+    if (expr->args.left == NULL)
+    {
+      out << "-";
+      print_output_expression(out, expr->args.right);
+      return;
+    }
+    out << "(";
+    print_output_expression(out, expr->args.left);
+    out << op_text;
+    print_output_expression(out, expr->args.right);
+    out << ")";
+    return;
+  }
+  default:
+    require_bug(false, "EXPLAIN: an expression output has an unknown node.");
+  }
 }
 
 // One line naming a subquery by its table.  EXPLAIN runs no subquery.
@@ -27153,6 +28993,99 @@ RonSQLPreparer::Context::orderby_substring(
       "SELECT list an alias and use the alias in ORDER BY.");
 }
 
+// True if the tree of an EXPRESSION output has an aggregate.
+static bool
+output_expression_has_aggregate(const ConditionalExpression* expr)
+{
+  if (expr == NULL) return false;
+  switch (expr->op)
+  {
+  case T_SUM:
+  case T_MIN:
+  case T_MAX:
+  case T_COUNT:
+  case T_AVG:
+    return true;
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+    return output_expression_has_aggregate(expr->args.left) ||
+           output_expression_has_aggregate(expr->args.right);
+  default:
+    return false;
+  }
+}
+
+void
+RonSQLPreparer::Context::expression_output(
+    const struct ConditionalExpression* expr)
+{
+  // The outputs of a CTE body are the columns of the CTE, each a GROUP BY
+  // column or one aggregate, and a subquery gives the value of one
+  // aggregate; a derived table is merged or becomes a CTE.
+  if (m_subquery_depth > 0)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "Arithmetic over aggregates in the SELECT list is only supported "
+        "in the outer query, not in a CTE body, a derived table or a "
+        "subquery.");
+  if (!output_expression_has_aggregate(expr))
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "An expression in the SELECT list needs an aggregate function, as "
+        "in SUM(x) / 7.");
+}
+
+Uint32
+RonSQLPreparer::Context::extract_key(TokenKind interval_type)
+{
+  if (interval_type != T_YEAR)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "EXTRACT in the SELECT list or in GROUP BY is supported for the "
+        "unit YEAR only.");
+  // As for a SUBSTRING key (substring_key()): the outputs and the GROUP BY
+  // keys of a CTE body are the columns of the CTE, typed from the columns
+  // they name.  The body of a derived table is folded into the query around
+  // it (merge_derived_table()), where an EXTRACT output becomes an output
+  // or a key of that query; a body that becomes a CTE instead is checked
+  // then (derived_table_to_cte()).
+  if (m_subquery_depth > 0 && m_subquery_depth != m_derived_depth)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "EXTRACT in the SELECT list or in GROUP BY is only supported in "
+        "the outer query and in a derived table, not in a CTE body or "
+        "subquery.");
+  return AGG_GB_EXTRACT_YEAR;
+}
+
+void
+RonSQLPreparer::Context::column_expression_output()
+{
+  // Only merge_derived_table() knows what to do with such an output: it
+  // puts the expression into the aggregate functions of the query on the
+  // derived table.  A statement returns groups or columns, not values
+  // computed for each row.
+  if (m_subquery_depth == 0 || m_subquery_depth != m_derived_depth)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::UNSUPPORTED,
+        "Arithmetic over columns in a SELECT list is supported only in a "
+        "derived table whose query uses the output in an aggregate "
+        "function, as in SELECT SUM(s.x) FROM (SELECT a * b AS x FROM t) "
+        "AS s. Elsewhere, put the arithmetic inside the aggregate function, "
+        "as in SUM(a * b).");
+}
+
+void
+RonSQLPreparer::Context::orderby_extract()
+{
+  throw RonSQLPermanentError(
+      RonSQLErrorClass::UNSUPPORTED,
+      "ORDER BY EXTRACT(...) is not supported. Give the EXTRACT in the "
+      "SELECT list an alias and use the alias in ORDER BY.");
+}
+
 /*
  * value BETWEEN low AND high is value >= low AND value <= high, and
  * value NOT BETWEEN low AND high is value < low OR value > high.  Both hold
@@ -27402,9 +29335,16 @@ RonSQLPreparer::Context::inner_select(
   stmt->having_expression = having;
   stmt->orderby_columns = orderby;
   stmt->limit = limit;
-  /* FRAGS_PER_WORKER is a main-statement-only hint. */
+  /* FRAGS_PER_WORKER, PARALLEL_SCANS and DYN_FIRST_MATCH are
+   * main-statement-only hints. */
   stmt->frags_per_worker = 0;
+  stmt->parallel_scans = 0;
+  stmt->dynamic_first_match = -1;
   stmt->is_single_row_cte = false;
+  stmt->is_scalar_subquery_cte = false;
+  // The scope the body was parsed in: enter_subquery() made it, and
+  // leave_subquery() runs after this.
+  stmt->access_scope = m_collect_access ? m_access_scope : 0;
   stmt->sql_begin = sql_begin;
   stmt->sql_end = sql_end;
   return stmt;

@@ -294,18 +294,29 @@ class NdbQueryOptionsImpl {
         m_linkedProjection(0),
         m_maxRows(0),
         m_fragsPerWorker(0),
+        m_hasParallelScans(false),
+        m_parallelScans(0),
+        m_dynamicFirstMatch(false),
         m_hasCteKeyPositions(false),
-        m_numCteKeyPositions(0) {}
+        m_numCteKeyPositions(0),
+        m_hasCteScanLinkedCte(false),
+        m_cteScanLinkedCteId(0) {}
   NdbQueryOptionsImpl(const NdbQueryOptionsImpl &);
   ~NdbQueryOptionsImpl();
 
   NdbQueryOptions::ScanOrdering getOrdering() const { return m_scanOrder; }
   Uint32 getMaxRows() const { return m_maxRows; }
   Uint32 getFragsPerWorker() const { return m_fragsPerWorker; }
+  bool hasParallelScans() const { return m_hasParallelScans; }
+  Uint32 getParallelScans() const { return m_parallelScans; }
+  bool isDynamicFirstMatch() const { return m_dynamicFirstMatch; }
 
   bool hasCteKeyPositions() const { return m_hasCteKeyPositions; }
   Uint32 getNumCteKeyPositions() const { return m_numCteKeyPositions; }
   const Uint32 *getCteKeyPositions() const { return m_cteKeyPositions; }
+
+  bool hasCteScanLinkedCte() const { return m_hasCteScanLinkedCte; }
+  Uint32 getCteScanLinkedCteId() const { return m_cteScanLinkedCteId; }
 
   bool hasAggregation() const { return m_aggProgramBuffer != nullptr; }
   const Uint32 *getAggProgramBuffer() const { return m_aggProgramBuffer; }
@@ -356,6 +367,16 @@ class NdbQueryOptionsImpl {
   // SCAN_TABREQ storedProcId bits 16-17); normalized by the setter.
   Uint32 m_fragsPerWorker;
 
+  // Parallel scans asked for a scan operation, and the fragment scans the
+  // query may then run at once (0 = the data nodes' number).  See
+  // NdbQueryOptions::setParallelScans().
+  bool m_hasParallelScans;
+  Uint32 m_parallelScans;
+
+  // Dynamic first match asked for (NdbQueryOptions::setDynamicFirstMatch):
+  // QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH on a scan operation.
+  bool m_dynamicFirstMatch;
+
   // Single-row CTE subset keys (cte_single_row_kernel_plan.md):
   // projected-column position bound by each lookupCte key operand,
   // in key order.  m_hasCteKeyPositions distinguishes "declared with
@@ -365,6 +386,11 @@ class NdbQueryOptionsImpl {
   bool m_hasCteKeyPositions;
   Uint32 m_numCteKeyPositions;
   Uint32 m_cteKeyPositions[16];
+
+  // RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the CTE without
+  // GROUP BY whose result the filter of a scanCte reads as linked columns.
+  bool m_hasCteScanLinkedCte;
+  Uint32 m_cteScanLinkedCteId;
 
   /**
    * Assign NdbInterpretedCode by taking a deep copy of 'src'
@@ -511,6 +537,13 @@ class NdbQueryOperationDefImpl {
    * distribution key.
    */
   virtual bool hasParamInPruneKey() const { return false; }
+
+  /**
+   * True if this is a child index scan that serialization gave a prune
+   * pattern to one fragment (not a fanout interval): the range of each
+   * parent row goes to one fragment.  Set by appendPrunePattern().
+   */
+  virtual bool isPrunedToOneFragment() const { return false; }
 
   // Return 'true' if query type is a multi-row scan
   virtual bool isScanOperation() const = 0;
@@ -720,6 +753,10 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
 
   bool hasParamInPruneKey() const override { return m_paramInPruneKey; }
 
+  bool isPrunedToOneFragment() const override {
+    return m_prunedToOneFragment;
+  }
+
  protected:
   // Append pattern for creating complete range bounds to serialized code
   Uint32 appendBoundPattern(Uint32Buffer &serializedDef) const override;
@@ -775,6 +812,12 @@ class NdbQueryIndexScanOperationDefImpl : public NdbQueryScanOperationDefImpl {
    * prune key (the distribution key, or the base key on a fanout table).
    */
   bool m_paramInPruneKey;
+
+  /**
+   * True if appendPrunePattern() gave this child scan a prune pattern to
+   * one fragment (SF_PRUNE_PATTERN without SF_PRUNE_INTERVAL).
+   */
+  bool m_prunedToOneFragment;
 };  // class NdbQueryIndexScanOperationDefImpl
 
 class NdbQueryDefImpl {

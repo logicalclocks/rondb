@@ -1,0 +1,313 @@
+# RONDB-1124: arithmetic over aggregates in the SELECT list, as in
+# SUM(a) / SUM(b), 100.00 * SUM(a) / COUNT(*) or SUM(x) / 7.0 (TPC-H Q8,
+# Q14, Q17 and Q19).
+#
+# The data nodes compute the aggregates; the result printer computes the
+# value of each group from them, as it evaluates HAVING
+# (ResultPrinter::evaluate_expression_output): exactly, as a DECIMAL, over
+# integers and DECIMAL columns, and as a double as soon as an operand is
+# one.  An exact result shows the number of decimals MySQL gives it (the
+# larger one for + and -, the sum for *, that of the dividend plus 4 for
+# /) and is rounded once, half up.  An aggregate over an expression is a
+# double in RonSQL where it is a DECIMAL in MySQL (known difference Q-6),
+# so sa-16 and sa-17 compare at a fixed number of decimals.
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   sa-1   SUM(decimal) / 7.0, as TPC-H Q17 ends; EXPLAIN shows the output
+#   sa-2   100.00 * SUM(a) / SUM(b), as TPC-H Q14 is written
+#   sa-3   each operator, with GROUP BY; a division by zero is NULL
+#   sa-4   integers: SUM / COUNT has four decimals, + - * have none
+#   sa-5   AVG as an operand
+#   sa-6   unary minus and parentheses, also around a whole output
+#   sa-7   a NULL aggregate makes the result NULL
+#   sa-8   MIN and MAX, and a constant with one decimal
+#   sa-9   constants on both sides, and 0.0001 as a factor
+#   sa-10  ORDER BY the alias, descending, with LIMIT; NULL last
+#   sa-11  ORDER BY the alias, ascending, then a column; NULL first
+#   sa-12  beside a plain aggregate and HAVING on the same aggregate
+#   sa-13  doubles: the result is a double
+#   sa-14  in a join
+#   sa-15  in a main query over a CTE
+#   sa-16  the shape of TPC-H Q8: a CASE sum divided by a sum
+#   sa-17  the shape of TPC-H Q19: three CASE sums added
+#   sa-18  with EXTRACT(YEAR FROM d) as the GROUP BY key, as Q8 has it
+#   sa-19  in a query on a derived table, merged and as a CTE
+#
+# Refused, each with a message of its own unless it is a syntax error:
+#   sa-e1  in a CTE body
+#   sa-e2  in a subquery
+#   sa-e3  in a derived table
+#   sa-e4  an expression without an aggregate
+#   sa-e5  a column outside an aggregate (a syntax error)
+#   sa-e6  DIV and % (syntax errors)
+#   sa-e7  a MAX of a string column and of a date column as operand,
+#          refused when the statement is prepared: also for no rows
+#   sa-e8  the alias of the output in HAVING
+#   sa-e9  a constant with a fraction inside an aggregate (a syntax error)
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+# Group 4 has no quantity and no discount: a division by zero and a NULL
+# sum.  The doubles are sums of powers of two, so that they print alike.
+CREATE TABLE sa_t (
+  id INT NOT NULL PRIMARY KEY,
+  grp INT NOT NULL,
+  qty INT NOT NULL,
+  price DECIMAL(12,2) NOT NULL,
+  disc DECIMAL(4,2) NULL,
+  w DOUBLE NOT NULL,
+  d DATE NOT NULL,
+  pet VARCHAR(10) CHARACTER SET latin1 NOT NULL,
+  KEY grp_idx (grp)
+) ENGINE=NDB;
+INSERT INTO sa_t VALUES
+  (1, 1, 3, 10.50, 0.10, 0.5, '1995-03-01', 'ant'),
+  (2, 1, 4, 20.25, 0.05, 1.25, '1995-07-15', 'bee'),
+  (3, 1, 1, 7.77, 0.00, 2.0, '1996-01-02', 'cat'),
+  (4, 2, 2, 100.00, 0.20, 0.75, '1996-05-05', 'dog'),
+  (5, 2, 5, 33.33, NULL, 4.5, '1996-12-31', 'eel'),
+  (6, 2, 7, 0.01, 0.07, 8.0, '1997-02-02', 'fox'),
+  (7, 3, 9, 999.99, 0.01, 0.125, '1997-03-03', 'gnu'),
+  (8, 3, 6, 1234.56, 0.50, 16.0, '1997-04-04', 'hen'),
+  (9, 3, 8, 2.00, 0.25, 0.25, '1998-08-08', 'ibis'),
+  (10, 3, 3, 45.45, 0.10, 3.0, '1998-09-09', 'jay'),
+  (11, 4, 0, 5.00, NULL, 1.5, '1995-01-01', 'kiwi'),
+  (12, 4, 0, 6.50, NULL, 2.5, '1998-12-31', 'lynx');
+CREATE TABLE sa_g (
+  g INT NOT NULL PRIMARY KEY,
+  label CHAR(8) CHARACTER SET latin1 NOT NULL
+) ENGINE=NDB;
+INSERT INTO sa_g VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'),
+  (5, 'five');
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === sa-1: SUM(decimal) / 7.0 ===
+let $explain_greps=
+CLIENT-SIDE CALCULATION;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT SUM(price) / 7.0 AS avg_yearly FROM sa_t;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-2: 100.00 * SUM(a) / SUM(b) ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT 100.00 * SUM(price) / SUM(qty) AS a, 100.00 * SUM(disc) / SUM(price) AS b FROM sa_t;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-3: each operator, with GROUP BY; a division by zero ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(price) + SUM(qty) AS p, SUM(price) - SUM(qty) AS m, SUM(price) * SUM(qty) AS t, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-4: integers ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(qty) / COUNT(*) AS q, SUM(qty) + COUNT(*) AS p, COUNT(*) * 2 AS c2, SUM(qty) - 1 AS m1, COUNT(*) / 3 AS third FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-5: AVG as an operand ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, 0.2 * AVG(price) AS a, AVG(qty) + 1 AS b, AVG(price) / 2 AS c, AVG(disc) * 100 AS d FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-6: unary minus and parentheses ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT -SUM(price) AS n, (SUM(price) + SUM(qty)) / 2 AS h, -(SUM(qty) - 100) AS x, (SUM(price)) AS p, SUM(qty) - -COUNT(*) AS y FROM sa_t;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-7: a NULL aggregate ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(disc) * 2 AS a, SUM(price) + SUM(disc) AS b, -SUM(disc) AS c FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-8: MIN and MAX ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, MAX(price) - MIN(price) AS spread, MAX(qty) * 1.5 AS m, MIN(qty) + MAX(qty) AS s FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-9: constants on both sides ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT 1 + SUM(qty) * 2 - 3 AS a, 2 * (SUM(qty) + 1) AS b, SUM(price) * 0.0001 AS c, 0.5 * SUM(qty) AS d FROM sa_t;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-10: ORDER BY the alias, descending, with LIMIT ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp ORDER BY q DESC LIMIT 3;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-11: ORDER BY the alias, ascending, then a column ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, COUNT(*) / 2 AS half, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY grp ORDER BY q, grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-12: beside a plain aggregate and HAVING ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(qty) AS s, SUM(qty) / 2 AS h, COUNT(*) AS c FROM sa_t GROUP BY grp HAVING SUM(qty) > 0 ORDER BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-13: doubles ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(w) / 2 AS a, SUM(w) * SUM(qty) AS b, SUM(w) + 0.5 AS c FROM sa_t GROUP BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-14: in a join ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT g.label, SUM(t.price) / SUM(t.qty) AS q, SUM(t.qty) * 2 AS d FROM sa_g AS g JOIN sa_t AS t ON t.grp = g.g WHERE g.g < 4 GROUP BY g.label ORDER BY g.label;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-15: in a main query over a CTE ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+WITH x AS (SELECT grp AS k, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) SELECT SUM(x.q) + SUM(x.n) AS a, MAX(x.q) - MIN(x.q) AS spread FROM x;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-16: the shape of TPC-H Q8, compared at six decimals ===
+--let $canonicalization_perl=s/(-?[0-9]+\.[0-9]+)/sprintf("%.6f", \$1)/ge;s/\.0+(?![0-9])//g;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT grp, SUM(CASE WHEN qty > 3 THEN price * (1 - disc) ELSE 0 END) / SUM(price * (1 - disc)) AS mkt_share FROM sa_t WHERE disc IS NOT NULL GROUP BY grp ORDER BY grp;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-17: the shape of TPC-H Q19, compared at four decimals ===
+--let $canonicalization_perl=s/(-?[0-9]+\.[0-9]+)/sprintf("%.4f", \$1)/ge;s/\.0+(?![0-9])//g;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN grp = 1 THEN price * (1 - disc) ELSE 0 END) + SUM(CASE WHEN grp = 2 THEN price * (1 - disc) ELSE 0 END) + SUM(CASE WHEN grp = 3 THEN price * (1 - disc) ELSE 0 END) AS revenue FROM sa_t WHERE disc IS NOT NULL;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-18: with the year of a date as the GROUP BY key ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM d) AS y, SUM(qty) / COUNT(*) AS a, SUM(price) / SUM(qty) AS q FROM sa_t GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-19: in a query on a derived table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT s.g, SUM(s.q) / 2 AS h, SUM(s.q) / COUNT(*) AS a FROM (SELECT grp AS g, qty AS q FROM sa_t WHERE id <> 7) AS s GROUP BY s.g ORDER BY s.g;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sa.sql
+--write_file $QUERY_FILE
+SELECT SUM(s.q) + SUM(s.n) AS a, MAX(s.q) - MIN(s.q) AS spread FROM (SELECT grp AS g, SUM(qty) AS q, COUNT(*) AS n FROM sa_t GROUP BY grp) AS s;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-e1: in a CTE body ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT grp AS k, SUM(qty) / 2 AS h FROM sa_t GROUP BY grp) SELECT COUNT(*) AS c FROM x;" 2>&1
+
+--echo
+--echo === sa-e2: in a subquery ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM sa_t WHERE qty > (SELECT SUM(qty) / 2 FROM sa_t);" 2>&1
+
+--echo
+--echo === sa-e3: in a derived table ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.h FROM (SELECT SUM(qty) / 2 AS h FROM sa_t) AS s;" 2>&1
+
+--echo
+--echo === sa-e4: an expression without an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT 1 + 2 AS a FROM sa_t;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c, (3) AS a FROM sa_t;" 2>&1
+
+--echo
+--echo === sa-e5: a column outside an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT grp, SUM(qty) / grp AS a FROM sa_t GROUP BY grp;" 2>&1
+
+--echo
+--echo === sa-e6: DIV and % ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(qty) DIV 2 AS a FROM sa_t;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(qty) % 2 AS a FROM sa_t;" 2>&1
+
+--echo
+--echo === sa-e7: a MAX of a string column and of a date column as operand ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(pet) + 1 AS a FROM sa_t;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(d) + 0 AS a FROM sa_t;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT grp, 2 * (MIN(pet) - 1) AS a FROM sa_t WHERE id < 0 GROUP BY grp;" 2>&1
+
+--echo
+--echo === sa-e8: the alias of the output in HAVING ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT grp, SUM(qty) / 2 AS h FROM sa_t GROUP BY grp HAVING h > 1;" 2>&1
+
+--echo
+--echo === sa-e9: a constant with a fraction inside an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(qty * 0.5) AS a FROM sa_t;" 2>&1
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE sa_g;
+DROP TABLE sa_t;
+--enable_warnings
+--enable_query_log

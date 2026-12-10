@@ -69,6 +69,12 @@ struct GBColTypeInfo {
   Uint16 substrPos;
   Uint16 substrLen;
   Uint32 srcTypeId;
+  /* kOpGroupKeyExtract: the key is a part of the date in the column,
+   * AGG_GB_EXTRACT_YEAR, or AGG_GB_EXTRACT_NONE for a key without this
+   * transform; set at Init.  Once published, typeId and maxBytes are
+   * those of the key, an UNSIGNED, and srcTypeId is the column's type,
+   * a DATE.  A key has this transform or substrPos, never both. */
+  Uint32 extractUnit;
 };
 
 /* Query-memory allocation for GBHashTable growth (bucket segments and

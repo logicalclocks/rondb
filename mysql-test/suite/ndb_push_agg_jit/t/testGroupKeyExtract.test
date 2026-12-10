@@ -1,0 +1,17 @@
+# Mirror of suite/ndb_push_agg/t/testGroupKeyExtract.test with the JIT active
+# (CompiledInterpreter=ON) — the JIT arm of the RONDB-1056
+# differential. Test logic lives ONLY in the sourced original.
+#
+# The recorded fallback delta below is the Phase 6-2 coverage pin for
+# this test: every JIT program reject it causes (join-agg, standalone
+# aggregation, scan filter — one count per compile attempt) is
+# counted. A change in EITHER direction is a coverage change:
+# investigate, then re-record deliberately.
+#
+# The kOpGroupKeyExtract word of a GROUP BY EXTRACT(YEAR ...) program is
+# skipped by the JIT (RONDB-1124): the interpreter applies it when it
+# builds the group key of a row, before the compiled program runs.
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+--source suite/ndb_push_agg/t/testGroupKeyExtract.test
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+       AS testGroupKeyExtract_jit_fallback_delta;

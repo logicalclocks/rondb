@@ -281,10 +281,80 @@ class NdbQueryOptions {
    * fragments per data node. Forced to 1 when any data node runs a
    * version without ndbd_support_joinagg_frags_per_worker().
    *
+   * A query that also asks for parallel scans (setParallelScans) may
+   * have more: up to all the root's fragments in one worker, clamped to
+   * a divisor of their number. A worker with more fragments than one
+   * data node holds makes one DBSPJ request for fragments of several
+   * nodes, so the DBSPJ work of the query runs on fewer data nodes, on
+   * one with all fragments in one worker: the node of the transaction
+   * coordinator when it holds one of the fragments. The fragments are
+   * still scanned on the nodes that hold them. The number is a lower
+   * bound: with fewer parallel scans allowed than workers, the workers
+   * get more fragments each.
+   *
    * @param frags Fragments per worker (0 = unset, meaning 1).
    * @return 0 if ok, -1 in case of error.
    */
   int setFragsPerWorker(Uint32 frags);
+
+  /**
+   * Give the query a number of fragment scans it may run at once, counted
+   * over all its DBSPJ requests.  Give every scan operation of a query
+   * the same number: it is the query's.
+   *
+   * DBTC decides how many DBSPJ requests the query gets: no more than the
+   * number, and no more than the API prepared (for an aggregate query one
+   * per root fragment, or fewer with setFragsPerWorker()).  Root
+   * fragments are put together in fewer requests until that holds.  Each
+   * request then scans number / requests fragments at once, at least
+   * one, on the root operation and on every scan operation after it.
+   * Only one scan operation of a request runs at a time, so each of them
+   * takes the same share.  A root that needs few requests (one fragment
+   * after pruning, or a key lookup) leaves the whole number to the scan
+   * operations after it.
+   *
+   * On a scan operation with a parent (a joined table that is scanned)
+   * this replaces the 'adaptive' scan: each request starting with as many
+   * fragments as it has root fragments and then following its estimate
+   * of the rows a batch can take, which keeps a scan whose rows go on to
+   * another operation at one fragment at a time.  On the root operation
+   * a request scans its root fragments a share at a time instead of all
+   * at once.
+   *
+   * The number is a limit: a scan pruned to a partition hash fanout
+   * interval reads the interval a share at a time when the share is
+   * smaller than the fanout.  Key lookups are not counted.  The requests
+   * are not reduced for a sorted root scan, for a query that scans a CTE,
+   * and for a query that does not aggregate (it has one request per data
+   * node); a request holds root fragments of one data node, so a query
+   * runs at least one fragment scan per data node.
+   *
+   * Data nodes that do not know the option ignore it: they start all
+   * root fragments of a request and scan the others adaptively.
+   *
+   * @param scans Fragment scans the query may run at once, at most 65535.
+   *              0 leaves the number to the data nodes: two per CPU of a
+   *              data node times the data nodes.
+   * @return 0 if ok, -1 in case of error.
+   */
+  int setParallelScans(Uint32 scans);
+
+  /**
+   * Dynamic first match (RONDB-1124, dynamic_first_match_plan.md) on a
+   * scan operation that is the leaf of an existence join: the anti-join
+   * (setMatchType(MatchNullOnly)) of an aggregation, NOT EXISTS.  When
+   * the inner table is not partitioned by the join key, every key goes to
+   * every fragment.  With this option DBSPJ sends each batch of keys to
+   * one fragment first and to the other fragments only the keys that
+   * fragment did not match: fewer index probes, one more round per batch.
+   *
+   * It has no effect on any other operation, and data nodes that do not
+   * know it ignore it.  Off by default.
+   *
+   * @param enable true to ask for it.
+   * @return 0 if ok, -1 in case of error.
+   */
+  int setDynamicFirstMatch(bool enable);
 
   /**
    * Declare which projected columns of a SINGLE-ROW CTE the key
@@ -307,6 +377,33 @@ class NdbQueryOptions {
    * @return 0 if ok, -1 in case of error.
    */
   int setCteKeyColumns(const Uint32 positions[], Uint32 count);
+
+  /**
+   * Let the filter of a scanCte() read the result of another CTE, one
+   * without GROUP BY (RONDB-1124): "WHERE v > (SELECT SUM(v) FROM cte)"
+   * with the subquery as a CTE of its own.
+   *
+   * The interpreted program of the scanCte (setInterpretedCode) then sees
+   * the P visible aggregates of CTE `cteId` as linked columns 0 to P-1,
+   * in the order of its aggregation program, and the columns of the
+   * scanned CTE after them, from linked column P.  An aggregate over no
+   * rows is NULL (a COUNT is 0).  Only the filter changes: the rows that
+   * the scan returns, its linked values and an aggregation that it feeds
+   * are those of the scanned CTE alone.
+   *
+   * CTE `cteId` must be defined (defineCte) with no GROUP BY columns and
+   * with QN_CteSubtreeNode::CTE_EXPORT_SCALAR in its flags: checked when
+   * the query is prepared for execution (error 4579), as is the version
+   * of the data nodes (error 4578).  It must not be the scanned CTE (the
+   * data nodes refuse the query, error 20004).  A scanCte in the body of
+   * a CTE must have `cteId` in that CTE's dependency mask; this is not
+   * checked, and a scan that starts before CTE `cteId` is complete fails
+   * the query (error 20024).
+   *
+   * @param cteId The CTE without GROUP BY whose result the filter reads.
+   * @return 0 if ok, else an error code.
+   */
+  int setCteScanLinkedCte(Uint32 cteId);
 
   int setParameters(const NdbQueryOperand *const parameters[]);
 

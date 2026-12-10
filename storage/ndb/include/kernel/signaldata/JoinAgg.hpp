@@ -141,6 +141,15 @@ struct JoinAggCompleteReq {
   Uint32 identWord;       // packIdentWord(queryTag, cteId, 0) — always
                           // set by 26.x DBTC; consumed when
                           // aggStateKey == RNIL.
+  /* RONDB-1124: an optional word of flags, present when the signal is
+   * SignalLengthWithFlags long.  DBTC sends it only to the DBLQH of its
+   * own node, which is the same version. */
+  Uint32 flags;
+  static constexpr Uint32 SignalLengthWithFlags = 10;
+  /* The CTE has no GROUP BY and a CTE scan's filter takes its result as
+   * linked columns: the owner returns the result in its
+   * JOIN_AGG_COMPLETE_CONF (ScalarValuesSectionNum). */
+  static constexpr Uint32 EXPORT_SCALAR_FLAG = 0x1;
 
   // Optional section: per-node aggStateKeys for CTE lookup forwarding.
   // Format: [nodeId1, aggKey1, ownerInstance1, ...] triples.
@@ -159,6 +168,14 @@ struct JoinAggCompleteConf {
   Uint32 requestId;
   Uint32 numResultRows;   // every group the state sent
   Uint32 resultBytes;     // bytes of the last batch
+
+  /* RONDB-1124: an optional section, sent only by the DBLQH of the DBTC
+   * node for a CTE whose JOIN_AGG_COMPLETE_REQ had EXPORT_SCALAR_FLAG: the
+   * visible aggregates of the scalar CTE as linked entries (CteLinkedAttr:
+   * two marker words, an AttributeHeader with the output's position as
+   * its id, the value; a NULL has no value), ready to stand in the
+   * subroutine region of a CTE_SCAN_REQ's AttrInfo. */
+  enum { ScalarValuesSectionNum = 0 };
 };
 
 struct JoinAggCompleteRef {
@@ -234,8 +251,23 @@ struct JoinAggNodeFailRep {
 
 // DBSPJ → DblqhProxy: inject a null-extended row for outer join aggregation
 // when DBSPJ skips LQHKEYREQ because the key is NULL.
+//
+// RONDB-1124: two forms, told apart by the signal length.
+// - SignalLength (8): section 0 is one row.
+// - BatchSignalLength (9): section 0 holds rowCount entries, each
+//   [length in words][that many words of one row].  DBSPJ sends this
+//   form for the unmatched parent rows of an aggregate scan leaf
+//   (Dbspj::handleAggLeafScanComplete), at most MaxBatchRows rows; it
+//   closes a batch at the row that takes it to MaxBatchWords words or
+//   more.  rowCount 0 is the one-row form.
+// One CONF or REF answers the signal in either form.  DBSPJ sends it to
+// LQH instances of its own node only, so the two blocks always run the
+// same version.
 struct JoinAggNullRowReq {
   static constexpr Uint32 SignalLength = 8;
+  static constexpr Uint32 BatchSignalLength = 9;
+  static constexpr Uint32 MaxBatchRows = 32;
+  static constexpr Uint32 MaxBatchWords = 4096;
   Uint32 senderRef;
   Uint32 aggStateKey;
   Uint32 transId[2];
@@ -249,7 +281,9 @@ struct JoinAggNullRowReq {
                         // (transId + identWord) and parks until the
                         // local SETUP processes.
   Uint32 coordinatorRef; // DBTC reference, retained across parked replay
-  // Long section 0: linked_attr_data (parent column values with table metadata)
+  Uint32 rowCount;      // BatchSignalLength only: rows in section 0
+  // Long section 0: linked_attr_data (parent column values with table
+  // metadata), one row or rowCount [length][row] entries
 };
 
 // DblqhProxy → DBSPJ: null-extended row has been processed

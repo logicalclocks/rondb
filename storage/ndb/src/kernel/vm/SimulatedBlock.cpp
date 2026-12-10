@@ -766,11 +766,39 @@ SimulatedBlock::setRecvQueryThreadDistance(Int32 query_thread_recv)
 #endif
 }
 
-void
+bool
 SimulatedBlock::setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive)
 {
 #ifdef NDBD_MULTITHREADED
-  mt_setConfMaxSignalsPerJBBReceive(max_signals_per_jbb_receive);
+  return mt_setConfMaxSignalsPerJBBReceive(max_signals_per_jbb_receive);
+#else
+  (void)max_signals_per_jbb_receive;
+  return false;
+#endif
+}
+
+Uint32 SimulatedBlock::getMaxSignalsPerRunReceive() {
+#ifdef NDBD_MULTITHREADED
+  return mt_getMaxSignalsPerRunReceive();
+#else
+  return 0;
+#endif
+}
+
+bool SimulatedBlock::setMaxSignalsPerRunOwn(Uint32 max_signals) {
+#ifdef NDBD_MULTITHREADED
+  return mt_setMaxSignalsPerRunOwn(max_signals);
+#else
+  (void)max_signals;
+  return false;
+#endif
+}
+
+Uint32 SimulatedBlock::getMaxSignalsPerRunOwn() {
+#ifdef NDBD_MULTITHREADED
+  return mt_getMaxSignalsPerRunOwn();
+#else
+  return 0;
 #endif
 }
 

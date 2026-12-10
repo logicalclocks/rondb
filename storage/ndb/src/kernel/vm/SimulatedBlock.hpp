@@ -759,7 +759,15 @@ class alignas(NDB_CL) SimulatedBlock
   void setTcQueryThreadDistance(Int32);
   void setRecvQueryThreadDistance(Int32);
 
-  void setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive);
+  /* RONDB-1124: the signals a receive thread executes before it polls
+   * its sockets, and the signals of a round that goes on with the signals
+   * the thread sent to itself (mt.cpp, run_own_signals).  The setters
+   * return whether the value was taken: only a build with
+   * DEBUG_SIGNAL_LOOP_TIME changes them in a running node.  0 in ndbd. */
+  bool setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive);
+  Uint32 getMaxSignalsPerRunReceive();
+  bool setMaxSignalsPerRunOwn(Uint32 max_signals);
+  Uint32 getMaxSignalsPerRunOwn();
   void setConfMaxSignalsBeforeWakeupOther(Uint32);
   void setConfMaxSignalsBeforeWakeupTc(Uint32);
   void setConfMaxSignalsBeforeWakeupReceiver(Uint32);

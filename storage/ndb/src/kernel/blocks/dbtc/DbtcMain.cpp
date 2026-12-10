@@ -58,6 +58,7 @@
 #include <signaldata/EventReport.hpp>
 #include <signaldata/FireTrigOrd.hpp>
 #include <signaldata/KeyInfo.hpp>
+#include <signaldata/LoadOrd.hpp>
 #include <signaldata/LqhKey.hpp>
 #include <signaldata/NFCompleteRep.hpp>
 #include <signaldata/NodeFailRep.hpp>
@@ -1540,6 +1541,12 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
 
   m_low_latency_trans = 0;
   ndb_mgm_get_int_parameter(p, CFG_DB_LOW_LATENCY, &m_low_latency_trans);
+
+  /* The CPUs of this data node, for parallelScansBudget() until THRMAN
+   * has sent its number. 0 when NumCPUs is not set. */
+  c_numCpus = 0;
+  ndb_mgm_get_int_parameter(p, CFG_DB_NUM_CPUS, &c_numCpus);
+  c_nodeParallelScans = 0;
 
   if (instance() == 1)
   {
@@ -17760,6 +17767,20 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
   const Uint32 ri = scanTabReq->requestInfo;
   const Uint32 schemaVersion = scanTabReq->tableSchemaVersion;
   const Uint32 transid1 = scanTabReq->transId1;
+  /**
+   * RONDB-1124: a pushed query that asks for parallel scans sets a flag
+   * and sends the parallel scans word after the optional words that are
+   * in use; the flags of those give its place
+   * (ScanTabReq::getParallelScansPos). The flag without the word (a
+   * signal too short for it) is taken as not asked. Read here, while the
+   * length in the signal header is that of the request.
+   */
+  const Uint32 parallelScansPos = ScanTabReq::getParallelScansPos(ri);
+  const bool parallelScansAsked =
+      ScanTabReq::getParallelScansFlag(scanTabReq->storedProcId) != 0 &&
+      signal->getLength() > parallelScansPos;
+  const Uint32 parallelScansWord =
+      parallelScansAsked ? signal->theData[parallelScansPos] : 0;
   AGGT(("AGGT(%u) SCAN_TABREQ recv tab=%u transid1=0x%x",
         instance(), scanTabReq->tableId, transid1));
   const Uint32 transid2 = scanTabReq->transId2;
@@ -18280,7 +18301,8 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
 
   errCode =
       initScanrec(scanptr, scanTabReq, scanParallel, apiPtr,
-                  numReceiverIds, apiConnectptr.i);
+                  numReceiverIds, apiConnectptr.i, parallelScansAsked,
+                  parallelScansWord);
   if (unlikely(errCode)) {
     jam();
     transP->apiScanRec = scanptr.i;
@@ -18520,7 +18542,9 @@ Dbtc::ScanFragRec::ScanFragRec()
 Uint32 Dbtc::initScanrec(ScanRecordPtr scanptr, const ScanTabReq *scanTabReq,
                          UintR scanParallel, const Uint32 apiPtr[],
                          Uint32 numReceiverIds,
-                         Uint32 apiConnectPtr) {
+                         Uint32 apiConnectPtr,
+                         bool parallelScansAsked,
+                         Uint32 parallelScansWord) {
   const UintR ri = scanTabReq->requestInfo;
   bool par_ordered_scan_flag = false;
   /* Ensure variables with impact on releaseScanResources are init:ed */
@@ -18645,9 +18669,26 @@ Uint32 Dbtc::initScanrec(ScanRecordPtr scanptr, const ScanTabReq *scanTabReq,
   ScanFragReq::setRingBufferShowMetaFragFlag(tmp,
                       ScanTabReq::getRingBufferShowMetaFlag(ri));
 
+  scanptr.p->m_parallelScansAsked = false;
+  scanptr.p->m_parallelScansHint = 0;
+  scanptr.p->m_parallelScansBudget = 0;
+  scanptr.p->m_spjRequestsTarget = 0;
+  scanptr.p->m_parallelScansShare = 0;
+  scanptr.p->m_requestsFixed = false;
+  scanptr.p->m_dbtcBundles = false;
   if (unlikely(ScanTabReq::getViaSPJFlag(ri))) {
     jam();
     scanptr.p->m_scan_block_no = DBSPJ;
+    if (parallelScansAsked) {
+      /* The parallel scans word of a pushed query that asks for
+       * parallel scans (execSCAN_TABREQ, startParallelScans). */
+      jam();
+      scanptr.p->m_parallelScansAsked = true;
+      scanptr.p->m_parallelScansHint =
+          ScanTabReq::getParallelScansNumber(parallelScansWord);
+      scanptr.p->m_requestsFixed =
+          ScanTabReq::getParallelScansRequestsFixed(parallelScansWord);
+    }
   }
   if (!ScanTabReq::getTTLOnlyExpiredFlag(ri)) {
     scanptr.p->m_ttl_purge_window_size = 0;
@@ -18991,6 +19032,11 @@ void Dbtc::execDIH_SCAN_TAB_CONF(Signal *signal, ScanRecordPtr scanptr,
   }
   ndbassert(scanptr.p->scanNextFragId == 0);
 
+  if (scanptr.p->m_parallelScansAsked) {
+    jam();
+    startParallelScans(scanptr, tfragCount);
+  }
+
   /* CTE compound queries require every fragment to be covered by a
    * DBSPJ worker: one instance per fragment, or — with fragsPerWorker
    * bundling — one instance per chunk of m_fragsPerWorker fragments.
@@ -19000,11 +19046,17 @@ void Dbtc::execDIH_SCAN_TAB_CONF(Signal *signal, ScanRecordPtr scanptr,
    * share of the fragments of every CTE body's table, given by the
    * fragments it holds (Dbspj::cteRootShareHolds), so the shares of
    * the missing workers would not be scanned.  The NDB API does not
-   * prune a query with CTEs. */
+   * prune a query with CTEs.
+   *
+   * RONDB-1124: when DBTC decides the bundles itself (m_dbtcBundles) it
+   * sizes them so that the workers the API prepared cover every
+   * fragment (sendDihGetNodesLab), whatever m_fragsPerWorker says: the
+   * wire carries at most 8 there. */
   if (unlikely(scanptr.p->m_numCtes > 0 &&
                (scanptr.p->m_scan_dist_key_flag ||
-                scanptr.p->scanParallel * scanptr.p->m_fragsPerWorker <
-                    tfragCount))) {
+                (!scanptr.p->m_dbtcBundles &&
+                 scanptr.p->scanParallel * scanptr.p->m_fragsPerWorker <
+                     tfragCount)))) {
     jam();
     abortScanLab(signal, scanptr, ZINVALID_KEY, true,
                  apiConnectptr);
@@ -19024,6 +19076,111 @@ void Dbtc::execDIH_SCAN_TAB_CONF(Signal *signal, ScanRecordPtr scanptr,
   jamDebug();
   sendDihGetNodesLab(signal, scanptr, apiConnectptr);
 }  // Dbtc::execDIH_SCAN_TAB_CONF()
+
+/**
+ * RONDB-1124: the fragment scans a pushed query may run at once, counted
+ * over all its DBSPJ requests.
+ *
+ * The API names the number (PARALLEL_SCANS of a RonSQL statement), or
+ * leaves it to the data nodes, 'hint' 0. It is then this node's number
+ * times the data nodes that are up; the other nodes are taken to be as
+ * this one, in CPUs and in load.
+ *
+ * This node's number comes from THRMAN, which keeps it from the total CPU
+ * usage of the block threads: two per CPU when they have CPU to spare,
+ * down to one eighth of that when they are busy
+ * (Thrman::calculate_parallel_scans, sent with UPD_QUERY_DIST_ORD every
+ * 100 ms). It is read once, when the query starts. Before THRMAN has sent
+ * it, and in a node where THRMAN does not send query distributions (no
+ * query threads), it is two per CPU (NumCPUs, or the block threads when
+ * that is not set).
+ */
+Uint32 Dbtc::parallelScansBudget(Uint32 hint) const {
+  if (hint != 0) {
+    return hint;
+  }
+  Uint32 nodeScans = c_nodeParallelScans;
+  if (nodeScans == 0) {
+    Uint32 cpus = c_numCpus;
+    if (cpus == 0) {
+      cpus = globalData.getBlockThreads();
+    }
+    if (cpus == 0) {
+      cpus = 1;
+    }
+    nodeScans = 2 * cpus;
+  }
+  Uint32 nodes = c_alive_nodes.count();
+  if (nodes == 0) {
+    nodes = 1;
+  }
+  return nodeScans * nodes;
+}
+
+bool Dbtc::allNodesSupportParallelScans() const {
+  return ndbd_support_parallel_scans(
+      getNodeVersionInfo().m_type[NodeInfo::DB].m_min_version);
+}
+
+/**
+ * RONDB-1124: the API asked for parallel scans of this pushed query
+ * (ScanTabReq::getParallelScansFlag). Called when the fragments to scan
+ * are known, 'fragCount' of them.
+ *
+ * DBTC takes the number of fragment scans the query may run at once. Each
+ * DBSPJ request of the query scans at least one fragment at a time, so the
+ * query must not get more requests than the number. The API prepared one
+ * request per root fragment (an aggregating join), or fewer with
+ * fragsPerWorker, or one per data node (a join that returns rows). When
+ * that is more than the number, DBTC puts the root fragments into fewer
+ * requests: it sets the MultiFrag flag, and sendDihGetNodesLab sizes its
+ * chunks for m_spjRequestsTarget. With a target below the number of data
+ * nodes a request holds fragments of several nodes. The requests the API
+ * prepared and DBTC does not use end with an empty result
+ * (sendFragScansLab).
+ *
+ * The target is also set when the API prepared fewer requests than there
+ * are fragments and the number allows them all: DBTC then makes exactly
+ * the requests prepared. That is how an API fragsPerWorker above 8, or
+ * above the fragments of one node, takes effect: the wire carries at most
+ * 8 (ScanTabReq::setFragsPerWorker), and the requests prepared say the
+ * rest.
+ *
+ * DBTC leaves the requests as the API prepared them, and as before this
+ * feature, when the API said they are fixed; when the query returns rows
+ * and has one request per fragment (the API sized the buffers of a
+ * request for one root fragment); and while a data node cannot take the
+ * request this would make.
+ */
+void Dbtc::startParallelScans(ScanRecordPtr scanptr, Uint32 fragCount) {
+  ScanRecord *const scanP = scanptr.p;
+  scanP->m_parallelScansBudget =
+      parallelScansBudget(scanP->m_parallelScansHint);
+
+  if (scanP->m_requestsFixed) {
+    jam();
+    return;
+  }
+  if (!scanP->m_joinAgg &&
+      !ScanFragReq::getMultiFragFlag(scanP->scanRequestInfo)) {
+    jam();
+    return;
+  }
+  if (unlikely(!allNodesSupportParallelScans())) {
+    jam();
+    return;
+  }
+  jam();
+  scanP->m_dbtcBundles = true;
+
+  const Uint32 prepared = MIN(scanP->scanParallel, fragCount);
+  const Uint32 target = MIN(scanP->m_parallelScansBudget, prepared);
+  if (target < fragCount) {
+    jam();
+    scanP->m_spjRequestsTarget = target;
+    ScanFragReq::setMultiFragFlag(scanP->scanRequestInfo, 1);
+  }
+}
 
 static int compareFragLocation(const void *a, const void *b) {
   const Dbtc::ScanFragLocation *fa = (const Dbtc::ScanFragLocation *)a;
@@ -19226,6 +19383,9 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
    * multiFrag scans could easily find fragId's to be included in
    * the same multiFragment SCAN_FRAGREQ
    */
+  /* The DBSPJ requests (SCAN_FRAGREQs) this scan gets: one per fragment,
+   * or with MultiFrag one per bundle of fragments, counted below. */
+  Uint32 spjRequests = scanP->scanNoFrag;
   if (unlikely(is_multi_spj_scan)) {
     jam();
     Uint32 i;
@@ -19238,9 +19398,15 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
      * m_fragsPerWorker node-local fragments its own SPJ instance.
      * All other MultiFrag scans use a single SPJ instance for the whole
      * scan, so all fragments on a node collapse into one bundle.
+     *
+     * RONDB-1124: a JoinAgg query that asked for parallel scans is
+     * chunked too when DBTC wants fewer requests than the API prepared
+     * (m_spjRequestsTarget, startParallelScans), and the chunk is then
+     * as large as that needs.
      */
     const bool chunkedJoinAgg =
-        scanP->m_joinAgg && scanP->m_fragsPerWorker > 1;
+        scanP->m_joinAgg &&
+        (scanP->m_fragsPerWorker > 1 || scanP->m_spjRequestsTarget != 0);
     const Uint32 spjInstance =
         chunkedJoinAgg ? 0 : (cspjInstanceRR++ % 120) + 1;
 
@@ -19276,13 +19442,57 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
     qsort(fragLocations, scanP->scanNoFrag, sizeof(ScanFragLocation),
           compareFragLocation);
 
-    if (chunkedJoinAgg) {
+    /* The runs of fragments with one primary node, and the longest. A
+     * scan that is not chunked gets one request per run. */
+    Uint32 nodeRuns = 0;
+    Uint32 maxRun = 0;
+    {
+      Uint32 run = 0;
+      for (i = 0; i < scanP->scanNoFrag; i++) {
+        if (i > 0 && fragLocations[i].primaryBlockRef !=
+                         fragLocations[i - 1].primaryBlockRef) {
+          run = 0;
+        }
+        if (run == 0) {
+          nodeRuns++;
+        }
+        run++;
+        if (run > maxRun) {
+          maxRun = run;
+        }
+      }
+    }
+    spjRequests = nodeRuns;
+
+    /**
+     * RONDB-1124: a scan that is not a JoinAgg has one request per data
+     * node here. It is chunked only when DBTC wants fewer requests than
+     * there are nodes with root fragments, and its chunks then span nodes.
+     */
+    const Uint32 requestsTarget = scanP->m_spjRequestsTarget;
+    if (chunkedJoinAgg || (requestsTarget != 0 && requestsTarget < nodeRuns)) {
       /**
-       * Assign a fresh SPJ instance to each chunk of m_fragsPerWorker
-       * node-local fragments. sendScanFragReq bundles contiguous equal
-       * blockRefs into one SCAN_FRAGREQ, so the chunks (contiguous
-       * after the node sort above) become ceil(fragsOnNode /
-       * fragsPerWorker) SPJ workers per node. No re-sort is needed.
+       * Assign a fresh SPJ instance to each chunk of fragsPerWorker
+       * fragments. sendScanFragReq bundles contiguous equal blockRefs
+       * into one SCAN_FRAGREQ, so the chunks (contiguous after the node
+       * sort above) become the SPJ workers. No re-sort is needed.
+       *
+       * The chunk size is the API's m_fragsPerWorker, or larger when DBTC
+       * wants no more than m_spjRequestsTarget requests
+       * (startParallelScans).
+       *
+       * Node-local chunks: a chunk ends at a node change, so there are
+       * ceil(fragsOnNode / fragsPerWorker) workers per node, and each
+       * node gets its part of the target, at least one request.
+       *
+       * Chunks that span nodes (RONDB-1124, m_dbtcBundles): with a target
+       * below the number of nodes that hold root fragments, a chunk is
+       * fragsPerWorker fragments in the node order, whatever their nodes.
+       * Its request goes to the DBSPJ of this node when one of its
+       * fragments is scanned here, else to that of the node of its first
+       * fragment, and each fragment that is scanned on another node than
+       * the request's carries that node in its entry of the fragment list
+       * (ScanFragReq::makeMultiFragEntry).
        *
        * Guard: a JoinAgg scan must not produce more bundles than the
        * API-provided scanParallelism (== m_booked_fragments_count here;
@@ -19292,26 +19502,123 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
        * deficit would leave fragments unscanned and hang the query.
        * The API computes scanParallelism from the same fragment
        * distribution, so a mismatch can only arise from a metadata race
-       * (e.g. node restart); fall back to the legacy
-       * one-bundle-per-node assignment (the minimal bundle count) and
-       * let the empty-conf path absorb the excess ScanFragRecs.
+       * (e.g. node restart) or from fragments that are not spread evenly
+       * over the nodes. When DBTC decides the bundles itself it then
+       * spans nodes with chunks large enough for the workers prepared;
+       * else it falls back to the legacy one-bundle-per-node assignment
+       * (the minimal bundle count) and lets the empty-conf path absorb
+       * the excess ScanFragRecs.
        */
       jam();
-      const Uint32 fragsPerWorker = scanP->m_fragsPerWorker;
-      const Uint32 budget = scanP->m_booked_fragments_count;
-      Uint32 totalChunks = 0;
-      Uint32 runLen = 0;
-      for (i = 0; i < scanP->scanNoFrag; i++) {
-        if (i > 0 && fragLocations[i].primaryBlockRef !=
-                         fragLocations[i - 1].primaryBlockRef) {
-          totalChunks += (runLen + fragsPerWorker - 1) / fragsPerWorker;
-          runLen = 0;
+      const Uint32 booked = scanP->m_booked_fragments_count;
+      Uint32 fragsPerWorker = scanP->m_fragsPerWorker;
+      bool spanNodes = false;
+      if (requestsTarget != 0) {
+        if (requestsTarget < nodeRuns) {
+          jam();
+          spanNodes = true;
+        } else {
+          /* What the node with most fragments needs for its part of the
+           * target. The API's fragsPerWorker is a lower bound. */
+          jam();
+          const Uint32 requestsPerNode = requestsTarget / nodeRuns;
+          const Uint32 fragsForTarget =
+              (maxRun + requestsPerNode - 1) / requestsPerNode;
+          if (fragsForTarget > fragsPerWorker) {
+            fragsPerWorker = fragsForTarget;
+          }
         }
-        runLen++;
       }
-      totalChunks += (runLen + fragsPerWorker - 1) / fragsPerWorker;
+      Uint32 totalChunks = 0;
+      if (!spanNodes) {
+        Uint32 runLen = 0;
+        for (i = 0; i < scanP->scanNoFrag; i++) {
+          if (i > 0 && fragLocations[i].primaryBlockRef !=
+                           fragLocations[i - 1].primaryBlockRef) {
+            totalChunks += (runLen + fragsPerWorker - 1) / fragsPerWorker;
+            runLen = 0;
+          }
+          runLen++;
+        }
+        totalChunks += (runLen + fragsPerWorker - 1) / fragsPerWorker;
+        if (unlikely(totalChunks > booked) && scanP->m_dbtcBundles) {
+          jam();
+          spanNodes = true;
+        }
+      }
+      if (spanNodes) {
+        /* No more chunks than the target and than the workers prepared */
+        ndbrequire(scanP->m_dbtcBundles);
+        Uint32 maxChunks = booked;
+        if (requestsTarget != 0 && requestsTarget < maxChunks) {
+          maxChunks = requestsTarget;
+        }
+        if (unlikely(maxChunks == 0)) {
+          maxChunks = 1;
+        }
+        const Uint32 fragsForMax =
+            (scanP->scanNoFrag + maxChunks - 1) / maxChunks;
+        if (fragsForMax > fragsPerWorker) {
+          fragsPerWorker = fragsForMax;
+        }
+        totalChunks =
+            (scanP->scanNoFrag + fragsPerWorker - 1) / fragsPerWorker;
+      }
 
-      if (unlikely(totalChunks > budget)) {
+      if (spanNodes) {
+        jam();
+        spjRequests = totalChunks;
+        const NodeId tcNodeId = getOwnNodeId();
+        Uint32 chunkStart = 0;
+        while (chunkStart < scanP->scanNoFrag) {
+          Uint32 chunkEnd = chunkStart + fragsPerWorker;
+          if (chunkEnd > scanP->scanNoFrag) {
+            chunkEnd = scanP->scanNoFrag;
+          }
+          NodeId requestNode =
+              refToNode(fragLocations[chunkStart].preferredBlockRef);
+          for (i = chunkStart; i < chunkEnd; i++) {
+            if (refToNode(fragLocations[i].preferredBlockRef) == tcNodeId) {
+              jam();
+              requestNode = tcNodeId;
+              break;
+            }
+          }
+          const Uint32 chunkInstance = (cspjInstanceRR++ % 120) + 1;
+          const BlockReference chunkRef =
+              numberToRef(DBSPJ, chunkInstance, requestNode);
+          Uint32 lowest = chunkStart;
+          Uint32 lowestFragId = fragLocations[chunkStart].fragId;
+          for (i = chunkStart; i < chunkEnd; i++) {
+            const NodeId fragNode =
+                refToNode(fragLocations[i].preferredBlockRef);
+            /* Still the plain fragment id here, the entry is made below */
+            if (fragLocations[i].fragId < lowestFragId) {
+              lowest = i;
+              lowestFragId = fragLocations[i].fragId;
+            }
+            fragLocations[i].fragId = ScanFragReq::makeMultiFragEntry(
+                fragLocations[i].fragId,
+                (fragNode == requestNode) ? 0 : fragNode);
+            fragLocations[i].primaryBlockRef = chunkRef;
+            fragLocations[i].preferredBlockRef = chunkRef;
+          }
+          /**
+           * The lowest fragment id goes first in its chunk: the first
+           * fragment of a request is DBSPJ's m_rootFragId, and what runs
+           * once for the whole query runs in the request that has 0
+           * there (compareFragLocation). A chunk within one node has it
+           * first from the sort; a chunk over several nodes need not.
+           */
+          if (lowest != chunkStart) {
+            jam();
+            const ScanFragLocation tmp = fragLocations[chunkStart];
+            fragLocations[chunkStart] = fragLocations[lowest];
+            fragLocations[lowest] = tmp;
+          }
+          chunkStart = chunkEnd;
+        }
+      } else if (unlikely(totalChunks > booked)) {
         jam();
         const Uint32 fallbackInstance = (cspjInstanceRR++ % 120) + 1;
         for (i = 0; i < scanP->scanNoFrag; i++) {
@@ -19324,6 +19631,7 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
         }
       } else {
         jam();
+        spjRequests = totalChunks;
         Uint32 chunkInstance = (cspjInstanceRR++ % 120) + 1;
         Uint32 inChunk = 0;
         BlockReference prevRef = 0;  // unused before i == 1
@@ -19361,6 +19669,27 @@ void Dbtc::sendDihGetNodesLab(Signal *signal, ScanRecordPtr scanptr,
       }
     }
     ndbassert(i == scanP->scanNoFrag);
+  }
+
+  if (scanP->m_parallelScansBudget != 0) {
+    /**
+     * RONDB-1124: the requests of the query share its parallel scans.
+     * Each scans budget / requests fragments at once, at least one, on
+     * its root scan and on every scan after it; the share goes with each
+     * SCAN_FRAGREQ (sendScanFragReq).
+     */
+    jam();
+    Uint32 share = scanP->m_parallelScansBudget;
+    if (spjRequests > 1) {
+      share /= spjRequests;
+    }
+    if (share == 0) {
+      share = 1;
+    }
+    if (share > ScanFragReq::MaxParallelScansShare) {
+      share = ScanFragReq::MaxParallelScansShare;
+    }
+    scanP->m_parallelScansShare = share;
   }
 
   /* Start sending SCAN_FRAGREQ's, possibly interrupted with CONTINUEB */
@@ -21521,7 +21850,10 @@ bool Dbtc::sendScanFragReq(Signal *signal, ScanRecordPtr scanptr,
   ndbassert(scanFragP.p->scanFragState == ScanFragRec::IDLE);
   check_blockref(preferredLqhBlockRef);
   scanFragP.p->lqhBlockref = preferredLqhBlockRef;
-  scanFragP.p->lqhScanFragId = fragId;
+  /* A fragment of a request that spans data nodes has its node in the
+   * upper half (ScanFragReq::makeMultiFragEntry), for the fragment list
+   * only. */
+  scanFragP.p->lqhScanFragId = ScanFragReq::getMultiFragEntryFragId(fragId);
   scanFragP.p->m_connectCount = getNodeInfo(nodeId).m_connectCount;
 
 #ifdef DEBUG_ACTIVE_NODES
@@ -21733,6 +22065,15 @@ bool Dbtc::sendScanFragReq(Signal *signal, ScanRecordPtr scanptr,
   req->senderData = scanFragP.i;
   req->requestInfo = requestInfo;
   req->fragmentNoKeyLen = scanFragP.p->lqhScanFragId;
+  if (scanP->m_parallelScansShare != 0 &&
+      ndbd_support_parallel_scans(getNodeInfo(nodeId).m_version)) {
+    /* RONDB-1124: the share of the query's parallel scans of this DBSPJ
+     * request, in bits 24-31. Only a pushed query has one. */
+    jamDebug();
+    ndbassert(scanP->m_scan_block_no == DBSPJ);
+    ScanFragReq::setParallelScansShare(req->fragmentNoKeyLen,
+                                       scanP->m_parallelScansShare);
+  }
   req->resultRef = apiConnectptr.p->ndbapiBlockref;
   req->savePointId = apiConnectptr.p->currSavePointId;
   req->transId1 = apiConnectptr.p->transid[0];
@@ -29451,6 +29792,13 @@ void Dbtc::execUPD_QUERY_DIST_ORD(Signal *signal) {
    */
   jam();
   Uint32 low_load = signal->theData[0];
+  if (signal->getLength() >= UpdQueryDistrOrd::SignalLength) {
+    /* RONDB-1124: this node's parallel scans number, from the CPU usage
+     * of the block threads (parallelScansBudget). */
+    const UpdQueryDistrOrd *ord =
+        (const UpdQueryDistrOrd *)&signal->theData[0];
+    c_nodeParallelScans = ord->parallelScans;
+  }
   DistributionHandler *dist_handle = &m_distribution_handle;
   ndbrequire(signal->getNoOfSections() == 1);
   SegmentedSectionPtr ptr;
@@ -32197,6 +32545,7 @@ int Dbtc::parseJoinAggKeyInfo(Signal *signal, ScanRecordPtr scanptr,
         scanptr.p->m_cteInfos[c].depMask = 0;
         scanptr.p->m_cteInfos[c].scanReports = 0;
         scanptr.p->m_cteInfos[c].m_flags = 0;
+        scanptr.p->m_cteInfos[c].scalarValuesPtrI = RNIL;
         scanptr.p->m_cteAggNodeState[c] = nullptr;
       }
     } // if (numCtes > 0)
@@ -32430,6 +32779,10 @@ void Dbtc::releaseJoinAggResources(Signal *signal, ScanRecordPtr scanPtr) {
       lc_ndbd_pool_free(scanPtr.p->m_cteInfos[c].columnMeta);
       scanPtr.p->m_cteInfos[c].columnMeta = nullptr;
       scanPtr.p->m_cteInfos[c].columnMetaLen = 0;
+    }
+    if (scanPtr.p->m_cteInfos[c].scalarValuesPtrI != RNIL) {
+      releaseSection(scanPtr.p->m_cteInfos[c].scalarValuesPtrI);
+      scanPtr.p->m_cteInfos[c].scalarValuesPtrI = RNIL;
     }
     if (scanPtr.p->m_cteAggNodeState[c] != nullptr) {
       auto *cteNodes = scanPtr.p->m_cteAggNodeState[c];
@@ -33204,7 +33557,14 @@ bool Dbtc::buildAggKeysSection(Signal *signal, ScanRecordPtr scanptr) {
 
     /* Compute CTE scan coverage flag: if DBSPJ instances (scanNoFrag)
      * cover all CTE nodes, local-only CTE_SCAN is sufficient.
-     * Otherwise DBSPJ must send CTE_SCAN_REQ to all CTE nodes. */
+     * Otherwise DBSPJ must send CTE_SCAN_REQ to all CTE nodes.
+     *
+     * Only a DBSPJ older than ndbd_support_parallel_scans() reads the
+     * flag. From that version a request reads the parts of a CTE that
+     * follow from its fragments of the routing table
+     * (Dbspj::cte_scan_start), with any number of requests: with the
+     * flag every request read every node, so with more than one request
+     * the groups came once per request. */
     {
       Uint32 cteNodeCount = 0;
       auto *firstCteNodes = scanptr.p->m_cteAggNodeState[0];
@@ -33472,9 +33832,14 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   const JoinAggCompleteConf *conf =
       (const JoinAggCompleteConf *)signal->getDataPtr();
   const Uint32 senderNodeId = refToNode(conf->senderRef);
+  /* RONDB-1124: the CONF of this node's DBLQH can carry the result of a
+   * scalar CTE (ScalarValuesSectionNum).  Every return below releases
+   * the section, except the one that keeps it (keepCteScalarValues). */
+  SectionHandle handle(this, signal);
 
   if (unlikely(!isAggCompleteRequestId(conf->requestId))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: untagged requestId=0x%x",
                   instance(), conf->requestId));
     return;
@@ -33484,12 +33849,14 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   rec.i = decodeAggCompleteRequestId(conf->requestId);
   if (unlikely(!getValidAggCompleteRecord(rec))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: stale recI=%u",
                   instance(), rec.i));
     return;
   }
   if (rec.p->m_state != AggCompleteRecord::REC_WAIT_COMPLETE) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: recI=%u state=%u",
                   instance(), rec.i, (Uint32)rec.p->m_state));
     return;
@@ -33500,6 +33867,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   if (unlikely(!scanRecordPool.getValidPtr(scanptr) ||
                conf->senderData != scanptr.i)) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: scan mismatch recI=%u",
                   instance(), rec.i));
     return;
@@ -33507,6 +33875,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   if (unlikely(senderNodeId >= ABS_MAX_NDB_NODES ||
                !rec.p->m_aggNodesPending.get(senderNodeId))) {
     jam();
+    releaseSections(handle);
     DEB_JOIN_AGG(("(%u)DBTC drop COMPLETE_CONF: duplicate node=%u recI=%u",
                   instance(), senderNodeId, rec.i));
     return;
@@ -33517,6 +33886,7 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
       conf->resultBytes == JoinAggCompleteConf::TestCteBarrier) {
     // These are barrier markers, not completion replies. Leave all
     // outstanding counts intact until normal cancellation drains them.
+    releaseSections(handle);
     ndbrequire(rec.p->m_kind == AggCompleteRecord::KIND_CTE);
     ndbrequire(rec.p->m_cteIndex == 0 || rec.p->m_cteIndex == 2);
     ndbrequire(!rec.p->m_testCteBarrierNodes.get(senderNodeId));
@@ -33575,12 +33945,17 @@ void Dbtc::execJOIN_AGG_COMPLETE_CONF(Signal *signal) {
   rec.p->m_outstanding--;
   if (scanptr.p->m_aggSetupState == ScanRecord::AGG_SETUP_CANCELLED) {
     jam();
+    releaseSections(handle);
     if (rec.p->m_outstanding == 0)
       rec.p->m_state = AggCompleteRecord::REC_COMPLETE;
     return;
   }
   if (rec.p->m_kind == AggCompleteRecord::KIND_MAIN) {
     scanptr.p->m_aggResultRows += conf->numResultRows;
+    releaseSections(handle);
+  } else {
+    jam();
+    keepCteScalarValues(scanptr, rec.p->m_cteIndex, senderNodeId, handle);
   }
 
   DEB_JOIN_AGG(("(%u)DBTC execJOIN_AGG_COMPLETE_CONF: recI=%u kind=%u "
@@ -34450,6 +34825,18 @@ void Dbtc::sendCteCompleteReqsForCte(Signal *signal, ScanRecordPtr scanptr,
           findJoinAggHeartbeatScanFrag(scanptr, nodeId);
       req->identWord = JoinAggregationState::packIdentWord(
           scanptr.p->m_joinAggQueryTag, c, 0);
+      /* RONDB-1124: the filter of a CTE scan reads the result of this
+       * scalar CTE.  Its owner is the DBLQH of this node, which has the
+       * merged result when it answers: ask it to send the result in its
+       * CONF.  The other nodes get the signal as before. */
+      Uint32 reqLength = JoinAggCompleteReq::SignalLength;
+      if (nodeId == getOwnNodeId() &&
+          (scanptr.p->m_cteInfos[c].m_flags &
+           QN_CteSubtreeNode::CTE_EXPORT_SCALAR) != 0) {
+        jam();
+        req->flags = JoinAggCompleteReq::EXPORT_SCALAR_FLAG;
+        reqLength = JoinAggCompleteReq::SignalLengthWithFlags;
+      }
       DEB_JOIN_AGG(("(%u) send JOIN_AGG_COMPLETE_REQ aggKey=%u node=%u "
                     "recI=%u",
         instance(), cteNodes->m_aggStateKeys[nodeId], nodeId, cteRec.i));
@@ -34476,7 +34863,7 @@ void Dbtc::sendCteCompleteReqsForCte(Signal *signal, ScanRecordPtr scanptr,
       lsp[0].p = aggKeysBuf;
       lsp[0].sz = aggKeysLen;
       sendSignal(ref, GSN_JOIN_AGG_COMPLETE_REQ, signal,
-                 JoinAggCompleteReq::SignalLength, JBB, lsp, 1);
+                 reqLength, JBB, lsp, 1);
     }
     if (cteRec.p->m_outstanding == 0) {
       /* No reachable nodes for this CTE — record is dead-on-arrival.
@@ -34643,6 +35030,100 @@ Uint32 Dbtc::buildJoinAggKeySection(ScanRecordPtr scanptr,
 }
 
 /**
+ * RONDB-1124: keep the result of a scalar CTE that came with the
+ * JOIN_AGG_COMPLETE_CONF of this node's DBLQH (the owner of a CTE
+ * without GROUP BY, which has the merged result).  The section holds the
+ * CTE's visible aggregates as linked entries and is not read here: it
+ * goes to the DBSPJ workers with the READY signals
+ * (buildCteScalarValuesSection) and is released with the query
+ * (releaseJoinAggResources).  The handle is empty on return: the section
+ * is kept, or released when the CTE did not ask for it.
+ */
+void Dbtc::keepCteScalarValues(ScanRecordPtr scanptr, Uint32 cteIndex,
+                               Uint32 senderNodeId, SectionHandle &handle) {
+  if (handle.m_cnt == 0) {
+    return;
+  }
+  jam();
+  if (senderNodeId != getOwnNodeId() ||
+      handle.m_cnt != 1 ||
+      scanptr.p->m_cteInfos == nullptr ||
+      cteIndex >= scanptr.p->m_numCtes ||
+      (scanptr.p->m_cteInfos[cteIndex].m_flags &
+       QN_CteSubtreeNode::CTE_EXPORT_SCALAR) == 0) {
+    jam();
+    /* Only this node's DBLQH is asked for the result, in one section. */
+    releaseSections(handle);
+    return;
+  }
+  SegmentedSectionPtr ptr;
+  ndbrequire(
+      handle.getSection(ptr, JoinAggCompleteConf::ScalarValuesSectionNum));
+  ScanRecord::CteInfo &info = scanptr.p->m_cteInfos[cteIndex];
+  if (info.scalarValuesPtrI != RNIL) {
+    jam();
+    releaseSection(info.scalarValuesPtrI);
+  }
+  info.scalarValuesPtrI = ptr.i;
+  /* The section is kept: the handle must not release it. */
+  handle.clear();
+}
+
+/**
+ * Append the words of section srcPtrI to section dstPtrI (RNIL: a new
+ * one).  False when section memory ran out; the caller releases dstPtrI.
+ */
+bool Dbtc::appendSectionCopy(Uint32 &dstPtrI, Uint32 srcPtrI) {
+  SegmentedSectionPtr src;
+  getSection(src, srcPtrI);
+  SectionReader reader(src, getSectionSegmentPool());
+  Uint32 left = src.sz;
+  while (left > 0) {
+    Uint32 buf[32];
+    const Uint32 n = (left < 32) ? left : 32;
+    ndbrequire(reader.getWords(buf, n));
+    if (unlikely(!appendToSection(dstPtrI, buf, n))) {
+      jam();
+      return false;
+    }
+    left -= n;
+  }
+  return true;
+}
+
+/**
+ * RONDB-1124: the results of the scalar CTEs kept so far
+ * (keepCteScalarValues), as section 1 of a READY signal
+ * (CteStartMainReq::ScalarValuesSectionNum): for each such CTE
+ * [cteId, words, the linked entries].  RNIL when there is none, or when
+ * section memory ran out: a DBSPJ worker whose CTE scan needs a result
+ * it did not get fails the query.
+ */
+Uint32 Dbtc::buildCteScalarValuesSection(ScanRecordPtr scanptr) {
+  Uint32 sectionI = RNIL;
+  if (scanptr.p->m_cteInfos == nullptr) {
+    return RNIL;
+  }
+  for (Uint32 c = 0; c < scanptr.p->m_numCtes; c++) {
+    const Uint32 valuesI = scanptr.p->m_cteInfos[c].scalarValuesPtrI;
+    if (valuesI == RNIL) continue;
+    jam();
+    SegmentedSectionPtr values;
+    getSection(values, valuesI);
+    const Uint32 hdr[2] = { c, values.sz };
+    if (unlikely(!appendToSection(sectionI, hdr, 2) ||
+                 !appendSectionCopy(sectionI, valuesI))) {
+      jam();
+      if (sectionI != RNIL) {
+        releaseSection(sectionI);
+      }
+      return RNIL;
+    }
+  }
+  return sectionI;
+}
+
+/**
  * DAG scheduler: broadcast "CTE `cteId` is READY" to every DBSPJ
  * worker (CTE_PHASE_START_REQ).  Each worker marks the CTE READY and
  * starts any not-yet-started CTE whose full dependency mask is now
@@ -34678,6 +35159,8 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
    * defers the redistribute that precedes any READY), so every block
    * is complete. */
   const Uint32 keysSectionI = buildJoinAggKeySection(scanptr, RNIL);
+  /* RONDB-1124: the results of the scalar CTEs a CTE scan's filter reads */
+  const Uint32 valuesSectionI = buildCteScalarValuesSection(scanptr);
 
   CtePhaseStartReq *req =
       reinterpret_cast<CtePhaseStartReq *>(signal->getDataPtrSend());
@@ -34706,6 +35189,14 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
       SectionHandle handle(this);
       getSection(handle.m_ptr[CtePhaseStartReq::KeysSectionNum], dupI);
       handle.m_cnt = 1;
+      /* RONDB-1124: section 1 only after section 0 */
+      Uint32 dupValuesI = RNIL;
+      if (valuesSectionI != RNIL && dupSection(dupValuesI, valuesSectionI)) {
+        jam();
+        getSection(handle.m_ptr[CtePhaseStartReq::ScalarValuesSectionNum],
+                   dupValuesI);
+        handle.m_cnt = 2;
+      }
       sendSignal(handlePtr.p->m_dbspjRef, GSN_CTE_PHASE_START_REQ,
                  signal, CtePhaseStartReq::SignalLength, JBB, &handle);
     } else {
@@ -34715,6 +35206,9 @@ void Dbtc::broadcastCteReady(Signal *signal, ScanRecordPtr scanptr,
   }
   if (keysSectionI != RNIL) {
     releaseSection(keysSectionI);
+  }
+  if (valuesSectionI != RNIL) {
+    releaseSection(valuesSectionI);
   }
 }
 
@@ -34743,6 +35237,8 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
    * for lack of dependents).  Dual with the SCAN_FRAGREQ section
    * while execution still gates on SETUP_CONF. */
   const Uint32 keysSectionI = buildJoinAggKeySection(scanptr, RNIL);
+  /* RONDB-1124: the results of the scalar CTEs a CTE scan's filter reads */
+  const Uint32 valuesSectionI = buildCteScalarValuesSection(scanptr);
 
   /**
    * Iterate through all stable CTE handles.  The senderData carries the
@@ -34768,6 +35264,14 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
       SectionHandle handle(this);
       getSection(handle.m_ptr[CteStartMainReq::KeysSectionNum], dupI);
       handle.m_cnt = 1;
+      /* RONDB-1124: section 1 only after section 0 */
+      Uint32 dupValuesI = RNIL;
+      if (valuesSectionI != RNIL && dupSection(dupValuesI, valuesSectionI)) {
+        jam();
+        getSection(handle.m_ptr[CteStartMainReq::ScalarValuesSectionNum],
+                   dupValuesI);
+        handle.m_cnt = 2;
+      }
       sendSignal(handlePtr.p->m_dbspjRef, GSN_CTE_START_MAIN_REQ,
                  signal, CteStartMainReq::SignalLength, JBB, &handle);
     } else {
@@ -34777,6 +35281,9 @@ void Dbtc::sendCteStartMainReqs(Signal *signal, ScanRecordPtr scanptr) {
   }
   if (keysSectionI != RNIL) {
     releaseSection(keysSectionI);
+  }
+  if (valuesSectionI != RNIL) {
+    releaseSection(valuesSectionI);
   }
 
   // The CTE stage is complete (m_ctesReadyCount == m_numCtes, so

@@ -107,6 +107,10 @@ class DumpStateOrd {
     CmvmiSetMaxSignalsBeforeFlushOther = 103014,
     CmvmiSetMaxSignalsBeforeFlushTc = 103015,
     CmvmiSetMaxSignalsBeforeFlushReceiver = 103016,
+    // The signals a receive thread executes before it polls its
+    // sockets.  RONDB-1124: only a build with DEBUG_SIGNAL_LOOP_TIME
+    // (SignalLoopTime.hpp) takes a new value; a production binary keeps
+    // what the node started with and says so in the node log.
     CmvmiSetMaxSignalsPerJBBReceive = 103017,
     CmvmiSetTcQueryThreadDistance = 103018,
     CmvmiSetRecvQueryThreadDistance = 103019,
@@ -124,6 +128,16 @@ class DumpStateOrd {
     // QUERY_MEMORY and TRANSACTION_MEMORY, so idle levels measured
     // afterwards include the cache (memory-leak tests)
     PrimeLcSegmentCache = 104005,
+    // RONDB-1124: the parallel scans number THRMAN keeps from the CPU
+    // usage of the block threads.  DUMP 104006 prints the CPU usage, the
+    // level and the number in the node log; DUMP 104006 <0..3> also
+    // forces that level, any other value goes back to the CPU usage
+    ParallelScansLevel = 104006,
+    // DUMP 104007 1 makes THRMAN print each change of that level in the
+    // node log, with the CPU usage that caused it; DUMP 104007 0 stops
+    // it.  For finding out how the level moves under a load; the level
+    // can change every 100 ms, so it is off unless asked for
+    ParallelScansLogChanges = 104007,
     _THRMANMax = 104999,
 
     _TRIXMin = 105000,
@@ -165,6 +179,16 @@ class DumpStateOrd {
     CmvmiExecuteLockCPU = 504,
     CmvmiMaintLockCPU = 505,
     CmvmiSchedulerSpinTimer = 506,
+    // RONDB-1124: 507 [<signals>]: a round of a block thread goes on
+    // with the signals the thread sent to itself (a CONTINUEB) until
+    // it has executed this many signals, each look for such signals
+    // counting as 2 (mt.cpp, run_own_signals).  75 unless set, which
+    // is also the most; 0 turns it off.  A receive thread stops at
+    // its own limit when that is lower (20 in a node with LDM
+    // threads).  Without a value it prints the setting.  Only a build
+    // with DEBUG_SIGNAL_LOOP_TIME (SignalLoopTime.hpp) takes a new
+    // value: in a production binary it is a constant.
+    CmvmiSchedulerOwnSignals = 507,
     TupSetTransientPoolMaxSize = 1214,
     TupResetTransientPoolMaxSize = 1215,
     // 1222-1225 DICT
@@ -207,6 +231,24 @@ class DumpStateOrd {
     // keys and key errors 626/630 on any replica (debug and error insert
     // builds only, used by testNodeRestart -n InplaceCharPkChange*)
     LqhNrKeyDebug = 2368,
+    // RONDB-1124: 2369 <ns>: the time a loop over the groups of an
+    // aggregation or a CTE may execute before it takes a real-time
+    // break, in nanoseconds of its own estimate (10000 unless set,
+    // 2000 in a debug build, at least 1000; 1000000 is close to no
+    // break).  For measuring what the breaks cost
+    // (Dblqh::aggLoopBreakNs).  Without a value it prints the limit.
+    // Only a build with DEBUG_SIGNAL_LOOP_TIME (SignalLoopTime.hpp)
+    // takes a new value: in a production binary it is a constant.
+    LqhAggLoopBreak = 2369,
+    // RONDB-1124: print to the node log, and clear, the measured time of
+    // the signals of the loops that take real-time breaks: the loops
+    // over the groups of an aggregation or a CTE in DBLQH and the rows
+    // of a CTE lookup batch reply in DBSPJ.  For each loop and thread:
+    // signals, loops, time a signal and a loop, signals by time, and
+    // the time from a CONTINUEB's sender to the CONTINUEB.  Measured
+    // only when compiled with DEBUG_SIGNAL_LOOP_TIME
+    // (SignalLoopTime.hpp), else it says so.
+    LqhAggLoopTime = 2370,
 
     TupDumpOneScanRec = 2380,
     TupSaveCopyTupleCount = 2381,
@@ -252,6 +294,21 @@ class DumpStateOrd {
     TcNdbInfoApiConnectRecFull = 2559,
     TcDumpJoinAggRecords = 2560,  // Verify join-agg records / scans released
     SpjDumpRequests = 2650,       // Verify DBSPJ request pools are empty
+    /**
+     * RONDB-1124: 2651 <0|1>. With 1 DBSPJ prints, when a request ends,
+     * one line in the node log for each of its table scans: the batch it
+     * had, the fragment requests and continuations it sent, its rounds
+     * and rows, and what stopped the fragment scans that had more rows
+     * (Dbspj::scanFrag_printBatchStats). With 0 it stops.
+     */
+    SpjBatchStats = 2651,
+    /**
+     * RONDB-1124: 2652 <0|1>. With 1, the default, DBSPJ chooses the
+     * batch of a scan whose rows stay in the data node
+     * (Dbspj::setLocalBatchSizes); with 0 it uses the batch the NDB API
+     * sent. For the requests that start after the change.
+     */
+    SpjLocalBatchSize = 2652,
     CmvmiDumpConnections = 2600,
     CmvmiDumpLongSignalMemory = 2601,
     /**

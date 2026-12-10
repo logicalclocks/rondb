@@ -1,0 +1,323 @@
+# RONDB-1124: the NULL rows of an aggregate scan leaf in batches
+# (storage/ndb/claude_files/pushdown_join_aggregation/null_row_batch_plan.md).
+#
+# An aggregated join whose aggregate leaf is an outer-joined (LEFT JOIN) or
+# anti-joined (NOT EXISTS, RONDB-1167) index scan aggregates every parent
+# row without a match as a NULL-extended row.  When a leaf batch is
+# complete, Dbspj::handleAggLeafScanComplete now sends those rows to DBLQH
+# in batches: up to 32 rows a JOIN_AGG_NULL_ROW_REQ, fewer when the batch
+# reaches 4096 words (it closes at the row that takes it there), and the
+# last batch after the walk.  Each statement is compared with mysqld, and
+# the batch statistics of DBSPJ (DUMP 2651 1) give, for the aggregated
+# table of each RonSQL run, the NULL rows and the signals that carried
+# them ("<case>: NULL rows N in S signals", ronsql_null_row_batch_case.inc).
+#
+# Data.  nb_par is PRIMARY KEY (p_g, p_id), PARTITION BY KEY (p_g): the
+# rows of one p_g are in one fragment, so a statement with WHERE p_g = <g>
+# has its parent rows in one DBSPJ request.  They are at most 69 rows and
+# 50 KB, under the batch DBSPJ gives the first table of a join aggregation
+# (990 rows, 128 KB, setLocalBatchSizes), so they are one parent batch, and
+# their rows without a match are one leaf batch.  The parent rows of a
+# p_g are numbered 1, 2, ...: an odd one has no row in nb_ch, an even one
+# has 1 to 3.  nb_ch is partitioned by its own key c_id and has an ordered
+# index on c_pid, so the inner table is an index scan and dynamic first
+# match (DYN_FIRST_MATCH) applies to it.
+#
+#   p_g  rows without a match  with a match
+#   100        0                    5
+#   101        1                    4
+#   103        3                    4
+#   104        4                    4
+#   106        6                    4
+#   107        7                    4
+#   131       31                    4
+#   132       32                    4
+#   133       33                    4
+#   165       65                    4
+#   200       14                    4   p_w is 2800 bytes
+#
+# Shapes (ronsql_null_row_batch_shapes.inc), each grouped by p_k, a column
+# of the parent:
+#   <id>-a  NOT EXISTS, DYN_FIRST_MATCH = 1
+#   <id>-b  NOT EXISTS, DYN_FIRST_MATCH = 0
+#   <id>-c  LEFT JOIN with COUNT and SUM of a column of the inner table
+#
+# Cases:
+#   nb-0 .. nb-7   error insert 17548 on every data node (DBSPJ: at most 3
+#                  rows a batch): 0, 1, 3, 4, 6 and 7 rows without a match,
+#                  so no batch, one batch, one full batch, one more row,
+#                  two full batches, two full batches and one more row:
+#                  0, 1, 1, 2, 2 and 3 signals
+#   nb-31 .. nb-65 the default of 32 rows a batch: 31, 32, 33 and 65 rows,
+#                  1, 1, 2 and 3 signals
+#   nb-wa, nb-wc   the word limit: GROUP BY p_w, a VARCHAR(3000) of the
+#                  parent with values of 2800 bytes, which each NULL row
+#                  carries: 704 words with its table metadata, and a few
+#                  more for the other parent columns the aggregation reads.
+#                  Any row of 682 to 818 words (683 to 819 with its length
+#                  word) makes 6 rows a batch: 5 rows stay under 4096
+#                  words, the 6th reaches them.  The 14 rows without a
+#                  match go in 6 + 6 + 2 rows, 3 signals, where 32 rows a
+#                  batch would be 1
+#   nb-e1          error insert 17547 (DBSPJ): 3 rows a batch, and the row
+#                  after the first batch was sent fails with
+#                  OutOfSectionMemory, NDB error 20006, while the batch is
+#                  outstanding.  20006 is temporary, so RDRS runs the
+#                  statement again, until a DBSPJ instance where the insert
+#                  has fired (it clears itself there) runs it: the result
+#                  of mysqld, retry_ndb=20006 and more than one attempt in
+#                  x-ronsql-phases.  How many attempts depends on the DBSPJ
+#                  instances DBTC picks, so only "more than one" is checked
+#   nb-e2          error insert 5167 (DBLQH): the second row of a batch is
+#                  refused after the first was aggregated, NDB error 1253, an
+#                  internal error, which RDRS does not retry: HTTP 500, with
+#                  the class and the NDB error in its headers
+#   nb-e3          nothing is left behind: no fragment scan open, no DIH
+#                  scan registered, and the record-level leak checks of
+#                  DBLQH, DBTC and DBSPJ (mem_leak_dumps.inc)
+#   nb-e4          the statements of nb-e1 and nb-e2 again, without error
+#                  inserts: the result of mysqld, 7 rows in 1 signal
+#
+# Run:    ./mtr --suite=ronsql ronsql_null_row_batch
+# Record: ./mtr --suite=ronsql --record ronsql_null_row_batch
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE nb_case (g INT NOT NULL, nu INT NOT NULL, nm INT NOT NULL) ENGINE=MEMORY;
+INSERT INTO nb_case VALUES
+  (100, 0, 5), (101, 1, 4), (103, 3, 4), (104, 4, 4), (106, 6, 4), (107, 7, 4),
+  (131, 31, 4), (132, 32, 4), (133, 33, 4), (165, 65, 4), (200, 14, 4);
+CREATE TABLE nb_par (
+  p_g INT NOT NULL,
+  p_id INT NOT NULL,
+  p_k INT NOT NULL,
+  p_a INT NOT NULL,
+  p_w VARCHAR(3000) CHARACTER SET latin1 NOT NULL,
+  PRIMARY KEY (p_g, p_id)
+) ENGINE=NDB PARTITION BY KEY (p_g);
+# The rows without a match: numbers 1, 3, 5, ...
+INSERT INTO nb_par
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 65)
+  SELECT g, g * 1000 + 2 * n - 1, (g * 1000 + 2 * n - 1) % 3, 2 * n - 1,
+         IF(g = 200, CONCAT(LPAD((g * 1000 + 2 * n - 1) % 3, 4, '0'), REPEAT('w', 2796)), '')
+  FROM nb_case JOIN s ON s.n <= nb_case.nu;
+# The rows with a match: numbers 2, 4, 6, ...
+INSERT INTO nb_par
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 65)
+  SELECT g, g * 1000 + 2 * n, (g * 1000 + 2 * n) % 3, 2 * n,
+         IF(g = 200, CONCAT(LPAD((g * 1000 + 2 * n) % 3, 4, '0'), REPEAT('w', 2796)), '')
+  FROM nb_case JOIN s ON s.n <= nb_case.nm;
+DROP TABLE nb_case;
+CREATE TABLE nb_ch (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_pid INT NOT NULL,
+  c_v INT NOT NULL,
+  KEY ix_c_pid (c_pid)
+) ENGINE=NDB;
+# Parent row number 2j has 1 + j % 3 rows.
+INSERT INTO nb_ch
+  SELECT p_id * 10 + t.t, p_id, (p_id * 10 + t.t) % 97
+  FROM nb_par JOIN (SELECT 0 AS t UNION ALL SELECT 1 UNION ALL SELECT 2) AS t
+  WHERE p_id % 2 = 0 AND t.t <= ((p_id % 1000) DIV 2) % 3;
+# The leak checks of nb-e3, as in ndb_spj_robust_joinagg_null_row.
+CREATE VIEW nb_dih_scans AS
+  SELECT d.node_id, d.table_id,
+         d.current_scan_count + d.scan_count_wait AS scans
+  FROM ndbinfo.ndb$table_distribution_status_all AS d
+  JOIN ndbinfo.dict_obj_info AS o ON o.id = d.table_id AND o.type <= 6
+  LEFT JOIN ndbinfo.dict_obj_info AS p
+    ON p.id = o.parent_obj_id AND p.type = o.parent_obj_type
+  WHERE o.fq_name LIKE 'test/def/%' OR p.fq_name LIKE 'test/def/%';
+CREATE VIEW nb_frag_scans AS
+  SELECT node_id, block_instance, fq_name, fragment_num, conc_frag_scans
+  FROM ndbinfo.operations_per_fragment
+  WHERE fq_name LIKE 'test/def/%' OR parent_fq_name LIKE 'test/def/%';
+--enable_warnings
+--enable_query_log
+
+# The batch statistics of every DBSPJ scan, in the node logs.
+--exec $NDB_MGM -e "ALL DUMP 2651 1" > /dev/null
+--sleep 0.5
+
+--echo
+--echo ##### At most 3 rows a batch (error insert 17548) #####
+--exec $NDB_MGM -e "ALL ERROR 17548" > /dev/null
+
+--let $nb_g = 100
+--let $nb_id = nb-0
+--let $nb_rows = 0 rows without a match
+--let $nb_explain = yes
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 101
+--let $nb_id = nb-1
+--let $nb_rows = 1 row without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 103
+--let $nb_id = nb-3
+--let $nb_rows = 3 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 104
+--let $nb_id = nb-4
+--let $nb_rows = 4 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 106
+--let $nb_id = nb-6
+--let $nb_rows = 6 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 107
+--let $nb_id = nb-7
+--let $nb_rows = 7 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+
+--echo
+--echo ##### At most 32 rows a batch (the default) #####
+
+--let $nb_g = 131
+--let $nb_id = nb-31
+--let $nb_rows = 31 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 132
+--let $nb_id = nb-32
+--let $nb_rows = 32 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 133
+--let $nb_id = nb-33
+--let $nb_rows = 33 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--let $nb_g = 165
+--let $nb_id = nb-65
+--let $nb_rows = 65 rows without a match
+--source suite/ronsql/include/ronsql_null_row_batch_shapes.inc
+
+--echo
+--echo ##### At most 4096 words a batch: a 2800-byte GROUP BY key of the parent #####
+
+--let $nb_case = nb-wa
+--let $nb_what = 14 rows without a match, GROUP BY p_w, NOT EXISTS
+--let $QUERY = SELECT COUNT(*) AS n, SUM(p_a) AS s, MIN(p_id) AS lo FROM nb_par WHERE p_g = 200 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_w;
+--let $explain_greps = runs as an anti-join: an index scan of
+--source suite/ronsql/include/ronsql_null_row_batch_case.inc
+
+--let $nb_case = nb-wc
+--let $nb_what = 14 rows without a match, GROUP BY p_w, LEFT JOIN
+--let $QUERY = SELECT COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s, MIN(p_id) AS lo FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 200 GROUP BY p_w;
+--let $explain_greps = [LEFT JOIN] INDEX_SCAN nb_ch
+--source suite/ronsql/include/ronsql_null_row_batch_case.inc
+
+--echo
+--echo ##### Errors while NULL rows are outstanding #####
+
+--echo
+--echo === nb-e1: 17547, the row after the first batch fails (NDB error 20006) ===
+--let $QUERY = SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+--echo == Query ==
+--echo $QUERY
+--exec $MYSQL -D test -e '$QUERY' > $MYSQL_TMP_DIR/nb-mysql.out
+--exec (head -n 1 $MYSQL_TMP_DIR/nb-mysql.out && tail -n +2 $MYSQL_TMP_DIR/nb-mysql.out | sort) > $MYSQL_TMP_DIR/nb-mysql.cmp
+--exec printf '{"query":"%s","database":"test","outputFormat":"TEXT"}' '$QUERY' > $MYSQL_TMP_DIR/nb-body
+--echo == RDRS, error insert 17547 armed on every data node ==
+--exec $NDB_MGM -e "ALL ERROR 17547" > /dev/null
+--exec curl -s -w 'HTTP %{http_code}\n' -D $MYSQL_TMP_DIR/nb-hdrs -o $MYSQL_TMP_DIR/nb-rdrs.out -X POST -H "Content-Type: application/json" -H "x-ronsql-phases: 1" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$MYSQL_TMP_DIR/nb-body
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+--exec (head -n 1 $MYSQL_TMP_DIR/nb-rdrs.out && tail -n +2 $MYSQL_TMP_DIR/nb-rdrs.out | sort) > $MYSQL_TMP_DIR/nb-rdrs.cmp
+--echo == Diff with mysqld ==
+--exec diff -u --label mysql.out $MYSQL_TMP_DIR/nb-mysql.cmp --label ronsql.out $MYSQL_TMP_DIR/nb-rdrs.cmp
+--echo == The NDB error RDRS retried, and the attempts (must be 20006, and more than one) ==
+--exec grep -i '^x-ronsql-phases:' $MYSQL_TMP_DIR/nb-hdrs | tr -d '\r' | grep -oE 'retry_ndb=[0-9]+'
+--exec grep -i '^x-ronsql-phases:' $MYSQL_TMP_DIR/nb-hdrs | tr -d '\r' | grep -oE 'attempts=[0-9]+' | sed -E 's/attempts=([2-9]|[1-9][0-9]+)/more than one attempt/'
+--echo == Expected result ==
+--cat_file $MYSQL_TMP_DIR/nb-mysql.cmp
+--remove_file $MYSQL_TMP_DIR/nb-mysql.out
+--remove_file $MYSQL_TMP_DIR/nb-mysql.cmp
+--remove_file $MYSQL_TMP_DIR/nb-body
+--remove_file $MYSQL_TMP_DIR/nb-hdrs
+--remove_file $MYSQL_TMP_DIR/nb-rdrs.out
+--remove_file $MYSQL_TMP_DIR/nb-rdrs.cmp
+
+--echo
+--echo === nb-e2: 5167, DBLQH refuses the second row of a batch (NDB error 1253) ===
+--let $QUERY = SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 107 GROUP BY p_k;
+--echo == Query ==
+--echo $QUERY
+--exec printf '{"query":"%s","database":"test","outputFormat":"TEXT"}' '$QUERY' > $MYSQL_TMP_DIR/nb-body
+--echo == RDRS, error insert 5167 armed on every data node ==
+--exec $NDB_MGM -e "ALL ERROR 5167" > /dev/null
+--exec curl -s -w 'HTTP %{http_code}\n' -D $MYSQL_TMP_DIR/nb-hdrs -o $MYSQL_TMP_DIR/nb-rdrs.out -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$MYSQL_TMP_DIR/nb-body
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+--exec grep -iE '^x-ronsql-(error-class|ndb-error):' $MYSQL_TMP_DIR/nb-hdrs | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort
+--remove_file $MYSQL_TMP_DIR/nb-body
+--remove_file $MYSQL_TMP_DIR/nb-hdrs
+--remove_file $MYSQL_TMP_DIR/nb-rdrs.out
+--let $QUERY =
+
+--echo
+--echo === nb-e3: nothing is left behind ===
+--let $nb_i = 0
+--let $nb_open = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM nb_frag_scans`
+while ($nb_open)
+{
+  if (`SELECT $nb_i >= 150`)
+  {
+    SELECT * FROM nb_frag_scans WHERE conc_frag_scans > 0;
+    --die Fragment scans are still open 30 s after the failed statements
+  }
+  --sleep 0.2
+  --inc $nb_i
+  --let $nb_open = `SELECT IFNULL(SUM(conc_frag_scans), 0) FROM nb_frag_scans`
+}
+--let $nb_i = 0
+--let $nb_scans = `SELECT IFNULL(SUM(scans), 0) FROM nb_dih_scans`
+while ($nb_scans)
+{
+  if (`SELECT $nb_i >= 100`)
+  {
+    SELECT node_id, table_id, scans FROM nb_dih_scans WHERE scans > 0;
+    --die DIH scans are still registered 20 s after the failed statements
+  }
+  --sleep 0.2
+  --inc $nb_i
+  --let $nb_scans = `SELECT IFNULL(SUM(scans), 0) FROM nb_dih_scans`
+}
+--echo No fragment scan is open and no DIH scan is registered
+--let MLKE_TEST = ronsql_null_row_batch
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+
+--let $nb_case = nb-e4a
+--let $nb_what = the statement of nb-e1 again, without error inserts
+--let $QUERY = SELECT p_k, COUNT(*) AS n, SUM(p_a) AS s FROM nb_par WHERE p_g = 107 AND NOT EXISTS (SELECT * FROM nb_ch WHERE c_pid = p_id) GROUP BY p_k;
+--source suite/ronsql/include/ronsql_null_row_batch_case.inc
+
+--let $nb_case = nb-e4c
+--let $nb_what = the statement of nb-e2 again, without error inserts
+--let $QUERY = SELECT p_k, COUNT(*) AS n, COUNT(c_v) AS m, SUM(c_v) AS s FROM nb_par LEFT JOIN nb_ch ON c_pid = p_id WHERE p_g = 107 GROUP BY p_k;
+--source suite/ronsql/include/ronsql_null_row_batch_case.inc
+
+--exec $NDB_MGM -e "ALL DUMP 2651 0" > /dev/null
+--let $QUERY =
+
+--disable_query_log
+--disable_warnings
+DROP VIEW nb_dih_scans, nb_frag_scans;
+DROP TABLE nb_ch;
+DROP TABLE nb_par;
+--enable_warnings
+--enable_query_log

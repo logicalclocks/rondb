@@ -1,0 +1,804 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+
+=== ea-01: SUM(DECIMAL * INT) as a CTE output, printed at scale 2 ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.v FROM a WHERE a.k < 40;
+
+Number of output lines, including header: 40
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.v FROM a WHERE a.k < 40|
+k	v
+1	139.86
+10	2237.76
+11	2626.26
+12	3045.84
+13	3496.50
+14	3978.24
+15	4491.06
+16	5034.96
+17	5609.94
+18	6216.00
+19	6853.14
+2	248.64
+20	7521.36
+21	8220.66
+22	8951.04
+23	9712.50
+24	10505.04
+25	11328.66
+26	12183.36
+27	13069.14
+28	13986.00
+29	14933.94
+3	388.50
+30	15912.96
+31	16923.06
+32	17964.24
+33	19036.50
+34	20139.84
+35	21274.26
+36	22439.76
+37	23636.34
+38	24864.00
+39	26122.74
+4	559.44
+5	761.46
+6	994.56
+7	1258.74
+8	1554.00
+9	1880.34
+
+=== ea-02: the output in the main WHERE and ORDER BY ===
+== Query ==
+WITH a AS (
+SELECT o_orderkey AS k, SUM(o_totalprice * 2) AS v
+FROM orders GROUP BY o_orderkey)
+SELECT a.k, a.v FROM a WHERE a.v > 39000 ORDER BY a.v DESC;
+
+Number of output lines, including header: 43
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_orderkey AS k, SUM(o_totalprice * 2) AS v
+FROM orders GROUP BY o_orderkey)
+SELECT a.k, a.v FROM a WHERE a.v > 39000 ORDER BY a.v DESC|
+k	v
+1500	40110.00
+1499	40083.26
+1498	40056.52
+1497	40029.78
+1496	40003.04
+1495	39976.30
+1494	39949.56
+1493	39922.82
+1492	39896.08
+1491	39869.34
+1490	39842.60
+1489	39815.86
+1488	39789.12
+1487	39762.38
+1486	39735.64
+1485	39708.90
+1484	39682.16
+1483	39655.42
+1482	39628.68
+1481	39601.94
+1480	39575.20
+1479	39548.46
+1478	39521.72
+1477	39494.98
+1476	39468.24
+1475	39441.50
+1474	39414.76
+1473	39388.02
+1472	39361.28
+1471	39334.54
+1470	39307.80
+1469	39281.06
+1468	39254.32
+1467	39227.58
+1466	39200.84
+1465	39174.10
+1464	39147.36
+1463	39120.62
+1462	39093.88
+1461	39067.14
+1460	39040.40
+1459	39013.66
+
+=== ea-03: signed integer expressions: SUM, MIN, MAX ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k,
+SUM(l_quantity * l_linenumber - 3) AS v,
+MIN(l_quantity - l_linenumber) AS lo,
+MAX(l_quantity + l_linenumber) AS hi
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.v, a.lo, a.hi FROM a WHERE a.k < 40;
+
+Number of output lines, including header: 40
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k,
+SUM(l_quantity * l_linenumber - 3) AS v,
+MIN(l_quantity - l_linenumber) AS lo,
+MAX(l_quantity + l_linenumber) AS hi
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.v, a.lo, a.hi FROM a WHERE a.k < 40|
+k	v	lo	hi
+1	5	2	6
+10	32	11	15
+11	35	12	16
+12	38	13	17
+13	41	14	18
+14	44	15	19
+15	47	16	20
+16	50	17	21
+17	53	18	22
+18	56	19	23
+19	59	20	24
+2	8	3	7
+20	62	21	25
+21	65	22	26
+22	68	23	27
+23	71	24	28
+24	74	25	29
+25	77	26	30
+26	80	27	31
+27	83	28	32
+28	86	29	33
+29	89	30	34
+3	11	4	8
+30	92	31	35
+31	95	32	36
+32	98	33	37
+33	101	34	38
+34	104	35	39
+35	107	36	40
+36	110	37	41
+37	113	38	42
+38	116	39	43
+39	119	40	44
+4	14	5	9
+5	17	6	10
+6	20	7	11
+7	23	8	12
+8	26	9	13
+9	29	10	14
+
+=== ea-04: unsigned integer expressions, and % ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k,
+SUM(o_shippriority * 3) AS v,
+MAX(o_shippriority % 3) AS m
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v, a.m FROM a WHERE a.k < 30;
+
+Number of output lines, including header: 30
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k,
+SUM(o_shippriority * 3) AS v,
+MAX(o_shippriority % 3) AS m
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.v, a.m FROM a WHERE a.k < 30|
+k	v	m
+1	15	1
+10	0	0
+11	15	1
+12	30	2
+13	45	0
+14	60	1
+15	0	0
+16	15	1
+17	30	2
+18	45	0
+19	60	1
+2	30	2
+20	0	0
+21	15	1
+22	30	2
+23	45	0
+24	60	1
+25	0	0
+26	15	1
+27	30	2
+28	45	0
+29	60	1
+3	45	0
+4	60	1
+5	0	0
+6	15	1
+7	30	2
+8	45	0
+9	60	1
+
+=== ea-05: / (scale + 4) and DIV (integer) over INT and DECIMAL ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k,
+SUM(l_extendedprice / 4) AS q,
+SUM(l_quantity / 4) AS r,
+SUM(l_quantity DIV 4) AS d,
+SUM(l_extendedprice DIV 7) AS e
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.q, a.r, a.d, a.e FROM a WHERE a.k < 30;
+
+Number of output lines, including header: 30
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k,
+SUM(l_extendedprice / 4) AS q,
+SUM(l_quantity / 4) AS r,
+SUM(l_quantity DIV 4) AS d,
+SUM(l_extendedprice DIV 7) AS e
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k, a.q, a.r, a.d, a.e FROM a WHERE a.k < 30|
+k	q	r	d	e
+1	9.712500	1.7500	1	5
+10	44.677500	6.2500	6	25
+11	48.562500	6.7500	6	27
+12	52.447500	7.2500	6	29
+13	56.332500	7.7500	7	31
+14	60.217500	8.2500	8	33
+15	64.102500	8.7500	8	35
+16	67.987500	9.2500	8	37
+17	71.872500	9.7500	9	40
+18	75.757500	10.2500	10	43
+19	79.642500	10.7500	10	45
+2	13.597500	2.2500	2	7
+20	83.527500	11.2500	10	47
+21	87.412500	11.7500	11	49
+22	91.297500	12.2500	12	51
+23	95.182500	12.7500	12	53
+24	99.067500	13.2500	12	55
+25	102.952500	13.7500	13	57
+26	106.837500	14.2500	14	60
+27	110.722500	14.7500	14	63
+28	114.607500	15.2500	14	65
+29	118.492500	15.7500	15	67
+3	17.482500	2.7500	2	9
+4	21.367500	3.2500	2	11
+5	25.252500	3.7500	3	13
+6	29.137500	4.2500	4	15
+7	33.022500	4.7500	4	17
+8	36.907500	5.2500	4	20
+9	40.792500	5.7500	5	23
+
+=== ea-06: DECIMAL scale 0, BIGINT UNSIGNED, DECIMAL - DECIMAL ===
+== Query ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_margin * 2) AS v,
+SUM(s_total_sales + s_suppkey) AS t,
+MAX(s_acctbal - s_margin) AS x
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.t, a.x FROM a;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_margin * 2) AS v,
+SUM(s_total_sales + s_suppkey) AS t,
+MAX(s_acctbal - s_margin) AS x
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.t, a.x FROM a|
+k	v	t	x
+0	450	7500075	1470.00
+1	162	2700027	788.40
+10	270	4500045	1044.00
+11	282	4700047	1072.40
+12	294	4900049	1100.80
+13	306	5100051	1129.20
+14	318	5300053	1157.60
+15	330	5500055	1186.00
+16	342	5700057	1214.40
+17	354	5900059	1242.80
+18	366	6100061	1271.20
+19	378	6300063	1299.60
+2	174	2900029	816.80
+20	390	6500065	1328.00
+21	402	6700067	1356.40
+22	414	6900069	1384.80
+23	426	7100071	1413.20
+24	438	7300073	1441.60
+3	186	3100031	845.20
+4	198	3300033	873.60
+5	210	3500035	902.00
+6	222	3700037	930.40
+7	234	3900039	958.80
+8	246	4100041	987.20
+9	258	4300043	1015.60
+
+=== ea-07: AVG of an expression (scale 4 for integers, scale + 4) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k,
+AVG(o_shippriority + 1) AS av,
+AVG(o_totalprice * 2) AS ap
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.av, a.ap FROM a WHERE a.k < 30;
+
+Number of output lines, including header: 30
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k,
+AVG(o_shippriority + 1) AS av,
+AVG(o_totalprice * 2) AS ap
+FROM orders GROUP BY o_custkey)
+SELECT a.k, a.av, a.ap FROM a WHERE a.k < 30|
+k	av	ap
+1	2.0000	16070.740000
+10	1.0000	16311.400000
+11	2.0000	16338.140000
+12	3.0000	16364.880000
+13	4.0000	16391.620000
+14	5.0000	16418.360000
+15	1.0000	16445.100000
+16	2.0000	16471.840000
+17	3.0000	16498.580000
+18	4.0000	16525.320000
+19	5.0000	16552.060000
+2	3.0000	16097.480000
+20	1.0000	16578.800000
+21	2.0000	16605.540000
+22	3.0000	16632.280000
+23	4.0000	16659.020000
+24	5.0000	16685.760000
+25	1.0000	16712.500000
+26	2.0000	16739.240000
+27	3.0000	16765.980000
+28	4.0000	16792.720000
+29	5.0000	16819.460000
+3	4.0000	16124.220000
+4	5.0000	16150.960000
+5	1.0000	16177.700000
+6	2.0000	16204.440000
+7	3.0000	16231.180000
+8	4.0000	16257.920000
+9	5.0000	16284.660000
+
+=== ea-08: the output aggregated by the main query ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT COUNT(*), SUM(a.v), MAX(a.v) FROM a;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT COUNT(*), SUM(a.v), MAX(a.v) FROM a|
+COUNT(*)	SUM(a.v)	MAX(a.v)
+1500	450465750.00	1152695.04
+
+=== ea-09: the output aggregated by a second CTE ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey),
+b AS (
+SELECT SUM(a.v) AS total, MAX(a.v) AS hi FROM a)
+SELECT b.total, b.hi FROM b;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * l_quantity) AS v
+FROM lineitem GROUP BY l_orderkey),
+b AS (
+SELECT SUM(a.v) AS total, MAX(a.v) AS hi FROM a)
+SELECT b.total, b.hi FROM b|
+total	hi
+450465750.00	1152695.04
+
+=== ea-10: an expression over the output of another CTE ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT SUM(a.v * 2) AS dbl, MAX(a.v + 1) AS hi FROM a)
+SELECT b.dbl, b.hi FROM b;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey),
+b AS (
+SELECT SUM(a.v * 2) AS dbl, MAX(a.v + 1) AS hi FROM a)
+SELECT b.dbl, b.hi FROM b|
+dbl	hi
+30102555.00	60166.00
+
+=== ea-11: a DOUBLE column in the expression, compared ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, MAX(l_tax * l_quantity) AS m
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.m > 3 AND a.k < 200;
+
+Number of output lines, including header: 5
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, MAX(l_tax * l_quantity) AS m
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.m > 3 AND a.k < 200|
+k
+143
+191
+47
+95
+
+=== ea-12: a constant minus a column in parentheses (scale 2, 2 and 4, and an integer) ===
+== Query ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_acctbal * (100 - s_suppkey)) AS v,
+SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+MIN(100 - s_suppkey) AS lo
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT s_nationkey AS k,
+SUM(s_acctbal * (100 - s_suppkey)) AS v,
+SUM(s_suppkey * (2000 - s_acctbal)) AS w,
+SUM(s_acctbal * (2000 - s_acctbal)) AS x,
+MIN(100 - s_suppkey) AS lo
+FROM supplier GROUP BY s_nationkey)
+SELECT a.k, a.v, a.w, a.x, a.lo FROM a|
+k	v	w	x	lo
+0	143625.00	48125.00	1588375.0000	50
+1	72172.20	31392.20	1138325.0800	74
+10	107445.00	46145.00	1573303.0000	65
+11	110736.20	47156.20	1601914.6800	64
+12	113901.80	48041.80	1626582.5200	63
+13	116941.80	48801.80	1647306.5200	62
+14	119856.20	49436.20	1664086.6800	61
+15	122645.00	49945.00	1676923.0000	60
+16	125308.20	50328.20	1685815.4800	59
+17	127845.80	50585.80	1690764.1200	58
+18	130257.80	50717.80	1691768.9200	57
+19	132544.20	50724.20	1688829.8800	56
+2	76593.80	33533.80	1202431.3200	73
+20	134705.00	50605.00	1681947.0000	55
+21	136740.20	50360.20	1671120.2800	54
+22	138649.80	49989.80	1656349.7200	53
+23	140433.80	49493.80	1637635.3200	52
+24	142092.20	48872.20	1614977.0800	51
+3	80889.80	35549.80	1262593.7200	72
+4	85060.20	37440.20	1318812.2800	71
+5	89105.00	39205.00	1371087.0000	70
+6	93024.20	40844.20	1419417.8800	69
+7	96817.80	42357.80	1463804.9200	68
+8	100485.80	43745.80	1504248.1200	67
+9	104028.20	45008.20	1540747.4800	66
+
+=== ea-13: price * (1 - discount) with a FLOAT discount, compared ===
+== Query ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT l_orderkey AS k, SUM(l_extendedprice * (1 - l_discount)) AS v
+FROM lineitem GROUP BY l_orderkey)
+SELECT a.k FROM a WHERE a.v > 2760 AND a.k < 200|
+k
+180
+181
+182
+183
+184
+190
+191
+192
+193
+194
+195
+196
+197
+198
+199
+
+=== ea-14: AVG over the output of another CTE (scale 2 + 4) ===
+== Query ==
+WITH a AS (
+SELECT o_custkey AS k, o_shippriority AS p, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey, o_shippriority),
+b AS (
+SELECT a.p AS p, AVG(a.v) AS av, COUNT(*) AS n
+FROM a GROUP BY a.p)
+SELECT b.p, b.av, b.n FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH a AS (
+SELECT o_custkey AS k, o_shippriority AS p, SUM(o_totalprice) AS v
+FROM orders GROUP BY o_custkey, o_shippriority),
+b AS (
+SELECT a.p AS p, AVG(a.v) AS av, COUNT(*) AS n
+FROM a GROUP BY a.p)
+SELECT b.p, b.av, b.n FROM b|
+p	av	n
+0	50304.625000	60
+1	50037.225000	60
+2	50104.075000	60
+3	50170.925000	60
+4	50237.775000	60
+
+=== ea-15a: an expression over the outputs of two CTEs as a CTE output, the rows that pass ===
+== Query ==
+WITH li AS (
+SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+SUM(l.l_quantity) AS q,
+SUM(l.l_extendedprice / 4) AS yearly
+FROM part AS p
+JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+WHERE p.p_size < 6
+GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+SELECT li.pk AS pk, AVG(li.q) AS aq
+FROM li GROUP BY li.pk),
+cand AS (
+SELECT li.ok AS ok, li.ln AS ln,
+SUM(li.yearly) AS yearly,
+MAX(5 * li.q - part_avg.aq) AS d
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+GROUP BY li.ok, li.ln)
+SELECT cand.ok, cand.ln, cand.yearly FROM cand WHERE cand.d < 0;
+
+Number of output lines, including header: 31
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH li AS (
+SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+SUM(l.l_quantity) AS q,
+SUM(l.l_extendedprice / 4) AS yearly
+FROM part AS p
+JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+WHERE p.p_size < 6
+GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+SELECT li.pk AS pk, AVG(li.q) AS aq
+FROM li GROUP BY li.pk),
+cand AS (
+SELECT li.ok AS ok, li.ln AS ln,
+SUM(li.yearly) AS yearly,
+MAX(5 * li.q - part_avg.aq) AS d
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+GROUP BY li.ok, li.ln)
+SELECT cand.ok, cand.ln, cand.yearly FROM cand WHERE cand.d < 0|
+ok	ln	yearly
+100	2	198.135000
+1000	2	1946.385000
+1050	2	2043.510000
+1100	2	2140.635000
+1150	2	2237.760000
+1200	2	2334.885000
+1250	2	2432.010000
+1300	2	2529.135000
+1350	2	2626.260000
+1400	2	2723.385000
+1450	2	2820.510000
+150	2	295.260000
+1500	2	2917.635000
+200	2	392.385000
+250	2	489.510000
+300	2	586.635000
+350	2	683.760000
+400	2	780.885000
+450	2	878.010000
+50	2	101.010000
+500	2	975.135000
+550	2	1072.260000
+600	2	1169.385000
+650	2	1266.510000
+700	2	1363.635000
+750	2	1460.760000
+800	2	1557.885000
+850	2	1655.010000
+900	2	1752.135000
+950	2	1849.260000
+
+=== ea-15b: the same CTEs, the main query aggregates the rows that pass ===
+== Query ==
+WITH li AS (
+SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+SUM(l.l_quantity) AS q,
+SUM(l.l_extendedprice / 4) AS yearly
+FROM part AS p
+JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+WHERE p.p_size < 6
+GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+SELECT li.pk AS pk, AVG(li.q) AS aq
+FROM li GROUP BY li.pk),
+cand AS (
+SELECT li.ok AS ok, li.ln AS ln,
+SUM(li.yearly) AS yearly,
+MAX(5 * li.q - part_avg.aq) AS d
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+GROUP BY li.ok, li.ln)
+SELECT COUNT(*), SUM(cand.yearly), MIN(cand.ok), MAX(cand.ok)
+FROM cand WHERE cand.d < 0;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH li AS (
+SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+SUM(l.l_quantity) AS q,
+SUM(l.l_extendedprice / 4) AS yearly
+FROM part AS p
+JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+WHERE p.p_size < 6
+GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+SELECT li.pk AS pk, AVG(li.q) AS aq
+FROM li GROUP BY li.pk),
+cand AS (
+SELECT li.ok AS ok, li.ln AS ln,
+SUM(li.yearly) AS yearly,
+MAX(5 * li.q - part_avg.aq) AS d
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+GROUP BY li.ok, li.ln)
+SELECT COUNT(*), SUM(cand.yearly), MIN(cand.ok), MAX(cand.ok)
+FROM cand WHERE cand.d < 0|
+COUNT(*)	SUM(cand.yearly)	MIN(cand.ok)	MAX(cand.ok)
+30	45279.675000	50	1500
+
+=== ea-16: arithmetic over two CTEs without GROUP BY in one aggregate ===
+== Query ==
+WITH promo AS (
+SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+WHERE l.l_orderkey <= 300 AND p.p_size < 26),
+total AS (
+SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+FROM lineitem AS l
+WHERE l.l_orderkey <= 300)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue,
+MAX(total.v - promo.v) AS other_revenue
+FROM promo, total;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH promo AS (
+SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+FROM lineitem AS l
+JOIN part AS p ON p.p_partkey = l.l_partkey
+WHERE l.l_orderkey <= 300 AND p.p_size < 26),
+total AS (
+SELECT SUM(l.l_extendedprice * (100 - l.l_quantity)) AS v
+FROM lineitem AS l
+WHERE l.l_orderkey <= 300)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue,
+MAX(total.v - promo.v) AS other_revenue
+FROM promo, total|
+promo_revenue	other_revenue
+50.268456	25909065.00

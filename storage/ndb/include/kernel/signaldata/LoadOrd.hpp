@@ -63,6 +63,16 @@ struct UpdQueryDistrOrd {
    * for all LDM and query threads.
    */
   Uint32 zero;
+  /**
+   * RONDB-1124: the fragment scans a pushed query may run at once, this
+   * node's part: THRMAN keeps it from the total CPU usage of the block
+   * threads (Thrman::calculate_parallel_scans), and DBTC multiplies it by
+   * the data nodes that are up when a query leaves the number to the data
+   * nodes (Dbtc::parallelScansBudget). TRPMAN does not read it.
+   */
+  Uint32 parallelScans;
+
+  static constexpr Uint32 SignalLength = 2;
 };
 
 #endif

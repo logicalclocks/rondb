@@ -171,7 +171,10 @@ func tpchLintRonSQL(sql string, implemented, mysql map[string]bool) []string {
 			}
 		}
 	}
-	// A SELECT list takes integer constants only (arith_expr has T_INT).
+	// An aggregate's argument takes integer constants only (arith_expr has
+	// T_INT).  Outside an aggregate a SELECT list takes a constant with a
+	// fraction since RONDB-1124 (100.00 * SUM(a) / SUM(b)), which this text
+	// check does not tell apart: no form of the registry has one.
 	for _, list := range tpchSelectList.FindAllStringSubmatch(bare, -1) {
 		if tpchDecimal.MatchString(list[1]) {
 			problems = append(problems, "non-integer constant in a SELECT list")
@@ -196,10 +199,18 @@ func TestTPCHRegistry(t *testing.T) {
 		if indexes[idx.Name] || idx.Table == "" || len(idx.columnList()) == 0 || idx.Why == "" {
 			t.Errorf("index %q: incomplete or registered twice", idx.Name)
 		}
-		if idx.Required && idx.Outside != "" {
-			t.Errorf("index %q is required and outside the TPC-H rules: no form could run by the rules", idx.Name)
+		if idx.Outside != "" {
+			t.Errorf("index %q is outside the TPC-H rules: it belongs in tpchIndexesOutsideRules", idx.Name)
 		}
 		indexes[idx.Name] = true
+	}
+	// An index outside the TPC-H rules is created only when asked for: no
+	// form may list it (the check of q.Indexes below), and none may need it.
+	for _, idx := range tpchIndexesOutsideRules {
+		if indexes[idx.Name] || idx.Required || idx.Table == "" || len(idx.columnList()) == 0 ||
+			idx.Why == "" || idx.Outside == "" {
+			t.Errorf("index %q outside the TPC-H rules: incomplete, required, or also in tpchExtraIndexes", idx.Name)
+		}
 	}
 	implemented, mysql, _ := tpchKeywordLists(t)
 	usedIndexes := map[string]bool{}
@@ -837,6 +848,26 @@ func TestTPCHSelection(t *testing.T) {
 
 // The commands read their arguments before they need a connection, so a
 // Shell without one tells a bad argument from a good one.
+func TestTPCHSplitRonSQLHints(t *testing.T) {
+	for _, c := range []struct{ sql, hints, statement string }{
+		{"SELECT COUNT(*) FROM part;", "", "SELECT COUNT(*) FROM part;"},
+		{"PARALLEL_SCANS = 8 SELECT COUNT(*) FROM part;",
+			"PARALLEL_SCANS = 8", "SELECT COUNT(*) FROM part;"},
+		{"frags_per_worker=2\n  PARALLEL_SCANS = 16\nWITH c AS (SELECT 1) SELECT 2;",
+			"frags_per_worker=2\n  PARALLEL_SCANS = 16", "WITH c AS (SELECT 1) SELECT 2;"},
+		{"SELECT 'PARALLEL_SCANS = 8 x' FROM part;", "", "SELECT 'PARALLEL_SCANS = 8 x' FROM part;"},
+		{"DYN_FIRST_MATCH = 0\nSELECT COUNT(*) FROM part;",
+			"DYN_FIRST_MATCH = 0", "SELECT COUNT(*) FROM part;"},
+		{"PARALLEL_SCANS = 8 dyn_first_match=1 WITH c AS (SELECT 1) SELECT 2;",
+			"PARALLEL_SCANS = 8 dyn_first_match=1", "WITH c AS (SELECT 1) SELECT 2;"},
+	} {
+		hints, statement := tpchSplitRonSQLHints(c.sql)
+		if hints != c.hints || statement != c.statement {
+			t.Errorf("tpchSplitRonSQLHints(%q) = %q, %q; want %q, %q", c.sql, hints, statement, c.hints, c.statement)
+		}
+	}
+}
+
 func TestTPCHCommandArguments(t *testing.T) {
 	s := &Shell{}
 	for _, c := range []struct {
@@ -870,6 +901,12 @@ func TestTPCHCommandArguments(t *testing.T) {
 		{[]string{"all", "q4", "x"}, "invalid argument: x"},
 		{[]string{"q23"}, "no such TPC-H query: q23"},
 		{[]string{"q4", "q23"}, "no such TPC-H query: q23"},
+		{[]string{"@"}, "usage: .bench_tpch @<file>"},
+		{[]string{"@nofile.sql", "x"}, "invalid argument: x"},
+		{[]string{"@nofile.sql"}, "connected"},
+		{[]string{"indexes"}, "MySQL not connected"},
+		{[]string{"indexes", "--outside"}, "MySQL not connected"},
+		{[]string{"indexes", "--all"}, "usage: .bench_tpch indexes [--outside]"},
 		{[]string{"bogus"}, "unknown .bench_tpch argument: bogus"},
 	} {
 		if err := s.runBenchTPCH(c.args); err == nil || !strings.Contains(err.Error(), c.want) {

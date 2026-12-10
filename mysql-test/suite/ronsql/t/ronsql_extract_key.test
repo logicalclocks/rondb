@@ -1,0 +1,354 @@
+# RONDB-1124: EXTRACT(YEAR FROM date_column) as a SELECT output and a
+# GROUP BY key of an aggregate query, as TPC-H Q7, Q8 and Q9 group by the
+# year of a date.
+#
+# The data nodes group by the year: the aggregation program has a
+# kOpGroupKeyExtract word for the key (NdbAggregator::GroupByExtract, and
+# GroupByLinkedExtract for a column of a table above the last one of a
+# pushed join), and they replace the date by its year, an UNSIGNED, when
+# they build the group key of a row.  A NULL date is a NULL key.
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   ek-1   the year in the SELECT list, GROUP BY and ORDER BY through the
+#          alias; a column that can be NULL; EXPLAIN shows the key
+#   ek-2   GROUP BY the EXTRACT itself
+#   ek-3   an output without an alias: its name is its text
+#   ek-4   a column and the year of another column as keys
+#   ek-5   a date and its own year as keys
+#   ek-6   the years of two columns, in another order than the outputs
+#   ek-7   ORDER BY the alias, descending, with LIMIT
+#   ek-8   ORDER BY an aggregate and then the alias; HAVING
+#   ek-9   a range on the date itself in WHERE: an index scan
+#   ek-10  a primary-key read
+#   ek-11  no rows
+#   ek-12  the first and the last year of the type, and the two days
+#          around a change of year
+# In a pushed join:
+#   ek-13  the date in the first table, which reaches the last table as a
+#          linked value
+#   ek-14  the date in the last table
+#   ek-15  the date in the middle table of three
+#   ek-16  LEFT JOIN: the rows without a match are in the NULL group
+#   ek-17  the shape of TPC-H Q7: two names and the year of a date of a
+#          table between them
+#   ek-18  the shape of TPC-H Q8: the year alone, with a CASE on the last
+#          table
+#   ek-19  the shape of TPC-H Q9: a comma join, a name and the year,
+#          ORDER BY the year descending
+#
+# Refused, each with a message of its own:
+#   ek-e1  a unit other than YEAR
+#   ek-e2  a column that is not a DATE: an INT and a DATETIME
+#   ek-e3  in the SELECT list of a query without an aggregate
+#   ek-e4  an output that is not a GROUP BY key: another key, the date
+#          itself, and the date as output of a GROUP BY its year
+#   ek-e5  in a CTE body, in a statement with a CTE, in a subquery
+#   ek-e6  in a derived table that has GROUP BY, and in a query on one
+#          (a derived table that only selects and filters takes it:
+#          ronsql_derived_expr)
+#   ek-e7  ORDER BY the EXTRACT (the alias is supported), and ORDER BY its
+#          column
+#   ek-e8  as the argument of an aggregate
+#   ek-e9  in WHERE, where EXTRACT is not evaluated
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE ek_nat (
+  n_id INT NOT NULL PRIMARY KEY,
+  n_name CHAR(12) CHARACTER SET latin1 NOT NULL
+) ENGINE=NDB;
+INSERT INTO ek_nat VALUES (1, 'BRAZIL'), (2, 'FRANCE'), (3, 'GERMANY'),
+  (4, 'KENYA');
+# Customer 9 has no order.
+CREATE TABLE ek_cust (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_nat INT NOT NULL,
+  KEY c_nat_idx (c_nat)
+) ENGINE=NDB;
+INSERT INTO ek_cust VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 1), (6, 2),
+  (7, 3), (8, 2), (9, 4);
+# Orders 1 to 40: o_date from 1994 to 1998, NULL for every ninth; o_ship
+# from 1995 to 1996.  Orders 101 to 104: the first and the last date of
+# the type and the two days around a change of year.
+CREATE TABLE ek_ord (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_cust INT NOT NULL,
+  o_date DATE NULL,
+  o_ship DATE NOT NULL,
+  o_total DECIMAL(12,2) NOT NULL,
+  o_qty INT NOT NULL,
+  o_when DATETIME NULL,
+  KEY o_cust_idx (o_cust),
+  KEY o_date_idx (o_date)
+) ENGINE=NDB;
+INSERT INTO ek_ord
+WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 40)
+SELECT n, 1 + n % 8,
+       IF(n % 9 = 0, NULL, DATE_ADD('1994-01-15', INTERVAL n * 37 DAY)),
+       DATE_ADD('1995-10-01', INTERVAL n * 11 DAY),
+       100.25 * n, n % 5, '2001-02-03 04:05:06'
+FROM s;
+INSERT INTO ek_ord VALUES
+  (101, 1, '1000-01-01', '1000-01-01', 1.00, 1, NULL),
+  (102, 2, '9999-12-31', '9999-12-31', 2.00, 2, NULL),
+  (103, 3, '1995-12-31', '1995-12-31', 3.00, 3, NULL),
+  (104, 4, '1996-01-01', '1996-01-01', 4.00, 4, NULL);
+# One line for the orders that 4 divides, three for the others.
+CREATE TABLE ek_line (
+  l_ord INT NOT NULL,
+  l_no INT NOT NULL,
+  l_nat INT NOT NULL,
+  l_qty INT NOT NULL,
+  l_pct INT NOT NULL,
+  l_price DECIMAL(12,2) NOT NULL,
+  l_ship DATE NOT NULL,
+  PRIMARY KEY (l_ord, l_no)
+) ENGINE=NDB;
+INSERT INTO ek_line
+SELECT o.o_id, k.k, 1 + (o.o_id + k.k) % 4, 1 + (o.o_id * k.k) % 7, k.k % 3,
+       10.50 * k.k + o.o_id,
+       IF(o.o_id = 102, o.o_ship, DATE_ADD(o.o_ship, INTERVAL k.k * 100 DAY))
+FROM ek_ord AS o
+JOIN (SELECT 1 AS k UNION ALL SELECT 2 UNION ALL SELECT 3) AS k
+WHERE o.o_id % 4 <> 0 OR k.k = 1;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === ek-1: the year in the SELECT list, GROUP BY and ORDER BY ===
+let $explain_greps=
+EXTRACT YEAR;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c, SUM(o_total) AS s FROM ek_ord GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-2: GROUP BY the EXTRACT itself ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY EXTRACT(YEAR FROM o_date);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-3: an output without an alias ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date), COUNT(*) AS c FROM ek_ord GROUP BY EXTRACT(YEAR FROM o_date);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-4: a column and the year of another column as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT o_cust, EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c, SUM(o_qty) AS q FROM ek_ord GROUP BY o_cust, y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-5: a date and its own year as keys ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_ship) AS y, o_ship, COUNT(*) AS c FROM ek_ord WHERE o_id < 20 OR o_id > 100 GROUP BY y, o_ship;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-6: the years of two columns, in another order than the outputs ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y1, EXTRACT(YEAR FROM o_ship) AS y2, COUNT(*) AS c FROM ek_ord GROUP BY y2, y1;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-7: ORDER BY the alias, descending, with LIMIT ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y ORDER BY y DESC LIMIT 3;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-8: ORDER BY an aggregate and then the alias; HAVING ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y HAVING COUNT(*) > 1 ORDER BY c DESC, y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-9: a range on the date itself in WHERE ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c, SUM(o_total) AS s FROM ek_ord WHERE o_date >= '1995-01-01' AND o_date <= '1996-12-31' GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-10: a primary-key read ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord WHERE o_id = 103 GROUP BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-11: no rows ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord WHERE o_id < 0 GROUP BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-12: the first and the last year, and a change of year ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c, SUM(o_qty) AS q FROM ek_ord WHERE o_id > 100 GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-13: in a join, the date in the first table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o.o_date) AS y, COUNT(*) AS c, SUM(l.l_price) AS s FROM ek_ord AS o JOIN ek_line AS l ON l.l_ord = o.o_id GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-14: in a join, the date in the last table ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM l.l_ship) AS y, COUNT(*) AS c, SUM(o.o_qty) AS q FROM ek_ord AS o JOIN ek_line AS l ON l.l_ord = o.o_id GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-15: in a join, the date in the middle table of three ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o.o_date) AS y, COUNT(*) AS c, SUM(l.l_price) AS s FROM ek_cust AS cu JOIN ek_ord AS o ON o.o_cust = cu.c_id JOIN ek_line AS l ON l.l_ord = o.o_id WHERE cu.c_nat <> 4 GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-16: LEFT JOIN: the rows without a match are in the NULL group ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o.o_date) AS y, COUNT(*) AS c FROM ek_cust AS cu LEFT JOIN ek_ord AS o ON o.o_cust = cu.c_id GROUP BY y ORDER BY y;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-17: the shape of TPC-H Q7 ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation, EXTRACT(YEAR FROM l.l_ship) AS l_year, SUM(l.l_qty * (10 - l.l_pct)) AS revenue FROM ek_nat AS n1 JOIN ek_cust AS cu ON cu.c_nat = n1.n_id JOIN ek_ord AS o ON o.o_cust = cu.c_id JOIN ek_line AS l ON l.l_ord = o.o_id JOIN ek_nat AS n2 ON n2.n_id = l.l_nat WHERE (n1.n_name = 'FRANCE' OR n1.n_name = 'GERMANY') AND (n2.n_name = 'FRANCE' OR n2.n_name = 'GERMANY') AND n2.n_id != n1.n_id AND l.l_ship >= '1996-01-01' AND l.l_ship <= '1997-12-31' GROUP BY n1.n_name, n2.n_name, l_year ORDER BY n1.n_name, n2.n_name, l_year;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-18: the shape of TPC-H Q8 ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT EXTRACT(YEAR FROM o.o_date) AS o_year, SUM(CASE WHEN n2.n_name = 'BRAZIL' THEN l.l_qty * (10 - l.l_pct) ELSE 0 END) AS nation_volume, SUM(l.l_qty * (10 - l.l_pct)) AS volume FROM ek_nat AS n1 JOIN ek_cust AS cu ON cu.c_nat = n1.n_id JOIN ek_ord AS o ON o.o_cust = cu.c_id JOIN ek_line AS l ON l.l_ord = o.o_id JOIN ek_nat AS n2 ON n2.n_id = l.l_nat WHERE n1.n_name <> 'KENYA' AND o.o_date >= '1995-01-01' AND o.o_date <= '1996-12-31' GROUP BY o_year ORDER BY o_year;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-19: the shape of TPC-H Q9 ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ek.sql
+--write_file $QUERY_FILE
+SELECT n.n_name AS nation, EXTRACT(YEAR FROM o.o_date) AS o_year, SUM(l.l_qty * (10 - l.l_pct) - o.o_qty * l.l_qty) AS sum_profit FROM ek_line AS l, ek_ord AS o, ek_nat AS n WHERE o.o_id = l.l_ord AND n.n_id = l.l_nat GROUP BY n.n_name, o_year ORDER BY n.n_name, o_year DESC;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ek-e1: a unit other than YEAR ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(MONTH FROM o_date) AS m, COUNT(*) AS c FROM ek_ord GROUP BY m;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ek_ord GROUP BY EXTRACT(YEAR_MONTH FROM o_date);" 2>&1
+
+--echo
+--echo === ek-e2: a column that is not a DATE ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_qty) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_when) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM n.n_name) AS y, COUNT(*) AS c FROM ek_cust AS cu JOIN ek_nat AS n ON n.n_id = cu.c_nat GROUP BY y;" 2>&1
+
+--echo
+--echo === ek-e3: in the SELECT list of a query without an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y FROM ek_ord;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y FROM ek_ord GROUP BY y;" 2>&1
+
+--echo
+--echo === ek-e4: an output that is not a GROUP BY key ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY o_cust;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY o_date;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY EXTRACT(YEAR FROM o_ship);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT o_date, COUNT(*) AS c FROM ek_ord GROUP BY EXTRACT(YEAR FROM o_date);" 2>&1
+
+--echo
+--echo === ek-e5: in a CTE body, in a statement with a CTE, and in a subquery ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS n FROM ek_ord GROUP BY y) SELECT COUNT(*) AS c FROM x;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "WITH x AS (SELECT o_cust AS k, COUNT(*) AS n FROM ek_ord GROUP BY o_cust) SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ek_ord WHERE o_qty IN (SELECT EXTRACT(YEAR FROM o_date) FROM ek_ord);" 2>&1
+
+--echo
+--echo === ek-e6: in a derived table that has GROUP BY, and in a query on one ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT s.y, SUM(s.n) AS c FROM (SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS n FROM ek_ord GROUP BY y) AS s GROUP BY s.y;" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM s.d) AS y, SUM(s.n) AS c FROM (SELECT o_ship AS d, COUNT(*) AS n FROM ek_ord GROUP BY o_ship) AS s GROUP BY y;" 2>&1
+
+--echo
+--echo === ek-e7: ORDER BY the EXTRACT, and ORDER BY its column ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y ORDER BY EXTRACT(YEAR FROM o_date);" 2>&1
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT EXTRACT(YEAR FROM o_date) AS y, COUNT(*) AS c FROM ek_ord GROUP BY y ORDER BY o_date;" 2>&1
+
+--echo
+--echo === ek-e8: as the argument of an aggregate ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT MAX(EXTRACT(YEAR FROM o_date)) AS m FROM ek_ord;" 2>&1
+
+--echo
+--echo === ek-e9: in WHERE ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT COUNT(*) AS c FROM ek_ord WHERE EXTRACT(YEAR FROM o_date) = 1995;" 2>&1
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE ek_line;
+DROP TABLE ek_ord;
+DROP TABLE ek_cust;
+DROP TABLE ek_nat;
+--enable_warnings
+--enable_query_log

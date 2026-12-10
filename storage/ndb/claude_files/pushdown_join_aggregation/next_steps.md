@@ -316,6 +316,14 @@ aggregation on expressions. Introduces several new requirements.
    - Need to compile expression-based GROUP BY keys into the NdbAggregator
      program, or evaluate via NDB interpreted code
    - For RonSQL: verify EXTRACT() function support
+   - **Status 2026-12-08 (RONDB-1124):** the data nodes group by the year
+     of a DATE column (`NdbAggregator::GroupByExtract` and
+     `GroupByLinkedExtract`, the `kOpGroupKeyExtract` word of the
+     aggregation program, version gate 26.10.1), and RonSQL takes
+     `EXTRACT(YEAR FROM date_column)` as an output and a GROUP BY key of
+     its main query. Other units, DATETIME and TIMESTAMP are refused. The
+     MySQL server's push path (`ndb_can_push_aggregation()`) does not use
+     it. See `ronsql_cli_benchmarks.md`, "Q7 and Q9".
 
 2. **Derived table (inline view) merging with aggregation**
    - Q7 aggregates over a derived table `shipping` wrapping a 6-table join
@@ -325,6 +333,12 @@ aggregation on expressions. Introduces several new requirements.
      pushable
    - Need to verify MySQL optimizer behavior and whether the merged form
      is visible to the NDB push path
+   - **Status 2026-12-08 (RONDB-1124):** RonSQL merges a derived table
+     that selects columns, SUBSTRINGs, `EXTRACT(YEAR FROM date)` and
+     arithmetic over columns and only filters rows; TPC-H Q8 and Q9 run
+     as the official text that way. See `ronsql_cli_benchmarks.md`, "Q8
+     and Q9: the official text". The MySQL server's push path is not
+     changed by it.
 
 3. **Cross-table OR predicate**
    - Q7: `(n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE') OR
@@ -361,6 +375,13 @@ ORDER BY supp_nation, cust_nation, l_year;
 ```
 
 ### Phase 20: Post-Aggregation Expressions & Large Join Trees (Priority: Medium)
+
+**Status 2026-12-08 (RONDB-1124):** RonSQL computes arithmetic over
+aggregates in the SELECT list of its main query (`SUM(a) / SUM(b)`,
+`100.00 * SUM(a) / COUNT(*)`), in the REST server from the aggregates of
+each group; Q8's rewrite has `mkt_share` that way. The MySQL server's
+push path is not changed by it. See `ronsql_cli_benchmarks.md`, "Q8 and
+Q19".
 
 TPC-H Q8 (National Market Share) uses division of two aggregate results.
 8-table join with derived table. CASE in aggregates is already supported

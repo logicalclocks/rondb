@@ -86,6 +86,15 @@ bool printSCANTABREQ(FILE *output, const Uint32 *theData, Uint32 len,
     fprintf(output, " fragsPerWorker: %u\n",
             ScanTabReq::getFragsPerWorker(sig->storedProcId));
   }
+  if (ScanTabReq::getParallelScansFlag(sig->storedProcId)) {
+    const Uint32 pos = ScanTabReq::getParallelScansPos(requestInfo);
+    if (len > pos) {
+      fprintf(output, " parallelScans: %u, requestsFixed: %u\n",
+              ScanTabReq::getParallelScansNumber(theData[pos]),
+              ScanTabReq::getParallelScansRequestsFixed(theData[pos]) ? 1
+                                                                      : 0);
+    }
+  }
   return false;
 }
 

@@ -1,0 +1,244 @@
+# EXISTS as a semi-join, pushed with the aggregation: what TPC-H Q4 needs
+# when more orders have a late line than a key list holds
+# (storage/ndb/claude_files/pushdown_join_aggregation/semi_join_plan.md).
+#
+# EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k [AND conditions
+# on inner]) was run as a key list: the keys of the subquery were read
+# first, at most 1000 of them.  When the main statement aggregates and
+# reads one table, and the subquery only filters the inner table, the
+# inner table is now the last joined table of the statement
+# (RonSQLPreparer::exists_as_join):
+#  - an index scan that ends the range of each outer row at its first
+#    matching row and gives that row to the aggregation, a semi-join,
+#    when the correlation columns are the leading columns of an ordered
+#    index and the inner table is partitioned by them, so that the range
+#    of a row goes to one partition;
+#  - a lookup, an inner join, when they are the whole primary key or a
+#    unique index of the inner table, which match at most one row.
+# EXPLAIN reports it.  Anything else keeps the key list.
+#
+# ex_cust has 2500 customers and 2000 of them have orders, twice what the
+# key list holds.  ex_ord is partitioned by o_cust.  A customer has one,
+# two or three orders, or 30 (a multiple of 7): the range of such a
+# customer ends at its first order without ending the scan of the other
+# ranges.
+#
+# Compared with mysqld, which runs the same text (ronsql_check.inc):
+#   ex-1   the shape of TPC-H Q4: a range on the outer table, EXISTS with
+#          a comparison of two DATE columns of the inner table, GROUP BY
+#          and ORDER BY
+#   ex-2   GROUP BY a column of the outer table; EXPLAIN reports the
+#          semi-join
+#   ex-3   no GROUP BY
+#   ex-4   a condition on the inner table in the subquery: a customer
+#          whose orders all fail it has no match
+#   ex-5   a WHERE on the outer table beside the EXISTS
+#   ex-6   HAVING, ORDER BY and LIMIT of the main statement
+#   ex-7   a subquery condition that no order passes: no customer
+#   ex-8   two correlation columns, the partition key of ex_line
+#   ex-9   a correlation column of the outer table that is NULL in some
+#          rows, which match nothing
+#   ex-10  the whole primary key of ex_vip: an inner join through a
+#          primary key lookup
+#   ex-11  a unique index of ex_tag: an inner join through a unique key
+#          lookup
+#   ex-12  the key list still runs a subquery on a table partitioned by
+#          another column (fewer than 1000 keys)
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+SET SESSION cte_max_recursion_depth = 10000;
+CREATE TABLE ex_cust (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_nat INT NOT NULL,
+  c_acct INT NOT NULL,
+  c_ref INT NULL
+) ENGINE=NDB;
+INSERT INTO ex_cust
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2500)
+  SELECT n, n % 25, (n * 37) % 1000, IF(n % 6 = 0, NULL, n) FROM s;
+# A customer whose id is no multiple of 5 has one, two or three orders,
+# or 30 when its id is a multiple of 7.
+CREATE TABLE ex_ord (
+  o_cust INT NOT NULL,
+  o_id INT NOT NULL,
+  o_qty INT NOT NULL,
+  o_commit DATE NOT NULL,
+  o_receipt DATE NOT NULL,
+  PRIMARY KEY (o_cust, o_id)
+) ENGINE=NDB PARTITION BY KEY (o_cust);
+INSERT INTO ex_ord
+  WITH RECURSIVE ks(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM ks WHERE k < 29)
+  SELECT c_id, k, (c_id + k * 7) % 50,
+         DATE_ADD('1995-01-01', INTERVAL (c_id + k) % 20 DAY),
+         DATE_ADD('1995-01-01', INTERVAL (c_id * 3 + k * 11) % 20 DAY)
+  FROM ex_cust JOIN ks
+  WHERE c_id % 5 <> 0 AND (k <= c_id % 3 OR c_id % 7 = 0);
+# Three lines of a customer with an even id under its own c_nat, and of
+# a customer with an odd id that is a multiple of 3 under another one.
+CREATE TABLE ex_line (
+  l_cust INT NOT NULL,
+  l_nat INT NOT NULL,
+  l_no INT NOT NULL,
+  PRIMARY KEY (l_cust, l_nat, l_no)
+) ENGINE=NDB PARTITION BY KEY (l_cust, l_nat);
+INSERT INTO ex_line
+  WITH RECURSIVE ks(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM ks WHERE k < 2)
+  SELECT c_id, IF(c_id % 2 = 0, c_nat, (c_nat + 1) % 25), k
+  FROM ex_cust JOIN ks
+  WHERE c_id % 2 = 0 OR c_id % 3 = 0;
+CREATE TABLE ex_vip (
+  v_cust INT NOT NULL PRIMARY KEY,
+  v_level INT NOT NULL
+) ENGINE=NDB;
+INSERT INTO ex_vip SELECT c_id, c_id % 3 FROM ex_cust WHERE c_id % 4 = 0;
+CREATE TABLE ex_tag (
+  t_id INT NOT NULL PRIMARY KEY,
+  t_cust INT NOT NULL,
+  t_kind INT NOT NULL,
+  UNIQUE KEY t_cust_uk (t_cust)
+) ENGINE=NDB;
+INSERT INTO ex_tag SELECT c_id + 100000, c_id, c_id % 4 FROM ex_cust WHERE c_id % 3 = 0;
+# Partitioned by its primary key o_id, not by o_cust.
+CREATE TABLE ex_ord_h (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_cust INT NOT NULL,
+  o_qty INT NOT NULL,
+  KEY o_cust_idx (o_cust)
+) ENGINE=NDB;
+INSERT INTO ex_ord_h SELECT c_id, c_id, c_id % 50 FROM ex_cust WHERE c_id <= 600 AND c_id % 4 <> 0;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === ex-1: the shape of TPC-H Q4 ===
+let $explain_greps=
+runs as a semi-join: an index scan of
+[SEMI] INDEX_SCAN;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS order_count FROM ex_cust WHERE c_acct >= 100 AND c_acct < 700 AND EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_commit < o_receipt) GROUP BY c_nat ORDER BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-2: GROUP BY a column of the outer table ===
+let $explain_greps=
+runs as a semi-join: an index scan of
+[SEMI] INDEX_SCAN;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-3: no GROUP BY ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s, MIN(c_id) AS lo, MAX(c_id) AS hi FROM ex_cust WHERE EXISTS (SELECT 1 FROM ex_ord WHERE o_cust = c_id);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-4: a condition on the inner table in the subquery ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-5: a WHERE on the outer table beside the EXISTS ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE c_acct >= 500 AND c_nat <> 7 AND EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty < 10) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-6: HAVING, ORDER BY and LIMIT of the main statement ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 40) GROUP BY c_nat HAVING COUNT(*) > 40 ORDER BY s DESC, c_nat LIMIT 5;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-7: a subquery condition that no order passes ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_id AND o_qty > 1000);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-8: two correlation columns, the partition key of ex_line ===
+let $explain_greps=
+runs as a semi-join: an index scan of;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n FROM ex_cust WHERE EXISTS (SELECT * FROM ex_line WHERE l_cust = c_id AND l_nat = c_nat) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-9: a correlation column that is NULL in some rows ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord WHERE o_cust = c_ref);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-10: the whole primary key of the inner table ===
+let $explain_greps=
+runs as an inner join: its correlation columns are the whole primary key
+[INNER] PK_LOOKUP;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT c_nat, COUNT(*) AS n FROM ex_cust WHERE EXISTS (SELECT * FROM ex_vip WHERE v_cust = c_id AND v_level > 0) GROUP BY c_nat;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === ex-11: a unique index of the inner table ===
+let $explain_greps=
+runs as an inner join: its correlation columns are the whole primary key
+[INNER] UNIQUE_LOOKUP;
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_tag WHERE t_cust = c_id AND t_kind <> 2);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+# ex_ord_h is partitioned by o_id: a scan of o_cust_idx would send the
+# range of each customer to every partition, so this subquery is a key
+# list, of its 450 keys.
+--echo
+--echo === ex-12: the key list, for an inner table partitioned otherwise ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_ex.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS n, SUM(c_acct) AS s FROM ex_cust WHERE EXISTS (SELECT * FROM ex_ord_h WHERE o_cust = c_id);
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--let $QUERY=
+
+--disable_query_log
+--disable_warnings
+DROP TABLE ex_ord_h;
+DROP TABLE ex_tag;
+DROP TABLE ex_vip;
+DROP TABLE ex_line;
+DROP TABLE ex_ord;
+DROP TABLE ex_cust;
+--enable_warnings
+--enable_query_log

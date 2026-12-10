@@ -162,6 +162,7 @@ private:
       PRINT_GROUP_BY_COLUMN,
       PRINT_AGGREGATE,
       PRINT_AVG,
+      PRINT_EXPRESSION,
       PRINT_STR,
       PRINT_STR_JSON,
     };
@@ -205,6 +206,11 @@ private:
       } print_avg;
       struct
       {
+        // RONDB-1124: the tree of an EXPRESSION output
+        const ConditionalExpression* expr;
+      } print_expression;
+      struct
+      {
         LexString content;
       } print_str;
     };
@@ -234,13 +240,16 @@ private:
 
   // ORDER BY support
   struct OrderbySpec {
-    enum class Kind { GROUPBY_COL, AGGREGATE, AVG };
+    enum class Kind { GROUPBY_COL, AGGREGATE, AVG, EXPRESSION };
     Kind kind;
     union {
       Uint32 groupby_idx;    // GROUPBY_COL: index into StoredRow.cols
       Uint32 agg_result_idx; // AGGREGATE: index into StoredRow.results
-      Uint32 avg_key_idx;    // AVG: index into StoredRow.avg_keys
+      Uint32 avg_key_idx;    // AVG, EXPRESSION: index into
+                             // StoredRow.avg_keys
     };
+    // EXPRESSION (RONDB-1124): the tree of the output it sorts by
+    const ConditionalExpression* expr;
     bool ascending;
     CHARSET_INFO* charset; // for string types, NULL otherwise
     // AVG: the SUM and COUNT slots in StoredRow.results, and the scale
@@ -344,6 +353,19 @@ private:
   HavingTruth evaluate_having(const ConditionalExpression* expr);
   // O-8: HAVING compares and computes with typed values, as MySQL does,
   // not with doubles.
+  // RONDB-1124, an EXPRESSION output: its value for the group in the
+  // registers, and the number of decimals MySQL shows it with, or -1 when
+  // it is not an exact number (a double, or NULL).
+  void evaluate_expression_output(const ConditionalExpression* expr,
+                                  HavingValue& out, int& scale);
+  // Refuses, when the statement is prepared, an EXPRESSION output with a
+  // MIN or MAX of a string, date or time column as an operand.
+  void check_expression_operands(const ConditionalExpression* expr) const;
+  void print_expression_result(std::ostream& out,
+                               const ConditionalExpression* expr);
+  // The value print_expression_result() prints, or NaN where it prints
+  // NULL: the key ORDER BY sorts the output by.
+  double expression_sort_key(const ConditionalExpression* expr);
   void evaluate_having_value(const ConditionalExpression* expr,
                              HavingValue& out);
   // The value of an aggregate fun(arg) in register agg_index.

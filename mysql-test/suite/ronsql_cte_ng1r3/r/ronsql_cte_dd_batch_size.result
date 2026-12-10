@@ -1,0 +1,414 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+##### The batch the NDB API sent #####
+
+=== bs-1: first table over a batch, a table read by key below it ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(l.l_quantity)
+FROM lineitem AS l JOIN part AS p ON p.p_partkey = l.l_partkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-2: joined table over a batch, a table read by key below it ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-3: the same with two fragments at once ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 2
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-4: three scanned tables ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-5: five scanned tables, a joined scan over a batch with a scan below it ===
+== Query ==
+SELECT r.r_regionkey, COUNT(*), SUM(o2.o_shippriority)
+FROM region AS r JOIN nation AS n ON n.n_regionkey = r.r_regionkey
+JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN orders AS o2 ON o2.o_custkey = o.o_custkey
+GROUP BY r.r_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-6: CTE body of one table over a batch, read by key ===
+== Query ==
+WITH a AS (
+SELECT l.l_partkey AS k, COUNT(*) AS n, SUM(l.l_quantity) AS q
+FROM lineitem AS l
+GROUP BY l.l_partkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(a.q) AS sq
+FROM part AS p JOIN a ON a.k = p.p_partkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-7: CTE body with a joined scan, read by key ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn
+FROM nation AS na JOIN a ON a.k = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-8: joined table over a batch, PARALLEL_SCANS = 16 ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 16
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-10: scan of a CTE, a table read by key below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n, SUM(o.o_shippriority) AS sp
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus, COUNT(*), SUM(a.n), SUM(a.sp)
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== bs-11: CTE body that scans a CTE, a table read by key below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_custkey AS ck, COUNT(*) AS n2, SUM(o2.o_shippriority) AS sp
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(b.n2) AS sn, SUM(b.sp) AS ss
+FROM customer AS c JOIN b ON b.ck = c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-12: bs-11 with PARALLEL_SCANS = 16 ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_custkey AS ck, COUNT(*) AS n2, SUM(o2.o_shippriority) AS sp
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(b.n2) AS sn, SUM(b.sp) AS ss
+FROM customer AS c JOIN b ON b.ck = c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 16
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+##### The batch DBSPJ chooses #####
+
+=== bs-1: first table over a batch, a table read by key below it ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(l.l_quantity)
+FROM lineitem AS l JOIN part AS p ON p.p_partkey = l.l_partkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-2: joined table over a batch, a table read by key below it ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-3: the same with two fragments at once ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 2
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-4: three scanned tables ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-5: five scanned tables, a joined scan over a batch with a scan below it ===
+== Query ==
+SELECT r.r_regionkey, COUNT(*), SUM(o2.o_shippriority)
+FROM region AS r JOIN nation AS n ON n.n_regionkey = r.r_regionkey
+JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN orders AS o2 ON o2.o_custkey = o.o_custkey
+GROUP BY r.r_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-6: CTE body of one table over a batch, read by key ===
+== Query ==
+WITH a AS (
+SELECT l.l_partkey AS k, COUNT(*) AS n, SUM(l.l_quantity) AS q
+FROM lineitem AS l
+GROUP BY l.l_partkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn, SUM(a.q) AS sq
+FROM part AS p JOIN a ON a.k = p.p_partkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-7: CTE body with a joined scan, read by key ===
+== Query ==
+WITH a AS (
+SELECT c.c_nationkey AS k, COUNT(*) AS n
+FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT COUNT(*) AS cnt, SUM(a.n) AS sn
+FROM nation AS na JOIN a ON a.k = na.n_nationkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-8: joined table over a batch, PARALLEL_SCANS = 16 ===
+== Query ==
+SELECT p.p_brand, COUNT(*), SUM(o.o_shippriority)
+FROM part AS p JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+GROUP BY p.p_brand;
+RonSQL-side prefix: PARALLEL_SCANS = 16
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+
+=== bs-10: scan of a CTE, a table read by key below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n, SUM(o.o_shippriority) AS sp
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus, COUNT(*), SUM(a.n), SUM(a.sp)
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+
+=== bs-11: CTE body that scans a CTE, a table read by key below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_custkey AS ck, COUNT(*) AS n2, SUM(o2.o_shippriority) AS sp
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(b.n2) AS sn, SUM(b.sp) AS ss
+FROM customer AS c JOIN b ON b.ck = c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-12: bs-11 with PARALLEL_SCANS = 16 ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_custkey AS ck, COUNT(*) AS n2, SUM(o2.o_shippriority) AS sp
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+GROUP BY o2.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(b.n2) AS sn, SUM(b.sp) AS ss
+FROM customer AS c JOIN b ON b.ck = c.c_custkey;
+RonSQL-side prefix: PARALLEL_SCANS = 16
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+
+=== bs-9: three scanned tables, the batch statistics printed ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*), SUM(o.o_shippriority)
+FROM nation AS n JOIN customer AS c ON c.c_nationkey = n.n_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+

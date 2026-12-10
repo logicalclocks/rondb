@@ -697,6 +697,98 @@ test_having_arithmetic()
   }
 }
 
+
+/*
+ * RONDB-1124: an expression over aggregates in the SELECT list.  MySQL
+ * shows its exact result with a number of decimals that follows from the
+ * operands, and rounds the final value once.
+ */
+static void
+test_expression_scale()
+{
+  using ronsql_printer_internal::expression_result_scale;
+  using ronsql_printer_internal::round_expression_value;
+  // + and -: the larger scale; *: the sum; /: that of the dividend + 4
+  CHECK(expression_result_scale(T_PLUS, 2, 0) == 2);
+  CHECK(expression_result_scale(T_PLUS, 1, 4) == 4);
+  CHECK(expression_result_scale(T_MINUS, 3, 3) == 3);
+  CHECK(expression_result_scale(T_MULTIPLY, 2, 2) == 4);
+  CHECK(expression_result_scale(T_MULTIPLY, 0, 0) == 0);
+  CHECK(expression_result_scale(T_SLASH, 0, 0) == 4);
+  CHECK(expression_result_scale(T_SLASH, 2, 1) == 6);
+  CHECK(expression_result_scale(T_SLASH, 2, 9) == 6);
+  // At most 30
+  CHECK(expression_result_scale(T_MULTIPLY, 20, 20) == 30);
+  CHECK(expression_result_scale(T_SLASH, 28, 0) == 30);
+  // A value that is not exact makes the result not exact
+  CHECK(expression_result_scale(T_PLUS, -1, 2) == -1);
+  CHECK(expression_result_scale(T_SLASH, 2, -1) == -1);
+  // 100.00 * SUM(dec2) / SUM(dec2), as TPC-H Q14 has it: 2 + 2, then + 4
+  CHECK(expression_result_scale(
+            T_SLASH, expression_result_scale(T_MULTIPLY, 2, 2), 2) == 8);
+
+  {
+    // 1 / 3 at the scale of an integer division: 0.3333
+    HavingValue a, b, out;
+    set_exact(a, "1");
+    set_exact(b, "3");
+    having_arithmetic(T_SLASH, a, b, out);
+    round_expression_value(out, 4);
+    CHECK_STR(exact_text(out), "0.3333");
+  }
+  {
+    // HALF_UP, away from zero for a negative value
+    HavingValue a, b, out;
+    set_exact(a, "2");
+    set_exact(b, "3");
+    having_arithmetic(T_SLASH, a, b, out);
+    round_expression_value(out, 4);
+    CHECK_STR(exact_text(out), "0.6667");
+    set_exact(a, "-2");
+    set_exact(b, "3");
+    having_arithmetic(T_SLASH, a, b, out);
+    round_expression_value(out, 4);
+    CHECK_STR(exact_text(out), "-0.6667");
+  }
+  {
+    // The operands keep their digits: (1 / 3) * 3 is 1.0000, not 0.9999
+    HavingValue a, b, c, quotient, out;
+    set_exact(a, "1");
+    set_exact(b, "3");
+    set_exact(c, "3");
+    having_arithmetic(T_SLASH, a, b, quotient);
+    having_arithmetic(T_MULTIPLY, quotient, c, out);
+    round_expression_value(out, 4);
+    CHECK_STR(exact_text(out), "1.0000");
+  }
+  {
+    // Fewer decimals than the scale are filled with zeros
+    HavingValue v;
+    set_exact(v, "10.5");
+    round_expression_value(v, 2);
+    CHECK_STR(exact_text(v), "10.50");
+    set_exact(v, "7");
+    round_expression_value(v, 0);
+    CHECK_STR(exact_text(v), "7");
+  }
+  {
+    // A value that rounds to zero is not a negative zero
+    HavingValue v;
+    set_exact(v, "-0.00004");
+    round_expression_value(v, 4);
+    CHECK_STR(exact_text(v), "0.0000");
+  }
+  {
+    // SUM(dec2) / 7.0, as TPC-H Q17 has it: six decimals
+    HavingValue a, b, out;
+    set_exact(a, "2438843.38");
+    set_exact(b, "7.0");
+    having_arithmetic(T_SLASH, a, b, out);
+    round_expression_value(out, expression_result_scale(T_SLASH, 2, 1));
+    CHECK_STR(exact_text(out), "348406.197143");
+  }
+}
+
 static void
 test_having_negate()
 {
@@ -930,6 +1022,7 @@ main()
   test_temporal_decode();
   test_having_arithmetic();
   test_having_negate();
+  test_expression_scale();
   test_having_compare();
   test_passthrough_arena_bytes();
   test_sort_top_n();

@@ -136,6 +136,7 @@ QueryPlanner::plan(
   rootOp.num_low_bounds = 0;
   rootOp.num_high_bounds = 0;
   rootOp.needs_parent_linked_attrs = false;
+  rootOp.first_match = false;
 
   if (root_cte_match != NULL)
   {
@@ -209,6 +210,7 @@ QueryPlanner::plan(
     childOp.cte_def = NULL;
     childOp.cte_def_idx = 0;
     childOp.needs_parent_linked_attrs = false;
+    childOp.first_match = (jc->join_type == JoinClause::SEMI_JOIN);
 
     if (cte_match != NULL)
     {
@@ -583,6 +585,28 @@ isChainableLookup(const JoinOp &op)
   return op.type == JoinOp::PK_LOOKUP || op.type == JoinOp::UNIQUE_LOOKUP;
 }
 
+/* An index scan that chainForAggregation may hang below the chain's end
+ * (star_schema_chain_plan.md Phase 2(a)): an INNER or LEFT scan.  An ANTI
+ * scan stays below its key source.
+ *
+ * The shapes this makes rely on three fixes of RONDB-1124 in DBSPJ, for
+ * which there is no version gate:
+ *  - a LEFT scan in the middle of the chain: the aggregation read NULL
+ *    for the columns of a matched lookup above a table without a row
+ *    (Dbspj::appendFromParent), and a LEFT scan of several batches got
+ *    NULL-extended rows too many (Dbspj::cleanupBatch);
+ *  - a scan moved in a statement that joins a CTE: an aggregating main
+ *    query with a CTE got the parallel execution plan, in which an INNER
+ *    CTE lookup beside the chain removes no row (Dbspj::buildExecPlan).
+ * All three faults are there without this move too. */
+static bool
+isChainableScan(const JoinOp &op)
+{
+  return op.type == JoinOp::INDEX_SCAN &&
+         (op.match_type == JoinOp::INNER ||
+          op.match_type == JoinOp::LEFT_OUTER);
+}
+
 /* True if anc is op_idx or one of its tree ancestors. */
 static bool
 isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
@@ -600,13 +624,13 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 }
 
 /*
- * star_schema_chain_plan.md Phase 1a.  A pushed join aggregation has one
- * aggregating table, the last op, and it reads the columns of other tables
- * only through its tree ancestors.  In a star every dimension takes its key
- * from the fact table, so the dimensions are siblings and the aggregation
- * cannot read them (TPC-H Q9).  Walk the ops in declaration order and hang
- * each lookup below the end of the chain built so far, instead of below its
- * key source.
+ * star_schema_chain_plan.md Phase 1a and Phase 2(a).  A pushed join
+ * aggregation has one aggregating table, the last op, and it reads the
+ * columns of other tables only through its tree ancestors.  In a star
+ * every dimension takes its key from the fact table, so the dimensions are
+ * siblings and the aggregation cannot read them (TPC-H Q9).  Walk the ops
+ * in declaration order and hang each lookup and each index scan below the
+ * end of the chain built so far, instead of below its key source.
  *
  * The keys keep their sources (parent_op_idx, key_parent_op_idx[]); they
  * are ancestors of the chain's end, so they stay ancestors of the op.  The
@@ -614,9 +638,18 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  * not depend on, as long as those ops are INNER: one without a match
  * removes the row both ways.  A LEFT OUTER or ANTI op must not get new
  * descendants, since an op below it does not run when it is NULL-extended.
- * Phase 1a moves only PK and unique-key lookups, and only below INNER PK
- * and unique-key lookups (at most one row per parent row, so no op runs
- * more often than before).  Everything else stays where plan() put it.
+ *
+ * An op moves only below INNER PK and unique-key lookups.  They return at
+ * most one row per parent row, so no op runs more often than before; that
+ * holds for a moved index scan too (Phase 2(a): `part, partsupp, supplier,
+ * nation, lineitem`, where lineitem is keyed from partsupp and the
+ * aggregation reads nation).  What moves:
+ *  - a PK or unique-key lookup (Phase 1a);
+ *  - an INNER or LEFT index scan (Phase 2(a)).
+ *    It becomes the chain's end, and since a scan is not a lookup, nothing
+ *    written after it moves across it: a lookup keyed from above the scan
+ *    stays beside it (Phase 2(b)), and so does a second scan (Phase 2(c)).
+ * Everything else stays where plan() put it.
  */
 void
 QueryPlanner::chainForAggregation(JoinPlan &plan)
@@ -630,7 +663,8 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
       tail = i;
       continue;
     }
-    if (!isChainableLookup(op) || op.num_key_cols == 0)
+    if ((!isChainableLookup(op) && !isChainableScan(op)) ||
+        op.num_key_cols == 0)
       continue;
     /* Every key source must be the chain's end or above it. */
     bool keys_on_chain = true;

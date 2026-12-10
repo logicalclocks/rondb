@@ -638,14 +638,39 @@ int NdbQueryOptions::setFragsPerWorker(Uint32 frags) {
       return Err_MemoryAlloc;
     }
   }
-  // Normalize to what the 2-bit log2 wire encoding can carry: round
-  // down to a power of two, cap at 8 (see ScanTabReq::setFragsPerWorker).
+  // Normalize: round down to a power of two. NdbQueryImpl::prepareSend
+  // clamps it: to 8 and to the fragments of one data node, or for a
+  // query that asks for parallel scans (setParallelScans) to the root's
+  // fragments.
   Uint32 pow2 = 0;
   if (frags > 0) {
     pow2 = 1;
-    while (pow2 * 2 <= frags && pow2 < 8) pow2 *= 2;
+    while (pow2 * 2 <= frags && pow2 < 32768) pow2 *= 2;
   }
   m_pimpl->m_fragsPerWorker = pow2;
+  return 0;
+}
+
+int NdbQueryOptions::setParallelScans(Uint32 scans) {
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_hasParallelScans = true;
+  m_pimpl->m_parallelScans = scans;
+  return 0;
+}
+
+int NdbQueryOptions::setDynamicFirstMatch(bool enable) {
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_dynamicFirstMatch = enable;
   return 0;
 }
 
@@ -672,6 +697,22 @@ int NdbQueryOptions::setCteKeyColumns(const Uint32 positions[],
   for (Uint32 i = 0; i < count; i++) {
     m_pimpl->m_cteKeyPositions[i] = positions[i];
   }
+  return 0;
+}
+
+int NdbQueryOptions::setCteScanLinkedCte(Uint32 cteId) {
+  // As NdbQueryBuilder::defineCte: a query has at most 64 CTEs.
+  if (unlikely(cteId >= 64)) {
+    return QRY_DEFINITION_TOO_LARGE;
+  }
+  if (m_pimpl == &defaultOptions) {
+    m_pimpl = new NdbQueryOptionsImpl;
+    if (unlikely(m_pimpl == nullptr)) {
+      return Err_MemoryAlloc;
+    }
+  }
+  m_pimpl->m_hasCteScanLinkedCte = true;
+  m_pimpl->m_cteScanLinkedCteId = cteId;
   return 0;
 }
 
@@ -726,8 +767,13 @@ NdbQueryOptionsImpl::NdbQueryOptionsImpl(const NdbQueryOptionsImpl &src)
       m_linkedProjection(src.m_linkedProjection),
       m_maxRows(src.m_maxRows),
       m_fragsPerWorker(src.m_fragsPerWorker),
+      m_hasParallelScans(src.m_hasParallelScans),
+      m_parallelScans(src.m_parallelScans),
+      m_dynamicFirstMatch(src.m_dynamicFirstMatch),
       m_hasCteKeyPositions(src.m_hasCteKeyPositions),
-      m_numCteKeyPositions(src.m_numCteKeyPositions) {
+      m_numCteKeyPositions(src.m_numCteKeyPositions),
+      m_hasCteScanLinkedCte(src.m_hasCteScanLinkedCte),
+      m_cteScanLinkedCteId(src.m_cteScanLinkedCteId) {
   memcpy(m_cteKeyPositions, src.m_cteKeyPositions,
          sizeof(m_cteKeyPositions));
   if (src.m_interpretedCode != nullptr) {
@@ -1294,6 +1340,9 @@ const NdbQueryCteScanOperationDef *NdbQueryBuilder::scanCte(
   if (m_impl.hasError()) return nullptr;
 
   returnErrIf(virtualTable == nullptr, QRY_REQ_ARG_IS_NULL);
+  /* The column count shares its word of QN_CteScanNode with a flag. */
+  returnErrIf(numResultCols > QN_CteScanNode::NUM_RESULT_COLS_MASK,
+              QRY_DEFINITION_TOO_LARGE);
 
   /* A scanCte can appear as the root of a main query, as the root
    * of a CTE subtree, or (with linked-from children) anywhere an
@@ -1406,10 +1455,12 @@ int NdbQueryBuilder::defineCte(Uint32 cteId,
     ::setErrorCode(&m_impl, Err_FinaliseNotCalled);
     return Err_FinaliseNotCalled;
   }
-  /* NdbAggregator::GroupBySubstr: the GROUP BY keys of a CTE are its
-   * columns, typed from the columns they group by, and a SUBSTRING key
-   * has another type than its column. */
-  if (aggProgram.uses_group_key_substr()) {
+  /* NdbAggregator::GroupBySubstr, GroupByExtract: the GROUP BY keys of
+   * a CTE are its columns, typed from the columns they group by, and a
+   * SUBSTRING key or the year of a date has another type than its
+   * column. */
+  if (aggProgram.uses_group_key_substr() ||
+      aggProgram.uses_group_key_extract()) {
     ::setErrorCode(&m_impl, Err_FunctionNotImplemented);
     return Err_FunctionNotImplemented;
   }
@@ -2275,7 +2326,8 @@ NdbQueryIndexScanOperationDefImpl::NdbQueryIndexScanOperationDefImpl(
       m_extraRanges(noOfBounds > 1 ? noOfBounds - 1 : 0),
       m_rangeOperands(noOfBounds > 1 ? 2 * (noOfBounds - 1) : 0,
                       noOfBounds > 1 ? 2 * (noOfBounds - 1) : 0),
-      m_paramInPruneKey(false) {
+      m_paramInPruneKey(false),
+      m_prunedToOneFragment(false) {
   const NdbQueryIndexBound *const bound =
       (noOfBounds > 0) ? bounds[0] : nullptr;
   memset(&m_bound, 0, sizeof m_bound);
@@ -3177,6 +3229,7 @@ Uint32 NdbQueryIndexScanOperationDefImpl::appendPruneValue(
 Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
     Uint32Buffer &serializedDef, Uint32 minDbNodeVer) {
   Uint32 appendedPattern = 0;
+  m_prunedToOneFragment = false;
 
   /**
    * Bound value for root operation is constructed when query is instantiated
@@ -3276,6 +3329,8 @@ Uint32 NdbQueryIndexScanOperationDefImpl::appendPrunePattern(
     Uint32 len = serializedDef.getSize() - startPos - 1;
     serializedDef.put(startPos, (paramCnt << 16) | (len));
     appendedPattern |= QN_ScanFragNode::SF_PRUNE_PATTERN;
+    // One fragment for each parent row (a fanout table returned above).
+    m_prunedToOneFragment = true;
   }
   return appendedPattern;
 }  // NdbQueryIndexScanOperationDefImpl::appendPrunePattern
@@ -3771,6 +3826,16 @@ int NdbQueryCteScanOperationDefImpl::serializeOperation(
   // in DBSPJ-built linked-attr buffers.  Same layout as CteLookup.
   appendCteVirtTypeInfo(serializedDef, getTable(), m_numResultCols);
 
+  // RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the CTE whose
+  // result the filter reads, in a word of its own after the type info,
+  // announced by one flag of numResultCols.  A node without the option is
+  // serialized as before.
+  Uint32 numResultColsWord = m_numResultCols;
+  if (getOptions().hasCteScanLinkedCte()) {
+    numResultColsWord |= QN_CteScanNode::LINKED_CTE_FLAG;
+    serializedDef.append(getOptions().getCteScanLinkedCteId());
+  }
+
   if (getMatchType() & NdbQueryOptions::MatchNonNull) {
     requestInfo |= DABits::NI_INNER_JOIN;
   }
@@ -3805,7 +3870,7 @@ int NdbQueryCteScanOperationDefImpl::serializeOperation(
     return Err_MemoryAlloc;
   }
   node->cteId = m_cteId;
-  node->numResultCols = m_numResultCols;
+  node->numResultCols = numResultColsWord;
   node->requestInfo = requestInfo;
   const Uint32 length = serializedDef.getSize() - startPos;
   if (unlikely(length > 0xFFFF)) {

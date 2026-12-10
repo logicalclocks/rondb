@@ -151,6 +151,20 @@
  *         e226cead16a the key was hashed past its end and missed: 1263.
  *         The NDB API cannot send such a key: DBSPJ builds every key
  *         entry with the AttributeHeader of its value.
+ *   NR-1  JOIN_AGG_NULL_ROW_REQ batches (null_row_batch_plan.md, length 9
+ *         with rowCount) sent straight to the owner LDM of a main
+ *         aggregation the test set up (keyed, SUM(b) GROUP BY a): rowCount
+ *         33; two entries and a spare word; three entries for rowCount 2;
+ *         a second row length one word past the section, and 0xFFFFFFFF;
+ *         two entries for rowCount 3 answer JOIN_AGG_NULL_ROW_REF 1255,
+ *         rowCount 2 without a section and with two sections 1261.  DBLQH
+ *         checks a batch before it aggregates a row: the COMPLETE
+ *         afterwards sends no group.  The node stays up.
+ *   NR-2  the forms DBLQH accepts on the same kind of state: the one-row
+ *         form (length 8), length 9 with rowCount 0 (the one-row form),
+ *         batches of 2 and of 32 (MaxBatchRows) rows each answer
+ *         JOIN_AGG_NULL_ROW_CONF; the rows have a NULL a, so the COMPLETE
+ *         sends exactly one group.
  *
  * Section 6, parking.  A consumer signal that arrives before its SETUP
  * parks on an identity placeholder; the SETUP's flush replays it, the 10
@@ -271,6 +285,8 @@ static const Uint32 AGG_MAGIC = 0x0721;
 static const Uint32 AGG_RESULT_ATTR = 0xFF00;
 static const Uint32 ZNODEFAIL_BEFORE_COMMIT = 286;
 static const Uint32 ZJOIN_AGG_STATE_NOT_FOUND = 1251;
+static const Uint32 ZJOIN_AGG_PARENT_DATA_ERROR = 1255;
+static const Uint32 ZJOIN_AGG_INVALID_SECTION_COUNT = 1261;
 static const Uint32 ZCTE_LOOKUP_GROUP_NOT_FOUND = 1263;
 static const Uint32 ZCTE_LOOKUP_ATTRINFO_MALFORMED = 1265;
 static const Uint32 ZCTE_LOOKUP_OUTPUT_OVERFLOW = 1266;
@@ -3039,6 +3055,282 @@ ck1(Ctx &c)
 }
 
 /* ------------------------------------------------------------------ */
+/* NR-1 / NR-2: JOIN_AGG_NULL_ROW_REQ batches (null_row_batch_plan.md)  */
+/* ------------------------------------------------------------------ */
+
+/* One NULL-extended row as DBSPJ expands it with table metadata: a BIGINT
+ * linked column of ctep_test (tableId, schemaVersion, AttributeHeader,
+ * two data words).  The SUM(b) GROUP BY a program reads no linked column,
+ * so DBLQH never looks inside a row: in a batch only the length words
+ * matter.  Each row aggregates as a = NULL, b = NULL, the one group with
+ * a NULL key. */
+static const Uint32 NR_ROW_WORDS = 5;
+
+static void
+appendNullRow(std::vector<Uint32> &section, const TableMeta &meta,
+              Uint32 value)
+{
+  section.push_back(meta.tableId);
+  section.push_back(meta.schemaVersion);
+  Uint32 ah = 0;
+  AttributeHeader::init(&ah, meta.attrIdA, 8);
+  section.push_back(ah);
+  section.push_back(value);
+  section.push_back(0);
+}
+
+/* The section of the batch form: `rows` entries [length][row]. */
+static std::vector<Uint32>
+nullRowBatch(const TableMeta &meta, Uint32 rows)
+{
+  std::vector<Uint32> section;
+  for (Uint32 r = 0; r < rows; r++) {
+    section.push_back(NR_ROW_WORDS);
+    appendNullRow(section, meta, r + 1);
+  }
+  return section;
+}
+
+/* A JOIN_AGG_NULL_ROW_REQ of length sigLen (8, the one-row form, or 9,
+ * the batch form with rowCount) to DBLQH `instance`, addressing the state
+ * by its key as DBSPJ does when it knows the key.  numSections copies of
+ * `section` go with it (0, 1 or 2).  The coordinator is the test's own
+ * API reference, which the node-status check passes (ID-6). */
+static int
+sendNullRowBatchReq(SignalSender &ss, Uint32 node, Uint32 instance,
+                    Uint32 key, Uint32 sigLen, Uint32 rowCount,
+                    const std::vector<Uint32> &section, Uint32 numSections)
+{
+  SimpleSignal ssig;
+  JoinAggNullRowReq *req =
+      reinterpret_cast<JoinAggNullRowReq *>(ssig.getDataPtrSend());
+  req->senderRef = ss.getOwnRef();
+  req->aggStateKey = key;
+  req->transId[0] = FAKE_TRANS_ID1;
+  req->transId[1] = FAKE_TRANS_ID2;
+  req->requestPtrI = FAKE_SENDER_DATA;
+  req->treeNodePtrI = FAKE_SENDER_DATA + 1;
+  req->identWord = RNIL;
+  req->coordinatorRef = ss.getOwnRef();
+  req->rowCount = rowCount;  // read only with BatchSignalLength
+  ssig.set(ss, 0, numberToBlock(DBLQH, instance), GSN_JOIN_AGG_NULL_ROW_REQ,
+           sigLen);
+  ssig.header.m_noOfSections = numSections;
+  for (Uint32 i = 0; i < numSections; i++) {
+    ssig.ptr[i].p = section.data();
+    ssig.ptr[i].sz = (Uint32)section.size();
+  }
+  if (ss.sendSignal(node, &ssig) != SEND_OK) {
+    fprintf(stderr, "sendSignal NULL_ROW_REQ failed\n");
+    return -1;
+  }
+  return 0;
+}
+
+/* One JOIN_AGG_NULL_ROW_CONF for the state `key`, echoing the request. */
+static int
+expectNullRowConf(SignalSender &ss, Uint32 key, const char *context)
+{
+  SimpleSignal *resp = waitForSignal(ss, context);
+  if (resp == nullptr) return -1;
+  const int gsn = getGsn(resp);
+  if (gsn == GSN_JOIN_AGG_NULL_ROW_REF) {
+    const JoinAggNullRowRef *ref =
+        reinterpret_cast<const JoinAggNullRowRef *>(resp->getDataPtr());
+    fprintf(stderr, "%s: NULL_ROW_REF errorCode=%u errorLine=%u, expected "
+                    "CONF\n", context, ref->errorCode, ref->errorLine);
+    return -1;
+  }
+  if (gsn != GSN_JOIN_AGG_NULL_ROW_CONF) {
+    fprintf(stderr, "%s: got GSN %d, expected NULL_ROW_CONF\n", context, gsn);
+    return -1;
+  }
+  const JoinAggNullRowConf *conf =
+      reinterpret_cast<const JoinAggNullRowConf *>(resp->getDataPtr());
+  if (conf->aggStateKey != key || conf->requestPtrI != FAKE_SENDER_DATA ||
+      conf->treeNodePtrI != FAKE_SENDER_DATA + 1) {
+    fprintf(stderr, "%s: CONF key=%u requestPtrI=%u treeNodePtrI=%u\n",
+            context, conf->aggStateKey, conf->requestPtrI,
+            conf->treeNodePtrI);
+    return -1;
+  }
+  V("%s: CONF as expected\n", context);
+  return 0;
+}
+
+/* COMPLETE the main aggregation and count the groups it sends. */
+static int
+completeAndCountGroups(Ctx &c, Uint32 key, Uint32 owner, Uint32 &groups)
+{
+  if (sendCompleteReq(c.ss, c.node, key, owner) != 0) return -1;
+  return receiveResults(c.ss, groups);
+}
+
+/* A JOIN_AGG_NULL_ROW_REQ of the batch form and the reply it must get. */
+struct NullRowBatchCase {
+  const char *what;
+  Uint32 rowCount;
+  std::vector<Uint32> section;
+  Uint32 numSections;
+  Uint32 expectedRef;
+};
+
+/* NR-1: malformed batches sent straight to the owner LDM of a main
+ * aggregation (SETUP only, no scan): each is refused with
+ * JOIN_AGG_NULL_ROW_REF, 1255 for a row count or row lengths that do not
+ * fit, 1261 for a batch without its one section.  DBLQH checks the whole
+ * batch before it aggregates a row, so the batches whose first rows are
+ * well formed leave no group behind: the COMPLETE afterwards sends none.
+ * The node stays up. */
+static int
+nr1(Ctx &c)
+{
+  Uint32 key, owner;
+  if (setupDefault(c, key, owner) != 0) return -1;
+  std::map<int, int> before;
+  if (!readNodeConnections(c, before, "NR-1")) return -1;
+
+  const Uint32 maxRows = JoinAggNullRowReq::MaxBatchRows;
+  std::vector<NullRowBatchCase> cases;
+  {
+    NullRowBatchCase k = {"rowCount 33, every entry well formed",
+                          maxRows + 1, nullRowBatch(c.meta, maxRows + 1), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    cases.push_back(k);
+  }
+  {
+    NullRowBatchCase k = {"two entries and a spare word", 2,
+                          nullRowBatch(c.meta, 2), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    k.section.push_back(0);
+    cases.push_back(k);
+  }
+  {
+    NullRowBatchCase k = {"three entries, rowCount 2", 2,
+                          nullRowBatch(c.meta, 3), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    cases.push_back(k);
+  }
+  {
+    /* The first row is whole; the second length claims one word more
+     * than the section has left. */
+    NullRowBatchCase k = {"second row length past the section", 2,
+                          nullRowBatch(c.meta, 2), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    k.section[1 + NR_ROW_WORDS] = NR_ROW_WORDS + 1;
+    cases.push_back(k);
+  }
+  {
+    /* The same with a length that wraps a 32-bit position. */
+    NullRowBatchCase k = {"second row length 0xFFFFFFFF", 2,
+                          nullRowBatch(c.meta, 2), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    k.section[1 + NR_ROW_WORDS] = 0xFFFFFFFF;
+    cases.push_back(k);
+  }
+  {
+    NullRowBatchCase k = {"two entries, rowCount 3", 3,
+                          nullRowBatch(c.meta, 2), 1,
+                          ZJOIN_AGG_PARENT_DATA_ERROR};
+    cases.push_back(k);
+  }
+  {
+    NullRowBatchCase k = {"rowCount 2 without a section", 2,
+                          std::vector<Uint32>(), 0,
+                          ZJOIN_AGG_INVALID_SECTION_COUNT};
+    cases.push_back(k);
+  }
+  {
+    NullRowBatchCase k = {"rowCount 2 with two sections", 2,
+                          nullRowBatch(c.meta, 2), 2,
+                          ZJOIN_AGG_INVALID_SECTION_COUNT};
+    cases.push_back(k);
+  }
+
+  for (const NullRowBatchCase &k : cases) {
+    char context[128];
+    snprintf(context, sizeof(context), "NR-1 %s", k.what);
+    if (sendNullRowBatchReq(c.ss, c.node, owner, key,
+                            JoinAggNullRowReq::BatchSignalLength, k.rowCount,
+                            k.section, k.numSections) != 0 ||
+        expectRef(c.ss, GSN_JOIN_AGG_NULL_ROW_REF, k.expectedRef, context) !=
+            0)
+      return -1;
+  }
+
+  /* No row of a refused batch reached the aggregation. */
+  Uint32 groups = 0;
+  if (completeAndCountGroups(c, key, owner, groups) != 0) return -1;
+  if (groups != 0) {
+    fprintf(stderr, "NR-1: %u groups after the refused batches, expected "
+                    "0\n", groups);
+    return -1;
+  }
+  if (releaseAndWait(c, key) != 0) return -1;
+  std::map<int, int> after;
+  if (!readNodeConnections(c, after, "NR-1")) return -1;
+  if (after != before) {
+    fprintf(stderr, "NR-1: a data node stopped or restarted\n");
+    return -1;
+  }
+  return checkLeaks(c.ss, c.restarter, "NR-1");
+}
+
+/* NR-2: the forms DBLQH accepts.  The one-row form (length 8), length 9
+ * with rowCount 0 (the one-row form again), a batch of 2 rows and a batch
+ * of MaxBatchRows (32) rows each answer JOIN_AGG_NULL_ROW_CONF.  All 36
+ * rows aggregate into the group of the NULL key: the COMPLETE afterwards
+ * sends exactly one group (none if no row was aggregated). */
+static int
+nr2(Ctx &c)
+{
+  Uint32 key, owner;
+  if (setupDefault(c, key, owner) != 0) return -1;
+  std::map<int, int> before;
+  if (!readNodeConnections(c, before, "NR-2")) return -1;
+
+  std::vector<Uint32> oneRow;
+  appendNullRow(oneRow, c.meta, 1);
+  if (sendNullRowBatchReq(c.ss, c.node, owner, key,
+                          JoinAggNullRowReq::SignalLength, 0, oneRow, 1) !=
+          0 ||
+      expectNullRowConf(c.ss, key, "NR-2 one-row form, length 8") != 0)
+    return -1;
+  if (sendNullRowBatchReq(c.ss, c.node, owner, key,
+                          JoinAggNullRowReq::BatchSignalLength, 0, oneRow,
+                          1) != 0 ||
+      expectNullRowConf(c.ss, key, "NR-2 length 9, rowCount 0") != 0)
+    return -1;
+  if (sendNullRowBatchReq(c.ss, c.node, owner, key,
+                          JoinAggNullRowReq::BatchSignalLength, 2,
+                          nullRowBatch(c.meta, 2), 1) != 0 ||
+      expectNullRowConf(c.ss, key, "NR-2 batch of 2 rows") != 0)
+    return -1;
+  const Uint32 maxRows = JoinAggNullRowReq::MaxBatchRows;
+  if (sendNullRowBatchReq(c.ss, c.node, owner, key,
+                          JoinAggNullRowReq::BatchSignalLength, maxRows,
+                          nullRowBatch(c.meta, maxRows), 1) != 0 ||
+      expectNullRowConf(c.ss, key, "NR-2 batch of MaxBatchRows rows") != 0)
+    return -1;
+
+  Uint32 groups = 0;
+  if (completeAndCountGroups(c, key, owner, groups) != 0) return -1;
+  if (groups != 1) {
+    fprintf(stderr, "NR-2: %u groups after the accepted NULL rows, "
+                    "expected 1\n", groups);
+    return -1;
+  }
+  if (releaseAndWait(c, key) != 0) return -1;
+  std::map<int, int> after;
+  if (!readNodeConnections(c, after, "NR-2")) return -1;
+  if (after != before) {
+    fprintf(stderr, "NR-2: a data node stopped or restarted\n");
+    return -1;
+  }
+  return checkLeaks(c.ss, c.restarter, "NR-2");
+}
+
+/* ------------------------------------------------------------------ */
 /* Section 6: parking                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -4054,6 +4346,8 @@ int main(int argc, char **argv)
           {"OV-2 CTE filter row wider than the linked buffer", ov2},
           {"OV-3 CTE filter GROUP BY key past the linked buffer", ov3},
           {"CK-1 CTE_LOOKUP key entry past the key", ck1},
+          {"NR-1 malformed NULL-row batches refused", nr1},
+          {"NR-2 NULL-row batch forms accepted", nr2},
           {"PK-1a owner-plane signals parked and replayed", pk1OwnerPlane},
           {"PK-1b consumer feeds parked and replayed", pk1Feeds},
           {"PK-2 identity-addressed COMPLETE", pk2},

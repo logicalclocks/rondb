@@ -214,6 +214,7 @@ BATCH db.table: col1, col2 READ FILTER pk=1; READ FILTER pk=2;
 .demo                Run a quick demo (write, read, query)
 .tables              List all tables
 .help                Show syntax help
+.help bench [topic]  The benchmarks; with a topic, the help page on one of them
 .help internal       Show benchmark commands
 .debug [0|1]         Toggle debug mode
 .client [N]          Show/set client ID for benchmarks
@@ -325,7 +326,7 @@ and [the deferred-work list](../../mysql-test/suite/ronsql_fs/findings/BUGS_TODO
 
 ### Benchmarks
 
-rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use `.help internal` to see all benchmark commands.
+rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). `.help bench` lists the benchmarks, and `.help bench <topic>` (`rondis`, `sql`, `rdrs`, `ronsql`, `tpch`, `fanout`, `fs`, `phases`, `cluster`) is a one-page guide to each. Use `.help internal` to see all benchmark commands.
 
 ```
 # Rondis benchmarks
@@ -348,6 +349,7 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 # RonSQL benchmarks (pushdown aggregation / CTE queries over TPC-H data)
 .load_tpch [SF] [T] [B]          Load TPC-H data (SF=scale factor)
 .load_tpch ... --fanout Z        ... with lineitem and partsupp as fanout tables (Z partitions per key)
+.load_tpch ... --engine innodb   ... as InnoDB tables, loaded through the MySQL server (.drop_tpch first)
 .bench_ronsql                    List available RonSQL benchmark queries
 .bench_ronsql <name> [T] [N]     Run a named query benchmark (default 1 thread x 10 requests)
 .bench_ronsql all [T] [N]        Run all RonSQL benchmark queries sequentially
@@ -358,7 +360,9 @@ rondb-cli includes built-in benchmarks for Rondis, SQL, and REST API (RDRS). Use
 .bench_tpch missing              RonSQL features the official queries need
 .bench_tpch show <qN>            Print the official, original and rewritten SQL of a query
 .bench_tpch indexes              Create the secondary indexes the RonSQL forms use
+.bench_tpch indexes --outside    ... and the indexes that help a query but that the TPC-H rules do not allow
 .bench_tpch verify [qN ...]      Run each form once on both engines and compare the results
+.bench_tpch @<file> [T] [N]      Run the one statement of a file as a form is run (a rewrite to try)
 .bench_tpch original [qN ...] [T] [N]   Phase 1: the queries RonSQL runs in their original form
 .bench_tpch rewritten [qN ...] [T] [N]  Phase 2: the rewritten queries
 .bench_tpch all [qN ...] [T] [N] [engine]  Both phases (engine: both | ronsql | mysql; default 1 thread x 3 requests)
@@ -463,6 +467,36 @@ official one (MySQL only), the original one (the official query in RonSQL
 dialect, same columns and rows, for the queries RonSQL runs as they are) and a
 rewritten one (a shape RonSQL runs, or runs faster). The original and
 rewritten forms run on both engines and the summary shows them side by side.
+
+For MySQL on InnoDB as the baseline, `.load_tpch --engine innodb` creates the
+tables as InnoDB tables instead of NDB tables and loads the same rows through
+the MySQL server, one multi-row `REPLACE` per batch (RDRS writes NDB tables
+only). `.bench_tpch` then runs the MySQL side of every form, and what is about
+NDB only is left out: the partitioning of `lineitem` and `partsupp`,
+`--fanout`, `.bench_tpch skew`, the RonSQL side with `check` and `verify`, and
+the DBSPJ counters (the `frags` columns stay empty). The tables are always in
+the `tpch` database, so a load is refused while they exist in the other
+storage engine: `.drop_tpch` comes first.
+
+```
+.load_tpch 1 8 200                # NDB tables
+.bench_tpch indexes
+.bench_tpch all 1 3               # RonSQL and MySQL on NDB
+.drop_tpch
+.load_tpch 1 8 200 --engine innodb
+.bench_tpch indexes
+.bench_tpch all 1 3               # the same forms, MySQL on InnoDB
+.bench_tpch official 1 3          # the official formulations
+```
+
+Started with `--no-rdrs`, the shell loads NDB tables through the MySQL server
+too. It then also runs on a classical MySQL server, one without NDB:
+`.load_tpch` and `.load_sql` create their tables in its default storage engine
+(the shell says which) unless `--engine innodb` names it.
+
+```
+rondb --mysql-host <host> --mysql-port <port> --no-rdrs --no-rondis
+```
 
 Key format: `bench:key:<client>:<thread>:<key>:<row>`
 

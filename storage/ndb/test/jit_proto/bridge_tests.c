@@ -76,6 +76,7 @@
 #define kOpOrderBy       32
 #define kOpLimit         33
 #define kOpGroupKeySubstr 35
+#define kOpGroupKeyExtract 36
 /* Phase 5C-2: the optimizer's DOUBLE-track rewrites. */
 #define kOpSumDouble     15
 #define kOpMaxDouble     17
@@ -5516,6 +5517,43 @@ static void test_group_key_substr_metadata(void) {
   mark_pass(name);
 }
 
+/* kOpGroupKeyExtract (RONDB-1124: the year of the date in a GROUP BY
+ * column as its key) is declarative like kOpGroupKeySubstr.  The word
+ * must lower to nothing, after the instructions, where NdbAggregator
+ * writes it, and before them. */
+static void test_group_key_extract_metadata(void) {
+  const char *name = "group_key_extract_metadata";
+  const uint32_t with_words[] = {
+    enc_op(kOpGroupKeyExtract, (1u << 16) | 1u),  /* column 1, YEAR */
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+    enc_op(kOpGroupKeyExtract, (0u << 16) | 1u),  /* column 0, YEAR */
+  };
+  const uint32_t without_words[] = {
+    enc_load_col(NDB_TYPE_BIGINT, 0, 2),
+    enc_sum(0, 0),
+  };
+  Program p;
+  Program q;
+  if (!expect_accepted_ex(name, without_words, 2, 1, &q, 4)) return;
+  if (!expect_accepted_ex(name, with_words, 4, 1, &p, 4)) return;
+  if (p.n_ops != q.n_ops) {
+    mark_fail(name, "%u ops, the program without the words has %u",
+              (unsigned)p.n_ops, (unsigned)q.n_ops);
+    return;
+  }
+  for (unsigned i = 0; i < p.n_ops; i++) {
+    if (p.ops[i].kind != q.ops[i].kind || p.ops[i].a != q.ops[i].a ||
+        p.ops[i].b != q.ops[i].b || p.ops[i].c != q.ops[i].c ||
+        p.ops[i].d != q.ops[i].d || p.ops[i].imm != q.ops[i].imm) {
+      mark_fail(name, "op %u differs from the program without the words",
+                i);
+      return;
+    }
+  }
+  mark_pass(name);
+}
+
 /* ------------------------------------------------------------------ */
 /* ronsql_jit item 15 — kOpAvg: typed SUM into the visible dst slot +   */
 /* COUNT into the hidden companion slot n_visible + ordinal.            */
@@ -6651,6 +6689,7 @@ int main(void) {
   test_f64_vs_u64_import();
   test_cte_order_limit_metadata();
   test_group_key_substr_metadata();
+  test_group_key_extract_metadata();
   test_avg_bigint_single();
   test_avg_two_with_sum();
   test_avg_no_visible_count_rejects();

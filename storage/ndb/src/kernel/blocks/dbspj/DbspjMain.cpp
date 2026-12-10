@@ -36,6 +36,7 @@
 #include <KeyDescriptor.hpp>
 #include <NdbSqlUtil.hpp>
 #include <SectionReader.hpp>
+#include <SignalLoopTime.hpp>
 #include <kernel/ViolationType.hpp>
 #include <cstring>
 #include <signaldata/AlterTab.hpp>
@@ -272,6 +273,61 @@ static constexpr Uint32 ZCORRUPT_KEY_UNABLE_TO_XFRM = 290;
  * the 'capacity' of the 'mapped' RowCollection
  */
 static constexpr Uint32 MaxCorrelationId = (1 << 12);
+
+/**
+ * RONDB-1124: the batch DBSPJ gives a scan whose rows stay in the data
+ * node (Dbspj::setLocalBatchSizes), rows and bytes. 990 rows is the batch
+ * of a well configured API (BatchSize), 131072 bytes is what the NDB API
+ * sends for a scan in a CTE body: 132 bytes a row at 990 rows.
+ */
+static constexpr Uint32 LocalBatchRows = 990;
+static constexpr Uint32 LocalBatchBytes = 131072;
+
+/**
+ * RONDB-1124: the attribute information of one SCAN_FRAGREQ.
+ *
+ * DBTUP stores it as the scan's stored procedure and refuses 32768 words
+ * or more (ZATTR_BUFFER_SIZE in Dbtup.hpp, error 874,
+ * ZSTORED_TOO_MUCH_ATTRINFO_ERROR).  A scan with a parent that takes
+ * values from its parents gets a block of them with every range, one for
+ * each parent row, and the blocks of a fragment go in that fragment's
+ * request (scanFrag_appendRange, scanFrag_send).  No request gathers
+ * more than DBTUP takes:
+ * - the NDB API gives the scan above a batch whose rows fit at the
+ *   largest size of the values (NdbQueryOperationImpl::
+ *   calculateBatchedRows), and setLocalBatchSizes leaves that batch as
+ *   it is;
+ * - scanFrag_appendRange stops the query with DBTUP's error when a
+ *   fragment's blocks reach the limit all the same, as with a client
+ *   that set no such batch, before the request is built and sent.
+ */
+static constexpr Uint32 MaxScanAttrInfoWords = 32768;
+static constexpr Uint32 ScanAttrInfoTooLongError = 874;
+
+/**
+ * The most rows of a batch of a scan of a CTE whose rows go to the NDB
+ * API, and of any scan of a CTE on a node whose DBLQH sends all rows of a
+ * batch from one signal (ndbd_support_cte_scan_rt_break).
+ */
+static constexpr Uint32 CteScanBatchNoBreak = 256;
+
+/**
+ * RONDB-1124: the rows of the reply of a batch of CTE lookups that one
+ * signal runs (cte_lookup_batch_runRows); the rest goes on from a
+ * CONTINUEB.  A reply is up to CteLookupBatchReq::MaxKeys rows, and each
+ * row is run as the row of a TRANSID_AI is: it may send a key request or
+ * add a key to the batch of the next tree node.  At an estimated 500 ns a
+ * row, 20 rows are about the 10 microseconds a signal should execute.
+ * The figure is an estimate, not measured.
+ */
+static constexpr Uint32 CteBatchRowsPerSignal = 20;
+
+/* RONDB-1124: the measured time of the signals that run those rows
+ * (SignalLoopTime.hpp, compiled in by DEBUG_SIGNAL_LOOP_TIME), of the
+ * executing thread.  DUMP 2370 prints and clears it. */
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+static thread_local SignalLoopStat t_cteBatchRowsStat;
+#endif
 
 /**
  * The correlation ids of the rows a leaf scan sends to the API stay
@@ -1127,6 +1183,29 @@ void Dbspj::execCONTINUEB(Signal *signal) {
       checkPrepareComplete(signal, requestPtr);
       return;
     }
+    case 4: {
+      /* RONDB-1124: the rows of the reply of a batch of CTE lookups, after
+       * a real-time break (cte_lookup_batch_runRows).  The reply holds an
+       * outstanding count of the request until its last row, so the tree
+       * node and the request are still there. */
+      jam();
+      SIGNAL_LOOP_TIME_CONT(&t_cteBatchRowsStat, signal);
+      Ptr<TreeNode> treeNodePtr;
+      Ptr<Request> requestPtr;
+      ndbrequire(getGuardedPtr(treeNodePtr, signal->theData[1]));
+      ndbrequire(
+          m_request_pool.getPtr(requestPtr, treeNodePtr.p->m_requestPtrI));
+      const Uint32 rowsPtrI = signal->theData[2];
+      const Uint32 rowsDone = signal->theData[3];
+      const Uint32 pos = signal->theData[4];
+      const Uint32 senderRef = signal->theData[5];
+      if (cte_lookup_batch_runRows(signal, requestPtr, treeNodePtr, rowsPtrI,
+                                   rowsDone, pos, senderRef, false)) {
+        jam();
+        cte_lookup_batch_rowsDone(signal, requestPtr, treeNodePtr);
+      }
+      return;
+    }
   }
 
   ndbabort();
@@ -1251,6 +1330,55 @@ void Dbspj::execDUMP_STATE_ORD(Signal *signal) {
       infoEvent("[JOIN_AGG_LEAK_CHECK_OK node=%u dump=%u cookie=%u]",
                 getOwnNodeId(), signal->theData[0], signal->theData[1]);
     }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::SpjBatchStats) {
+    /**
+     * RONDB-1124: DUMP 2651 <0|1>: print the batch statistics of each
+     * table scan when its request ends (scanFrag_printBatchStats).
+     * Without a value nothing changes. Every instance has the setting;
+     * the first one says what it is.
+     */
+    jam();
+    if (signal->getLength() >= 2) {
+      c_batchStatsPrint = (signal->theData[1] != 0);
+    }
+    if (instance() == 1) {
+      g_eventLogger->info("SPJ batch statistics are %s",
+                          c_batchStatsPrint ? "printed" : "not printed");
+    }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::SpjLocalBatchSize) {
+    /**
+     * RONDB-1124: DUMP 2652 <0|1>: 1, the default, lets DBSPJ choose the
+     * batch of a scan whose rows stay in the data node
+     * (setLocalBatchSizes); 0 uses the batch the NDB API sent. Without a
+     * value nothing changes. For the requests built after the change.
+     */
+    jam();
+    if (signal->getLength() >= 2) {
+      c_localBatchSize = (signal->theData[1] != 0);
+    }
+    if (instance() == 1) {
+      g_eventLogger->info(
+          "SPJ batch of a scan whose rows stay in the data node: %s",
+          c_localBatchSize ? "chosen by DBSPJ" : "as sent by the NDB API");
+    }
+    return;
+  }
+  if (signal->theData[0] == DumpStateOrd::LqhAggLoopTime) {
+    /**
+     * RONDB-1124: DUMP 2370 prints and clears the measured time of the
+     * signals that run the rows of a CTE lookup batch reply
+     * (cte_lookup_batch_runRows, SignalLoopTime.hpp), of this instance's
+     * thread. DBLQH says whether the build measures.
+     */
+    jam();
+#ifdef DEBUG_SIGNAL_LOOP_TIME
+    signalLoopTimePrint("DBSPJ", instance(), getThreadId(),
+                        "CTE lookup reply rows", &t_cteBatchRowsStat);
+#endif
     return;
   }
 }
@@ -1460,7 +1588,6 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_ctesReady = 0;
   requestP->m_cteScansComplete = 0;
   requestP->m_joinAggQueryTag = RNIL;
-  requestP->m_cteScanAllNodes = false;
   requestP->m_cteContexts = nullptr;
   requestP->m_cteAggStateKeys = nullptr;
   requestP->m_cteAggOwnerInstances = nullptr;
@@ -1475,6 +1602,7 @@ bool Dbspj::do_init(Request *requestP, const LqhKeyReq *req, Uint32 senderRef) {
   requestP->m_transId[1] = req->transId2;
   requestP->m_rootFragId = LqhKeyReq::getFragmentId(req->fragmentData);
   requestP->m_rootFragCnt = 1;
+  requestP->m_parallelScansShare = 0;
   requestP->m_cteRootPartitionCount = 0;
   requestP->m_cteRootFragCnt = 0;
   requestP->m_cteRootFragIds = nullptr;
@@ -1664,6 +1792,22 @@ void Dbspj::execSCAN_FRAGREQ(Signal *signal) {
     ndbrequire(refToNode(signal->getSendersBlockRef()) == getOwnNodeId());
   }
 
+  /**
+   * RONDB-1124: DBTC sends this request's share of the parallel scans of
+   * its query in bits 24-31 of fragmentNoKeyLen
+   * (ScanFragReq::setParallelScansShare). Take it out here, so that the
+   * word is the fragment id for all the code below and in the copies of
+   * the request that are kept.
+   */
+  Uint32 parallelScansShare = 0;
+  {
+    ScanFragReq *const reqRW = (ScanFragReq *)&signal->theData[0];
+    parallelScansShare =
+        ScanFragReq::getParallelScansShare(reqRW->fragmentNoKeyLen);
+    reqRW->fragmentNoKeyLen =
+        ScanFragReq::getFragmentNo(reqRW->fragmentNoKeyLen);
+  }
+
   const ScanFragReq *req = (ScanFragReq *)&signal->theData[0];
 
 #ifdef DEBUG_SCAN_FRAGREQ
@@ -1723,6 +1867,7 @@ void Dbspj::execSCAN_FRAGREQ(Signal *signal) {
       err = DbspjErr::OutOfQueryMemory;
       break;
     }
+    requestPtr.p->m_parallelScansShare = parallelScansShare;
 
     Uint32 len_cnt;
     {
@@ -1935,7 +2080,6 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_ctesReady = 0;
   requestP->m_cteScansComplete = 0;
   requestP->m_joinAggQueryTag = RNIL;
-  requestP->m_cteScanAllNodes = false;
   requestP->m_cteContexts = nullptr;
   requestP->m_cteAggStateKeys = nullptr;
   requestP->m_cteAggOwnerInstances = nullptr;
@@ -1953,6 +2097,7 @@ bool Dbspj::do_init(Request *requestP, const ScanFragReq *req,
   requestP->m_rootResultData = req->resultData;
   requestP->m_rootFragId = req->fragmentNoKeyLen;
   requestP->m_rootFragCnt = 0;  // Filled in later
+  requestP->m_parallelScansShare = 0;  // Set by execSCAN_FRAGREQ
   requestP->m_cteRootPartitionCount = 0;
   requestP->m_cteRootFragCnt = 0;
   requestP->m_cteRootFragIds = nullptr;
@@ -2094,7 +2239,14 @@ Uint32 Dbspj::parseJoinAggKeys(Ptr<Request> requestPtr, Uint32 ptrI,
     jam();
     return DbspjErr::InvalidRequest;
   }
-  requestPtr.p->m_cteScanAllNodes = (cteFlags & 0x1) != 0;
+  /**
+   * Bit 0 of cteFlags asked a scanCte to read all nodes, for a query with
+   * fewer requests than the CTE has nodes. It is not used any more: every
+   * request then read every node, so with more than one request the
+   * groups came once per request. A request now reads the parts that
+   * follow from its fragments of the routing table (cte_scan_start).
+   */
+  (void)cteFlags;
 
   const Uint32 max_nodes = MAX_NDB_NODES;
   /* keys | owner instances | owner node lists | owner counts */
@@ -2385,7 +2537,7 @@ Dbspj::build(Build_context& ctx,
       const ScanFragReq *req = (const ScanFragReq *)(signal->getDataPtr());
       param->batch_size_rows = req->batch_size_rows;
       param->batch_size_bytes = req->batch_size_bytes;
-      param->unused0 = 0;
+      param->parallelScans = 0;
       param->unused1 = 0;
       param->maxRows = 0;
 
@@ -2432,7 +2584,7 @@ Dbspj::build(Build_context& ctx,
           batchSize & ~(0xFFFFFFFF << QN_ScanIndexParameters_v1::BatchRowBits);
       param->batch_size_bytes =
           batchSize >> QN_ScanIndexParameters_v1::BatchRowBits;
-      param->unused0 = 0;
+      param->parallelScans = 0;
       param->unused1 = 0;
       param->maxRows = 0;
 
@@ -2581,6 +2733,47 @@ Dbspj::build(Build_context& ctx,
           }
         }
       }
+
+      /**
+       * The last node of the subtree.  In a body with an aggregate leaf
+       * only that leaf feeds the CTE's aggregation; every other
+       * real-table node returns its rows to DBSPJ.  The walk above marks
+       * the nodes between the root and the leaf.  A node beside that
+       * path, a lookup that is not above the last table, kept T_CTE_SCAN
+       * alone, so lookup_send() set JoinAggFlag on it and its rows went
+       * through the leaf's aggregation program as well:
+       * "orders JOIN customer c2 JOIN customer c3", both keyed from
+       * orders, in a CTE body failed with error 1869 (RONDB-1124).
+       */
+      if (ctx.m_cteSubtreeRemaining == 0) {
+        jam();
+        bool bodyHasAggLeaf = false;
+        for (Uint32 i = 0; i <= ctx.m_cnt; i++) {
+          const Ptr<TreeNode> memberPtr = ctx.m_node_list[i];
+          if (memberPtr.p->m_cteId == ctx.m_cteSubtreeCteId &&
+              (memberPtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) != 0) {
+            jam();
+            bodyHasAggLeaf = true;
+            break;
+          }
+        }
+        for (Uint32 i = 0; bodyHasAggLeaf && i <= ctx.m_cnt; i++) {
+          Ptr<TreeNode> memberPtr = ctx.m_node_list[i];
+          const bool realTable = (memberPtr.p->m_info == &g_LookupOpInfo ||
+                                  memberPtr.p->m_info == &g_ScanFragOpInfo);
+          if (memberPtr.p->m_cteId == ctx.m_cteSubtreeCteId && realTable &&
+              (memberPtr.p->m_bits & TreeNode::T_CTE_SCAN) != 0 &&
+              (memberPtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0 &&
+              (memberPtr.p->m_bits & TreeNode::T_CTE_INDIRECT_FEED) == 0) {
+            jam();
+            memberPtr.p->m_bits |= TreeNode::T_CTE_INDIRECT_FEED;
+            DEB_CTE(("(%u) build: mark T_CTE_INDIRECT_FEED on node %u "
+                     "beside the path to the agg leaf (cteId=%u)",
+                     instance(), memberPtr.p->m_node_no,
+                     ctx.m_cteSubtreeCteId));
+          }
+        }
+      }
     }
 
     /**
@@ -2675,6 +2868,10 @@ Dbspj::build(Build_context& ctx,
     requestPtr.p->m_bits |= Request::RT_MULTI_SCAN;
   }
 
+  /* Before validateAggregateFlags(), whose cap for the scan ancestor of
+   * an outer-joined aggregation is applied to what this sets. */
+  setLocalBatchSizes(requestPtr);
+
   err = validateAggregateFlags(ctx, requestPtr);
   if (unlikely(err != 0)) {
     jam();
@@ -2704,6 +2901,162 @@ Dbspj::build(Build_context& ctx,
 error:
   jam();
   return err;
+}
+
+/**
+ * RONDB-1124: the tables a join scans: the table scans of the main query
+ * (cteId RNIL) or of the body of one CTE, a scan of a CTE counted as a
+ * table. A table read by key reads one row for each row of its parent
+ * and has no batch of its own, so it is not counted.
+ */
+Uint32 Dbspj::scansOfJoin(Ptr<Request> requestPtr, Uint32 cteId) {
+  Uint32 scans = 0;
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> nodePtr;
+  for (list.first(nodePtr); !nodePtr.isNull(); list.next(nodePtr)) {
+    if (nodePtr.p->m_cteId == cteId &&
+        (nodePtr.p->m_info == &g_ScanFragOpInfo ||
+         nodePtr.p->m_info == &g_CteScanOpInfo)) {
+      scans++;
+    }
+  }
+  return scans;
+}
+
+/**
+ * RONDB-1124: the batch of a scan whose rows stay in the data node.
+ *
+ * The NDB API sends each scan the batch it could take itself: its
+ * BatchSize rows (384 unless configured), and bytes for the columns it
+ * reads, which is none for a table of an aggregating join, so 12 bytes a
+ * row. No row of such a scan goes to the API: the rows of the last table
+ * are aggregated in DBLQH, and those of the tables above it come here to
+ * make the keys of the next table. The rows in a batch decide how many
+ * times each joined table is scanned, so the batch is chosen here:
+ *
+ * - Which scans: the scans of tables and of CTEs in the main query of a
+ *   request with aggregation that send no column to the API, and every
+ *   scan of a table or of a CTE in a CTE body.
+ * - Rows: LocalBatchRows, or what the API sent if that is more. Then at
+ *   most MaxCorrelationId divided by the tables the join scans
+ *   (scansOfJoin): the 4096 rows are a budget of the join, so a join of
+ *   five scanned tables has 819 rows a table. DBLQH's limit per fragment
+ *   request is applied where the requests are sent, as before.
+ * - Bytes: LocalBatchBytes, or what the API sent if that is more. A scan
+ *   of a CTE has no bytes in its batch.
+ *
+ * A scan of a CTE behaves as a table: its rows are the groups of the CTE
+ * that DBLQH sends here as the parent rows of the next table
+ * (CTE_SCAN_REQ), where the API allowed at most CteScanBatchNoBreak a
+ * batch. DBLQH takes real-time breaks between the rows of a batch
+ * (Dblqh::cteScanEmitResults); a node whose DBLQH does not is asked for
+ * no more than before (cte_scan_sendReq). A scan of a CTE that feeds an
+ * aggregation in DBLQH sends no rows and has no use for the batch.
+ *
+ * Runs when the tree is built and no scan has started. The NDB API has
+ * no buffer for these rows, so nothing there depends on the batch.
+ * DUMP 2652 0 turns it off.
+ */
+void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
+  if (!c_localBatchSize) {
+    jam();
+    return;
+  }
+  const bool aggregation =
+      (requestPtr.p->m_bits & Request::RT_AGGREGATE) != 0;
+
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> treeNodePtr;
+
+  /**
+   * The scans whose rows are the parent rows of a scan that gets a block
+   * of values with every range (T_ATTRINFO_CONSTRUCTED): the nearest
+   * scan above such a scan.  The NDB API has given each of them a batch
+   * whose rows fit in one request of the scan below
+   * (MaxScanAttrInfoWords), so its rows are taken as they are and not
+   * raised to LocalBatchRows.
+   */
+  TreeNodeBitMask feedsBlocks;
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_info != &g_ScanFragOpInfo ||
+        (treeNodePtr.p->m_bits & TreeNode::T_ATTRINFO_CONSTRUCTED) == 0) {
+      continue;
+    }
+    Uint32 parentPtrI = treeNodePtr.p->m_parentPtrI;
+    while (parentPtrI != RNIL) {
+      jam();
+      Ptr<TreeNode> parentPtr;
+      ndbrequire(m_treenode_pool.getPtr(parentPtr, parentPtrI));
+      if (parentPtr.p->isScan()) {
+        jam();
+        feedsBlocks.set(parentPtr.p->m_node_no);
+        break;
+      }
+      parentPtrI = parentPtr.p->m_parentPtrI;
+    }
+  }
+
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    const bool cteScan = (treeNodePtr.p->m_info == &g_CteScanOpInfo);
+    if (!cteScan && treeNodePtr.p->m_info != &g_ScanFragOpInfo) {
+      continue;
+    }
+    const Uint32 cteId = treeNodePtr.p->m_cteId;
+    if (cteId == RNIL) {
+      /* Main query: only when its rows are aggregated in the data node */
+      if (!aggregation ||
+          (treeNodePtr.p->m_bits & TreeNode::T_USER_PROJECTION) != 0) {
+        jam();
+        continue;
+      }
+    }
+    jam();
+    const Uint32 scans = scansOfJoin(requestPtr, cteId);
+    ndbassert(scans > 0);
+    const Uint32 budget = MaxCorrelationId / ((scans > 0) ? scans : 1);
+
+    if (cteScan) {
+      jam();
+      CteScanData &data = treeNodePtr.p->m_cteScan_data;
+      Uint32 cteRows = MAX(data.m_batchSize, LocalBatchRows);
+      if (cteRows > budget) {
+        jam();
+        cteRows = budget;
+      }
+      if (cteRows == 0) {
+        cteRows = 1;
+      }
+      data.m_batchSize = cteRows;
+      treeNodePtr.p->m_batch_size = cteRows;
+      continue;
+    }
+
+    ScanFragReq *const req = reinterpret_cast<ScanFragReq *>(
+        treeNodePtr.p->m_scanFrag_data.m_scanFragReq);
+
+    Uint32 rows = MAX(req->batch_size_rows, LocalBatchRows);
+    if (feedsBlocks.get(treeNodePtr.p->m_node_no) &&
+        req->batch_size_rows != 0 && req->batch_size_rows < rows) {
+      jam();
+      rows = req->batch_size_rows;
+    }
+    if (rows > budget) {
+      jam();
+      rows = budget;
+    }
+    if (rows == 0) {
+      rows = 1;
+    }
+    Uint32 bytes = MAX(req->batch_size_bytes, LocalBatchBytes);
+    if (bytes < rows) {
+      bytes = rows;  // DBLQH refuses more rows than bytes
+    }
+    req->batch_size_rows = rows;
+    req->batch_size_bytes = bytes;
+    treeNodePtr.p->m_batch_size = rows;
+  }
 }
 
 /**
@@ -2752,6 +3105,36 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
         aggregate_leaf_count++;
         if (!treeNodePtr.p->isLeaf()) {
           aggregate_leaf_all_are_leaves = false;
+        }
+        /**
+         * A first-match fragment scan as the aggregation leaf (the
+         * semi-join of an EXISTS): each fragment ends a range at its
+         * first row and gives that row to the aggregation, so a parent
+         * row is aggregated once only when its range goes to a single
+         * fragment.  That is a scan pruned by a constant key or by a
+         * pattern, but not to a fanout interval: an interval spans
+         * several fragments, also for a constant key (T_CONST_PRUNE with
+         * T_PRUNE_INTERVAL).  An unpruned one would aggregate a parent
+         * row once for each fragment with a match.  The anti-join leaf
+         * (T_ANTI_JOIN, NOT EXISTS) aggregates no row of its scan and is
+         * not limited.  The bits come from the API, so the query is
+         * refused, not the node.
+         */
+        if (treeNodePtr.p->m_info == &g_ScanFragOpInfo &&
+            (treeNodePtr.p->m_bits & TreeNode::T_FIRST_MATCH) &&
+            !(treeNodePtr.p->m_bits & TreeNode::T_ANTI_JOIN)) {
+          const Uint32 bits = treeNodePtr.p->m_bits;
+          const bool oneFragment =
+              (bits & (TreeNode::T_CONST_PRUNE | TreeNode::T_PRUNE_PATTERN)) &&
+              !(bits & TreeNode::T_PRUNE_INTERVAL);
+          if (unlikely(!oneFragment)) {
+            jam();
+            g_eventLogger->debug(
+                "DBSPJ %u: first-match aggregation leaf, node %u, is not"
+                " pruned to one fragment",
+                instance(), treeNodePtr.p->m_node_no);
+            return DbspjErr::UnprunedFirstMatchAggLeaf;
+          }
         }
       }
     }
@@ -3154,13 +3537,25 @@ Uint32 Dbspj::buildExecPlan(Ptr<Request> requestPtr) {
    * ALL root-level nodes so each subtree gets its m_next_nodes
    * chains populated. Each root's subtree is disjoint.
    */
+  /**
+   * A multi-leaf aggregation is a main query with several aggregation
+   * leaves (validateAggregateFlags).  The leaf of a CTE body, which
+   * aggregates into the CTE, is not one of them.  Counted, it made every
+   * aggregating main query that has a CTE a multi-leaf one, run by
+   * planParallelExec: an INNER CTE lookup beside the path to the
+   * aggregation then ran in parallel with it and removed no row.
+   * `customer, CTE, orders` counted the orders of every customer, also of
+   * those the CTE has no row for (RONDB-1124,
+   * spj_cte_lookup_beside_chain.test).
+   */
   bool multiLeafAgg = false;
   if (requestPtr.p->isScan() &&
       (requestPtr.p->m_bits & Request::RT_AGGREGATE)) {
     Uint32 leafCount = 0;
     Ptr<TreeNode> tn;
     for (list.first(tn); !tn.isNull(); list.next(tn)) {
-      if (tn.p->m_bits & TreeNode::T_AGGREGATE_LEAF)
+      if ((tn.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
+          tn.p->m_cteId == RNIL)
         leafCount++;
     }
     multiLeafAgg = (leafCount > 1);
@@ -3598,17 +3993,37 @@ Uint32 Dbspj::appendTreeNode(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
         treeNodePtr.p->isLeaf() &&
         (treeNodePtr.p->m_bits & TreeNode::T_FIRST_MATCH);
     /**
-     * Not for an aggregation leaf (RONDB-1167, the existence join):
-     * removeMatchedKeys() finds the parent row of a range by the row id in
-     * the range header and reads its match bit there.  The rows of an
-     * aggregation leaf stay in DBLQH, so no match bit is ever set, and an
-     * outer-joined aggregation leaf numbers its ranges 0, 1, 2, ...
+     * Not this way for an aggregation leaf (RONDB-1167, the existence
+     * join): removeMatchedKeys() finds the parent row of a range by the
+     * row id in the range header and reads its match bit there.  The rows
+     * of an aggregation leaf stay in DBLQH, so no match bit is ever set,
+     * and an outer-joined aggregation leaf numbers its ranges 0, 1, 2, ...
      * (scanFrag_parent_row), which are not row ids of the scan ancestor.
-     * Each fragment ends a range at its first row instead.
+     * Each fragment ends a range at its first row, and the existence leaf
+     * reduces its keys from DBLQH's match bitmask instead (below).
      */
     const bool aggregateLeaf =
         (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) != 0;
-    if (leafAndFirstMatch && !pruned && !aggregateLeaf) {
+    if (leafAndFirstMatch && !pruned && aggregateLeaf &&
+        (treeNodePtr.p->m_bits & TreeNode::T_ANTI_JOIN) &&
+        treeNodePtr.p->m_info == &g_ScanFragOpInfo &&
+        treeNodePtr.p->m_scanFrag_data.m_dfmAsked) {
+      /**
+       * Dynamic first match (dynamic_first_match_plan.md, D1): the leaf of
+       * an existence join whose keys go to every fragment takes the keys
+       * matched in an earlier round out of the later rounds, as below,
+       * but reads the matches from the bitmask merged from the
+       * SCAN_FRAGCONFs that closed the earlier fragments
+       * (m_agg_match_bitmask), at the range number of each range header.
+       * No parent row is read, so the scan ancestor buffers nothing for
+       * it. scanFrag_send() starts each batch on one fragment, so that
+       * there is a later round. Only when the query asked for it on this
+       * scan (NdbQueryOptions::setDynamicFirstMatch, RonSQL's
+       * DYN_FIRST_MATCH and RDRS's RonSQL.DynamicFirstMatch).
+       */
+      jam();
+      treeNodePtr.p->m_bits |= TreeNode::T_REDUCE_KEYS;
+    } else if (leafAndFirstMatch && !pruned && !aggregateLeaf) {
       /**
        * firstMatch execution 'REDUCE_KEYS' to remove already found matches.
        * Only relevant if not 'pruned', else there are different keys sent
@@ -3856,8 +4271,15 @@ void Dbspj::checkPrepareComplete(Signal *signal, Ptr<Request> requestPtr) {
       // broadcast (execCTE_PHASE_START_REQ) once their full depMask
       // is satisfied.  Child nodes (lookups) are started by
       // parent_row() when the root scan produces rows.
+      //
+      // RONDB-1124: the CTEs that start are all marked before the first
+      // of them starts. The scans of a CTE body divide the request's
+      // share of the parallel scans over the bodies it runs
+      // (cteBodyParallelScansShare), and the first body started must
+      // count the others too.
       Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
       Ptr<TreeNode> treeNodePtr;
+      Uint64 startMask = 0;
       for (list.first(treeNodePtr); !treeNodePtr.isNull();
            list.next(treeNodePtr)) {
         if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
@@ -3874,20 +4296,35 @@ void Dbspj::checkPrepareComplete(Signal *signal, Ptr<Request> requestPtr) {
           if (cctx.m_cteId == treeNodePtr.p->m_cteId &&
               cctx.m_depMask == 0 &&
               cctx.m_state == CteContext::CTE_NOT_STARTED) {
-            DEB_CTE(("(%u) checkPrepareComplete: "
-                     "START CTE root node %u "
-                     "(cteId=%u, no deps)",
-                     instance(),
-                     treeNodePtr.p->m_node_no,
-                     treeNodePtr.p->m_cteId));
+            ndbrequire(cctx.m_cteId < 64);
             cctx.m_state = CteContext::CTE_MATERIALIZING;
-            ndbrequire(treeNodePtr.p->m_info != 0 &&
-                       treeNodePtr.p->m_info->m_start != 0);
-            (this->*(treeNodePtr.p->m_info->m_start))(
-                signal, requestPtr, treeNodePtr);
+            startMask |= (Uint64(1) << cctx.m_cteId);
             break;
           }
         }
+      }
+      for (list.first(treeNodePtr); !treeNodePtr.isNull();
+           list.next(treeNodePtr)) {
+        if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
+        if (treeNodePtr.p->m_parentPtrI != RNIL) continue;
+        const Uint32 startCteId = treeNodePtr.p->m_cteId;
+        if (startCteId >= 64 ||
+            (startMask & (Uint64(1) << startCteId)) == 0) {
+          continue;
+        }
+        jam();
+        /* One root for each CTE, as the search above found it */
+        startMask &= ~(Uint64(1) << startCteId);
+        DEB_CTE(("(%u) checkPrepareComplete: "
+                 "START CTE root node %u "
+                 "(cteId=%u, no deps)",
+                 instance(),
+                 treeNodePtr.p->m_node_no,
+                 treeNodePtr.p->m_cteId));
+        ndbrequire(treeNodePtr.p->m_info != 0 &&
+                   treeNodePtr.p->m_info->m_start != 0);
+        (this->*(treeNodePtr.p->m_info->m_start))(
+            signal, requestPtr, treeNodePtr);
       }
     } else {
       jam();
@@ -4675,6 +5112,30 @@ void Dbspj::cleanupBatch(Ptr<Request> requestPtr, bool done) {
   Ptr<TreeNode> treeNodePtr;
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
 
+  /**
+   * The match bits cleared below are those of the nodes that get more
+   * rows.  The bit of an outer-joined scan above the aggregation
+   * (T_AGGREGATE_ANCESTOR) is kept.  When such a scan has completed all
+   * its fragments, handleAggAncestorComplete sends a NULL-extended row for
+   * every parent row without the bit, and a parent row whose rows came in
+   * an earlier batch of the scan must still have it then.  Cleared, a
+   * scan of several batches gave such parent rows a NULL-extended row as
+   * well: COUNT(*) too high by a number that changed from run to run
+   * (RONDB-1124, testJoinAggScanBelowLookup C3).  The other readers of
+   * the bit ask about a row of the scan that exists in the current batch,
+   * for which the bit is set either way.  The rows that carry the bits
+   * are released, bits and all, when their own node gets more rows.
+   */
+  TreeNodeBitMask clearMatches(requestPtr.p->m_active_tree_nodes);
+  for (list.first(treeNodePtr); !treeNodePtr.isNull(); list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_parentPtrI != RNIL && treeNodePtr.p->isScan() &&
+        (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) != 0 &&
+        (treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0) {
+      jam();
+      clearMatches.clear(treeNodePtr.p->m_node_no);
+    }
+  }
+
   for (list.first(treeNodePtr); !treeNodePtr.isNull(); list.next(treeNodePtr)) {
     /**
      * Release and re-init row buffer structures for those treeNodes getting
@@ -4697,7 +5158,7 @@ void Dbspj::cleanupBatch(Ptr<Request> requestPtr, bool done) {
         RowPtr row;
         setupRowPtr(treeNodePtr, row, iter.m_base.m_row_ptr);
 
-        row.m_matched->bitANDC(requestPtr.p->m_active_tree_nodes);
+        row.m_matched->bitANDC(clearMatches);
       }
     }
 
@@ -5030,6 +5491,10 @@ void Dbspj::cleanup(Ptr<Request> requestPtr, bool in_hash) {
       if (requestPtr.p->m_cteContexts[i].m_cachedKeyPtrI != RNIL) {
         releaseSection(requestPtr.p->m_cteContexts[i].m_cachedKeyPtrI);
         requestPtr.p->m_cteContexts[i].m_cachedKeyPtrI = RNIL;
+      }
+      if (requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI != RNIL) {
+        releaseSection(requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI);
+        requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI = RNIL;
       }
     }
     lc_ndbd_pool_free(requestPtr.p->m_cteContexts);
@@ -6803,6 +7268,7 @@ Uint32 Dbspj::cte_lookup_build(Build_context &ctx, Ptr<Request> requestPtr,
         cctx.m_cacheFillTreeNodeI = RNIL;
         cctx.m_cacheFillCorrelation = 0;
         cctx.m_cacheKind = CteContext::CACHE_NONE;
+        cctx.m_scalarValuesPtrI = RNIL;
         requestPtr.p->m_numCtes++;
         DEB_CTE(("(%u) numCtes: %u, newCount: %u",
           instance(), requestPtr.p->m_numCtes, newCount));
@@ -7998,7 +8464,9 @@ Uint32 Dbspj::cte_lookup_expand_attrinfo(Ptr<Request> requestPtr,
  * correlation; the owner builds the row a single probe sends in a
  * TRANSID_AI (or the NULL-extended row of an outer-chain miss) and sends
  * the rows of the batch in its CONF.  execCTE_LOOKUP_CONF runs each row
- * through handleReceivedRow, then counts the batch reply once.
+ * through handleReceivedRow, then counts the batch reply once; a reply of
+ * more rows than a signal has time for goes on from a CONTINUEB
+ * (cte_lookup_batch_runRows).
  *
  * Accounting: opening a buffer raises the request's, the node's and
  * m_nodeOutstanding[owner]'s outstanding count by one, and the reply of
@@ -8594,7 +9062,14 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
      * sections are released (the rows are drained without running them
      * when the request is aborting). */
     jam();
-    cte_lookup_batch_rows(signal, requestPtr, treeNodePtr, handle, senderRef);
+    if (!cte_lookup_batch_rows(signal, requestPtr, treeNodePtr, handle,
+                               senderRef)) {
+      /* RONDB-1124: a real-time break before the last row.  The rest of
+       * the rows, and then the count of the reply and what follows it
+       * here, come from a CONTINUEB (cte_lookup_batch_rowsDone). */
+      jam();
+      return;
+    }
   }
 
   cte_lookup_countReplies(requestPtr, treeNodePtr, refToNode(senderRef), 1);
@@ -8705,20 +9180,24 @@ void Dbspj::execCTE_LOOKUP_CONF(Signal *signal) {
  * aggregation chain (cte_lookup_batch_intermediate_plan.md): section 0
  * is [numRows] and then [rowWords][row] per row (CteLookupConf).  Each
  * row is copied to m_buffer1 and run through handleReceivedRow, as
- * execTRANSID_AI runs the row of a single probe; the caller counts the
- * reply once, after the last row.  The section comes from another data
- * node: when its framing or a row is malformed the request is aborted
- * with InvalidRequest (rows already run are discarded with it).  While
- * the request is aborting the rows are drained without running them.
- * The handle's sections are released.
+ * execTRANSID_AI runs the row of a single probe; the reply is counted
+ * once, after the last row.  The section comes from another data node:
+ * when its framing or a row is malformed the request is aborted with
+ * InvalidRequest (rows already run are discarded with it).  While the
+ * request is aborting the rows are drained without running them.
+ *
+ * Returns true when the reply is done, its section released: the caller
+ * counts it.  Returns false when the rows took a real-time break
+ * (cte_lookup_batch_runRows): the handle is then empty, and the count
+ * comes with the last row.
  */
-void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
+bool Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
                                   Ptr<TreeNode> treeNodePtr,
                                   SectionHandle &handle, Uint32 senderRef) {
   if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
     jam();
     releaseSections(handle);
-    return;
+    return true;
   }
   SegmentedSectionPtr rowsPtr;
   if (unlikely(handle.m_cnt != 1 ||
@@ -8726,71 +9205,156 @@ void Dbspj::cte_lookup_batch_rows(Signal *signal, Ptr<Request> requestPtr,
     jam();
     releaseSections(handle);
     abort(signal, requestPtr, DbspjErr::InvalidRequest);
-    return;
+    return true;
   }
+  /* The section is the rows' from here on. */
+  handle.clear();
+  return cte_lookup_batch_runRows(signal, requestPtr, treeNodePtr, rowsPtr.i,
+                                  0, 0, senderRef, true);
+}
 
-  /* The framing: numRows rows of at least a correlation each, no wider
-   * than m_buffer1, that fill the section. */
-  Uint32 numRows = 0;
-  {
-    SectionReader reader(rowsPtr, getSectionSegmentPool());
-    bool ok = reader.getWord(&numRows) &&
-              numRows <= CteLookupBatchReq::MaxKeys;
-    Uint32 pos = 1;
-    for (Uint32 r = 0; ok && r < numRows; r++) {
-      Uint32 rowWords = 0;
-      if (!reader.getWord(&rowWords) || rowWords < 2 ||
-          rowWords > NDB_ARRAY_SIZE(m_buffer1) ||
-          rowWords > rowsPtr.sz - pos - 1) {
-        ok = false;
-        break;
-      }
-      /* SectionReader::step() returns false when it lands exactly on
-       * the end of the section, as the last row does: step only past a
-       * row that is followed by more words. */
-      if (rowWords < rowsPtr.sz - pos - 1) {
-        ok = reader.step(rowWords);
-      }
-      pos += 1 + rowWords;
-    }
-    if (unlikely(!ok || pos != rowsPtr.sz)) {
-      jam();
-      DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u malformed rows section "
-               "(words=%u rows=%u)",
-               instance(), treeNodePtr.p->m_node_no, rowsPtr.sz, numRows));
-      releaseSections(handle);
-      abort(signal, requestPtr, DbspjErr::InvalidRequest);
-      return;
-    }
+/**
+ * Run the rows of a batch reply from row 'rowsDone', which starts at
+ * word 'pos' of the section 'rowsPtrI' (0, 0: from the first row).
+ *
+ * RONDB-1124: a reply is up to CteLookupBatchReq::MaxKeys rows and all
+ * were run by the signal that brought them.  Now a signal runs
+ * CteBatchRowsPerSignal rows and the rest goes on from a CONTINUEB (test
+ * hook 17544: one row a signal).  The framing of each row is checked as
+ * the row is reached, where it was checked for the whole section first:
+ * a malformed section still aborts the request, now after its rows
+ * before the fault have run, which the abort discards.
+ *
+ * The count of the reply is retired with the last row.  Until then the
+ * owner node could fail, and cte_lookup_execNODE_FAILREP retires every
+ * count the tree node holds for a failed node, as no reply will come:
+ * this reply has come, so at the first break ('first') its count moves
+ * to the own node, where cte_lookup_batch_rowsDone retires it.
+ *
+ * Returns true when the reply is done and its section released, false
+ * when a CONTINUEB has it.
+ */
+bool Dbspj::cte_lookup_batch_runRows(Signal *signal, Ptr<Request> requestPtr,
+                                     Ptr<TreeNode> treeNodePtr,
+                                     Uint32 rowsPtrI, Uint32 rowsDone,
+                                     Uint32 pos, Uint32 senderRef,
+                                     bool first) {
+  /* Measures the signal that brought the reply from here; a CONTINUEB is
+   * measured from its dispatch. */
+  SIGNAL_LOOP_TIME(&t_cteBatchRowsStat, signal);
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
+    jam();
+    releaseSection(rowsPtrI);
+    return true;
   }
-  DEB_CTE(("(%u) cte_lookup_batch_rows: node=%u rows=%u words=%u",
-           instance(), treeNodePtr.p->m_node_no, numRows, rowsPtr.sz));
-
+  SegmentedSectionPtr rowsPtr;
+  getSection(rowsPtr, rowsPtrI);
   SectionReader reader(rowsPtr, getSectionSegmentPool());
-  /* numRows, checked above.  getWord, not step(1): step() fails when it
-   * reaches the end, which a reply with no rows ([0]) does. */
-  Uint32 numRowsAgain = 0;
-  ndbrequire(reader.getWord(&numRowsAgain));
-  for (Uint32 r = 0; r < numRows; r++) {
+  /* [numRows].  getWord, not step(1): step() fails when it reaches the
+   * end, which a reply with no rows ([0]) does. */
+  Uint32 numRows = 0;
+  bool ok = reader.getWord(&numRows) &&
+            numRows <= CteLookupBatchReq::MaxKeys && rowsDone <= numRows;
+  if (ok && pos == 0) {
+    pos = 1;
+  } else if (ok && pos > 1) {
+    /* Where the break left the rows: a row follows, so the step does not
+     * land on the end of the section (where step() fails). */
+    ok = (pos < rowsPtr.sz) && reader.step(pos - 1);
+  }
+  DEB_CTE(("(%u) cte_lookup_batch_runRows: node=%u rows=%u from=%u words=%u",
+           instance(), treeNodePtr.p->m_node_no, numRows, rowsDone,
+           rowsPtr.sz));
+
+  const Uint32 maxRows =
+      ERROR_INSERTED(17544) ? Uint32(1) : CteBatchRowsPerSignal;
+  Uint32 ran = 0;
+  while (ok && rowsDone < numRows) {
     if (unlikely((requestPtr.p->m_state & Request::RS_ABORTING) != 0)) {
       jam();  // A row before aborted the request: drain the rest
       break;
     }
+    if (ran >= maxRows) {
+      /* Real-time break */
+      jam();
+      if (first) {
+        jam();
+        CteLookupData &data = treeNodePtr.p->m_cteLookup_data;
+        const Uint32 ownerNode = refToNode(senderRef);
+        ndbrequire(ownerNode < MAX_NDB_NODES &&
+                   data.m_nodeOutstanding[ownerNode] > 0);
+        data.m_nodeOutstanding[ownerNode]--;
+        data.m_nodeOutstanding[getOwnNodeId()]++;
+      }
+      signal->theData[0] = 4;
+      signal->theData[1] = treeNodePtr.i;
+      signal->theData[2] = rowsPtrI;
+      signal->theData[3] = rowsDone;
+      signal->theData[4] = pos;
+      signal->theData[5] = senderRef;
+      sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
+      SIGNAL_LOOP_TIME_ADD(ran, 0);
+      return false;
+    }
+    /* The row at 'pos': [rowWords][row], of at least a correlation, no
+     * wider than m_buffer1, inside the section. */
     Uint32 rowWords = 0;
-    ndbrequire(reader.getWord(&rowWords));
-    ndbrequire(reader.getWords(m_buffer1, rowWords));
+    if (unlikely(pos >= rowsPtr.sz || !reader.getWord(&rowWords) ||
+                 rowWords < 2 || rowWords > NDB_ARRAY_SIZE(m_buffer1) ||
+                 rowWords > rowsPtr.sz - pos - 1 ||
+                 !reader.getWords(m_buffer1, rowWords))) {
+      jam();
+      ok = false;
+      break;
+    }
+    pos += 1 + rowWords;
     LinearSectionPtr linearPtr;
     linearPtr.p = m_buffer1;
     linearPtr.sz = rowWords;
     if (unlikely(!cte_lookup_row_well_formed(linearPtr))) {
       jam();
-      abort(signal, requestPtr, DbspjErr::InvalidRequest);
+      ok = false;
       break;
     }
     jamDebug();
     handleReceivedRow(signal, requestPtr, treeNodePtr, linearPtr, senderRef);
+    rowsDone++;
+    ran++;
   }
-  releaseSections(handle);
+  SIGNAL_LOOP_TIME_ADD(ran, 0);
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
+      unlikely(!ok || pos != rowsPtr.sz)) {
+    /* numRows rows that fill the section, or the reply is malformed. */
+    jam();
+    DEB_CTE(("(%u) cte_lookup_batch_runRows: node=%u malformed rows section "
+             "(words=%u rows=%u)",
+             instance(), treeNodePtr.p->m_node_no, rowsPtr.sz, numRows));
+    abort(signal, requestPtr, DbspjErr::InvalidRequest);
+  }
+  releaseSection(rowsPtrI);
+  return true;
+}
+
+/**
+ * RONDB-1124: the last row of a batch reply was run from a CONTINUEB
+ * (cte_lookup_batch_runRows).  Count the reply, whose count is with the
+ * own node, and do what execCTE_LOOKUP_CONF does after the count of a
+ * batch reply.
+ */
+void Dbspj::cte_lookup_batch_rowsDone(Signal *signal, Ptr<Request> requestPtr,
+                                      Ptr<TreeNode> treeNodePtr) {
+  cte_lookup_countReplies(requestPtr, treeNodePtr, getOwnNodeId(), 1);
+  if (requestPtr.p->m_state & Request::RS_ABORTING) {
+    jam();
+    checkBatchComplete(signal, requestPtr);
+    return;
+  }
+  if (treeNodePtr.p->m_cteLookup_data.m_outstanding == 0) {
+    jam();
+    handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
+  }
+  maybeResumeCongestedNodes(signal, requestPtr, treeNodePtr);
+  checkBatchComplete(signal, requestPtr);
 }
 
 /* A row of a batch reply comes from another data node, where a
@@ -9111,6 +9675,7 @@ Uint32 Dbspj::cte_subtree_build(Build_context &ctx, Ptr<Request> requestPtr,
       cctx.m_cacheFillTreeNodeI = RNIL;
       cctx.m_cacheFillCorrelation = 0;
       cctx.m_cacheKind = CteContext::CACHE_NONE;
+      cctx.m_scalarValuesPtrI = RNIL;
       requestPtr.p->m_numCtes++;
       DEB_CTE(("(%u) numCtes: %u, newCount: %u",
         instance(), requestPtr.p->m_numCtes, newCount));
@@ -9224,7 +9789,21 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
     /* Initialize CTE scan data */
     CteScanData &data = treeNodePtr.p->m_cteScan_data;
     data.m_cteId = node->cteId;
-    data.m_numResultCols = node->numResultCols;
+    /* RONDB-1124: numResultCols has the column count and one flag. */
+    if (unlikely((node->numResultCols &
+                  ~(QN_CteScanNode::NUM_RESULT_COLS_MASK |
+                    QN_CteScanNode::LINKED_CTE_FLAG)) != 0)) {
+      jam();
+      err = DbspjErr::InvalidTreeNodeSpecification;
+      break;
+    }
+    const Uint32 numResultCols =
+        node->numResultCols & QN_CteScanNode::NUM_RESULT_COLS_MASK;
+    const bool linkedCte =
+        (node->numResultCols & QN_CteScanNode::LINKED_CTE_FLAG) != 0;
+    data.m_numResultCols = numResultCols;
+    data.m_linkedCteId = RNIL;  /* Set below, after the type info */
+    data.m_linkedCteAppended = false;
     data.m_aggStateKey = RNIL;  /* Resolved at start from m_cteAggStateKeys */
     data.m_outstanding = 0;
     data.m_numNodeSlots = 0;
@@ -9243,19 +9822,40 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
      * Capped at 256 groups/batch as a safety ceiling (same as the
      * old hard-coded value).  QN_CteScanParameters has no
      * batch_size_rows field, so we read it from ctx.m_start_signal
-     * — same pattern as the QN_SCAN_FRAG_v1 conversion above. */
+     * — same pattern as the QN_SCAN_FRAG_v1 conversion above.
+     *
+     * This is the batch of a scan whose rows go to the API.  When they
+     * stay in the data node, setLocalBatchSizes sets it once the tree is
+     * built (RONDB-1124). */
     {
       /* The start signal is gone once the main root is built; a CTE
        * scan after it gets the ceiling (P-15). */
       Signal *startSignal = ctx.m_start_signal;
-      Uint32 batch = 256;
+      Uint32 batch = CteScanBatchNoBreak;
       if (likely(startSignal != nullptr)) {
         const ScanFragReq *fragReq =
             reinterpret_cast<const ScanFragReq *>(startSignal->getDataPtr());
         batch = fragReq->batch_size_rows;
       }
-      if (batch == 0 || batch > 256) batch = 256;
+      if (batch == 0 || batch > CteScanBatchNoBreak) {
+        batch = CteScanBatchNoBreak;
+      }
       data.m_batchSize = batch;
+    }
+    /**
+     * The parts of the CTE that this request reads follow from its
+     * fragments of the routing table (cte_scan_start, cteScanHoldsPart).
+     * They are in the start signal, which is here for a scanCte that is
+     * the root of a CTE subtree or of the main query: CTE subtrees are
+     * built before the main-query root, which consumes it.
+     */
+    if (ctx.m_start_signal != NULL && requestPtr.p->isScan()) {
+      jam();
+      err = cteRootShareInit(requestPtr, ctx.m_start_signal);
+      if (unlikely(err != 0)) {
+        jam();
+        break;
+      }
     }
     /* Consume m_start_signal when CTE_SCAN is the main-query root so that
      * child lookups built after this don't mistake the SCAN_FRAGREQ for
@@ -9269,6 +9869,21 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
       jam();
       DEB_CTE(("(%u) cte_scan_build: main root node %u consuming "
                "m_start_signal", instance(), treeNodePtr.p->m_node_no));
+      if (requestPtr.p->isScan()) {
+        /**
+         * Count the request as scanFrag_build counts one whose main query
+         * starts with the scan of a table, so that the scans received
+         * tell the requests of a query also when it starts with a CTE.
+         */
+        jam();
+        const ScanFragReq *startReq = reinterpret_cast<const ScanFragReq *>(
+            ctx.m_start_signal->getDataPtr());
+        if (ScanFragReq::getRangeScanFlag(startReq->requestInfo)) {
+          c_Counters.incr_counter(CI_RANGE_SCANS_RECEIVED, 1);
+        } else {
+          c_Counters.incr_counter(CI_TABLE_SCANS_RECEIVED, 1);
+        }
+      }
       ctx.m_start_signal = NULL;
     }
     data.m_endOfData = false;
@@ -9286,13 +9901,35 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
      * lifetime; freed in cleanup_common.  Skip past in nodeDA before
      * invoking parseDA. */
     // numResultCols is checked before doubling it, which could wrap (P-15)
-    if (unlikely(node->numResultCols >
+    if (unlikely(numResultCols >
                  (node->len - QN_CteScanNode::NodeSize) / 2)) {
       jam();
       err = DbspjErr::InvalidTreeNodeSpecification;
       break;
     }
-    const Uint32 typeInfoWords = node->numResultCols * 2;
+    const Uint32 typeInfoWords = numResultCols * 2;
+    /* RONDB-1124: the id of the scalar CTE that the filter reads follows
+     * the type info, in a word of its own. */
+    Uint32 linkedCteWords = 0;
+    if (linkedCte) {
+      jam();
+      if (unlikely(node->len - QN_CteScanNode::NodeSize - typeInfoWords <
+                   1)) {
+        jam();
+        err = DbspjErr::InvalidTreeNodeSpecification;
+        break;
+      }
+      const Uint32 linkedCteId = node->optional[typeInfoWords];
+      /* Not the scanned CTE itself, and one that DBTC sets up. */
+      if (unlikely(linkedCteId == node->cteId ||
+                   linkedCteId >= requestPtr.p->m_numCteKeyBlocks)) {
+        jam();
+        err = DbspjErr::InvalidTreeNodeSpecification;
+        break;
+      }
+      data.m_linkedCteId = linkedCteId;
+      linkedCteWords = 1;
+    }
     if (typeInfoWords > 0) {
       jam();
       void *mem = lc_ndbd_pool_malloc(typeInfoWords * sizeof(Uint32),
@@ -9310,7 +9947,7 @@ Uint32 Dbspj::cte_scan_build(Build_context &ctx, Ptr<Request> requestPtr,
     Uint32 treeBits = node->requestInfo;
     Uint32 paramBits = param->requestInfo;
     struct DABuffer nodeDA, paramDA;
-    nodeDA.ptr = node->optional + typeInfoWords;
+    nodeDA.ptr = node->optional + typeInfoWords + linkedCteWords;
     nodeDA.end = node->optional + (node->len - QN_CteScanNode::NodeSize);
     paramDA.ptr = param->optional;
     paramDA.end = paramDA.ptr + (param->len - QN_CteScanParameters::NodeSize);
@@ -9398,7 +10035,16 @@ void Dbspj::cte_scan_sendReq(Signal *signal, Ptr<Request> requestPtr,
   req->aggStateKey = aggStateKey;
   req->transId1 = requestPtr.p->m_transId[0];
   req->transId2 = requestPtr.p->m_transId[1];
-  req->batchSize = data.m_batchSize;
+  /* A DBLQH without the real-time break of a CTE scan sends all rows of
+   * a batch from one signal: it gets no more than before (RONDB-1124).
+   * The rows it returns are checked against m_batchSize, which is more. */
+  Uint32 batchSize = data.m_batchSize;
+  if (batchSize > CteScanBatchNoBreak &&
+      !ndbd_support_cte_scan_rt_break(getNodeInfo(sourceNodeId).m_version)) {
+    jam();
+    batchSize = CteScanBatchNoBreak;
+  }
+  req->batchSize = batchSize;
   /* Per-fragment FLUSH_AI target: each DBSPJ request's
    * m_rootResultData is the per-fragment receiverId from its
    * SCAN_FRAGREQ.  DBLQH uses these for CORR_FACTOR64's
@@ -9450,6 +10096,86 @@ void Dbspj::cte_scan_sendReq(Signal *signal, Ptr<Request> requestPtr,
   requestPtr.p->m_outstanding++;
 }
 
+/**
+ * RONDB-1124: the filter of this CTE scan reads the result of a scalar
+ * CTE as linked columns (QN_CteScanNode::LINKED_CTE_FLAG).  The result
+ * came with a READY signal (parseCteScalarValuesSection), as the linked
+ * entries a filter reads.  Append it to the node's AttrInfo as the
+ * subroutine region, [paramLen][entries], and set the region's length
+ * in the fifth word of the header: the layout that
+ * cte_lookup_expand_attrinfo gives a CTE lookup for the columns of its
+ * parent row.  DBLQH's runCteFilter puts the region in front of the
+ * scanned group's own columns; the rows that the scan sends and an
+ * aggregation that it feeds do not see it.
+ *
+ * Once for a node, before its first CTE_SCAN_REQ: every request of the
+ * scan sends a copy of the AttrInfo (cte_scan_sendReq).  Returns 0, or
+ * the error to abort the request with.
+ */
+Uint32 Dbspj::cte_scan_appendLinkedCte(Ptr<Request> requestPtr,
+                                       Ptr<TreeNode> treeNodePtr) {
+  CteScanData &data = treeNodePtr.p->m_cteScan_data;
+  Uint32 valuesPtrI = RNIL;
+  for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+    if (requestPtr.p->m_cteContexts[i].m_cteId == data.m_linkedCteId) {
+      valuesPtrI = requestPtr.p->m_cteContexts[i].m_scalarValuesPtrI;
+      break;
+    }
+  }
+  if (unlikely(valuesPtrI == RNIL)) {
+    jam();
+    return DbspjErr::CteScalarResultMissing;
+  }
+  if (unlikely(treeNodePtr.p->m_send.m_attrInfoPtrI == RNIL)) {
+    /* No filter to read the result. */
+    jam();
+    return DbspjErr::InvalidTreeNodeSpecification;
+  }
+  Uint32 orgSize = 0;
+  {
+    SegmentedSectionPtr attrPtr;
+    getSection(attrPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+    /* An interpreted AttrInfo without a subroutine region of its own. */
+    if (unlikely(attrPtr.sz < 5 || attrPtr.p->theData[4] != 0)) {
+      jam();
+      return DbspjErr::InvalidTreeNodeSpecification;
+    }
+    orgSize = attrPtr.sz;
+  }
+
+  SegmentedSectionPtr valuesPtr;
+  getSection(valuesPtr, valuesPtrI);
+  /* paramLen counts itself, as the region's length does. */
+  const Uint32 paramLen = 1 + valuesPtr.sz;
+  if (unlikely(!appendToSection(treeNodePtr.p->m_send.m_attrInfoPtrI,
+                                &paramLen, 1))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  SectionReader reader(valuesPtr, getSectionSegmentPool());
+  Uint32 left = valuesPtr.sz;
+  while (left > 0) {
+    Uint32 buf[32];
+    const Uint32 n = (left < 32) ? left : 32;
+    ndbrequire(reader.getWords(buf, n));
+    if (unlikely(!appendToSection(treeNodePtr.p->m_send.m_attrInfoPtrI,
+                                  buf, n))) {
+      /* The request is aborted: the AttrInfo, with its header unchanged
+       * and a part of the region after it, is not sent. */
+      jam();
+      return DbspjErr::OutOfSectionMemory;
+    }
+    left -= n;
+  }
+
+  SegmentedSectionPtr attrPtr;
+  getSection(attrPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+  ndbrequire(attrPtr.sz == orgSize + paramLen);
+  attrPtr.p->theData[4] = paramLen;
+  data.m_linkedCteAppended = true;
+  return 0;
+}
+
 void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
                             Ptr<TreeNode> treeNodePtr) {
   jam();
@@ -9477,11 +10203,6 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
   /* Resolve aggStateKey for this CTE from the Request's CTE key table */
   const Uint32 cteId = data.m_cteId;
   const Uint32 max_nodes = MAX_NDB_NODES;
-  /* targetNodeId is computed from rootFragId below, after the skip check;
-   * it must NOT default to getOwnNodeId() because TC may concentrate all
-   * virtual-table fragments on a single DBSPJ node — using the local node
-   * would read the wrong CTE partition for every fragment. */
-  Uint32 targetNodeId = 0;
 
   /* Find CTE index by cteId */
   Uint32 cteIdx = RNIL;
@@ -9493,6 +10214,19 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
   }
   ndbrequire(cteIdx != RNIL);
   ndbrequire(requestPtr.p->m_cteAggStateKeys != nullptr);
+
+  /* RONDB-1124: the filter reads the result of a scalar CTE, which is
+   * complete now: the main query starts when every CTE is, and a CTE
+   * body when the CTEs of its dependency mask are. */
+  if (data.m_linkedCteId != RNIL && !data.m_linkedCteAppended) {
+    jam();
+    const Uint32 err = cte_scan_appendLinkedCte(requestPtr, treeNodePtr);
+    if (unlikely(err != 0)) {
+      jam();
+      abort(signal, requestPtr, err);
+      return;
+    }
+  }
 
   /* Reset scan state */
   data.m_outstanding = 0;
@@ -9522,44 +10256,57 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
    * reply and its rows arrive. The API then paces the next batch
    * through SCAN_NEXTREQ. */
 
-  /* Treat data nodes as fragments for scanCte: with N data nodes,
-   * only rootFragId 0..N-1 are "valid" and actually scan their local
-   * CTE partition.  rootFragId >= N means TC dispatched a virtual-table
-   * fragment that doesn't correspond to any node's CTE state — mark
-   * the tree node complete immediately without sending CTE_SCAN_REQ to
-   * DBLQH.  checkBatchComplete (called by the caller right after this
-   * function returns) then sends SCAN_FRAGCONF(completedOps=0) for the
-   * skipped fragment.
+  /**
+   * A finished CTE is held as one part on each of its owner nodes, part K
+   * on the K-th owner, or as one part for a CTE with a constant owner.
+   * The owner list is DBTC's SETUP target set in ascending node order
+   * (aggKeys section); DBLQH builds the same list from
+   * JoinAggSetupReq::setupNodes, so part K is on the same node for every
+   * request. The groups are in hash tables kept per data node (shared by
+   * the LDM threads through DblqhProxy), so a part is read through one
+   * DBLQH instance of its node. The scan of a table is different: each
+   * LDM instance scans its own fragments.
    *
-   * Applies to BOTH the main query root scanCte AND scanCte nodes
-   * inside CTE subtrees (CTE-reads-CTE).  CTE hash tables are
-   * per-data-node (shared across LDM threads via DblqhProxy), so
-   * only one LDM instance per node should read from them.  Real
-   * table scans (scanFrag_start) are different: each LDM instance
-   * scans its own local fragment partition. */
-  /* The CTE's owner list is DBTC's SETUP target set in ascending node
-   * order (aggKeys section); DBLQH builds the same list from
-   * JoinAggSetupReq::setupNodes, so virtual fragment K is the K-th
-   * owner on every node. */
+   * Over all the requests of the query each part must be read exactly
+   * once: part K belongs to the request that holds fragment (K % R) of
+   * the query's routing table (cteScanHoldsPart). A request holds no
+   * part, one, or several: several with requests of more than one root
+   * fragment (FRAGS_PER_WORKER, PARALLEL_SCANS below the fragments) and
+   * with a routing table of fewer fragments than the CTE has parts.
+   *
+   * Applies to the scanCte of the main query and to one that is the root
+   * of a CTE subtree (CTE reads CTE). The part's node may be another one
+   * than this: it must not default to getOwnNodeId().
+   */
   const Uint32 numOwners = cteOwnerCount(requestPtr.p, cteIdx);
   ndbrequire(numOwners > 0);
-  /* This virtual-fragment -> data-node mapping keys on the request's
-   * single m_rootFragId and assumes exactly one root fragment per
-   * request: a fragsPerWorker > 1 bundle would make the set of
-   * m_rootFragId values (first fragId of each chunk) fail to cover
-   * 0..numDataNodes-1, silently skipping CTE partitions.  The API
-   * therefore pins fragsPerWorker = 1 for any query containing a
-   * CTE_SCAN (scanCte) operation — only CTE_LOOKUP-probed CTEs may
-   * bundle.  Tripwire: */
-  ndbassert(requestPtr.p->m_rootFragCnt <= 1);
-  if (requestPtr.p->m_rootFragId >= numOwners) {
+  for (Uint32 part = 0; part < numOwners; part++) {
+    if (!cteScanHoldsPart(requestPtr.p, part)) {
+      continue;
+    }
     jam();
-    DEB_CTE(("(%u) cte_scan_start: skip non-node fragment rootFragId=%u "
+    const Uint32 partNodeId = cteOwnerNode(requestPtr.p, cteIdx, part);
+    CteScanData::NodeSlot *slot =
+        cte_scan_findOrAddNodeSlot(data, partNodeId);
+    ndbrequire(slot != nullptr);
+    slot->m_ownerInstance =
+        requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + partNodeId];
+  }
+
+  if (data.m_numNodeSlots == 0) {
+    jam();
+    /**
+     * No part for this request: the scan completes without a
+     * CTE_SCAN_REQ. checkBatchComplete (called by the caller right after
+     * this function returns) then sends SCAN_FRAGCONF(completedOps=0) for
+     * a main-query scanCte.
+     */
+    DEB_CTE(("(%u) cte_scan_start: no part for rootFragId=%u "
              "numOwners=%u node=%u",
              instance(), requestPtr.p->m_rootFragId, numOwners,
              treeNodePtr.p->m_node_no));
-    /* Force completion without sending any REQ.  No per-REQ bump was
-     * made, so nothing to decrement from requestPtr.m_outstanding. */
+    /* No per-REQ bump was made, so nothing to decrement from
+     * requestPtr.m_outstanding. */
     data.m_endOfData = true;
     treeNodePtr.p->m_state = TreeNode::TN_INACTIVE;
     ndbrequire(requestPtr.p->m_cnt_active > 0);
@@ -9573,87 +10320,195 @@ void Dbspj::cte_scan_start(Signal *signal, Ptr<Request> requestPtr,
     return;
   }
 
-  /* rootFragId < numOwners: the fragment maps to the data node whose
-   * local CTE partition we must scan, the rootFragId-th owner. */
-  targetNodeId = cteOwnerNode(requestPtr.p, cteIdx, requestPtr.p->m_rootFragId);
+  /**
+   * RNIL when the groups go to the API or to DBSPJ as rows. When the
+   * scanCte is an aggregate leaf they feed an aggregation in DBLQH on
+   * the node of each part, whose key cte_scan_joinAggStateKey gives for
+   * every request sent; here it only tells the two cases apart.
+   */
+  data.m_joinAggStateKey = cte_scan_joinAggStateKey(
+      requestPtr.p, treeNodePtr.p, data.m_nodeSlots[0].m_sourceNodeId);
 
-  /* Determine joinAggStateKey: when scanCte is an aggregate leaf,
-   * the scanned groups feed into a JoinAggInterpreter (typically the
-   * enclosing CTE's aggregator for CTE-2-reads-CTE-1) instead of
-   * going to API/DBSPJ. Cached on data so continuation REQs reuse it. */
-  Uint32 joinAggStateKey = RNIL;
-  if (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) {
-    jam();
-    Uint32 baseKey;
-    if (treeNodePtr.p->m_cteId != RNIL) {
-      jam();
-      // Inside a CTE subtree: feed into enclosing CTE's local aggregation.
-      Uint32 encCteIdx = RNIL;
-      for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
-        if (requestPtr.p->m_cteContexts[i].m_cteId ==
-            treeNodePtr.p->m_cteId) {
-          encCteIdx = i;
-          break;
-        }
+  cte_scan_sendBatch(signal, requestPtr, treeNodePtr, cteIdx);
+}
+
+/**
+ * Whether this request reads part 'part' of a CTE: the request that holds
+ * fragment (part % R) of the query's routing table, R being the routing
+ * table's fragment count. It is the rule of the first scan of a CTE body
+ * (cteRootShareHolds), from the fragments cteRootShareInit kept when the
+ * scanCte, or a CTE body scan before it, was built. DBTC gives every
+ * fragment of the routing table to exactly one request, so every part is
+ * read by exactly one.
+ *
+ * Without those fragments (a scanCte built after the start signal was
+ * consumed, in a query without a CTE body scan) the request is taken to
+ * have its one root fragment, as it did before requests could hold
+ * several: part K is read by the request of fragment K.
+ */
+bool Dbspj::cteScanHoldsPart(const Request *requestP, Uint32 part) const {
+  if (unlikely(requestP->m_cteRootPartitionCount == 0)) {
+    return part == requestP->m_rootFragId;
+  }
+  return cteRootShareHolds(requestP, part);
+}
+
+/**
+ * The aggregation that the groups of a scanCte feed on the node of the
+ * part read, when the scanCte is an aggregate leaf: the enclosing CTE's
+ * for a scanCte in a CTE subtree (CTE-2 reads CTE-1), else the main
+ * query's. The groups go into its JoinAggInterpreter in DBLQH on that
+ * node, not to the API or to DBSPJ. RNIL for a scanCte that is no
+ * aggregate leaf.
+ */
+Uint32 Dbspj::cte_scan_joinAggStateKey(const Request *requestP,
+                                       const TreeNode *treeNodeP,
+                                       Uint32 nodeId) const {
+  if ((treeNodeP->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0) {
+    return RNIL;
+  }
+  Uint32 baseKey;
+  if (treeNodeP->m_cteId != RNIL) {
+    // Inside a CTE subtree: feed into enclosing CTE's local aggregation.
+    Uint32 encCteIdx = RNIL;
+    for (Uint32 i = 0; i < requestP->m_numCtes; i++) {
+      if (requestP->m_cteContexts[i].m_cteId == treeNodeP->m_cteId) {
+        encCteIdx = i;
+        break;
       }
-      ndbrequire(encCteIdx != RNIL);
-      baseKey = requestPtr.p->m_cteAggStateKeys[
-          encCteIdx * MAX_NDB_NODES + targetNodeId];
-    } else {
-      jam();
-      // Main query aggregate leaf: feed into main aggregation.
-      baseKey = requestPtr.p->m_aggStateKeys[targetNodeId];
     }
-    /* P2c: post-READY path — see the cte_lookup_send twin. */
-    ndbrequire(baseKey != RNIL);
-    Uint32 leafIdx = treeNodePtr.p->m_agg_leaf_index;
-    joinAggStateKey =
-        JoinAggregationState::encodeAggStateKey(baseKey, leafIdx);
-  }
-  data.m_joinAggStateKey = joinAggStateKey;
-
-  if (!requestPtr.p->m_cteScanAllNodes) {
-    jam();
-    /* Common case: per-fragment scan (instances >= nodes).
-     * Send one CTE_SCAN_REQ to the DBLQH owning rootFragId's partition
-     * (targetNodeId = the rootFragId-th owner); may be remote. */
-    data.m_aggStateKey =
-        requestPtr.p->m_cteAggStateKeys[cteIdx * max_nodes + targetNodeId];
-    const Uint32 ownerInstance =
-        requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + targetNodeId];
-
-    CteScanData::NodeSlot *slot =
-        cte_scan_findOrAddNodeSlot(data, targetNodeId);
-    ndbrequire(slot != nullptr);
-    slot->m_ownerInstance = ownerInstance;
-
-    cte_scan_sendReq(signal, requestPtr, treeNodePtr, targetNodeId,
-                     data.m_aggStateKey, ownerInstance, joinAggStateKey,
-                     /*scanIterI=*/ RNIL);
+    ndbrequire(encCteIdx != RNIL);
+    baseKey =
+        requestP->m_cteAggStateKeys[encCteIdx * MAX_NDB_NODES + nodeId];
   } else {
-    jam();
-    /* Uncommon case: instances < nodes.  Send CTE_SCAN_REQ to ALL
-     * nodes that have CTE state.  The m_cteScan_active guard in DBLQH
-     * ensures each node's partition is scanned at most once. */
-    for (Uint32 k = 0; k < numOwners; k++) {
-      const Uint32 nodeId = cteOwnerNode(requestPtr.p, cteIdx, k);
-      const Uint32 aggKey =
-          requestPtr.p->m_cteAggStateKeys[cteIdx * max_nodes + nodeId];
-      const Uint32 ownerInstance =
-          requestPtr.p->m_cteAggOwnerInstances[cteIdx * max_nodes + nodeId];
-      ndbrequire(ownerInstance > 0);
+    // Main query aggregate leaf: feed into main aggregation.
+    baseKey = requestP->m_aggStateKeys[nodeId];
+  }
+  /* P2c: post-READY path — see the cte_lookup_send twin. */
+  ndbrequire(baseKey != RNIL);
+  return JoinAggregationState::encodeAggStateKey(
+      baseKey, treeNodeP->m_agg_leaf_index);
+}
 
-      CteScanData::NodeSlot *slot =
-          cte_scan_findOrAddNodeSlot(data, nodeId);
-      ndbrequire(slot != nullptr);
-      slot->m_ownerInstance = ownerInstance;
+/**
+ * The parts of a CTE that a request reads at once.
+ *
+ * Groups that feed an aggregation in DBLQH: the request's share of the
+ * fragment scans the query may run at once (PARALLEL_SCANS,
+ * Request::m_parallelScansShare), a part counting as a fragment; all of
+ * them when the query did not ask.
+ *
+ * Groups that go to the API or to DBSPJ as rows: one. DBLQH numbers the
+ * rows of each CTE_SCAN_REQ from 0, and that number is the row's
+ * correlation id in the batch, so two parts in one batch would give two
+ * rows the same id. One part a batch also keeps the batch within the
+ * rows the API's buffer was sized for.
+ */
+Uint32 Dbspj::cte_scan_partsAtOnce(const Request *requestP,
+                                   const TreeNode *treeNodeP) const {
+  const CteScanData &data = treeNodeP->m_cteScan_data;
+  if (data.m_joinAggStateKey == RNIL) {
+    return 1;
+  }
+  if (requestP->m_parallelScansShare != 0) {
+    if (treeNodeP->m_cteId != RNIL) {
+      /* A scanCte in a CTE body (CTE reads CTE): the bodies the request
+       * runs now divide the share. */
+      return cteBodyParallelScansShare(requestP,
+                                       requestP->m_parallelScansShare);
+    }
+    return requestP->m_parallelScansShare;
+  }
+  return data.m_numNodeSlots;
+}
 
-      cte_scan_sendReq(signal, requestPtr, treeNodePtr, nodeId,
-                       aggKey, ownerInstance, joinAggStateKey,
-                       /*scanIterI=*/ RNIL);
-      if (requestPtr.p->m_state & Request::RS_ABORTING) return;
+/**
+ * RONDB-1124: the part of this request's share of the parallel scans
+ * that a scan of one CTE body takes.
+ *
+ * DBTC starts every CTE that depends on no other at once, and each
+ * dependent CTE when those it reads are ready, so a request can run the
+ * bodies of several CTEs at the same time. Each body scans one table at
+ * a time, as the main query does. With the whole share for each of
+ * them, the request would run the share times the bodies.
+ *
+ * The share is divided by the bodies the request runs now, those it has
+ * started and not yet finished locally (CTE_MATERIALIZING), at least
+ * one scan for each. It is taken each time a scan starts a round of
+ * fragments (scanFrag_parallelism), so a body gets more when another has
+ * finished, and less from its next round on when another has started;
+ * the rounds already running are not changed. With more bodies than the
+ * share each still runs one scan at a time: the CTEs are not run one
+ * after the other.
+ */
+Uint32 Dbspj::cteBodyParallelScansShare(const Request *requestP,
+                                        Uint32 share) const {
+  Uint32 running = 0;
+  for (Uint32 i = 0; i < requestP->m_numCtes; i++) {
+    if (requestP->m_cteContexts[i].m_state == CteContext::CTE_MATERIALIZING) {
+      running++;
     }
   }
+  if (running > 1) {
+    share /= running;
+    if (share == 0) {
+      share = 1;
+    }
+  }
+  return share;
+}
+
+/**
+ * Send the CTE_SCAN_REQs of a batch of a scanCte: go on with the parts
+ * that are open, then open parts not yet started while fewer than
+ * cte_scan_partsAtOnce are read. Called when no request of the scan is
+ * outstanding: from cte_scan_start, and for each later batch from
+ * cte_scan_execSCAN_NEXTREQ. Returns the number sent.
+ *
+ * A part is open when DBLQH gave a position to go on from (m_scanIterI),
+ * and not started when it has none and is not at its end: a reply without
+ * EndOfData always has the position (execCTE_SCAN_CONF checks).
+ */
+Uint32 Dbspj::cte_scan_sendBatch(Signal *signal, Ptr<Request> requestPtr,
+                                 Ptr<TreeNode> treeNodePtr, Uint32 cteIdx) {
+  CteScanData &data = treeNodePtr.p->m_cteScan_data;
+  ndbassert(data.m_outstanding == 0);
+  const Uint32 limit =
+      cte_scan_partsAtOnce(requestPtr.p, treeNodePtr.p);
+  const Uint32 numSlots = data.m_numNodeSlots;
+  Uint32 sent = 0;
+  /* Pass 0: the open parts. Pass 1: parts not yet started. */
+  for (Uint32 pass = 0; pass < 2; pass++) {
+    for (Uint32 i = 0; i < numSlots; i++) {
+      CteScanData::NodeSlot &slot = data.m_nodeSlots[i];
+      if (slot.m_endOfData) {
+        continue;
+      }
+      const bool open = (slot.m_scanIterI != RNIL);
+      if (pass == 0) {
+        if (!open) {
+          continue;
+        }
+      } else if (open || sent >= limit) {
+        continue;
+      }
+      jam();
+      const Uint32 srcNode = slot.m_sourceNodeId;
+      const Uint32 aggKey =
+          requestPtr.p
+              ->m_cteAggStateKeys[cteIdx * (Uint32)MAX_NDB_NODES + srcNode];
+      cte_scan_sendReq(signal, requestPtr, treeNodePtr, srcNode, aggKey,
+                       slot.m_ownerInstance,
+                       cte_scan_joinAggStateKey(requestPtr.p, treeNodePtr.p,
+                                                srcNode),
+                       slot.m_scanIterI);
+      if (requestPtr.p->m_state & Request::RS_ABORTING) {
+        return sent;
+      }
+      sent++;
+    }
+  }
+  return sent;
 }
 
 /**
@@ -9732,6 +10587,13 @@ void Dbspj::cte_scan_countSignal(Signal *signal, Ptr<Request> requestPtr,
  * still has rows to deliver (scanIterI != RNIL, !m_endOfData), send a
  * continuation CTE_SCAN_REQ with SignalLengthContinue echoing the
  * stashed scanIterI so DBLQH resumes from the saved CteScanIterState.
+ * Then open parts of this request that are not yet started, up to the
+ * parts it reads at once (cte_scan_sendBatch).
+ *
+ * Also called without the API: for a scanCte in a CTE subtree
+ * (handleCtePhaseNextBatch) and for a main-query scanCte that feeds an
+ * aggregation (handleJoinAggNextBatch), where a batch boundary comes
+ * when the open parts are at their end and others are not yet started.
  */
 void Dbspj::cte_scan_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
                                        Ptr<TreeNode> treeNodePtr) {
@@ -9749,24 +10611,12 @@ void Dbspj::cte_scan_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
     return Uint32{0};
   }();
 
-  const Uint32 numSlots = data.m_numNodeSlots;
-  Uint32 sent = 0;
-  for (Uint32 i = 0; i < numSlots; i++) {
-    CteScanData::NodeSlot &slot = data.m_nodeSlots[i];
-    if (slot.m_endOfData) continue;
-    ndbrequire(slot.m_scanIterI != RNIL);
-    const Uint32 srcNode = slot.m_sourceNodeId;
-    const Uint32 aggKey =
-        requestPtr.p->m_cteAggStateKeys[cteIdx * (Uint32)MAX_NDB_NODES + srcNode];
-    cte_scan_sendReq(signal, requestPtr, treeNodePtr, srcNode,
-                     aggKey, slot.m_ownerInstance, data.m_joinAggStateKey,
-                     slot.m_scanIterI);
-    if (requestPtr.p->m_state & Request::RS_ABORTING) return;
-    sent++;
-  }
-  /* At least one slot must have been open; otherwise we wouldn't be
-   * here (the tree would have transitioned to TN_INACTIVE at the
-   * previous CONF and checkBatchComplete would have sent
+  const Uint32 sent = cte_scan_sendBatch(signal, requestPtr, treeNodePtr,
+                                         cteIdx);
+  if (requestPtr.p->m_state & Request::RS_ABORTING) return;
+  /* At least one part must be open or not yet started; otherwise we
+   * wouldn't be here (the tree would have transitioned to TN_INACTIVE at
+   * the previous CONF and checkBatchComplete would have sent
    * fragmentCompleted=1). */
   ndbrequire(sent > 0);
   requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -9805,6 +10655,19 @@ void Dbspj::execCTE_SCAN_CONF(Signal *signal) {
   slot->m_scanIterI = conf->scanIterI;
   slot->m_endOfData = (conf->flags & CteScanConf::EndOfData) != 0;
   if (slot->m_endOfData) slot->m_close_pending = false;
+  bool badReply = false;
+  if (unlikely(!slot->m_endOfData && slot->m_scanIterI == RNIL)) {
+    /**
+     * More groups to come, but no position to go on from. The part would
+     * be taken as not yet started and read again from its first group
+     * (cte_scan_sendBatch). Fail the request instead.
+     */
+    jam();
+    ndbassert(false);
+    slot->m_endOfData = true;
+    slot->m_close_pending = false;
+    badReply = true;
+  }
 
   // Preserve API row accounting; numRowsToSpj independently counts
   // the residual rows that must arrive here, including during abort.
@@ -9816,6 +10679,11 @@ void Dbspj::execCTE_SCAN_CONF(Signal *signal) {
 
   // This may send a close and overwrite the incoming signal.
   cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
+  if (unlikely(badReply)) {
+    jam();
+    // abort() is a no-op if an earlier failure already started cleanup.
+    abort(signal, requestPtr, DbspjErr::InternalError);
+  }
   if (cte_scan_checkComplete(requestPtr, treeNodePtr)) {
     handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
   }
@@ -10101,6 +10969,110 @@ void Dbspj::parseJoinAggKeySection(SectionHandle &handle,
   releaseSections(handle);
 }
 
+/**
+ * RONDB-1124: section 1 of a READY signal, the results of the scalar CTEs
+ * that the filter of a CTE scan reads as linked columns
+ * (CteStartMainReq::ScalarValuesSectionNum): blocks of
+ * [cteId, words, the linked entries].  The entries of each CTE are kept
+ * in a section of its CteContext, for cte_scan_appendLinkedCte; a CTE
+ * that has its entries keeps them (every READY signal repeats the blocks
+ * of the CTEs that are complete).  Does not release the handle: the
+ * caller goes on to section 0.
+ *
+ * Returns false for a section that is not in this format.  The request
+ * is then as before the signal.  Running out of section memory is not an
+ * error here: the CTE stays without entries, and a scan that needs them
+ * fails the request (DbspjErr::CteScalarResultMissing).
+ */
+bool Dbspj::parseCteScalarValuesSection(SectionHandle &handle,
+                                        Ptr<Request> requestPtr) {
+  if (handle.m_cnt <= CteStartMainReq::ScalarValuesSectionNum) {
+    return true;
+  }
+  jam();
+  SegmentedSectionPtr secPtr;
+  ndbrequire(
+      handle.getSection(secPtr, CteStartMainReq::ScalarValuesSectionNum));
+
+  /* First the format, so that a wrong section changes nothing. */
+  {
+    SectionReader reader(secPtr, getSectionSegmentPool());
+    Uint32 remaining = reader.getSize();
+    while (remaining > 0) {
+      Uint32 hdr[2];
+      if (unlikely(remaining < 2 || !reader.getWords(hdr, 2))) {
+        jam();
+        return false;
+      }
+      remaining -= 2;
+      const Uint32 words = hdr[1];
+      if (unlikely(words == 0 || words > remaining)) {
+        jam();
+        return false;
+      }
+      bool known = false;
+      for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+        if (requestPtr.p->m_cteContexts[i].m_cteId == hdr[0]) {
+          known = true;
+          break;
+        }
+      }
+      if (unlikely(!known)) {
+        jam();
+        return false;
+      }
+      /* SectionReader::step returns false for a step that ends at the end
+       * of the section, so the entries of the last block are not stepped
+       * over: words <= remaining is checked above. */
+      if (words < remaining && unlikely(!reader.step(words))) {
+        jam();
+        return false;
+      }
+      remaining -= words;
+    }
+  }
+
+  SectionReader reader(secPtr, getSectionSegmentPool());
+  Uint32 remaining = reader.getSize();
+  while (remaining > 0) {
+    Uint32 hdr[2];
+    ndbrequire(reader.getWords(hdr, 2));
+    remaining -= 2;
+    const Uint32 words = hdr[1];
+    CteContext *cteCtx = nullptr;
+    for (Uint32 i = 0; i < requestPtr.p->m_numCtes; i++) {
+      if (requestPtr.p->m_cteContexts[i].m_cteId == hdr[0]) {
+        cteCtx = &requestPtr.p->m_cteContexts[i];
+        break;
+      }
+    }
+    ndbrequire(cteCtx != nullptr);
+    bool keep = (cteCtx->m_scalarValuesPtrI == RNIL);
+    Uint32 valuesPtrI = RNIL;
+    Uint32 left = words;
+    while (left > 0) {
+      Uint32 buf[32];
+      const Uint32 n = (left < 32) ? left : 32;
+      ndbrequire(reader.getWords(buf, n));
+      if (keep && unlikely(!appendToSection(valuesPtrI, buf, n))) {
+        jam();
+        if (valuesPtrI != RNIL) {
+          releaseSection(valuesPtrI);
+          valuesPtrI = RNIL;
+        }
+        keep = false;
+      }
+      left -= n;
+    }
+    if (keep) {
+      jam();
+      cteCtx->m_scalarValuesPtrI = valuesPtrI;
+    }
+    remaining -= words;
+  }
+  return true;
+}
+
 void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
   jamEntry();
   const CtePhaseStartReq *req =
@@ -10123,6 +11095,20 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
     jam();
     releaseSections(handle);
     return;  // Late READY must not restart an aborting worker.
+  }
+
+  /* RONDB-1124: the results of scalar CTEs for the filter of a CTE scan
+   * (section 1), before parseJoinAggKeySection releases the sections.
+   * A section in another format is wrong input from the DBTC node: the
+   * signal is ignored and the sender reported, which disconnects it; its
+   * failure then ends this request. */
+  if (unlikely(!parseCteScalarValuesSection(handle, requestPtr))) {
+    jam();
+    const NodeId senderNodeId = refToNode(req->senderRef);
+    releaseSections(handle);
+    ndbassert(false);
+    reportMaliciousSignal(signal, senderNodeId, VT_SPJ_MALFORMED_REQUEST);
+    return;
   }
 
   /* RONDB-1120 P2b: install this CTE's key/owner block before the
@@ -10157,9 +11143,13 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
     }
   }
 
-  /* Start every not-yet-started CTE whose dependencies are all READY. */
+  /* Start every not-yet-started CTE whose dependencies are all READY.
+   * They are all marked before the first of them starts, so that its
+   * scans count the others when they take their part of the request's
+   * parallel scans (RONDB-1124, cteBodyParallelScansShare). */
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
   Ptr<TreeNode> treeNodePtr;
+  Uint64 startMask = 0;
   for (list.first(treeNodePtr); !treeNodePtr.isNull();
        list.next(treeNodePtr)) {
     if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
@@ -10171,19 +11161,32 @@ void Dbspj::execCTE_PHASE_START_REQ(Signal *signal) {
           ctx.m_state == CteContext::CTE_NOT_STARTED &&
           (ctx.m_depMask & ~readyMask) == 0) {
         jam();
-        DEB_CTE(("(%u) execCTE_PHASE_START_REQ: START CTE root "
-                 "node %u (cteId=%u, depMask=0x%llx satisfied)",
-                 instance(), treeNodePtr.p->m_node_no,
-                 treeNodePtr.p->m_cteId,
-                 (unsigned long long)ctx.m_depMask));
+        ndbrequire(ctx.m_cteId < 64);
         ctx.m_state = CteContext::CTE_MATERIALIZING;
-        ndbrequire(treeNodePtr.p->m_info != 0 &&
-                   treeNodePtr.p->m_info->m_start != 0);
-        (this->*(treeNodePtr.p->m_info->m_start))(
-            signal, requestPtr, treeNodePtr);
+        startMask |= (Uint64(1) << ctx.m_cteId);
         break;
       }
     }
+  }
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (!(treeNodePtr.p->m_bits & TreeNode::T_CTE_SCAN)) continue;
+    if (treeNodePtr.p->m_parentPtrI != RNIL) continue;
+    const Uint32 startCteId = treeNodePtr.p->m_cteId;
+    if (startCteId >= 64 || (startMask & (Uint64(1) << startCteId)) == 0) {
+      continue;
+    }
+    jam();
+    /* One root for each CTE, as the search above found it */
+    startMask &= ~(Uint64(1) << startCteId);
+    DEB_CTE(("(%u) execCTE_PHASE_START_REQ: START CTE root "
+             "node %u (cteId=%u, dependencies satisfied)",
+             instance(), treeNodePtr.p->m_node_no,
+             treeNodePtr.p->m_cteId));
+    ndbrequire(treeNodePtr.p->m_info != 0 &&
+               treeNodePtr.p->m_info->m_start != 0);
+    (this->*(treeNodePtr.p->m_info->m_start))(
+        signal, requestPtr, treeNodePtr);
   }
 
   checkBatchComplete(signal, requestPtr);
@@ -10211,6 +11214,16 @@ void Dbspj::execCTE_START_MAIN_REQ(Signal *signal) {
     jam();
     releaseSections(handle);
     return;  // Late READY must not restart an aborting worker.
+  }
+
+  /* RONDB-1124: as in execCTE_PHASE_START_REQ. */
+  if (unlikely(!parseCteScalarValuesSection(handle, requestPtr))) {
+    jam();
+    const NodeId senderNodeId = refToNode(req->senderRef);
+    releaseSections(handle);
+    ndbassert(false);
+    reportMaliciousSignal(signal, senderNodeId, VT_SPJ_MALFORMED_REQUEST);
+    return;
   }
 
   /* RONDB-1120 P2b: install the main + all-CTE key/owner blocks
@@ -11832,6 +12845,12 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
 
   // Fast path: if all ranges matched, no NULL injection needed.
   Uint32 null_rows_sent = 0;
+  /**
+   * The unmatched rows go to DBLQH in batches, up to
+   * JoinAggNullRowReq::MaxBatchRows per JOIN_AGG_NULL_ROW_REQ
+   * (null_row_batch_plan.md). The last batch is sent after the walk.
+   */
+  NullRowBatch batch;
   if (treeNodePtr.p->m_agg_match_bitmask != nullptr && num_ranges > 0) {
     bool all_matched = true;
     Uint32 full_words = num_ranges / 32;
@@ -11907,9 +12926,12 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
                           corr_rows[ci].row_ptr);
               parentRow.m_src_correlation = target_corr;
               null_rows_sent++;
-              Uint32 err = sendJoinAggNullRow(signal, requestPtr,
-                                              treeNodePtr, parentRow);
+              Uint32 err = appendJoinAggNullRow(signal, requestPtr,
+                                                treeNodePtr, parentRow,
+                                                batch);
               if (unlikely(err != 0)) {
+                jam();
+                releaseJoinAggNullRows(batch);
                 return err;
               }
               break;
@@ -11945,17 +12967,27 @@ Uint32 Dbspj::handleAggLeafScanComplete(Signal *signal,
       if (!matched) {
         jam();
         null_rows_sent++;
-        Uint32 err = sendJoinAggNullRow(signal, requestPtr,
-                                        treeNodePtr, parentRow);
+        Uint32 err = appendJoinAggNullRow(signal, requestPtr,
+                                          treeNodePtr, parentRow, batch);
         if (unlikely(err != 0)) {
+          jam();
+          releaseJoinAggNullRows(batch);
           return err;
         }
       }
       range_no++;
     }
   }
-  DEB_MATCH(("(%u)DBSPJ: total ranges=%u null_rows_sent=%u",
-             instance(), num_ranges, null_rows_sent));
+  {
+    const Uint32 err =
+        flushJoinAggNullRows(signal, requestPtr, treeNodePtr, batch);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+  DEB_MATCH(("(%u)DBSPJ: total ranges=%u null_rows_sent=%u signals=%u",
+             instance(), num_ranges, null_rows_sent, batch.m_signals));
 
 skip_null_row_injection:
   // Reset for next batch. Both bitmask and range_corrs are kept allocated
@@ -12189,6 +13221,14 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
    * us and the scan ancestor.
    */
   Uint32 parentNodeNo = RNIL;
+  /**
+   * The INNER lookups between this node and that parent (or the scan
+   * ancestor).  When one of them found no row for a parent row, the row
+   * is not in the join: this node never ran for it, so it has no match
+   * bit, but it must get no NULL row either.  CTE lookups are left out:
+   * a batched one sends its rows in a CONF.
+   */
+  TreeNodeBitMask innerLookups;
   {
     Ptr<TreeNode> walkPtr;
     Uint32 parentPtrI = treeNodePtr.p->m_parentPtrI;
@@ -12200,6 +13240,11 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
         jam();
         parentNodeNo = walkPtr.p->m_node_no;
         break;
+      }
+      if ((walkPtr.p->m_bits & TreeNode::T_INNER_JOIN) &&
+          walkPtr.p->m_info == &g_LookupOpInfo) {
+        jam();
+        innerLookups.set(walkPtr.p->m_node_no);
       }
       parentPtrI = walkPtr.p->m_parentPtrI;
     }
@@ -12246,6 +13291,17 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
         continue;  // Parent didn't match - skip, parent handles it
       }
 
+      if (!innerLookups.isclear() &&
+          (parentRow.m_matched == nullptr ||
+           !parentRow.m_matched->contains(innerLookups))) {
+        jam();
+        DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: "
+                   "skip corr=0x%x, an INNER lookup above found no row",
+                   instance(),
+                   parentRow.m_src_correlation));
+        continue;  // The row is not in the join
+      }
+
       null_rows_sent++;
       DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: "
                  "unmatched parent corr=0x%x -> propagate null",
@@ -12284,6 +13340,104 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
                                  Uint32 parentLevelAdjust,
                                  Uint64 nullNodes) {
   jam();
+  Uint32 linkedPtrI = RNIL;
+  const Uint32 err = buildJoinAggNullRow(requestPtr, treeNodePtr, rowRef,
+                                         linkedPtrI, parentLevelAdjust,
+                                         nullNodes);
+  if (unlikely(err != 0)) {
+    jam();
+    releaseSection(linkedPtrI);
+    return err;
+  }
+  return sendJoinAggNullRowReq(signal, requestPtr, treeNodePtr, linkedPtrI,
+                               0);
+}
+
+/**
+ * buildJoinAggNullRow
+ *
+ * Append the NULL-extended row of 'rowRef' for the aggregate leaf
+ * 'treeNodePtr' to the section 'sectionI' (RNIL starts a new one): the
+ * leaf's attrParamPattern expanded from the parent row with table
+ * metadata, and for a CTE lookup a NULL entry for each of its result
+ * columns. On an error the section may hold part of the row; the caller
+ * releases it.
+ */
+Uint32 Dbspj::buildJoinAggNullRow(Ptr<Request> requestPtr,
+                                  Ptr<TreeNode> treeNodePtr,
+                                  const RowPtr &rowRef,
+                                  Uint32 &sectionI,
+                                  Uint32 parentLevelAdjust,
+                                  Uint64 nullNodes) {
+  DEB_MATCH(("(%u)DBSPJ buildJoinAggNullRow: treeNode=%u corr=0x%x",
+             instance(),
+             treeNodePtr.p->m_node_no,
+             rowRef.m_src_correlation));
+
+  if (ERROR_INSERTED(17537)) {  // See ERROR_codes.txt
+    jam();
+    errorInsertFired(treeNodePtr, "OutOfSectionMemory before the NULL row");
+    return DbspjErr::OutOfSectionMemory;
+  }
+
+  /* Expand attrParamPattern to get linked attribute data */
+  {
+    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
+                                               m_dependency_map_pool);
+    Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
+    bool hasNull;
+    const Uint32 err = expand(sectionI, pattern, rowRef, hasNull,
+                              true /* addTableMeta */, parentLevelAdjust,
+                              nullNodes, treeNodePtr.p->m_parentPtrI);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
+    }
+  }
+
+  /* CTE_LOOKUP agg-feed null path: the success path's cteLookupAggFeed
+   * appends the source CTE's GB-key and aggregate-result columns to the
+   * linked buffer after the parent-expanded pattern.  On GROUP_NOT_FOUND
+   * there is no source row, so synthesize m_numResultCols NULL
+   * AttributeHeader entries here so that the downstream mainAgg's
+   * LoadLinkedColumn instructions find their positions. */
+  if (treeNodePtr.p->m_info == &g_CteLookupOpInfo) {
+    jam();
+    const Uint32 nCols = treeNodePtr.p->m_cteLookup_data.m_numResultCols;
+    const Uint32 *virtTypeInfo =
+        treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo;
+    if (unlikely(nCols > 0 && virtTypeInfo == nullptr)) {
+      jam();
+      return DbspjErr::InvalidTreeNodeSpecification;
+    }
+    for (Uint32 i = 0; i < nCols; i++) {
+      Uint32 entry[3];
+      entry[0] = virtTypeInfo[i * 2];
+      entry[1] = virtTypeInfo[i * 2 + 1];
+      AttributeHeader::init(&entry[2], i, 0);  // byteSize=0 → NULL
+      if (unlikely(!appendToSection(sectionI, entry, 3))) {
+        jam();
+        return DbspjErr::OutOfSectionMemory;
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * sendJoinAggNullRowReq
+ *
+ * Send the NULL-extended rows in 'sectionI' (RNIL: an empty row) to one
+ * of the DBLQH/DBQLQH instances of this node, in turn, and count the
+ * reply that the request now waits for. rowCount 0 sends the one-row form
+ * of JOIN_AGG_NULL_ROW_REQ, rowCount > 0 the batch form, whose section
+ * holds that many [length][row] entries. The section is the signal's, or
+ * released, also on an error.
+ */
+Uint32 Dbspj::sendJoinAggNullRowReq(Signal *signal, Ptr<Request> requestPtr,
+                                    Ptr<TreeNode> treeNodePtr,
+                                    Uint32 sectionI, Uint32 rowCount) {
+  jam();
   Uint32 nodeId = getOwnNodeId();
   /**
    * A TreeNode inside a CTE body feeds that CTE's aggregation, as its
@@ -12306,6 +13460,7 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     if (unlikely(cteIdx == RNIL ||
                  requestPtr.p->m_cteAggStateKeys == nullptr)) {
       jam();
+      releaseSection(sectionI);
       return DbspjErr::InternalError;
     }
     // Legacy keyed form; DBLQH resolves an RNIL key by the identity word
@@ -12316,64 +13471,12 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     ndbrequire(requestPtr.p->m_aggNodes.get(nodeId));
     aggStateKey = requestPtr.p->m_aggStateKeys[nodeId];
   }
-  DEB_MATCH(("(%u)DBSPJ sendJoinAggNullRow: treeNode=%u nodeId=%u "
-             "corr=0x%x",
+  DEB_MATCH(("(%u)DBSPJ sendJoinAggNullRowReq: treeNode=%u nodeId=%u "
+             "rows=%u",
              instance(),
              treeNodePtr.p->m_node_no,
              nodeId,
-             rowRef.m_src_correlation));
-
-  if (ERROR_INSERTED(17537)) {  // See ERROR_codes.txt
-    jam();
-    errorInsertFired(treeNodePtr, "OutOfSectionMemory before the NULL row");
-    return DbspjErr::OutOfSectionMemory;
-  }
-
-  /* Expand attrParamPattern to get linked attribute data */
-  Uint32 linkedPtrI = RNIL;
-  {
-    LocalArenaPool<DataBufferSegment<14>> pool(requestPtr.p->m_arena,
-                                               m_dependency_map_pool);
-    Local_pattern_store pattern(pool, treeNodePtr.p->m_attrParamPattern);
-    bool hasNull;
-    Uint32 err = expand(linkedPtrI, pattern, rowRef, hasNull,
-                        true /* addTableMeta */, parentLevelAdjust,
-                        nullNodes);
-    if (unlikely(err != 0)) {
-      jam();
-      releaseSection(linkedPtrI);
-      return err;
-    }
-  }
-
-  /* CTE_LOOKUP agg-feed null path: the success path's cteLookupAggFeed
-   * appends the source CTE's GB-key and aggregate-result columns to the
-   * linked buffer after the parent-expanded pattern.  On GROUP_NOT_FOUND
-   * there is no source row, so synthesize m_numResultCols NULL
-   * AttributeHeader entries here so that the downstream mainAgg's
-   * LoadLinkedColumn instructions find their positions. */
-  if (treeNodePtr.p->m_info == &g_CteLookupOpInfo) {
-    jam();
-    const Uint32 nCols = treeNodePtr.p->m_cteLookup_data.m_numResultCols;
-    const Uint32 *virtTypeInfo =
-        treeNodePtr.p->m_cteLookup_data.m_virtTypeInfo;
-    if (unlikely(nCols > 0 && virtTypeInfo == nullptr)) {
-      jam();
-      releaseSection(linkedPtrI);
-      return DbspjErr::InvalidTreeNodeSpecification;
-    }
-    for (Uint32 i = 0; i < nCols; i++) {
-      Uint32 entry[3];
-      entry[0] = virtTypeInfo[i * 2];
-      entry[1] = virtTypeInfo[i * 2 + 1];
-      AttributeHeader::init(&entry[2], i, 0);  // byteSize=0 → NULL
-      if (unlikely(!appendToSection(linkedPtrI, entry, 3))) {
-        jam();
-        releaseSection(linkedPtrI);
-        return DbspjErr::OutOfSectionMemory;
-      }
-    }
-  }
+             rowCount));
 
   /* Build and send JOIN_AGG_NULL_ROW_REQ */
   JoinAggNullRowReq *req =
@@ -12397,13 +13500,19 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
             requestPtr.p->m_joinAggQueryTag, cteId,
             treeNodePtr.p->m_agg_leaf_index)
       : RNIL;
+  Uint32 signalLength = JoinAggNullRowReq::SignalLength;
+  if (rowCount > 0) {
+    jam();
+    req->rowCount = rowCount;
+    signalLength = JoinAggNullRowReq::BatchSignalLength;
+  }
 
   SectionHandle handle(this);
-  if (linkedPtrI != RNIL) {
+  if (sectionI != RNIL) {
     jam();
-    handle.m_ptr[0].i = linkedPtrI;
+    handle.m_ptr[0].i = sectionI;
     SegmentedSectionPtr ptr;
-    getSection(ptr, linkedPtrI);
+    getSection(ptr, sectionI);
     handle.m_ptr[0].p = ptr.p;
     handle.m_ptr[0].sz = ptr.sz;
     handle.m_cnt = 1;
@@ -12418,8 +13527,8 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
   }
   Uint32 ref = get_lqhkeyreq_ref(&c_tc->m_distribution_handle,
                                  m_round_robin_instance);
-  sendSignal(ref, GSN_JOIN_AGG_NULL_ROW_REQ, signal,
-             JoinAggNullRowReq::SignalLength, JBB, &handle);
+  sendSignal(ref, GSN_JOIN_AGG_NULL_ROW_REQ, signal, signalLength, JBB,
+             &handle);
 
   /* Track outstanding: one CONF expected */
   requestPtr.p->m_outstanding++;
@@ -12429,11 +13538,100 @@ Uint32 Dbspj::sendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
     treeNodePtr.p->m_lookup_data.m_outstanding++;
   } else {
     jamDebug();
-    treeNodePtr.p->m_scanFrag_data.m_null_row_outstanding++;
-    jamDataDebug(treeNodePtr.p->m_scanFrag_data.m_null_row_outstanding);
+    ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+    data.m_null_row_outstanding++;
+    jamDataDebug(data.m_null_row_outstanding);
+    data.m_statNullRows += (rowCount > 0) ? rowCount : 1;
+    data.m_statNullRowSignals++;
   }
 
   return 0;
+}
+
+/**
+ * appendJoinAggNullRow
+ *
+ * Add the NULL-extended row of 'rowRef' to 'batch' as a [length][row]
+ * entry, and send the batch when it has MaxBatchRows rows or
+ * MaxBatchWords words. On an error the batch may hold part of a row; the
+ * caller releases it with releaseJoinAggNullRows().
+ */
+Uint32 Dbspj::appendJoinAggNullRow(Signal *signal, Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr,
+                                   const RowPtr &rowRef,
+                                   NullRowBatch &batch) {
+  if (ERROR_INSERTED(17547) && batch.m_signals > 0) {  // See ERROR_codes.txt
+    jam();
+    errorInsertFired(treeNodePtr,
+                     "OutOfSectionMemory after a batch of NULL rows");
+    return DbspjErr::OutOfSectionMemory;
+  }
+  const Uint32 lengthPos = batch.m_words;
+  const Uint32 placeholder = 0;
+  if (unlikely(!appendToSection(batch.m_sectionI, &placeholder, 1))) {
+    jam();
+    return DbspjErr::OutOfSectionMemory;
+  }
+  const Uint32 err = buildJoinAggNullRow(requestPtr, treeNodePtr, rowRef,
+                                         batch.m_sectionI, 0, 0);
+  if (unlikely(err != 0)) {
+    jam();
+    return err;
+  }
+  SegmentedSectionPtr ptr;
+  getSection(ptr, batch.m_sectionI);
+  const Uint32 rowWords = ptr.sz - lengthPos - 1;
+  writeToSection(batch.m_sectionI, lengthPos, &rowWords, 1);
+  batch.m_words = ptr.sz;
+  batch.m_rows++;
+
+  Uint32 maxRows = JoinAggNullRowReq::MaxBatchRows;
+  if (ERROR_INSERTED(17548) || ERROR_INSERTED(17547)) {  // ERROR_codes.txt
+    jam();
+    maxRows = 3;
+  }
+  if (batch.m_rows >= maxRows ||
+      batch.m_words >= JoinAggNullRowReq::MaxBatchWords) {
+    jam();
+    return flushJoinAggNullRows(signal, requestPtr, treeNodePtr, batch);
+  }
+  return 0;
+}
+
+/**
+ * flushJoinAggNullRows
+ *
+ * Send the rows of 'batch', if any, in one JOIN_AGG_NULL_ROW_REQ of the
+ * batch form, and empty it.
+ */
+Uint32 Dbspj::flushJoinAggNullRows(Signal *signal, Ptr<Request> requestPtr,
+                                   Ptr<TreeNode> treeNodePtr,
+                                   NullRowBatch &batch) {
+  if (batch.m_rows == 0) {
+    jam();
+    ndbassert(batch.m_sectionI == RNIL);
+    return 0;
+  }
+  const Uint32 sectionI = batch.m_sectionI;
+  const Uint32 rows = batch.m_rows;
+  batch.m_sectionI = RNIL;
+  batch.m_rows = 0;
+  batch.m_words = 0;
+  batch.m_signals++;
+  return sendJoinAggNullRowReq(signal, requestPtr, treeNodePtr, sectionI,
+                               rows);
+}
+
+/**
+ * releaseJoinAggNullRows
+ *
+ * Drop the rows of 'batch' not sent yet, after an error.
+ */
+void Dbspj::releaseJoinAggNullRows(NullRowBatch &batch) {
+  releaseSection(batch.m_sectionI);
+  batch.m_sectionI = RNIL;
+  batch.m_rows = 0;
+  batch.m_words = 0;
 }
 
 /**
@@ -13158,7 +14356,10 @@ Uint32 Dbspj::cteRootShareInit(Ptr<Request> requestPtr,
       return DbspjErr::OutOfQueryMemory;
     }
     for (Uint32 i = 0; i < fragCnt; i++) {
-      fragIds[i] = startSignal->theData[26 + i] % partitionCount;
+      /* The entry can carry the fragment's node (RONDB-1124) */
+      fragIds[i] = ScanFragReq::getMultiFragEntryFragId(
+                       startSignal->theData[26 + i]) %
+                   partitionCount;
     }
     requestPtr.p->m_cteRootFragIds = fragIds;
     requestPtr.p->m_cteRootFragCnt = fragCnt;
@@ -13275,6 +14476,10 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
     const Uint32 batchBytes = param->batch_size_bytes;
     const Uint32 indexId = node->tableId;
     treeNodePtr.p->m_info = &g_ScanFragOpInfo;
+    /* Dynamic first match asked for (dynamic_first_match_plan.md); acted
+     * on by appendTreeNode only for an existence join leaf. */
+    treeNodePtr.p->m_scanFrag_data.m_dfmAsked =
+        (paramBits & QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH) != 0;
     treeNodePtr.p->m_tableOrIndexId = indexId;
     treeNodePtr.p->m_schemaVersion = node->tableVersion;
 
@@ -13343,6 +14548,40 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
 
     ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
     data.m_maxRows = param->maxRows;
+    /**
+     * RONDB-1124: the parallel scans the API asks for hold for every scan
+     * of the request: a scan with a parent, the first scan of a CTE body
+     * and the root scan. The query may run a number of fragment scans at
+     * once, counted over all its requests, and this request scans its
+     * share of them at once on each of its scans. Only one scan of a
+     * request runs at a time: the root scan fills a batch, the scan of a
+     * child starts when the batch of its parent is complete, and the root
+     * scan goes on when its children are done with the batch. So the same
+     * share holds for each of them, whatever their number.
+     *
+     * A request that DBTC started with a SCAN_FRAGREQ got its share from
+     * DBTC, which knows how many requests the query has and put the root
+     * fragments into no more requests than the number allows; a request
+     * with several root fragments scans them a share at a time instead of
+     * all at once (SFP_PARALLEL). Without a share, from a DBTC that does
+     * not know of it, the scan goes on as if not asked.
+     *
+     * A request that came as a key lookup is the only one of its query
+     * and has the whole number: the one the API named, or the data nodes'
+     * own (Dbtc::parallelScansBudget).
+     */
+    data.m_fixedParallelism = 0;
+    if (param->parallelScans & QN_ScanFragParameters::ParallelScansAsked) {
+      jam();
+      if (requestPtr.p->isLookup()) {
+        jam();
+        data.m_fixedParallelism = c_tc->parallelScansBudget(
+            QN_ScanFragParameters::getParallelScansBudget(
+                param->parallelScans));
+      } else {
+        data.m_fixedParallelism = requestPtr.p->m_parallelScansShare;
+      }
+    }
     ScanFragReq *const dst =
         reinterpret_cast<ScanFragReq *>(data.m_scanFragReq);
 
@@ -13417,10 +14656,49 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
           for (Uint32 i = 0; i < data.m_fragCount; i++) {
             jam();
             Ptr<ScanFragHandle> fragPtr;
-            const Uint32 fragId = signal->theData[variableLen++];
-            const Uint32 ref =
-                numberToRef(get_query_block_no(getOwnNodeId()),
-                            getInstance(req->tableId, fragId), getOwnNodeId());
+            /**
+             * RONDB-1124: an entry is the fragment id and, when DBTC put
+             * root fragments of several data nodes into this request, the
+             * node to scan the fragment on (0: this node, as always
+             * before). The scan of a fragment on another node goes the
+             * way of a child scan's from here on: scanFrag_send picks the
+             * receiver from the node of m_ref, and a failure of that node
+             * fails the request (scanFrag_execNODE_FAILREP). A node that
+             * failed before this request arrived would never answer, so
+             * it is refused here.
+             */
+            const Uint32 entry = signal->theData[variableLen++];
+            const Uint32 fragId = ScanFragReq::getMultiFragEntryFragId(entry);
+            const Uint32 fragNodeId =
+                ScanFragReq::getMultiFragEntryNodeId(entry);
+            Uint32 ref;
+            if (fragNodeId == 0 || fragNodeId == getOwnNodeId()) {
+              ref = numberToRef(get_query_block_no(getOwnNodeId()),
+                                getInstance(req->tableId, fragId),
+                                getOwnNodeId());
+            } else {
+              jam();
+              if (unlikely(fragNodeId >= MAX_NDB_NODES)) {
+                jam();
+                err = DbspjErr::InvalidRequest;
+                return err;
+              }
+              if (unlikely(!c_alive_nodes.get(fragNodeId))) {
+                jam();
+                err = DbspjErr::NodeFailure;
+                return err;
+              }
+              const Uint32 instanceKey =
+                  getInstanceKeyCanFail(req->tableId, fragId);
+              if (unlikely(instanceKey == RNIL)) {
+                jam();
+                err = DbspjErr::InvalidRequest;
+                return err;
+              }
+              ref = numberToRef(get_query_block_no(fragNodeId),
+                                getInstanceNo(fragNodeId, instanceKey),
+                                fragNodeId);
+            }
 
             DEBUG("Scan build, fragId: " << fragId << ", ref: " << ref);
 
@@ -14926,12 +16204,28 @@ Uint32 Dbspj::scanFrag_appendRange(Ptr<Request> requestPtr,
     /**
      * Set size of this parameter. Note that parameter 'isNull' is OK.
      */
+    Uint32 paramWords = 0;
     {
       SegmentedSectionPtr ptr;
       getSection(ptr, paramPtrI);
+      paramWords = ptr.sz;
       paramLen = ptr.sz - org_size;
     }
     writeToSection(paramPtrI, org_size, &paramLen, 1);
+
+    /* The request of this fragment will have the scan's own attribute
+     * information and these blocks (scanFrag_send).  Stop here when that
+     * is more than DBTUP takes (MaxScanAttrInfoWords). */
+    Uint32 programWords = 0;
+    if (treeNodePtr.p->m_send.m_attrInfoPtrI != RNIL) {
+      SegmentedSectionPtr attrInfoPtr;
+      getSection(attrInfoPtr, treeNodePtr.p->m_send.m_attrInfoPtrI);
+      programWords = attrInfoPtr.sz;
+    }
+    if (unlikely(programWords + paramWords >= MaxScanAttrInfoWords)) {
+      jam();
+      return ScanAttrInfoTooLongError;
+    }
   }
   return 0;
 }
@@ -15209,7 +16503,41 @@ Uint32 Dbspj::scanFrag_parallelism(Ptr<Request> requestPtr,
   const Uint32 minParallelism =
       MIN(requestPtr.p->m_rootFragCnt, maxParallelism);
 
-  if (treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) {
+  if (data.m_fixedParallelism != 0) {
+    /**
+     * RonDB: the API asked for parallel scans, and this is the request's
+     * share of them (scanFrag_build). It goes before T_SCAN_PARALLEL: a
+     * root scan with more fragments than the share scans them a share at
+     * a time.
+     * The estimate below keeps a scan whose rows go on to a child at one
+     * fragment when the keys of a batch select more rows than the batch
+     * takes, and its children then wait for one fragment at a time.
+     *
+     * The share is a limit, and nothing goes above it: a scan pruned to a
+     * partition hash fanout interval (T_PRUNE_INTERVAL), which without
+     * the parallel scans asked for starts at least one whole interval
+     * (below), reads the interval a share at a time when the share is
+     * smaller than the fanout.
+     */
+    jam();
+    Uint32 share = data.m_fixedParallelism;
+    if (treeNodePtr.p->m_cteId != RNIL) {
+      /* A scan of a CTE body: the bodies the request runs now divide
+       * the share. */
+      jam();
+      share = cteBodyParallelScansShare(requestPtr.p, share);
+    }
+    return MIN(share, maxParallelism);
+  }
+  /**
+   * A dynamic first match leaf (dynamic_first_match_plan.md) sends its
+   * later round to all the fragments left at once: scanFrag_send() starts
+   * each batch on one fragment, and its later rounds must be sent in
+   * scanFrag_execSCAN_FRAGCONF, in the batch, where the batch's range
+   * count is still known (scanFrag_execSCAN_NEXTREQ resets it).
+   */
+  if ((treeNodePtr.p->m_bits & TreeNode::T_SCAN_PARALLEL) ||
+      isDynamicFirstMatchLeaf(treeNodePtr.p)) {
     jam();
     return maxParallelism;
   }
@@ -15421,6 +16749,19 @@ void Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
     return;
   }
 
+  /**
+   * Dynamic first match (dynamic_first_match_plan.md, D2): the first round
+   * of a batch goes to one fragment. When it has closed,
+   * scanFrag_execSCAN_FRAGCONF takes the keys it matched out of the key
+   * set (removeMatchedKeys) and sends the others to the fragments left.
+   */
+  if (isDynamicFirstMatchLeaf(treeNodePtr.p) &&
+      data.m_frags_not_started > 1) {
+    jam();
+    data.m_parallelism = 1;
+    data.m_statDfmBatches++;
+  }
+
   // Cap batchSize-rows to avoid exceeding MAX_PARALLEL_OP_PER_SCAN_SPJ
   const Uint32 bs_rows =
       MIN(availableBatchRows / data.m_parallelism,
@@ -15450,6 +16791,7 @@ void Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
                                    data.m_frags_complete) <= data.m_fragCount);
 
     data.m_batch_chunks = 1;
+    data.m_statStarts++;
     INC_CNT_ACTIVE(requestPtr.p, "scanFrag_send", treeNodePtr.p->m_node_no);
     requestPtr.p->m_outstanding++;
     requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -15669,6 +17011,8 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
       req->senderData = fragPtr.i;
       req->fragmentNoKeyLen = fragPtr.p->m_fragId;
       req->variableData[var_index] = data.m_corrIdStart;
+      fragPtr.p->m_bsRows = req->batch_size_rows;
+      fragPtr.p->m_bsBytes = req->batch_size_bytes;
 
       /**
        * Set up the key-/attrInfo to be sent with the SCAN_FRAGREQ.
@@ -15968,6 +17312,20 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
         // Provoke 'Invalid schema version' in order to receive SCAN_FRAGREF
         req->schemaVersion++;
       }
+      if (ERROR_INSERTED(17546) &&  // ERROR_codes.txt
+          isDynamicFirstMatchLeaf(treeNodePtr.p) &&
+          treeNodePtr.p->m_state == TreeNode::TN_ACTIVE) {
+        /**
+         * A later round of a dynamic first match batch (the first round
+         * is sent with the tree node inactive): the fragment refuses it
+         * as with 17110, and the request aborts with the first round's
+         * fragment closed.
+         */
+        jam();
+        errorInsertFired(treeNodePtr,
+                         "SCAN_FRAGREQ of a later first match round refused");
+        req->schemaVersion++;
+      }
 
       Uint32 instance_no = refToInstance(ref);
       if (ScanFragReq::getNoDiskFlag(req->requestInfo))
@@ -16050,7 +17408,13 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
             for (Uint32 i = 0; i < handle.m_cnt; i++) {
               signal_size += handle.m_ptr[i].sz;
             }
-            signal_size += NDB_ARRAY_SIZE(data.m_scanFragReq) + 1;
+            /* The length the signal is sent with below, user id and
+             * join aggregation words included.  With a fixed 1 for them
+             * a request up to two words longer was sent to a query
+             * thread and then fragmented, which sendFirstFragment
+             * refuses for a data node (RONDB-1124). */
+            signal_size +=
+                NDB_ARRAY_SIZE(data.m_scanFragReq) + var_index + agg_extra;
 
             if (signal_size <= MAX_SIZE_SINGLE_SIGNAL) {
               jam();
@@ -16148,6 +17512,7 @@ Uint32 Dbspj::scanFrag_send(Signal *signal, Ptr<Request> requestPtr,
       data.m_frags_outstanding++;
       data.m_frags_not_started--;
       data.m_corrIdStart += bs_rows;
+      data.m_statFragReqs++;
       requestsSent++;
       list.next(fragPtr);
     }  // while (requestsSent < noOfFrags)
@@ -16219,26 +17584,64 @@ void Dbspj::scanFrag_parent_batch_repeat(Signal *signal,
 }
 
 /**
+ * A dynamic first match leaf (dynamic_first_match_plan.md): the leaf of an
+ * existence join whose keys go to every fragment, when the query asked for
+ * dynamic first match on it (SFP_DYNAMIC_FIRST_MATCH). appendTreeNode sets
+ * T_REDUCE_KEYS on an aggregation leaf only for that.
+ */
+bool Dbspj::isDynamicFirstMatchLeaf(const TreeNode *treeNode) {
+  const Uint32 bits = TreeNode::T_REDUCE_KEYS | TreeNode::T_AGGREGATE_LEAF;
+  return (treeNode->m_bits & bits) == bits;
+}
+
+/**
  * Remove keys from a prepared SCAN_FRAGREQ where a match was already found in
  * some previous fragment scan(s). Relates to semi-join-firstMatch evaluation
  * of queries, where the matched row value will not be a part of the query
  * result itself, and the query can be concluded when a single match has
  * been found.
  * Relevant queries taking advantage of this are the TPC-H queries Q4, Q21, Q22
+ *
+ * A dynamic first match leaf (an existence join leaf, an aggregation leaf;
+ * dynamic_first_match_plan.md) reads the matches from the bitmask of the
+ * batch merged from the SCAN_FRAGCONFs of the fragments that have closed
+ * (mergeAggMatchBitmask), at the range number of the range header
+ * (scanFrag_parent_row numbers the ranges of a batch 0, 1, 2, ...). DBLQH
+ * sets the bit of that number, and every SCAN_FRAGREQ of the batch carries
+ * the batch's full range count, so the ranges kept keep their numbers.
  */
 void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr,
                               Ptr<ScanFragHandle> fragPtr) {
   jam();
   ndbassert(treeNodePtr.p->m_scanAncestorPtrI != RNIL);
+  const bool aggLeaf = isDynamicFirstMatchLeaf(treeNodePtr.p);
+  const Uint32 *matchBitmask = nullptr;
+  Uint32 matchRanges = 0;
   Ptr<TreeNode> scanAncestorPtr;
-  ndbrequire(m_treenode_pool.getPtr(scanAncestorPtr,
-                                    treeNodePtr.p->m_scanAncestorPtrI));
-  ndbassert(scanAncestorPtr.p->m_rows.m_type == RowCollection::COLLECTION_MAP);
-
   RowRef ref;
-  scanAncestorPtr.p->m_rows.m_map.copyto(ref);
-  const Uint32 *const mapptr = get_row_ptr(ref);
+  const Uint32 *mapptr = nullptr;
+  if (aggLeaf) {
+    jam();
+    /**
+     * m_agg_num_ranges is 0 until a fragment of this batch has merged its
+     * bitmask; the buffer then holds an earlier batch's bits. Nothing
+     * matched yet: every key stays.
+     */
+    matchRanges = treeNodePtr.p->m_agg_num_ranges;
+    matchBitmask = treeNodePtr.p->m_agg_match_bitmask;
+    if (matchRanges == 0 || matchBitmask == nullptr) {
+      jam();
+      return;
+    }
+  } else {
+    ndbrequire(m_treenode_pool.getPtr(scanAncestorPtr,
+                                      treeNodePtr.p->m_scanAncestorPtrI));
+    ndbassert(scanAncestorPtr.p->m_rows.m_type ==
+              RowCollection::COLLECTION_MAP);
+    scanAncestorPtr.p->m_rows.m_map.copyto(ref);
+    mapptr = get_row_ptr(ref);
+  }
 
   /**
    * Note that only non-pruned scans will removeMatchedKeys().
@@ -16266,28 +17669,43 @@ void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
     const Uint32 length = rangeHead >> 16;
     const Uint32 rowId = (rangeHead & 0xFFF0) >> 4;
 
-    /**
-     * We have the rowId of the row this key was constructed from.
-     * Relocate the row to check if matches were found for it
-     */
-    scanAncestorPtr.p->m_rows.m_map.load(mapptr, rowId, ref);
-    const Uint32 *const rowptr = get_row_ptr(ref);
+    bool foundMatches = false;
+    if (aggLeaf) {
+      /* rowId is the range number here, the bit of the match bitmask */
+      foundMatches =
+          rowId < matchRanges &&
+          (matchBitmask[rowId / 32] & (Uint32(1) << (rowId % 32))) != 0;
+    } else {
+      /**
+       * We have the rowId of the row this key was constructed from.
+       * Relocate the row to check if matches were found for it
+       */
+      scanAncestorPtr.p->m_rows.m_map.load(mapptr, rowId, ref);
+      const Uint32 *const rowptr = get_row_ptr(ref);
 
-    RowPtr row;
-    setupRowPtr(scanAncestorPtr, row, rowptr);
+      RowPtr row;
+      setupRowPtr(scanAncestorPtr, row, rowptr);
 
-    const bool foundMatches = row.m_matched->get(treeNodePtr.p->m_node_no);
-    DEBUG("removeMatchedKeys?"
-          << ", ancestor:" << scanAncestorPtr.p->m_node_no
-          << ", rowId:" << rowId << ", 'matched':" << row.m_matched->rep.data[0]
-          << ", foundMatches:" << foundMatches);
+      foundMatches = row.m_matched->get(treeNodePtr.p->m_node_no);
+      DEBUG("removeMatchedKeys?"
+            << ", ancestor:" << scanAncestorPtr.p->m_node_no << ", rowId:"
+            << rowId << ", 'matched':" << row.m_matched->rep.data[0]
+            << ", foundMatches:" << foundMatches);
+    }
 
     if (foundMatches)  // skip this key range
     {
       jamDebug();
       if (!rangeInfo.step(length)) break;
     } else {
-      const Uint32 err = appendReaderToSection(newRangePtrI, rangeInfo, length);
+      Uint32 err = appendReaderToSection(newRangePtrI, rangeInfo, length);
+      if (unlikely(err == 0 && aggLeaf &&
+                   ERROR_INSERTED(17545))) {  // ERROR_codes.txt
+        jam();
+        errorInsertFired(treeNodePtr,
+                         "OutOfSectionMemory removing the matched keys");
+        err = DbspjErr::OutOfSectionMemory;
+      }
       if (unlikely(err != 0)) {
         /* In case of out of section memory, just keep the existing keys */
         jam();
@@ -16328,6 +17746,7 @@ void Dbspj::removeMatchedKeys(Ptr<Request> requestPtr,
 
   // As the scan might be 'repeated' we need to save the full key range.
   ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+  data.m_statKeysRemoved += fragPtr.p->m_rangeCnt - newRangeCnt;
   if (data.m_rangePtrISave == RNIL) {
     data.m_rangePtrISave = fragPtr.p->m_rangePtrI;
     data.m_rangeCntSave = fragPtr.p->m_rangeCnt;
@@ -16485,6 +17904,19 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
   data.m_totalRows += rows;
   data.m_totalBytes += bytes;
 
+  /* The batch statistics (scanFrag_printBatchStats) */
+  data.m_statRows += rows;
+  data.m_statBytes += bytes;
+  if (!done) {
+    if (rows >= fragPtr.p->m_bsRows) {
+      data.m_statMoreRows++;
+    } else if (bytes >= fragPtr.p->m_bsBytes) {
+      data.m_statMoreBytes++;
+    } else {
+      data.m_statMoreOther++;
+    }
+  }
+
   if (treeNodePtr.p->m_bits & TreeNode::T_EXPECT_TRANSID_AI) {
     jam();
     data.m_rows_expecting += rows;
@@ -16607,8 +18039,17 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
       data.m_recSizeStat.sample(recSize);
     }
 
+    /**
+     * A dynamic first match leaf (an aggregation leaf) gets the matches of
+     * a fragment with the SCAN_FRAGCONF that closes it, so it reduces its
+     * keys only when every fragment started has closed, just before the
+     * next round is sent below.
+     */
     if (treeNodePtr.p->m_bits & TreeNode::T_REDUCE_KEYS &&
-        data.m_frags_not_started > 0) {
+        data.m_frags_not_started > 0 &&
+        (!isDynamicFirstMatchLeaf(treeNodePtr.p) ||
+         data.m_frags_not_started ==
+             (data.m_fragCount - data.m_frags_complete))) {
       jam();
       /**
        * Reduce ranges needed in later scanFrag_send().
@@ -16653,11 +18094,22 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
     const bool all_started_completed =
         (data.m_frags_not_started ==
          (data.m_fragCount - data.m_frags_complete));
+    /**
+     * A dynamic first match leaf sends the fragments not started also when
+     * a fragment of its first round answered before its end (a
+     * SCAN_FRAGCONF without done, which DBLQH should not send for an
+     * existence leaf): with every key, as without dynamic first match, as
+     * that fragment's matches come only when it closes. Its batch must not
+     * end with fragments not started: scanFrag_execSCAN_NEXTREQ, which
+     * would go on with them, resets the batch's range count, and
+     * cleanupBatch can release its keys.
+     */
+    const bool dfmSendRest = isDynamicFirstMatchLeaf(treeNodePtr.p);
 
     if (state != ScanFragHandle::SFH_WAIT_CLOSE &&  // Not closing the scan
         pendingErr == 0 &&                          // Nor aborting it (R-4b)
         (requestPtr.p->m_state & Request::RS_ABORTING) == 0 &&
-        all_started_completed &&                    // All fragments 'done'
+        (all_started_completed || dfmSendRest) &&   // All fragments 'done'
         data.m_frags_not_started > 0)               // Pending scanFrag_send()
     {
       jam();
@@ -16666,14 +18118,29 @@ void Dbspj::scanFrag_execSCAN_FRAGCONF(Signal *signal, Ptr<Request> requestPtr,
           treeNodePtr, availableBatchBytes, availableBatchRows);
       if (batchRows > 0)  // Batch buffer left
       {
+        /* At most the fragments not started: with dfmSendRest a started
+         * fragment may not be complete (scanFrag_parallelism counts it). */
         const Uint32 parallelism =
-            scanFrag_parallelism(requestPtr, treeNodePtr, batchRows);
+            MIN(scanFrag_parallelism(requestPtr, treeNodePtr, batchRows),
+                Uint32(data.m_frags_not_started));
         /**
          * Check if it is worthwhile to scan more fragments given the
          * remaining available batch size. We should be able to complete
          * the remaining fragments.
+         *
+         * RonDB: with a parallelism the API asked for, the next
+         * 'parallelism' fragments are started in this batch also when more
+         * remain: the limit is on the fragments scanned at once, not on
+         * those of a batch. Ending the batch here would make a scan that
+         * returns no rows (an aggregation leaf) take a batch per group of
+         * fragments.
+         *
+         * A dynamic first match leaf always goes on here: its later rounds
+         * belong to this batch (scanFrag_parallelism).
          */
-        if (parallelism >= data.m_frags_not_started) {
+        if (parallelism >= data.m_frags_not_started ||
+            data.m_fixedParallelism != 0 ||
+            isDynamicFirstMatchLeaf(treeNodePtr.p)) {
           jam();
           Uint32 bs_rows = availableBatchRows / parallelism;
           Uint32 bs_bytes = availableBatchBytes / parallelism;
@@ -16921,6 +18388,7 @@ void Dbspj::scanFrag_execSCAN_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
     jam();
     ndbrequire(data.m_batch_chunks > 0);
     data.m_batch_chunks++;
+    data.m_statNextRounds++;
 
     requestPtr.p->m_outstanding++;
     requestPtr.p->m_completed_tree_nodes.clear(treeNodePtr.p->m_node_no);
@@ -16970,6 +18438,9 @@ Uint32 Dbspj::scanFrag_send_NEXTREQ(Signal *signal, Ptr<Request> requestPtr,
         fragPtr.p->m_state = ScanFragHandle::SFH_SCANNING;
         data.m_corrIdStart += bs_rows;
         data.m_frags_outstanding++;
+        data.m_statNextReqs++;
+        fragPtr.p->m_bsRows = bs_rows;
+        fragPtr.p->m_bsBytes = bs_bytes;
 
         DEBUG("scanFrag_send_NEXTREQ to: "
               << hex << fragPtr.p->m_ref
@@ -17299,10 +18770,61 @@ void Dbspj::scanFrag_parent_batch_cleanup(Ptr<Request> requestPtr,
  * more (re-)execution of either this TreeNode nor other,
  * so no need to re-init for further execution.
  */
+/**
+ * RONDB-1124: one line in the node log on what the batches of a table
+ * scan did in its request, when DUMP 2651 1 asked for it. Called when
+ * the request ends (scanFrag_cleanup).
+ *
+ * "batch" is the batch of the scan, which each round divides over the
+ * fragments it scans at once. A round is one set of fragment requests
+ * and continuations after which the scan reports its batch. "more" are
+ * the answers of fragment scans that had more rows, by what stopped
+ * them: the rows of their part of the batch, its bytes, or neither.
+ */
+void Dbspj::scanFrag_printBatchStats(Ptr<Request> requestPtr,
+                                     Ptr<TreeNode> treeNodePtr) {
+  const ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+  if (data.m_statFragReqs == 0) {
+    return;  // Never started, or not built
+  }
+  const ScanFragReq *org =
+      reinterpret_cast<const ScanFragReq *>(data.m_scanFragReq);
+  const Uint32 rounds = data.m_statStarts + data.m_statNextRounds;
+  const Uint64 rowsPerRound = (rounds > 0) ? (data.m_statRows / rounds) : 0;
+  const char *kind = "joined table";
+  if (treeNodePtr.p->m_parentPtrI == RNIL) {
+    kind = "first table";
+  } else if (scanFrag_corrIdLimit(treeNodePtr) == 0) {
+    kind = "aggregated table";  // A leaf whose rows stay in the data node
+  }
+  g_eventLogger->info(
+      "SPJ batch stats (%u): request %u node %u (%s%s) table %u,"
+      " %u fragments, %u at once, batch %u rows %u bytes;"
+      " started %u, continued %u, rounds %u;"
+      " fragment requests %u, continuations %u;"
+      " rows %llu, bytes %llu, rows per round %llu;"
+      " more: %u on rows, %u on bytes, %u other;"
+      " first match: %u batches on one fragment first, %llu keys removed;"
+      " NULL rows %llu in %u signals",
+      instance(), requestPtr.i, treeNodePtr.p->m_node_no, kind,
+      (treeNodePtr.p->m_cteId != RNIL) ? ", in a CTE body" : "",
+      treeNodePtr.p->m_tableOrIndexId, data.m_fragCount,
+      data.m_fixedParallelism, org->batch_size_rows, org->batch_size_bytes,
+      data.m_statStarts, data.m_statNextRounds, rounds, data.m_statFragReqs,
+      data.m_statNextReqs, data.m_statRows, data.m_statBytes, rowsPerRound,
+      data.m_statMoreRows, data.m_statMoreBytes, data.m_statMoreOther,
+      data.m_statDfmBatches, data.m_statKeysRemoved, data.m_statNullRows,
+      data.m_statNullRowSignals);
+}
+
 void Dbspj::scanFrag_cleanup(Ptr<Request> requestPtr,
                              Ptr<TreeNode> treeNodePtr) {
   ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
   DEBUG("scanFrag_cleanup");
+
+  if (unlikely(c_batchStatsPrint)) {
+    scanFrag_printBatchStats(requestPtr, treeNodePtr);
+  }
 
   /**
    * Range keys has been collected wherever there are uncompleted
@@ -17909,7 +19431,8 @@ Uint32 Dbspj::appendFromParent(Uint32 &dst, Local_pattern_store &pattern,
                                Uint32 levels, const RowPtr &rowptr,
                                bool &hasNull, bool addTableMeta,
                                Uint32 parentLevelAdjust,
-                               Uint64 nullNodes) {
+                               Uint64 nullNodes,
+                               Uint32 nullOwnerParentPtrI) {
   jam();
   Ptr<TreeNode> treeNodePtr;
   ndbrequire(m_treenode_pool.getPtr(treeNodePtr, rowptr.m_src_node_ptrI));
@@ -17924,28 +19447,87 @@ Uint32 Dbspj::appendFromParent(Uint32 &dst, Local_pattern_store &pattern,
    * compensate. If levels becomes 0, read from rowRef directly.
    *
    * If levels < parentLevelAdjust, the referenced node is between the
-   * rowRef source and the leaf's parent — in the null zone. The column
-   * should be NULL.
+   * rowRef source and the leaf's parent.  That does not make it NULL:
+   * only the nodes in nullNodes have no row, the unmatched node and those
+   * below it.  A node above the unmatched one is a lookup that found its
+   * row, since the rowRef comes from the nearest scan above the unmatched
+   * node and handleAggAncestorComplete sends no NULL row when a lookup in
+   * between has no match.  Taking it as NULL gave `supplier, nation, LEFT
+   * customer, LEFT nation` one group with a NULL nation name for the
+   * suppliers without a customer (RONDB-1124).
    */
   if (unlikely(nullNodes != 0 && levels < parentLevelAdjust)) {
-    return emitNullFromParent(dst, pattern, it, hasNull, addTableMeta);
+    jam();
+    /* The node the value comes from: `levels` above the parent of the
+     * node that owns the pattern. */
+    Ptr<TreeNode> refPtr;
+    if (unlikely(nullOwnerParentPtrI == RNIL)) {
+      DEBUG_CRASH();
+      return DbspjErr::InvalidPattern;
+    }
+    ndbrequire(m_treenode_pool.getPtr(refPtr, nullOwnerParentPtrI));
+    for (Uint32 i = 0; i < levels; i++) {
+      jam();
+      if (unlikely(refPtr.p->m_parentPtrI == RNIL)) {
+        DEBUG_CRASH();
+        return DbspjErr::InvalidPattern;
+      }
+      ndbrequire(m_treenode_pool.getPtr(refPtr, refPtr.p->m_parentPtrI));
+    }
+    ndbassert(refPtr.p->m_node_no < 64);
+    const Uint32 *refRow = nullptr;
+    if ((nullNodes & (1ULL << refPtr.p->m_node_no)) == 0) {
+      jam();
+      /**
+       * A lookup row has the row number of its parent row
+       * (lookup_parent_row), so the row of this node is in its map at the
+       * row number of the scan's row.  The node buffers its rows: this
+       * pattern steps into it, which made expand() set T_BUFFER_ROW and
+       * T_BUFFER_MAP when the request was built.
+       */
+      const Uint32 pos = corrVal & 0xFFFF;
+      if (refPtr.p->m_rows.m_type == RowCollection::COLLECTION_MAP &&
+          !refPtr.p->m_rows.m_map.isNull() &&
+          pos < refPtr.p->m_rows.m_map.m_size) {
+        jam();
+        RowRef ref;
+        refPtr.p->m_rows.m_map.copyto(ref);
+        const Uint32 *const mapptr = get_row_ptr(ref);
+        if (!RowMap::isNull(mapptr, pos)) {
+          jam();
+          refPtr.p->m_rows.m_map.load(mapptr, pos, ref);
+          refRow = get_row_ptr(ref);
+        }
+      }
+      /* Without a row there (a CTE lookup that sent none, for one) the
+       * value is NULL, as it was before this node's row was looked for. */
+    }
+    if (refRow == nullptr) {
+      jam();
+      return emitNullFromParent(dst, pattern, it, hasNull, addTableMeta);
+    }
+    setupRowPtr(refPtr, targetRow, refRow);
+    targetRow.m_src_node_ptrI = refPtr.i;
+    treeNodePtr = refPtr;
+    levels = 0;
+  } else {
+    ndbassert(levels >= parentLevelAdjust);
+    levels -= parentLevelAdjust;
+
+    if (levels == 0) {
+      /**
+       * After level adjustment, levels=0 means the column we need is on
+       * the rowRef's own node. Set up targetRow from the rowRef directly.
+       */
+      jam();
+      targetRow.m_row_data = rowptr.m_row_data;
+      targetRow.m_src_node_ptrI = rowptr.m_src_node_ptrI;
+    }
   }
-  ndbassert(levels >= parentLevelAdjust);
-  levels -= parentLevelAdjust;
 
   DEBUG("appendFromParent-of"
         << " node: " << treeNodePtr.p->m_node_no
         << " levels: " << levels);
-
-  if (levels == 0) {
-    /**
-     * After level adjustment, levels=0 means the column we need is on
-     * the rowRef's own node. Set up targetRow from the rowRef directly.
-     */
-    jam();
-    targetRow.m_row_data = rowptr.m_row_data;
-    targetRow.m_src_node_ptrI = rowptr.m_src_node_ptrI;
-  }
 
   while (levels--) {
     jam();
@@ -18110,7 +19692,8 @@ Uint32 Dbspj::expand(Uint32 &_dst, Local_pattern_store &pattern,
                      const RowPtr &row, bool &hasNull,
                      bool addTableMeta,
                      Uint32 parentLevelAdjust,
-                     Uint64 nullNodes) {
+                     Uint64 nullNodes,
+                     Uint32 nullOwnerParentPtrI) {
   Uint32 err;
   Uint32 dst = _dst;
   hasNull = false;
@@ -18176,7 +19759,7 @@ Uint32 Dbspj::expand(Uint32 &_dst, Local_pattern_store &pattern,
         // val is no of levels to move up the tree
         err = appendFromParent(dst, pattern, it, val, row, hasNull,
                                addTableMeta, parentLevelAdjust,
-                               nullNodes);
+                               nullNodes, nullOwnerParentPtrI);
         break;
         // PARAM's was converted to DATA by ::expand(pattern...)
       case QueryPattern::P_PARAM:

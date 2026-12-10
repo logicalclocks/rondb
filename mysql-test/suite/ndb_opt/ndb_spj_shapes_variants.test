@@ -86,8 +86,11 @@ let $vt_on= cv_pkey_sub.id = p.a AND cv_pkey_sub.b = p.ab;
 let $vt_expire= 0;
 --source suite/ndb_opt/ndb_spj_shapes_variant.inc
 
+# PARTITION_HASH takes the base key from the primary key columns in table
+# order, here id, and CREATE TABLE refuses a PRIMARY KEY (...) that does
+# not start with it.  Base key id, detail key b, as the table always had.
 let $vt_name= fanout;
-let $vt_pk= , PRIMARY KEY (b, id);
+let $vt_pk= , PRIMARY KEY (id, b);
 let $vt_opts= COMMENT='NDB_TABLE=PARTITION_HASH=1:1:2';
 let $vt_on= cv_fanout.id = p.a AND cv_fanout.b = p.ab;
 let $vt_expire= 0;

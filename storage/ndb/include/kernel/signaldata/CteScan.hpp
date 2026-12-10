@@ -73,6 +73,17 @@ struct CteStartMainReq {
    * CTE's block. */
   enum { KeysSectionNum = 0 };
   static constexpr Uint32 KEYS_CTE_ID_MAIN = 0xFFFFFFFF;
+
+  /* RONDB-1124: optional section 1, only together with section 0 — the
+   * results of the scalar CTEs that are complete and whose definition
+   * has QN_CteSubtreeNode::CTE_EXPORT_SCALAR, for the filter of a CTE
+   * scan that reads them as linked columns
+   * (QN_CteScanNode::LINKED_CTE_FLAG).  Format: repeated blocks of
+   *   [cteId, words, words x (linked entries)]
+   * with the entries as the DBLQH owner sent them in its
+   * JOIN_AGG_COMPLETE_CONF (JoinAggCompleteConf::ScalarValuesSectionNum).
+   * A DBSPJ that does not know the section releases it unread. */
+  enum { ScalarValuesSectionNum = 1 };
 };
 
 /**
@@ -123,6 +134,10 @@ struct CtePhaseStartReq {
    * [nodeId, aggStateKey, ownerInstance] block; format shared with
    * CteStartMainReq::KeysSectionNum. */
   enum { KeysSectionNum = 0 };
+
+  /* RONDB-1124: optional section 1, format and rules shared with
+   * CteStartMainReq::ScalarValuesSectionNum. */
+  enum { ScalarValuesSectionNum = 1 };
 };
 
 /**

@@ -1258,6 +1258,214 @@ static bool runGroupKeySubstrRefusals() {
   return true;
 }
 
+/* GROUP BY EXTRACT(YEAR FROM column) of a DATE column (GroupByExtract,
+ * RONDB-1124).  Finalize adds the kOpGroupKeyExtract word after the
+ * instructions, and initForResults reads it from a program.  On both
+ * paths the keys are UNSIGNEDs, as the data node sends them, not dates:
+ * the groups of one year from two data nodes merge, NULL is a group of
+ * its own, and FetchGroupbyColumn gives the type of the key. */
+static const Uint32 kNoYear = 0xFFFFFFFF;
+
+static bool mergeYearKey(NdbAggregator &agg, Uint32 year) {
+  const AggResItem one = unsignedSlot(1);
+  std::vector<Uint32> key;
+  if (year == kNoYear) {
+    key.push_back(AttributeHeader(0, 0).m_value);
+  } else {
+    key.push_back(AttributeHeader(0, sizeof(Uint32)).m_value);
+    key.push_back(year);
+  }
+  return agg.MergeLocalGroup(reinterpret_cast<const char *>(key.data()),
+                             Uint32(key.size() * sizeof(Uint32)), &one) == 0;
+}
+
+static void setDateColumn(NdbColumnImpl &column, const char *name,
+                          Int32 attrId) {
+  column.setName(name);
+  column.setType(NdbDictionary::Column::Date);
+  column.m_attrSize = 1;
+  column.m_arraySize = 3;
+  column.m_attrId = attrId;
+}
+
+static bool runGroupKeyExtractCase(bool viaFinalize) {
+  NdbColumnImpl column;
+  setDateColumn(column, "d", 0);
+  NdbDictionary::Table table("t");
+  CHECK(table.addColumn(column) == 0);
+
+  NdbAggregator agg(viaFinalize ? &table : nullptr);
+  CHECK(!agg.uses_group_key_extract());
+  if (viaFinalize) {
+    CHECK(agg.GroupByExtract(Int32(0), AGG_GB_EXTRACT_YEAR));
+    CHECK(agg.LoadInt64(1, 0));
+    CHECK(agg.Count(0, 0));
+    CHECK(agg.Finalize());
+    /* Header, the GROUP BY word of the column, kOpLoadConst and its two
+     * operand words, kOpCount, then the word of the key. */
+    const Uint32 *program = agg.buffer();
+    const Uint32 length = agg.instructions_length();
+    CHECK(length == 8 + 1 + 3 + 1 + 1);
+    CHECK((program[0] & 0xFFFF) == length);
+    CHECK(program[8] == ((Uint32(0) << 16) | NDB_TYPE_DATE));
+    CHECK(program[length - 1] ==
+          aggGroupKeyExtractWord(0, AGG_GB_EXTRACT_YEAR));
+    /* The key is a header word and one word, as the date is. */
+    CHECK(agg.typical_record_bytes() ==
+          4 * sizeof(Uint32) + 2 * sizeof(Uint32) + sizeof(AggResItem));
+  } else {
+    const NdbDictionary::Column *columns[] = {&column};
+    std::vector<Uint32> program(8 + 1 + 1 + 1, 0);
+    program[1] = (1u << 16) | 1;
+    program[8] = (Uint32(AGG_LINKED_COL_FLAG) << 16) | NDB_TYPE_DATE;
+    program[9] = Uint32(kOpCount) << 26;
+    program[10] = aggGroupKeyExtractWord(0, AGG_GB_EXTRACT_YEAR);
+    agg.initForResults(program.data(), Uint32(program.size()), columns, 1);
+  }
+  CHECK(agg.uses_group_key_extract());
+  CHECK(!agg.uses_group_key_substr());
+
+  CHECK(mergeYearKey(agg, 1996));
+  CHECK(mergeYearKey(agg, 1995));
+  CHECK(mergeYearKey(agg, kNoYear));
+  CHECK(mergeYearKey(agg, 1995));
+  CHECK(mergeYearKey(agg, 0));
+  CHECK(mergeYearKey(agg, 9999));
+  CHECK(mergeYearKey(agg, kNoYear));
+  CHECK(mergeYearKey(agg, 1995));
+  CHECK(agg.n_groups() == 5);
+
+  agg.PrepareResults();
+  Uint32 rows = 0;
+  Uint32 seen = 0;
+  for (NdbAggregator::ResultRecord row = agg.FetchResultRecord();
+       !row.end(); row = agg.FetchResultRecord()) {
+    NdbAggregator::Column key = row.FetchGroupbyColumn();
+    CHECK(!key.end());
+    CHECK(key.type() == NdbDictionary::Column::Unsigned);
+    CHECK(row.FetchGroupbyColumn().end());
+    Uint64 expected = 0;
+    if (key.is_null() != 0) {
+      expected = 2;
+      seen |= 1;
+    } else {
+      CHECK(key.byte_size() == sizeof(Uint32));
+      const Uint32 year = key.data_uint32();
+      if (year == 1995) {
+        expected = 3;
+        seen |= 2;
+      } else if (year == 1996) {
+        expected = 1;
+        seen |= 4;
+      } else if (year == 0) {
+        expected = 1;
+        seen |= 8;
+      } else {
+        CHECK(year == 9999);
+        expected = 1;
+        seen |= 16;
+      }
+    }
+    CHECK(checkValue(row.FetchAggregationResult(), unsignedSlot(expected)));
+    rows++;
+  }
+  CHECK(rows == 5);
+  CHECK(seen == 31);
+  return true;
+}
+
+static bool runGroupKeyExtractRefusals() {
+  NdbColumnImpl date;
+  setDateColumn(date, "d", 0);
+  NdbColumnImpl number;
+  number.setName("n");
+  number.setType(NdbDictionary::Column::Int);
+  number.m_attrSize = 4;
+  number.m_arraySize = 1;
+  number.m_attrId = 1;
+  NdbColumnImpl text;
+  text.setName("s");
+  text.setType(NdbDictionary::Column::Varchar);
+  text.setCharset(&my_charset_latin1);
+  text.m_attrSize = 1;
+  text.m_arraySize = 21;
+  text.m_attrId = 2;
+  NdbDictionary::Table table("t");
+  CHECK(table.addColumn(date) == 0);
+  CHECK(table.addColumn(number) == 0);
+  CHECK(table.addColumn(text) == 0);
+
+  NdbAggregator agg(&table);
+  CHECK(!agg.GroupByExtract(Int32(1), AGG_GB_EXTRACT_YEAR));
+  CHECK(agg.GetError().errno_ == kErrExtractColumn);
+  CHECK(!agg.GroupByExtract("s", AGG_GB_EXTRACT_YEAR));
+  CHECK(agg.GetError().errno_ == kErrExtractColumn);
+  CHECK(!agg.GroupByExtract(Int32(0), AGG_GB_EXTRACT_NONE));
+  CHECK(agg.GetError().errno_ == kErrExtractUnit);
+  CHECK(!agg.GroupByExtract(Int32(0), AGG_GB_EXTRACT_YEAR + 1));
+  CHECK(agg.GetError().errno_ == kErrExtractUnit);
+  CHECK(!agg.GroupByExtract(Int32(3), AGG_GB_EXTRACT_YEAR));
+  CHECK(agg.GetError().errno_ == kErrInvalidColumnId);
+  CHECK(!agg.GroupByExtract("nosuch", AGG_GB_EXTRACT_YEAR));
+  CHECK(agg.GetError().errno_ == kErrInvalidColumnName);
+  CHECK(!agg.uses_group_key_extract());
+  /* The date, its year and a SUBSTRING as three keys of one program:
+   * the SUBSTRING words of key 2, then the EXTRACT word of key 1. */
+  CHECK(agg.GroupBy(Int32(0)));
+  CHECK(agg.GroupByExtract("d", AGG_GB_EXTRACT_YEAR));
+  CHECK(agg.GroupBySubstr(Int32(2), 1, 2));
+  CHECK(agg.uses_group_key_extract());
+  CHECK(agg.uses_group_key_substr());
+  CHECK(agg.LoadInt64(1, 0));
+  CHECK(agg.Count(0, 0));
+  CHECK(agg.Finalize());
+  const Uint32 *program = agg.buffer();
+  const Uint32 length = agg.instructions_length();
+  CHECK(length == 8 + 3 + 3 + 1 + 3);
+  /* Both name column 0; the word of a transformed key has its type */
+  CHECK((program[8] >> 16) == 0);
+  CHECK(program[9] == ((Uint32(0) << 16) | NDB_TYPE_DATE));
+  CHECK(program[length - 3] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_POS, 2, 1));
+  CHECK(program[length - 2] ==
+        aggGroupKeySubstrWord(AGG_GB_SUBSTR_PART_LEN, 2, 2));
+  CHECK(program[length - 1] ==
+        aggGroupKeyExtractWord(1, AGG_GB_EXTRACT_YEAR));
+
+  /* GroupByLinkedExtract: a column of a parent table of a pushed join,
+   * at position 3 of the linked projection.  The GROUP BY word has the
+   * linked position, and Finalize adds the same word. */
+  NdbAggregator linked(nullptr);
+  CHECK(!linked.GroupByLinkedExtract(3, nullptr, AGG_GB_EXTRACT_YEAR));
+  CHECK(linked.GetError().errno_ == kErrInvalidColumnId);
+  CHECK(!linked.GroupByLinkedExtract(3, &number, AGG_GB_EXTRACT_YEAR));
+  CHECK(linked.GetError().errno_ == kErrExtractColumn);
+  CHECK(!linked.GroupByLinkedExtract(3, &date, AGG_GB_EXTRACT_NONE));
+  CHECK(linked.GetError().errno_ == kErrExtractUnit);
+  CHECK(!linked.uses_group_key_extract());
+  CHECK(linked.GroupByLinkedExtract(3, &date, AGG_GB_EXTRACT_YEAR));
+  CHECK(linked.uses_group_key_extract());
+  CHECK(linked.LoadInt64(1, 0));
+  CHECK(linked.Count(0, 0));
+  CHECK(linked.Finalize());
+  const Uint32 *linkedProgram = linked.buffer();
+  const Uint32 linkedLength = linked.instructions_length();
+  CHECK(linkedLength == 8 + 1 + 3 + 1 + 1);
+  CHECK(linkedProgram[8] ==
+        (((Uint32(3) | AGG_LINKED_COL_FLAG) << 16) | NDB_TYPE_DATE));
+  CHECK(linkedProgram[linkedLength - 1] ==
+        aggGroupKeyExtractWord(0, AGG_GB_EXTRACT_YEAR));
+
+  /* The year of a packed DATE: 1995-06-17 and the two ends */
+  const unsigned char mid[3] = {0xD1, 0x96, 0x0F};
+  CHECK(aggDateYear(mid) == 1995);
+  const unsigned char low[3] = {0x00, 0x00, 0x00};
+  CHECK(aggDateYear(low) == 0);
+  const unsigned char high[3] = {0x9F, 0x1F, 0x4E};
+  CHECK(aggDateYear(high) == 9999);
+  return true;
+}
+
 int main() {
   if (ndb_init() != 0) return 1;
   bool passed = runNumericCases();
@@ -1313,14 +1521,22 @@ int main() {
     }
   }
   if (!runGroupKeySubstrRefusals()) passed = false;
+  for (bool viaFinalize : {true, false}) {
+    if (!runGroupKeyExtractCase(viaFinalize)) {
+      fprintf(stderr, "group key extract viaFinalize=%u\n",
+              unsigned(viaFinalize));
+      passed = false;
+    }
+  }
+  if (!runGroupKeyExtractRefusals()) passed = false;
   ndb_end(0);
   printf("%s\n", passed
       ? "PASSED: result-size boundaries, bounded result batches, "
         "string arithmetic refusals, "
         "numeric boundaries, 18 string failure/recovery cases, "
         "19 MergeLocalGroup cases, 4 collation merge cases, "
-        "4 DOUBLE zero group cases, 3 program decode cases and "
-        "3 SUBSTRING group key cases"
+        "4 DOUBLE zero group cases, 3 program decode cases, "
+        "3 SUBSTRING group key cases and 3 EXTRACT group key cases"
       : "FAILED");
   return passed ? 0 : 1;
 }

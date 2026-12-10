@@ -134,12 +134,14 @@ DEFINE_FORMATTER(quoted_identifier, LexCString, {
 using ronsql_printer_internal::compare_having_typed;
 using ronsql_printer_internal::decode_temporal_packed;
 using ronsql_printer_internal::double_to_fixed;
+using ronsql_printer_internal::expression_result_scale;
 using ronsql_printer_internal::format_fixed_scale;
 using ronsql_printer_internal::having_arithmetic;
 using ronsql_printer_internal::having_negate;
 using ronsql_printer_internal::print_base64;
 using ronsql_printer_internal::print_binary_tsv;
 using ronsql_printer_internal::print_json_ascii;
+using ronsql_printer_internal::round_expression_value;
 using ronsql_printer_internal::print_string;
 using ronsql_printer_internal::print_temporal_packed;
 static double convert_result_to_double(NdbAggregator::Result result);
@@ -188,20 +190,29 @@ binary_value_bytes(const Attr* attr,
  * SUBSTRING(col_idx, substr_pos [, substr_len]) (RONDB-1167).  A column
  * and a SUBSTRING of it are different keys, and so are two different
  * SUBSTRINGs of one column, so a key is found by all three values.
+ * RONDB-1124: EXTRACT(YEAR FROM col_idx), with extract_unit not 0, is a
+ * key of its own in the same way, so the unit is compared too.
  */
 static int
 find_groupby_key(const struct SelectStatement* query, Uint32 col_idx,
-                 Uint32 substr_pos, Uint32 substr_len)
+                 Uint32 substr_pos, Uint32 substr_len, Uint32 extract_unit)
 {
   int i = 0;
   for (const struct GroupbyColumns* g = query->groupby_columns; g != NULL;
        g = g->next, i++)
   {
     if (g->col_idx == col_idx && g->substr_pos == substr_pos &&
-        g->substr_len == substr_len)
+        g->substr_len == substr_len && g->extract_unit == extract_unit)
       return i;
   }
   return -1;
+}
+
+// Prints EXTRACT(YEAR FROM `col`) for a message.
+static void
+print_extract_key(std::basic_ostream<char>& out, const LexCString& column)
+{
+  out << "EXTRACT(YEAR FROM " << quoted_identifier(column) << ")";
 }
 
 // Prints SUBSTRING(`col` FROM pos [FOR len]) for a message.
@@ -307,7 +318,8 @@ ResultPrinter::validate_orderby_columns()
         Uint32 col_idx = out->column.col_idx;
         const int key = find_groupby_key(m_query, col_idx,
                                          out->column.substr_pos,
-                                         out->column.substr_len);
+                                         out->column.substr_len,
+                                         out->column.extract_unit);
         if (key < 0)
         {
           err << "Syntax error: ORDER BY alias refers to ";
@@ -315,6 +327,8 @@ ResultPrinter::validate_orderby_columns()
             print_substring_key(err, column_names[col_idx],
                                 out->column.substr_pos,
                                 out->column.substr_len);
+          else if (out->column.extract_unit != 0)
+            print_extract_key(err, column_names[col_idx]);
           else
             err << "column " << quoted_identifier(column_names[col_idx]);
           err << " which is not in the GROUP BY clause." << endl;
@@ -331,6 +345,21 @@ ResultPrinter::validate_orderby_columns()
         spec.ascending = ob->ascending;
         spec.charset = charset;
         spec.decimal_scale = double_sort_scale(col_idx);
+        m_orderby_specs.push(spec);
+      }
+      else if (out->type == Outputs::Type::EXPRESSION)
+      {
+        // RONDB-1124: sort by the value the output prints
+        OrderbySpec spec;
+        spec.kind = OrderbySpec::Kind::EXPRESSION;
+        spec.avg_key_idx = m_num_avg_keys++;
+        spec.ascending = ob->ascending;
+        spec.charset = NULL;
+        spec.expr = out->expression.expr;
+        spec.avg_sum_idx = 0;
+        spec.avg_count_idx = 0;
+        spec.avg_scale = 0;
+        spec.decimal_scale = 0;
         m_orderby_specs.push(spec);
       }
       else if (out->type == Outputs::Type::AVG)
@@ -376,9 +405,9 @@ ResultPrinter::validate_orderby_columns()
     else
     {
       // TABLE_COLUMN: the column itself must be a GROUP BY key.  A GROUP
-      // BY SUBSTRING of the column is another key.
+      // BY SUBSTRING or EXTRACT of the column is another key.
       Uint32 col_idx = ob->col_idx;
-      const int key = find_groupby_key(m_query, col_idx, 0, 0);
+      const int key = find_groupby_key(m_query, col_idx, 0, 0, 0);
       if (key < 0)
       {
         assert(m_column_names->size() > col_idx);
@@ -433,9 +462,19 @@ ResultPrinter::compile()
           // output is, appears in the GROUP BY clause
           Uint32 col_idx = o->column.col_idx;
           if (find_groupby_key(m_query, col_idx, o->column.substr_pos,
-                               o->column.substr_len) >= 0)
+                               o->column.substr_len,
+                               o->column.extract_unit) >= 0)
             break;
           assert(m_column_names->size() > col_idx);
+          if (o->column.extract_unit != 0)
+          {
+            err << "Syntax error: SELECT expression ";
+            print_extract_key(err, column_names[col_idx]);
+            err << " is not in the GROUP BY clause." << endl
+                << "Add the same EXTRACT, or the alias of this SELECT "
+                << "expression, to the GROUP BY clause." << endl;
+            throw RonSQLPermanentError("Ungrouped column in non-aggregated SELECT expression.");
+          }
           if (o->column.substr_pos != 0)
           {
             err << "Syntax error: SELECT expression ";
@@ -466,6 +505,11 @@ ResultPrinter::compile()
           max(number_of_aggregates, o->avg.agg_index_sum + 1);
         number_of_aggregates =
           max(number_of_aggregates, o->avg.agg_index_count + 1);
+        break;
+      case Outputs::Type::EXPRESSION:
+        // RONDB-1124: the aggregates of the expression, as for HAVING
+        check_expression_operands(o->expression.expr);
+        scan_having_max_agg(o->expression.expr, number_of_aggregates);
         break;
       default:
         ronsql_bug("The result printer got a SELECT output that is not a "
@@ -593,7 +637,7 @@ ResultPrinter::compile()
         // compile() has checked above that the output is a GROUP BY key
         const int groupby_key = find_groupby_key(
             m_query, o->column.col_idx, o->column.substr_pos,
-            o->column.substr_len);
+            o->column.substr_len, o->column.extract_unit);
         ronsql_require_bug(groupby_key >= 0,
                            "A GROUP BY output is not a GROUP BY key.");
         cmd.print_group_by_column.reg_g = (Uint32)groupby_key;
@@ -608,8 +652,11 @@ ResultPrinter::compile()
         // and print_aggregate_result do.
         cmd.print_group_by_column.temporal = TemporalDisplay::NONE;
         cmd.print_group_by_column.temporal_fsp = 0;
+        // RONDB-1124: the year of a DATE column is a number, an Unsigned
+        // key, not a value of the column.
         if (m_column_metadata != NULL &&
-            m_column_metadata[o->column.col_idx].has_metadata) {
+            m_column_metadata[o->column.col_idx].has_metadata &&
+            o->column.extract_unit == 0) {
           cmd.print_group_by_column.temporal =
               m_column_metadata[o->column.col_idx].temporal;
           cmd.print_group_by_column.temporal_fsp =
@@ -652,6 +699,14 @@ ResultPrinter::compile()
         cmd.print_avg.reg_a_sum = o->avg.agg_index_sum;
         cmd.print_avg.reg_a_count = o->avg.agg_index_count;
         cmd.print_avg.scale = avg_arg_scale(o);
+        m_program.push(cmd);
+        break;
+      }
+      case Outputs::Type::EXPRESSION:
+      {
+        Cmd cmd;
+        cmd.type = Cmd::Type::PRINT_EXPRESSION;
+        cmd.print_expression.expr = o->expression.expr;
         m_program.push(cmd);
         break;
       }
@@ -758,6 +813,7 @@ ResultPrinter::run_program(Uint32 from, Uint32 to,
     case Cmd::Type::PRINT_GROUP_BY_COLUMN:
     case Cmd::Type::PRINT_AGGREGATE:
     case Cmd::Type::PRINT_AVG:
+    case Cmd::Type::PRINT_EXPRESSION:
     case Cmd::Type::PRINT_STR:
     case Cmd::Type::PRINT_STR_JSON:
       // Delegate to print_record logic via the full program path.
@@ -1035,6 +1091,9 @@ ResultPrinter::print_registers(std::ostream& out)
                          cmd.print_avg.scale);
       }
       break;
+    case Cmd::Type::PRINT_EXPRESSION:
+      print_expression_result(out, cmd.print_expression.expr);
+      break;
     case Cmd::Type::PRINT_STR:
       out.write(cmd.print_str.content.str, cmd.print_str.content.len);
       break;
@@ -1163,7 +1222,8 @@ ResultPrinter::compare_rows(StoredRow& a, StoredRow& b)
       if (cmp != 0)
         return spec.ascending ? cmp : -cmp;
     }
-    else if (spec.kind == OrderbySpec::Kind::AVG)
+    else if (spec.kind == OrderbySpec::Kind::AVG ||
+             spec.kind == OrderbySpec::Kind::EXPRESSION)
     {
       const double key_a = a.avg_keys[spec.avg_key_idx];
       const double key_b = b.avg_keys[spec.avg_key_idx];
@@ -1232,6 +1292,12 @@ ResultPrinter::set_avg_keys(StoredRow& row)
   for (Uint32 i = 0; i < m_orderby_specs.size(); i++)
   {
     const OrderbySpec& spec = m_orderby_specs[i];
+    if (spec.kind == OrderbySpec::Kind::EXPRESSION)
+    {
+      // RONDB-1124: the registers hold this row (store_record()).
+      row.avg_keys[spec.avg_key_idx] = expression_sort_key(spec.expr);
+      continue;
+    }
     if (spec.kind != OrderbySpec::Kind::AVG) continue;
     row.avg_keys[spec.avg_key_idx] =
         avg_sort_key(row.results[spec.avg_sum_idx],
@@ -2451,6 +2517,9 @@ ResultPrinter::print_record(NdbAggregator::ResultRecord& record, std::ostream& o
                          m_regs_a[cmd.print_avg.reg_a_count],
                          cmd.print_avg.scale);
       }
+      break;
+    case Cmd::Type::PRINT_EXPRESSION:
+      print_expression_result(out, cmd.print_expression.expr);
       break;
     case Cmd::Type::PRINT_STR:
       out.write(cmd.print_str.content.str, cmd.print_str.content.len);
@@ -3883,6 +3952,258 @@ ResultPrinter::evaluate_having_value(const ConditionalExpression* expr,
   }
 }
 
+/*
+ * RONDB-1124: an EXPRESSION output, arithmetic over aggregates and
+ * constants in the SELECT list, as in SUM(a) / SUM(b).
+ *
+ * The value is computed as a HAVING operand is (having_arithmetic()):
+ * exactly, as a DECIMAL, over integers and DECIMALs, and as a double as
+ * soon as an operand is one.  An aggregate over an expression is a
+ * double here where it is a DECIMAL in MySQL (Q-6).
+ *
+ * MySQL shows an exact result with a number of decimals that follows
+ * from the operands: the larger one for + and -, the sum for *, and that
+ * of the dividend plus 4 (div_precision_increment) for /, each at most
+ * 30.  It rounds once, the final value; the operands of an operator keep
+ * their digits.  `scale` is that number, or -1 for a value that is not
+ * exact (a double, or NULL).
+ */
+static const int EXPRESSION_NOT_EXACT = -1;
+static const int EXPRESSION_MAX_SCALE = 30;
+static const char* const EXPRESSION_OPERAND_NOT_NUMERIC =
+    "Arithmetic in the SELECT list is supported over numeric aggregates "
+    "only, not over a MIN or MAX of a string, date or time column.";
+
+/*
+ * The operands of an EXPRESSION output are numbers.  A MIN or MAX of a
+ * string, date or time column is refused here, when the statement is
+ * prepared (compile()), so that the refusal does not depend on the rows:
+ * evaluate_expression_output() meets such a value only with the first
+ * group, after the header of the result, and never for an empty result.
+ * The type of the argument is found as having_aggregate_value() finds it.
+ */
+void
+ResultPrinter::check_expression_operands(const ConditionalExpression* expr)
+    const
+{
+  if (expr == NULL)
+    return;
+  switch (expr->op)
+  {
+  case T_MIN:
+  case T_MAX:
+  {
+    int fsp = 0;
+    if (string_arg_charset(expr->having_agg.arg) != NULL ||
+        expr_temporal(expr->having_agg.arg, fsp) != TemporalDisplay::NONE)
+      throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                                 EXPRESSION_OPERAND_NOT_NUMERIC);
+    return;
+  }
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+    check_expression_operands(expr->args.left);
+    check_expression_operands(expr->args.right);
+    return;
+  default:
+    return;
+  }
+}
+
+int
+ronsql_printer_internal::expression_result_scale(TokenKind op, int left,
+                                                 int right)
+{
+  if (left < 0 || right < 0)
+    return EXPRESSION_NOT_EXACT;
+  int scale = 0;
+  switch (op)
+  {
+  case T_PLUS:
+  case T_MINUS:
+    scale = (left > right) ? left : right;
+    break;
+  case T_MULTIPLY:
+    scale = left + right;
+    break;
+  case T_SLASH:
+    scale = left + 4;
+    break;
+  default:
+    ronsql_bug("A SELECT expression has an operator that is not +, -, * "
+               "or /.");
+  }
+  return (scale > EXPRESSION_MAX_SCALE) ? EXPRESSION_MAX_SCALE : scale;
+}
+
+void
+ResultPrinter::evaluate_expression_output(const ConditionalExpression* expr,
+                                          HavingValue& out, int& scale)
+{
+  scale = EXPRESSION_NOT_EXACT;
+  switch (expr->op)
+  {
+  case T_SUM:
+  case T_COUNT:
+  case T_MIN:
+  case T_MAX:
+    having_aggregate_value(expr->op, expr->having_agg.arg,
+                           expr->having_agg.agg_index, out);
+    // An integer result has no decimals; a double that is exact is a
+    // DECIMAL column's value at the scale of the column.
+    if (out.kind == HavingValue::Kind::EXACT)
+    {
+      const bool is_double =
+          m_regs_a[expr->having_agg.agg_index].type() ==
+          NdbDictionary::Column::Double;
+      scale = (is_double && expr->op != T_COUNT)
+                  ? exact_arg_scale(expr->having_agg.arg) : 0;
+    }
+    break;
+  case T_AVG:
+  {
+    // SUM / COUNT, as evaluate_having_value() computes it
+    HavingValue sum;
+    HavingValue count;
+    having_aggregate_value(T_SUM, expr->having_agg.arg,
+                           expr->having_agg.agg_index, sum);
+    having_aggregate_value(T_COUNT, NULL, expr->having_agg.agg_index2,
+                           count);
+    int sum_scale = EXPRESSION_NOT_EXACT;
+    if (sum.kind == HavingValue::Kind::EXACT)
+    {
+      const bool is_double =
+          m_regs_a[expr->having_agg.agg_index].type() ==
+          NdbDictionary::Column::Double;
+      sum_scale = is_double ? exact_arg_scale(expr->having_agg.arg) : 0;
+    }
+    having_arithmetic(T_SLASH, sum, count, out);
+    scale = expression_result_scale(T_SLASH, sum_scale, 0);
+    break;
+  }
+  case T_INT:
+    longlong2decimal(expr->constant_integer, out.exact());
+    scale = 0;
+    break;
+  case T_FLOAT:
+    // A literal with a fraction is a DECIMAL with the decimals written
+    evaluate_having_value(expr, out);
+    if (out.kind == HavingValue::Kind::EXACT)
+      scale = out.decimal()->frac;
+    break;
+  case T_PLUS:
+  case T_MINUS:
+  case T_MULTIPLY:
+  case T_SLASH:
+  {
+    if (expr->op == T_MINUS && expr->args.left == NULL)
+    {
+      evaluate_expression_output(expr->args.right, out, scale);
+      if (out.kind != HavingValue::Kind::NULL_VALUE)
+        having_negate(out);
+      break;
+    }
+    HavingValue left;
+    HavingValue right;
+    int left_scale = EXPRESSION_NOT_EXACT;
+    int right_scale = EXPRESSION_NOT_EXACT;
+    evaluate_expression_output(expr->args.left, left, left_scale);
+    evaluate_expression_output(expr->args.right, right, right_scale);
+    having_arithmetic(expr->op, left, right, out);
+    scale = expression_result_scale(expr->op, left_scale, right_scale);
+    break;
+  }
+  default:
+    ronsql_bug("A SELECT expression has a node that is not an aggregate, a "
+               "constant or arithmetic.");
+  }
+  // check_expression_operands() refuses these when the statement is
+  // prepared; this is for a value it did not foresee.
+  if (out.kind == HavingValue::Kind::STRING ||
+      out.kind == HavingValue::Kind::TEMPORAL)
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED,
+                               EXPRESSION_OPERAND_NOT_NUMERIC);
+  if (out.kind != HavingValue::Kind::EXACT)
+    scale = EXPRESSION_NOT_EXACT;
+}
+
+// Rounds the exact value of an EXPRESSION output to the decimals MySQL
+// shows, HALF_UP as MySQL rounds a DECIMAL.
+void
+ronsql_printer_internal::round_expression_value(HavingValue& value,
+                                                int scale)
+{
+  ronsql_require_bug(value.kind == HavingValue::Kind::EXACT && scale >= 0 &&
+                         scale <= EXPRESSION_MAX_SCALE,
+                     "A SELECT expression is rounded without an exact value "
+                     "or to a scale outside 0 to 30.");
+  if (decimal_round(value.decimal(), value.decimal(), scale, HALF_UP) >
+      E_DEC_TRUNCATED)
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::LIMIT,
+        "A SELECT expression is out of the DECIMAL range.");
+  value.clear_negative_zero();
+}
+
+void
+ResultPrinter::print_expression_result(std::ostream& out,
+                                       const ConditionalExpression* expr)
+{
+  HavingValue value;
+  int scale = EXPRESSION_NOT_EXACT;
+  evaluate_expression_output(expr, value, scale);
+  switch (value.kind)
+  {
+  case HavingValue::Kind::NULL_VALUE:
+    out << m_null_representation;
+    return;
+  case HavingValue::Kind::APPROX:
+    print_float_or_double(out, value.dbl, false);
+    return;
+  case HavingValue::Kind::EXACT:
+  {
+    round_expression_value(value, scale);
+    // 81 digits, a sign, a decimal point and the end of the string
+    char buffer[96];
+    int len = sizeof(buffer);
+    if (decimal2string(value.decimal(), buffer, &len) != E_DEC_OK)
+      throw RonSQLPermanentError(
+          RonSQLErrorClass::LIMIT,
+          "A SELECT expression is out of the DECIMAL range.");
+    out.write(buffer, len);
+    return;
+  }
+  default:
+    ronsql_bug("A SELECT expression has a value that is not a number.");
+  }
+}
+
+double
+ResultPrinter::expression_sort_key(const ConditionalExpression* expr)
+{
+  HavingValue value;
+  int scale = EXPRESSION_NOT_EXACT;
+  evaluate_expression_output(expr, value, scale);
+  switch (value.kind)
+  {
+  case HavingValue::Kind::NULL_VALUE:
+    return std::numeric_limits<double>::quiet_NaN();
+  case HavingValue::Kind::APPROX:
+    return value.dbl;
+  case HavingValue::Kind::EXACT:
+  {
+    round_expression_value(value, scale);
+    double key = 0.0;
+    decimal2double(value.decimal(), &key);
+    return key;
+  }
+  default:
+    ronsql_bug("A SELECT expression has a value that is not a number.");
+  }
+}
+
 static bool
 temporal_with_date(ResultPrinter::TemporalDisplay temporal)
 {
@@ -4220,8 +4541,26 @@ ResultPrinter::explain(std::basic_ostream<char>* out_stream)
         if (key->substr_pos != 0)
           print_substring_key(out, column_names[key->col_idx],
                               key->substr_pos, key->substr_len);
+        else if (key->extract_unit != 0)
+          print_extract_key(out, column_names[key->col_idx]);
         else
           out << quoted_identifier(column_names[key->col_idx]);
+      }
+      else if (spec.kind == OrderbySpec::Kind::EXPRESSION)
+      {
+        // RONDB-1124: the SELECT output that has this expression
+        const Outputs* named = NULL;
+        for (const Outputs* o = m_query->outputs; o != NULL && named == NULL;
+             o = o->next)
+        {
+          if (o->type == Outputs::Type::EXPRESSION &&
+              o->expression.expr == spec.expr)
+            named = o;
+        }
+        ronsql_require_bug(named != NULL,
+                           "A sort key is not an expression output.");
+        out << quoted_identifier(LexCString(named->output_name.str,
+                                            named->output_name.len));
       }
       else
       {

@@ -4,7 +4,7 @@
 # FOCUS: a join to a grouped CTE whose CTE lookup feeds an aggregation
 # (the main query's, or that of the CTE whose body holds the lookup).
 # DBSPJ sends the keys of a parent batch per owner node in one
-# CTE_LOOKUP_BATCH_REQ (at most 64 keys), and the owner feeds the hits
+# CTE_LOOKUP_BATCH_REQ (at most 990 keys), and the owner feeds the hits
 # and, for a LEFT JOIN, the NULL-extended rows of the misses itself.
 # The cases compare RonSQL with mysqld over thousands of parent rows
 # (lineitem, 3000 rows, several root batches per fragment), with hits

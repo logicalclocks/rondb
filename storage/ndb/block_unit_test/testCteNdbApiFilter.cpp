@@ -56,6 +56,15 @@
  *   - Test 39: a CTE with ORDER BY / LIMIT over a FLOAT or DOUBLE GROUP
  *     BY column that holds a NaN fails the query with 1869; the data
  *     nodes keep running.
+ *   - Test 40 (RONDB-1124): the filter of a CTE scan reads the result of
+ *     a CTE without GROUP BY as a linked column
+ *     (NdbQueryOptions::setCteScanLinkedCte), in the main query and in a
+ *     CTE body; a NULL result; the API's refusal without
+ *     CTE_EXPORT_SCALAR; nothing left in DBTC or DBSPJ.
+ *   - Test 41 (RONDB-1124): the filter of a CTE lookup reads a column of
+ *     the scanned CTE above it as a linked projection, and compares it
+ *     with a column of its own CTE: rows to the API and the lookup as
+ *     aggregation leaf, one projection and two, a NULL on either side.
  *
  * Schema (created via MySQL):
  *   filter_src(pk INT PK, grp INT, val BIGINT, tag CHAR(8))
@@ -67,6 +76,8 @@
  *   ck_probe (pk INT PK, good5 BINARY(5), bad5 BINARY(5),
  *             good6 BINARY(6), bad1 BINARY(1))   -- Tests 36-38
  *   ck_nan (pk INT PK, d DOUBLE, f FLOAT)        -- Test 39
+ *   cvc_src (pk INT PK, grp INT, a BIGINT NULL, b BIGINT NULL)
+ *   cvc_virtual (grp INT PK, total BIGINT NULL)  -- Test 41
  *
  * Test data (6 rows):
  *   (1, 1, 10, 'alpha')
@@ -174,6 +185,8 @@ createTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS ck_srow");
   sqlExec(conn, "DROP TABLE IF EXISTS ck_probe");
   sqlExec(conn, "DROP TABLE IF EXISTS ck_nan");
+  sqlExec(conn, "DROP TABLE IF EXISTS cvc_src");
+  sqlExec(conn, "DROP TABLE IF EXISTS cvc_virtual");
 
   /* Flat table for the baseline scan-filter tests (Tests 1-5). */
   if (sqlExec(conn,
@@ -278,6 +291,23 @@ createTestTables(MYSQL *conn)
       "  f FLOAT NOT NULL"
       ") ENGINE=NDB") != 0) return -1;
 
+  /* Test 41: two nullable columns to aggregate, so that the SUM of a
+   * group can be NULL in one CTE and not in the other, and a virtual
+   * table whose aggregate column is nullable.  The test seeds cvc_src. */
+  if (sqlExec(conn,
+      "CREATE TABLE cvc_src ("
+      "  pk INT NOT NULL PRIMARY KEY,"
+      "  grp INT NOT NULL,"
+      "  a BIGINT NULL,"
+      "  b BIGINT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  if (sqlExec(conn,
+      "CREATE TABLE cvc_virtual ("
+      "  grp INT NOT NULL PRIMARY KEY,"
+      "  total BIGINT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
   return 0;
 }
 
@@ -314,6 +344,8 @@ dropTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS ck_srow");
   sqlExec(conn, "DROP TABLE IF EXISTS ck_probe");
   sqlExec(conn, "DROP TABLE IF EXISTS ck_nan");
+  sqlExec(conn, "DROP TABLE IF EXISTS cvc_src");
+  sqlExec(conn, "DROP TABLE IF EXISTS cvc_virtual");
 }
 
 /* ------------------------------------------------------------------ */
@@ -7007,6 +7039,841 @@ testCteOrderByNanGroupKey(Ndb *ndb, MYSQL *conn)
 }
 
 /* ------------------------------------------------------------------ */
+/* Test 40: CTE_SCAN filter that reads the result of a scalar CTE      */
+/*          (RONDB-1124, NdbQueryOptions::setCteScanLinkedCte)         */
+/*                                                                     */
+/*   WITH cte0 AS (SELECT grp, SUM(val) AS total FROM cte_src          */
+/*                 GROUP BY grp),                                      */
+/*        cte1 AS (SELECT SUM(total) AS result FROM cte0)              */
+/*   SELECT grp, total FROM cte0 WHERE total > result * fraction       */
+/*                                                                     */
+/* The shape of TPC-H Q11 with its subquery as a CTE.  cte1 has no     */
+/* GROUP BY and is defined with CTE_EXPORT_SCALAR: its DBLQH owner on  */
+/* the DBTC node sends the result in JOIN_AGG_COMPLETE_CONF, DBTC      */
+/* sends it on to every DBSPJ worker with the READY signals, and       */
+/* DBSPJ appends it to the AttrInfo of the scan of cte0.  The filter   */
+/* then has result at linked position 0 and cte0's grp and total at 1  */
+/* and 2.                                                              */
+/*                                                                     */
+/* cte_src: 40 groups, one row each, val = grp, so total = grp and     */
+/* result = 820.                                                       */
+/*   (a) fraction 0.025: the limit is 20.5, groups 21 to 40;           */
+/*   (b) fraction 0.05:  the limit is 41, no group;                    */
+/*   (c) fraction 0:     the limit is 0, all 40 groups;                */
+/*   (d) as (a), with the filtered scan in the body of a third CTE     */
+/*       that depends on cte0 and cte1 and is fed by the scan (the     */
+/*       filter is then kept by DBLQH between the signals of the       */
+/*       feed):                                                        */
+/*         cte2 AS (SELECT grp, SUM(total) AS total FROM cte0          */
+/*                  WHERE total > result * 0.025 GROUP BY grp)         */
+/*         SELECT grp, total FROM cte2                                 */
+/*   (e) cte1 reads no group (its own scan of cte0 rejects them all):  */
+/*       result is NULL, travels as a NULL entry, and the filter's     */
+/*       NULL guard rejects every group;                               */
+/*   (f) cte1 defined without CTE_EXPORT_SCALAR: the API refuses the   */
+/*       query with 4579;                                              */
+/*   (g) cte_src empty: no group, no row, no error.                    */
+/* After the cases every data node is still started and DBTC and DBSPJ */
+/* hold nothing: the result travels in sections that each block must   */
+/* release.                                                            */
+/* ------------------------------------------------------------------ */
+
+struct LinkedCteCase {
+  const char *label;
+  double fraction;
+  bool viaCte2;      /* the filtered scan feeds a third CTE */
+  bool nullResult;   /* cte1 aggregates no group */
+  bool exportFlag;   /* cte1 defined with CTE_EXPORT_SCALAR */
+};
+
+static const int Err_LinkedCteNotScalar = 4579;
+
+/* Run one case.  Returns 0 with the rows read (each checked: total =
+ * grp, no group twice, groups marked in seen[1..numGroups]), 1 with
+ * *errorOut set when the query failed, -1 when it could not be built or
+ * a row was wrong (the reason is printed). */
+static int
+runLinkedCteScanFilter(Ndb *ndb, const LinkedCteCase &tc, int numGroups,
+                       bool *seen, Uint32 *rowCount, int *errorOut)
+{
+  *rowCount = 0;
+  *errorOut = 0;
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const NdbDictionary::Table *srcTab = dict->getTable(CTE_SRC_TABLE);
+  const NdbDictionary::Table *virtTab = dict->getTable(CTE_VIRTUAL_TABLE);
+  const NdbDictionary::Table *scalarTab =
+      dict->getTable(CTE_SCALAR_VIRTUAL_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || scalarTab == nullptr) {
+    printf("FAILED (%s: table lookup: %s)\n", tc.label,
+           dict->getNdbError().message);
+    return -1;
+  }
+  const NdbDictionary::Column *grpCol = virtTab->getColumn("grp");
+  const NdbDictionary::Column *totalCol = virtTab->getColumn("total");
+
+  /* cte0: grp, SUM(val). */
+  NdbAggregator cte0Agg(srcTab);
+  if (!cte0Agg.GroupBy("grp") || !cte0Agg.LoadColumn("val", 0) ||
+      !cte0Agg.Sum(0, 0) || !cte0Agg.Finalize()) {
+    printf("FAILED (%s: cte0Agg)\n", tc.label);
+    return -1;
+  }
+  /* cte1: SUM(total) over cte0, no GROUP BY. */
+  NdbAggregator cte1Agg(virtTab);
+  if (!cte1Agg.LoadLinkedColumn(1, 0, totalCol) || !cte1Agg.Sum(0, 0) ||
+      !cte1Agg.Finalize()) {
+    printf("FAILED (%s: cte1Agg)\n", tc.label);
+    return -1;
+  }
+  /* cte2 (case d): grp, SUM(total) over the groups of cte0 that pass. */
+  NdbAggregator cte2Agg(virtTab);
+  if (!cte2Agg.GroupByLinked(0, grpCol) ||
+      !cte2Agg.LoadLinkedColumn(1, 0, totalCol) || !cte2Agg.Sum(0, 0) ||
+      !cte2Agg.Finalize()) {
+    printf("FAILED (%s: cte2Agg)\n", tc.label);
+    return -1;
+  }
+
+  /* total > result * fraction.  cte1 has one aggregate, so result is at
+   * linked position 0, and cte0's own columns follow: grp at 1, total
+   * at 2.  A NULL result rejects the group (the load of a NULL entry
+   * into a register is an error).  The register branches are not
+   * inverted: branch_le rejects when total <= result * fraction. */
+  const Uint32 REJECT = 0;
+  const Uint32 posResult = 0;
+  const Uint32 posTotal = 2;
+  Uint32 codeBuf[64];
+  NdbInterpretedCode filterCode(virtTab, codeBuf,
+                                sizeof(codeBuf) / sizeof(codeBuf[0]));
+  if (filterCode.branch_linked_isnull(posResult, REJECT) != 0 ||
+      filterCode.read_linked_column_to_reg(
+          1, posTotal, Uint32(NdbDictionary::Column::Bigint)) != 0 ||
+      filterCode.read_linked_column_to_reg(
+          2, posResult, Uint32(NdbDictionary::Column::Bigint)) != 0 ||
+      filterCode.load_double_const(3, tc.fraction) != 0 ||
+      filterCode.mul_reg(2, 2, 3) != 0 ||
+      filterCode.branch_le(1, 2, REJECT) != 0 ||
+      filterCode.interpret_exit_ok() != 0 ||
+      filterCode.def_label(REJECT) != 0 ||
+      filterCode.interpret_exit_nok() != 0 ||
+      filterCode.finalise() != 0) {
+    printf("FAILED (%s: build filter: %s)\n", tc.label,
+           filterCode.getNdbError().message);
+    return -1;
+  }
+  /* Case (e): cte1's own scan of cte0 rejects every group.  Two words:
+   * DBLQH takes a filter of one word for the ExitOK stub of a scan
+   * without a filter and does not run it (runCteFilter). */
+  Uint32 rejectBuf[16];
+  NdbInterpretedCode rejectAll(virtTab, rejectBuf,
+                               sizeof(rejectBuf) / sizeof(rejectBuf[0]));
+  if (rejectAll.load_const_u16(1, 0) != 0 ||
+      rejectAll.interpret_exit_nok() != 0 || rejectAll.finalise() != 0) {
+    printf("FAILED (%s: build reject-all filter)\n", tc.label);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (%s: NdbQueryBuilder::create)\n", tc.label);
+    return -1;
+  }
+  qb->beginCteSubtree(0);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions opts;
+    opts.setMatchType(NdbQueryOptions::MatchNonNull);
+    opts.setAggregation(cte0Agg);
+    qb->readTuple(srcTab, key, &opts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(0, srcTab, cte0Agg);
+
+  qb->beginCteSubtree(1);
+  {
+    NdbQueryOptions opts;
+    opts.setAggregation(cte1Agg);
+    if (tc.nullResult) {
+      opts.setInterpretedCode(rejectAll);
+    }
+    qb->scanCte(0, 2, virtTab, &opts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(1, virtTab, cte1Agg, /*depMask=*/(1ULL << 0),
+                tc.exportFlag ? Uint32(QN_CteSubtreeNode::CTE_EXPORT_SCALAR)
+                              : 0);
+
+  NdbQueryOptions filterOpts;
+  if (filterOpts.setInterpretedCode(filterCode) != 0 ||
+      filterOpts.setCteScanLinkedCte(1) != 0) {
+    printf("FAILED (%s: filter options)\n", tc.label);
+    qb->destroy();
+    return -1;
+  }
+  if (tc.viaCte2) {
+    qb->beginCteSubtree(2);
+    {
+      filterOpts.setAggregation(cte2Agg);
+      qb->scanCte(0, 2, virtTab, &filterOpts);
+    }
+    qb->endCteSubtree();
+    qb->defineCte(2, virtTab, cte2Agg,
+                  /*depMask=*/(1ULL << 0) | (1ULL << 1));
+    if (qb->scanCte(2, 2, virtTab) == nullptr) {
+      printf("FAILED (%s: main scanCte(2): %s)\n", tc.label,
+             qb->getNdbError().message);
+      qb->destroy();
+      return -1;
+    }
+  } else if (qb->scanCte(0, 2, virtTab, &filterOpts) == nullptr) {
+    printf("FAILED (%s: main scanCte(0): %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (%s: prepare: %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (%s: startTransaction)\n", tc.label);
+    queryDef->destroy();
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (%s: createQuery: %s)\n", tc.label,
+           trans->getNdbError().message);
+    trans->close();
+    queryDef->destroy();
+    return -1;
+  }
+  const Uint32 mainOpNo = queryDef->getNoOfOperations() - 1;
+  NdbQueryOperation *mainOp = query->getQueryOperation(mainOpNo);
+  NdbRecAttr *raGrp = (mainOp != nullptr) ? mainOp->getValue("grp") : nullptr;
+  NdbRecAttr *raTotal =
+      (mainOp != nullptr) ? mainOp->getValue("total") : nullptr;
+  if (raGrp == nullptr || raTotal == nullptr) {
+    printf("FAILED (%s: getValue)\n", tc.label);
+    trans->close();
+    queryDef->destroy();
+    return -1;
+  }
+
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    /* The API's checks of the option report here. */
+    int code = query->getNdbError().code;
+    if (code == 0) code = trans->getNdbError().code;
+    *errorOut = code;
+    query->close();
+    trans->close();
+    queryDef->destroy();
+    return 1;
+  }
+
+  for (int g = 0; g <= numGroups; g++) seen[g] = false;
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {
+    (*rowCount)++;
+    const Int32 g = raGrp->int32_value();
+    const Int64 t = raTotal->int64_value();
+    if (g < 1 || g > numGroups || seen[g] || t != Int64(g)) {
+      printf("FAILED (%s: bad row grp=%d total=%lld at row %u)\n",
+             tc.label, g, (long long)t, *rowCount);
+      query->close();
+      trans->close();
+      queryDef->destroy();
+      return -1;
+    }
+    seen[g] = true;
+  }
+  int rc = 0;
+  if (outcome == NdbQuery::NextResult_error) {
+    *errorOut = query->getNdbError().code;
+    rc = 1;
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+static int
+testCteScanFilterLinkedCte(Ndb *ndb, MYSQL *conn)
+{
+  const int NUM_GROUPS = 40;
+  printf("Test 40: CTE_SCAN filter that reads a scalar CTE ... ");
+  fflush(stdout);
+
+  /* getNumDbNodes() also connects restarter to the management server. */
+  NdbRestarter restarter(g_connectString);
+  if (restarter.getNumDbNodes() < 0) {
+    printf("FAILED (no data node count from the management server)\n");
+    return -1;
+  }
+
+  /* Earlier tests seed cte_src with other rows. */
+  if (sqlExec(conn, "DELETE FROM cte_src") != 0) {
+    printf("FAILED (delete)\n");
+    return -1;
+  }
+  {
+    char sql[2048];
+    int pos = snprintf(sql, sizeof(sql), "INSERT INTO cte_src VALUES ");
+    for (int g = 1; g <= NUM_GROUPS; g++) {
+      pos += snprintf(sql + pos, sizeof(sql) - pos, "%s(%d,%d,%d)",
+                      (g == 1) ? "" : ",", g, g, g);
+    }
+    if (sqlExec(conn, sql) != 0) {
+      printf("FAILED (seed)\n");
+      return -1;
+    }
+  }
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(CTE_SRC_TABLE);
+  dict->invalidateTable(CTE_VIRTUAL_TABLE);
+  dict->invalidateTable(CTE_SCALAR_VIRTUAL_TABLE);
+
+  std::map<int, int> nodesBefore;
+  if (!readStartedNodeConnections(restarter, nodesBefore, "Test 40")) {
+    printf("FAILED (data nodes not started before the test)\n");
+    return -1;
+  }
+
+  /* result = 820.  firstKept: the first group that passes, groups from
+   * it to NUM_GROUPS pass; NUM_GROUPS + 1 when none does. */
+  struct Expect {
+    LinkedCteCase tc;
+    int firstKept;
+  };
+  static const Expect cases[] = {
+      {{"a: fraction 0.025", 0.025, false, false, true}, 21},
+      {{"b: fraction 0.05", 0.05, false, false, true}, NUM_GROUPS + 1},
+      {{"c: fraction 0", 0.0, false, false, true}, 1},
+      {{"d: in a CTE body", 0.025, true, false, true}, 21},
+      {{"e: NULL result", 0.0, false, true, true}, NUM_GROUPS + 1},
+  };
+  bool seen[NUM_GROUPS + 1];
+  Uint32 rows = 0;
+  int error = 0;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const Expect &e = cases[i];
+    const int rc =
+        runLinkedCteScanFilter(ndb, e.tc, NUM_GROUPS, seen, &rows, &error);
+    if (rc < 0) return -1;
+    if (rc != 0) {
+      printf("FAILED (%s: error %d)\n", e.tc.label, error);
+      return -1;
+    }
+    const Uint32 expected = Uint32(NUM_GROUPS + 1 - e.firstKept);
+    if (rows != expected) {
+      printf("FAILED (%s: expected %u rows, got %u)\n", e.tc.label,
+             expected, rows);
+      return -1;
+    }
+    for (int g = 1; g <= NUM_GROUPS; g++) {
+      if (seen[g] != (g >= e.firstKept)) {
+        printf("FAILED (%s: group %d %s)\n", e.tc.label, g,
+               seen[g] ? "passed the filter" : "is missing");
+        return -1;
+      }
+    }
+  }
+
+  /* (f) Without CTE_EXPORT_SCALAR on cte1 the API refuses the query. */
+  {
+    const LinkedCteCase tc = {"f: no CTE_EXPORT_SCALAR", 0.025, false, false,
+                              false};
+    const int rc =
+        runLinkedCteScanFilter(ndb, tc, NUM_GROUPS, seen, &rows, &error);
+    if (rc < 0) return -1;
+    if (rc != 1 || error != Err_LinkedCteNotScalar) {
+      printf("FAILED (%s: expected error %d, got %s%d, %u rows)\n",
+             tc.label, Err_LinkedCteNotScalar, (rc == 1) ? "error " : "rc ",
+             (rc == 1) ? error : rc, rows);
+      return -1;
+    }
+  }
+
+  /* (g) No rows: cte0 has no group, cte1's result is NULL. */
+  if (sqlExec(conn, "DELETE FROM cte_src") != 0) {
+    printf("FAILED (delete for the empty case)\n");
+    return -1;
+  }
+  {
+    const LinkedCteCase tc = {"g: empty table", 0.0, false, false, true};
+    const int rc =
+        runLinkedCteScanFilter(ndb, tc, NUM_GROUPS, seen, &rows, &error);
+    if (rc < 0) return -1;
+    if (rc != 0 || rows != 0) {
+      printf("FAILED (%s: expected no row and no error, got error %d, "
+             "%u rows)\n", tc.label, error, rows);
+      return -1;
+    }
+  }
+
+  if (e23CheckDataNodes(restarter, nodesBefore, "Test 40") != 0) return -1;
+
+  printf("OK (20, 0 and 40 of 40 groups; in a CTE body 20; NULL result 0; "
+         "error %d without the flag; empty table 0; data nodes up)\n",
+         Err_LinkedCteNotScalar);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Test 41: CTE_LOOKUP filter that reads a column of the scanned CTE   */
+/*          above it (RONDB-1124)                                      */
+/*                                                                     */
+/*   WITH cte0 AS (SELECT grp, SUM(a) AS total FROM cvc_src            */
+/*                 GROUP BY grp),                                      */
+/*        cte1 AS (SELECT grp, SUM(b) AS total FROM cvc_src            */
+/*                 GROUP BY grp)                                       */
+/*   SELECT cte0.grp, cte0.total, cte1.total                           */
+/*   FROM cte0 JOIN cte1 ON cte1.grp = cte0.grp                        */
+/*   WHERE cte0.total > cte1.total          (also = and <)             */
+/*                                                                     */
+/* The main query scans cte0 and looks up cte1 by grp.  The lookup     */
+/* takes cte0.total as a linked projection (addLinkedProjection), and  */
+/* its filter compares that value with cte1.total.  DBSPJ expands the  */
+/* projection from the row of the scan, as it does for a stored        */
+/* parent, and DBLQH puts it in front of the group's own columns in    */
+/* the filter's linked buffer.  With one projection cte0.total is at   */
+/* position 0 and cte1's grp and total at 1 and 2; with cte0.grp       */
+/* projected first, at 1, and 2 and 3.                                 */
+/*                                                                     */
+/* This is what a comparison between the outputs of two CTEs in        */
+/* RonSQL needs from the data nodes and the NDB API (the shape of      */
+/* TPC-H Q17 and Q2 without their third CTE).  No other test has a     */
+/* lookup's filter read a column of a scanned CTE; testCteNdbApi Test  */
+/* 21 reads one in an aggregation.                                     */
+/*                                                                     */
+/* cvc_src: 40 groups, one row each.  With c = grp modulo 5:           */
+/*   c = 0: a = grp,     b = grp      cte0.total = cte1.total          */
+/*   c = 1: a = 2 * grp, b = grp      cte0.total > cte1.total          */
+/*   c = 2: a = grp,     b = 2 * grp  cte0.total < cte1.total          */
+/*   c = 3: a = NULL,    b = grp      cte0.total is NULL               */
+/*   c = 4: a = grp,     b = NULL     cte1.total is NULL               */
+/* Each operator keeps the 8 groups of its class; a NULL on either     */
+/* side passes none (the filter guards both entries before it loads    */
+/* them into registers).                                               */
+/*   (a) >, one projection, rows to the API;                           */
+/*   (b) =, one projection, rows to the API;                           */
+/*   (c) <, two projections, rows to the API;                          */
+/*   (d) >, two projections, the lookup is the aggregation leaf:       */
+/*       COUNT(*), SUM(cte0.total), SUM(cte1.total) over what passes;  */
+/*   (e) <, one projection, the lookup is the aggregation leaf.        */
+/* After the cases every data node is still started and DBTC and DBSPJ */
+/* hold nothing.                                                       */
+/* ------------------------------------------------------------------ */
+
+struct CteVsCteCase {
+  const char *label;
+  int op;              /* 1: cte0.total > cte1.total, 0: =, -1: < */
+  bool twoProjections; /* cte0.grp is projected before cte0.total */
+  bool aggregate;      /* the lookup is the aggregation leaf */
+};
+
+static const int CVC_NUM_GROUPS = 40;
+
+/* The class of a group that the operator keeps. */
+static int
+cvcKeptClass(int op)
+{
+  return (op > 0) ? 1 : ((op == 0) ? 0 : 2);
+}
+
+/* cte0.total and cte1.total of a group whose totals are not NULL. */
+static Int64
+cvcTotalA(int grp)
+{
+  return (grp % 5 == 1) ? Int64(2) * grp : Int64(grp);
+}
+
+static Int64
+cvcTotalB(int grp)
+{
+  return (grp % 5 == 2) ? Int64(2) * grp : Int64(grp);
+}
+
+/* Run one case.  Returns 0 when the query ran: for a case with rows,
+ * *rowCount rows, each checked (its group is of the kept class and not
+ * seen before, both totals are right); for an aggregating case the
+ * three results in agg[0..2].  Returns 1 with *errorOut set when the
+ * query failed, -1 when it could not be built or a row was wrong (the
+ * reason is printed). */
+static int
+runCteLookupFilterParentCte(Ndb *ndb, const CteVsCteCase &tc,
+                            Uint32 *rowCount, Int64 *agg, int *errorOut)
+{
+  *rowCount = 0;
+  *errorOut = 0;
+  agg[0] = agg[1] = agg[2] = -1;
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const NdbDictionary::Table *srcTab = dict->getTable("cvc_src");
+  const NdbDictionary::Table *virtTab = dict->getTable("cvc_virtual");
+  if (srcTab == nullptr || virtTab == nullptr) {
+    printf("FAILED (%s: table lookup: %s)\n", tc.label,
+           dict->getNdbError().message);
+    return -1;
+  }
+  const NdbDictionary::Column *totalCol = virtTab->getColumn("total");
+
+  /* cte0: grp, SUM(a).  cte1: grp, SUM(b). */
+  NdbAggregator cte0Agg(srcTab);
+  if (!cte0Agg.GroupBy("grp") || !cte0Agg.LoadColumn("a", 0) ||
+      !cte0Agg.Sum(0, 0) || !cte0Agg.Finalize()) {
+    printf("FAILED (%s: cte0Agg: %s)\n", tc.label,
+           cte0Agg.GetError().err_msg_);
+    return -1;
+  }
+  NdbAggregator cte1Agg(srcTab);
+  if (!cte1Agg.GroupBy("grp") || !cte1Agg.LoadColumn("b", 0) ||
+      !cte1Agg.Sum(0, 0) || !cte1Agg.Finalize()) {
+    printf("FAILED (%s: cte1Agg: %s)\n", tc.label,
+           cte1Agg.GetError().err_msg_);
+    return -1;
+  }
+
+  /* Positions in the linked buffer of the lookup: the projections of
+   * the parent first, in the order they are added, then cte1's own grp
+   * and total. */
+  const Uint32 numProjections = tc.twoProjections ? 2 : 1;
+  const Uint32 posParentTotal = numProjections - 1;
+  const Uint32 posOwnTotal = numProjections + 1;
+
+  /* The register branches are not inverted: branch_le(1, 2) rejects
+   * when cte0.total <= cte1.total, which keeps >. */
+  const Uint32 REJECT = 0;
+  Uint32 codeBuf[64];
+  NdbInterpretedCode filterCode(virtTab, codeBuf,
+                                sizeof(codeBuf) / sizeof(codeBuf[0]));
+  int rcBuild = 0;
+  rcBuild |= filterCode.branch_linked_isnull(posParentTotal, REJECT);
+  rcBuild |= filterCode.branch_linked_isnull(posOwnTotal, REJECT);
+  rcBuild |= filterCode.read_linked_column_to_reg(
+      1, posParentTotal, Uint32(NdbDictionary::Column::Bigint));
+  rcBuild |= filterCode.read_linked_column_to_reg(
+      2, posOwnTotal, Uint32(NdbDictionary::Column::Bigint));
+  if (tc.op > 0) {
+    rcBuild |= filterCode.branch_le(1, 2, REJECT);
+  } else if (tc.op == 0) {
+    rcBuild |= filterCode.branch_ne(1, 2, REJECT);
+  } else {
+    rcBuild |= filterCode.branch_ge(1, 2, REJECT);
+  }
+  rcBuild |= filterCode.interpret_exit_ok();
+  rcBuild |= filterCode.def_label(REJECT);
+  rcBuild |= filterCode.interpret_exit_nok();
+  rcBuild |= filterCode.finalise();
+  if (rcBuild != 0) {
+    printf("FAILED (%s: build filter: %s)\n", tc.label,
+           filterCode.getNdbError().message);
+    return -1;
+  }
+
+  /* COUNT(*), SUM(cte0.total), SUM(cte1.total) on the lookup.  Both
+   * totals are not NULL in a row that passed the filter, so the count
+   * of the first is the count of the rows.  Built for every case and
+   * attached in the aggregating ones. */
+  NdbAggregator mainAgg(virtTab);
+  if (!mainAgg.LoadLinkedColumn(posParentTotal, 0, totalCol) ||
+      !mainAgg.LoadLinkedColumn(posOwnTotal, 1, totalCol) ||
+      !mainAgg.Count(0, 0) || !mainAgg.Sum(1, 0) || !mainAgg.Sum(2, 1) ||
+      !mainAgg.Finalize()) {
+    printf("FAILED (%s: mainAgg: %s)\n", tc.label,
+           mainAgg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (%s: NdbQueryBuilder::create)\n", tc.label);
+    return -1;
+  }
+  qb->beginCteSubtree(0);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions opts;
+    opts.setMatchType(NdbQueryOptions::MatchNonNull);
+    opts.setAggregation(cte0Agg);
+    qb->readTuple(srcTab, key, &opts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(0, srcTab, cte0Agg);
+
+  qb->beginCteSubtree(1);
+  {
+    const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab);
+    const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+    NdbQueryOptions opts;
+    opts.setMatchType(NdbQueryOptions::MatchNonNull);
+    opts.setAggregation(cte1Agg);
+    qb->readTuple(srcTab, key, &opts);
+  }
+  qb->endCteSubtree();
+  qb->defineCte(1, srcTab, cte1Agg);
+
+  /* Main query: scan of cte0, lookup of cte1 by grp below it. */
+  const NdbQueryCteScanOperationDef *mainRoot = qb->scanCte(0, 2, virtTab);
+  if (mainRoot == nullptr) {
+    printf("FAILED (%s: main scanCte(0): %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbLinkedOperand *linkedGrp = qb->linkedValue(mainRoot, "grp");
+  const NdbLinkedOperand *linkedTotal = qb->linkedValue(mainRoot, "total");
+  if (linkedGrp == nullptr || linkedTotal == nullptr) {
+    printf("FAILED (%s: linkedValue: %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryOperand *lookupKey[] = { linkedGrp, nullptr };
+  NdbQueryOptions lookupOpts;
+  lookupOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  if (lookupOpts.setInterpretedCode(filterCode) != 0 ||
+      (tc.twoProjections && lookupOpts.addLinkedProjection(linkedGrp) != 0) ||
+      lookupOpts.addLinkedProjection(linkedTotal) != 0 ||
+      (tc.aggregate && lookupOpts.setAggregation(mainAgg) != 0)) {
+    printf("FAILED (%s: lookup options)\n", tc.label);
+    qb->destroy();
+    return -1;
+  }
+  if (qb->lookupCte(1, 2, virtTab, lookupKey, &lookupOpts) == nullptr) {
+    printf("FAILED (%s: lookupCte(1): %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (%s: prepare: %s)\n", tc.label,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (%s: startTransaction)\n", tc.label);
+    queryDef->destroy();
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (%s: createQuery: %s)\n", tc.label,
+           trans->getNdbError().message);
+    trans->close();
+    queryDef->destroy();
+    return -1;
+  }
+
+  /* Rows to the API: read both operations.  An aggregating query takes
+   * no getValue (the aggregator carries the result). */
+  NdbRecAttr *raGrp = nullptr;
+  NdbRecAttr *raTotalA = nullptr;
+  NdbRecAttr *raTotalB = nullptr;
+  if (!tc.aggregate) {
+    const Uint32 numOps = queryDef->getNoOfOperations();
+    NdbQueryOperation *rootOp = query->getQueryOperation(numOps - 2);
+    NdbQueryOperation *lookupOp = query->getQueryOperation(numOps - 1);
+    if (rootOp != nullptr) {
+      raGrp = rootOp->getValue("grp");
+      raTotalA = rootOp->getValue("total");
+    }
+    if (lookupOp != nullptr) {
+      (void)lookupOp->getValue("grp");
+      raTotalB = lookupOp->getValue("total");
+    }
+    if (raGrp == nullptr || raTotalA == nullptr || raTotalB == nullptr) {
+      printf("FAILED (%s: getValue)\n", tc.label);
+      trans->close();
+      queryDef->destroy();
+      return -1;
+    }
+  }
+
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    int code = query->getNdbError().code;
+    if (code == 0) code = trans->getNdbError().code;
+    *errorOut = code;
+    query->close();
+    trans->close();
+    queryDef->destroy();
+    return 1;
+  }
+
+  bool seen[CVC_NUM_GROUPS + 1];
+  for (int g = 0; g <= CVC_NUM_GROUPS; g++) seen[g] = false;
+  const int keptClass = cvcKeptClass(tc.op);
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {
+    if (tc.aggregate) continue;
+    (*rowCount)++;
+    const Int32 g = raGrp->int32_value();
+    const bool bad =
+        g < 1 || g > CVC_NUM_GROUPS || seen[g] || (g % 5) != keptClass ||
+        raTotalA->isNULL() != 0 || raTotalB->isNULL() != 0 ||
+        raTotalA->int64_value() != cvcTotalA(g) ||
+        raTotalB->int64_value() != cvcTotalB(g);
+    if (bad) {
+      printf("FAILED (%s: bad row grp=%d cte0.total=%lld%s "
+             "cte1.total=%lld%s at row %u)\n",
+             tc.label, g, (long long)raTotalA->int64_value(),
+             (raTotalA->isNULL() != 0) ? " (NULL)" : "",
+             (long long)raTotalB->int64_value(),
+             (raTotalB->isNULL() != 0) ? " (NULL)" : "", *rowCount);
+      query->close();
+      trans->close();
+      queryDef->destroy();
+      return -1;
+    }
+    seen[g] = true;
+  }
+  int rc = 0;
+  if (outcome == NdbQuery::NextResult_error) {
+    *errorOut = query->getNdbError().code;
+    rc = 1;
+  } else if (tc.aggregate) {
+    NdbAggregator *resultAgg = query->getAggregator();
+    if (resultAgg == nullptr) {
+      printf("FAILED (%s: getAggregator)\n", tc.label);
+      rc = -1;
+    } else {
+      NdbAggregator::ResultRecord rec = resultAgg->FetchResultRecord();
+      if (rec.end()) {
+        printf("FAILED (%s: no aggregation result)\n", tc.label);
+        rc = -1;
+      } else {
+        for (int i = 0; i < 3; i++) {
+          NdbAggregator::Result res = rec.FetchAggregationResult();
+          agg[i] = res.is_null() ? -1 : res.data_int64();
+        }
+      }
+    }
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+static int
+testCteLookupFilterParentCte(Ndb *ndb, MYSQL *conn)
+{
+  printf("Test 41: CTE_LOOKUP filter that reads the scanned CTE above "
+         "it ... ");
+  fflush(stdout);
+
+  /* getNumDbNodes() also connects restarter to the management server. */
+  NdbRestarter restarter(g_connectString);
+  if (restarter.getNumDbNodes() < 0) {
+    printf("FAILED (no data node count from the management server)\n");
+    return -1;
+  }
+
+  if (sqlExec(conn, "DELETE FROM cvc_src") != 0) {
+    printf("FAILED (delete)\n");
+    return -1;
+  }
+  {
+    char sql[4096];
+    int pos = snprintf(sql, sizeof(sql), "INSERT INTO cvc_src VALUES ");
+    for (int g = 1; g <= CVC_NUM_GROUPS; g++) {
+      const char *sep = (g == 1) ? "" : ",";
+      const int c = g % 5;
+      if (c == 3) {
+        pos += snprintf(sql + pos, sizeof(sql) - pos, "%s(%d,%d,NULL,%d)",
+                        sep, g, g, g);
+      } else if (c == 4) {
+        pos += snprintf(sql + pos, sizeof(sql) - pos, "%s(%d,%d,%d,NULL)",
+                        sep, g, g, g);
+      } else {
+        pos += snprintf(sql + pos, sizeof(sql) - pos, "%s(%d,%d,%lld,%lld)",
+                        sep, g, g, (long long)cvcTotalA(g),
+                        (long long)cvcTotalB(g));
+      }
+    }
+    if (sqlExec(conn, sql) != 0) {
+      printf("FAILED (seed)\n");
+      return -1;
+    }
+  }
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable("cvc_src");
+  dict->invalidateTable("cvc_virtual");
+
+  std::map<int, int> nodesBefore;
+  if (!readStartedNodeConnections(restarter, nodesBefore, "Test 41")) {
+    printf("FAILED (data nodes not started before the test)\n");
+    return -1;
+  }
+
+  static const CteVsCteCase cases[] = {
+      {"a: >, one projection, rows", 1, false, false},
+      {"b: =, one projection, rows", 0, false, false},
+      {"c: <, two projections, rows", -1, true, false},
+      {"d: >, two projections, aggregated", 1, true, true},
+      {"e: <, one projection, aggregated", -1, false, true},
+  };
+  const Uint32 keptRows = Uint32(CVC_NUM_GROUPS / 5);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const CteVsCteCase &tc = cases[i];
+    Uint32 rows = 0;
+    Int64 agg[3];
+    int error = 0;
+    const int rc = runCteLookupFilterParentCte(ndb, tc, &rows, agg, &error);
+    if (rc < 0) return -1;
+    if (rc != 0) {
+      printf("FAILED (%s: error %d)\n", tc.label, error);
+      return -1;
+    }
+    if (!tc.aggregate) {
+      /* Each row was checked; all groups of the class must be there. */
+      if (rows != keptRows) {
+        printf("FAILED (%s: expected %u rows, got %u)\n", tc.label,
+               keptRows, rows);
+        return -1;
+      }
+      continue;
+    }
+    Int64 sumA = 0;
+    Int64 sumB = 0;
+    const int keptClass = cvcKeptClass(tc.op);
+    for (int g = 1; g <= CVC_NUM_GROUPS; g++) {
+      if (g % 5 != keptClass) continue;
+      sumA += cvcTotalA(g);
+      sumB += cvcTotalB(g);
+    }
+    if (agg[0] != Int64(keptRows) || agg[1] != sumA || agg[2] != sumB) {
+      printf("FAILED (%s: expected COUNT=%u SUM(cte0.total)=%lld "
+             "SUM(cte1.total)=%lld, got %lld, %lld, %lld)\n",
+             tc.label, keptRows, (long long)sumA, (long long)sumB,
+             (long long)agg[0], (long long)agg[1], (long long)agg[2]);
+      return -1;
+    }
+  }
+
+  if (e23CheckDataNodes(restarter, nodesBefore, "Test 41") != 0) return -1;
+
+  printf("OK (8 of 40 groups for each of >, = and <, with one and two "
+         "projections, as rows and aggregated; data nodes up)\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -7055,6 +7922,8 @@ static const TestEntry g_tests[] = {
     { 37, testCteLookupKeyPrefixPastValueOneOwner },
     { 38, testCteSingleRowProbePrefixPastValue },
     { 39, testCteOrderByNanGroupKey },
+    { 40, testCteScanFilterLinkedCte },
+    { 41, testCteLookupFilterParentCte },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 
@@ -7080,7 +7949,7 @@ int main(int argc, char **argv)
       return 0;
     }
   }
-  /* NdbRestarter in Tests 30-31, 33-39 */
+  /* NdbRestarter in Tests 30-31, 33-40 */
   g_connectString = connectString;
 
   if (onlyTest != -1) {

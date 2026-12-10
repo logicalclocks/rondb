@@ -551,6 +551,10 @@ static const int Err_SendFailed = 4002;
 static const int Err_FunctionNotImplemented = 4003;
 static const int Err_SubstrNotSupported = 4576;
 static const int Err_ExistenceJoinNotSupported = 4577;
+static const int Err_CteScanLinkedCteNotSupported = 4578;
+static const int Err_GroupKeyExtractNotSupported = 4580;
+static const int Err_CteScanLinkedCteNotScalar = 4579;
+static const int Err_SemiJoinNotSupported = 4581;
 static const int Err_UnknownColumn = 4004;
 static const int Err_ReceiveTimedOut = 4008;
 static const int Err_NodeFailCausedAbort = 4028;
@@ -2878,6 +2882,9 @@ NdbQueryImpl::NdbQueryImpl(NdbTransaction &trans,
       m_pendingWorkers(0),
       m_workerCount(0),
       m_fragsPerWorker(0),
+      m_parallelScans(0),
+      m_parallelScansAsked(false),
+      m_hasCteScanOp(false),
       m_workers(nullptr),
       m_applFrags(),
       m_finalWorkers(0),
@@ -3875,6 +3882,27 @@ int NdbQueryImpl::prepareSend() {
     const NdbDictionary::Table &rootTable =
         static_cast<const NdbDictionary::Table &>(getFragRoutingTable());
 
+    /**
+     * NdbQueryOptions::setParallelScans: the number is the query's, so any
+     * scan operation that asks does it for the query (the root may be a
+     * CTE scan or lookup, which takes no such option). Needed below for
+     * the workers and for the result buffers, and in doSend().
+     */
+    m_parallelScansAsked = false;
+    m_hasCteScanOp = false;
+    m_parallelScans = 0;
+    for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+      const NdbQueryOperationDefImpl &opDef =
+          getQueryDef().getQueryOperation(i);
+      if (!m_parallelScansAsked && opDef.getOptions().hasParallelScans()) {
+        m_parallelScansAsked = true;
+        m_parallelScans = opDef.getOptions().getParallelScans();
+      }
+      if (opDef.getType() == NdbQueryOperationDef::CteScan) {
+        m_hasCteScanOp = true;
+      }
+    }
+
     /* For CTE compound queries the root scan is not op[0] — CTE subtree
      * containers precede it. The constructor initializes m_parallelism
      * based on opNo==0, giving the actual root Parallelism_adaptive
@@ -3973,29 +4001,37 @@ int NdbQueryImpl::prepareSend() {
        * fixed cost (fewer DBSPJ requests / API receivers; the fragments
        * of a bundle are still scanned by their owning LDM threads).
        * K is a power of two (normalized by the setter), clamped here to
-       * a divisor of the per-node fragment count. Requires all data nodes
-       * on ndbd_support_joinagg_frags_per_worker().
+       * 8 and to a divisor of the per-node fragment count, or, for a
+       * query that asks for parallel scans, to a divisor of the root's
+       * fragments (below). Requires all data nodes on
+       * ndbd_support_joinagg_frags_per_worker().
        *
        * Queries containing a CTE_SCAN (scanCte) operation stay pinned
-       * to 1: DBSPJ's cte_scan_start maps each request's single
-       * m_rootFragId onto a data-node CTE partition (virtual
-       * fragments), and a bundled fragment set would leave partitions
-       * unscanned. CTE bodies probed only via CTE_LOOKUP bundle fine —
-       * the DBSPJ CTE-root scan handles the MultiFrag fragId list.
+       * to 1 while a data node is older than
+       * ndbd_support_parallel_scans(): its DBSPJ maps each request's
+       * single m_rootFragId onto a data-node CTE partition, and a
+       * bundled fragment set would leave partitions unscanned. From
+       * that version DBSPJ's cte_scan_start gives every part of a CTE
+       * to the request that holds the matching fragment of the routing
+       * table, whatever the fragments of a request. CTE bodies probed
+       * only via CTE_LOOKUP bundle fine — the DBSPJ CTE-root scan
+       * handles the MultiFrag fragId list.
+       *
+       * NdbQueryOptions::setParallelScans on the root operation does not
+       * change the workers prepared here: the query may run that many
+       * fragment scans at once, and DBTC, which knows the number when
+       * the data nodes pick it, puts the root fragments into no more
+       * DBSPJ requests than that (doSend, ScanTabReq::makeParallelScans).
+       * The workers DBTC does not use end with an empty result.
        */
       m_fragsPerWorker = 1;
-      const Uint32 optFrags =
-          rootOp.getQueryOperationDef().getOptions().getFragsPerWorker();
-      bool hasCteScanOp = false;
-      if (optFrags > 1 && getQueryDef().getNumCtes() > 0) {
-        for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
-          if (getQueryDef().getQueryOperation(i).getType() ==
-              NdbQueryOperationDef::CteScan) {
-            hasCteScanOp = true;
-            break;
-          }
-        }
-      }
+      const NdbQueryOptionsImpl &rootOptions =
+          rootOp.getQueryOperationDef().getOptions();
+      const Uint32 optFrags = rootOptions.getFragsPerWorker();
+      const bool hasCteScanOp =
+          m_hasCteScanOp && getQueryDef().getNumCtes() > 0 &&
+          !ndbd_support_parallel_scans(
+              m_transaction.getNdb()->getMinDbNodeVersion());
       if (optFrags > 1 && !hasCteScanOp &&
           ndbd_support_joinagg_frags_per_worker(
               m_transaction.getNdb()->getMinDbNodeVersion())) {
@@ -4008,9 +4044,37 @@ int NdbQueryImpl::prepareSend() {
         if ((rootFragments % cnt) == 0) {
           const Uint32 fragsPerNode = rootFragments / cnt;
           Uint32 frags = optFrags;
-          while (frags > 1 &&
-                 (frags > fragsPerNode || (fragsPerNode % frags) != 0)) {
-            frags /= 2;  // keep a power of two for the wire encoding
+          /**
+           * A worker with more fragments than one data node holds: its
+           * DBSPJ request then holds root fragments of several nodes,
+           * and the DBSPJ work of the query runs on fewer nodes, on one
+           * with all the fragments in one worker. DBTC makes such
+           * requests for a query that asks for parallel scans, when
+           * every data node knows them (ndbd_support_parallel_scans);
+           * it takes the size from the workers prepared here, so the
+           * size must divide the root fragments. Else the worker is
+           * clamped to a divisor of the fragments of one node.
+           */
+          const bool mayExceedNode =
+              m_parallelScansAsked &&
+              ndbd_support_parallel_scans(
+                  m_transaction.getNdb()->getMinDbNodeVersion());
+          if (mayExceedNode) {
+            while (frags > fragsPerNode &&
+                   (frags > rootFragments || (rootFragments % frags) != 0)) {
+              frags /= 2;
+            }
+            if (frags <= fragsPerNode) {
+              while (frags > 1 && (fragsPerNode % frags) != 0) {
+                frags /= 2;
+              }
+            }
+          } else {
+            /* At most 8: all that the wire carries (2-bit log2) */
+            while (frags > 1 && (frags > 8 || frags > fragsPerNode ||
+                                 (fragsPerNode % frags) != 0)) {
+              frags /= 2;  // keep a power of two for the wire encoding
+            }
           }
           m_fragsPerWorker = frags;
         }
@@ -4179,6 +4243,38 @@ int NdbQueryImpl::prepareSend() {
     for (Uint32 w = 0; w < m_workerCount; w++) {
       DEB_CTE_API("prepareSend: worker[%u] receiverId=0x%x\n",
                   w, m_workers[w].getReceiverId());
+    }
+  }
+
+  /* RONDB-1124 (NdbQueryOptions::setCteScanLinkedCte): the filter of a
+   * scanCte reads the result of another CTE.  That CTE must be one of the
+   * query, without GROUP BY and defined to send its result on; and every
+   * data node must know the option: an older DBSPJ refuses the tree node,
+   * an older DBTC or DBLQH never sends the result. */
+  for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+    const NdbQueryOperationDefImpl &def = getQueryDef().getQueryOperation(i);
+    if (def.getType() != NdbQueryOperationDef::CteScan ||
+        !def.getOptions().hasCteScanLinkedCte()) {
+      continue;
+    }
+    const Uint32 linkedCteId = def.getOptions().getCteScanLinkedCteId();
+    bool scalar = false;
+    for (Uint32 c = 0; c < getQueryDef().getNumCtes(); c++) {
+      const NdbQueryDefImpl::CteDefInfo &cteDef = getQueryDef().getCteDef(c);
+      if (cteDef.cteId == linkedCteId) {
+        scalar = (cteDef.gbColumns.size() == 0 &&
+                  (cteDef.flags & QN_CteSubtreeNode::CTE_EXPORT_SCALAR) != 0);
+        break;
+      }
+    }
+    if (!scalar) {
+      setErrorCode(Err_CteScanLinkedCteNotScalar);
+      return -1;
+    }
+    if (!ndbd_support_cte_scan_linked_cte(
+            m_transaction.getNdb()->getMinDbNodeVersion())) {
+      setErrorCode(Err_CteScanLinkedCteNotSupported);
+      return -1;
     }
   }
 
@@ -4583,6 +4679,14 @@ int NdbQueryImpl::prepareAggregation() {
     setErrorCode(Err_SubstrNotSupported);
     return -1;
   }
+  /* NdbAggregator::GroupByExtract / GroupByLinkedExtract: the same for
+   * a kOpGroupKeyExtract word. */
+  if (m_aggregator != nullptr && m_aggregator->uses_group_key_extract() &&
+      !ndbd_support_group_key_extract(
+          m_transaction.getNdb()->getMinDbNodeVersion())) {
+    setErrorCode(Err_GroupKeyExtractNotSupported);
+    return -1;
+  }
   /* RONDB-1167: an anti-join (MatchNullOnly) as the aggregation leaf is an
    * existence join: the aggregation gets the parent rows without a match
    * and none of the leaf's rows.  The data nodes do that for an index scan
@@ -4602,6 +4706,31 @@ int NdbQueryImpl::prepareAggregation() {
         !ndbd_support_existence_join_agg(
             m_transaction.getNdb()->getMinDbNodeVersion())) {
       setErrorCode(Err_ExistenceJoinNotSupported);
+      return -1;
+    }
+  }
+  /* A first-match (MatchFirst) scan as the aggregation leaf, the semi-join
+   * of an EXISTS (semi_join_plan.md): each fragment the leaf scans ends a
+   * range at its first row and gives that row to the aggregation, so a
+   * parent row is aggregated once only when its range goes to one
+   * fragment: an index scan whose prune pattern serialization made
+   * (isPrunedToOneFragment).  The data nodes do that from the version that
+   * ends such a range without ending the scan, and that refuses an
+   * unpruned one.  A lookup reads at most one row, so MatchFirst on it
+   * needs neither.  The anti-join (MatchNullOnly) is checked above. */
+  for (Uint32 i = 0; i < getQueryDef().getNoOfOperations(); i++) {
+    const NdbQueryOperationDefImpl &def = getQueryDef().getQueryOperation(i);
+    if (!def.isAggregateLeaf() ||
+        (def.getMatchType() & NdbQueryOptions::MatchFirst) == 0 ||
+        (def.getMatchType() & NdbQueryOptions::MatchNullOnly) != 0 ||
+        !def.isScanOperation()) {
+      continue;
+    }
+    if (def.getType() != NdbQueryOperationDef::OrderedIndexScan ||
+        !def.isPrunedToOneFragment() ||
+        !ndbd_support_semi_join_agg(
+            m_transaction.getNdb()->getMinDbNodeVersion())) {
+      setErrorCode(Err_SemiJoinNotSupported);
       return -1;
     }
   }
@@ -4981,9 +5110,48 @@ int NdbQueryImpl::doSend(int nodeId, bool lastFlag) {
        * fragments accordingly.
        */
       scanTabReq->scanParallelism = m_workerCount;
+      /* The wire carries at most 8 (bits 16-17). A larger worker, which
+       * only a query that asks for parallel scans gets (prepareSend), is
+       * known to DBTC from the workers prepared: it makes that many
+       * requests of the root fragments (Dbtc::startParallelScans). */
       ScanTabReq::setFragsPerWorker(scanTabReq->storedProcId,
-                                    m_fragsPerWorker);
+                                    MIN(m_fragsPerWorker, Uint32(8)));
       tSignal.setLength(ScanTabReq::StaticLength + 5);
+    }
+
+    /**
+     * NdbQueryOptions::setParallelScans: the fragment scans the query may
+     * run at once, counted over all its DBSPJ requests (m_parallelScans,
+     * from any scan operation of the query, prepareSend).
+     *
+     * A query that asks sets one flag (storedProcId bit 29) and sends the
+     * number in a word of its own, after the optional words that are in
+     * use: its place follows from their flags
+     * (ScanTabReq::getParallelScansPos), and the signal is one word
+     * longer. A query that does not ask sends the signal it always did.
+     * DBTC takes the number, the data nodes' own with 0, puts the root
+     * fragments into no more requests than that and gives each request
+     * its share. An older DBTC ignores the flag and the word.
+     *
+     * The requests are fixed (a bit of the word) when the workers
+     * prepared here must each get their fragments: a sorted root scan is
+     * merged from one stream per fragment. A query with a CTE scan is
+     * not fixed: DBTC puts fragments together only when every data node
+     * knows parallel scans, and from that version DBSPJ gives each part
+     * of a CTE to the request that holds the matching fragment
+     * (Dbspj::cte_scan_start).
+     */
+    if (m_parallelScansAsked) {
+      const bool requestsFixed =
+          root.getOrdering() != NdbQueryOptions::ScanOrdering_unordered;
+      /* All the flags of the optional words are in reqInfo by now, and
+       * the length set above is that of the words in use. */
+      const Uint32 pos = ScanTabReq::getParallelScansPos(reqInfo);
+      assert(tSignal.getLength() == pos);
+      tSignal.getDataPtrSend()[pos] =
+          ScanTabReq::makeParallelScans(m_parallelScans, requestsFixed);
+      ScanTabReq::setParallelScansFlag(scanTabReq->storedProcId, 1);
+      tSignal.setLength(pos + 1);
     }
     scanTabReq->requestInfo = reqInfo;
 
@@ -6298,6 +6466,91 @@ int NdbQueryOperationImpl::serializeParams(
   return 0;
 }  // NdbQueryOperationImpl::serializeParams
 
+/**
+ * RONDB-1124: the parent rows that fit in one request of a scan with a
+ * parent.
+ *
+ * DBSPJ sends such a scan, with every range, a block of the values the
+ * scan takes from its parents: the parameters of its filter and the
+ * linked projections of an aggregation (Dbspj::scanFrag_appendRange).  A
+ * block is a length word and, for each value, the table id, the schema
+ * version, an AttributeHeader and the value.  The blocks of all ranges of
+ * a fragment are in the attribute information of its SCAN_FRAGREQ, and
+ * DBTUP takes less than 32768 words of that (ZATTR_BUFFER_SIZE, error
+ * 874).  A scan gets a range for each row in a batch of the nearest scan
+ * above it, so that batch must not have more rows than fit.  TPC-H Q10
+ * with orders first, 990 orders a batch and seven columns of customer and
+ * nation for each, failed with 874.
+ *
+ * MaxScanAttrInfoWords is DBTUP's limit.  ScanProgramReserveWords is set
+ * aside for the scan's own program; a longer one can still get 874.
+ * LocalBatchRowsOfDbspj is DBSPJ's LocalBatchRows, the rows it gives a
+ * scan whose rows stay in the data nodes.
+ */
+static const Uint32 MaxScanAttrInfoWords = 32768;
+static const Uint32 ScanProgramReserveWords = 4096;
+static const Uint32 LocalBatchRowsOfDbspj = 990;
+static const Uint32 NoRowLimit = 0xffffffff;
+
+/* The words of a value in a block of DBSPJ, at the column's largest size */
+static Uint32 blockValueWords(const NdbLinkedOperandImpl &value) {
+  const NdbColumnImpl &column = value.getParentColumn();
+  const Uint32 valueWords = (column.m_attrSize * column.m_arraySize + 3) / 4;
+  return 3 + valueWords;
+}
+
+/**
+ * The ranges, one for each parent row, whose blocks fit in one request of
+ * the scan 'def' at the largest size of every value.  NoRowLimit for an
+ * operation that gets no block: a lookup, a scan without a parent, and a
+ * scan that takes no value from its parents.
+ */
+static Uint32 maxRangesOfScanRequest(const NdbQueryOperationDefImpl &def) {
+  if (!def.isScanOperation() || def.getParentOperation() == nullptr) {
+    return NoRowLimit;
+  }
+  const Vector<const NdbQueryOperandImpl *> &params =
+      def.getInterpretedParams();
+  const Vector<const NdbLinkedOperandImpl *> &linked =
+      def.getOptions().getLinkedProjection();
+  if (params.size() == 0 && linked.size() == 0) {
+    return NoRowLimit;
+  }
+  Uint32 blockWords = 1;
+  for (Uint32 i = 0; i < params.size(); i++) {
+    assert(params[i]->getKind() == NdbQueryOperandImpl::Linked);
+    blockWords += blockValueWords(
+        *static_cast<const NdbLinkedOperandImpl *>(params[i]));
+  }
+  for (Uint32 i = 0; i < linked.size(); i++) {
+    blockWords += blockValueWords(*linked[i]);
+  }
+  const Uint32 rows =
+      (MaxScanAttrInfoWords - ScanProgramReserveWords) / blockWords;
+  return (rows == 0) ? 1 : rows;
+}
+
+/**
+ * The rows a batch of the scan 'op' may have for the scans that get their
+ * ranges from it: its scan children and those of its lookup children.
+ * The least of maxRangesOfScanRequest() over them, NoRowLimit when none
+ * of them gets a block.
+ */
+static Uint32 maxRowsForChildScans(const NdbQueryOperationImpl &op) {
+  Uint32 rows = NoRowLimit;
+  for (Uint32 i = 0; i < op.getNoOfChildOperations(); i++) {
+    const NdbQueryOperationImpl &child = op.getChildOperation(i);
+    const NdbQueryOperationDefImpl &childDef = child.getQueryOperationDef();
+    const Uint32 childRows = childDef.isScanOperation()
+                                 ? maxRangesOfScanRequest(childDef)
+                                 : maxRowsForChildScans(child);
+    if (childRows < rows) {
+      rows = childRows;
+    }
+  }
+  return rows;
+}
+
 Uint32 NdbQueryOperationImpl ::calculateBatchedRows(
     const NdbQueryOperationImpl *closestScan) {
   const NdbQueryOperationImpl *myClosestScan;
@@ -6381,6 +6634,20 @@ Uint32 NdbQueryOperationImpl ::calculateBatchedRows(
   }
 
   if (m_operationDef.isScanOperation()) {
+    /**
+     * RONDB-1124: a scan below that gets a block of values with every
+     * range has a range for each row of a batch of this scan.  As for the
+     * 12-bit parent correlation id above, this is the rows of a fragment,
+     * and a request has fragsPerWorker of them.
+     */
+    const Uint32 blockRows = maxRowsForChildScans(*this);
+    if (blockRows != NoRowLimit) {
+      Uint32 rows = blockRows / getQuery().m_fragsPerWorker;
+      if (rows == 0) {
+        rows = 1;
+      }
+      maxBatchRows = MIN(maxBatchRows, rows);
+    }
     // Use this value for current op and all lookup descendants.
     m_maxBatchRows = maxBatchRows;
     // Return max(Unit32) to avoid interfering with batch size calculation
@@ -6623,6 +6890,30 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
         batchRows = getMaxBatchRows() * fragsPerWorker;
         batchByteSize = getMaxBatchBytes() * fragsPerWorker;
       }
+      /**
+       * RONDB-1124: the rows of this scan are the parent rows of a scan
+       * that gets a block of values with every range
+       * (maxRangesOfScanRequest).  DBSPJ takes the rows sent here as they
+       * are for such a scan, where it otherwise gives a scan whose rows
+       * stay in the data nodes at least its LocalBatchRows
+       * (Dbspj::setLocalBatchSizes).  So send what DBSPJ would have
+       * taken, within what fits.  A scan whose rows come to the API
+       * already has the limit in getMaxBatchRows().
+       */
+      {
+        const Uint32 blockRows = maxRowsForChildScans(*this);
+        if (blockRows != NoRowLimit) {
+          if (!def.isCteEmbedded() && def.isQueryAggregation()) {
+            batchRows = MAX(batchRows, LocalBatchRowsOfDbspj);
+          }
+          if (def.isCteEmbedded() || def.isQueryAggregation()) {
+            batchRows = MIN(batchRows, blockRows);
+            if (batchByteSize < batchRows) {
+              batchByteSize = batchRows;
+            }
+          }
+        }
+      }
       assert(batchRows <= batchByteSize);
       assert(m_parallelism == Parallelism_max ||
              m_parallelism == Parallelism_adaptive);
@@ -6631,6 +6922,11 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
       }
       if (def.hasParamInPruneKey()) {
         requestInfo |= QN_ScanFragParameters::SFP_PRUNE_PARAMS;
+      }
+      if (def.getOptions().isDynamicFirstMatch()) {
+        // NdbQueryOptions::setDynamicFirstMatch(): DBSPJ acts on it only
+        // for the leaf of an existence join, and an older one ignores it.
+        requestInfo |= QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH;
       }
       if (getOrdering() != NdbQueryOptions::ScanOrdering_unordered) {
         if (def.isCteEmbedded()) {
@@ -6652,8 +6948,16 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
       param->resultData = getIdOfReceiver();
       param->batch_size_rows = batchRows;
       param->batch_size_bytes = batchByteSize;
-      param->unused0 = 0;  // Future
-      param->unused1 = 0;
+      // The parallel scans asked for, for the root scan as for a scan
+      // with a parent. DBTC gives each DBSPJ request its share of them
+      // (doSend); the number here is for a query that starts with a key
+      // lookup, which has one request and no scan in DBTC.
+      param->parallelScans = 0;
+      if (def.getOptions().hasParallelScans()) {
+        param->parallelScans = QN_ScanFragParameters::makeParallelScans(
+            def.getOptions().getParallelScans());
+      }
+      param->unused1 = 0;  // Future
       param->maxRows = def.getOptions().getMaxRows();
       QueryNodeParameters::setOpLen(param->len, paramType, length);
       break;
@@ -6773,7 +7077,9 @@ int NdbQueryOperationImpl::prepareAttrInfo(Uint32Buffer &attrInfo,
       {
         const QN_CteScanNode *cteNode =
             reinterpret_cast<const QN_CteScanNode *>(queryNode);
-        const Uint32 numCols = cteNode->numResultCols;
+        /* Without the flag that shares the word (RONDB-1124). */
+        const Uint32 numCols = cteNode->numResultCols &
+                               QN_CteScanNode::NUM_RESULT_COLS_MASK;
 
         /* See QN_CTE_LOOKUP case above: only emit the ExitOK stub when
          * the user has not attached their own filter program; otherwise
@@ -7586,9 +7892,12 @@ Uint32 NdbQueryOperationImpl::getMaxBatchBytes() const {
        */
       if (getParentOperation() != nullptr) {
         batchFrags = rootFragments;
-      } else if (getQuery().m_fragsPerWorker > 1) {
+      } else if (getQuery().m_fragsPerWorker > 1 ||
+                 getQuery().m_parallelScansAsked) {
         /**
-         * Node failures may put all root fragments in one worker.
+         * Node failures may put all root fragments in one worker, and so
+         * may DBTC for a query that asks for parallel scans, whatever
+         * m_fragsPerWorker is (NdbQueryOptions::setParallelScans).
          * NdbResultStream::prepare() multiplies this buffer size by
          * m_fragsPerWorker, so reserve enough extra rows to cover
          * rootFragments after that multiplication.

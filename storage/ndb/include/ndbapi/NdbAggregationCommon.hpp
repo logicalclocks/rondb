@@ -231,6 +231,23 @@ enum InterpreterOp {
    * ZAGG_WRONG_OPERATION. */
   kOpGroupKeySubstr,
 
+  /* GROUP BY key transform (RONDB-1124): the key of GROUP BY column
+   * gb_index is a part of the date in the column, as MySQL's
+   * EXTRACT(unit FROM date) gives it, not the column.  Declarative
+   * no-op per row, parsed at Init and applied when the group key of a
+   * row is built, like kOpGroupKeySubstr.
+   *   kOpGroupKeyExtract: (op << 26) | (gb_index << 16) | (unit & 0xFFFF)
+   *               unit: AGG_GB_EXTRACT_YEAR, the only one.
+   * A column has at most one such word, and none together with a
+   * kOpGroupKeySubstr word.  The GROUP BY word still names the source
+   * column, which is a DATE.  The key is an UNSIGNED (four bytes), and
+   * NULL for a NULL column.
+   * Needs a data node with ndbd_support_group_key_extract(), which the
+   * NDB API checks.  The program version is not raised for it, for the
+   * reason given at kOpGroupKeySubstr; an older data node fails each
+   * row of a program with this word with ZAGG_WRONG_OPERATION. */
+  kOpGroupKeyExtract,
+
   kOpTotal
 };
 
@@ -250,6 +267,27 @@ static inline Uint32 aggGroupKeySubstrIndex(Uint32 word) {
 }
 static inline Uint32 aggGroupKeySubstrValue(Uint32 word) {
   return word & 0xFFFF;
+}
+
+/* The fields of a kOpGroupKeyExtract word.  Unit 0 is no transform. */
+#define AGG_GB_EXTRACT_NONE 0
+#define AGG_GB_EXTRACT_YEAR 1
+static inline Uint32 aggGroupKeyExtractWord(Uint32 gb_index, Uint32 unit) {
+  return (Uint32(kOpGroupKeyExtract) << 26) | ((gb_index & 0x1FF) << 16) |
+         (unit & 0xFFFF);
+}
+static inline Uint32 aggGroupKeyExtractIndex(Uint32 word) {
+  return (word >> 16) & 0x1FF;
+}
+static inline Uint32 aggGroupKeyExtractUnit(Uint32 word) {
+  return word & 0xFFFF;
+}
+/* The year of a DATE value: three bytes, little-endian,
+ * year << 9 | month << 5 | day. */
+static inline Uint32 aggDateYear(const unsigned char* date) {
+  const Uint32 packed = Uint32(date[0]) | (Uint32(date[1]) << 8) |
+                        (Uint32(date[2]) << 16);
+  return packed >> 9;
 }
 
 /*

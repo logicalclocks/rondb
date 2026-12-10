@@ -129,7 +129,12 @@ Int32 mt_getRecvDecrease();
 void mt_setTcQueryThreadDistance(Int32);
 void mt_setRecvQueryThreadDistance(Int32);
 
-void mt_setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive);
+/* The two setters return whether the value was taken: only a build with
+ * DEBUG_SIGNAL_LOOP_TIME changes these limits in a running node. */
+bool mt_setConfMaxSignalsPerJBBReceive(Uint32 max_signals_per_jbb_receive);
+Uint32 mt_getMaxSignalsPerRunReceive();
+bool mt_setMaxSignalsPerRunOwn(Uint32 max_signals);
+Uint32 mt_getMaxSignalsPerRunOwn();
 void mt_setConfMaxSignalsBeforeFlushOther(Uint32);
 void mt_setConfMaxSignalsBeforeFlushTc(Uint32);
 void mt_setConfMaxSignalsBeforeFlushReceiver(Uint32);

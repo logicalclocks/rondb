@@ -143,6 +143,15 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
     RES->aggregate.implicit_scalar_pair_op = false; \
     RES->next = NULL; \
   } while (0)
+#define init_expr_output(RES,LOC,EXPR) do \
+  { \
+    context->expression_output(EXPR); \
+    initptr(RES); \
+    RES->type = Outputs::Type::EXPRESSION; \
+    RES->expression.expr = EXPR; \
+    RES->output_name = LexString{(LOC).begin, size_t((LOC).end - (LOC).begin)}; \
+    RES->next = NULL; \
+  } while (0)
 #define init_cond(RES,LEFT,OP,RIGHT) do \
   { \
     initptr(RES); \
@@ -224,6 +233,8 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_KW_LEFT T_KW_OUTER
 %token T_FORCE T_USE T_IGNORE T_INDEX T_KEY
 %token T_FRAGS_PER_WORKER
+%token T_PARALLEL_SCANS
+%token T_DYN_FIRST_MATCH
 %token T_DATE
 /* The AND of BETWEEN ... AND is a token of its own, which the lexer makes of
  * the AND that ends a BETWEEN (RonSQLPreparer::Context::lex_and_ends_between).
@@ -238,6 +249,9 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 // need to be declared here but aren't used in the lexer or parser.
 %token I_MYSQL_TIME
 %token I_IN_SUBQUERY I_SUBQUERY I_CORR_SCALAR
+// RONDB-1124: the result of a scalar subquery that reads a CTE, made a CTE
+// of its own (RonSQLPreparer::rewrite_cte_scalar_subqueries()).
+%token I_CTE_SCALAR
 
 /*
  * MySQL operator presedence, strongest binding first:
@@ -288,7 +302,7 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %token T_COMMA
 
 %type<bval> explain_opt sort_direction_opt
-%type<bival> frags_per_worker_opt
+%type<bival> frags_per_worker_opt parallel_scans_opt dynamic_first_match_opt
 %type<str> identifier
 %type<str_c> identifier_c
 %type<column_ref_value> column_ref
@@ -303,6 +317,8 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %type<arith_expr_list> arith_expr_list
 %type<conditional_expression> where_opt cond_expr having_opt in_list
 %type<conditional_expression> substring_spec
+%type<conditional_expression> agg_ref agg_expr
+%type<arith_expr> carith carith_op
 %type<bival> limit_opt
 %type<table_ref> table_ref table_ref_base
 %type<index_hint> index_hint_opt
@@ -325,29 +341,31 @@ extern void rsqlp_error(RSQLP_LTYPE* yylloc, yyscan_t yyscanner, const char* s);
 %%
 
 selectstatement:
-  explain_opt frags_per_worker_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
+  explain_opt frags_per_worker_opt parallel_scans_opt dynamic_first_match_opt cte_opt T_SELECT outputlist from_clause where_opt groupby_opt having_opt orderby_opt limit_opt T_SEMICOLON
   {
     context->ast_root.do_explain = $1;
     context->ast_root.frags_per_worker = $2;
-    context->ast_root.cte_list = $3.head;
-    context->ast_root.outputs = $5.head;
+    context->ast_root.parallel_scans = $3;
+    context->ast_root.dynamic_first_match = $4;
+    context->ast_root.cte_list = $5.head;
+    context->ast_root.outputs = $7.head;
     context->ast_root.select_list_sql =
-        LexString{(@5).begin, size_t((@5).end - (@5).begin)};
-    context->ast_root.root_table = $6.root_table;
-    if ($6.root_table != NULL) {
-      context->ast_root.table = $6.root_table->name;
+        LexString{(@7).begin, size_t((@7).end - (@7).begin)};
+    context->ast_root.root_table = $8.root_table;
+    if ($8.root_table != NULL) {
+      context->ast_root.table = $8.root_table->name;
     }
-    if ($6.joins != NULL) {
-      context->ast_root.joins = $6.joins;
+    if ($8.joins != NULL) {
+      context->ast_root.joins = $8.joins;
     }
-    context->ast_root.derived_table = $6.derived;
-    context->ast_root.derived_alias = $6.derived_alias;
-    context->ast_root.derived_columns = $6.derived_columns;
-    context->ast_root.where_expression = $7;
-    context->ast_root.groupby_columns = $8;
-    context->ast_root.having_expression = $9;
-    context->ast_root.orderby_columns = $10;
-    context->ast_root.limit = $11;
+    context->ast_root.derived_table = $8.derived;
+    context->ast_root.derived_alias = $8.derived_alias;
+    context->ast_root.derived_columns = $8.derived_columns;
+    context->ast_root.where_expression = $9;
+    context->ast_root.groupby_columns = $10;
+    context->ast_root.having_expression = $11;
+    context->ast_root.orderby_columns = $12;
+    context->ast_root.limit = $13;
     /*
      * These asserts make sure the definition of TokenKind matches both the
      * yychar variable in RonSQLzparser.y.cpp:rsqlp_parse() and the underlying
@@ -468,8 +486,10 @@ explain_opt:
 
 /* Statement-level execution hint: bundle N root fragments per SPJ worker
  * for aggregate pushed queries (frags_per_worker_plan.md).  0 = unset.
- * The NDB API normalizes (power of two, cap 8) and clamps the value;
- * non-aggregate queries and scanCte-containing queries ignore it. */
+ * The NDB API normalizes (power of two) and clamps the value to a divisor
+ * of the first table's fragments; above the fragments of one data node a
+ * worker holds fragments of several nodes (RONDB-1124).
+ * Non-aggregate queries and scanCte-containing queries ignore it. */
 frags_per_worker_opt:
   %empty                                { $$ = 0; }
 | T_FRAGS_PER_WORKER T_EQUALS T_INT
@@ -478,6 +498,55 @@ frags_per_worker_opt:
     {
       context->set_err_state(
         RonSQLPreparer::ErrState::INVALID_FRAGS_PER_WORKER,
+        (@$).begin,
+        (@$).end - (@$).begin
+      );
+      YYERROR;
+    }
+    $$ = $3;
+  }
+
+/* Statement-level execution hint (RONDB-1124): the number of fragment
+ * scans the statement may run at once, counted over all its workers.
+ * Each table that is scanned, the first table or a joined one, then scans
+ * that many fragments at once, divided by the workers of the query, and a
+ * number below the fragments of the first table puts those into fewer
+ * workers.  At most 65535, what the request carries
+ * (ScanTabReq::MaxParallelScans).
+ * 0 = unset: the data nodes take their own number, two per CPU of a data
+ * node times the data nodes (see RonSQLPreparer::emit_child_ops()). */
+parallel_scans_opt:
+  %empty                                { $$ = 0; }
+| T_PARALLEL_SCANS T_EQUALS T_INT
+  {
+    if ($3 < 1 || $3 > 65535)
+    {
+      context->set_err_state(
+        RonSQLPreparer::ErrState::INVALID_PARALLEL_SCANS,
+        (@$).begin,
+        (@$).end - (@$).begin
+      );
+      YYERROR;
+    }
+    $$ = $3;
+  }
+
+/* Statement-level execution hint (RONDB-1124, dynamic_first_match_plan.md):
+ * 1 asks for dynamic first match on the leaf of each NOT EXISTS of the
+ * statement that is joined to the inner table (an anti-join): when the
+ * inner table is not partitioned by the join key, the data nodes send each
+ * batch of keys to one fragment first and to the others only the keys it
+ * did not match.  0 asks for every key to every fragment at once.
+ * -1 = unset: RonSQLExecParams::dynamic_first_match decides (RDRS takes it
+ * from RonSQL.DynamicFirstMatch, on by default). */
+dynamic_first_match_opt:
+  %empty                                { $$ = -1; }
+| T_DYN_FIRST_MATCH T_EQUALS T_INT
+  {
+    if ($3 != 0 && $3 != 1)
+    {
+      context->set_err_state(
+        RonSQLPreparer::ErrState::INVALID_DYN_FIRST_MATCH,
         (@$).begin,
         (@$).end - (@$).begin
       );
@@ -514,6 +583,7 @@ nonaliased_output:
                                           $$->column.col_idx = $1.column_idx(context);
                                           $$->column.substr_pos = 0;
                                           $$->column.substr_len = 0;
+                                          $$->column.extract_unit = 0;
                                           $$->output_name = $1.name;
                                           $$->next = NULL;
                                         }
@@ -527,6 +597,22 @@ nonaliased_output:
                                           $$->column.col_idx = $1->substring.arg->col_idx;
                                           $$->column.substr_pos = $1->substring.pos;
                                           $$->column.substr_len = $1->substring.len;
+                                          $$->column.extract_unit = 0;
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
+                                          $$->next = NULL;
+                                        }
+/* EXTRACT(YEAR FROM column) as a SELECT output: a GROUP BY key of an
+ * aggregate query (RONDB-1124).  It is a COLUMN output of the column,
+ * with the unit. */
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT
+                                        {
+                                          const Uint32 unit = context->extract_key($3);
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN;
+                                          $$->column.col_idx = $5.column_idx(context);
+                                          $$->column.substr_pos = 0;
+                                          $$->column.substr_len = 0;
+                                          $$->column.extract_unit = unit;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                         }
@@ -542,6 +628,7 @@ nonaliased_output:
                                           $$->column.col_idx = $3.column_idx(context);
                                           $$->column.substr_pos = 0;
                                           $$->column.substr_len = 0;
+                                          $$->column.extract_unit = 0;
                                           $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
                                           $$->next = NULL;
                                           if (!context->avro_output($1, @1, $$)) YYERROR;
@@ -578,12 +665,116 @@ nonaliased_output:
  * lowered n-ary expression in an implicit MAX so the rest of the
  * pipeline sees a regular aggregate output: over a single-row
  * scalar input, MAX of one value equals the GREATEST/LEAST itself. */
+/* RONDB-1124: arithmetic over aggregates and constants, such as
+ * SUM(a) / SUM(b), 100.00 * SUM(a) / COUNT(*) or -MAX(a).  An output that
+ * is one aggregate keeps the rules above, so that its aggregate is
+ * registered where it always was; these rules need an operator, a sign
+ * or parentheses around the whole output. */
+| agg_expr T_PLUS agg_expr              {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_PLUS, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_MINUS agg_expr             {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_MINUS, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_MULTIPLY agg_expr          {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_MULTIPLY, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| agg_expr T_SLASH agg_expr             {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, $1, T_SLASH, $3);
+                                          init_expr_output($$, @$, e);
+                                        }
+| T_MINUS agg_expr %prec T_UNARY_MINUS  {
+                                          struct ConditionalExpression* e;
+                                          init_cond(e, NULL, T_MINUS, $2);
+                                          init_expr_output($$, @$, e);
+                                        }
+| T_LEFT agg_expr T_RIGHT               { init_expr_output($$, @$, $2); }
+/* RONDB-1124: arithmetic over columns, such as a * (1 - b), as an output
+ * of a derived table (Context::column_expression_output() refuses it
+ * elsewhere).  It starts with a column: an output that starts with a
+ * constant, a sign or a parenthesis is arithmetic over aggregates. */
+| carith_op                             {
+                                          context->column_expression_output();
+                                          initptr($$);
+                                          $$->type = Outputs::Type::COLUMN_EXPRESSION;
+                                          $$->column_expression.arg = $1;
+                                          $$->column_expression.agg = context->get_agg();
+                                          $$->output_name = LexString{(@$).begin, size_t((@$).end - (@$).begin)};
+                                          $$->next = NULL;
+                                        }
 | T_GREATEST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/true));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
 | T_LEAST T_LEFT arith_expr_list T_RIGHT
                                         { init_aggfun($$, @$, T_MAX, context->lower_greatest_least_nary($3.head, /*is_greatest*/false));
                                           $$->aggregate.implicit_scalar_pair_op = true; }
+
+/* Arithmetic that starts with a column, for an output of a derived table.
+ * carith_op has an operator; a column alone is a column output. */
+carith:
+  column_ref                            { $$ = context->get_agg()->Load($1.column_idx(context)); }
+| carith_op                             { $$ = $1; }
+
+carith_op:
+  carith T_PLUS arith_expr              { $$ = context->get_agg()->Add(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MINUS arith_expr             { $$ = context->get_agg()->Minus(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MULTIPLY arith_expr          { $$ = context->get_agg()->Mul(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_SLASH arith_expr             { $$ = context->get_agg()->Div(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_DIV arith_expr               { $$ = context->get_agg()->DivInt(context->non_case_operand($1), context->non_case_operand($3)); }
+| carith T_MODULO arith_expr            { $$ = context->get_agg()->Rem(context->non_case_operand($1), context->non_case_operand($3)); }
+
+/* An aggregate inside an expression output: a node as a HAVING aggregate
+ * is, registered with the aggregate compiler here. */
+agg_ref:
+  aggfun T_LEFT arith_expr T_RIGHT      {
+                                          initptr($$);
+                                          $$->op = $1;
+                                          switch($1) {
+                                            case T_SUM: $$->having_agg.agg_index = context->get_agg()->Sum($3); break;
+                                            case T_MIN: $$->having_agg.agg_index = context->get_agg()->Min($3); break;
+                                            case T_MAX: $$->having_agg.agg_index = context->get_agg()->Max($3); break;
+                                            default: ronsql_bug("An aggregate function in a SELECT expression"
+                                                                " is not SUM, MIN or MAX.");
+                                          }
+                                          $$->having_agg.arg = $3;
+                                        }
+| T_COUNT T_LEFT arith_expr T_RIGHT     {
+                                          initptr($$);
+                                          $$->op = T_COUNT;
+                                          $$->having_agg.agg_index = context->get_agg()->Count($3);
+                                          $$->having_agg.arg = $3;
+                                        }
+| T_COUNT T_LEFT T_MULTIPLY T_RIGHT     {
+                                          initptr($$);
+                                          $$->op = T_COUNT;
+                                          $$->having_agg.agg_index = context->get_agg()->Count(context->get_agg()->ConstantInteger(1));
+                                          $$->having_agg.arg = NULL;
+                                        }
+| T_AVG T_LEFT arith_expr T_RIGHT       {
+                                          initptr($$);
+                                          $$->op = T_AVG;
+                                          $$->having_agg.agg_index = context->get_agg()->Sum($3);
+                                          $$->having_agg.agg_index2 = context->get_agg()->Count($3);
+                                          $$->having_agg.arg = $3;
+                                        }
+
+agg_expr:
+  agg_ref                               { $$ = $1; }
+| T_INT                                 { initptr($$); $$->op = T_INT; $$->constant_integer = $1; }
+| T_FLOAT                               { initptr($$); $$->op = T_FLOAT; $$->constant_float.dbl = $1.dbl; $$->constant_float.ls = $1.ls; }
+| T_LEFT agg_expr T_RIGHT               { $$ = $2; }
+| T_MINUS agg_expr %prec T_UNARY_MINUS  { init_cond($$, NULL, T_MINUS, $2); }
+| agg_expr T_PLUS agg_expr              { init_cond($$, $1, T_PLUS, $3); }
+| agg_expr T_MINUS agg_expr             { init_cond($$, $1, T_MINUS, $3); }
+| agg_expr T_MULTIPLY agg_expr          { init_cond($$, $1, T_MULTIPLY, $3); }
+| agg_expr T_SLASH agg_expr             { init_cond($$, $1, T_SLASH, $3); }
 
 /* T_COUNT not included here, in order to implement COUNT(*) */
 aggfun:
@@ -1146,6 +1337,7 @@ groupby_col:
                                           $$->col_idx = $1.column_idx(context);
                                           $$->substr_pos = 0;
                                           $$->substr_len = 0;
+                                          $$->extract_unit = 0;
                                           $$->next = NULL;
                                         }
 | substring_spec                        {
@@ -1154,6 +1346,17 @@ groupby_col:
                                           $$->col_idx = $1->substring.arg->col_idx;
                                           $$->substr_pos = $1->substring.pos;
                                           $$->substr_len = $1->substring.len;
+                                          $$->extract_unit = 0;
+                                          $$->next = NULL;
+                                        }
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT
+                                        {
+                                          const Uint32 unit = context->extract_key($3);
+                                          initptr($$);
+                                          $$->col_idx = $5.column_idx(context);
+                                          $$->substr_pos = 0;
+                                          $$->substr_len = 0;
+                                          $$->extract_unit = unit;
                                           $$->next = NULL;
                                         }
 
@@ -1182,6 +1385,11 @@ orderby_col:
 | substring_spec sort_direction_opt
   {
     context->orderby_substring($1, $2);
+    $$ = NULL;
+  }
+| T_EXTRACT T_LEFT interval_type T_FROM column_ref T_RIGHT sort_direction_opt
+  {
+    context->orderby_extract();
     $$ = NULL;
   }
 

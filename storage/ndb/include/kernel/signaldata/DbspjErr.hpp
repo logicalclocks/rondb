@@ -56,7 +56,16 @@ struct DbspjErr {
     InvalidAggregateFlags = 20022,
     // A CTE group key or CTE_LOOKUP key over MAX_KEY_SIZE_IN_WORDS words
     // (E-23); also sent by DBLQH's CTE redistribution.
-    CteKeyTooLong = 20023
+    CteKeyTooLong = 20023,
+    // RONDB-1124: the filter of a CTE scan reads the result of a scalar
+    // CTE (QN_CteScanNode::LINKED_CTE_FLAG) that did not reach this DBSPJ:
+    // section memory ran out on the way, or the CTE was not defined with
+    // QN_CteSubtreeNode::CTE_EXPORT_SCALAR.
+    CteScalarResultMissing = 20024,
+    // A first-match fragment scan as the aggregation leaf (a semi-join)
+    // that is not pruned to one fragment: it would aggregate a parent row
+    // once for each fragment with a match.
+    UnprunedFirstMatchAggLeaf = 20025
   };
 };
 

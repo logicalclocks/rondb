@@ -1,0 +1,15 @@
+# Mirror of suite/ronsql/t/ronsql_null_row_batch.test with the JIT active
+# (CompiledInterpreter=ON) — the JIT arm of the RONDB-1056 RonSQL
+# differential. Test logic lives ONLY in the sourced original.
+#
+# Not strict-armed: the test arms its own error inserts (DBSPJ 17548 and
+# 17547, DBLQH 5167, which would replace the arm's 5120) and clears them
+# with ALL ERROR 0, which clears the arm's 4064 and 5120 as well.  The
+# NULL-extended rows it sends to DBLQH in batches run through the
+# compiled leaf programs here.  The recorded fallback delta below is the
+# coverage pin for this test.  A change in EITHER direction is a
+# coverage change: investigate, then re-record deliberately.
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+--source suite/ronsql/t/ronsql_null_row_batch.test
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+       AS ronsql_null_row_batch_jit_fallback_delta;

@@ -735,14 +735,22 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_outstanding;     // Source batches awaiting reply and/or rows
     Uint32 m_batchSize;       // Max groups per batch
     bool m_endOfData;         // All groups sent by DBLQH
+    /* RONDB-1124 (QN_CteScanNode::LINKED_CTE_FLAG): RNIL, or the scalar
+     * CTE whose result the scan's filter reads as linked columns.
+     * cte_scan_start appends the result to the node's AttrInfo as its
+     * subroutine region, once (m_linkedCteAppended). */
+    bool m_linkedCteAppended;
+    Uint32 m_linkedCteId;
     Uint32 m_api_resultRef;   // FLUSH_AI target: API block reference
                               // (saved at build time from ctx.m_resultRef)
     Uint32 m_joinAggStateKey; // RNIL for non-agg-feed scans (rows go to
                               // API/DBSPJ via TRANSID_AI); else encoded
                               // [baseKey,leafIdx] for the target
-                              // JoinAggInterpreter (CTE-2-reads-CTE-1).
-                              // Computed once in cte_scan_start, reused
-                              // by continuation REQs in execCTE_SCAN_CONF.
+                              // JoinAggInterpreter (CTE-2-reads-CTE-1)
+                              // on the node of the first part.  Tells
+                              // the two cases apart; each request sent
+                              // takes the key of its part's node
+                              // (cte_scan_joinAggStateKey).
 
     /* Per-source-node scan iterator state for multi-batch continuation.
      * Each DBLQH node that participates in this CTE_SCAN gets a slot
@@ -762,9 +770,12 @@ class Dbspj : public SimulatedBlock {
       bool m_confPending;     // Awaiting CONF/REF for this batch
       bool m_batchPending;    // One request obligation until reply AND rows
     };
-    /* Single-node scans use slot[0]; m_cteScanAllNodes fan-out uses
-     * one slot per participating node.  Sized to cover every possible
-     * data node in the cluster (ABS_MAX_NDB_NODES = 145). */
+    /* One slot for each part of the CTE that this request reads
+     * (cte_scan_start): a part is on one data node.  Sized to cover every
+     * possible data node in the cluster (ABS_MAX_NDB_NODES = 145).  A
+     * slot whose part is not yet started has no m_scanIterI, is not at
+     * m_endOfData and has no batch pending (cte_scan_sendBatch); there is
+     * no flag for it, which would grow every TreeNode by a word a slot. */
     static constexpr Uint32 MAX_CTE_SCAN_NODE_SLOTS = ABS_MAX_NDB_NODES;
     NodeSlot m_nodeSlots[MAX_CTE_SCAN_NODE_SLOTS];
     Uint32 m_numNodeSlots;
@@ -835,6 +846,11 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_cacheFillTreeNodeI;    // Tree node owning the cache slot
     Uint32 m_cacheFillCorrelation;  // Correlation of the fill probe
     Uint32 m_cacheKind;             // CacheKind
+    /* RONDB-1124: RNIL, or a section with the result of this scalar CTE
+     * as linked entries, from section 1 of a READY signal
+     * (CteStartMainReq::ScalarValuesSectionNum).  A CTE scan whose filter
+     * reads it (CteScanData::m_linkedCteId) appends it to its AttrInfo. */
+    Uint32 m_scalarValuesPtrI;
     /* No per-CTE node tracking for single-row CTEs: states exist on
      * every node and the redistribute owner is the constant DBTC node
      * (refToNode(m_senderRef)) — cte_single_row_kernel_plan.md. */
@@ -860,6 +876,8 @@ class Dbspj : public SimulatedBlock {
       m_paramPtrI = RNIL;
       m_keysSent = 0;
       m_totalRows = 0;
+      m_bsRows = 0;
+      m_bsBytes = 0;
     }
 
     Uint32 m_magic;
@@ -883,6 +901,14 @@ class Dbspj : public SimulatedBlock {
      * for the active SCAN_FRAGREQ.
      */
     Uint32 m_totalRows;
+
+    /**
+     * The rows and bytes this fragment was given in its last SCAN_FRAGREQ
+     * or SCAN_NEXTREQ: its part of the batch. Only read to tell what
+     * stopped a fragment scan that has more rows (the batch statistics).
+     */
+    Uint32 m_bsRows;
+    Uint32 m_bsBytes;
 
     // Below are requirements for the hash lists
     bool equal(const ScanFragHandle &other) const { return key == other.key; }
@@ -1003,6 +1029,56 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_maxRows;
 
     /**
+     * Fragments to scan at once in this request, when the API asked for
+     * parallel scans of this scan, the root scan or a scan with a parent:
+     * the request's share of the parallel scans of its query
+     * (scanFrag_build).
+     * 0: not asked for, scanFrag_parallelism() decides.
+     */
+    Uint32 m_fixedParallelism;
+
+    /**
+     * RONDB-1124: what the batches of this scan did in this request,
+     * printed when the request ends (DUMP 2651,
+     * scanFrag_printBatchStats). A round is one set of fragment requests
+     * and continuations after which the scan reports its batch: one when
+     * the scan starts for a batch of its parent, one for each time it
+     * continues.
+     */
+    Uint32 m_statStarts;      // Started: the first table once, a joined
+                              // table once per batch of its parent
+    Uint32 m_statNextRounds;  // Continued with the next batch
+    Uint32 m_statFragReqs;    // SCAN_FRAGREQ sent
+    Uint32 m_statNextReqs;    // SCAN_NEXTREQ sent
+    Uint32 m_statMoreRows;    // Answers with more to come: rows part full
+    Uint32 m_statMoreBytes;   // ... bytes part full
+    Uint32 m_statMoreOther;   // ... neither
+    Uint64 m_statRows;        // Rows of all answers
+    Uint64 m_statBytes;       // Bytes of all answers
+    /**
+     * Dynamic first match (dynamic_first_match_plan.md): the batches
+     * started on one fragment, and the keys removeMatchedKeys() took out
+     * of the later rounds (a key taken out is not sent to any of the
+     * fragments of those rounds).
+     */
+    Uint32 m_statDfmBatches;
+    Uint64 m_statKeysRemoved;
+    /**
+     * NULL-extended rows sent for this scan, and the JOIN_AGG_NULL_ROW_REQ
+     * signals that carried them (null_row_batch_plan.md).
+     */
+    Uint64 m_statNullRows;
+    Uint32 m_statNullRowSignals;
+    /**
+     * The query asked for dynamic first match on this scan
+     * (QN_ScanFragParameters::SFP_DYNAMIC_FIRST_MATCH, set by
+     * NdbQueryOptions::setDynamicFirstMatch). appendTreeNode uses it on an
+     * existence join leaf whose keys go to every fragment, and ignores it
+     * on any other scan.
+     */
+    bool m_dfmAsked;
+
+    /**
      * Non-pruned firstMatch may save their original range and param's
      * before removeMatchedKeys()
      */
@@ -1040,6 +1116,21 @@ class Dbspj : public SimulatedBlock {
           m_totalRows(0),
           m_totalBytes(0),
           m_maxRows(0),
+          m_fixedParallelism(0),
+          m_statStarts(0),
+          m_statNextRounds(0),
+          m_statFragReqs(0),
+          m_statNextReqs(0),
+          m_statMoreRows(0),
+          m_statMoreBytes(0),
+          m_statMoreOther(0),
+          m_statRows(0),
+          m_statBytes(0),
+          m_statDfmBatches(0),
+          m_statKeysRemoved(0),
+          m_statNullRows(0),
+          m_statNullRowSignals(0),
+          m_dfmAsked(false),
           m_rangeCntSave(0),
           m_rangePtrISave(RNIL),
           m_paramPtrISave(RNIL),
@@ -1615,6 +1706,12 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_rootFragId;
     Uint32 m_rootFragCnt;
     /**
+     * RONDB-1124: this request's share of the parallel scans of its
+     * query, from DBTC (ScanFragReq::getParallelScansShare): the fragments
+     * it scans at once on each of its scans. 0: none given.
+     */
+    Uint32 m_parallelScansShare;
+    /**
      * The fragments of the routing table this worker holds, which give
      * its share of the fragments of each CTE body's first scan
      * (T_CTE_ROOT_SHARE), set by cteRootShareInit at the first one:
@@ -1656,7 +1753,6 @@ class Dbspj : public SimulatedBlock {
      * resolves the state by identity (transid, queryTag, cteId).
      * RNIL when the aggKeys section carried no tag. */
     Uint32 m_joinAggQueryTag;
-    bool m_cteScanAllNodes;    // CTE_SCAN must send to all nodes (instances < nodes)
     /**
      * Per-CTE per-node aggStateKeys.  Flat array indexed as
      * [cteIndex * MAX_NDB_NODES + nodeId].  Dynamically allocated
@@ -1895,6 +1991,8 @@ class Dbspj : public SimulatedBlock {
   const OpInfo *getOpInfo(Uint32 op);
   Uint32 build(Build_context &, Ptr<Request>, SectionReader &, SectionReader &);
   Uint32 validateAggregateFlags(Build_context &, Ptr<Request>);
+  void setLocalBatchSizes(Ptr<Request> requestPtr);
+  Uint32 scansOfJoin(Ptr<Request> requestPtr, Uint32 cteId);
   Uint32 initRowBuffers(Ptr<Request>);
 
   void setupAncestors(Ptr<Request> requestPtr, Ptr<TreeNode> treeNodePtr,
@@ -1940,6 +2038,7 @@ class Dbspj : public SimulatedBlock {
   void cleanup_common(Ptr<Request>, Ptr<TreeNode>);
 
   void removeMatchedKeys(Ptr<Request>, Ptr<TreeNode>, Ptr<ScanFragHandle>);
+  static bool isDynamicFirstMatchLeaf(const TreeNode *treeNode);
 
   /**
    * The per-row part of execTRANSID_AI, for a row of tree node
@@ -2033,12 +2132,20 @@ class Dbspj : public SimulatedBlock {
   Uint32 appendDataToSection(Uint32 &ptrI, Local_pattern_store &,
                              Local_pattern_store::ConstDataBufferIterator &,
                              Uint32 len, bool &hasNull);
+  /**
+   * parentLevelAdjust, nullNodes and nullOwnerParentPtrI are for the
+   * NULL-extended row of an aggregation (sendJoinAggNullRow): the row
+   * comes from parentLevelAdjust levels above the parent of the node that
+   * owns the pattern, nullNodes are the nodes without a row, and
+   * nullOwnerParentPtrI is that parent.
+   */
   Uint32 appendFromParent(Uint32 &ptrI, Local_pattern_store &,
                           Local_pattern_store::ConstDataBufferIterator &,
                           Uint32 level, const RowPtr &, bool &hasNull,
                           bool addTableMeta = false,
                           Uint32 parentLevelAdjust = 0,
-                          Uint64 nullNodes = 0);
+                          Uint64 nullNodes = 0,
+                          Uint32 nullOwnerParentPtrI = RNIL);
   /**
    * Emit a NULL attribute entry.  When addTableMeta is true, prepend
    * the per-entry 2-word CteLinkedAttr typed-NULL header.  Real table
@@ -2053,7 +2160,8 @@ class Dbspj : public SimulatedBlock {
   Uint32 expand(Uint32 &ptrI, Local_pattern_store &p, const RowPtr &r,
                 bool &hasNull, bool addTableMeta = false,
                 Uint32 parentLevelAdjust = 0,
-                Uint64 nullNodes = 0);
+                Uint64 nullNodes = 0,
+                Uint32 nullOwnerParentPtrI = RNIL);
   Uint32 expand(Uint32 &ptrI, DABuffer &pattern, Uint32 len, DABuffer &param,
                 Uint32 cnt, bool &hasNull);
   Uint32 expand(Local_pattern_store &dst, Ptr<TreeNode> treeNodePtr,
@@ -2113,6 +2221,30 @@ class Dbspj : public SimulatedBlock {
                             const RowPtr &,
                             Uint32 parentLevelAdjust = 0,
                             Uint64 nullNodes = 0);
+  /**
+   * RONDB-1124 (null_row_batch_plan.md): the NULL-extended rows that
+   * handleAggLeafScanComplete() collects for one JOIN_AGG_NULL_ROW_REQ
+   * of the batch form, as [length][row] entries in one section.
+   * m_sectionI is RNIL while the batch is empty; m_signals counts the
+   * batches sent so far.
+   */
+  struct NullRowBatch {
+    Uint32 m_sectionI;
+    Uint32 m_rows;
+    Uint32 m_words;
+    Uint32 m_signals;
+    NullRowBatch() : m_sectionI(RNIL), m_rows(0), m_words(0), m_signals(0) {}
+  };
+  Uint32 buildJoinAggNullRow(Ptr<Request>, Ptr<TreeNode>, const RowPtr &,
+                             Uint32 &sectionI, Uint32 parentLevelAdjust,
+                             Uint64 nullNodes);
+  Uint32 sendJoinAggNullRowReq(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                               Uint32 sectionI, Uint32 rowCount);
+  Uint32 appendJoinAggNullRow(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                              const RowPtr &, NullRowBatch &);
+  Uint32 flushJoinAggNullRows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                              NullRowBatch &);
+  void releaseJoinAggNullRows(NullRowBatch &);
   Uint32 propagateNullToAggLeaf(Signal *, Ptr<Request>, Ptr<TreeNode>,
                                 const RowPtr &);
   Uint32 handleAggAncestorComplete(Signal *, Ptr<Request>, Ptr<TreeNode>);
@@ -2200,8 +2332,13 @@ class Dbspj : public SimulatedBlock {
    * (cte_lookup_batch_intermediate_plan.md): run the rows of a batch
    * reply (its CONF's rows section) through handleReceivedRow; a
    * malformed section aborts the request. */
-  void cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+  bool cte_lookup_batch_rows(Signal *, Ptr<Request>, Ptr<TreeNode>,
                              SectionHandle &handle, Uint32 senderRef);
+  /* RONDB-1124: the rows of a reply over several signals. */
+  bool cte_lookup_batch_runRows(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                                Uint32 rowsPtrI, Uint32 rowsDone, Uint32 pos,
+                                Uint32 senderRef, bool first);
+  void cte_lookup_batch_rowsDone(Signal *, Ptr<Request>, Ptr<TreeNode>);
   static bool cte_lookup_row_well_formed(LinearSectionPtr row);
   void execCTE_LOOKUP_CONF(Signal *);
   void execCTE_LOOKUP_REF(Signal *);
@@ -2276,6 +2413,16 @@ class Dbspj : public SimulatedBlock {
   CteScanData::NodeSlot *cte_scan_findNodeSlot(
       CteScanData &data, Uint32 sourceNodeId);
 
+  /* The parts of a CTE this request reads, how many at once, and the
+   * requests of one batch (RONDB-1124, comments at the definitions). */
+  bool cteScanHoldsPart(const Request *, Uint32 part) const;
+  Uint32 cte_scan_joinAggStateKey(const Request *, const TreeNode *,
+                                  Uint32 nodeId) const;
+  Uint32 cte_scan_partsAtOnce(const Request *, const TreeNode *) const;
+  Uint32 cte_scan_sendBatch(Signal *, Ptr<Request>, Ptr<TreeNode>,
+                            Uint32 cteIdx);
+  Uint32 cteBodyParallelScansShare(const Request *, Uint32 share) const;
+
   /* Return the NodeSlot for sourceNodeId, allocating a new one if
    * none exists.  Returns nullptr if all slots are in use (should
    * never happen: ABS_MAX_NDB_NODES slots are available). */
@@ -2291,6 +2438,9 @@ class Dbspj : public SimulatedBlock {
    * CteStartMainReq::KeysSectionNum) into the request's key maps.
    * Releases the handle's sections. */
   void parseJoinAggKeySection(SectionHandle &handle, Ptr<Request>);
+  /* RONDB-1124: the result of a scalar CTE for the filter of a CTE scan */
+  bool parseCteScalarValuesSection(SectionHandle &handle, Ptr<Request>);
+  Uint32 cte_scan_appendLinkedCte(Ptr<Request>, Ptr<TreeNode>);
   void sendCteScanDoneRep(Signal *, Ptr<Request>, const CteContext &);
 
   /**
@@ -2357,6 +2507,8 @@ class Dbspj : public SimulatedBlock {
   /* The correlation ids a scan's rows may take in one batch, 0 for no
    * limit (MaxCorrelationId, MaxLeafCorrelationId). */
   Uint32 scanFrag_corrIdLimit(Ptr<TreeNode> treeNodePtr) const;
+  void scanFrag_printBatchStats(Ptr<Request> requestPtr,
+                                Ptr<TreeNode> treeNodePtr);
 
   Uint32 scanFrag_parallelism(Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr, Uint32 batchRows);
@@ -2389,6 +2541,16 @@ class Dbspj : public SimulatedBlock {
 #endif
 
   Dbtc *c_tc;
+
+  /**
+   * RONDB-1124, set by DUMP (execDUMP_STATE_ORD):
+   * c_batchStatsPrint: print the batch statistics of each scan when its
+   *   request ends (DUMP 2651).
+   * c_localBatchSize: choose the batch of a scan whose rows stay in the
+   *   data node here, and not from what the NDB API sent (DUMP 2652).
+   */
+  bool c_batchStatsPrint;
+  bool c_localBatchSize;
 
   /* Initialisation on first use */
   Uint32 m_round_robin_instance;

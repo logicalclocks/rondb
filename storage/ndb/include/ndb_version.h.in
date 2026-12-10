@@ -1444,6 +1444,21 @@ ndbd_support_substr_pushdown(Uint32 x) {
 }
 
 /*
+ * A part of a date as a GROUP BY key (RONDB-1124): the kOpGroupKeyExtract
+ * word of an aggregation program, which makes the year of a DATE column
+ * the GROUP BY key (EXTRACT(YEAR FROM d)).  An older data node fails the
+ * word with error 1868 on the first row, so the API refuses to send such
+ * a program (error 4580).
+ */
+#define NDBD_GROUP_KEY_EXTRACT_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_group_key_extract(Uint32 x) {
+  return x >= NDBD_GROUP_KEY_EXTRACT_MIN_VERSION;
+}
+
+/*
  * Existence join as the leaf of a pushed aggregation (RONDB-1167): an
  * index scan with MatchNullOnly as the aggregation leaf, which gives the
  * aggregation the parent rows that have no match and none of the rows it
@@ -1459,6 +1474,26 @@ static inline
 bool
 ndbd_support_existence_join_agg(Uint32 x) {
   return x >= NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION;
+}
+
+/*
+ * Semi-join as the leaf of a pushed aggregation (RONDB-1124,
+ * semi_join_plan.md): an index scan with MatchNonNull | MatchFirst as the
+ * aggregation leaf, pruned to one fragment per parent row, which gives the
+ * aggregation the first matching row of each parent row (EXISTS).  An
+ * older DBLQH ends the scan at the first such row with its other ranges
+ * unread (the release counter of a join aggregation scan, fixed for the
+ * existence join only), and an older DBSPJ does not refuse an unpruned
+ * one (DbspjErr::UnprunedFirstMatchAggLeaf), so the API refuses to send
+ * such a query (error 4581).  26.10.1 was not yet released when it was
+ * added.
+ */
+#define NDBD_SEMI_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_semi_join_agg(Uint32 x) {
+  return x >= NDBD_SEMI_JOIN_AGG_MIN_VERSION;
 }
 
 /*
@@ -1505,6 +1540,65 @@ ndbd_support_joinagg_frags_per_worker(Uint32 x) {
     return true;
   }
   return false;
+}
+
+/*
+ * Parallel scans of a pushed query (RONDB-1124): the query has a number of
+ * fragment scans it may run at once, DBTC decides how many DBSPJ requests
+ * the query gets and gives each its share of the number.
+ *
+ * A DBSPJ with this support reads the share from bits 24-31 of
+ * fragmentNoKeyLen in the SCAN_FRAGREQ from DBTC
+ * (ScanFragReq::getParallelScansShare); an older one takes the whole word
+ * as the fragment id, so DBTC sets the share only for a node with the
+ * support. DBTC also puts root fragments into fewer DBSPJ requests than
+ * the API prepared only when every data node has the support.
+ *
+ * The NDB API needs no gate: an older DBTC ignores the flag and the
+ * optional word of SCAN_TABREQ that ask (ScanTabReq::setParallelScansFlag),
+ * and an older DBSPJ the word of QN_ScanFragParameters.
+ */
+#define NDBD_SUPPORT_PARALLEL_SCANS NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_parallel_scans(Uint32 x) {
+  return x >= NDBD_SUPPORT_PARALLEL_SCANS;
+}
+
+/*
+ * Real-time break in a scan of a CTE that sends rows (RONDB-1124): DBLQH
+ * goes on from a CONTINUEB between the rows of a batch of a CTE_SCAN_REQ
+ * (Dblqh::cteScanEmitResults). An older DBLQH sends all rows of a batch
+ * from the signal that asked for them, so DBSPJ asks such a node for at
+ * most 256 rows a batch, the most it asked before, where it asks a node
+ * with the break for up to 990. First in 26.10.1.
+ */
+#define NDBD_SUPPORT_CTE_SCAN_RT_BREAK NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_cte_scan_rt_break(Uint32 x) {
+  return x >= NDBD_SUPPORT_CTE_SCAN_RT_BREAK;
+}
+
+/*
+ * The filter of a CTE scan reads the result of a CTE without GROUP BY as
+ * linked columns (RONDB-1124, NdbQueryOptions::setCteScanLinkedCte,
+ * QN_CteScanNode::LINKED_CTE_FLAG). The DBLQH owner of the scalar CTE
+ * sends its result in JOIN_AGG_COMPLETE_CONF, DBTC sends it on in a second
+ * section of CTE_PHASE_START_REQ and CTE_START_MAIN_REQ, and DBSPJ appends
+ * it to the AttrInfo of the scan. An older DBSPJ refuses the tree node,
+ * and an older DBTC or DBLQH never sends the result, so the NDB API
+ * prepares such a query only when every data node has the support. First
+ * in 26.10.1.
+ */
+#define NDBD_SUPPORT_CTE_SCAN_LINKED_CTE NDB_MAKE_VERSION(26,10,1)
+
+static inline
+bool
+ndbd_support_cte_scan_linked_cte(Uint32 x) {
+  return x >= NDBD_SUPPORT_CTE_SCAN_LINKED_CTE;
 }
 
 /*

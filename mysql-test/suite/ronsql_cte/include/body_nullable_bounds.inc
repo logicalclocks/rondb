@@ -34,6 +34,9 @@
 #       cross-table filter (no Bounds line) + compare
 #   8b  cross-table child LOW bound on nullable c_note — stays a BOUND
 #       (safe direction; Bounds grep)
+#   8c  the other table of the condition is written after the scanned
+#       one — stays a filter (no Bounds line): a bound operand can only
+#       come from a table written before the scan
 #   9   ORDER BY interplay: `o_clerk <= 5 ORDER BY o_clerk LIMIT 5` —
 #       Phase 4b index-order streaming keeps the (NULL-excluded) bound
 
@@ -246,6 +249,38 @@ WHERE c.c_note >= p.p_grp;|
 SELECT COUNT(*) AS c
 FROM nb_p AS p JOIN nb_c AS c ON c.c_pid = p.p_id
 WHERE c.c_note >= p.p_grp|
+
+--echo
+--echo === nb-8c: the bounding table is written after the scan -> filter ===
+# nb_c is scanned through idx_nb_c_pn (c_pid, c_note) and q is read by
+# key from each of its rows.  The condition on c_note and q.p_grp cannot
+# bound the scan of nb_c, since q is not read until the scan has given a
+# row; it is evaluated by the aggregation on q.
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(c.c_seq) AS seqsum
+FROM nb_p AS p
+JOIN nb_c AS c ON c.c_pid = p.p_id
+JOIN nb_p AS q ON q.p_id = c.c_seq
+WHERE c.c_note > q.p_grp;|
+--source suite/ronsql/include/ronsql_compare.inc
+--let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_nb_8c.out
+let $QUERY=
+SELECT COUNT(*) AS cnt, SUM(c.c_seq) AS seqsum
+FROM nb_p AS p
+JOIN nb_c AS c ON c.c_pid = p.p_id
+JOIN nb_p AS q ON q.p_id = c.c_seq
+WHERE c.c_note > q.p_grp;|
+--source suite/ronsql/include/ronsql_explain.inc
+--error 1
+--exec grep -qF 'Bounds:' $EXPLAIN_FILE
+--remove_file $EXPLAIN_FILE
+--echo == Expected result ==
+--sorted_result
+SELECT COUNT(*) AS cnt, SUM(c.c_seq) AS seqsum
+FROM nb_p AS p
+JOIN nb_c AS c ON c.c_pid = p.p_id
+JOIN nb_p AS q ON q.p_id = c.c_seq
+WHERE c.c_note > q.p_grp|
 
 --echo
 --echo === nb-9: ORDER BY interplay, bound kept + index-order stream ===

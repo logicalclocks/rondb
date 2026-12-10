@@ -162,6 +162,16 @@ void having_negate(HavingValue& v);
 void having_arithmetic(TokenKind op, HavingValue& left, HavingValue& right,
                        HavingValue& out);
 
+// RONDB-1124: the number of decimals MySQL shows the exact result of
+// left op right with (T_PLUS, T_MINUS, T_MULTIPLY or T_SLASH), given
+// those of its operands, at most 30; -1 when an operand has -1, which
+// stands for a value that is not exact.
+int expression_result_scale(TokenKind op, int left, int right);
+
+// RONDB-1124: rounds the exact value of an expression in the SELECT list
+// to `scale` decimals, HALF_UP, and never to a negative zero.
+void round_expression_value(HavingValue& value, int scale);
+
 // O-8: -1, 0 or 1 as the non-NULL left is less than, equal to or greater
 // than the non-NULL right, compared as MySQL compares the two types.  Two
 // strings are compared by ResultPrinter::compare_having_values, in the

@@ -40,6 +40,23 @@
 #define JAM_FILE_ID 440
 
 #define NUM_MEASUREMENTS 20
+
+/**
+ * RONDB-1124: the total CPU usage of the block threads, in percent, above
+ * which the parallel scans number of this node is halved once, twice and
+ * three times (Thrman::parallel_scans_level), and how far below such a
+ * threshold the usage must be before the number is doubled again.
+ *
+ * The first values were 45, 70 and 90 with no margin. Runs of TPC-H Q3
+ * with 3 clients on a node with 4 CPUs (2026-12-05) showed that the full
+ * number was still the fastest at 80 to 90 percent usage, and that the
+ * level changed several times a second, since a lower number lowers the
+ * usage that the level is taken from.
+ */
+#define PARALLEL_SCANS_CPU_LEVEL_1 65
+#define PARALLEL_SCANS_CPU_LEVEL_2 78
+#define PARALLEL_SCANS_CPU_LEVEL_3 90
+#define PARALLEL_SCANS_CPU_HYSTERESIS 10
 #define NUM_MEASUREMENT_RECORDS (3 * NUM_MEASUREMENTS)
 
 static NdbMutex *g_freeze_mutex = 0;
@@ -305,6 +322,32 @@ void Thrman::execREAD_CONFIG_REQ(Signal *signal) {
   m_send_thread_description = "Send thread";
   m_enable_adaptive_spinning = false;
   m_main_thrman_instance = getMainThrmanInstance();
+
+  {
+    /**
+     * RONDB-1124: the CPUs the parallel scans number is counted from:
+     * NumCPUs, or the hardware's count when that is not set, as the
+     * automatic thread configuration takes it. Until the first CPU usage
+     * is in, the number is that of low usage.
+     */
+    const ndb_mgm_configuration_iterator *cfg =
+        m_ctx.m_config.getOwnConfigIterator();
+    ndbrequire(cfg != 0);
+    m_num_cpus = 0;
+    ndb_mgm_get_int_parameter(cfg, CFG_DB_NUM_CPUS, &m_num_cpus);
+    if (m_num_cpus == 0) {
+      struct ndb_hwinfo *hwinfo = Ndb_GetHWInfo(false);
+      m_num_cpus = hwinfo->cpu_cnt ? hwinfo->cpu_cnt : hwinfo->cpu_cnt_max;
+    }
+    if (m_num_cpus == 0) {
+      m_num_cpus = 1;
+    }
+    m_parallel_scans_forced_level = RNIL;
+    m_parallel_scans_log_changes = false;
+    m_parallel_scans_level = 0;
+    m_parallel_scans_cpu_level = 0;
+    calculate_parallel_scans(0);
+  }
 
   if (NdbSpin_is_supported()) {
     const char *conf = 0;
@@ -2160,6 +2203,89 @@ void Thrman::check_weights(Uint32 *weights)
   }
 }
 
+/**
+ * RONDB-1124: the parallel scans of pushed queries.
+ *
+ * A pushed query (a RonSQL join) that leaves the number of fragment scans
+ * it may run at once to the data nodes gets it from here: two per CPU of
+ * this node while the block threads have CPU to spare, and half of that
+ * for each level the total CPU usage of the block threads has passed,
+ * down to one eighth. So a query is fast when the node is idle, and when
+ * the node is busy each query takes less of it and more queries fit.
+ *
+ * The level goes up as soon as the usage is above the threshold of a
+ * higher level, and comes down only when the usage is
+ * PARALLEL_SCANS_CPU_HYSTERESIS points or more below the threshold of the
+ * level it is at (parallel_scans_level). Between the two it stays where
+ * it is. The level by the CPU usage is kept up to date while a level is
+ * forced too, so that the forced level leaves no trace when it ends.
+ *
+ * 'cpu_usage' is the CPU usage of the block threads over the last 100 ms
+ * in percent of what they can use, send time included
+ * (update_query_distribution). It counts the scans of the queries that
+ * run now as well, which is all of the usage when one client runs queries
+ * back to back.
+ *
+ * The number is this node's part: DBTC multiplies it by the data nodes
+ * that are up (Dbtc::parallelScansBudget) and takes it when a query
+ * starts. The rep thread's THRMAN keeps it and sends it to the DBTC
+ * instances with each UPD_QUERY_DIST_ORD (send_query_distribution), every
+ * 100 ms. DUMP 104006 prints it and can force the level. DUMP 104007 1
+ * makes each change of the level print a line in the node log.
+ */
+Uint32
+Thrman::parallel_scans_level(Uint32 level, Uint32 cpu_usage)
+{
+  static const Uint32 threshold[4] = {0,
+                                      PARALLEL_SCANS_CPU_LEVEL_1,
+                                      PARALLEL_SCANS_CPU_LEVEL_2,
+                                      PARALLEL_SCANS_CPU_LEVEL_3};
+  if (level > 3)
+  {
+    level = 3;
+  }
+  while (level < 3 && cpu_usage > threshold[level + 1])
+  {
+    level++;
+  }
+  while (level > 0 &&
+         cpu_usage + PARALLEL_SCANS_CPU_HYSTERESIS <= threshold[level])
+  {
+    level--;
+  }
+  return level;
+}
+
+void
+Thrman::calculate_parallel_scans(Uint32 cpu_usage)
+{
+  const Uint32 old_level = m_parallel_scans_level;
+  m_parallel_scans_cpu_usage = cpu_usage;
+  m_parallel_scans_cpu_level =
+      parallel_scans_level(m_parallel_scans_cpu_level, cpu_usage);
+  Uint32 level = m_parallel_scans_forced_level;
+  if (level == RNIL)
+  {
+    level = m_parallel_scans_cpu_level;
+  }
+  m_parallel_scans_level = level;
+  Uint32 scans = (2 * m_num_cpus) >> level;
+  if (scans == 0)
+  {
+    scans = 1;
+  }
+  m_parallel_scans = scans;
+  if (m_parallel_scans_log_changes && level != old_level)
+  {
+    g_eventLogger->info(
+        "PARALLEL_SCANS: level %u -> %u%s, CPU usage of the block threads"
+        " %u%%, %u fragment scans per query for this node",
+        old_level, level,
+        (m_parallel_scans_forced_level == RNIL) ? "" : " (forced)",
+        cpu_usage, scans);
+  }
+}
+
 void
 Thrman::update_query_distribution(Signal *signal)
 {
@@ -2270,6 +2396,9 @@ Thrman::update_query_distribution(Signal *signal)
   }
   /* Calculate average and max CPU load on Query and LDM threads */
   Int32 average = tot_sum_cpu_load / num_distr_threads;
+  /* The parallel scans number follows the same figure, and goes out with
+   * the distribution sent below, whichever it is. */
+  calculate_parallel_scans((Uint32)average);
   if (average < 40 &&
       max_load < 50)
   {
@@ -2639,11 +2768,15 @@ Thrman::send_query_distribution(Uint32 *weights, Signal *signal, bool low_load)
   Uint32 num_tc_instances = getNumTCInstances();
   for (Uint32 i = 0; i < num_tc_instances; i++) {
     ref = numberToRef(DBTC, i + 1, getOwnNodeId());
-    signal->theData[0] = low_load;
+    UpdQueryDistrOrd *ord = (UpdQueryDistrOrd *)&signal->theData[0];
+    ord->zero = low_load;
+    /* RONDB-1124: this node's parallel scans number, for DBTC only */
+    ord->parallelScans = m_parallel_scans;
     LinearSectionPtr lsptr[3];
     lsptr[0].p = weights;
     lsptr[0].sz = num_distr_threads;
-    sendSignal(ref, GSN_UPD_QUERY_DIST_ORD, signal, 1, JBB, lsptr, 1);
+    sendSignal(ref, GSN_UPD_QUERY_DIST_ORD, signal,
+               UpdQueryDistrOrd::SignalLength, JBB, lsptr, 1);
   }
 }
 
@@ -5182,6 +5315,48 @@ void Thrman::execDUMP_STATE_ORD(Signal *signal) {
     if (instance() == m_main_thrman_instance) {
       infoEvent("[LC_SEGMENT_CACHE_PRIMED node=%u]", getOwnNodeId());
     }
+  } else if (arg == DumpStateOrd::ParallelScansLevel) {
+    /**
+     * RONDB-1124: DUMP 104006 [level]. The rep thread's THRMAN keeps the
+     * parallel scans number (calculate_parallel_scans). With a level 0
+     * to 3 that level is forced, with any other value the level follows
+     * the CPU usage again, and without a value nothing changes. The
+     * state is printed in the node log. A new number reaches DBTC with
+     * the next UPD_QUERY_DIST_ORD, within 100 ms.
+     */
+    if (instance() != m_rep_thrman_instance) {
+      return;
+    }
+    jam();
+    if (signal->length() >= 2) {
+      m_parallel_scans_forced_level = (val1 <= 3) ? val1 : RNIL;
+      calculate_parallel_scans(m_parallel_scans_cpu_usage);
+    }
+    g_eventLogger->info(
+        "PARALLEL_SCANS: CPU usage of the block threads %u%%, level %u%s,"
+        " %u CPUs, %u fragment scans per query for this node",
+        m_parallel_scans_cpu_usage, m_parallel_scans_level,
+        (m_parallel_scans_forced_level == RNIL) ? "" : " (forced)",
+        m_num_cpus, m_parallel_scans);
+  } else if (arg == DumpStateOrd::ParallelScansLogChanges) {
+    /**
+     * RONDB-1124: DUMP 104007 <0|1>. With 1 the rep thread's THRMAN
+     * prints each change of the parallel scans level in the node log
+     * (calculate_parallel_scans), with 0 it stops. Without a value
+     * nothing changes. The setting is printed.
+     */
+    if (instance() != m_rep_thrman_instance) {
+      return;
+    }
+    jam();
+    if (signal->length() >= 2) {
+      m_parallel_scans_log_changes = (val1 != 0);
+    }
+    g_eventLogger->info(
+        "PARALLEL_SCANS: changes of the level are %s; level %u now,"
+        " CPU usage of the block threads %u%%",
+        m_parallel_scans_log_changes ? "printed" : "not printed",
+        m_parallel_scans_level, m_parallel_scans_cpu_usage);
   }
   return;
 }

@@ -431,6 +431,23 @@ public:
   };
   struct ThrLoad m_thr_load[MAX_DISTR_THREADS][2];
   Uint32 m_curr_weights[MAX_DISTR_THREADS];
+
+  /**
+   * RONDB-1124: the parallel scans of pushed queries, this node's part of
+   * the number of fragment scans a query may run at once when it leaves
+   * the number to the data nodes. Kept by the rep thread's THRMAN from
+   * the total CPU usage of the block threads and sent to the DBTC
+   * instances with UPD_QUERY_DIST_ORD (calculate_parallel_scans).
+   */
+  Uint32 m_num_cpus;                     // NumCPUs, or the hardware's
+  Uint32 m_parallel_scans;               // The number
+  Uint32 m_parallel_scans_level;         // 0 (low CPU usage) to 3
+  Uint32 m_parallel_scans_cpu_level;     // The level by the CPU usage
+  Uint32 m_parallel_scans_cpu_usage;     // Last CPU usage used, percent
+  Uint32 m_parallel_scans_forced_level;  // RNIL: from the CPU usage
+  bool m_parallel_scans_log_changes;     // DUMP 104007: print level changes
+  void calculate_parallel_scans(Uint32 cpu_usage);
+  static Uint32 parallel_scans_level(Uint32 level, Uint32 cpu_usage);
 };
 
 class ThrmanProxy : public LocalProxy {

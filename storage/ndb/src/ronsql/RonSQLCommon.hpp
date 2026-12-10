@@ -298,6 +298,11 @@ struct RonSQLExecParams
   RonSQLAvroDecoder* avro_decoder = NULL;   // Optional: enables AVRO() in the
                                             // SELECT list (RONDB-1135), only
                                             // used with RDRS
+  // RONDB-1124 (dynamic_first_match_plan.md): dynamic first match on the
+  // leaf of a NOT EXISTS joined to the inner table, for a statement
+  // without the DYN_FIRST_MATCH hint.  RDRS sets it from
+  // RonSQL.DynamicFirstMatch.
+  bool dynamic_first_match = true;
   // RONDB-1124 (output): set by ronsql_op when the statement fails
   // permanently, so the HTTP layer can report the error class (status code,
   // X-RonSQL-Error-Class) and the NDB error code (X-RonSQL-NDB-Error)
@@ -312,6 +317,8 @@ class AggregationAPICompiler_Expr;
 
 // structs for parse tree
 
+struct ConditionalExpression;  // an EXPRESSION output holds one
+
 struct Outputs
 {
   enum class Type
@@ -320,6 +327,16 @@ struct Outputs
     AGGREGATE,
     AVG,
     SUBQUERY_AGG,
+    // RONDB-1124: arithmetic over aggregates and constants, as in
+    // SUM(a) / SUM(b) or 100.00 * SUM(a) / COUNT(*).  The data nodes
+    // compute the aggregates; the result printer computes the value of
+    // each group from them.
+    EXPRESSION,
+    // RONDB-1124: arithmetic over columns, as in a * (1 - b).  An output
+    // of the body of a derived table only: merge_derived_table() puts the
+    // expression where the query on the derived table loads the output
+    // in an aggregate function.
+    COLUMN_EXPRESSION,
   };
   Type type;
   LexString output_name;
@@ -334,6 +351,11 @@ struct Outputs
       // value.  col_idx is the column in both cases.
       Uint32 substr_pos;
       Uint32 substr_len;
+      // EXTRACT(unit FROM column) of the column, a GROUP BY key of an
+      // aggregate query (RONDB-1124): the unit as NdbAggregator takes it
+      // (AGG_GB_EXTRACT_YEAR), or 0 when the output is not an EXTRACT.
+      // An output is a SUBSTRING or an EXTRACT of its column, not both.
+      Uint32 extract_unit;
     } column;
     struct
     {
@@ -353,6 +375,24 @@ struct Outputs
       struct SelectStatement* stmt;  // parsed inner SELECT
       Uint32 agg_index;             // assigned during compilation
     } subquery_agg;
+    struct
+    {
+      // The tree HAVING uses for arithmetic: T_PLUS, T_MINUS (unary with
+      // a NULL left side), T_MULTIPLY and T_SLASH over T_INT and T_FLOAT
+      // constants and aggregates.  An aggregate is a T_SUM, T_MIN, T_MAX,
+      // T_COUNT or T_AVG node with having_agg, registered with the
+      // aggregate compiler when it was parsed.
+      struct ConditionalExpression* expr;
+    } expression;
+    struct
+    {
+      // The expression, and the aggregate compiler of the derived table's
+      // body that it was built in.  The compiler is kept here: the parser
+      // has one slot for the compiler of an inner statement, which a
+      // subquery in the body's WHERE takes over.
+      AggregationAPICompiler_Expr* arg;
+      class AggregationAPICompiler* agg;
+    } column_expression;
   };
   struct Outputs* next;
 };
@@ -417,7 +457,9 @@ struct ConditionalExpression
     } having_agg;
     struct
     {
-      SelectStatement *stmt;  // op == T_EXISTS or I_SUBQUERY
+      SelectStatement *stmt;  // op == T_EXISTS or I_SUBQUERY; for
+                              // op == I_CTE_SCALAR the body of the CTE
+                              // that the subquery became
     } subquery;
     struct
     {
@@ -441,6 +483,9 @@ struct GroupbyColumns
   // Outputs::column: substr_pos 0 is GROUP BY the column itself.
   Uint32 substr_pos;
   Uint32 substr_len;
+  // GROUP BY EXTRACT(unit FROM column), as for Outputs::column: 0 is no
+  // EXTRACT.
+  Uint32 extract_unit;
   struct GroupbyColumns* next;
 };
 
@@ -490,11 +535,12 @@ struct JoinCondition
 
 struct JoinClause
 {
-  /* ANTI_JOIN (RONDB-1167) is not written in SQL:
-   * RonSQLPreparer::not_exists_as_anti_join() makes one of a NOT EXISTS
-   * subquery.  The result has the rows of the tables before it that have
-   * no match in `table`; `table` gives it no column. */
-  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN, ANTI_JOIN };
+  /* ANTI_JOIN (RONDB-1167) and SEMI_JOIN are not written in SQL:
+   * RonSQLPreparer::exists_as_join() makes one of a NOT EXISTS or an
+   * EXISTS subquery.  The result has the rows of the tables before it
+   * that have no match (ANTI_JOIN) or a match (SEMI_JOIN, once each) in
+   * `table`; `table` gives it no column. */
+  enum JoinType { INNER_JOIN, LEFT_OUTER_JOIN, ANTI_JOIN, SEMI_JOIN };
   JoinType join_type;
   TableRef table;
   JoinCondition *conditions;  /* linked list of ON conditions */
@@ -537,6 +583,10 @@ struct SelectStatement
   Int64 frags_per_worker = 0; // FRAGS_PER_WORKER hint: root fragments bundled
                               // per SPJ worker for aggregate pushed queries.
                               // 0 = unset; the NDB API normalizes and clamps.
+  Int64 parallel_scans = 0; // PARALLEL_SCANS hint: fragment scans
+                                 // the statement may run at once.  0 = unset.
+  Int64 dynamic_first_match = -1; // DYN_FIRST_MATCH hint: 1 or 0, -1 =
+                                  // unset (RonSQLExecParams decides).
   Int32 sentinel_agg_slot = -1; // Hidden COUNT slot for cross-table filter
                                 // semantics: groups where this is 0 had no
                                 // rows pass the filter and must be suppressed.
@@ -549,6 +599,15 @@ struct SelectStatement
   // aggregate slots, subset-key CTE_LOOKUP consumers.  Set by
   // detect_single_row_ctes() during parse(); no AST rewrite.
   bool is_single_row_cte = false;
+  // RONDB-1124: this statement was a scalar subquery of the main WHERE
+  // that reads a CTE, and is now the body of a CTE at the end of the WITH
+  // list (RonSQLPreparer::rewrite_cte_scalar_subqueries()).  The CTE is
+  // emitted with CTE_EXPORT_SCALAR, so that the filter of the main
+  // query's CTE scan reads its result as a linked column.
+  bool is_scalar_subquery_cte = false;
+  // The scope of the authorization inventory this statement was parsed in
+  // (RonSQLPreparer::m_access_scopes); 0 for the main statement.
+  Uint32 access_scope = 0;
   char* sql_begin = NULL;  // Start of inner query SQL (points into original buffer)
   char* sql_end = NULL;    // End of inner query SQL
   // Original SELECT list, retained for subquery decorrelation.

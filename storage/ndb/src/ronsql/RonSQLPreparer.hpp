@@ -162,6 +162,8 @@ public:
     LEX_LITERAL_FLOAT_INVALID,
     TOO_LONG_UNALIASED_OUTPUT,
     INVALID_FRAGS_PER_WORKER,
+    INVALID_PARALLEL_SCANS,
+    INVALID_DYN_FIRST_MATCH,
     UNKNOWN_FUNCTION,
     PARSER_ERROR,
   };
@@ -276,6 +278,22 @@ public:
     // takes the alias of the SELECT output instead.
     void orderby_substring(const struct ConditionalExpression* spec,
                            bool ascending);
+    // EXTRACT(interval_type FROM column) as a SELECT output or a GROUP BY
+    // key (RONDB-1124): returns the unit as NdbAggregator takes it.
+    // Throws (UNSUPPORTED) for a unit other than YEAR, and inside a
+    // subquery or a CTE body.  The body of a derived table takes it, as it
+    // takes a SUBSTRING (substring_key()).
+    Uint32 extract_key(TokenKind interval_type);
+    // ORDER BY EXTRACT(...): always throws (UNSUPPORTED).  ORDER BY takes
+    // the alias of the SELECT output instead.
+    void orderby_extract();
+    // `expr` as a SELECT output that is arithmetic over aggregates and
+    // constants (RONDB-1124).  Throws (UNSUPPORTED) inside a subquery, a
+    // CTE body or a derived table, and when it has no aggregate.
+    void expression_output(const struct ConditionalExpression* expr);
+    // A SELECT output that is arithmetic over columns (RONDB-1124).
+    // Throws (UNSUPPORTED) unless it is in the body of a derived table.
+    void column_expression_output();
     // value BETWEEN low AND high: returns value >= low AND value <= high,
     // or value < low OR value > high when `negated` (NOT BETWEEN).  `sql`
     // is the source text of the whole condition.  Throws (UNSUPPORTED) when
@@ -473,6 +491,12 @@ private:
     DynamicArray<ScanConfig> body_scan_config_candidates;
     ScanConfig* body_scan_config = NULL;
     MinMaxKind body_minmax_kind = MinMaxKind::NONE;
+
+    // RONDB-1124: set by emit_root_op.  The first table is a CTE that is
+    // scanned, not looked up by its GROUP BY columns.  A comparison
+    // between the outputs of two CTEs takes a column of the first table
+    // only then (upper_cte_filter_column()).
+    bool root_is_scanned_cte = false;
 
     QueryScope(ArenaMalloc* amalloc)
       : join_plan(),
@@ -676,9 +700,16 @@ private:
   // EXPLAIN.
   LexCString m_derived_table_cte = LexCString{NULL, 0};
   // RONDB-1167: alias of the inner table of the NOT EXISTS subquery that
-  // not_exists_as_anti_join() made an anti-join ({NULL, 0} when the
-  // statement has none); reported by EXPLAIN.
+  // exists_as_join() made an anti-join ({NULL, 0} when the statement has
+  // none); reported by EXPLAIN.
   LexCString m_anti_join_exists = LexCString{NULL, 0};
+  // Alias of the inner table of the EXISTS subquery that exists_as_join()
+  // made a join ({NULL, 0} when the statement has none), and whether that
+  // join is an inner join through a lookup (the correlation columns are a
+  // whole primary key or unique index) rather than a semi-join; reported
+  // by EXPLAIN.
+  LexCString m_semi_join_exists = LexCString{NULL, 0};
+  bool m_semi_join_lookup = false;
   // RONDB-1121 F18: alias of the original root that
   // maybe_rewrite_partial_key_cte_root() demoted to a child of the
   // promoted CTE ({NULL, 0} when no rewrite ran); names the partial
@@ -765,6 +796,24 @@ private:
   void check_table_qualifiers(const char* database);
   void reject_qualified_cte_references();
   void reject_cte_references_in_subqueries();
+  // RONDB-1124: a scalar subquery of the main WHERE that reads a CTE
+  // becomes a CTE of its own, and its node an I_CTE_SCALAR.
+  void rewrite_cte_scalar_subqueries();
+  static bool ce_has_cte_scalar(const ConditionalExpression* ce);
+  static const ConditionalExpression* find_cte_scalar(
+      const ConditionalExpression* ce);
+  Uint32 cte_scalar_def_idx(const ConditionalExpression* node) const;
+  void emit_cte_scalar_comparison(NdbInterpretedCode& code,
+                                  QueryScope& scope, Uint32 op_idx,
+                                  NdbDictionary::Table* virtTab,
+                                  ConditionalExpression* atom,
+                                  Uint32 linked_base, Uint32 fail_label);
+  // Set by emit_root_op around the filter of a scanCte root whose WHERE
+  // has an I_CTE_SCALAR: the index of the CTE the node stands for (-1
+  // elsewhere) and the number of its outputs, which DBLQH puts in front
+  // of the scanned CTE's own columns in the filter's linked buffer.
+  Int32 m_filter_linked_cte = -1;
+  Uint32 m_filter_linked_cte_cols = 0;
   void resolve_access();
   bool access_is_cte(const LexCString& name, Uint32 scope) const;
   bool access_is_derived_table(const LexCString& name) const;
@@ -787,6 +836,8 @@ private:
   // SUBSTRING.
   void check_substring_keys();
   void check_substring_key_columns();
+  // RONDB-1124: the same for the columns of EXTRACT outputs and keys.
+  void check_extract_key_columns();
   // A GROUP BY name that is the alias of a column or SUBSTRING output
   // becomes that output's key, unless a table of the statement has a
   // column of that name (MySQL groups by the column then).  have_tables
@@ -949,12 +1000,42 @@ private:
   const Outputs* derived_table_output(const SelectStatement& body,
                                       const LexCString& alias,
                                       Uint32 col_idx, bool required) const;
-  /* A column, or a SUBSTRING of one, of the query around a derived table
-   * that names the output `out` of the derived table becomes what `out`
-   * is.  Throws (UNSUPPORTED) for a SUBSTRING of a SUBSTRING. */
+  /* A column, or a SUBSTRING or an EXTRACT of one, of the query around a
+   * derived table that names the output `out` of the derived table
+   * becomes what `out` is.  Throws (UNSUPPORTED) for a SUBSTRING or an
+   * EXTRACT of an output that is one already, and for an output that is
+   * an arithmetic expression. */
   static void take_derived_table_output(const Outputs* out, Uint32& col_idx,
                                         Uint32& substr_pos,
-                                        Uint32& substr_len);
+                                        Uint32& substr_len,
+                                        Uint32& extract_unit);
+  /* RONDB-1124, a derived table with outputs that are arithmetic over
+   * columns.  The aggregate functions of the query around it load such
+   * an output; merge_derived_table() gives the main query a new aggregate
+   * compiler, in which every aggregate argument is built again with the
+   * expression of the output in place of the load.
+   * `expr_output` has, for each column reference, the output it names
+   * when that is such an expression, else NULL. */
+  void rebuild_main_aggregates_for_merge(const Outputs* const* expr_output);
+  /* The expression `e` of the compiler `from`, built in `to`.  With
+   * `expr_output` a load of an expression output becomes that expression;
+   * NULL when `e` is such an expression itself. */
+  AggregationAPICompiler_Expr* copy_merged_expr(
+      AggregationAPICompiler* to, AggregationAPICompiler* from,
+      const AggregationAPICompiler_Expr* e,
+      const Outputs* const* expr_output);
+  /* The aggregates in `ce`, an expression output or a HAVING, registered
+   * in `to` with their arguments built there. */
+  void reregister_merged_aggregates(AggregationAPICompiler* to,
+                                    AggregationAPICompiler* from,
+                                    ConditionalExpression* ce,
+                                    const Outputs* const* expr_output);
+  /* Mark the columns that the conditions of the CASEs in `e`, and in the
+   * arguments of the aggregates in `ce`, name. */
+  void mark_case_condition_refs_expr(
+      bool* refs, const AggregationAPICompiler_Expr* e) const;
+  void mark_case_condition_refs_ce(bool* refs,
+                                   const ConditionalExpression* ce) const;
   /* The column names in `ce`, a condition of the query around the derived
    * table `body`, become what the outputs they name are.  `outer` gets the
    * columns that were named, `done` the nodes that are rewritten (the left
@@ -1401,6 +1482,45 @@ private:
                                     const void*& out_cs,
                                     Int32& out_scale,
                                     Int32& out_precision);
+  /**
+   * RONDB-1124: the type the data node gives an arithmetic expression,
+   * which it decides for each row from the types of its operands.  A CTE
+   * output that aggregates an expression needs it beforehand: what reads
+   * the output (the filter of a CTE scan, the load of another
+   * aggregation) reads its 8 bytes by the declared type of the virtual
+   * column, and nothing notices a wrong one.
+   *
+   *  is_double    DOUBLE, else BIGINT
+   *  is_unsigned  of a BIGINT
+   *  exact        MySQL computes the value exactly (no FLOAT or DOUBLE
+   *               column takes part), so it is shown with a fixed scale
+   *  scale, precision  what MySQL gives the exact value; 0 when not exact
+   */
+  struct ExprResultType {
+    bool is_double;
+    bool is_unsigned;
+    bool exact;
+    Int32 scale;
+    Int32 precision;
+  };
+  /**
+   * False when the type is not the same for every row or the expression
+   * has no arithmetic type: CASE, GREATEST / LEAST, a string or temporal
+   * operand, a column that does not resolve.
+   */
+  bool resolve_expr_result_type(QueryScope& scope,
+                                const AggregationAPICompiler::Expr* e,
+                                ExprResultType& out);
+  /**
+   * The virtual column type of a CTE output that is SUM, MIN, MAX or AVG
+   * of an arithmetic expression (not of a plain column), in the scope of
+   * the CTE body.  Used by resolve_chained_column_type and
+   * build_cte_virtual_tables, which must agree.  False when
+   * resolve_expr_result_type is.
+   */
+  bool resolve_expr_aggregate_type(QueryScope& body_scope, const Outputs* o,
+                                   NdbDictionary::Column::Type& out_type,
+                                   Int32& out_scale, Int32& out_precision);
   void analyze_subqueries();
   void analyze_subqueries_ce(ConditionalExpression* ce);
   void analyze_select_subqueries();
@@ -1452,37 +1572,64 @@ private:
    *   ... FROM customer WHERE ... AND NOT EXISTS
    *       (SELECT * FROM orders WHERE o_custkey = c_custkey)
    *
-   * The inner table becomes the last joined table of the statement, with
-   * JoinClause::ANTI_JOIN: its correlation equalities are the join
-   * conditions and its other conditions the filter of the joined table
-   * (JoinClause::on_expression).  In the plan it is the aggregation leaf, an
-   * index scan with MatchNullOnly: the data nodes give the aggregation the
-   * rows of the outer table without a match (the existence join,
-   * ndbd_support_existence_join_agg()).
+   * and EXISTS (`negated` false) as a semi-join, as TPC-H Q4 needs it
+   * (semi_join_plan.md):
+   *
+   *   ... FROM orders WHERE ... AND EXISTS
+   *       (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND ...)
+   *
+   * The inner table becomes the last joined table of the statement: its
+   * correlation equalities are the join conditions and its other
+   * conditions the filter of the joined table (JoinClause::on_expression).
+   * In the plan it is the aggregation leaf:
+   *  - NOT EXISTS, JoinClause::ANTI_JOIN: an index scan with MatchNullOnly;
+   *    the data nodes give the aggregation the rows of the outer table
+   *    without a match (the existence join,
+   *    ndbd_support_existence_join_agg()).
+   *  - EXISTS on the whole primary key or a whole unique index of the
+   *    inner table, JoinClause::INNER_JOIN: a lookup, which finds at most
+   *    one row, so the inner join is the semi-join.
+   *  - other EXISTS, JoinClause::SEMI_JOIN: an index scan with
+   *    MatchNonNull | MatchFirst that ends each range at its first row and
+   *    gives that row to the aggregation (ndbd_support_semi_join_agg()).
+   *    Only when the inner table is partitioned by correlation columns
+   *    (exists_key_prunes()): the range of a row then goes to one
+   *    fragment, else each fragment with a match would count it.
    *
    * Taken when all of this holds; otherwise the function returns false with
    * nothing changed, and decorrelate_exists() makes the key list as before:
    *  - the main statement aggregates, reads one stored table, and has no
-   *    WITH clause, no SELECT-list subquery and no other NOT EXISTS that
-   *    became an anti-join;
+   *    WITH clause, no SELECT-list subquery and no other EXISTS or NOT
+   *    EXISTS that became a join;
    *  - the subquery has no GROUP BY, HAVING, ORDER BY, LIMIT, aggregate or
    *    index hint;
    *  - every correlation equality is between identically declared columns,
    *    and together their inner columns are the leading part of an ordered
    *    index of the inner table, not its whole primary key or a whole
-   *    unique index (those make a lookup, which has no existence join);
+   *    unique index (NOT EXISTS: those make a lookup, which has no
+   *    existence join), or (EXISTS) such a whole key;
    *  - every other condition of the subquery names columns of the inner
    *    table only and has no subquery;
    *  - no column that the main statement names without its table is a
    *    column of the inner table too, and the main statement names at most
    *    MAX_LINKED_PROJS columns: as a join it reads them as linked columns;
-   *  - every data node has the existence join.
+   *  - every data node has the existence join (NOT EXISTS) or, for an
+   *    EXISTS index scan, the semi-join.
    * `inner_conjuncts` are the top-level conjuncts of the subquery's WHERE.
    */
-  bool not_exists_as_anti_join(SelectStatement& inner_stmt,
-                               const NdbDictionary::Table* inner_table,
-                               ConditionalExpression** inner_conjuncts,
-                               Uint32 num_inner);
+  bool exists_as_join(SelectStatement& inner_stmt,
+                      const NdbDictionary::Table* inner_table,
+                      ConditionalExpression** inner_conjuncts,
+                      Uint32 num_inner, bool negated);
+  /* Whether an index scan of `inner_table` bound equal on the columns
+   * `key_cols` (the correlation columns of an EXISTS) goes to one fragment
+   * for each parent row: every partition key column of the table is one
+   * of them, and the table has no partition hash fanout.  As the NDB API
+   * prunes such a scan (NdbQueryIndexScanOperationDefImpl::
+   * appendPrunePattern), which the data nodes need for the semi-join. */
+  bool exists_key_prunes(const NdbDictionary::Table* inner_table,
+                         const char* const* key_cols,
+                         Uint32 num_keys) const;
   /* Whether every column that `ce`, a condition of an EXISTS subquery,
    * names is a column of the inner table: written with the alias of the
    * inner table, or without a table and a column of `inner_table`. */
@@ -1667,16 +1814,28 @@ private:
   // not identically declared (see the definition).
   void check_cte_join_key_types(const JoinPlan& plan, Uint32 op_idx,
                                 NdbDictionary::Table** cteVirtualTables);
+  bool dynamic_first_match() const;
   void emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
                       const NdbQueryOperationDef** opDefs,
                       NdbAggregator* singleAgg,
                       NdbAggregator** leafAggs,
                       NdbDictionary::Table** cteVirtualTables);
+  // all_virt_tabs: the virtual tables of the scope's CTE operations, by
+  // operation.  A filter that reads a column of the first table's CTE
+  // needs it (RONDB-1124); the filter of a first table has none above it.
   void emit_cte_lookup_filter(NdbInterpretedCode& code,
                               QueryScope& scope,
                               Uint32 op_idx,
                               NdbDictionary::Table* virtTab,
-                              struct ConditionalExpression* where_ce);
+                              struct ConditionalExpression* where_ce,
+                              NdbDictionary::Table** all_virt_tabs = NULL);
+  // RONDB-1124: a comparison between the outputs of two CTEs.
+  bool ce_reads_cte_column_of_op(const QueryScope& scope,
+                                 const ConditionalExpression* ce,
+                                 Uint32 op_idx) const;
+  const NdbDictionary::Column* upper_cte_filter_column(
+      QueryScope& scope, Uint32 op_idx, Uint32 col_idx,
+      NdbDictionary::Table** all_virt_tabs, Uint32& position);
   // C-6: one CTE_LOOKUP filter atom on a packed temporal CTE output.
   void emit_cte_temporal_filter_atom(
       NdbInterpretedCode& code,
@@ -1936,6 +2095,10 @@ private:
   void print_arg_list(struct ConditionalExpression* list,
                       LexString prefix, bool last);
   void print_subquery_source(const SelectStatement* stmt);
+  // EXPLAIN: an EXPRESSION output (RONDB-1124), its aggregates named as
+  // the aggregate compiler prints them.
+  void print_output_expression(std::basic_ostream<char>& out,
+                               const ConditionalExpression* expr);
 
 public:
   ~RonSQLPreparer();

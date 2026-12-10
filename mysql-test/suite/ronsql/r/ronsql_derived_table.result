@@ -619,7 +619,7 @@ Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 Syntax error in SQL statement: Unexpected at this point
 > SELECT COUNT(*) AS c FROM dt_cust WHERE c_acct > (SELECT 1 FROM dt_ord);
-!                                                          ^
+!                                                            ^^^^
 Error handling: RPE
 ronsql_cli caught exception: Syntax error.
 

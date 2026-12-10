@@ -49,8 +49,17 @@ package shell
 // brought up to RONDB-1167 (comma joins, DATE literals and INTERVAL,
 // BETWEEN, SUBSTRING, derived tables, NOT EXISTS as an anti-join, ON
 // filters): Q1, Q3, Q5 and Q22 run the official text, Q13 runs it with
-// its ON equality turned around, and Q9's rewrite has the official FROM
-// clause.  .bench_tpch check and
+// its ON equality turned around, and Q9's rewrite had the official FROM
+// clause.  RONDB-1124 (an aggregate over an expression as a CTE output, a
+// scalar subquery that reads a CTE, a comparison between the outputs of
+// two CTEs) gave Q2, Q10, Q11, Q14 and Q17 their rewritten forms and Q15
+// its original one, EXTRACT(YEAR FROM d) as a GROUP BY key gave Q7, Q8
+// and Q9 rewrites with a row for each year, and arithmetic over
+// aggregates in the SELECT list gave Q8 its quotient and Q19 its one sum.
+// A derived table that selects EXTRACT and arithmetic over columns is
+// merged into its query since then too, and Q8 and Q9 run the official
+// text.  Each form was run before it was entered.
+// .bench_tpch check and
 // .bench_tpch verify test them against a cluster; a statement that fails
 // there is a finding about this registry or about RonSQL, and Note says
 // which shapes no MTR test covered.
@@ -74,14 +83,9 @@ type tpchFeature struct {
 
 var tpchFeatures = []tpchFeature{
 	// What keeps a query from running in its original form.
-	{Key: "derived-table",
-		Text: "A derived table (a subquery in FROM) that computes an expression in its SELECT list or is joined " +
-			"with other tables: one that selects columns and SUBSTRINGs is merged into the query, one that " +
-			"aggregates runs as a CTE"},
-	{Key: "groupby-expr",
-		Text: "EXTRACT(YEAR FROM d) as an output and a GROUP BY key (SUBSTRING(s, 1, 2) is one)"},
 	{Key: "select-arith",
-		Text: "Arithmetic over aggregates, and non-integer constants, in a SELECT list: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0, 0.2 * AVG(y)"},
+		Text: "Arithmetic over an aggregate in the SELECT list of a subquery: (SELECT 0.5 * SUM(x) ...), (SELECT 0.2 * " +
+			"AVG(y) ...). The main query computes it: 100.00 * SUM(a) / SUM(b), SUM(x) / 7.0"},
 	{Key: "subquery-cap",
 		Text: "IN / EXISTS / correlated subqueries that return more than 1000 rows: the result is put into the " +
 			"outer query as a list of constants. NOT EXISTS runs as an anti-join when the query aggregates over " +
@@ -97,10 +101,6 @@ var tpchFeatures = []tpchFeature{
 		Text: "LIKE, NOT and nested AND / OR in a CASE condition"},
 	{Key: "count-distinct",
 		Text: "COUNT(DISTINCT col)"},
-	{Key: "cte-expr-agg",
-		Text: "An aggregate over an expression as a CTE output: SUM(a * (1 - b)) in a CTE body"},
-	{Key: "subquery-reads-cte",
-		Text: "A subquery that reads a CTE, or a comparison between the outputs of two CTEs"},
 	{Key: "fanout-agg",
 		Text: "Aggregation that reads columns of sibling join branches (the tables it reads must lie on one chain)"},
 
@@ -139,9 +139,8 @@ func tpchFeatureText(key string) string {
 //
 // TPC-H clause 1.5.7 allows an index on one primary key, one foreign key
 // (clauses 1.4.2.2 and 1.4.2.3) or one date column, and no index that
-// combines two of them.  Outside says why an index is not one of these; a
-// run that is to follow the specification leaves such an index out, so it
-// is never a required one.
+// combines two of them.  Every index of tpchExtraIndexes is one of these;
+// tpchIndexesOutsideRules has what is not, and Outside says why not.
 type tpchIndex struct {
 	Name     string
 	Table    string
@@ -168,11 +167,20 @@ var tpchExtraIndexes = []tpchIndex{
 		Why: "joining partsupp from supplier (Q11 rewritten)"},
 	{Name: "idx_nation_regionkey", Table: "nation", Columns: "n_regionkey", Required: true,
 		Why: "joining nation from region (Q5 rewritten, Q8)"},
+	{Name: "idx_lineitem_receiptdate", Table: "lineitem", Columns: "l_receiptdate",
+		Why: "the receipt-date range of Q12 as an index range instead of a scan of lineitem"},
+}
+
+// tpchIndexesOutsideRules are indexes that help a query and that TPC-H
+// clause 1.5.7 does not allow.  .bench_tpch indexes creates them only when
+// asked to (tpchOutsideFlag), to show what they give; no form lists one.
+// RonSQL and the MySQL server use an index that is there, so a database
+// that has one runs other plans than a run by the rules, and a run says so
+// (tpchWarnIndexesOutsideRules).
+var tpchIndexesOutsideRules = []tpchIndex{
 	{Name: "idx_orders_custkey_orderdate", Table: "orders", Columns: "o_custkey, o_orderdate",
 		Why:     "the order-date range as an index bound when orders is joined from customer (Q3, Q5, Q8, Q10)",
 		Outside: "a foreign key and a date column in one index, which TPC-H clause 1.5.7 does not allow"},
-	{Name: "idx_lineitem_receiptdate", Table: "lineitem", Columns: "l_receiptdate",
-		Why: "the receipt-date range of Q12 as an index range instead of a scan of lineitem"},
 }
 
 var tpchQueries = []tpchQuery{
@@ -230,11 +238,13 @@ ORDER BY l_returnflag, l_linestatus;`,
 			"decorrelated it would return one row per part, far over the 1000-row limit",
 		},
 		Missing: []string{"subquery-joined", "subquery-correlation", "subquery-cap"},
-		Note: "The rewrite reads part once: the first CTE has a row per part and European supplier, the second takes " +
-			"the minimum per part from it, the third puts the two costs beside each other (DOUBLE outputs of one CTE, " +
-			"so they can be compared), and the main query projects from that without joining region again. No MTR " +
-			"test covers a CTE scan joined to a CTE lookup inside a CTE body, MIN over a looked-up CTE output or " +
-			"DOUBLE = DOUBLE between two outputs of a CTE.",
+		Note: "The rewrite reads part once. The first CTE has a row per part and European supplier; it reads " +
+			"supplier and nation for every row, so it carries the columns of the result as GROUP BY columns. The " +
+			"second takes the lowest cost per part from it. The main query scans the first and looks up the " +
+			"second, and the data nodes compare the two costs in the filter of that lookup (RONDB-1124: a " +
+			"comparison between the outputs of two CTEs; ronsql_cte_dd_cte_vs_cte cc-02 has the shape). Until " +
+			"that comparison existed, a third CTE put the two costs beside each other for the main query to " +
+			"filter.",
 		Official: `SELECT s.s_acctbal, s.s_name, n.n_name, p.p_partkey, p.p_mfgr,
        s.s_address, s.s_phone, s.s_comment
 FROM part AS p, supplier AS s, partsupp AS ps, nation AS n, region AS r
@@ -252,6 +262,8 @@ ORDER BY s.s_acctbal DESC, n.n_name, s.s_name, p.p_partkey
 LIMIT 100;`,
 		Rewritten: `WITH eu AS (
   SELECT ps1.ps_partkey AS pk, ps1.ps_suppkey AS sk, pt.p_mfgr AS mfgr,
+         s1.s_acctbal AS acctbal, s1.s_name AS sname, s1.s_address AS addr,
+         s1.s_phone AS phone, s1.s_comment AS scomment, n1.n_name AS nname,
          MIN(ps1.ps_supplycost) AS cost
   FROM part AS pt
   JOIN partsupp AS ps1 ON ps1.ps_partkey = pt.p_partkey
@@ -259,30 +271,24 @@ LIMIT 100;`,
   JOIN nation AS n1 ON n1.n_nationkey = s1.s_nationkey
   JOIN region AS r1 ON r1.r_regionkey = n1.n_regionkey
   WHERE pt.p_size = 15 AND pt.p_type LIKE '%BRASS' AND r1.r_name = 'EUROPE'
-  GROUP BY ps1.ps_partkey, ps1.ps_suppkey, pt.p_mfgr),
+  GROUP BY ps1.ps_partkey, ps1.ps_suppkey, pt.p_mfgr, s1.s_acctbal, s1.s_name,
+           s1.s_address, s1.s_phone, s1.s_comment, n1.n_name),
 min_cost AS (
   SELECT eu.pk AS mpk, MIN(eu.cost) AS mc
   FROM eu
-  GROUP BY eu.pk),
-cand AS (
-  SELECT eu.pk AS cpk, eu.sk AS csk, eu.mfgr AS cmfgr,
-         MIN(eu.cost) AS cost, MIN(min_cost.mc) AS mincost
-  FROM eu
-  JOIN min_cost ON min_cost.mpk = eu.pk
-  GROUP BY eu.pk, eu.sk, eu.mfgr)
-SELECT s.s_acctbal, s.s_name, n.n_name, cand.cpk AS p_partkey,
-       cand.cmfgr AS p_mfgr, s.s_address, s.s_phone, s.s_comment
-FROM cand
-JOIN supplier AS s ON s.s_suppkey = cand.csk
-JOIN nation AS n ON n.n_nationkey = s.s_nationkey
-WHERE cand.cost = cand.mincost
-ORDER BY s.s_acctbal DESC, n.n_name, s.s_name, cand.cpk
+  GROUP BY eu.pk)
+SELECT eu.acctbal AS s_acctbal, eu.sname AS s_name, eu.nname AS n_name,
+       eu.pk AS p_partkey, eu.mfgr AS p_mfgr, eu.addr AS s_address,
+       eu.phone AS s_phone, eu.scomment AS s_comment
+FROM eu
+JOIN min_cost ON min_cost.mpk = eu.pk
+WHERE eu.cost = min_cost.mc
+ORDER BY eu.acctbal DESC, eu.nname, eu.sname, eu.pk
 LIMIT 100;`,
 	},
 	{
-		Num:     3,
-		Title:   "Shipping priority",
-		Indexes: []string{"idx_orders_custkey_orderdate"},
+		Num:   3,
+		Title: "Shipping priority",
 		Note: "The official text runs as written: its FROM order is already the best chain, and RonSQL joins the " +
 			"comma tables in that order through their WHERE equalities: customer, orders through " +
 			"idx_orders_custkey, lineitem through its primary key prefix. All groups (one per order) reach RDRS " +
@@ -313,17 +319,12 @@ LIMIT 10;`,
 	{
 		Num:   4,
 		Title: "Order priority checking",
-		Blockers: []string{
-			"the EXISTS runs first, as its own statement over all of lineitem, and returns one key per order " +
-				"with a late line (about 1.4M at scale factor 1) against a limit of 1000: it prepares and then " +
-				"fails. NOT EXISTS runs as an anti-join, EXISTS has no semi-join",
-		},
-		Missing: []string{"subquery-cap"},
-		Note: "The rewrite holds the qualifying orders in a CTE and the main query regroups it by priority. The " +
-			"CTE starts from the orders of the quarter (idx_orders_orderdate) and compares the two dates on " +
-			"lineitem, the child, as MySQL reads the query; starting from lineitem, as the rewrite had to before a " +
-			"CTE body could compare two columns of a table other than its first, read every lineitem and looked " +
-			"up the order of each late one, about ten times slower.",
+		Note: "The official text runs as written. The EXISTS runs as a semi-join against lineitem, pushed with the " +
+			"aggregation: orders through idx_orders_orderdate, then lineitem through the ordered index of its " +
+			"primary key, which ends the range of each order at its first late line and gives that row to the " +
+			"aggregation. It needs lineitem partitioned by l_orderkey, as .load_tpch makes it, so that the range of " +
+			"an order goes to one partition, and data nodes of 26.10.1 or later; otherwise the EXISTS is a key list " +
+			"of the orders with a late line, over 1000 keys, and the statement fails.",
 		Official: `SELECT o_orderpriority, COUNT(*) AS order_count
 FROM orders
 WHERE o_orderdate >= DATE '1993-07-01'
@@ -333,23 +334,20 @@ WHERE o_orderdate >= DATE '1993-07-01'
     WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
 GROUP BY o_orderpriority
 ORDER BY o_orderpriority;`,
-		Rewritten: `WITH late AS (
-  SELECT o.o_orderkey AS ok, o.o_orderpriority AS pri, COUNT(*) AS n
-  FROM orders AS o
-  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
-  WHERE o.o_orderdate >= '1993-07-01'
-    AND o.o_orderdate < '1993-10-01'
-    AND l.l_commitdate < l.l_receiptdate
-  GROUP BY o.o_orderkey, o.o_orderpriority)
-SELECT late.pri AS o_orderpriority, COUNT(*) AS order_count
-FROM late
-GROUP BY late.pri
-ORDER BY late.pri;`,
+		Original: `SELECT o_orderpriority, COUNT(*) AS order_count
+FROM orders
+WHERE o_orderdate >= DATE '1993-07-01'
+  AND o_orderdate < DATE '1993-07-01' + INTERVAL '3' MONTH
+  AND EXISTS (
+    SELECT * FROM lineitem
+    WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+GROUP BY o_orderpriority
+ORDER BY o_orderpriority;`,
 	},
 	{
 		Num:     5,
 		Title:   "Local supplier volume",
-		Indexes: []string{"idx_nation_regionkey", "idx_orders_custkey_orderdate"},
+		Indexes: []string{"idx_nation_regionkey"},
 		Note: "c_nationkey = s_nationkey closes a cycle, so it stays in WHERE as a comparison of two tables, which " +
 			"RonSQL evaluates at the last table: it saves no join. The original form, the official text joined in " +
 			"its FROM order, therefore reads every customer's orders; the rewritten form starts at the region and " +
@@ -416,17 +414,16 @@ WHERE l_shipdate >= DATE '1994-01-01'
 		Num:   7,
 		Title: "Volume shipping",
 		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM l_shipdate) as an output and a GROUP BY key",
 			"the nation pair: an OR of two AND groups over two tables",
 		},
-		Missing:   []string{"derived-table", "groupby-expr", "or-across-tables"},
-		Dialect:   []string{"alias-as"},
-		Deviation: "pivoted: one row per nation pair with a revenue column per year (0 for a year without rows)",
+		Missing: []string{"or-across-tables"},
+		Dialect: []string{"alias-as"},
 		Note: "One chain along the join graph, from the supplier's nation to the customer's. The nation pair is two " +
-			"name filters and n2.n_nationkey != n1.n_nationkey (nation names are unique). No MTR test has a CASE " +
-			"condition on a DATE column of a table above the last one.",
+			"name filters and n2.n_nationkey != n1.n_nationkey (nation names are unique). The year of l_shipdate " +
+			"is a GROUP BY key (RONDB-1124): lineitem is above the last table, so the date reaches it as a linked " +
+			"value and the data nodes group by its year. Before, the rewrite had a revenue column for each year, " +
+			"two CASE sums in every row; the form with the key took 66.03 against 69.20 ms (scale factor 0.2, " +
+			"2026-12-08). MTR has the shape as ronsql_extract_key ek-17.",
 		Official: `SELECT shipping.supp_nation, shipping.cust_nation, shipping.l_year, SUM(shipping.volume) AS revenue
 FROM (
   SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
@@ -445,10 +442,8 @@ FROM (
 GROUP BY shipping.supp_nation, shipping.cust_nation, shipping.l_year
 ORDER BY shipping.supp_nation, shipping.cust_nation, shipping.l_year;`,
 		Rewritten: `SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
-       SUM(CASE WHEN l.l_shipdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1995,
-       SUM(CASE WHEN l.l_shipdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1996
+       EXTRACT(YEAR FROM l.l_shipdate) AS l_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
 FROM nation AS n1
 JOIN supplier AS s ON s.s_nationkey = n1.n_nationkey
 JOIN lineitem AS l ON l.l_suppkey = s.s_suppkey
@@ -460,27 +455,26 @@ WHERE (n1.n_name = 'FRANCE' OR n1.n_name = 'GERMANY')
   AND n2.n_nationkey != n1.n_nationkey
   AND l.l_shipdate >= '1995-01-01'
   AND l.l_shipdate <= '1996-12-31'
-GROUP BY n1.n_name, n2.n_name
-ORDER BY n1.n_name, n2.n_name;`,
+GROUP BY n1.n_name, n2.n_name, l_year
+ORDER BY n1.n_name, n2.n_name, l_year;`,
 	},
 	{
-		Num:   8,
-		Title: "National market share",
-		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM o_orderdate) as an output and a GROUP BY key",
-			"SUM(...) / SUM(...) in the SELECT list",
-		},
-		Missing:   []string{"derived-table", "groupby-expr", "select-arith"},
-		Dialect:   []string{"alias-as"},
-		Indexes:   []string{"idx_nation_regionkey", "idx_orders_custkey_orderdate"},
-		Deviation: "one row with four sums (BRAZIL and total, per year); the client divides to get mkt_share",
-		Note: "The eight tables form a star around lineitem, and the aggregation reads both sides of it (the order " +
-			"date and the supplier's nation). The chain goes from the region down to lineitem and on through part " +
-			"to partsupp, keyed from part and lineitem, so that supplier and its nation follow below part and not " +
-			"beside it; every lineitem has a partsupp row, so that join removes nothing. MTR tests a key taken from " +
-			"two tables for a CTE only, and no CASE condition on a DATE column of a table above the last one.",
+		Num:     8,
+		Title:   "National market share",
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
+		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects the year of " +
+			"o_orderdate, an arithmetic expression and a column and only filters rows, so it is merged into the " +
+			"query: the year is the GROUP BY key, the expression goes into the two sums, and mkt_share is their " +
+			"quotient, computed in the REST server from the two aggregates of each year. The sums are over an " +
+			"expression, so the quotient is a double and prints with all its digits where MySQL prints eight " +
+			"decimals. The FROM order of the official text is the chain: part first, filtered by its type, " +
+			"lineitem through idx_lineitem_partkey_suppkey, then supplier, orders, customer, the two nations and " +
+			"region by their primary keys, which RonSQL chains below lineitem for the aggregation " +
+			"(star_schema_chain_plan.md, Phase 1a). It took 9.45 ms (scale factor 0.2, one thread, 100 requests, " +
+			"2 rows). There was a rewrite until then: it started at the region, reached lineitem through the " +
+			"customers of the region and their orders of the two years, and filtered on the part type after " +
+			"that; it took 88.60 ms on the same day, about nine times as long, and was removed. " +
+			"ronsql_derived_expr dx-13 has the shape.",
 		Official: `SELECT all_nations.o_year,
        SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END)
          / SUM(all_nations.volume) AS mkt_share
@@ -503,45 +497,49 @@ FROM (
 ) AS all_nations
 GROUP BY all_nations.o_year
 ORDER BY all_nations.o_year;`,
-		Rewritten: `SELECT SUM(CASE WHEN n2.n_name = 'BRAZIL' AND o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS brazil_1995,
-       SUM(CASE WHEN o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS total_1995,
-       SUM(CASE WHEN n2.n_name = 'BRAZIL' AND o.o_orderdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS brazil_1996,
-       SUM(CASE WHEN o.o_orderdate >= '1996-01-01'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS total_1996
-FROM region AS r
-JOIN nation AS n1 ON n1.n_regionkey = r.r_regionkey
-JOIN customer AS c ON c.c_nationkey = n1.n_nationkey
-JOIN orders AS o ON o.o_custkey = c.c_custkey
-JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
-JOIN part AS p ON p.p_partkey = l.l_partkey
-JOIN partsupp AS ps ON ps.ps_partkey = p.p_partkey AND ps.ps_suppkey = l.l_suppkey
-JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
-JOIN nation AS n2 ON n2.n_nationkey = s.s_nationkey
-WHERE r.r_name = 'AMERICA'
-  AND o.o_orderdate >= '1995-01-01'
-  AND o.o_orderdate <= '1996-12-31'
-  AND p.p_type = 'ECONOMY ANODIZED STEEL';`,
+		Original: `SELECT all_nations.o_year,
+       SUM(CASE WHEN all_nations.nation = 'BRAZIL' THEN all_nations.volume ELSE 0 END)
+         / SUM(all_nations.volume) AS mkt_share
+FROM (
+  SELECT EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+         l.l_extendedprice * (1 - l.l_discount) AS volume,
+         n2.n_name AS nation
+  FROM part AS p, supplier AS s, lineitem AS l, orders AS o, customer AS c,
+       nation AS n1, nation AS n2, region AS r
+  WHERE p.p_partkey = l.l_partkey
+    AND s.s_suppkey = l.l_suppkey
+    AND l.l_orderkey = o.o_orderkey
+    AND o.o_custkey = c.c_custkey
+    AND c.c_nationkey = n1.n_nationkey
+    AND n1.n_regionkey = r.r_regionkey
+    AND r.r_name = 'AMERICA'
+    AND s.s_nationkey = n2.n_nationkey
+    AND o.o_orderdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31'
+    AND p.p_type = 'ECONOMY ANODIZED STEEL'
+) AS all_nations
+GROUP BY all_nations.o_year
+ORDER BY all_nations.o_year;`,
 	},
 	{
-		Num:   9,
-		Title: "Product type profit",
-		Blockers: []string{
-			"the derived table selects EXTRACT and arithmetic and does not aggregate: it is merged into the " +
-				"query only when it selects columns and SUBSTRINGs",
-			"EXTRACT(YEAR FROM o_orderdate) as an output and a GROUP BY key",
-		},
-		Missing:   []string{"derived-table", "groupby-expr"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "pivoted: one row per nation with a profit column per year, 1998 down to 1992 (0 for a year without rows)",
-		Note: "The rewrite has the official FROM clause and WHERE equalities: part first, filtered by its " +
-			"LIKE, lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, orders and nation by " +
-			"their primary keys. partsupp and orders take their keys from lineitem and nation from supplier, so " +
-			"they would be branches; RonSQL chains them below supplier for the aggregation " +
-			"(star_schema_chain_plan.md, Phase 1a), and nation, the last table, has every table it reads above " +
-			"it. EXTRACT is no output or GROUP BY key, hence the pivot over the years.",
+		Num:     9,
+		Title:   "Product type profit",
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
+		Note: "The official text runs as written (RONDB-1124, 2026-12-08). Its derived table selects a column, the year " +
+			"of o_orderdate and an arithmetic expression and only filters rows, so it is merged into the query: the " +
+			"year is a GROUP BY key and the expression the argument of the sum. Part comes first, filtered by its " +
+			"LIKE, then lineitem through idx_lineitem_partkey_suppkey, then supplier, partsupp, orders and nation by " +
+			"their primary keys. partsupp and orders take their keys from lineitem and nation from supplier, so they " +
+			"would be branches; RonSQL chains them below supplier for the aggregation (star_schema_chain_plan.md, " +
+			"Phase 1a), and nation, the last table, has every table it reads above it. It took 104.97 ms (scale " +
+			"factor 0.2, one thread, 100 requests, 175 rows). The rewrite it replaced was the same statement without " +
+			"the derived table (106.19 ms) and was removed. ronsql_derived_expr dx-12 has the shape. The rewritten " +
+			"form of 2026-12-09 is the same join in another order: part, partsupp, supplier, nation, lineitem, " +
+			"orders. In the official order supplier, partsupp and nation are read once for every lineitem of a green " +
+			"part; here partsupp is scanned from part by its primary key, supplier and nation are read once for a " +
+			"partsupp row, and lineitem takes both keys from partsupp through idx_lineitem_partkey_suppkey. lineitem " +
+			"hangs below nation in the join tree, which an index scan can since that day (star_schema_chain_plan.md, " +
+			"Phase 2(a)); before, the order was refused. It took 54.19 ms (p95 62.88, 175 rows; the official text was " +
+			"not measured in the same run). ronsql_cte_dd_star_agg sa-10 has the shape.",
 		Official: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
 FROM (
   SELECT n.n_name AS nation,
@@ -558,40 +556,53 @@ FROM (
 ) AS profit
 GROUP BY profit.nation, profit.o_year
 ORDER BY profit.nation, profit.o_year DESC;`,
+		Original: `SELECT profit.nation, profit.o_year, SUM(profit.amount) AS sum_profit
+FROM (
+  SELECT n.n_name AS nation,
+         EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+         l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity AS amount
+  FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps, orders AS o, nation AS n
+  WHERE s.s_suppkey = l.l_suppkey
+    AND ps.ps_suppkey = l.l_suppkey
+    AND ps.ps_partkey = l.l_partkey
+    AND p.p_partkey = l.l_partkey
+    AND o.o_orderkey = l.l_orderkey
+    AND s.s_nationkey = n.n_nationkey
+    AND p.p_name LIKE '%green%'
+) AS profit
+GROUP BY profit.nation, profit.o_year
+ORDER BY profit.nation, profit.o_year DESC;`,
 		Rewritten: `SELECT n.n_name AS nation,
-       SUM(CASE WHEN o.o_orderdate >= '1998-01-01' AND o.o_orderdate <= '1998-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1998,
-       SUM(CASE WHEN o.o_orderdate >= '1997-01-01' AND o.o_orderdate <= '1997-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1997,
-       SUM(CASE WHEN o.o_orderdate >= '1996-01-01' AND o.o_orderdate <= '1996-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1996,
-       SUM(CASE WHEN o.o_orderdate >= '1995-01-01' AND o.o_orderdate <= '1995-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1995,
-       SUM(CASE WHEN o.o_orderdate >= '1994-01-01' AND o.o_orderdate <= '1994-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1994,
-       SUM(CASE WHEN o.o_orderdate >= '1993-01-01' AND o.o_orderdate <= '1993-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1993,
-       SUM(CASE WHEN o.o_orderdate >= '1992-01-01' AND o.o_orderdate <= '1992-12-31'
-                THEN l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity ELSE 0 END) AS sum_profit_1992
-FROM part AS p, supplier AS s, lineitem AS l, partsupp AS ps, orders AS o, nation AS n
-WHERE s.s_suppkey = l.l_suppkey
-  AND ps.ps_suppkey = l.l_suppkey
-  AND ps.ps_partkey = l.l_partkey
-  AND p.p_partkey = l.l_partkey
-  AND o.o_orderkey = l.l_orderkey
-  AND s.s_nationkey = n.n_nationkey
-  AND p.p_name LIKE '%green%'
-GROUP BY n.n_name
-ORDER BY n.n_name;`,
+       EXTRACT(YEAR FROM o.o_orderdate) AS o_year,
+       SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS sum_profit
+FROM part AS p
+JOIN partsupp AS ps ON ps.ps_partkey = p.p_partkey
+JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
+JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+JOIN lineitem AS l ON l.l_partkey = ps.ps_partkey AND l.l_suppkey = ps.ps_suppkey
+JOIN orders AS o ON o.o_orderkey = l.l_orderkey
+WHERE p.p_name LIKE '%green%'
+GROUP BY n.n_name, o_year
+ORDER BY n.n_name, o_year DESC;`,
 	},
 	{
 		Num:     10,
 		Title:   "Returned item reporting",
 		Dialect: []string{"comma-join"},
-		Indexes: []string{"idx_orders_custkey_orderdate"},
-		Note: "Only one order puts the four tables on one chain: nation first. In the official order nation is " +
-			"joined from customer and becomes a branch beside orders and lineitem, and the aggregation is refused. " +
-			"Seven GROUP BY columns of customer and nation travel to every lineitem read.",
+		Note: "With lookups only in the chain, one order put the four tables on one chain: nation first. In the " +
+			"official order nation is joined from customer and became a branch beside orders and lineitem, and the " +
+			"aggregation was refused. Since 2026-12-09 an index scan joins the chain, and the original form is orders, " +
+			"customer, nation, lineitem: it reads only the orders of the quarter (idx_orders_orderdate), where nation " +
+			"first read every customer and every order (35.54 ms against 103.99 ms at scale factor 0.2 on " +
+			"2026-12-09). The seven GROUP BY columns of customer and nation travel with the lineitem scan for every " +
+			"order of a batch, and a scan takes less than 32768 words of attribute information, so the NDB API gives " +
+			"the scan of orders a batch whose columns fit; before that this order failed with error 874. The " +
+			"rewritten form has " +
+			"the revenue per customer in a CTE that starts at the orders of the quarter (idx_orders_orderdate); the " +
+			"20 largest are chosen in the CTE body, in the data nodes, and customer and nation are read by primary " +
+			"key for those 20 (RONDB-1124: the revenue is an aggregate over an expression as a CTE output). o_custkey " +
+			"stands for the seven GROUP BY columns, which it determines. ronsql_cte_dd_orderby_limit_cte obc-22 and " +
+			"obc-23 have the shape.",
 		Official: `SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
        c_acctbal, n_name, c_address, c_phone, c_comment
 FROM customer, orders, lineitem, nation
@@ -607,9 +618,9 @@ LIMIT 20;`,
 		Original: `SELECT c.c_custkey, c.c_name,
        SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue,
        c.c_acctbal, n.n_name, c.c_address, c.c_phone, c.c_comment
-FROM nation AS n
-JOIN customer AS c ON c.c_nationkey = n.n_nationkey
-JOIN orders AS o ON o.o_custkey = c.c_custkey
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
 WHERE o.o_orderdate >= DATE '1993-10-01'
   AND o.o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
@@ -618,16 +629,38 @@ GROUP BY c.c_custkey, c.c_name, c.c_acctbal, c.c_phone, n.n_name,
          c.c_address, c.c_comment
 ORDER BY revenue DESC
 LIMIT 20;`,
+		Rewritten: `WITH rev AS (
+  SELECT o.o_custkey AS ck,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
+  FROM orders AS o
+  JOIN lineitem AS l ON l.l_orderkey = o.o_orderkey
+  WHERE o.o_orderdate >= DATE '1993-10-01'
+    AND o.o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
+    AND l.l_returnflag = 'R'
+  GROUP BY o.o_custkey
+  ORDER BY revenue DESC
+  LIMIT 20)
+SELECT c.c_custkey, c.c_name, rev.revenue, c.c_acctbal, n.n_name,
+       c.c_address, c.c_phone, c.c_comment
+FROM rev
+JOIN customer AS c ON c.c_custkey = rev.ck
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+ORDER BY rev.revenue DESC;`,
 	},
 	{
 		Num:     11,
 		Title:   "Important stock identification",
 		Dialect: []string{"comma-join", "keyword-alias", "subquery-factor"},
 		Indexes: []string{"idx_partsupp_suppkey"},
-		Note: "The scalar subquery runs first, as its own statement; HAVING takes arithmetic on its result, a SELECT " +
-			"list does not, so the 0.0001 moves out of the subquery. The original form scans partsupp twice " +
-			"(800k rows each at scale factor 1); the rewritten one starts at the nation. No MTR test has a join " +
-			"inside a scalar subquery.",
+		Note: "In the original form the scalar subquery runs first, as its own statement; HAVING takes arithmetic on " +
+			"its result, a SELECT list does not, so the 0.0001 moves out of the subquery. Both of its joins start at " +
+			"the nation since 2026-12-09: 80 suppliers and their partsupp rows through idx_partsupp_suppkey, 5.72 ms " +
+			"at scale factor 0.2. In the official order, partsupp first, each join scanned partsupp and looked up " +
+			"supplier and nation for every row, and the form took 221.86 ms. No MTR test has a join inside a scalar " +
+			"subquery. The rewritten form runs the join once, in a CTE: the subquery reads the CTE, and the data " +
+			"nodes compare each part with its result, so only the parts that pass leave them (RONDB-1124; " +
+			"ronsql_cte_dd_subquery_cte has the shape). The columns are named pk and v. The comparison is made in " +
+			"doubles, MySQL's in DECIMAL: a part exactly at the limit can fall on the other side.",
 		Official: `SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS value
 FROM partsupp AS ps, supplier AS s, nation AS n
 WHERE ps.ps_suppkey = s.s_suppkey AND s.s_nationkey = n.n_nationkey
@@ -640,19 +673,6 @@ HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
     AND n2.n_name = 'GERMANY')
 ORDER BY value DESC;`,
 		Original: "SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS `value`" + `
-FROM partsupp AS ps
-JOIN supplier AS s ON s.s_suppkey = ps.ps_suppkey
-JOIN nation AS n ON n.n_nationkey = s.s_nationkey
-WHERE n.n_name = 'GERMANY'
-GROUP BY ps.ps_partkey
-HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
-  SELECT SUM(ps2.ps_supplycost * ps2.ps_availqty)
-  FROM partsupp AS ps2
-  JOIN supplier AS s2 ON s2.s_suppkey = ps2.ps_suppkey
-  JOIN nation AS n2 ON n2.n_nationkey = s2.s_nationkey
-  WHERE n2.n_name = 'GERMANY') * 0.0001
-` + "ORDER BY `value` DESC;",
-		Rewritten: "SELECT ps.ps_partkey, SUM(ps.ps_supplycost * ps.ps_availqty) AS `value`" + `
 FROM nation AS n
 JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
 JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
@@ -665,6 +685,17 @@ HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
   JOIN partsupp AS ps2 ON ps2.ps_suppkey = s2.s_suppkey
   WHERE n2.n_name = 'GERMANY') * 0.0001
 ` + "ORDER BY `value` DESC;",
+		Rewritten: `WITH stock AS (
+  SELECT ps.ps_partkey AS pk, SUM(ps.ps_supplycost * ps.ps_availqty) AS v
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN partsupp AS ps ON ps.ps_suppkey = s.s_suppkey
+  WHERE n.n_name = 'GERMANY'
+  GROUP BY ps.ps_partkey)
+SELECT stock.pk, stock.v
+FROM stock
+WHERE stock.v > (SELECT SUM(v) FROM stock) * 0.0001
+ORDER BY stock.v DESC;`,
 	},
 	{
 		Num:     12,
@@ -742,12 +773,18 @@ ORDER BY custdist DESC, c_orders.c_count DESC;`,
 		Num:   14,
 		Title: "Promotion effect",
 		Blockers: []string{
-			"100.00 * SUM(...) / SUM(...) in the SELECT list",
 			"LIKE in the CASE condition",
 		},
-		Missing:   []string{"select-arith", "case-shape"},
-		Deviation: "one row with the two sums; the client computes 100 * promo_revenue_sum / total_revenue_sum",
-		Note:      "The LIKE becomes the list of the 25 types that start with PROMO (a CASE condition takes no LIKE).",
+		Missing: []string{"case-shape"},
+		Note: "The two sums are two CTEs without GROUP BY (RONDB-1124: an aggregate over an expression as a CTE " +
+			"output), and the main query divides them inside an aggregate, as a SELECT list took no arithmetic " +
+			"over aggregates when it was written: MAX over the one row of promo and total. The LIKE is a filter on part in the first " +
+			"CTE (a CASE condition takes none). The lineitems of the month are read twice, the second time " +
+			"without part. The result is the official one, promo_revenue, in doubles, with 100 for 100.00. The " +
+			"rewrite before had the two sums as columns, the first a CASE over the 25 types that start with " +
+			"PROMO, for the client to divide; it took the same time. The value is printed as a double with all " +
+			"its digits, as every aggregate over an expression in a main query is. ronsql_cte_dd_expr_agg ea-16 " +
+			"has the shape.",
 		Official: `SELECT 100.00 * SUM(CASE WHEN p_type LIKE 'PROMO%'
                          THEN l_extendedprice * (1 - l_discount)
                          ELSE 0 END)
@@ -756,39 +793,33 @@ FROM lineitem, part
 WHERE l_partkey = p_partkey
   AND l_shipdate >= DATE '1995-09-01'
   AND l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH;`,
-		Rewritten: `SELECT SUM(CASE WHEN p.p_type = 'PROMO ANODIZED TIN' OR p.p_type = 'PROMO ANODIZED NICKEL'
-                  OR p.p_type = 'PROMO ANODIZED BRASS' OR p.p_type = 'PROMO ANODIZED STEEL'
-                  OR p.p_type = 'PROMO ANODIZED COPPER'
-                  OR p.p_type = 'PROMO BURNISHED TIN' OR p.p_type = 'PROMO BURNISHED NICKEL'
-                  OR p.p_type = 'PROMO BURNISHED BRASS' OR p.p_type = 'PROMO BURNISHED STEEL'
-                  OR p.p_type = 'PROMO BURNISHED COPPER'
-                  OR p.p_type = 'PROMO PLATED TIN' OR p.p_type = 'PROMO PLATED NICKEL'
-                  OR p.p_type = 'PROMO PLATED BRASS' OR p.p_type = 'PROMO PLATED STEEL'
-                  OR p.p_type = 'PROMO PLATED COPPER'
-                  OR p.p_type = 'PROMO POLISHED TIN' OR p.p_type = 'PROMO POLISHED NICKEL'
-                  OR p.p_type = 'PROMO POLISHED BRASS' OR p.p_type = 'PROMO POLISHED STEEL'
-                  OR p.p_type = 'PROMO POLISHED COPPER'
-                  OR p.p_type = 'PROMO BRUSHED TIN' OR p.p_type = 'PROMO BRUSHED NICKEL'
-                  OR p.p_type = 'PROMO BRUSHED BRASS' OR p.p_type = 'PROMO BRUSHED STEEL'
-                  OR p.p_type = 'PROMO BRUSHED COPPER'
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS promo_revenue_sum,
-       SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue_sum
-FROM lineitem AS l
-JOIN part AS p ON p.p_partkey = l.l_partkey
-WHERE l.l_shipdate >= '1995-09-01'
-  AND l.l_shipdate < '1995-10-01';`,
+		Rewritten: `WITH promo AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  JOIN part AS p ON p.p_partkey = l.l_partkey
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH
+    AND p.p_type LIKE 'PROMO%'),
+total AS (
+  SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS v
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1995-09-01'
+    AND l.l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH)
+SELECT MAX(100 * promo.v / total.v) AS promo_revenue
+FROM promo, total;`,
 	},
 	{
-		Num:   15,
-		Title: "Top supplier",
-		Blockers: []string{
-			"SUM(l_extendedprice * (1 - l_discount)) as a CTE output",
-			"the scalar subquery reads the CTE (and with a second CTE in its place, two CTE outputs would be compared)",
-		},
-		Missing:   []string{"cte-expr-agg", "subquery-reads-cte"},
-		Dialect:   []string{"view"},
-		Deviation: "one supplier also when several share the maximum (the official query returns all of them)",
-		Note:      "No CTE: the maximum is the first row of the revenue per supplier in descending order.",
+		Num:     15,
+		Title:   "Top supplier",
+		Dialect: []string{"comma-join", "view"},
+		Note: "The original form has revenue0 first in FROM: a scalar subquery that reads a CTE is compared with " +
+			"an output of the first table only (RONDB-1124). revenue0 is scanned, the data nodes compare each " +
+			"supplier's revenue with the maximum, and supplier is read by primary key for what passes (two rows " +
+			"leave the data nodes; ronsql_cte_dd_subquery_cte sq-11 to sq-13 have the shape). The revenues are " +
+			"doubles where MySQL has DECIMAL: two suppliers that tie exactly there need not tie here. Until " +
+			"the original form ran there was a " +
+			"rewrite without a CTE (lineitem joined to supplier, ORDER BY total_revenue DESC LIMIT 1): it read " +
+			"supplier once per lineitem row, took 3.8 times as long and returned one supplier also on a tie.",
 		Official: `WITH revenue0 AS (
   SELECT l.l_suppkey AS supplier_no,
          SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
@@ -801,14 +832,18 @@ FROM supplier AS s, revenue0 AS r
 WHERE s.s_suppkey = r.supplier_no
   AND r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
 ORDER BY s.s_suppkey;`,
-		Rewritten: `SELECT s.s_suppkey, s.s_name, s.s_address, s.s_phone,
-       SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
-FROM lineitem AS l
-JOIN supplier AS s ON s.s_suppkey = l.l_suppkey
-WHERE l.l_shipdate >= '1996-01-01' AND l.l_shipdate < '1996-04-01'
-GROUP BY s.s_suppkey, s.s_name, s.s_address, s.s_phone
-ORDER BY total_revenue DESC, s.s_suppkey
-LIMIT 1;`,
+		Original: `WITH revenue0 AS (
+  SELECT l.l_suppkey AS supplier_no,
+         SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
+  FROM lineitem AS l
+  WHERE l.l_shipdate >= DATE '1996-01-01'
+    AND l.l_shipdate < DATE '1996-01-01' + INTERVAL '3' MONTH
+  GROUP BY l.l_suppkey)
+SELECT s.s_suppkey, s.s_name, s.s_address, s.s_phone, r.total_revenue
+FROM revenue0 AS r
+JOIN supplier AS s ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (SELECT MAX(r2.total_revenue) FROM revenue0 AS r2)
+ORDER BY s.s_suppkey;`,
 	},
 	{
 		Num:      16,
@@ -847,16 +882,22 @@ ORDER BY supplier_cnt DESC, pgrp.b, pgrp.t, pgrp.sz;`,
 		Num:   17,
 		Title: "Small-quantity-order revenue",
 		Blockers: []string{
-			"SUM(...) / 7.0 and 0.2 * AVG(...) in SELECT lists",
+			"0.2 * AVG(...) in the subquery's SELECT list",
 			"the correlated subquery: its key is on part and the compared column on lineitem, and it would " +
 				"return one row per part, far over the 1000-row limit",
 		},
-		Missing:   []string{"select-arith", "subquery-correlation", "subquery-cap"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "one row per qualifying lineitem; the client sums price and divides by 7.0",
-		Note: "l_quantity < 0.2 * avg is a stored DECIMAL against a CTE output with arithmetic: only HAVING takes " +
-			"that, and HAVING works per group, so the statement groups by the lineitem key. 5 * q < avg is the same " +
-			"test with an integer. The official form needs the same index on the MySQL server to finish.",
+		Missing: []string{"select-arith", "subquery-correlation", "subquery-cap"},
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
+		Note: "The first CTE reads part and lineitem once and has a row per line of the parts, with the line's " +
+			"quantity, five times it and its price over 7 (RONDB-1124: aggregates over an expression as CTE " +
+			"outputs). The second takes the average quantity per part from it. The main query scans the first, " +
+			"looks up the second and sums the lines where five times the quantity is below the average, which " +
+			"is l_quantity < 0.2 * avg with an integer. The data nodes make that comparison in the filter of " +
+			"the lookup (a comparison between the outputs of two CTEs; ronsql_cte_dd_cte_vs_cte cc-01 has the " +
+			"shape). The result is the official one, avg_yearly, in doubles: SUM(price / 7) for SUM(price) / " +
+			"7.0. A form with a third CTE that put the two values into one row took about 0.3 ms more (4.10 " +
+			"against 3.87 ms). The rewrite before read part twice and returned a row per qualifying line for " +
+			"the client to sum. The official form needs the same index on the MySQL server to finish.",
 		Official: `SELECT SUM(l.l_extendedprice) / 7.0 AS avg_yearly
 FROM lineitem AS l, part AS p
 WHERE p.p_partkey = l.l_partkey
@@ -864,19 +905,23 @@ WHERE p.p_partkey = l.l_partkey
   AND l.l_quantity < (
     SELECT 0.2 * AVG(l2.l_quantity) FROM lineitem AS l2
     WHERE l2.l_partkey = p.p_partkey);`,
-		Rewritten: `WITH part_avg AS (
-  SELECT pt.p_partkey AS pk, AVG(l2.l_quantity) AS aq
-  FROM part AS pt
-  JOIN lineitem AS l2 ON l2.l_partkey = pt.p_partkey
-  WHERE pt.p_brand = 'Brand#23' AND pt.p_container = 'MED BOX'
-  GROUP BY pt.p_partkey)
-SELECT l.l_orderkey, l.l_linenumber, SUM(l.l_extendedprice) AS price
-FROM part AS p
-JOIN lineitem AS l ON l.l_partkey = p.p_partkey
-JOIN part_avg ON part_avg.pk = l.l_partkey
-WHERE p.p_brand = 'Brand#23' AND p.p_container = 'MED BOX'
-GROUP BY l.l_orderkey, l.l_linenumber
-HAVING MAX(5 * l.l_quantity - part_avg.aq) < 0;`,
+		Rewritten: `WITH li AS (
+  SELECT l.l_partkey AS pk, l.l_orderkey AS ok, l.l_linenumber AS ln,
+         SUM(l.l_quantity) AS q,
+         SUM(5 * l.l_quantity) AS q5,
+         SUM(l.l_extendedprice / 7) AS yearly
+  FROM part AS p
+  JOIN lineitem AS l ON l.l_partkey = p.p_partkey
+  WHERE p.p_brand = 'Brand#23' AND p.p_container = 'MED BOX'
+  GROUP BY l.l_partkey, l.l_orderkey, l.l_linenumber),
+part_avg AS (
+  SELECT li.pk AS pk, AVG(li.q) AS aq
+  FROM li
+  GROUP BY li.pk)
+SELECT SUM(li.yearly) AS avg_yearly
+FROM li
+JOIN part_avg ON part_avg.pk = li.pk
+WHERE li.q5 < part_avg.aq;`,
 	},
 	{
 		Num:   18,
@@ -917,14 +962,17 @@ LIMIT 100;`,
 		Blockers: []string{
 			"the WHERE is an OR of three AND groups, each reading part and lineitem",
 		},
-		Missing:   []string{"or-across-tables"},
-		Dialect:   []string{"const-arith"},
-		Indexes:   []string{"idx_lineitem_partkey_suppkey"},
-		Deviation: "three sums, one per brand group; the client adds them",
+		Missing: []string{"or-across-tables"},
+		Dialect: []string{"const-arith"},
+		Indexes: []string{"idx_lineitem_partkey_suppkey"},
 		Note: "The three groups have different brands, so the part side is one filter on part (an OR of ANDs on " +
 			"one table is fine), the shared lineitem conditions are filters on lineitem, and each brand's quantity " +
 			"range is a CASE condition. 'AIR REG' is the official text and matches nothing (the mode is REG AIR). " +
-			"No MTR test has a CASE condition whose atoms are on two tables.",
+			"revenue is the sum of the three CASE sums, added in the REST server (RONDB-1124: arithmetic over " +
+			"aggregates in the SELECT list); it is a double and prints with all its digits where MySQL prints " +
+			"four decimals. Before, the three sums were three columns for the client to add; the present form " +
+			"took a time within 5% of it, slightly less (2026-12-08). ronsql_select_arith sa-17 has three CASE " +
+			"sums added; no MTR test has a CASE condition whose atoms are on two tables.",
 		Official: `SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
 FROM lineitem, part
 WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
@@ -946,11 +994,11 @@ WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
        AND l_shipmode IN ('AIR', 'AIR REG')
        AND l_shipinstruct = 'DELIVER IN PERSON');`,
 		Rewritten: `SELECT SUM(CASE WHEN p.p_brand = 'Brand#12' AND l.l_quantity >= 1 AND l.l_quantity <= 11
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_1,
-       SUM(CASE WHEN p.p_brand = 'Brand#23' AND l.l_quantity >= 10 AND l.l_quantity <= 20
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_2,
-       SUM(CASE WHEN p.p_brand = 'Brand#34' AND l.l_quantity >= 20 AND l.l_quantity <= 30
-                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue_3
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+     + SUM(CASE WHEN p.p_brand = 'Brand#23' AND l.l_quantity >= 10 AND l.l_quantity <= 20
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END)
+     + SUM(CASE WHEN p.p_brand = 'Brand#34' AND l.l_quantity >= 20 AND l.l_quantity <= 30
+                THEN l.l_extendedprice * (1 - l.l_discount) ELSE 0 END) AS revenue
 FROM part AS p
 JOIN lineitem AS l ON l.l_partkey = p.p_partkey
 WHERE ((p.p_brand = 'Brand#12'
@@ -1020,9 +1068,13 @@ ORDER BY s.s_name;`,
 		},
 		Missing: []string{"subquery-correlation", "subquery-joined", "subquery-cap"},
 		Dialect: []string{"alias-as"},
-		Note: "Both subqueries are facts about the order: another supplier has a line when MIN(l_suppkey) <> " +
-			"MAX(l_suppkey) over its lines, and no other supplier is late when MIN = MAX over its late lines. Two " +
-			"CTEs keyed on the order hold them (about 1.5M groups each at scale factor 1; MTR proves 100k).",
+		Note: "Both subqueries are facts about the order of a waiting line: another supplier has a line when " +
+			"MIN(l_suppkey) <> MAX(l_suppkey) over the order's lines, and no other supplier is late when MIN = " +
+			"MAX over its late lines. Two CTEs hold them, with a group per waiting line: each goes from the " +
+			"nation through supplier, the supplier's late lines and their orders with status F, and reads the " +
+			"lines of each such order by the order key. The rewrite before grouped all of lineitem by order in " +
+			"both CTEs (about 1.5M groups each at scale factor 1) and took twice as long (198 against 102 ms at " +
+			"scale factor 0.2). A text scan found no MTR case with a CTE body that reads one table twice.",
 		Official: `SELECT s.s_name, COUNT(*) AS numwait
 FROM supplier AS s, lineitem AS l1, orders AS o, nation AS n
 WHERE s.s_suppkey = l1.l_suppkey
@@ -1041,29 +1093,38 @@ WHERE s.s_suppkey = l1.l_suppkey
 GROUP BY s.s_name
 ORDER BY numwait DESC, s.s_name
 LIMIT 100;`,
-		Rewritten: `WITH ord_supp AS (
-  SELECT l_orderkey AS ok, MIN(l_suppkey) AS mn, MAX(l_suppkey) AS mx
-  FROM lineitem
-  GROUP BY l_orderkey),
-late_supp AS (
-  SELECT l_orderkey AS ok, MIN(l_suppkey) AS lmn, MAX(l_suppkey) AS lmx
-  FROM lineitem
-  WHERE l_receiptdate > l_commitdate
-  GROUP BY l_orderkey)
-SELECT s.s_name, COUNT(*) AS numwait
-FROM nation AS n
-JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
-JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
-JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
-JOIN ord_supp ON ord_supp.ok = o.o_orderkey
-JOIN late_supp ON late_supp.ok = o.o_orderkey
-WHERE n.n_name = 'SAUDI ARABIA'
-  AND l1.l_receiptdate > l1.l_commitdate
-  AND o.o_orderstatus = 'F'
-  AND ord_supp.mn <> ord_supp.mx
-  AND late_supp.lmn = late_supp.lmx
-GROUP BY s.s_name
-ORDER BY numwait DESC, s.s_name
+		Rewritten: `WITH os AS (
+  SELECT l1.l_orderkey AS ok, l1.l_linenumber AS ln, s.s_name AS sname,
+         MIN(l2.l_suppkey) AS mn, MAX(l2.l_suppkey) AS mx
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
+  JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
+  JOIN lineitem AS l2 ON l2.l_orderkey = o.o_orderkey
+  WHERE n.n_name = 'SAUDI ARABIA'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND o.o_orderstatus = 'F'
+  GROUP BY l1.l_orderkey, l1.l_linenumber, s.s_name),
+ls AS (
+  SELECT l1.l_orderkey AS ok, l1.l_linenumber AS ln,
+         MIN(l2.l_suppkey) AS lmn, MAX(l2.l_suppkey) AS lmx
+  FROM nation AS n
+  JOIN supplier AS s ON s.s_nationkey = n.n_nationkey
+  JOIN lineitem AS l1 ON l1.l_suppkey = s.s_suppkey
+  JOIN orders AS o ON o.o_orderkey = l1.l_orderkey
+  JOIN lineitem AS l2 ON l2.l_orderkey = o.o_orderkey
+  WHERE n.n_name = 'SAUDI ARABIA'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND o.o_orderstatus = 'F'
+    AND l2.l_receiptdate > l2.l_commitdate
+  GROUP BY l1.l_orderkey, l1.l_linenumber)
+SELECT os.sname AS s_name, COUNT(*) AS numwait
+FROM os
+JOIN ls ON ls.ok = os.ok AND ls.ln = os.ln
+WHERE os.mn <> os.mx
+  AND ls.lmn = ls.lmx
+GROUP BY os.sname
+ORDER BY numwait DESC, s_name
 LIMIT 100;`,
 	},
 	{

@@ -373,6 +373,21 @@ struct JoinAggregationState {
   RedistPage *m_redist_page_head;   // First allocated page
   char *m_redist_page_ptr;          // Current allocation pointer within page
   Uint32 m_redist_page_remaining;   // Bytes remaining in current page
+  /**
+   * RONDB-1124: the requests the redistribution of this state is filling,
+   * one for each other node of the CTE, kept here between two signals of
+   * the redistribution (Dblqh::continueJoinAggRedistribute takes real-time
+   * breaks, and a request is sent when it is full, not at each break).
+   * One allocation of QueryMemory: this header, a RedistBatchSave for each
+   * other node, then the words of each node's request.  nullptr when the
+   * state is not redistributing.  Freed by the owner LDM when the
+   * redistribution ends or is aborted, and by the proxy at teardown.
+   */
+  struct RedistBatchSave {
+    Uint32 m_used;     // Words filled
+    Uint32 m_groups;   // Groups filled
+  };
+  RedistPage *m_redist_batch_page;
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
   bool m_redist_test_hold;           // One identity-checked drain timer
   Uint32 m_redist_test_cookie;       // 5134 completion event cookie
@@ -395,6 +410,9 @@ struct JoinAggregationState {
 
   // Sender info saved from COMPLETE_REQ for sending COMPLETE_CONF after redistribution
   bool m_cte_complete_reply_sent;
+  /* RONDB-1124: the COMPLETE_REQ asked for the result of this scalar CTE
+   * in the COMPLETE_CONF (JoinAggCompleteReq::EXPORT_SCALAR_FLAG). */
+  bool m_cte_export_scalar;
   Uint32 m_cte_complete_senderRef;
   Uint32 m_cte_complete_senderData;
   Uint32 m_cte_complete_requestId;
@@ -483,6 +501,7 @@ struct JoinAggregationState {
     m_redist_page_head(nullptr),
     m_redist_page_ptr(nullptr),
     m_redist_page_remaining(0),
+    m_redist_batch_page(nullptr),
 #if defined(VM_TRACE) || defined(ERROR_INSERT)
     m_redist_test_hold(false),
     m_redist_test_cookie(0),
@@ -491,6 +510,7 @@ struct JoinAggregationState {
     m_redist_queue_tail(nullptr),
     m_redist_queue_count(0),
     m_cte_complete_reply_sent(false),
+    m_cte_export_scalar(false),
     m_cte_complete_senderRef(0),
     m_cte_complete_senderData(0),
     m_cte_complete_requestId(0),
