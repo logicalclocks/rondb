@@ -38,10 +38,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   written after an INNER index scan and keyed from above it moves below
   the scan, every such lookup (decision (a), `5419d8ae544`); block tests
   E1-E3, MTR sa-20 to sa-23 (§4.3).
-- **Phase 2(c), written 2026-12-10, not yet run.** An INNER or LEFT index
-  scan written after an INNER index scan and keyed from above it moves
-  below the scan; block tests F1-F4 (passed), MTR sa-24 to sa-26 and
+- **Phase 2(c), done and tested 2026-12-10 (`9f6790bcebe`).** An INNER or
+  LEFT index scan written after an INNER index scan and keyed from above
+  it moves below the scan; block tests F1-F4, MTR sa-24 to sa-26 and
   `ronsql_feature_view` R22 (§4.4).
+- **Phase 3, block tests written 2026-12-10, not yet run.**
+  `testCteNdbApiOuterJoin` 14-17: a real-table leaf below an INNER CTE
+  lookup, and a LEFT lookup between them (§4.5).
 - **Open, features.** CTE lookups in the chain (§4.5, Phase 3),
   chaining in CTE bodies (§4.6, Phase 4), join reordering (§4.7, Phase
   5, a decision).
@@ -568,9 +571,10 @@ below the scan, and a filtering lookup that under (b) stays beside it.
 
 ### 4.4 Phase 2(c): a scan below an INNER scan
 
-**Status, 2026-12-10: block tests passed (`3193de8e43c`), the RonSQL
-rule written, not yet run.** The plain chains of the tests below are
-covered by L0-L2 already, so F1-F4 in `testJoinAggScanBelowLookup` are:
+**Status: done and tested 2026-12-10.** Block tests `3193de8e43c`, the
+RonSQL rule and MTR `9f6790bcebe`. The plain chains of the tests below
+are covered by L0-L2 already, so F1-F4 in `testJoinAggScanBelowLookup`
+are:
 F1 a scan leaf below a scan, bound from the root (n * n rows a root); F2
 a lookup leaf below such a scan; F3 a LEFT scan leaf bound from the
 root; F4 a lookup leaf below two scans keyed one from the other, with no
@@ -613,6 +617,18 @@ F3, S2 bound from R; F4, S2 a LEFT leaf (after §4.2). Then MTR sa-P4 and
 R22 as value compares.
 
 ### 4.5 Phase 3: CTE lookups in the chain
+
+**Status, 2026-12-10: block tests written, not yet run.**
+`testCteNdbApiOuterJoin` 14-17 (3000 parent rows in root batches of
+64, `cte0` with groups for 500 of the 550 refs, `oj_bt_src` as the real
+table): Test 14 an INNER real-table leaf below an INNER CTE lookup,
+keyed from the CTE lookup's output and from the parent, reading the
+CTE's `total` through a linked projection; Test 15 a LEFT leaf keyed
+from the parent; Test 16 the risk below, a LEFT lookup between the CTE
+lookup and a LEFT leaf, whose NULL rows come from the sweep; Test 17
+all three under error insert 17543 (the CTE lookup is batched). The
+RonSQL rule and J16/J17 follow when they pass, or the kernel fix Test
+16 calls for.
 
 **Today.** `body_joins.inc` J16/J17 (`customer JOIN cte cust JOIN nation`,
 GROUP BY a nation column) are rejection pins: the CTE lookup becomes the
@@ -688,9 +704,10 @@ That work is tracked there.
 3. Phase 2(b): block tests E1-E3, then the RonSQL rule. Done and
    tested 2026-12-10 with decision (a), with the fourth fault fixed
    (§4.3).
-4. Phase 2(c): block tests F1-F4 (passed 2026-12-10), then the rule
-   (written 2026-12-10, not yet run).
-5. Phase 3 and Phase 4, each with its block test or MTR cases first.
+4. Phase 2(c): block tests F1-F4, then the rule. Done and tested
+   2026-12-10.
+5. Phase 3 (block tests written 2026-12-10, not yet run) and Phase 4,
+   each with its block test or MTR cases first.
 6. Phase 5 when decided.
 
 Decisions made:
