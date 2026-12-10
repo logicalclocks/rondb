@@ -20204,6 +20204,18 @@ void Dblqh::accScanCloseConfLab(Signal *signal,
     /* Start next range scan...*/
     m_scan_direct_count++;
     /**
+     * RONDB-1124: m_last_row belongs to the range just closed.  A
+     * first-match scan from DBSPJ sets it at the first row of every range
+     * (scanTupkeyConfLab), and that range has been closed.  Kept into the
+     * next range, it would end the whole scan at the next SCAN_NEXTREQ
+     * (continueScanNextReqLab) if this range sends a batch before it has a
+     * row of its own, as scanTupkeyRefLab does when a row is rejected late
+     * in the batch.  The ranges after it would then never be read: a NOT
+     * EXISTS returns parent rows that have a match, and a semi-join drops
+     * them (ndb_spj_first_match_partial_batch, error insert 5168).
+     */
+    scanPtr->m_last_row = 0;
+    /**
      * Setup new bounds for the next range to scan
      * The next scan is started from the caller of this method.
      * Thus important to not release fragment lock here, releasing
