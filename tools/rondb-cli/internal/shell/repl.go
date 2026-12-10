@@ -86,6 +86,7 @@ type Shell struct {
 	ronsqlDatabase string             // Database for RonSQL queries
 	ronsqlFormat   string             // Output format for RonSQL queries (default "JSON")
 	ronsqlExplain  string             // Explain mode for RonSQL queries (default "ALLOW")
+	mysqlNDB       *bool              // Whether the MySQL server has the NDB storage engine; nil until asked (mysqlHasNDB)
 }
 
 func Run() error {
@@ -135,7 +136,7 @@ func RunWithConfig(cfg Config) error {
 		fmt.Println(ui.Info("  --rdrs-api-key     API key for RDRS/REST API authentication"))
 		fmt.Println(ui.Info("  --verbose          Verbose level (0=normal, 1=connection info, 2=debug)"))
 		fmt.Println(ui.Info("  --no-mysql         Disable MySQL connection"))
-		fmt.Println(ui.Info("  --no-rdrs          Disable RDRS/REST API connection"))
+		fmt.Println(ui.Info("  --no-rdrs          Disable RDRS/REST API connection (.load_tpch then loads through MySQL)"))
 		fmt.Println(ui.Info("  --no-rondis        Disable Rondis connection"))
 		fmt.Println(ui.Info("  -e                 Execute command and exit (non-interactive)"))
 		fmt.Println()
@@ -634,15 +635,17 @@ func (s *Shell) executeInternal(line string) error {
 	case "fs_load", "fs_drop", "fs_emit_mtr", "fs_schema", "fs_verify", "fs_show", "fs_fuzz":
 		return s.executeFS(cmd, parts[1:])
 	case "load_tpch":
-		if s.restClient == nil {
-			return fmt.Errorf("REST API not connected. Cannot run load_tpch.")
-		}
+		// Without RDRS (--no-rdrs) the rows are loaded through the MySQL server
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run load_tpch (needed to create tables).")
 		}
 		// Parse scale factor, thread count, and batch size; --fanout Z
-		// may stand anywhere (tpchLoadArgs)
-		loadArgs, fanout, err := tpchLoadArgs(parts[1:])
+		// and --engine E may stand anywhere (tpchLoadArgs, tpchEngineArg)
+		loadArgs, engine, err := tpchEngineArg(parts[1:])
+		if err != nil {
+			return err
+		}
+		loadArgs, fanout, err := tpchLoadArgs(loadArgs)
 		if err != nil {
 			return err
 		}
@@ -671,9 +674,10 @@ func (s *Shell) executeInternal(line string) error {
 			batchSize = b
 		}
 		if len(loadArgs) > 3 {
-			return fmt.Errorf("too many arguments: %s (.load_tpch [SF] [T] [B] [%s Z])", loadArgs[3], tpchFanoutFlag)
+			return fmt.Errorf("too many arguments: %s (.load_tpch [SF] [T] [B] [%s Z] [%s ndb|innodb])",
+				loadArgs[3], tpchFanoutFlag, tpchEngineFlag)
 		}
-		return s.runLoadTPCH(scaleFactor, numThreads, batchSize, fanout)
+		return s.runLoadTPCH(scaleFactor, numThreads, batchSize, fanout, engine)
 	case "drop_tpch":
 		if s.mysqlClient == nil {
 			return fmt.Errorf("MySQL not connected. Cannot run drop_tpch.")
@@ -1772,12 +1776,17 @@ func (s *Shell) runLoadSQL(numThreads int, numOps int, rowsPerOp int) error {
 
 	// Ensure test database exists
 	fmt.Println("Creating test database and table...")
-	_, _, err := s.mysqlClient.Execute("CREATE DATABASE IF NOT EXISTS test")
+	engineClause, err := s.benchEngineClause()
+	if err != nil {
+		return err
+	}
+	_, _, err = s.mysqlClient.Execute("CREATE DATABASE IF NOT EXISTS test")
 	if err != nil {
 		return fmt.Errorf("failed to create database: %w", err)
 	}
 
-	// Create the sql_test table
+	// Create the sql_test table: NDB, or the default storage engine of a
+	// classical MySQL server
 	createTableSQL := `
 		CREATE TABLE IF NOT EXISTS test.sql_test (
 			user_id VARCHAR(64) NOT NULL,
@@ -1786,7 +1795,7 @@ func (s *Shell) runLoadSQL(numThreads int, numOps int, rowsPerOp int) error {
 			value_int BIGINT DEFAULT 0,
 			event_type BIGINT DEFAULT 0,
 			PRIMARY KEY (user_id, event_time)
-		) ENGINE=NDB`
+		)` + engineClause
 	_, _, err = s.mysqlClient.Execute(createTableSQL)
 	if err != nil {
 		return fmt.Errorf("failed to create table: %w", err)
@@ -4292,8 +4301,12 @@ Internal benchmark commands (T=threads, N=requests, R=rows/req, W=write%, S=seco
 
   TPC-H data loading:
     .load_tpch [SF] [T] [B]              Load TPC-H data (SF=scale factor, fractions ok e.g. 0.1; T=threads, B=batch size)
+                                         through RDRS batchwrite; with --no-rdrs through the MySQL server (REPLACE),
+                                         which may then be a classical MySQL server without NDB (default engine)
     .load_tpch ... --fanout Z            lineitem and partsupp as fanout tables: the rows of an order (a part) in Z
                                          partitions (PARTITION_HASH=1:1:Z); 1 (default) = partitioned by the key
+    .load_tpch ... --engine innodb       InnoDB tables instead of NDB tables (.drop_tpch first), loaded through the
+                                         MySQL server; .bench_tpch then runs its MySQL side only: MySQL on InnoDB
     .drop_tpch                           Drop all TPC-H tables and database
 
   Feature-store test framework (RONDB-1121, Hopsworks-shaped tables):
@@ -4398,7 +4411,7 @@ func (s *Shell) printHelpStart() {
 		fmt.Println(ui.Info("  --rdrs-api-key     API key for RDRS/REST API authentication"))
 	fmt.Println(ui.Info("  --verbose          Verbose level (0=normal, 1=connection info, 2=debug)"))
 	fmt.Println(ui.Info("  --no-mysql         Disable MySQL connection"))
-	fmt.Println(ui.Info("  --no-rdrs          Disable RDRS/REST API connection"))
+	fmt.Println(ui.Info("  --no-rdrs          Disable RDRS/REST API connection (.load_tpch then loads through MySQL)"))
 	fmt.Println(ui.Info("  --no-rondis        Disable Rondis connection"))
 	fmt.Println()
 	fmt.Println(ui.Info("Environment variables:"))

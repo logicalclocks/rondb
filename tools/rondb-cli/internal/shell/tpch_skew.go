@@ -431,6 +431,15 @@ func (s *Shell) tpchBenchSkew(args []string) error {
 	if err != nil {
 		return err
 	}
+	// skew is about NDB tables only
+	if s.mysqlIsClassical() {
+		return fmt.Errorf("skew compares the layouts of an NDB table (a nation in one, in some or in every partition), " +
+			"and the MySQL server has no NDB storage engine")
+	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Errorf("skew joins its NDB table with tpch.supplier in the data nodes, and the tpch tables are %s tables: "+
+			"load them as NDB tables first (.drop_tpch, then .load_tpch)", engine)
+	}
 	o, err := s.parseTPCHRunOpts(rest, false)
 	if err != nil {
 		return err

@@ -1055,10 +1055,14 @@ func (s *Shell) tpchNotePartitioning() {
 }
 
 // tpchLayoutNote is the layout line of a summary heading, empty when the
-// layout cannot be read.
+// layout cannot be read.  Tables that are not NDB tables have no layout:
+// the line names their storage engine (tpchOtherEngine).
 func (s *Shell) tpchLayoutNote() string {
 	if s.mysqlClient == nil {
 		return ""
+	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Sprintf("Tables: %s, not NDB tables (no layout, no pushed joins)", engine)
 	}
 	layouts, err := s.tpchLayouts()
 	if err != nil {
@@ -1204,6 +1208,9 @@ func (s *Shell) tpchCheck(args []string) error {
 	}
 	if s.restClient == nil {
 		return fmt.Errorf("REST API not connected. Cannot check the RonSQL forms.")
+	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot check the RonSQL forms.", engine)
 	}
 	what := "every RonSQL form of the TPC-H queries"
 	if len(sel) > 0 {
@@ -1548,6 +1555,9 @@ func (s *Shell) tpchVerify(args []string) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Verification compares RonSQL with the MySQL server.")
 	}
+	if engine := s.tpchOtherEngine(); engine != "" {
+		return fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot verify the RonSQL forms.", engine)
+	}
 	session, err := s.tpchMySQLSession(joinAgg)
 	if err != nil {
 		return err
@@ -1655,6 +1665,10 @@ type tpchRunOpts struct {
 	// layout is the layout line of the summary heading (tpchLayoutNote),
 	// read when the run starts.
 	layout string
+	// otherEngine is the storage engine of the tpch tables when it is not
+	// NDB (tpchOtherEngine): RonSQL does not read such tables, and a run on
+	// them has no DBSPJ counters to read.
+	otherEngine string
 }
 
 // parseTPCHRunArgs reads "[qN ...] [T] [N] [ronsql|mysql|both] [--show]
@@ -1728,6 +1742,16 @@ func (s *Shell) parseTPCHRunOpts(args []string, mysqlOnly bool) (tpchRunOpts, er
 	}
 	if mysqlOnly {
 		o.ronsql, o.mysql = false, true
+	}
+	o.otherEngine = s.tpchOtherEngine()
+	if o.ronsql && o.otherEngine != "" {
+		if engineGiven {
+			return o, fmt.Errorf("the tpch tables are %s tables, which RonSQL does not read. Cannot run the RonSQL side.",
+				o.otherEngine)
+		}
+		fmt.Println(ui.Warning(fmt.Sprintf(
+			"The tpch tables are %s tables, which RonSQL does not read: running the MySQL side only", o.otherEngine)))
+		o.ronsql = false
 	}
 	if o.ronsql && s.restClient == nil {
 		if engineGiven {
@@ -1933,12 +1957,14 @@ func (s *Shell) tpchRunSides(entry *RonSQLBenchQuery, runRonSQL bool, o tpchRunO
 		if o.joinAgg {
 			onMySQL.Description += fmt.Sprintf(", %s = ON", tpchJoinAggVar)
 		}
-		res.mysqlSPJ = &tpchSPJRun{}
-		onMySQL.TimedRunProbe = s.tpchSPJProbe(res.mysqlSPJ)
+		if o.otherEngine == "" {
+			res.mysqlSPJ = &tpchSPJRun{}
+			onMySQL.TimedRunProbe = s.tpchSPJProbe(res.mysqlSPJ)
+		}
 		res.mysql, res.mysqlErr = s.benchSQLQuery(&onMySQL, o.threads, o.requests)
 		if res.mysqlErr != nil {
 			fmt.Println(ui.Error(fmt.Sprintf("MySQL %s failed: %v", entry.Name, res.mysqlErr)))
-		} else {
+		} else if res.mysqlSPJ != nil {
 			fmt.Println(ui.Info(res.mysqlSPJ.text()))
 			fmt.Println()
 		}
@@ -1993,9 +2019,11 @@ func tpchPrintSummary(title string, results []tpchResult, o tpchRunOpts) {
 	if o.layout != "" {
 		fmt.Println(ui.Info(o.layout))
 	}
-	fmt.Println(ui.Info("frags: the fragment scans the pushed joins started per request " +
-		"(DBSPJ LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT + LOCAL_TABLE_SCANS_SENT in ndbinfo.counters, " +
-		"the whole cluster during the timed requests)"))
+	if o.otherEngine == "" {
+		fmt.Println(ui.Info("frags: the fragment scans the pushed joins started per request " +
+			"(DBSPJ LOCAL_RANGE_SCANS_SENT + REMOTE_RANGE_SCANS_SENT + LOCAL_TABLE_SCANS_SENT in ndbinfo.counters, " +
+			"the whole cluster during the timed requests)"))
+	}
 	fmt.Println()
 	fmt.Printf("  %-5s %-10s %12s %12s %8s %12s %12s %8s  %-11s %s\n",
 		"query", "form", "RonSQL avg", "RonSQL p95", "frags", "MySQL avg", "MySQL p95", "frags", "rows R/M", "RonSQL vs MySQL")

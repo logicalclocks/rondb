@@ -102,7 +102,8 @@ SQL benchmark: point and scan queries through the MySQL server
 
 Measures the latency of SELECT and INSERT over the MySQL protocol on the table
 test.sql_test.  Load its rows first with .load_sql, or with .load_rdrs (the same
-table).
+table).  On a classical MySQL server, one without NDB, .load_sql creates the table
+in the default storage engine of that server (start the shell with --no-rdrs).
 
   .load_sql 4 1000 10                  Load rows with INSERT
   .bench_sql 4 1000 10 0               Point reads: an IN list of R primary keys
@@ -161,6 +162,7 @@ read the tpch database: .load_tpch first (.help bench tpch).
   .bench_ronsql                        List the RonSQL queries with descriptions
   .bench_ronsql fs_point 4 100         One query, 4 threads x 100 requests (default 1 x 10)
   .bench_ronsql all 1 10               Every query, one after the other
+  .bench_ronsql @q2_try.sql 1 100      The statement of a file: a rewrite to try
   .bench_sql list                      List the queries the MySQL server runs
   .bench_sql fs_point 4 100            The same statement through the MySQL server
   .bench_sql cte_tpch_q15              The CTE rewrite that .bench_ronsql tpch_q15 runs
@@ -231,6 +233,53 @@ EXPLAIN, and RonSQL refuses some shapes only when it runs them.
 
 .bench_tpch says when the data is of an older load, and how to reload it
 (.drop_tpch, then .load_tpch and .bench_tpch indexes).
+
+.load_tpch --engine innodb makes InnoDB tables (.drop_tpch first) and loads them through
+the MySQL server; .bench_tpch then runs its MySQL side only: MySQL on InnoDB.  Without
+RDRS (rondb --no-rdrs) every load goes through the MySQL server, also one without NDB.
+Fanout tables and .bench_tpch skew: .help bench fanout
+`,
+	},
+	{
+		Name:      "fanout",
+		Aliases:   []string{"skew", "fanout-tables"},
+		Benchmark: true,
+		Summary: []string{
+			"Fanout tables: the rows of a key in Z partitions, on TPC-H and on a",
+			"key with thousands of rows (.load_tpch --fanout, .bench_tpch skew)",
+		},
+		Text: `
+Fanout tables: the rows of a key in Z partitions, and a key that gains from it
+
+.load_tpch partitions lineitem by l_orderkey and partsupp by ps_partkey: the rows of an
+order (a part) are in one partition, and a join from orders into lineitem reads one
+partition per order.  .load_tpch --fanout Z makes the two tables fanout tables instead
+(RONDB-1074): the rows of an order (a part) in Z partitions, which such a join then reads.
+.load_tpch drops and creates again the two tables when their layout changes.
+
+  .load_tpch 0.2                       Partitioned by the key column (fanout 1)
+  .bench_tpch all 1 3
+  .load_tpch 0.2 --fanout 4            The same data, lineitem and partsupp with fanout 4
+  .bench_tpch indexes
+  .bench_tpch all 1 3
+
+The summary of a run names the layout and gives the fragment scans the pushed joins
+started per request (frags), so a run on each layout compares them.
+
+TPC-H has no query that gains from a fanout table: its keys have few rows.
+.bench_tpch skew makes one: the customers of one nation (6000 at SF 1, about 550 of them
+kept by its filter), in a copy of customer keyed by (c_nationkey, c_custkey) that it
+creates again in each layout:
+  key          a nation in one fragment
+  z2, z4 ...   a fanout table: a nation in that many fragments, read in parallel
+  pk           a nation in every fragment
+The summary gives each query in each layout, and its latency against the key layout.
+
+  .bench_tpch skew                     Every layout up to the partition count, 1 x 100
+  .bench_tpch skew key z4 8 200        The key layout and fanout 4, 8 threads x 200
+  .bench_tpch skew join_rows ronsql    One query, on RonSQL only
+
+Fanout tables are NDB tables: not with --engine innodb, nor on a MySQL server without NDB.
 `,
 	},
 	{

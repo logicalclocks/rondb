@@ -97,10 +97,10 @@ func TestBenchHelpTopics(t *testing.T) {
 			}
 		}
 	}
-	if benchmarks != 6 {
-		t.Errorf("%d pages on a benchmark, want 6 (rondis, sql, rdrs, ronsql, tpch, fs)", benchmarks)
+	if benchmarks != 7 {
+		t.Errorf("%d pages on a benchmark, want 7 (rondis, sql, rdrs, ronsql, tpch, fanout, fs)", benchmarks)
 	}
-	if names := strings.Join(benchHelpTopicNames(), " "); names != "rondis sql rdrs ronsql tpch fs phases cluster" {
+	if names := strings.Join(benchHelpTopicNames(), " "); names != "rondis sql rdrs ronsql tpch fanout fs phases cluster" {
 		t.Errorf("the pages are %q", names)
 	}
 	if len(benchHelpCompletions()) != len(benchHelpTopics) {
@@ -129,14 +129,14 @@ func TestBenchHelpText(t *testing.T) {
 	}
 	for word, page := range map[string]string{
 		"tpch": "tpch", ".bench_tpch": "tpch", "RONSQL": "ronsql", "bench_sql": "sql",
-		"fs_hw": "fs", "phases": "phases", "mtr": "cluster",
+		"fs_hw": "fs", "phases": "phases", "mtr": "cluster", "skew": "fanout",
 	} {
 		text, err := benchHelpText([]string{word})
 		if err != nil || text != findBenchHelpTopic(page).Text {
 			t.Errorf(".help bench %s: error %v, or not the page %s", word, err, page)
 		}
 	}
-	const pages = "rondis, sql, rdrs, ronsql, tpch, fs, phases, cluster"
+	const pages = "rondis, sql, rdrs, ronsql, tpch, fanout, fs, phases, cluster"
 	if _, err := benchHelpText([]string{"nosuch"}); err == nil || !strings.Contains(err.Error(), pages) ||
 		!strings.Contains(err.Error(), `"nosuch"`) {
 		t.Errorf(".help bench nosuch: error %v, want one that names the word and the pages", err)

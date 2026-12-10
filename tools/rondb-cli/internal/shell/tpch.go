@@ -664,6 +664,61 @@ func tpchCreateTableSQL(table string, fanout int) (string, bool) {
 	return ddl + " PARTITION BY KEY (" + column + ")", true
 }
 
+// tpchClassicTableSQL returns the CREATE TABLE of a table of tpchTableDDL
+// that is not an NDB table: in the storage engine named (InnoDB for
+// .load_tpch --engine innodb), or without an ENGINE clause when engine is
+// "", so that a classical MySQL server, one without NDB, creates it in its
+// default storage engine.  Such a table has no layout, which is how NDB
+// partitions the rows of a table.
+func tpchClassicTableSQL(table, engine string) (string, bool) {
+	ddl, ok := tpchTableDDL[table]
+	if !ok {
+		return "", false
+	}
+	ddl = strings.TrimSuffix(ddl, " ENGINE=NDB")
+	if engine != "" {
+		ddl += " ENGINE=" + engine
+	}
+	return ddl, true
+}
+
+// tpchEngineFlag gives the storage engine of the tables of a .load_tpch:
+// --engine innodb or --engine=innodb.
+const tpchEngineFlag = "--engine"
+
+// tpchEngineArg takes the --engine flag out of the arguments of .load_tpch
+// and returns the others in their order.  engine is tpchEngineNDB or
+// tpchEngineInnoDB, and "" without the flag: the tables are then NDB tables
+// where the MySQL server has NDB.
+func tpchEngineArg(args []string) (rest []string, engine string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var value string
+		switch {
+		case strings.EqualFold(a, tpchEngineFlag):
+			if i+1 >= len(args) {
+				return nil, "", fmt.Errorf("%s needs a value: the storage engine of the tables (ndb or innodb)", tpchEngineFlag)
+			}
+			i++
+			value = args[i]
+		case strings.HasPrefix(strings.ToLower(a), tpchEngineFlag+"="):
+			value = a[len(tpchEngineFlag)+1:]
+		default:
+			rest = append(rest, a)
+			continue
+		}
+		switch tpchEngineName(value) {
+		case tpchEngineNDB:
+			engine = tpchEngineNDB
+		case tpchEngineInnoDB:
+			engine = tpchEngineInnoDB
+		default:
+			return nil, "", fmt.Errorf("invalid %s: %s (ndb or innodb)", tpchEngineFlag, value)
+		}
+	}
+	return rest, engine, nil
+}
+
 // tpchLayoutDescription says how the tables of tpchPartitionKeys are laid
 // out with a fanout: 1 is the partitioning by their column, 0 any other
 // layout (.load_tpch before 2026-11-30 partitioned them by the whole
@@ -1122,16 +1177,181 @@ func (s *Shell) tpchCheckFanout(fanout int) error {
 	return nil
 }
 
-// runLoadTPCH loads TPC-H data using the batchwrite endpoint.  fanout is
-// the layout of lineitem and partsupp (tpchCreateTableSQL); either table
-// that exists with another layout is dropped and created again, empty,
-// before the load.
-func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, fanout int) error {
+// tpchWriter writes batches of generated rows on a connection of its own:
+// every load thread has one.
+type tpchWriter interface {
+	Write(ops []dsl.BatchWriteOperation) error
+	Close() error
+}
+
+// tpchRDRSWriter writes a batch as one batchwrite request to RDRS, its CHAR
+// values filled to the length of their columns (tpchPadChars).
+type tpchRDRSWriter struct {
+	rest       *client.RestClient
+	charWidths map[string]int
+}
+
+func (w tpchRDRSWriter) Write(ops []dsl.BatchWriteOperation) error {
+	tpchPadChars(ops, w.charWidths)
+	_, _, err := w.rest.Post("/"+APIVersion+"/batchwrite", dsl.BatchWriteRequest{Operations: ops})
+	return err
+}
+
+func (w tpchRDRSWriter) Close() error { return w.rest.Close() }
+
+// tpchMySQLWriter writes a batch as one multi-row statement to the MySQL
+// server, which fills a CHAR value with spaces itself.
+type tpchMySQLWriter struct {
+	mysql *client.MySQLClient
+	table string
+}
+
+func (w tpchMySQLWriter) Write(ops []dsl.BatchWriteOperation) error {
+	_, _, err := w.mysql.Execute(tpchReplaceSQL(w.table, ops))
+	return err
+}
+
+func (w tpchMySQLWriter) Close() error { return w.mysql.Close() }
+
+// newTPCHWriter opens a connection that writes rows of a TPC-H table: to
+// the MySQL server when viaMySQL, else to RDRS.  charWidths has the length
+// in bytes of the table's CHAR columns, for a load through RDRS.
+func (s *Shell) newTPCHWriter(table string, viaMySQL bool, charWidths map[string]int) (tpchWriter, error) {
+	if viaMySQL {
+		c, err := client.NewMySQLClientWithOptions(client.MySQLOptions{
+			Host:     s.config.MySQLHost,
+			Port:     s.config.MySQLPort,
+			User:     s.mysqlUser,
+			Password: s.mysqlPass,
+			TLS:      s.config.TLS,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create MySQL client: %w", err)
+		}
+		return tpchMySQLWriter{mysql: c, table: table}, nil
+	}
+	c, err := client.NewRestClientWithOptions(client.RestOptions{
+		Host:   s.config.RDRSHost,
+		Port:   s.config.RestPort,
+		TLS:    s.config.RDRSTLS,
+		APIKey: s.config.RDRSAPIKey,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create REST client: %w", err)
+	}
+	return tpchRDRSWriter{rest: c, charWidths: charWidths}, nil
+}
+
+// tpchReplaceSQL renders a batch of generated rows of one table as one
+// multi-row REPLACE statement.  The columns are those of the pk-write the
+// generators build (tpchWriteOp): the primary key, then the written
+// columns.  REPLACE, not INSERT, because a pk-write overwrites a row that
+// exists: loading twice leaves the same rows whichever way they are loaded.
+func tpchReplaceSQL(table string, ops []dsl.BatchWriteOperation) string {
+	var b strings.Builder
+	b.WriteString("REPLACE INTO " + tpchDatabase + ".")
+	b.WriteString(table)
+	b.WriteString(" (")
+	for i, f := range ops[0].Body.Filters {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(f.Column)
+	}
+	for _, c := range ops[0].Body.WriteColumns {
+		b.WriteString(", ")
+		b.WriteString(c.Column)
+	}
+	b.WriteString(") VALUES ")
+	for i, op := range ops {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for j, f := range op.Body.Filters {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(tpchSQLLiteral(f.Value))
+		}
+		for _, c := range op.Body.WriteColumns {
+			b.WriteString(", ")
+			b.WriteString(tpchSQLLiteral(c.Value))
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+// tpchSQLEscaper escapes a string for a quoted SQL literal.  The generated
+// strings hold neither a quote nor a backslash today.
+var tpchSQLEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
+
+// tpchSQLLiteral renders a generated value as a SQL literal.  The generators
+// produce integers, and strings for names, dates and decimals: MySQL
+// converts a quoted date or decimal to the type of its column.
+func tpchSQLLiteral(v interface{}) string {
+	switch x := v.(type) {
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case string:
+		return "'" + tpchSQLEscaper.Replace(x) + "'"
+	}
+	return "'" + tpchSQLEscaper.Replace(fmt.Sprint(v)) + "'"
+}
+
+// tpchNotNDBReason says why a load makes no NDB tables: the engine it was
+// asked for, or a MySQL server without NDB.
+func tpchNotNDBReason(engine string) string {
+	if engine != "" {
+		return tpchEngineFlag + " " + strings.ToLower(engine)
+	}
+	return "the MySQL server has no NDB storage engine"
+}
+
+// runLoadTPCH creates the tpch database and loads the TPC-H data.  The
+// same rows are loaded whichever way they go and whatever the tables are.
+//
+// engine is the storage engine of the tables (tpchEngineArg).  Without one
+// they are NDB tables where the MySQL server has NDB; a classical MySQL
+// server, one without NDB, gets them in its default storage engine.
+// Tables that exist in another storage engine are left alone: the load is
+// refused, .drop_tpch comes first.
+//
+// NDB tables are loaded through the batchwrite endpoint of RDRS, or through
+// the MySQL server when the shell runs without RDRS (--no-rdrs); other
+// tables always through the MySQL server, RDRS does not write them.
+//
+// fanout is the layout of lineitem and partsupp as NDB tables
+// (tpchCreateTableSQL); either table that exists with another layout is
+// dropped and created again, empty, before the load.  Other tables have no
+// layout (tpchClassicTableSQL).
+func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, fanout int, engine string) error {
 	if s.mysqlClient == nil {
 		return fmt.Errorf("MySQL not connected. Cannot create TPC-H tables.")
 	}
-	if s.restClient == nil {
-		return fmt.Errorf("REST API not connected. Cannot load TPC-H data.")
+	ndb, err := s.mysqlHasNDB()
+	if err != nil {
+		return err
+	}
+	if engine == tpchEngineNDB && !ndb {
+		return fmt.Errorf("%s ndb: the MySQL server has no NDB storage engine", tpchEngineFlag)
+	}
+	// NDB tables, unless another engine is asked for or the server has no NDB
+	useNDB := ndb && engine != tpchEngineInnoDB
+	if !useNDB && fanout > 1 {
+		return fmt.Errorf("%s %d makes fanout tables, which are NDB tables: this load makes none (%s)",
+			tpchFanoutFlag, fanout, tpchNotNDBReason(engine))
+	}
+	// RDRS writes NDB tables only
+	viaMySQL := s.restClient == nil || !useNDB
+	// The engine the tables must have when they exist; "" when the load
+	// takes the default storage engine of a classical MySQL server
+	wantEngine := engine
+	if useNDB {
+		wantEngine = tpchEngineNDB
 	}
 
 	tables := GetTPCHTables()
@@ -1146,28 +1366,73 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, 
 	fmt.Println(ui.Info(fmt.Sprintf("Loading TPC-H data with scale factor %g", scaleFactor)))
 	fmt.Println(ui.Info(fmt.Sprintf("Rows to load: about %d (an order has 1 to 7 lineitems)", totalRows)))
 	fmt.Println(ui.Info(fmt.Sprintf("Using %d threads, batch size %d", numThreads, batchSize)))
-	fmt.Println(ui.Info("Layout: " + tpchLayoutText(tpchLayoutsFor(fanout))))
+	switch {
+	case !viaMySQL:
+		fmt.Println(ui.Info("Loading through RDRS, one batchwrite request per batch"))
+	case s.restClient == nil:
+		fmt.Println(ui.Info("RDRS is disabled (--no-rdrs): loading through the MySQL server, one REPLACE statement per batch"))
+	default:
+		fmt.Println(ui.Info("RDRS writes NDB tables only: loading through the MySQL server, one REPLACE statement per batch"))
+	}
+	switch {
+	case useNDB:
+		fmt.Println(ui.Info("Layout: " + tpchLayoutText(tpchLayoutsFor(fanout))))
+	case engine != "":
+		fmt.Println(ui.Info(fmt.Sprintf("Tables: %s (%s %s), not partitioned", engine, tpchEngineFlag, strings.ToLower(engine))))
+	default:
+		fmt.Println(ui.Info(fmt.Sprintf("The MySQL server has no NDB storage engine: the tables are created in its %s "+
+			"storage engine, not partitioned", s.mysqlDefaultEngine())))
+	}
 	fmt.Println()
 
 	// Create database and tables
 	fmt.Println("Creating tpch database and tables...")
-	_, _, err := s.mysqlClient.Execute("CREATE DATABASE IF NOT EXISTS tpch")
+	_, _, err = s.mysqlClient.Execute("CREATE DATABASE IF NOT EXISTS tpch")
 	if err != nil {
 		return fmt.Errorf("failed to create database: %w", err)
 	}
 
-	existing, err := s.tpchLayouts()
-	if err != nil {
-		return fmt.Errorf("failed to read the layout of the tpch tables: %w", err)
+	// CREATE TABLE IF NOT EXISTS keeps a table that is there: one in another
+	// storage engine would be loaded as it is, so it is refused
+	if wantEngine != "" {
+		engines, err := s.tpchTableEngines()
+		if err != nil {
+			return fmt.Errorf("failed to read the storage engines of the tpch tables: %w", err)
+		}
+		for _, table := range tables {
+			have, exists := engines[table.Name]
+			if !exists || have == wantEngine {
+				continue
+			}
+			hint := "run .drop_tpch first"
+			if have == tpchEngineNDB || have == tpchEngineInnoDB {
+				hint += fmt.Sprintf(", or load with %s %s", tpchEngineFlag, strings.ToLower(have))
+			}
+			return fmt.Errorf("tpch.%s is a table of the %s storage engine and this load makes %s tables: %s",
+				table.Name, have, wantEngine, hint)
+		}
+	}
+
+	// The layout of lineitem and partsupp is how NDB partitions them: other
+	// tables have none to read or to change
+	existing := map[string]int{}
+	if useNDB {
+		existing, err = s.tpchLayouts()
+		if err != nil {
+			return fmt.Errorf("failed to read the layout of the tpch tables: %w", err)
+		}
 	}
 	fanoutChecked := false
 	var recreated []string
 	for _, table := range tables {
 		ddl, ok := tpchCreateTableSQL(table.Name, fanout)
+		if !useNDB {
+			ddl, ok = tpchClassicTableSQL(table.Name, engine)
+		}
 		if !ok {
 			return fmt.Errorf("no DDL for table %s", table.Name)
 		}
-		if _, keyed := tpchPartitionKeys[table.Name]; keyed {
+		if _, keyed := tpchPartitionKeys[table.Name]; keyed && useNDB {
 			if fanout > 1 && !fanoutChecked {
 				if err := s.tpchCheckFanout(fanout); err != nil {
 					return err
@@ -1195,9 +1460,14 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, 
 	}
 	fmt.Println()
 
-	charWidths, err := s.tpchCharWidths()
-	if err != nil {
-		return fmt.Errorf("failed to read the CHAR columns of the tpch tables: %w", err)
+	// A load through RDRS sends the CHAR values filled to the length of
+	// their columns (tpchPadChars); the MySQL server fills them itself
+	var charWidths map[string]map[string]int
+	if !viaMySQL {
+		charWidths, err = s.tpchCharWidths()
+		if err != nil {
+			return fmt.Errorf("failed to read the CHAR columns of the tpch tables: %w", err)
+		}
 	}
 
 	// Load each table
@@ -1217,7 +1487,7 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, 
 		}
 		tableStart := time.Now()
 
-		rowsLoaded, err := s.loadTPCHTable(table, charWidths[table.Name], scaleFactor, numThreads, batchSize)
+		rowsLoaded, err := s.loadTPCHTable(table, viaMySQL, charWidths[table.Name], scaleFactor, numThreads, batchSize)
 		if err != nil {
 			return fmt.Errorf("failed to load table %s: %w", table.Name, err)
 		}
@@ -1240,9 +1510,10 @@ func (s *Shell) runLoadTPCH(scaleFactor float64, numThreads int, batchSize int, 
 }
 
 // loadTPCHTable loads a single TPC-H table using multiple threads and
-// returns the number of rows it sent.  charWidths has the length in bytes
-// of the table's CHAR columns (tpchPadChars).
-func (s *Shell) loadTPCHTable(table *TPCHTableInfo, charWidths map[string]int, scaleFactor float64, numThreads int, batchSize int) (int64, error) {
+// returns the number of rows it sent: through the MySQL server when
+// viaMySQL, else through RDRS.  charWidths has the length in bytes of the
+// table's CHAR columns (tpchPadChars), for a load through RDRS.
+func (s *Shell) loadTPCHTable(table *TPCHTableInfo, viaMySQL bool, charWidths map[string]int, scaleFactor float64, numThreads int, batchSize int) (int64, error) {
 	units := table.unitCount(scaleFactor)
 	if units == 0 {
 		return 0, nil
@@ -1257,28 +1528,21 @@ func (s *Shell) loadTPCHTable(table *TPCHTableInfo, charWidths map[string]int, s
 		unitsPerBatch = 1
 	}
 
-	// Create REST clients for each thread
-	clients := make([]*client.RestClient, numThreads)
+	// A writer for each thread: a connection to RDRS, or to the MySQL server
+	writers := make([]tpchWriter, numThreads)
 	for i := 0; i < numThreads; i++ {
-		c, err := client.NewRestClientWithOptions(client.RestOptions{
-			Host:   s.config.RDRSHost,
-			Port:   s.config.RestPort,
-			TLS:    s.config.RDRSTLS,
-			APIKey: s.config.RDRSAPIKey,
-		})
+		w, err := s.newTPCHWriter(table.Name, viaMySQL, charWidths)
 		if err != nil {
 			for j := 0; j < i; j++ {
-				clients[j].Close()
+				writers[j].Close()
 			}
-			return 0, fmt.Errorf("failed to create REST client: %w", err)
+			return 0, err
 		}
-		clients[i] = c
+		writers[i] = w
 	}
 	defer func() {
-		for _, c := range clients {
-			if c != nil {
-				c.Close()
-			}
+		for _, w := range writers {
+			w.Close()
 		}
 	}()
 
@@ -1318,7 +1582,7 @@ func (s *Shell) loadTPCHTable(table *TPCHTableInfo, charWidths map[string]int, s
 		}
 
 		wg.Add(1)
-		go func(restClient *client.RestClient, start, end int) {
+		go func(writer tpchWriter, start, end int) {
 			defer wg.Done()
 
 			// Process in batches.  The rows of a unit do not depend on
@@ -1334,20 +1598,14 @@ func (s *Shell) loadTPCHTable(table *TPCHTableInfo, charWidths map[string]int, s
 				if len(ops) == 0 {
 					continue
 				}
-				tpchPadChars(ops, charWidths)
 
-				request := dsl.BatchWriteRequest{
-					Operations: ops,
-				}
-
-				_, _, err := restClient.Post("/"+APIVersion+"/batchwrite", request)
-				if err != nil {
+				if err := writer.Write(ops); err != nil {
 					errorCollector.Record(err)
 				}
 
 				atomic.AddInt64(&completedRows, int64(len(ops)))
 			}
-		}(clients[t], start, end)
+		}(writers[t], start, end)
 	}
 
 	wg.Wait()
