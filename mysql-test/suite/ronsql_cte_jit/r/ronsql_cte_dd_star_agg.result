@@ -866,6 +866,30 @@ first text of NATION7	second text of NATION7	60	44670
 first text of NATION8	second text of NATION8	60	44730
 first text of NATION9	second text of NATION9	60	44790
 
+=== sa-19: NOT EXISTS beside an INNER lookup the aggregation does not read ===
+== Query ==
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+WHERE NOT EXISTS (SELECT * FROM orders WHERE o_clerk = c_custkey)
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_mktsegment	cnt	cs
+AUTOMOBILE	41	7100
+BUILDING	41	6881
+FURNITURE	41	6922
+HOUSEHOLD	41	6963
+MACHINERY	41	7004
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

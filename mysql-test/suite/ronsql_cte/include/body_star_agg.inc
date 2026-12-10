@@ -85,6 +85,12 @@
 #      than the 32768 DBTUP takes for one scan request (error 874, as
 #      TPC-H Q10 with orders first gave).  The NDB API gives the scan
 #      above a batch whose blocks fit, here 225 customers
+#   19 NOT EXISTS beside an INNER lookup the aggregation does not read.
+#      The anti-join scan of orders does not join the chain, so it hangs
+#      below customer beside sa_cut, and DBSPJ starts it from the rows of
+#      sa_cut, which runs first.  sa_cut read nothing, so its rows did not
+#      come back to DBSPJ and the scan never started (the fault of
+#      testJoinAggScanBelowLookup X1, fixed in Dbspj::parseDA)
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
@@ -602,6 +608,21 @@ FROM customer AS c
 JOIN sa_wide AS w ON w.w_nation = c.c_nationkey
 JOIN orders AS o ON o.o_custkey = c.c_custkey
 GROUP BY w.w_first, w.w_second|
+
+--echo
+--echo === sa-19: NOT EXISTS beside an INNER lookup the aggregation does not read ===
+# sa_cut removes the customers of nations 20..24, and NOT EXISTS the
+# customers 1..40, who are the clerk of some order: 205 customers.
+let $explain_greps=
+runs as an anti-join: an index scan of
+PK_LOOKUP sa_cut AS k  <- c|
+let $QUERY=
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs
+FROM customer AS c
+JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+WHERE NOT EXISTS (SELECT * FROM orders WHERE o_clerk = c_custkey)
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|
 
