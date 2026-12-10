@@ -94,6 +94,25 @@
  *       takes (error 874).  The NDB API gives the scan above a batch
  *       whose blocks fit (NdbQueryOperationImpl::calculateBatchedRows)
  *
+ * A LEFT scan as the last table below a LEFT scan (star_schema_chain_plan.md
+ * §4.2), a chain RonSQL makes today, e.g. customer LEFT JOIN orders LEFT
+ * JOIN lineitem.  After each round of the last scan,
+ * Dbspj::handleAggLeafScanComplete looks for the parent rows without a
+ * row of an outer-joined scan above it (handleAggAncestorComplete)
+ * whenever that scan has completed a batch; the wait until such a scan
+ * has completed all its fragments is for lookups only.  Suspected from
+ * the code (2026-12-10): a root row whose fact rows come in a later batch
+ * of the fact scan gets a NULL-extended row before them, so COUNT(*) is
+ * too high.  COUNT and SUM are over a column of the last table, sbl_det.
+ *
+ *   L0  scan -> scan -> scan, INNER, each bounded from the one before:
+ *       the control (no aggregate test had a scan below a scan below
+ *       the root as the last table)
+ *   L1  L0 with both scans LEFT
+ *   L2  scan -> lookup -> LEFT scan (bound from the root) -> LEFT scan:
+ *       L1 below an INNER lookup, the chain RonSQL makes for customer,
+ *       nation, LEFT orders, LEFT lineitem
+ *
  * The tables are large enough for several batches at both scan levels.
  * All cases are run again with error insert 4041, which makes the data
  * nodes send groups before the scan is done, so that the API merges them.
@@ -182,7 +201,8 @@ static const int numDim2s = 8;
 static const int numLeafs = 25;
 
 static const char *const allTables =
-    "sbl_top, sbl_root, sbl_dim, sbl_dim2, sbl_fact, sbl_factp, sbl_leaf";
+    "sbl_top, sbl_root, sbl_dim, sbl_dim2, sbl_fact, sbl_factp, sbl_leaf, "
+    "sbl_det";
 
 /* Collects the rows of one table and inserts them a thousand at a time */
 class RowInserter {
@@ -226,6 +246,8 @@ class RowInserter {
  *            the COUNT and the SUM of a group tell which rows are in it.
  *            leaf_id runs over 0..29 and sbl_leaf has 0..24.
  * sbl_factp  the rows of sbl_fact, partitioned on root_id.
+ * sbl_det    0, 1 or 2 rows for each fact row (its id MOD 3), with an
+ *            ordered index on fact_id.  x_amt is different in every row.
  */
 static int setupSchema(MYSQL *conn) {
   const std::string drop = std::string("DROP TABLE IF EXISTS ") + allTables;
@@ -277,6 +299,14 @@ static int setupSchema(MYSQL *conn) {
         "  id INT NOT NULL PRIMARY KEY,"
         "  l_w INT NOT NULL"
         ") ENGINE=NDB") != 0) return -1;
+  if (runQuery(conn,
+        "CREATE TABLE sbl_det ("
+        "  id INT NOT NULL PRIMARY KEY,"
+        "  fact_id INT NOT NULL,"
+        "  x_seq INT NOT NULL,"
+        "  x_amt INT NOT NULL,"
+        "  INDEX idx_sbl_det_fact (fact_id, x_seq)"
+        ") ENGINE=NDB") != 0) return -1;
 
   char row[128];
   RowInserter top(conn, "sbl_top");
@@ -312,7 +342,9 @@ static int setupSchema(MYSQL *conn) {
   RowInserter root(conn, "sbl_root");
   RowInserter fact(conn, "sbl_fact");
   RowInserter factp(conn, "sbl_factp");
+  RowInserter det(conn, "sbl_det");
   int factId = 0;
+  int detId = 0;
   for (int id = 1; id <= numRoots; id++) {
     snprintf(row, sizeof(row), "(%d, %d, %d, %d)", id, 1 + id % numTops,
              id % 7, id % 50);
@@ -326,12 +358,20 @@ static int setupSchema(MYSQL *conn) {
       if (fact.add(row) != 0) return -1;
       snprintf(row, sizeof(row), "(%d, %d, %d)", id, seq, 3 * id + seq);
       if (factp.add(row) != 0) return -1;
+      for (int detSeq = 0; detSeq < factId % 3; detSeq++) {
+        detId++;
+        snprintf(row, sizeof(row), "(%d, %d, %d, %d)", detId, factId, detSeq,
+                 7 * factId + detSeq);
+        if (det.add(row) != 0) return -1;
+      }
     }
   }
-  if (root.flush() != 0 || fact.flush() != 0 || factp.flush() != 0) {
+  if (root.flush() != 0 || fact.flush() != 0 || factp.flush() != 0 ||
+      det.flush() != 0) {
     return -1;
   }
-  V("Loaded %d root rows and %d fact rows\n", numRoots, factId);
+  V("Loaded %d root rows, %d fact rows and %d detail rows\n", numRoots,
+    factId, detId);
   return 0;
 }
 
@@ -733,6 +773,8 @@ static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
 
 #define SBL_AGGS "COUNT(*), COUNT(f.f_val), COALESCE(SUM(f.f_val), 0)"
 #define SBL_LEAF_AGGS "COUNT(*), COUNT(l.l_w), COALESCE(SUM(l.l_w), 0)"
+#define SBL_DET_AGGS "COUNT(*), COUNT(x.x_amt), COALESCE(SUM(x.x_amt), 0)"
+#define SBL_DET_IDX "idx_sbl_det_fact"
 #define SBL_ROOT_DIM \
   "FROM sbl_root AS r JOIN sbl_dim AS d ON d.id = r.dim_id "
 #define SBL_FACT_IDX "idx_sbl_fact_root"
@@ -891,6 +933,40 @@ static const CaseSpec allCases[] = {
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_leaf AS l ON l.id = f.leaf_id "
    "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+
+  /* L0-L2: the keys are root columns, 350 groups for L0 and L1.  A root
+   * row whose id 4 divides has no fact row, and a fact row whose id 3
+   * divides has no sbl_det row. */
+  {"L0 scan below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false}},
+   2, {{0, "r_grp"}, {0, "dim_id"}},
+   2, "x_amt", 300,
+   "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
+   "FROM sbl_root AS r JOIN sbl_fact AS f ON f.root_id = r.id "
+   "JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY r.r_grp, r.dim_id"},
+
+  {"L1 LEFT scan below LEFT scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, true}},
+   2, {{0, "r_grp"}, {0, "dim_id"}},
+   2, "x_amt", 300,
+   "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
+   "FROM sbl_root AS r LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY r.r_grp, r.dim_id"},
+
+  {"L2 the same below a lookup", "sbl_root", 3,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
+    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true}},
+   2, {{1, "d_label"}, {0, "r_grp"}},
+   3, "x_amt", 30,
+   "SELECT d.d_label, r.r_grp, " SBL_DET_AGGS " " SBL_ROOT_DIM
+   "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY d.d_label, r.r_grp"},
 };
 
 static int runCases(Ndb *ndb, MYSQL *conn) {

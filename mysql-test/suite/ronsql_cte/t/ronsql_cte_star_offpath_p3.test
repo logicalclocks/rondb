@@ -1,0 +1,11 @@
+# sa-P3 (star_schema_chain_plan.md §4.1): the aggregating table is a
+# lookup, nation, and an INNER index scan of orders beside it filters the
+# customers.  Customers 101..300 have one order with o_orderkey > 1300,
+# the others none, so mysqld counts 40 customers a region.  With the scan
+# never run RonSQL counts all 60.
+--let $offpath_title = sa-P3: lookup leaf, a filtering INNER index scan beside it
+--let $offpath_query = SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey WHERE o.o_orderkey > 1300 GROUP BY n.n_regionkey;
+let $offpath_greps=
+INDEX_SCAN orders AS o  <- c
+PK_LOOKUP nation AS n  <- c;
+--source suite/ronsql_cte/include/star_offpath_probe.inc

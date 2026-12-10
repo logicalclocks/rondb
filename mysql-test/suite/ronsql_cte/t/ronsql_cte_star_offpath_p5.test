@@ -1,0 +1,12 @@
+# sa-P5 (star_schema_chain_plan.md §4.1): sa-P4 with a LEFT index scan of
+# orders beside the scan leaf, on o_clerk.  Customers 1..40 are the clerk
+# of 31 to 33 orders each, the others of none, which get one
+# NULL-extended row.  mysqld counts 7730 rows in all; RonSQL runs the
+# leaf beside the LEFT scan, once for each customer: 1500 rows.  The leaf
+# cannot move below a LEFT scan, so G1 will refuse this one for good.
+--let $offpath_title = sa-P5: scan leaf, a LEFT index scan with up to 33 rows a customer beside it
+--let $offpath_query = SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;
+let $offpath_greps=
+[LEFT JOIN] INDEX_SCAN orders AS o  <- c
+INDEX_SCAN sa_evt AS e  <- c;
+--source suite/ronsql_cte/include/star_offpath_probe.inc

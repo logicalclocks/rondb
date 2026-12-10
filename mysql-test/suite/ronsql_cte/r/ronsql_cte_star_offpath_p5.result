@@ -1,0 +1,24 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== sa-P5: scan leaf, a LEFT index scan with up to 33 rows a customer beside it ===
+== Explain Query ==
+== Query ==
+SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+e_day	cnt	vs
+0	1116	738892
+1	1145	739995
+2	1120	705495
+3	1088	678652
+4	1088	690800
+5	1088	711936
+6	1085	724885

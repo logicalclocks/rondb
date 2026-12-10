@@ -1,0 +1,12 @@
+# sa-P4 (star_schema_chain_plan.md §4.1): the aggregating table is an
+# index scan, sa_evt, and an INNER index scan of orders beside it has
+# three rows for every customer (o_orderkey > 600).  mysqld counts each
+# sa_evt row three times, 4500 rows in all.  RonSQL starts the leaf once
+# for each customer the orders scan matched: 1500 rows, or somewhat more
+# when a customer's orders come in more than one batch of the scan.
+--let $offpath_title = sa-P4: scan leaf, an INNER index scan with three rows a customer beside it
+--let $offpath_query = SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey WHERE o.o_orderkey > 600 GROUP BY e.e_day;
+let $offpath_greps=
+INDEX_SCAN orders AS o  <- c
+INDEX_SCAN sa_evt AS e  <- c;
+--source suite/ronsql_cte/include/star_offpath_probe.inc
