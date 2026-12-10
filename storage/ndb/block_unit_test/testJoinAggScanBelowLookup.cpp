@@ -137,6 +137,13 @@
  *       after the scan, so the scan starts from the root's rows and not
  *       from the lookup's: tells whether X1's fault is in starting a
  *       scan from the rows of a lookup beside it
+ *   X5  scan -> INNER lookup, and beside it LEFT scan -> LEFT scan leaf,
+ *       the tree RonSQL makes for ronsql_cte_dd_star_agg sa-23.  The
+ *       lookup removes a fifth of the root rows; DBSPJ starts the LEFT
+ *       branch from the rows it keeps, but gave each root row it removed
+ *       a NULL-extended row of the first LEFT scan, since only the INNER
+ *       lookups on the path were checked (2026-12-10; fixed in
+ *       Dbspj::handleAggAncestorComplete)
  *
  * A lookup below an INNER scan that is not the root, keyed from the root
  * above the scan (star_schema_chain_plan.md §4.3, Phase 2(b): RonSQL moves
@@ -1083,6 +1090,22 @@ static const CaseSpec allCases[] = {
    "SELECT r.r_grp, " SBL_AGGS " FROM sbl_root AS r "
    "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY r.r_grp", 0},
+
+  /* X5: sbl_fact is beside sbl_dim below the root, sbl_det below
+   * sbl_fact.  A root row whose id 4 divides has no fact row, a fact row
+   * whose id 3 divides has no sbl_det row: both get their NULL-extended
+   * row.  sbl_dim has no row for dim_id 40..49, and those root rows are
+   * not in the join. */
+  {"X5 LEFT scans beside INNER lookup", "sbl_root", 3,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, true},
+    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true, false}},
+   1, {{0, "r_grp"}},
+   3, "x_amt", 7,
+   "SELECT r.r_grp, " SBL_DET_AGGS " " SBL_ROOT_DIM
+   "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
    "GROUP BY r.r_grp", 0},
 
   /* E1-E3: the lookups hang below the fact scan, pinned with setParent,
