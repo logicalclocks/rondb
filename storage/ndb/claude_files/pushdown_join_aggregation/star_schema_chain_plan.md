@@ -17,6 +17,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   - A LEFT scan leaf below a LEFT scan of several batches got
     NULL-extended rows too many (§4.2): confirmed (testJoinAggScanBelowLookup
     L1, L2) and fixed in DBSPJ (`bceed015331`).
+  - An INNER lookup that reads nothing (not the aggregation leaf, no
+    child, no filter), beside a scan leaf below the same parent: its rows
+    never came back to DBSPJ, so the scan the execution plan starts from
+    them never ran and nothing was aggregated (§4.1, X1). Fixed in DBSPJ
+    (`d153e6d12f3`); RonSQL does not make this tree (a NOT EXISTS with a
+    join runs as NOT IN, sa-19).
+  - All tested on 2026-12-10.
 - **Open, features.** A lookup below a scan (§4.3, Phase 2(b)), a scan
   below a scan (§4.4, Phase 2(c)), CTE lookups in the chain (§4.5,
   Phase 3), chaining in CTE bodies (§4.6, Phase 4), join reordering
@@ -250,6 +257,10 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
     partsupp first, a LEFT scan last, a range bound from a lookup, LEFT
     lookups and LEFT scans in the chain, a CTE lookup beside the chain,
     the 874 batch case) and sa-P6 (no move below a LEFT lookup: refused).
+  - §4.1: sa-P3, P4, P5 and P7 (a scan beside the path, refused by G1;
+    P7 in a CTE body); sa-P2 now gets G1's message; sa-19 (NOT EXISTS
+    with an INNER lookup the aggregation does not read: runs as NOT IN,
+    compared with mysqld, the plan pinned).
 - **MTR** `ronsql_cte/t/spj_cte_lookup_beside_chain.test`: an INNER CTE
   lookup beside the chain (four cases, wrong before `876e2678acf`) and
   cb-5/cb-6, a CTE body with a lookup beside its path (`d3727cf994d`).
@@ -257,7 +268,13 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
   `ndb_push_agg_jit`, `ndb_push_agg_dist`; 6000 root rows, 13,500 fact
   rows, every case again with error insert 4041): B0-B7 (scan below one
   or two lookups, keys from every level, pruned, range bound), C1-C4 (LEFT
-  lookups and a LEFT scan of several batches in the chain), D1 (874).
+  lookups and a LEFT scan of several batches in the chain), D1 (874),
+  L0-L2 (a scan below a scan below the root, INNER and LEFT, §4.2), X1-X4
+  (an op beside the one before it below the root: X1 a scan leaf beside
+  an INNER lookup, X4 beside a LEFT lookup, both compared with mysqld; X2
+  and X3 a scan beside the path, refused with 20026). `SBL_CASES` in the
+  environment limits a run to the cases whose label starts with one of
+  its comma-separated prefixes (when run directly; MTR does not pass it).
 - **Go** `rdrs2-ronsqltpch`: Q9 and Q10 forms compared with mysqld.
 
 ## 4. What remains
@@ -274,7 +291,31 @@ refusal (`DbspjErr::OffPathAggScan`, 20026) now refuse the shape; the
 probes are rejection pins in `body_star_agg.inc` (sa-P3, P4, P5, and
 sa-P7 in a CTE body), and `testJoinAggScanBelowLookup` X1-X3 build the
 trees through the NDB API (X1, a lookup beside the path, runs; X2, X3 are
-refused with 20026). The text below is the analysis as it stood before.
+refused with 20026). All of it passed on 2026-12-10.
+
+**A third fault, found by X1.** X1 was meant as the control that a lookup
+beside the path is joined right: root scan, an INNER lookup below it, and
+the scan leaf beside the lookup. It gave no group at all where mysqld has
+7. X4, the same with the lookup LEFT, was right: DBSPJ plans an
+outer-joined lookup after the scan, which then starts from the root's
+rows. A trace (`DEBUG_CTE`, `DEBUG_SCAN_PARENT_ROW`) showed the cause.
+`startNextNodes` never ran for the lookup, which lacked
+`T_EXPECT_TRANSID_AI`. The API gives a node of an aggregating query no
+user projection unless it is the aggregation leaf. A lookup without a
+child or a filter then has nothing for the attribute section of
+`Dbspj::parseDA`, which was skipped, the correlation-factor read with
+it. So its rows never came back to DBSPJ, and the scan that
+`planSequentialExec` runs after the INNER lookup sequence never got a
+parent row. Fixed in `d153e6d12f3`: such a lookup reads its correlation
+factor, as it does in a query that is not aggregating (every op there
+has a user projection). The same gap had been closed for CTE lookups by
+`cteAggOuterIntermediate`. RonSQL does not make the tree: chaining moves
+an INNER or LEFT scan below the lookups, and the one scan that stays, the
+anti-join of a NOT EXISTS, is not made when the main query has a join
+(RonSQL runs the NOT EXISTS as NOT IN over a subquery that runs first;
+sa-19 pins that plan). So the fix is for NDB API users.
+
+The text below is the analysis as it stood before the probes.
 
 **What RonSQL accepts.** The emit guards check only the linked values the
 aggregation reads (RonSQLPreparer.cpp:22076, :22093, :22116). A WHERE
@@ -345,7 +386,9 @@ The nearest are sa-P2 (refused) and `ronsql_feature_view` R22/R37
    permanent error that names the table and says what to do: make the scan
    an ancestor of the last table, or the last table. Lookups and CTE ops
    off the path stay legal: an INNER one runs before the scan branch and
-   its miss stops the row (sa-6, cb-1), a LEFT one returns at most one row.
+   its miss stops the row (sa-6, cb-1; for a lookup that reads nothing
+   only since `d153e6d12f3`, see X1 above), a LEFT one returns at most
+   one row.
 3. **Refusal in DBSPJ** (chosen by the maintainer, with G1).
    `validateAggregateFlags` refuses a main-query scan that is neither the
    leaf nor its ancestor, with a new DbspjErr, for other NDB API users that
@@ -538,8 +581,8 @@ That work is tracked there.
 
 1. §4.1 probes and the §4.2 block test. Done 2026-12-10: both faults
    confirmed.
-2. G1 and the DBSPJ refusal (§4.1), and the fix of §4.2. Done
-   2026-12-10 (the §4.2 fix tested; G1 and the refusal to be tested).
+2. G1 and the DBSPJ refusal (§4.1), the fix of §4.2 and the fix of the
+   lookup that reads nothing (§4.1, X1). Done and tested 2026-12-10.
 3. Phase 2(b): block tests E1-E3, then the RonSQL rule.
 4. Phase 2(c): block tests F1-F4, then the rule.
 5. Phase 3 and Phase 4, each with its block test or MTR cases first.
