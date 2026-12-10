@@ -1012,6 +1012,84 @@ HOUSEHOLD	1166	1125	844500
 MACHINERY	1171	1130	848640
 == Explain Query ==
 
+=== sa-24: scan leaf below an INNER index scan, keyed from above it ===
+== Query ==
+SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE o.o_orderkey > 600
+GROUP BY e.e_day;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+e_day	cnt	vs
+0	642	483105
+1	645	483750
+2	645	484395
+3	642	480537
+4	642	481179
+5	642	481821
+6	642	482463
+== Explain Query ==
+
+=== sa-25: LEFT scan leaf below an INNER index scan ===
+== Query ==
+SELECT c.c_mktsegment, COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS c2,
+SUM(o2.o_orderkey) AS s2
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+LEFT JOIN orders AS o2 ON o2.o_clerk = c.c_custkey
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_mktsegment	cnt	c2	s2
+AUTOMOBILE	1545	1285	966215
+BUILDING	1550	1290	970725
+FURNITURE	1545	1285	960210
+HOUSEHOLD	1545	1285	964720
+MACHINERY	1545	1285	961705
+== Explain Query ==
+
+=== sa-26: lookup leaf below a scan moved below a scan ===
+== Query ==
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+WHERE o.o_orderkey > 1300
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	vs
+0	200	160500
+1	200	159700
+2	200	159900
+3	200	160100
+4	200	160300
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
@@ -1020,17 +1098,13 @@ ronsql_cli caught exception: Aggregation references a column from a join branch 
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
 
-=== sa-P4 (rejection, G1): scan leaf, an INNER index scan beside it ===
-Error handling: RPE
-ronsql_cli caught exception: An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'e', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; two tables that are both scanned for each row of the same table are not supported.
-
 === sa-P5 (rejection, G1): scan leaf, a LEFT index scan beside it ===
 Error handling: RPE
-ronsql_cli caught exception: An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'e', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; two tables that are both scanned for each row of the same table are not supported.
+ronsql_cli caught exception: An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'e', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; a table written after a LEFT JOIN of a scanned table is not joined below it.
 
 === sa-P7 (rejection, G1): the tables of sa-21 in a CTE body ===
 Error handling: RPE
-ronsql_cli caught exception: In the body of CTE 'sp7': An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'n', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; two tables that are both scanned for each row of the same table are not supported.
+ronsql_cli caught exception: In the body of CTE 'sp7': An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'n', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; in the body of a CTE a table written after a scanned table is not joined below it.
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
 AS ronsql_cte_dd_star_agg_jit_fallback_delta;
 ronsql_cte_dd_star_agg_jit_fallback_delta

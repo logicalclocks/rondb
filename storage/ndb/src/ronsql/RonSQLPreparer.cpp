@@ -6265,12 +6265,13 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
-  // star_schema_chain_plan.md Phase 1a, 2(a) and 2(b): the aggregation
-  // leaf reads other tables only through its tree ancestors, so chain the
-  // lookups of a star, an index scan written after them, and the lookups
-  // written after an INNER index scan.  After the promotion
-  // above, which fixes the match types the chain depends on, and before
-  // the index bounds are assigned and the linked projections registered.
+  // star_schema_chain_plan.md Phase 1a, 2(a), 2(b) and 2(c): the
+  // aggregation leaf reads other tables only through its tree ancestors,
+  // so chain the lookups of a star, an index scan written after them, and
+  // the lookups and index scans written after an INNER index scan.  After
+  // the promotion above, which fixes the match types the chain depends
+  // on, and before the index bounds are assigned and the linked
+  // projections registered.
   // Not for pass-through queries (the API joins sibling rows itself), nor
   // with merged select-list subqueries: DBSPJ requires their leaves to
   // share one parent.
@@ -11592,10 +11593,12 @@ RonSQLPreparer::validate_cte_execution_shapes()
  *    for each row of the scan.
  * RonSQL accepted such a join whenever the aggregation read no column of
  * the scan.  chainForAggregation moves a scan onto the path where it can
- * (an INNER or LEFT index scan written after lookups); what is still off
- * the path is refused here, before anything is compiled.  Lookups off the
- * path stay: an INNER one runs before the scans and its miss stops the
- * row, a LEFT one has at most one row.  The leaves of a multi-leaf
+ * (an INNER or LEFT index scan written after lookups or after an INNER
+ * index scan, star_schema_chain_plan.md Phase 2(a) and 2(c)); what is
+ * still off the path, below a LEFT scan or in a CTE body, is refused
+ * here, before anything is compiled.  Lookups off the path stay: an
+ * INNER one runs before the scans and its miss stops the row, a LEFT one
+ * has at most one row.  The leaves of a multi-leaf
  * aggregation (merged select-list subqueries) are beside each other by
  * design.  DBSPJ refuses the same trees from other NDB API users
  * (DbspjErr::OffPathAggScan, 20026).
@@ -11637,9 +11640,12 @@ RonSQLPreparer::check_scans_on_aggregation_path(const JoinPlan& plan,
         ") is neither '" + plan.ops[leaf].alias.c_str() + "', the last"
         " table, on which the aggregation runs, nor joined above it, so its"
         " rows would not take part in the aggregation.  Write '" + alias +
-        "' as the last table when the tables after it are lookups; two"
-        " tables that are both scanned for each row of the same table are"
-        " not supported.";
+        "' as the last table when the tables after it are lookups; " +
+        (body == NULL
+             ? "a table written after a LEFT JOIN of a scanned table is"
+               " not joined below it."
+             : "in the body of a CTE a table written after a scanned"
+               " table is not joined below it.");
     throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED, msg);
   }
 }

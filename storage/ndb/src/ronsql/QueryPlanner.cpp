@@ -607,9 +607,10 @@ isChainableScan(const JoinOp &op)
           op.match_type == JoinOp::LEFT_OUTER);
 }
 
-/* An index scan below which chainForAggregation may hang a lookup
- * (star_schema_chain_plan.md Phase 2(b)): an INNER scan that is not the
- * semi-join of an EXISTS, which ends each range at its first row. */
+/* An index scan below which chainForAggregation may hang a lookup or a
+ * scan (star_schema_chain_plan.md Phase 2(b) and 2(c)): an INNER scan
+ * that is not the semi-join of an EXISTS, which ends each range at its
+ * first row. */
 static bool
 isInnerScanAncestor(const JoinOp &op)
 {
@@ -617,13 +618,20 @@ isInnerScanAncestor(const JoinOp &op)
          !op.first_match;
 }
 
-/* A lookup that may move below such a scan: an INNER or LEFT one, the
- * kinds testJoinAggScanBelowLookup E1-E3 run.  An ANTI lookup stays. */
+/* An op that may move below such a scan, the kinds that
+ * testJoinAggScanBelowLookup runs there: an INNER or LEFT lookup (E1-E3,
+ * Phase 2(b)) and an INNER or LEFT index scan that is not a semi-join
+ * (F1-F3, Phase 2(c)).  An ANTI lookup stays, and so does a semi-join,
+ * whose first-match leaf below a scan that is not the root no test
+ * runs. */
 static bool
 mayMoveBelowScan(const JoinOp &op)
 {
-  return isChainableLookup(op) && (op.match_type == JoinOp::INNER ||
-                                   op.match_type == JoinOp::LEFT_OUTER);
+  const bool innerOrLeft = op.match_type == JoinOp::INNER ||
+                           op.match_type == JoinOp::LEFT_OUTER;
+  if (isChainableLookup(op))
+    return innerOrLeft;
+  return isChainableScan(op) && innerOrLeft && !op.first_match;
 }
 
 /* True if anc is op_idx or one of its tree ancestors. */
@@ -643,7 +651,7 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 }
 
 /*
- * star_schema_chain_plan.md Phase 1a, 2(a) and 2(b).  A pushed join
+ * star_schema_chain_plan.md Phase 1a, 2(a), 2(b) and 2(c).  A pushed join
  * aggregation has one aggregating table, the last op, and it reads the
  * columns of other tables only through its tree ancestors.  In a star
  * every dimension takes its key from the fact table, so the dimensions are
@@ -674,10 +682,13 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  *    scan.  Every such lookup moves, also one that only removes rows
  *    (decision (a) of the plan, 2026-12-10); one beside the scan would
  *    leave the aggregation unable to read it, and a scan beside the last
- *    table is refused (G1).
- * A scan does not move below a scan (Phase 2(c)), so a second scan keyed
- * from above the first one stays beside it.  Everything else stays where
- * plan() put it.
+ *    table is refused (G1);
+ *  - an INNER or LEFT index scan that is not a semi-join also moves below
+ *    such a scan (Phase 2(c): `customer, orders, sa_evt`, where sa_evt is
+ *    keyed from customer).  It then scans its range once for each row of
+ *    the upper scan, the product SQL asks for; beside it, it would be
+ *    refused by G1.
+ * Everything else stays where plan() put it.
  */
 void
 QueryPlanner::chainForAggregation(JoinPlan &plan)

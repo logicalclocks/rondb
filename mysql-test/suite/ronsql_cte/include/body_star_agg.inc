@@ -1,6 +1,6 @@
 # body_star_agg.inc — star and snowflake joins with pushed aggregation
-# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a, 2(a) and
-# 2(b)), data-driven suite.
+# (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a, 2(a),
+# 2(b) and 2(c)), data-driven suite.
 #
 # A pushed join aggregation has one aggregating table, the last one, and
 # it reads other tables only through its tree ancestors.  In a star every
@@ -23,6 +23,10 @@
 # the scan (customer, orders, nation).  The lookup then runs once for each
 # row of the scan.  Every such lookup moves, also one the aggregation
 # does not read (decision (a) of the plan).
+#
+# Phase 2(c): an INNER or LEFT index scan written after an INNER index
+# scan and keyed from above it hangs below the scan too (customer,
+# orders, sa_evt), and scans its range once for each row of the scan.
 #
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
@@ -115,18 +119,26 @@
 #      the scan is LEFT: c -> {o (LEFT) -> e (LEFT), k}.  Customers 1..40
 #      are the clerk of some orders, the other customers of k's nations
 #      give a NULL-extended row
+#   24 Phase 2(c), was the rejection sa-P4: c -> o -> e, where the scan
+#      leaf e is keyed from c and moves below the scan o, so each sa_evt
+#      row counts once for each of the customer's three orders.  Refused
+#      by G1 from 2026-12-10; before that it gave 1500 rows where mysqld
+#      has 4500
+#   25 Phase 2(c) with a LEFT scan: orders o2 by o_clerk below the scan
+#      of orders by o_custkey.  Customers 41..300 are no order's clerk and
+#      give a NULL-extended row for each of their five orders
+#   26 Phase 2(b) and 2(c): c -> o -> e -> n, a lookup leaf keyed from c
+#      below the moved scan e
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P6 rejection: an index scan does not move below a LEFT lookup
-#   P4, P5, P7: guard G1 (plan §4.1).  A scan beside the path to the last
+#   P5, P7: guard G1 (plan §4.1).  A scan beside the path to the last
 #      table is not joined as SQL joins it, even when the aggregation
 #      reads none of its columns: beside a lookup leaf DBSPJ never runs
 #      it, beside a scan leaf the leaf is not multiplied by its rows.
-#      These ran with wrong results until G1 (2026-12-10: P4 and P5 1500
-#      rows where mysqld has 4500 and 7730)
-#   P4 rejection: a scan leaf with an INNER index scan beside it, three
-#      rows a customer (Phase 2(c) would move the leaf below the scan)
-#   P5 rejection: P4 with a LEFT index scan (stays refused: the leaf
+#      These ran with wrong results until G1 (2026-12-10: P5 1500 rows
+#      where mysqld has 7730)
+#   P5 rejection: sa-24 with a LEFT index scan (stays refused: the leaf
 #      cannot move below a LEFT op)
 #   P7 rejection: sa-21's tables in a CTE body, which is not chained
 
@@ -715,6 +727,59 @@ LEFT JOIN sa_evt AS e ON e.e_cust = o.o_custkey
 GROUP BY c.c_mktsegment;|
 --source suite/ronsql/include/ronsql_check.inc
 
+--echo
+--echo === sa-24: scan leaf below an INNER index scan, keyed from above it ===
+# Was the rejection sa-P4.  Three orders with o_orderkey > 600 for each
+# customer: each of its five sa_evt rows counts three times (4500 rows).
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] INDEX_SCAN sa_evt AS e  <- o|
+let $QUERY=
+SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE o.o_orderkey > 600
+GROUP BY e.e_day;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-25: LEFT scan leaf below an INNER index scan ===
+# o2 is the orders whose clerk is the customer, keyed from customer and
+# moved below the scan of the customer's orders.  Customers 1..40 are
+# the clerk of 31 to 33 orders, the others give one NULL-extended row
+# for each of their five orders.
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[LEFT JOIN] INDEX_SCAN orders AS o2  <- o|
+let $QUERY=
+SELECT c.c_mktsegment, COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS c2,
+       SUM(o2.o_orderkey) AS s2
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+LEFT JOIN orders AS o2 ON o2.o_clerk = c.c_custkey
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-26: lookup leaf below a scan moved below a scan ===
+# Customers 101..300 have one order with o_orderkey > 1300; each of
+# their five sa_evt rows meets nation, keyed from customer, moved below
+# sa_evt (Phase 2(b)), which is moved below orders (Phase 2(c)).
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] INDEX_SCAN sa_evt AS e  <- o
+[INNER] PK_LOOKUP nation AS n  <- e|
+let $QUERY=
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+WHERE o.o_orderkey > 1300
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
 DELIMITER ;|
 
 --echo
@@ -735,17 +800,10 @@ DELIMITER ;|
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT d.d_label, COUNT(*) AS cnt FROM customer AS c LEFT JOIN sa_dim AS d ON d.d_code = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey GROUP BY d.d_label;' 2>&1
 
 --echo
---echo === sa-P4 (rejection, G1): scan leaf, an INNER index scan beside it ===
-# Three orders with o_orderkey > 600 for each customer: mysqld counts
-# each sa_evt row three times (4500), RonSQL gave 1500.  sa_evt is keyed
-# from customer: moving it below orders is Phase 2(c).
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey WHERE o.o_orderkey > 600 GROUP BY e.e_day;' 2>&1
-
---echo
 --echo === sa-P5 (rejection, G1): scan leaf, a LEFT index scan beside it ===
 # Customers 1..40 are the clerk of 31 to 33 orders each: mysqld counts
-# 7730 rows, RonSQL gave 1500.
+# 7730 rows, RonSQL gave 1500.  sa_evt does not move below the LEFT scan
+# of orders.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;' 2>&1
 

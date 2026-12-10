@@ -38,9 +38,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   written after an INNER index scan and keyed from above it moves below
   the scan, every such lookup (decision (a), `5419d8ae544`); block tests
   E1-E3, MTR sa-20 to sa-23 (§4.3).
-- **Open, features.** A scan below a scan (§4.4, Phase 2(c)), CTE
-  lookups in the chain (§4.5, Phase 3), chaining in CTE bodies (§4.6,
-  Phase 4), join reordering (§4.7, Phase 5, a decision).
+- **Phase 2(c), written 2026-12-10, not yet run.** An INNER or LEFT index
+  scan written after an INNER index scan and keyed from above it moves
+  below the scan; block tests F1-F4 (passed), MTR sa-24 to sa-26 and
+  `ronsql_feature_view` R22 (§4.4).
+- **Open, features.** CTE lookups in the chain (§4.5, Phase 3),
+  chaining in CTE bodies (§4.6, Phase 4), join reordering (§4.7, Phase
+  5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -279,6 +283,11 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
     the scan, a scan below it), sa-23 (the same with LEFT scans: the
     lookup stays beside, X1's tree through RonSQL; wrong before
     `5c81ca2902b`).
+  - Phase 2(c), §4.4: sa-24 (was the rejection sa-P4), sa-25 (a LEFT
+    scan leaf below an INNER scan), sa-26 (a lookup leaf below a moved
+    scan); sa-P4 is gone, sa-P5 and sa-P7 get G1's new last sentence.
+    `ronsql_feature_view` R22 (two fact tables keyed from the customer)
+    runs.
 - **MTR** `ronsql_cte/t/spj_cte_lookup_beside_chain.test`: an INNER CTE
   lookup beside the chain (four cases, wrong before `876e2678acf`) and
   cb-5/cb-6, a CTE body with a lookup beside its path (`d3727cf994d`).
@@ -295,7 +304,7 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
   INNER and a LEFT lookup leaf, and a lookup in the middle, INNER and
   LEFT; §4.3), X5 (sa-23's tree: LEFT scans beside an INNER lookup,
   wrong before `5c81ca2902b`), F1-F4 (a scan below an INNER scan,
-  bound from the root, Phase 2(c); written, not yet run). `SBL_CASES` in
+  bound from the root, Phase 2(c); passed 2026-12-10). `SBL_CASES` in
   the environment limits a run to the cases whose label starts with one
   of its comma-separated prefixes (when run directly; MTR does not pass
   it).
@@ -559,14 +568,27 @@ below the scan, and a filtering lookup that under (b) stays beside it.
 
 ### 4.4 Phase 2(c): a scan below an INNER scan
 
-**Status, 2026-12-10: block tests written, not yet run**
-(`3193de8e43c`). The plain chains of the tests below are covered by
-L0-L2 already, so F1-F4 in `testJoinAggScanBelowLookup` are: F1 a scan
-leaf below a scan, bound from the root (n * n rows a root); F2 a lookup
-leaf below such a scan; F3 a LEFT scan leaf bound from the root; F4 a
-lookup leaf below two scans keyed one from the other, with no lookup
-between. The RonSQL rule follows when they pass; it needs no decision,
-since G1 refuses the scan left beside.
+**Status, 2026-12-10: block tests passed (`3193de8e43c`), the RonSQL
+rule written, not yet run.** The plain chains of the tests below are
+covered by L0-L2 already, so F1-F4 in `testJoinAggScanBelowLookup` are:
+F1 a scan leaf below a scan, bound from the root (n * n rows a root); F2
+a lookup leaf below such a scan; F3 a LEFT scan leaf bound from the
+root; F4 a lookup leaf below two scans keyed one from the other, with no
+lookup between. The rule needs no decision, since G1 refuses the scan
+left beside.
+
+**As built.** `mayMoveBelowScan` in `chainForAggregation` also takes an
+INNER or LEFT index scan that is not a semi-join, so it moves below an
+INNER index scan (`isInnerScanAncestor`) as a lookup does since Phase
+2(b); a semi-join scan, whose first-match leaf below a scan that is not
+the root no test runs, stays. The rejection sa-P4 became the value
+compare sa-24; sa-25 is a LEFT scan leaf below an INNER scan, sa-26 a
+lookup leaf below a moved scan (2(b) and 2(c) together), all with
+EXPLAIN pins; `ronsql_feature_view` R22 is enabled. G1 now refuses only
+a scan below a LEFT scan or in a CTE body (sa-P5, sa-P7; R37 stays
+disabled), and the last sentence of its message says so. Before this
+change every query it makes legal was refused by G1, so no other plan
+changes.
 
 **Makes legal:** sa-P4 (§4.1) and `ronsql_feature_view` R22 (customers,
 transactions, events, all INNER; commented out since its comment's
@@ -666,8 +688,8 @@ That work is tracked there.
 3. Phase 2(b): block tests E1-E3, then the RonSQL rule. Done and
    tested 2026-12-10 with decision (a), with the fourth fault fixed
    (§4.3).
-4. Phase 2(c): block tests F1-F4 (written 2026-12-10, not yet run),
-   then the rule.
+4. Phase 2(c): block tests F1-F4 (passed 2026-12-10), then the rule
+   (written 2026-12-10, not yet run).
 5. Phase 3 and Phase 4, each with its block test or MTR cases first.
 6. Phase 5 when decided.
 

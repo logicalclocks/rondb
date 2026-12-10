@@ -166,12 +166,11 @@
  *       below a scan that is not the root, which no aggregate test had
  *
  * A scan below an INNER scan that is not the root, bound from the root
- * above it (star_schema_chain_plan.md §4.4, Phase 2(c); RonSQL does not
- * make these trees yet: it moves a scan only below lookups, so a scan
- * bound from above another scan stays beside it and G1 refuses the
- * query, sa-P4).  The lower scan gets a range for each row of the upper
- * one, all with the same bound from the root row, which DBSPJ keeps
- * while the upper scan runs in several batches.
+ * above it (star_schema_chain_plan.md §4.4, Phase 2(c): RonSQL moves an
+ * INNER or LEFT index scan written after an INNER scan below it; MTR
+ * ronsql_cte_dd_star_agg sa-24 to sa-26).  The lower scan gets a range
+ * for each row of the upper one, all with the same bound from the root
+ * row, which DBSPJ keeps while the upper scan runs in several batches.
  *
  *   F1  scan -> scan -> scan leaf bound from the root: sbl_factp, a copy
  *       of sbl_fact, below sbl_fact, so a root row with n fact rows gives
