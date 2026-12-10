@@ -165,6 +165,26 @@
  *       then with both lookups LEFT: an outer-joined lookup in the middle
  *       below a scan that is not the root, which no aggregate test had
  *
+ * A scan below an INNER scan that is not the root, bound from the root
+ * above it (star_schema_chain_plan.md §4.4, Phase 2(c); RonSQL does not
+ * make these trees yet: it moves a scan only below lookups, so a scan
+ * bound from above another scan stays beside it and G1 refuses the
+ * query, sa-P4).  The lower scan gets a range for each row of the upper
+ * one, all with the same bound from the root row, which DBSPJ keeps
+ * while the upper scan runs in several batches.
+ *
+ *   F1  scan -> scan -> scan leaf bound from the root: sbl_factp, a copy
+ *       of sbl_fact, below sbl_fact, so a root row with n fact rows gives
+ *       n * n rows
+ *   F2  scan -> scan -> scan bound from the root -> lookup leaf keyed
+ *       from the lower scan
+ *   F3  F1 with a LEFT leaf, sbl_det bound by the root's id: a root row
+ *       whose id 3 divides has no such row, and each of its fact rows
+ *       gets a NULL-extended row
+ *   F4  scan -> scan -> scan -> lookup leaf, each keyed from the one
+ *       before it: a lookup leaf below two scans with no lookup between
+ *       them, which no aggregate test had
+ *
  * SBL_CASES in the environment runs only the cases whose label starts
  * with one of its comma-separated prefixes, e.g. SBL_CASES=X1,X4.
  *
@@ -863,6 +883,7 @@ static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
 #define SBL_AGGS "COUNT(*), COUNT(f.f_val), COALESCE(SUM(f.f_val), 0)"
 #define SBL_LEAF_AGGS "COUNT(*), COUNT(l.l_w), COALESCE(SUM(l.l_w), 0)"
 #define SBL_DET_AGGS "COUNT(*), COUNT(x.x_amt), COALESCE(SUM(x.x_amt), 0)"
+#define SBL_FACTP_AGGS "COUNT(*), COUNT(p.f_val), COALESCE(SUM(p.f_val), 0)"
 #define SBL_DET_IDX "idx_sbl_det_fact"
 #define SBL_ROOT_DIM \
   "FROM sbl_root AS r JOIN sbl_dim AS d ON d.id = r.dim_id "
@@ -1152,6 +1173,51 @@ static const CaseSpec allCases[] = {
    "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
    "LEFT JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "GROUP BY r.r_grp, d2.a_area", 0},
+
+  /* F1-F4: the lower scan hangs below the upper one, pinned with
+   * setParent when it is bound from the root.  F1, F3: 35 groups of
+   * r_grp and f_seq.  F2: sbl_leaf has no row for leaf_id 25..29; 42
+   * groups of r_grp and l_w.  F4: x_seq is 0 or 1; 14 groups. */
+  {"F1 scan below scan, bound from root", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {1, "f_seq"}},
+   2, "f_val", 30,
+   "SELECT r.r_grp, f.f_seq, " SBL_FACTP_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_factp AS p ON p.root_id = r.id "
+   "GROUP BY r.r_grp, f.f_seq", 0},
+
+  {"F2 lookup leaf below it", "sbl_root", 3,
+   {{"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "l_w"}},
+   3, "l_w", 35,
+   "SELECT r.r_grp, l.l_w, " SBL_LEAF_AGGS " FROM sbl_root AS r "
+   "JOIN sbl_factp AS p ON p.root_id = r.id "
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "JOIN sbl_leaf AS l ON l.id = f.leaf_id "
+   "GROUP BY r.r_grp, l.l_w", 0},
+
+  {"F3 LEFT scan leaf below scan, bound from root", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 0, "id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {1, "f_seq"}},
+   2, "x_amt", 30,
+   "SELECT r.r_grp, f.f_seq, " SBL_DET_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_det AS x ON x.fact_id = r.id "
+   "GROUP BY r.r_grp, f.f_seq", 0},
+
+  {"F4 lookup leaf below two scans", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 2, "x_seq", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "l_w"}},
+   3, "l_w", 10,
+   "SELECT r.r_grp, l.l_w, " SBL_LEAF_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_det AS x ON x.fact_id = f.id "
+   "JOIN sbl_leaf AS l ON l.id = x.x_seq "
+   "GROUP BY r.r_grp, l.l_w", 0},
 };
 
 /* True if the case is to run: SBL_CASES unset or empty, or a prefix of
