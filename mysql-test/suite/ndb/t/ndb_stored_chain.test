@@ -55,20 +55,23 @@ disconnect writer;
 connection default;
 --exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT
 # Every replica has both updates: read the row with each data node as
-# transaction coordinator, and check that the scan ran in that node.
+# transaction coordinator, and check that the read ran in that node.
+# The read is by primary key: only a hinted transaction start follows
+# ndb_data_node_neighbour, a table scan starts unhinted and takes its
+# transaction coordinator round robin.
 let $node = 1;
 while ($node <= 3)
 {
   eval SET GLOBAL ndb_data_node_neighbour = $node;
-  CREATE TEMPORARY TABLE scans_before ENGINE=InnoDB AS
-    SELECT node_id, fragment_num, tot_frag_scans
+  CREATE TEMPORARY TABLE reads_before ENGINE=InnoDB AS
+    SELECT node_id, fragment_num, tot_key_reads
     FROM ndbinfo.operations_per_fragment WHERE fq_name = 'test/def/t1';
-  eval SELECT $node AS neighbour, a, b FROM t1;
-  SELECT DISTINCT o.node_id AS scanned_in
-    FROM ndbinfo.operations_per_fragment o JOIN scans_before s
+  eval SELECT $node AS neighbour, a, b FROM t1 WHERE a = 1;
+  SELECT DISTINCT o.node_id AS read_in
+    FROM ndbinfo.operations_per_fragment o JOIN reads_before s
     ON o.node_id = s.node_id AND o.fragment_num = s.fragment_num
-    WHERE o.fq_name = 'test/def/t1' AND o.tot_frag_scans > s.tot_frag_scans;
-  DROP TEMPORARY TABLE scans_before;
+    WHERE o.fq_name = 'test/def/t1' AND o.tot_key_reads > s.tot_key_reads;
+  DROP TEMPORARY TABLE reads_before;
   inc $node;
 }
 SET GLOBAL ndb_data_node_neighbour = 0;
