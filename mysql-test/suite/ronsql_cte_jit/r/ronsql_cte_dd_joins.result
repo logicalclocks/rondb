@@ -2336,6 +2336,79 @@ o_custkey	SUM(x.n)
 98	25
 99	25
 
+=== J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey ===
+== Query ==
+WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders GROUP BY o_custkey)
+SELECT n.n_regionkey, SUM(cust.t)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	SUM(cust.t)
+0	0
+1	300
+2	600
+3	900
+4	1200
+== Explain Query ==
+
+=== J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs ===
+== Query ==
+WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n,
+SUM(o_shippriority) AS prio
+FROM orders GROUP BY o_custkey)
+SELECT n.n_name, SUM(cust.n), SUM(cust.prio)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_name	SUM(cust.n)	SUM(cust.prio)
+NATION0	60	0
+NATION1	60	60
+NATION10	60	0
+NATION11	60	60
+NATION12	60	120
+NATION13	60	180
+NATION14	60	240
+NATION15	60	0
+NATION16	60	60
+NATION17	60	120
+NATION18	60	180
+NATION19	60	240
+NATION2	60	120
+NATION20	60	0
+NATION21	60	60
+NATION22	60	120
+NATION23	60	180
+NATION24	60	240
+NATION3	60	180
+NATION4	60	240
+NATION5	60	0
+NATION6	60	60
+NATION7	60	120
+NATION8	60	180
+NATION9	60	240
+== Explain Query ==
+
 === J18: real JOIN cte(agg-leaf), main-query WHERE on a parent column (D19 — now green) ===
 == Query ==
 WITH cust AS (
@@ -2426,14 +2499,6 @@ NATION6	60
 NATION7	120
 NATION8	180
 NATION9	240
-
-== J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey — fan-out agg across non-ancestor sibling, permanent rejection ==
-Error handling: RPE
-ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
-
-== J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs — permanent rejection ==
-Error handling: RPE
-ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
 
 == J20 (D21): WRONG-column multi-key lookup — binds aggregate output x.n, not PK col k2 — permanent rejection ==
 Error handling: RPE

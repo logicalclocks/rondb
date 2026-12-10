@@ -346,13 +346,47 @@ JOIN x ON x.k2 = o2.o_orderstatus AND x.k1 = o2.o_custkey GROUP BY o2.o_custkey|
 
 # D5 (J16/J17): 3-table INNER chain real customer JOIN cte cust JOIN real nation.
 # The pushed aggregation needs columns from BOTH children of customer — SUM over
-# the CTE child (cust) and GROUP BY a real-table child (nation) — i.e. a fan-out
-# whose agg references a NON-ANCESTOR sibling.  This used to CRASH the RDRS server
-# (NdbQueryBuilder.cpp appendLinkedOperand assert / null deref, finding D5 — was
-# mis-recorded as a hang).  RonSQL now rejects it cleanly at prepare time
-# (linked_source_is_leaf_ancestor guard in emit_child_ops).  Kept ENABLED as
-# rejection-asserts in the REJECTION-ASSERTS section below.  Supporting fan-out
-# aggregation across a real-table/CTE sibling is tracked for a later phase.
+# the CTE child (cust) and GROUP BY a real-table child (nation).  As siblings
+# below customer this used to CRASH the RDRS server (NdbQueryBuilder.cpp
+# appendLinkedOperand assert / null deref, finding D5), and then was rejected at
+# prepare (linked_source_is_leaf_ancestor guard in emit_child_ops).  Since
+# star_schema_chain_plan.md Phase 3 (RONDB-1124) nation, keyed from customer,
+# moves below the INNER CTE lookup (QueryPlanner::chainForAggregation), so the
+# aggregation on nation reads cust as an ancestor.  The kernel shape is
+# testCteNdbApiOuterJoin Test 14.  Every customer has 5 orders of priority
+# c_custkey mod 5, and c_nationkey mod 5 = c_custkey mod 5, so region r has 60
+# customers of priority sum 5r each.
+
+--echo
+--echo === J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey ===
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:cust AS cust  <- c
+[INNER] PK_LOOKUP nation AS n  <- cust|
+let $QUERY=
+WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t
+              FROM orders GROUP BY o_custkey)
+SELECT n.n_regionkey, SUM(cust.t)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs ===
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:cust AS cust  <- c
+[INNER] PK_LOOKUP nation AS n  <- cust|
+let $QUERY=
+WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n,
+                     SUM(o_shippriority) AS prio
+              FROM orders GROUP BY o_custkey)
+SELECT n.n_name, SUM(cust.n), SUM(cust.prio)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_check.inc
 
 --echo
 --echo === J18: real JOIN cte(agg-leaf), main-query WHERE on a parent column (D19 — now green) ===
@@ -413,16 +447,6 @@ GROUP BY n.n_name|
 # Rejection happens at prepare time, before any NDB execution.
 
 DELIMITER ;|
-
---echo
---echo == J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey — fan-out agg across non-ancestor sibling, permanent rejection ==
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t FROM orders GROUP BY o_custkey) SELECT n.n_regionkey, SUM(cust.t) FROM customer AS c JOIN cust ON cust.k = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_regionkey;' 2>&1
-
---echo
---echo == J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs — permanent rejection ==
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n, SUM(o_shippriority) AS prio FROM orders GROUP BY o_custkey) SELECT n.n_name, SUM(cust.n), SUM(cust.prio) FROM customer AS c JOIN cust ON cust.k = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_name;' 2>&1
 
 --echo
 --echo == J20 (D21): WRONG-column multi-key lookup — binds aggregate output x.n, not PK col k2 — permanent rejection ==

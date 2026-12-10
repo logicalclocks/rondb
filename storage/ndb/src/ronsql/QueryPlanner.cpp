@@ -634,6 +634,40 @@ mayMoveBelowScan(const JoinOp &op)
   return isChainableScan(op) && innerOrLeft && !op.first_match;
 }
 
+/* A CTE lookup idx below which chainForAggregation may hang the lookup
+ * op_idx (star_schema_chain_plan.md Phase 3): an INNER one.  It finds at
+ * most one row for a parent row, its CTE's group, as a PK lookup does.
+ * Not one that plan() chained a CTE lookup written after op_idx to: the
+ * lookup hung below it would be a sibling of that CTE lookup, off the
+ * path to the last op, a tree no test runs.  The lookup then stays below
+ * its key source, as before Phase 3. */
+static bool
+isInnerCteLookupAncestor(const JoinPlan &plan, Uint32 idx, Uint32 op_idx)
+{
+  const JoinOp &op = plan.ops[idx];
+  if (op.type != JoinOp::CTE_LOOKUP || op.match_type != JoinOp::INNER)
+    return false;
+  for (Uint32 j = op_idx + 1; j < plan.num_ops; j++)
+  {
+    if (plan.ops[j].type == JoinOp::CTE_LOOKUP &&
+        plan.ops[j].tree_parent_op_idx == idx)
+      return false;
+  }
+  return true;
+}
+
+/* An op that may move below such a CTE lookup, the kinds that
+ * testCteNdbApiOuterJoin 14-17 run there: an INNER or LEFT PK or
+ * unique-key lookup, with a LEFT lookup between the CTE lookup and a
+ * LEFT one (Test 16).  A scan and an ANTI lookup stay, which no test
+ * runs below a CTE lookup. */
+static bool
+mayMoveBelowCteLookup(const JoinOp &op)
+{
+  return isChainableLookup(op) && (op.match_type == JoinOp::INNER ||
+                                   op.match_type == JoinOp::LEFT_OUTER);
+}
+
 /* True if anc is op_idx or one of its tree ancestors. */
 static bool
 isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
@@ -687,7 +721,15 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  *    such a scan (Phase 2(c): `customer, orders, sa_evt`, where sa_evt is
  *    keyed from customer).  It then scans its range once for each row of
  *    the upper scan, the product SQL asks for; beside it, it would be
- *    refused by G1.
+ *    refused by G1;
+ *  - an INNER or LEFT PK or unique-key lookup also moves below an INNER
+ *    CTE lookup (Phase 3: `customer, cust, nation`, where nation is keyed
+ *    from customer and the aggregation reads the CTE cust).  The CTE
+ *    lookup finds at most one row for a parent row, so the lookup runs
+ *    no more often than before.  Not below a CTE lookup that plan()
+ *    chained a CTE lookup written after the lookup to.
+ * A CTE lookup itself does not move: it stays below its key source, or
+ * below the CTE lookup before it that plan() chained it to.
  * Everything else stays where plan() put it.
  */
 void
@@ -718,6 +760,7 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
      * the deepest key source.  The walk stops there, since keys_on_chain
      * put parent_op_idx above tail; the root check is a guard. */
     const bool below_scan_allowed = mayMoveBelowScan(op);
+    const bool below_cte_allowed = mayMoveBelowCteLookup(op);
     bool transparent = true;
     for (Uint32 a = tail; a != op.parent_op_idx;
          a = plan.ops[a].tree_parent_op_idx)
@@ -726,7 +769,9 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
       const bool lookup_anc =
           anc.match_type == JoinOp::INNER && isChainableLookup(anc);
       const bool scan_anc = below_scan_allowed && isInnerScanAncestor(anc);
-      if (anc.is_root || (!lookup_anc && !scan_anc))
+      const bool cte_anc =
+          below_cte_allowed && isInnerCteLookupAncestor(plan, a, i);
+      if (anc.is_root || (!lookup_anc && !scan_anc && !cte_anc))
       {
         transparent = false;
         break;

@@ -1090,6 +1090,57 @@ n_regionkey	cnt	vs
 4	200	160300
 == Explain Query ==
 
+=== sa-27: LEFT lookups below an INNER CTE lookup, the leaf reads the CTE ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(k.cu_day) AS cm,
+SUM(oc.late) AS sl
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+LEFT JOIN nation AS n ON n.n_nationkey = k.cu_nation
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 7
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	cm	sl
+0	32	32	32
+1	32	32	32
+2	32	32	32
+3	32	32	32
+4	32	32	32
+NULL	40	0	40
+== Explain Query ==
+
+=== sa-28: a lookup below an INNER single-group CTE lookup ===
+== Query ==
+WITH cf AS (SELECT o_custkey AS k, COUNT(*) AS m
+FROM orders WHERE o_custkey = 42 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(cf.m) AS sm
+FROM customer AS c
+JOIN cf ON cf.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_name	cnt	sm
+NATION17	1	5
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

@@ -33,6 +33,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
     lookups on the path; fixed in DBSPJ (`5c81ca2902b`). RonSQL makes the
     tree for a LEFT scan, an INNER lookup keyed from above it and a LEFT
     table below the scan.
+  - An outer-joined lookup below a batched CTE lookup: every parent row
+    got a NULL-extended row, the CTE's columns NULL in it
+    (`testCteNdbApiOuterJoin` Test 16, 494 rows in a class where 344 are
+    right, §4.5). The sweep at the scan ancestor's last fragment ran
+    before the lookups of its last rows had answered; fixed in DBSPJ
+    (`1688adcbaa1`), which also counts an INNER CTE lookup among the
+    lookups that remove a row.
   - All tested on 2026-12-10.
 - **Phase 2(b), done and tested 2026-12-10.** An INNER or LEFT lookup
   written after an INNER index scan and keyed from above it moves below
@@ -42,12 +49,16 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   LEFT index scan written after an INNER index scan and keyed from above
   it moves below the scan; block tests F1-F4, MTR sa-24 to sa-26 and
   `ronsql_feature_view` R22 (§4.4).
-- **Phase 3, block tests written 2026-12-10, not yet run.**
-  `testCteNdbApiOuterJoin` 14-17: a real-table leaf below an INNER CTE
-  lookup, and a LEFT lookup between them (§4.5).
-- **Open, features.** CTE lookups in the chain (§4.5, Phase 3),
-  chaining in CTE bodies (§4.6, Phase 4), join reordering (§4.7, Phase
-  5, a decision).
+- **Phase 3, the first half.** Block tests `testCteNdbApiOuterJoin`
+  14-17 (a real-table leaf below an INNER CTE lookup, and a LEFT lookup
+  between them) passed 2026-12-10 after the DBSPJ fix `1688adcbaa1`.
+  The rule: an INNER or LEFT lookup written after an INNER CTE lookup
+  and keyed from above it moves below the CTE lookup; J16/J17 become
+  value compares, MTR sa-27/sa-28 (§4.5). Written 2026-12-10, not yet
+  run.
+- **Open, features.** A CTE lookup that moves (Phase 3, second half,
+  §4.5), chaining in CTE bodies (§4.6, Phase 4), join reordering (§4.7,
+  Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -291,9 +302,23 @@ real-time break in `Dbtup::scanCopyAttrinfo` (no gain on Q10: 36.19 against
     scan); sa-P4 is gone, sa-P5 and sa-P7 get G1's new last sentence.
     `ronsql_feature_view` R22 (two fact tables keyed from the customer)
     runs.
+  - Phase 3, §4.5: sa-27 (LEFT lookups below an INNER CTE lookup, the
+    leaf reads the CTE: Test 16 through RonSQL), sa-28 (a lookup below
+    a single-group CTE lookup, whose lookups go one per row).
+- **MTR** `ronsql_cte/include/body_joins.inc` J16/J17 (`customer, CTE,
+  nation`, the aggregation reads the CTE and nation): refused until
+  Phase 3, value compares with EXPLAIN pins since.
 - **MTR** `ronsql_cte/t/spj_cte_lookup_beside_chain.test`: an INNER CTE
   lookup beside the chain (four cases, wrong before `876e2678acf`) and
   cb-5/cb-6, a CTE body with a lookup beside its path (`d3727cf994d`).
+  Since Phase 3 nation moves below the CTE lookup in cb-2 and cb-3, so
+  only cb-1 (a scan) and cb-4 (the CTE lookup after nation) keep it
+  beside.
+- **Block** `testCteNdbApiOuterJoin` 14-17 (in `ndb_push_agg`,
+  `ndb_push_agg_jit`): a real-table leaf below an INNER CTE lookup,
+  INNER (14) and LEFT (15), a LEFT lookup between them (16), and all
+  three with error insert 17543 (17); passed 2026-12-10 after
+  `1688adcbaa1`.
 - **Block** `testJoinAggScanBelowLookup` (in `ndb_push_agg`,
   `ndb_push_agg_jit`, `ndb_push_agg_dist`; 6000 root rows, 13,500 fact
   rows, every case again with error insert 4041): B0-B7 (scan below one
@@ -618,41 +643,84 @@ R22 as value compares.
 
 ### 4.5 Phase 3: CTE lookups in the chain
 
-**Status, 2026-12-10: block tests written, not yet run.**
-`testCteNdbApiOuterJoin` 14-17 (3000 parent rows in root batches of
-64, `cte0` with groups for 500 of the 550 refs, `oj_bt_src` as the real
-table): Test 14 an INNER real-table leaf below an INNER CTE lookup,
-keyed from the CTE lookup's output and from the parent, reading the
-CTE's `total` through a linked projection; Test 15 a LEFT leaf keyed
-from the parent; Test 16 the risk below, a LEFT lookup between the CTE
-lookup and a LEFT leaf, whose NULL rows come from the sweep; Test 17
-all three under error insert 17543 (the CTE lookup is batched). The
-RonSQL rule and J16/J17 follow when they pass, or the kernel fix Test
-16 calls for.
+**Status, 2026-12-10.** The block tests passed after a DBSPJ fix; the
+first half of the rule and its MTR cases are written, not yet run. The
+second half, a CTE lookup that moves, waits for its block test.
 
-**Today.** `body_joins.inc` J16/J17 (`customer JOIN cte cust JOIN nation`,
-GROUP BY a nation column) are rejection pins: the CTE lookup becomes the
-chain's end (its tree parent is the end), nation cannot move below it
-because it is a CTE lookup, and the emit guard refuses the query
-(recorded in `ronsql_cte_dd_joins.result`). Writing nation first does not
-help: a CTE lookup does not move.
+**Block tests.** `testCteNdbApiOuterJoin` 14-17 (3000 parent rows in
+root batches of 64, `cte0` with groups for 500 of the 550 refs,
+`oj_bt_src` as the real table):
+- Test 14: an INNER real-table leaf below an INNER CTE lookup, keyed
+  from the CTE lookup's output and from the parent, reading the CTE's
+  `total` through a linked projection;
+- Test 15: a LEFT leaf keyed from the parent;
+- Test 16: a LEFT lookup between the CTE lookup and a LEFT leaf, whose
+  NULL rows come from the sweep;
+- Test 17: all three under error insert 17543 (the CTE lookup is
+  batched with a cap of 2 keys).
 
-**Change.** An INNER CTE lookup as a transparent ancestor and as a movable
-op, keeping the chaining of sibling CTE lookups in `plan()`.
+The first run failed Tests 16 and 17 (class 0: 494 and 375 rows where
+344 are right). The sweep for the LEFT lookup waited for the nodes run
+before it only while the scan ancestor still had fragments to scan, so
+the sweep at the scan's last fragment (`scanFrag_aggScanComplete`) ran
+before the batched CTE lookup had sent the keys of its last batches:
+every parent row got a NULL row, with the CTE's columns NULL in it. And
+the parent rows that the CTE lookup removed got a NULL row too, since
+CTE lookups were left out of the INNER lookups the sweep checks. Fixed
+in `1688adcbaa1` (`Dbspj::handleAggAncestorComplete` waits for the
+nodes run before the lookup also after the scan's last fragment,
+`reportAncestorsComplete` runs the waiting sweep, and an INNER CTE
+lookup counts among the lookups that remove a row); all four passed
+2026-12-10.
+
+**Before.** `body_joins.inc` J16/J17 (`customer JOIN cte cust JOIN
+nation`, GROUP BY a nation column) were rejection pins: the CTE lookup
+became the chain's end, nation could not move below it, and the emit
+guard refused the query. Writing nation first does not help: a CTE
+lookup does not move.
+
+**The rule, first half (written 2026-12-10).** An INNER CTE lookup is
+transparent for an INNER or LEFT PK or unique-key lookup
+(`isInnerCteLookupAncestor`, `mayMoveBelowCteLookup` in
+`QueryPlanner.cpp`): such a lookup, written after the CTE lookup and
+keyed from above it, moves below it, as below an INNER PK lookup. The
+CTE lookup finds at most one row for a parent row, so the lookup runs
+no more often. Kept out, as no test runs them below a CTE lookup:
+- a scan;
+- an ANTI lookup;
+- a CTE lookup that `plan()` chained a CTE lookup written after the
+  moving lookup to: the moved lookup would become a sibling of that CTE
+  lookup, off the path to the last op. It stays below its key source,
+  as before.
+
+MTR:
+- J16/J17 are value compares with EXPLAIN pins
+  (`[INNER] PK_LOOKUP nation AS n  <- cust`);
+- sa-27 is Test 16 through RonSQL: `customer, oc, LEFT sa_cut, LEFT
+  nation`, the leaf reading `oc.late`, with the 40 customers in nations
+  20..24 in the NULL group;
+- sa-28 is the same move below a single-group CTE, whose lookups go one
+  per row (constant owner) instead of in batches;
+- `spj_cte_lookup_beside_chain` cb-2 and cb-3 now have nation below the
+  CTE lookup (re-pinned); cb-1 (a scan) and cb-4 (the CTE lookup after
+  nation) keep it beside.
+
+The expected rows are computed from the data formulas.
+
+**Second half, open.** A CTE lookup that moves below the chain's end
+(`customer, nation, cust`, the aggregation on the CTE reading nation),
+which also chains `customer, cte1, nation, cte2`. Block test first: a
+CTE lookup leaf, batched and per row, below a real lookup and keyed from
+above it, so the CTE lookup's key pattern takes a value from a
+grandparent row and its parent-batch-complete hook follows a lookup
+parent.
 
 **API and kernel.** A linked value from a CTE op resolves on its virtual
 table (NdbQueryBuilder.cpp:1082-1105), the CTE lookup's serialization
 carries a child projection (:3720-3813), and its key pattern takes
-`P_PARENT`. A CTE lookup in the middle of an aggregating chain already
-runs, with a CTE leaf below it (batched, `cte_lookup_batch_intermediate_plan.md`,
-cb-12..17). Untested: an aggregating real-table leaf below a CTE lookup,
-reading its outputs. Risk: `handleAggAncestorComplete` leaves CTE lookups
-out of its check for an INNER lookup that removed the row, so a LEFT op
-below an INNER CTE lookup that missed may get a NULL row it should not.
-
-**Tests first**, block: a real-table leaf below a CTE lookup reading its
-outputs, INNER, then with a LEFT lookup after it. Then J16/J17 as value
-compares.
+`P_PARENT`. A CTE lookup in the middle of an aggregating chain also runs
+with a CTE leaf below it (batched, `cte_lookup_batch_intermediate_plan.md`,
+cb-12..17).
 
 ### 4.6 Phase 4: chaining in CTE bodies
 
@@ -706,8 +774,11 @@ That work is tracked there.
    (§4.3).
 4. Phase 2(c): block tests F1-F4, then the rule. Done and tested
    2026-12-10.
-5. Phase 3 (block tests written 2026-12-10, not yet run) and Phase 4,
-   each with its block test or MTR cases first.
+5. Phase 3: block tests passed 2026-12-10 after the DBSPJ fix
+   `1688adcbaa1`; the first half of the rule (a lookup moves below an
+   INNER CTE lookup) written the same day, not yet run; the second half
+   (a CTE lookup that moves) after its block test. Then Phase 4, with
+   its block test or MTR cases first.
 6. Phase 5 when decided.
 
 Decisions made:

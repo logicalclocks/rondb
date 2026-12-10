@@ -20,11 +20,17 @@
 #
 #   cb-1  customer, CTE, orders: the CTE lookup and an index scan below
 #         the root; 5 orders a customer, so 1000 rows, key sum 200500
-#   cb-2  customer, CTE, nation: the CTE lookup and a lookup below the root
-#   cb-3  customer, CTE, nation, region: the CTE lookup first, region
-#         below nation
+#   cb-2  customer, CTE, nation: the CTE lookup and a lookup below the
+#         root when the fault was found.  Since star_schema_chain_plan.md
+#         Phase 3 nation, keyed from customer, hangs below the INNER CTE
+#         lookup, which is then on the path to the aggregation
+#   cb-3  customer, CTE, nation, region: the CTE lookup first, then, as
+#         in cb-2, nation below it and region below nation
 #   cb-4  customer, nation, CTE, region: the CTE lookup after nation,
 #         region below nation
+#
+# cb-1 and cb-4 keep the CTE lookup beside the path: a scan does not move
+# below a CTE lookup, and a CTE lookup does not move.
 #
 # The same inside a CTE body, whose tables RonSQL does not chain: a
 # filtered lookup beside the path to the body's last table (orders,
@@ -82,7 +88,7 @@ call mtr.add_suppression("Participant timeout");
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey;
 
 --echo
---echo === cb-2: CTE lookup and a lookup below the root ===
+--echo === cb-2: CTE lookup and a lookup below it ===
 --let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_2.out
 --let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;
 --source suite/ronsql/include/ronsql_explain.inc
@@ -95,7 +101,7 @@ WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderke
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey;
 
 --echo
---echo === cb-3: CTE lookup first, then a lookup and a lookup below that one ===
+--echo === cb-3: CTE lookup first, then a lookup below it and a lookup below that one ===
 --let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_3.out
 --let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
 --source suite/ronsql/include/ronsql_explain.inc
@@ -165,7 +171,7 @@ SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
 FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN orders AS o ON o.o_custkey = c.c_custkey|
 
 --echo
---echo === cb-2: CTE lookup and a lookup below the root ===
+--echo === cb-2: CTE lookup and a lookup below it ===
 let $QUERY=
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
 SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
@@ -178,7 +184,7 @@ SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
 FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey|
 
 --echo
---echo === cb-3: CTE lookup first, then a lookup and a lookup below that one ===
+--echo === cb-3: CTE lookup first, then a lookup below it and a lookup below that one ===
 let $QUERY=
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
 SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum

@@ -1,6 +1,6 @@
 # body_star_agg.inc — star and snowflake joins with pushed aggregation
 # (pushdown_join_aggregation/star_schema_chain_plan.md Phase 1a, 2(a),
-# 2(b) and 2(c)), data-driven suite.
+# 2(b), 2(c) and 3), data-driven suite.
 #
 # A pushed join aggregation has one aggregating table, the last one, and
 # it reads other tables only through its tree ancestors.  In a star every
@@ -27,6 +27,10 @@
 # Phase 2(c): an INNER or LEFT index scan written after an INNER index
 # scan and keyed from above it hangs below the scan too (customer,
 # orders, sa_evt), and scans its range once for each row of the scan.
+#
+# Phase 3: an INNER or LEFT lookup written after an INNER CTE lookup and
+# keyed from above it hangs below the CTE lookup, so the aggregation reads
+# the CTE (customer, CTE, nation).  A CTE lookup itself does not move.
 #
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
@@ -129,6 +133,10 @@
 #      give a NULL-extended row for each of their five orders
 #   26 Phase 2(b) and 2(c): c -> o -> e -> n, a lookup leaf keyed from c
 #      below the moved scan e
+#   27 Phase 3: c -> oc -> k -> n, a LEFT lookup keyed from c below an
+#      INNER CTE lookup and a LEFT lookup leaf keyed from it, reading the
+#      CTE (testCteNdbApiOuterJoin Test 16)
+#   28 Phase 3 with a single-group CTE, whose lookups go one per row
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P6 rejection: an index scan does not move below a LEFT lookup
@@ -778,6 +786,48 @@ JOIN sa_evt AS e ON e.e_cust = c.c_custkey
 JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 WHERE o.o_orderkey > 1300
 GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-27: LEFT lookups below an INNER CTE lookup, the leaf reads the CTE ===
+# Phase 3, the shape of testCteNdbApiOuterJoin Test 16.  oc has a row
+# for the customers 101..300, one order each with o_orderkey > 1300.
+# sa_cut, keyed from customer, moves below the CTE lookup, and nation is
+# keyed from sa_cut.  The 40 of those customers in the nations 20..24,
+# which sa_cut lacks, make the NULL group, with oc.late read from the
+# CTE lookup's row; the 100 customers without a row in oc give no row.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- c
+[LEFT JOIN] PK_LOOKUP sa_cut AS k  <- oc
+[LEFT JOIN] PK_LOOKUP nation AS n  <- k|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(k.cu_day) AS cm,
+       SUM(oc.late) AS sl
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN sa_cut AS k ON k.cu_nation = c.c_nationkey
+LEFT JOIN nation AS n ON n.n_nationkey = k.cu_nation
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-28: a lookup below an INNER single-group CTE lookup ===
+# The CTE has one group, customer 42 with its 5 orders, and a constant
+# owner, so its lookups go one per row, not in batches.  nation, keyed
+# from customer, moves below it; customer 42 is in nation 17.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:cf AS cf  <- c
+[INNER] PK_LOOKUP nation AS n  <- cf|
+let $QUERY=
+WITH cf AS (SELECT o_custkey AS k, COUNT(*) AS m
+            FROM orders WHERE o_custkey = 42 GROUP BY o_custkey)
+SELECT n.n_name, COUNT(*) AS cnt, SUM(cf.m) AS sm
+FROM customer AS c
+JOIN cf ON cf.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|
