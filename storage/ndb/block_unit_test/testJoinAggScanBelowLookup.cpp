@@ -138,6 +138,25 @@
  *       from the lookup's: tells whether X1's fault is in starting a
  *       scan from the rows of a lookup beside it
  *
+ * A lookup below an INNER scan that is not the root, keyed from the root
+ * above the scan (star_schema_chain_plan.md §4.3, Phase 2(b); RonSQL does
+ * not make these trees yet, it moves a lookup only below INNER lookups).
+ * The lookup runs once for each row of the scan, and its key comes from
+ * the row of the root, which DBSPJ keeps while the scan runs in several
+ * batches.  An outer-joined lookup without a row gets a NULL-extended row
+ * built from the scan row.  COUNT and SUM are over f_val, which the
+ * aggregation reads from the scan row, so a NULL-extended row that lost
+ * it is counted by COUNT(*) and not by COUNT(f_val).
+ *
+ *   E1  scan -> scan (bound from the root) -> lookup leaf keyed from the
+ *       root; the lookup has no row for a fifth of the root rows
+ *   E2  E1 with the lookup LEFT: the root rows with dim_id 40..49 go to
+ *       the group of a NULL d_label
+ *   E3  scan -> scan (bound from the root) -> lookup keyed from the root
+ *       -> lookup leaf keyed from the lookup above it, first all INNER,
+ *       then with both lookups LEFT: an outer-joined lookup in the middle
+ *       below a scan that is not the root, which no aggregate test had
+ *
  * SBL_CASES in the environment runs only the cases whose label starts
  * with one of its comma-separated prefixes, e.g. SBL_CASES=X1,X4.
  *
@@ -840,6 +859,8 @@ static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
 #define SBL_ROOT_DIM \
   "FROM sbl_root AS r JOIN sbl_dim AS d ON d.id = r.dim_id "
 #define SBL_FACT_IDX "idx_sbl_fact_root"
+#define SBL_ROOT_FACT \
+  "FROM sbl_root AS r JOIN sbl_fact AS f ON f.root_id = r.id "
 
 static const CaseSpec allCases[] = {
   /* B0: fact is bounded by the lookup it hangs below.  d.id is 0..39, so
@@ -1062,6 +1083,51 @@ static const CaseSpec allCases[] = {
    "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
    "GROUP BY r.r_grp", 0},
+
+  /* E1-E3: the lookups hang below the fact scan, pinned with setParent,
+   * sbl_dim keyed from the root.  The aggregation reads r_grp from the
+   * root and f_val from the scan.  E1, E2: 35 groups, 42 with the NULL
+   * d_label.  E3: sbl_dim2 has no row for dim2_id 8 and 9; 21 groups, 28
+   * with the NULL a_area. */
+  {"E1 lookup leaf below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {2, "d_label"}},
+   1, "f_val", 30,
+   "SELECT r.r_grp, d.d_label, " SBL_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "GROUP BY r.r_grp, d.d_label", 0},
+
+  {"E2 LEFT lookup leaf below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {2, "d_label"}},
+   1, "f_val", 35,
+   "SELECT r.r_grp, d.d_label, " SBL_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "GROUP BY r.r_grp, d.d_label", 0},
+
+  {"E3 lookup in middle", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "a_area"}},
+   1, "f_val", 15,
+   "SELECT r.r_grp, d2.a_area, " SBL_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
+   "GROUP BY r.r_grp, d2.a_area", 0},
+
+  {"E3 LEFT lookup in middle", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {3, "a_area"}},
+   1, "f_val", 21,
+   "SELECT r.r_grp, d2.a_area, " SBL_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "LEFT JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
+   "GROUP BY r.r_grp, d2.a_area", 0},
 };
 
 /* True if the case is to run: SBL_CASES unset or empty, or a prefix of
