@@ -85,12 +85,14 @@
 #      than the 32768 DBTUP takes for one scan request (error 874, as
 #      TPC-H Q10 with orders first gave).  The NDB API gives the scan
 #      above a batch whose blocks fit, here 225 customers
-#   19 NOT EXISTS beside an INNER lookup the aggregation does not read.
-#      The anti-join scan of orders does not join the chain, so it hangs
-#      below customer beside sa_cut, and DBSPJ starts it from the rows of
-#      sa_cut, which runs first.  sa_cut read nothing, so its rows did not
-#      come back to DBSPJ and the scan never started (the fault of
-#      testJoinAggScanBelowLookup X1, fixed in Dbspj::parseDA)
+#   19 NOT EXISTS with an INNER lookup the aggregation does not read.
+#      Written to reach the tree of testJoinAggScanBelowLookup X1 (an
+#      anti-join scan beside an INNER lookup that reads nothing, whose
+#      rows did not come back to DBSPJ to start the scan; fixed in
+#      Dbspj::parseDA).  It does not: with a join in the main query
+#      RonSQL runs the NOT EXISTS as NOT IN over a subquery that runs
+#      first, and the lookup is the aggregating table.  The EXPLAIN pins
+#      that plan, so that a change to an anti-join here is seen
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P2 rejection: a lookup after an INDEX_SCAN child stays off the chain
@@ -610,12 +612,12 @@ JOIN orders AS o ON o.o_custkey = c.c_custkey
 GROUP BY w.w_first, w.w_second|
 
 --echo
---echo === sa-19: NOT EXISTS beside an INNER lookup the aggregation does not read ===
+--echo === sa-19: NOT EXISTS with an INNER lookup the aggregation does not read ===
 # sa_cut removes the customers of nations 20..24, and NOT EXISTS the
 # customers 1..40, who are the clerk of some order: 205 customers.
 let $explain_greps=
-runs as an anti-join: an index scan of
-PK_LOOKUP sa_cut AS k  <- c|
+Root access: decided at execution, after the subqueries run
+[INNER] PK_LOOKUP sa_cut AS k  <- c|
 let $QUERY=
 SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs
 FROM customer AS c

@@ -866,7 +866,7 @@ first text of NATION7	second text of NATION7	60	44670
 first text of NATION8	second text of NATION8	60	44730
 first text of NATION9	second text of NATION9	60	44790
 
-=== sa-19: NOT EXISTS beside an INNER lookup the aggregation does not read ===
+=== sa-19: NOT EXISTS with an INNER lookup the aggregation does not read ===
 == Query ==
 SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(c.c_custkey) AS cs
 FROM customer AS c
