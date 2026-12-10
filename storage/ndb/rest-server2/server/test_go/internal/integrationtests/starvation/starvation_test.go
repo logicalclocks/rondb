@@ -602,6 +602,12 @@ func TestPingDuringNodeRestart(t *testing.T) {
 	// measured); under freeze it stays reporting-only - its ~45s blackout is
 	// the harness's own liveness check, proving the starvation still exists
 	// to be measured.
+	//
+	// The blackout is the gap between COMPLETIONS of passing pings, so it is
+	// pingInterval plus the latency of the slowest ping: the graceful bound
+	// of 1s allows a single ping of up to ~800ms. A tighter 500ms bound (only
+	// ~300ms of latency slack) tripped on one 383ms ping with zero failed
+	// probes when run as one of several parallel MTR workers on a debug build.
 	if envOr("STARV_ASSERT", "1") == "1" {
 		/* Both probe-port endpoints are held to the gate: ping (liveness)
 		 * and health (readiness) must answer fast and correct in EVERY
@@ -618,7 +624,7 @@ func TestPingDuringNodeRestart(t *testing.T) {
 			}
 		}
 		mainBound := map[string]time.Duration{
-			"graceful": 500 * time.Millisecond,
+			"graceful": 1 * time.Second,
 			"abort":    2 * time.Second,
 			"sigkill":  2 * time.Second,
 		}
