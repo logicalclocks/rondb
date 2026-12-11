@@ -244,7 +244,11 @@ struct JoinAggregationState {
   //------------------------------------------------------------------
   Uint32 m_agg_curr_batch_size_rows;       // Aggregated result rows (groups)
   Uint32 m_agg_curr_batch_size_bytes;      // Aggregated result bytes
-  Uint32 m_rows_sent;                      // Rows already sent to API
+  /* Rows already sent to the API.  Atomic: with MUTEX_FREE every LDM
+   * thread evicts from its own interpreter (no common lock) and counts
+   * the evicted group here; a lost increment makes the SCAN_TABCONF
+   * report too few rows and the API drop the last TRANSID_AIs. */
+  std::atomic<Uint32> m_rows_sent;
   Uint32 m_max_batch_rows;                 // Max rows per send batch (from COMPLETE_REQ)
 
   //------------------------------------------------------------------
