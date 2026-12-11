@@ -1,0 +1,123 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# Reads tagged with a USER ALIAS that DBTC routes into query threads
+# (error insert 8318, compiled into DBTC under ERROR_INSERT, hence the
+# data-node debug guard) are charged to the alias's target USER, on the
+# key path and on the scan path: the alias swap of this branch through
+# the query-thread charge path of #1235. Each path's alias has its own
+# target, so a throttle proves that path's own charging. Error 1297 is
+# the quota error the server returns for a throttled read; any other
+# error is printed.
+
+CREATE DATABASE qtadb;
+CREATE TABLE qtadb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO qtadb.t1 VALUES
+  (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+
+CREATE USER 'qa_key'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'qa_scan'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON qtadb.* TO 'qa_key'@'%';
+GRANT ALL PRIVILEGES ON qtadb.* TO 'qa_scan'@'%';
+
+--disable_result_log
+--exec $NDB_MGM -e "USER SET qa_key_group --rate-per-sec=1"
+--exec $NDB_MGM -e "USER SET qa_scan_group --rate-per-sec=1"
+--exec $NDB_MGM -e "USER ALIAS SET qa_key --target=qa_key_group"
+--exec $NDB_MGM -e "USER ALIAS SET qa_scan --target=qa_scan_group"
+--exec $NDB_MGM -e "ALL ERROR 8318"
+--enable_result_log
+
+connect (key_conn,  127.0.0.1, qa_key,  pw, qtadb, $MASTER_MYPORT);
+connect (scan_conn, 127.0.0.1, qa_scan, pw, qtadb, $MASTER_MYPORT);
+
+--echo #
+--echo # 1. Alias PK reads forced into query threads charge the target.
+--echo #
+connection key_conn;
+--disable_query_log
+--disable_result_log
+let $throttled = 0;
+let $count = 300;
+while ($count)
+{
+  --disable_abort_on_error
+  SELECT b FROM qtadb.t1 WHERE a = 1;
+  --enable_abort_on_error
+  if ($mysql_errno == 1297)
+  {
+    inc $throttled;
+  }
+  if ($mysql_errno != 1297)
+  {
+    if ($mysql_errno)
+    {
+      --echo UNEXPECTED ERROR $mysql_errno
+    }
+  }
+  dec $count;
+}
+--enable_result_log
+--enable_query_log
+if ($throttled)
+{
+  --echo qa_key: throttled through qa_key_group
+}
+if (!$throttled)
+{
+  --echo qa_key: NOT THROTTLED - alias reads in query threads are not charged
+}
+
+--echo #
+--echo # 2. Alias scans forced into query threads charge the target.
+--echo #
+connection scan_conn;
+--disable_query_log
+--disable_result_log
+let $throttled = 0;
+let $count = 300;
+while ($count)
+{
+  --disable_abort_on_error
+  SELECT a, b FROM qtadb.t1;
+  --enable_abort_on_error
+  if ($mysql_errno == 1297)
+  {
+    inc $throttled;
+  }
+  if ($mysql_errno != 1297)
+  {
+    if ($mysql_errno)
+    {
+      --echo UNEXPECTED ERROR $mysql_errno
+    }
+  }
+  dec $count;
+}
+--enable_result_log
+--enable_query_log
+if ($throttled)
+{
+  --echo qa_scan: throttled through qa_scan_group
+}
+if (!$throttled)
+{
+  --echo qa_scan: NOT THROTTLED - alias scans in query threads are not charged
+}
+
+# Cleanup
+connection default;
+disconnect key_conn;
+disconnect scan_conn;
+--disable_result_log
+--exec $NDB_MGM -e "ALL ERROR 0"
+--exec $NDB_MGM -e "USER ALIAS DROP qa_key"
+--exec $NDB_MGM -e "USER ALIAS DROP qa_scan"
+--exec $NDB_MGM -e "USER DROP qa_key_group"
+--exec $NDB_MGM -e "USER DROP qa_scan_group"
+--enable_result_log
+DROP USER 'qa_key'@'%';
+DROP USER 'qa_scan'@'%';
+DROP DATABASE qtadb;
+
+--echo USER ALIAS rate limiting in query threads completed

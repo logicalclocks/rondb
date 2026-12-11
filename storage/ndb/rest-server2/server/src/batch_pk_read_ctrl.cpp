@@ -27,9 +27,12 @@
 #include "src/constants.hpp"
 #include "rate_limit.hpp"
 #include "metrics.hpp"
+#include "error_strings.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
+#include <vector>
 #include <drogon/HttpTypes.h>
 #include <iostream>
 #include <memory>
@@ -177,10 +180,15 @@ void BatchPKReadCtrl::batchPKRead(
     }
   }
 
+  ArenaMalloc amalloc(256 * 1024);
   // Authenticate
-  std::string rl_identity;
+  // The distinct identities the operations bill to, in first-seen order,
+  // and per operation the index of its identity, set only when there is
+  // more than one identity (a batch over one identity needs no per-op
+  // index). Every array lives in the request's arena.
+  RS_RateLimitIdentities rl_identities{};
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     // One access request per (db, table) of the batch. An operation with
     // no explicit read columns returns the whole row, so that table needs
     // a whole-table grant; otherwise the read and filter columns of all
@@ -215,7 +223,45 @@ void BatchPKReadCtrl::batchPKRead(
                                                  : &entry.second.columns;
       accessReqs.push_back(accessReq);
     }
-    status = authenticate(api_key, accessReqs);
+    // A batch may mix databases but a transaction carries one identity, so
+    // each operation is billed to the identity its own database resolves
+    // to and pk_batch_read runs the operations of each identity in
+    // transactions of their own. Billing the whole batch to the first
+    // operation's database would let a caller meter reads of a capped
+    // project under an uncapped, or unmetered, project listed first.
+    // dbs holds the batch's distinct databases in first-seen order and
+    // op_db each operation's index into it.
+    const Uint32 noOps = (Uint32)reqStructs.size();
+    RateLimitIdentity *dbs = amalloc.alloc<RateLimitIdentity>(noOps);
+    Uint32 *op_db = amalloc.alloc<Uint32>(noOps);
+    const char **names = amalloc.alloc<const char *>(noOps);
+    unsigned int *lens = amalloc.alloc<unsigned int>(noOps);
+    unsigned int *db_identity = amalloc.alloc<unsigned int>(noOps);
+    unsigned int *op_identity = amalloc.alloc<unsigned int>(noOps);
+    if (unlikely(dbs == nullptr || op_db == nullptr || names == nullptr ||
+                 lens == nullptr || db_identity == nullptr ||
+                 op_identity == nullptr)) {
+      resp->setBody(
+        std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+      resp->setStatusCode(drogon::HttpStatusCode::k500InternalServerError);
+      callback(resp);
+      return;
+    }
+    Uint32 num_dbs = 0;
+    for (Uint32 i = 0; i < noOps; i++) {
+      std::string_view db = reqStructs[i].path.db;
+      Uint32 d = 0;
+      while (d < num_dbs && dbs[d].db != db) {
+        d++;
+      }
+      if (d == num_dbs) {
+        dbs[d] = RateLimitIdentity{db};
+        num_dbs++;
+      }
+      op_db[i] = d;
+    }
+    RateLimitIdentities rlIdentities{dbs, num_dbs};
+    status = authenticate(api_key, accessReqs, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
         drogon::HttpStatusCode::k200OK)) {
       resp->setBody(std::string(status.message));
@@ -223,9 +269,33 @@ void BatchPKReadCtrl::batchPKRead(
       callback(resp);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key);
+    unsigned int num_identities = 0;
+    for (Uint32 d = 0; d < num_dbs; d++) {
+      std::string_view identity = get_rate_limit_identity(api_key, dbs[d]);
+      unsigned int k = 0;
+      while (k < num_identities &&
+             std::string_view(names[k], lens[k]) != identity) {
+        k++;
+      }
+      if (k == num_identities) {
+        names[k] = identity.data();
+        lens[k] = (unsigned int)identity.size();
+        num_identities++;
+      }
+      db_identity[d] = k;
+    }
+    if (num_identities > 1 || (num_identities == 1 && lens[0] != 0)) {
+      rl_identities.names = names;
+      rl_identities.lens = lens;
+      rl_identities.num = num_identities;
+      if (num_identities > 1) {
+        for (Uint32 i = 0; i < noOps; i++) {
+          op_identity[i] = db_identity[op_db[i]];
+        }
+        rl_identities.op_identity = op_identity;
+      }
+    }
   }
-  ArenaMalloc amalloc(256 * 1024);
   // Execute
   {
     auto noOps = reqStructs.size();
@@ -280,8 +350,7 @@ void BatchPKReadCtrl::batchPKRead(
                            req_chain.views(),
                            &resp_chain,
                            currentThreadIndex,
-                           rl_identity.empty() ? nullptr : rl_identity.c_str(),
-                           (unsigned int)rl_identity.size());
+                           &rl_identities);
 
     resp->setStatusCode(static_cast<drogon::HttpStatusCode>(status.http_code));
 

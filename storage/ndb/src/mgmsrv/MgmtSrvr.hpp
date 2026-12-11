@@ -593,6 +593,7 @@ private:
   NdbMutex *m_reserved_nodes_mutex;
 
   int check_quota_version(bool is_user);
+  int check_user_alias_version(NodeId &unsupported_node);
   int set_quotas(const char *database_name,
                  bool is_user,
                  Uint32 in_memory_size,
@@ -617,6 +618,19 @@ private:
   void get_quotas(const char *database_name, bool is_user, NdbOut& out);
   void list_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out);
   void backup_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out);
+
+  /* The error a quota or user command returns on a too old cluster. */
+  static constexpr int QUOTAS_NOT_SUPPORTED = 4572;
+  int set_user_alias(const char *alias_name, const char *target_name);
+  int drop_user_alias(const char *alias_name);
+  void get_user_alias(const char *alias_name, NdbOut& out);
+  void list_user_aliases(Uint32 nextAliasId, NdbOut& out);
+  void backup_user_aliases(Uint32 nextAliasId, NdbOut& out);
+  void user_alias_page(Uint32 nextAliasId, bool backup_line, NdbOut& out);
+  int user_alias_schema_op(Uint32 req_gsn,
+                           const char *alias_name,
+                           const char *target_name);
+  void get_user_capacity(NdbOut& out);
 
   void release_local_nodeid_reservation(NodeId nodeid);
   void release_failed_nodeid_reservation(NodeId nodeid);

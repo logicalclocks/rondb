@@ -1310,15 +1310,17 @@ class Dbtc : public SimulatedBlock {
     QueueRecord *m_last_queued_req;
 
     /**
-     * The rate limit user of the transaction: the user id and version that
-     * the request starting the transaction named, m_user_id RNIL when it
-     * named none.  See set_trans_user.  Every request of the transaction
-     * is accounted to this user, also one that names none, and one that
-     * names another user aborts the transaction.
+     * The rate limit user of the transaction: the id and version of the
+     * USER that the id the request starting the transaction named
+     * resolves to, the target when it names a USER ALIAS, m_user_id RNIL
+     * when it named none or an id that does not resolve.  See
+     * set_trans_user.  Every request of the transaction is accounted to
+     * this USER, also one that names none, and one that names another
+     * USER aborts the transaction.
      * m_queuedDatabasePtrI cannot stand in for it: releaseDirtyRead
-     * releases it when a dirty read completes with nothing else
-     * outstanding, while later operations of the transaction may still
-     * wait in the rate queue.
+     * releases it when a dirty read is sent with nothing else of the
+     * transaction outstanding or queued, so it can be unset between two
+     * batches of the transaction.
      */
     Uint32 m_user_id;
     Uint32 m_user_id_version;
@@ -2978,6 +2980,8 @@ class Dbtc : public SimulatedBlock {
       m_is_memory_quota_exceeded(false),
       m_is_disk_quota_exceeded(false),
       m_is_user(false),
+      m_is_alias(false),
+      m_alias_target_id(RNIL),
       m_current_in_memory_size8k(0),
       m_current_disk_space_size32k(0),
       m_current_used_rate_us(0),
@@ -3017,6 +3021,13 @@ class Dbtc : public SimulatedBlock {
     bool m_is_memory_quota_exceeded;
     bool m_is_disk_quota_exceeded;
     bool m_is_user;
+    /**
+     * A USER ALIAS is a user record with no budget: transactions tagged
+     * with it are charged to the USER with object id m_alias_target_id,
+     * RNIL while DBDICT has no USER of the target's name.
+     */
+    bool m_is_alias;
+    Uint32 m_alias_target_id;
 
     NDB_TICKS m_last_rate_decrement;
 
@@ -3261,6 +3272,13 @@ class Dbtc : public SimulatedBlock {
   typedef DatabaseRecord_hash::Iterator DatabaseRecordIterator;
   DatabaseRecord_pool m_databaseRecordPool;
   DatabaseRecord_hash m_databaseRecordHash;
+  bool resolve_user(Uint32 user_id,
+                    Uint32 user_id_version,
+                    DatabaseRecordPtr &userPtr);
+  void user_record(Uint32 user_id,
+                   Uint32 user_id_version,
+                   Uint64 tableDatabaseRecord,
+                   DatabaseRecordPtr &dbPtr);
   RSS_AP_SNAPSHOT(m_databaseRecordPool);
   NDB_TICKS m_last_database_check_time;
   Uint32 m_max_database_id;
@@ -3290,6 +3308,7 @@ class Dbtc : public SimulatedBlock {
                                 DatabaseRecordPtr) const;
   void release_api_ref(Signal*, ApiConnectRecordPtr, Uint32);
   void release_api_ref(Signal*, ApiConnectRecordPtr, DatabaseRecordPtr, Uint32);
+  void release_api_ref_if_unqueued(Signal*, ApiConnectRecordPtr, Uint32);
   void check_drop_db_conf(Signal*, DatabaseRecordPtr);
   void release_database_record(Signal*, DatabaseRecordPtr);
   void send_drop_db_conf(Signal*, DatabaseRecordPtr, Uint32);
@@ -3630,6 +3649,10 @@ public:
   {
     return sizeof(struct TableRecord) + sizeof(struct TcIndexData);
   }
+  static size_t getDatabaseRecordSize()
+  {
+    return sizeof(struct DatabaseRecord);
+  }
   static size_t getTriggerRecordSize()
   {
     return sizeof(struct TcDefinedTriggerData);
@@ -3647,6 +3670,26 @@ inline void Dbtc::checkPoolShrinkNeed(const Uint32 pool_index,
 #endif
   if (pool.may_shrink()) {
     sendPoolShrink(pool_index);
+  }
+}
+
+/**
+ * The record a request is charged to: the USER that user_id resolves to
+ * (resolve_user), or the table's database record when it names none or
+ * one that does not resolve, as an unknown name runs. An id that does not
+ * resolve is no error: an API whose user id cache has not yet seen a drop
+ * sends one, and a transaction runs on its USER across a USER DROP
+ * between its statements, whose completed dirty reads release the
+ * reference that holds a drop back (releaseDirtyRead), also when the id
+ * is then reused.
+ */
+inline void Dbtc::user_record(Uint32 user_id,
+                              Uint32 user_id_version,
+                              Uint64 tableDatabaseRecord,
+                              DatabaseRecordPtr &dbPtr) {
+  if (!resolve_user(user_id, user_id_version, dbPtr)) {
+    dbPtr.i = tableDatabaseRecord;
+    dbPtr.p = nullptr;
   }
 }
 

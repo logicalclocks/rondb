@@ -52,8 +52,10 @@
 #include <signaldata/DictTabInfo.hpp>
 #include <signaldata/AlterDatabase.hpp>
 #include <signaldata/CreateDatabase.hpp>
+#include <signaldata/CreateTable.hpp>
 #include <signaldata/DropDatabase.hpp>
 #include <signaldata/DropTable.hpp>
+#include <signaldata/GetTabInfo.hpp>
 #include <signaldata/QueryDatabase.hpp>
 #include <signaldata/AllocNodeId.hpp>
 #include <signaldata/ApiVersion.hpp>
@@ -6015,6 +6017,23 @@ void MgmtSrvr::tls_stat_decrement(unsigned int idx) {
   if (idx < sizeof(m_tls_stats)) m_tls_stats[idx]--;
 }
 
+/**
+ * USER and USER ALIAS names are stored as "$name" in a MAX_DB_NAME_SIZE
+ * buffer with its NUL, so a name holds at most MAX_DB_NAME_SIZE - 2 bytes,
+ * and a name that begins with '$' would be taken for the stored form.
+ * Returns 0 or the error code.
+ */
+static Uint32 check_user_name(const char *name) {
+  const size_t len = strnlen(name, MAX_DB_NAME_SIZE);
+  if (len > MAX_DB_NAME_SIZE - 2) {
+    return DropDatabaseRef::DatabaseNameTooLong;
+  }
+  if (len == 0 || name[0] == '$') {
+    return CreateTableRef::InvalidFormat;
+  }
+  return 0;
+}
+
 int MgmtSrvr::check_quota_version(bool is_user) {
   Uint32 min_version = theFacade->getMinDbNodeVersion();
   if (!ndbd_rate_limit_supported(min_version))
@@ -6024,6 +6043,43 @@ int MgmtSrvr::check_quota_version(bool is_user) {
   if (!ndbd_support_user_rate_limits(min_version))
     return -1;
   return 0;
+}
+
+/**
+ * USER ALIAS and USER CAPACITY need every data node to support them, and
+ * the first release that does differs per release line, so the minimum
+ * data node version cannot decide: each connected data node is checked.
+ * Returns 0, or USER_ALIAS_NOT_SUPPORTED with the first data node that
+ * lacks support in unsupported_node (0 when the cluster minimum already
+ * fails). A data node that joins later on an older release is a
+ * downgrade, which needs every alias dropped first.
+ */
+int MgmtSrvr::check_user_alias_version(NodeId &unsupported_node) {
+  unsupported_node = 0;
+  if (check_quota_version(true)) {
+    return USER_ALIAS_NOT_SUPPORTED;
+  }
+  for (NodeId nodeId = 0; getNextNodeId(&nodeId, NDB_MGM_NODE_TYPE_NDB);) {
+    const trp_node &node = getNodeInfo(nodeId);
+    if (node.is_confirmed() &&
+        !ndbd_support_user_alias_v2(node.m_info.m_version)) {
+      unsupported_node = nodeId;
+      return USER_ALIAS_NOT_SUPPORTED;
+    }
+  }
+  return 0;
+}
+
+/* The refusal check_user_alias_version gives, in a reply that has rows. */
+static void print_user_alias_unsupported(NdbOut &out, NodeId nodeId) {
+  if (nodeId == 0) {
+    out << "result: User aliases not supported in this cluster" << endl;
+  } else {
+    out << "result: Data node " << nodeId << " does not support user aliases"
+        << endl;
+  }
+  out << "error_code: " << USER_ALIAS_NOT_SUPPORTED << endl;
+  out << endl;
 }
 
 int
@@ -6074,11 +6130,16 @@ MgmtSrvr::set_quotas(const char *database_name,
   db_obj.init();
 
   Uint32 db_name_len = strnlen(database_name, MAX_DB_NAME_SIZE + 1);
-  if (db_name_len > MAX_DB_NAME_SIZE) {
-    Uint32 err = DropDatabaseRef::DatabaseNameTooLong;
+  Uint32 name_err = 0;
+  if (is_user) {
+    name_err = check_user_name(database_name);
+  } else if (db_name_len > MAX_DB_NAME_SIZE) {
+    name_err = DropDatabaseRef::DatabaseNameTooLong;
+  }
+  if (name_err) {
     endSchemaTrans(ss, nodeId, transId, transKey,
                    SchemaTransEndReq::SchemaTransAbort);
-    return err;
+    return name_err;
   }
   memcpy(&db_obj.DatabaseName[0], database_name, db_name_len);
   db_obj.DatabaseType = DictTabInfo::Database;
@@ -6206,11 +6267,16 @@ MgmtSrvr::alter_quotas(const char *database_name,
   db_obj.init();
 
   Uint32 db_name_len = strnlen(database_name, MAX_DB_NAME_SIZE + 1);
-  if (db_name_len > MAX_DB_NAME_SIZE) {
-    Uint32 err = DropDatabaseRef::DatabaseNameTooLong;
+  Uint32 name_err = 0;
+  if (is_user) {
+    name_err = check_user_name(database_name);
+  } else if (db_name_len > MAX_DB_NAME_SIZE) {
+    name_err = DropDatabaseRef::DatabaseNameTooLong;
+  }
+  if (name_err) {
     endSchemaTrans(ss, nodeId, transId, transKey,
                    SchemaTransEndReq::SchemaTransAbort);
-    return err;
+    return name_err;
   }
   memcpy(&db_obj.DatabaseName[0], database_name, db_name_len);
   db_obj.DatabaseType = DictTabInfo::Database;
@@ -6329,11 +6395,16 @@ int MgmtSrvr::drop_quotas(const char *database_name, bool is_user, NdbOut& out) 
   db_obj.init();
 
   Uint32 db_name_len = strnlen(database_name, MAX_DB_NAME_SIZE + 1);
-  if (db_name_len > MAX_DB_NAME_SIZE) {
-    Uint32 err = DropDatabaseRef::DatabaseNameTooLong;
+  Uint32 name_err = 0;
+  if (is_user) {
+    name_err = check_user_name(database_name);
+  } else if (db_name_len > MAX_DB_NAME_SIZE) {
+    name_err = DropDatabaseRef::DatabaseNameTooLong;
+  }
+  if (name_err) {
     endSchemaTrans(ss, nodeId, transId, transKey,
                    SchemaTransEndReq::SchemaTransAbort);
-    return err;
+    return name_err;
   }
   memcpy(&db_obj.DatabaseName[0], database_name, db_name_len);
   db_obj.DatabaseType = DictTabInfo::Database;
@@ -6433,17 +6504,20 @@ void MgmtSrvr::get_quotas(const char *database_name, bool is_user, NdbOut& out) 
   GetDatabaseReq* req =
     CAST_PTR(GetDatabaseReq, ssig.getDataPtrSend());
 
-  req->requestInfo = is_user;
+  /* USER GET leaves out aliases; USER ALIAS GET is its own command. */
+  req->requestInfo = is_user ?
+    (QueryDatabaseFilter::UserKind | QueryDatabaseFilter::ExcludeAlias) : 0;
   req->senderData = 81;
   req->senderRef = ss.getOwnRef();
 
   Uint32 databaseName[MAX_DB_NAME_SIZE/4 + 1];
   char *databaseNamePtr = (char*)&databaseName[0];
   Uint32 db_name_len = strnlen(database_name, MAX_DB_NAME_SIZE + 1);
-  if (db_name_len > MAX_DB_NAME_SIZE) {
+  if (is_user ? check_user_name(database_name) != 0
+              : db_name_len > MAX_DB_NAME_SIZE) {
     if (is_user) {
-      Uint32 err = DropDatabaseRef::DatabaseNameTooLong;
-      out << "result: User name too long" << endl;
+      Uint32 err = check_user_name(database_name);
+      out << "result: Invalid user name" << endl;
       out << "error_code: " << err << endl;
       out << endl;
     } else {
@@ -6592,7 +6666,9 @@ void MgmtSrvr::list_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out) {
   ListDatabaseReq* req =
     CAST_PTR(ListDatabaseReq, ssig.getDataPtrSend());
 
-  req->requestInfo = is_user;
+  /* USER LIST and USER BACKUP leave out aliases. */
+  req->requestInfo = is_user ?
+    (QueryDatabaseFilter::UserKind | QueryDatabaseFilter::ExcludeAlias) : 0;
   req->senderData = 82;
   req->senderRef = ss.getOwnRef();
   req->nextDatabaseId = nextDatabaseId;
@@ -6748,7 +6824,9 @@ void MgmtSrvr::backup_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out) {
   ListDatabaseReq* req =
     CAST_PTR(ListDatabaseReq, ssig.getDataPtrSend());
 
-  req->requestInfo = is_user;
+  /* USER LIST and USER BACKUP leave out aliases. */
+  req->requestInfo = is_user ?
+    (QueryDatabaseFilter::UserKind | QueryDatabaseFilter::ExcludeAlias) : 0;
   req->senderData = 83;
   req->senderRef = ss.getOwnRef();
   req->nextDatabaseId = nextDatabaseId;
@@ -6791,11 +6869,17 @@ void MgmtSrvr::backup_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out) {
           out << endl;
           return;
         }
-        /* First send the protocol part */
+        /* First send the protocol part. The key must match what the client
+         * reply parser declares: ndb_mgm_backup_users expects nextUserId,
+         * ndb_mgm_backup_quotas nextDatabaseId. */
         nextDatabaseId = conf->databaseId + 1;
         out << "result: Ok" << endl;
         out << "num_rows: 1" << endl;
-        out << "nextDatabaseId: " << nextDatabaseId << endl;
+        if (!is_user) {
+          out << "nextDatabaseId: " << nextDatabaseId << endl;
+        } else {
+          out << "nextUserId: " << nextDatabaseId << endl;
+        }
         out << endl;
 
         /* Next send the result data with 9 rows */
@@ -6863,6 +6947,546 @@ void MgmtSrvr::backup_quotas(Uint32 nextDatabaseId, bool is_user, NdbOut& out) {
         out << endl;
         return;
     }
+  }
+}
+
+/**
+ * USER ALIAS commands (RONDB-1158). An alias is a user object with no
+ * budget and one target USER, named by alias_name and target_name; the
+ * target name travels without the '$' users are stored under. Each command
+ * is one schema operation in its own schema transaction.
+ */
+int MgmtSrvr::user_alias_schema_op(Uint32 req_gsn,
+                                   const char *alias_name,
+                                   const char *target_name) {
+  int res;
+  SignalSender ss(theFacade);
+  ss.lock();
+
+  Uint32 transId = rand();
+  Uint32 transKey;
+  NodeId nodeId;
+
+  if ((res = startSchemaTrans(ss, nodeId, transId, transKey))) {
+    return res;
+  }
+
+  SimpleSignal ssig;
+  ssig.header.m_noOfSections = 1;
+
+  /* CREATE orders its words differently from ALTER and DROP. */
+  Uint32 conf_gsn, ref_gsn;
+  switch (req_gsn) {
+    case GSN_CREATE_DATABASE_REQ: {
+      CreateDatabaseReq *req =
+        CAST_PTR(CreateDatabaseReq, ssig.getDataPtrSend());
+      req->transId = transId;
+      req->transKey = transKey;
+      req->requestInfo = 1;
+      req->requestType = DictTabInfo::Database;
+      req->databaseId = 0;
+      req->databaseVersion = 0;
+      req->senderData = 84;
+      req->senderRef = ss.getOwnRef();
+      conf_gsn = GSN_CREATE_DATABASE_CONF;
+      ref_gsn = GSN_CREATE_DATABASE_REF;
+      break;
+    }
+    case GSN_ALTER_DATABASE_REQ: {
+      AlterDatabaseReq *req =
+        CAST_PTR(AlterDatabaseReq, ssig.getDataPtrSend());
+      req->transId = transId;
+      req->transKey = transKey;
+      req->requestInfo = 1;
+      req->requestType = DictTabInfo::Database;
+      req->databaseId = 0;
+      req->databaseVersion = 0;
+      req->senderData = 85;
+      req->senderRef = ss.getOwnRef();
+      conf_gsn = GSN_ALTER_DATABASE_CONF;
+      ref_gsn = GSN_ALTER_DATABASE_REF;
+      break;
+    }
+    case GSN_DROP_DATABASE_REQ: {
+      DropDatabaseReq *req =
+        CAST_PTR(DropDatabaseReq, ssig.getDataPtrSend());
+      req->transId = transId;
+      req->transKey = transKey;
+      req->requestInfo = 1;
+      req->requestType = DictTabInfo::Database;
+      req->databaseId = 0;
+      req->databaseVersion = 0;
+      req->senderData = 86;
+      req->senderRef = ss.getOwnRef();
+      conf_gsn = GSN_DROP_DATABASE_CONF;
+      ref_gsn = GSN_DROP_DATABASE_REF;
+      break;
+    }
+    default:
+      require(false);
+      return SEND_OR_RECEIVE_FAILED;
+  }
+
+  DictDatabaseInfo::Database db_obj;
+  db_obj.init();
+  strcpy(db_obj.DatabaseName, alias_name);
+  db_obj.DatabaseType = DictTabInfo::Database;
+  /* The kind travels in the packed properties, see set_quotas. */
+  db_obj.IsUser = true;
+  db_obj.IsAlias = 1;
+  strcpy(db_obj.AliasTarget, target_name);
+  /* An alias has no budget: every command sends the 0s init() set. */
+
+  UtilBuffer util_buffer;
+  UtilBufferWriter w(util_buffer);
+  SimpleProperties::UnpackStatus s;
+  s = SimpleProperties::pack(w,
+                             &db_obj,
+                             DictDatabaseInfo::Mapping,
+                             DictDatabaseInfo::MappingSize);
+  require(s == SimpleProperties::Eof);
+
+  ssig.ptr[0].p = (const Uint32*)util_buffer.get_data();
+  ssig.ptr[0].sz = util_buffer.length() / 4;
+
+  if (ss.sendFragmentedSignal(nodeId,
+                              ssig,
+                              DBDICT,
+                              req_gsn,
+                              CreateDatabaseReq::SignalLength) != SEND_OK) {
+    return SEND_OR_RECEIVE_FAILED;
+  }
+
+  while (true) {
+    SimpleSignal *signal = ss.waitFor();
+    int gsn = signal->readSignalNumber();
+    if (gsn == (int)conf_gsn) {
+      break;
+    }
+    if (gsn == (int)ref_gsn) {
+      /* The three REFs keep errorCode at the same word. */
+      Uint32 err =
+        CAST_CONSTPTR(CreateDatabaseRef, signal->getDataPtr())->errorCode;
+      endSchemaTrans(ss, nodeId, transId, transKey,
+                     SchemaTransEndReq::SchemaTransAbort);
+      return err;
+    }
+    switch (gsn) {
+      case GSN_NF_COMPLETEREP:
+        break;
+      case GSN_NODE_FAILREP: {
+        if (node_failrep_has_node(signal, nodeId)) {
+          return SchemaTransBeginRef::Nodefailure;
+        }
+        break;
+      }
+      case GSN_API_REGCONF:
+      case GSN_TAKE_OVERTCCONF:
+      case GSN_CONNECT_REP:
+        break;
+      default:
+        report_unknown_signal(signal);
+        return SEND_OR_RECEIVE_FAILED;
+    }
+  }
+  return endSchemaTrans(ss, nodeId, transId, transKey, 0);
+}
+
+int MgmtSrvr::set_user_alias(const char *alias_name,
+                             const char *target_name) {
+  NodeId unsupported_node;
+  if (int err = check_user_alias_version(unsupported_node)) {
+    return err;
+  }
+  Uint32 err;
+  if ((err = check_user_name(alias_name)) ||
+      (err = check_user_name(target_name))) {
+    return err;
+  }
+  /**
+   * SET creates the alias, or confirms it when it exists: DBDICT answers a
+   * repeated create with 721, and the ALTER then succeeds for the same
+   * target and refuses another one (1247). A USER with the alias name
+   * fails that ALTER with the kind mismatch, which is the refusal wanted.
+   */
+  int res = user_alias_schema_op(GSN_CREATE_DATABASE_REQ, alias_name,
+                                 target_name);
+  if (res == (int)CreateTableRef::TableAlreadyExist) {
+    res = user_alias_schema_op(GSN_ALTER_DATABASE_REQ, alias_name,
+                               target_name);
+  }
+  return res;
+}
+
+int MgmtSrvr::drop_user_alias(const char *alias_name) {
+  NodeId unsupported_node;
+  if (int err = check_user_alias_version(unsupported_node)) {
+    return err;
+  }
+  Uint32 err;
+  if ((err = check_user_name(alias_name))) {
+    return err;
+  }
+  return user_alias_schema_op(GSN_DROP_DATABASE_REQ, alias_name, "");
+}
+
+void MgmtSrvr::get_user_alias(const char *alias_name, NdbOut& out) {
+  SignalSender ss(theFacade);
+  ss.lock();
+
+  NodeId unsupported_node;
+  if (check_user_alias_version(unsupported_node)) {
+    print_user_alias_unsupported(out, unsupported_node);
+    return;
+  }
+  Uint32 err = check_user_name(alias_name);
+  if (err) {
+    out << "result: Invalid user alias name" << endl;
+    out << "error_code: " << err << endl;
+    out << endl;
+    return;
+  }
+  NodeId nodeId = ss.get_an_alive_node();
+
+  SimpleSignal ssig;
+  ssig.header.m_noOfSections = 1;
+
+  GetDatabaseReq* req =
+    CAST_PTR(GetDatabaseReq, ssig.getDataPtrSend());
+  req->requestInfo =
+    QueryDatabaseFilter::UserKind | QueryDatabaseFilter::AliasOnly;
+  req->senderData = 87;
+  req->senderRef = ss.getOwnRef();
+
+  Uint32 aliasName[MAX_DB_NAME_SIZE/4 + 1];
+  const Uint32 name_len = Uint32(strlen(alias_name));
+  memset(aliasName, 0, sizeof(aliasName));
+  memcpy(aliasName, alias_name, name_len);
+  ssig.ptr[0].p = &aliasName[0];
+  ssig.ptr[0].sz = (name_len + 4) / 4;
+
+  if (ss.sendFragmentedSignal(nodeId,
+                              ssig,
+                              DBDICT,
+                              GSN_GET_DATABASE_REQ,
+                              GetDatabaseReq::SignalLength) != SEND_OK) {
+    out << "result: Send or Receive failed" << endl;
+    out << "error_code: " << SEND_OR_RECEIVE_FAILED << endl;
+    out << endl;
+    return;
+  }
+
+  while (true) {
+    SimpleSignal *signal = ss.waitFor();
+    int gsn = signal->readSignalNumber();
+    switch (gsn) {
+      case GSN_GET_DATABASE_CONF:
+      {
+        const GetDatabaseConf * conf =
+          CAST_CONSTPTR(GetDatabaseConf, signal->getDataPtr());
+        if (signal->header.m_noOfSections != 1) {
+          out << "result: Wrong number of sections returned from data node"
+              << endl;
+          out << "error_code: 1" << endl;
+          out << endl;
+          return;
+        }
+        /* num_rows must match the rows printed, see get_quotas. */
+        out << "result: Ok" << endl;
+        out << "num_rows: 3" << endl;
+        out << endl;
+        out << "User alias " << alias_name << endl;
+        out << "aliasId = " << conf->databaseId << endl;
+        out << "target = " << (const char*)signal->ptr[0].p << endl;
+        return;
+      }
+      case GSN_GET_DATABASE_REF:
+      {
+        const GetDatabaseRef * ref =
+          CAST_CONSTPTR(GetDatabaseRef, signal->getDataPtr());
+        Uint32 err = ref->errorCode;
+        if (err == DropTableRef::NoSuchTable) {
+          out << "result: No such user alias exists" << endl;
+        } else if (err == GetTabInfoRef::TableNotDefined) {
+          /* The name exists, but as a user: the kinds share one namespace. */
+          out << "result: The name belongs to a user, not a user alias"
+              << endl;
+        } else {
+          out << "result: Get user alias failed with error" << endl;
+        }
+        out << "error_code: " << err << endl;
+        out << endl;
+        return;
+      }
+      case GSN_NF_COMPLETEREP:
+        break;
+      case GSN_NODE_FAILREP:
+      {
+        if (node_failrep_has_node(signal, nodeId)) {
+          out << "result: Get user alias failed due to node failure" << endl;
+          out << "error_code: 1" << endl;
+          out << endl;
+          return;
+        }
+        break;
+      }
+      case GSN_API_REGCONF:
+      case GSN_TAKE_OVERTCCONF:
+      case GSN_CONNECT_REP:
+        break;
+      default:
+        report_unknown_signal(signal);
+        out << "result: Send or Receive failed" << endl;
+        out << "error_code: " << SEND_OR_RECEIVE_FAILED << endl;
+        out << endl;
+        return;
+    }
+  }
+}
+
+void MgmtSrvr::list_user_aliases(Uint32 nextAliasId, NdbOut& out) {
+  user_alias_page(nextAliasId, false, out);
+}
+
+void MgmtSrvr::backup_user_aliases(Uint32 nextAliasId, NdbOut& out) {
+  user_alias_page(nextAliasId, true, out);
+}
+
+/**
+ * One alias per round trip, from nextAliasId on. LIST prints the alias,
+ * its id and its target; BACKUP prints the USER ALIAS SET line that
+ * recreates it, which USER RESTORE replays after the USER lines.
+ */
+void MgmtSrvr::user_alias_page(Uint32 nextAliasId,
+                               bool backup_line,
+                               NdbOut& out) {
+  SignalSender ss(theFacade);
+  ss.lock();
+
+  NodeId unsupported_node;
+  if (check_user_alias_version(unsupported_node)) {
+    print_user_alias_unsupported(out, unsupported_node);
+    return;
+  }
+  NodeId nodeId = ss.get_an_alive_node();
+
+  SimpleSignal ssig;
+  ssig.header.m_noOfSections = 0;
+
+  ListDatabaseReq* req =
+    CAST_PTR(ListDatabaseReq, ssig.getDataPtrSend());
+  req->requestInfo =
+    QueryDatabaseFilter::UserKind | QueryDatabaseFilter::AliasOnly;
+  req->senderData = 88;
+  req->senderRef = ss.getOwnRef();
+  req->nextDatabaseId = nextAliasId;
+
+  if (ss.sendSignal(nodeId,
+                    ssig,
+                    DBDICT,
+                    GSN_LIST_DATABASE_REQ,
+                    ListDatabaseReq::SignalLength) != SEND_OK) {
+    out << "result: Send or Receive failed" << endl;
+    out << "error_code: " << SEND_OR_RECEIVE_FAILED << endl;
+    out << endl;
+    return;
+  }
+
+  while (true) {
+    SimpleSignal *signal = ss.waitFor();
+    int gsn = signal->readSignalNumber();
+    switch (gsn) {
+      case GSN_LIST_DATABASE_CONF:
+      {
+        const ListDatabaseConf * conf =
+          CAST_CONSTPTR(ListDatabaseConf, signal->getDataPtr());
+        if (conf->databaseId == RNIL) {
+          if (signal->header.m_noOfSections != 0) {
+            out << "result: Not expecting sections in final signal in"
+                << " list user aliases" << endl;
+            out << "error_code: 1" << endl;
+            out << endl;
+            return;
+          }
+          out << "result: Ok" << endl;
+          out << "num_rows: 0" << endl;
+          out << endl;
+          return;
+        }
+        if (signal->header.m_noOfSections != 2) {
+          out << "result: Wrong number of sections returned from data node"
+              << endl;
+          out << "error_code: 1" << endl;
+          out << endl;
+          return;
+        }
+        /* num_rows must match the rows printed, see list_quotas. */
+        nextAliasId = conf->databaseId + 1;
+        const char *aliasName = (const char*)signal->ptr[0].p;
+        const char *targetName = (const char*)signal->ptr[1].p;
+        out << "result: Ok" << endl;
+        out << "num_rows: " << (backup_line ? 1 : 4) << endl;
+        out << "nextAliasId: " << nextAliasId << endl;
+        out << endl;
+        if (backup_line) {
+          out << "USER ALIAS SET " << aliasName << " --target="
+              << targetName << endl;
+          return;
+        }
+        out << "User alias " << aliasName << endl;
+        out << "  aliasId = " << conf->databaseId << endl;
+        out << "  target = " << targetName << endl;
+        out << endl;
+        return;
+      }
+      case GSN_LIST_DATABASE_REF:
+      {
+        const ListDatabaseRef * ref =
+          CAST_CONSTPTR(ListDatabaseRef, signal->getDataPtr());
+        out << "result: List user aliases failed with error" << endl;
+        out << "error_code: " << ref->errorCode << endl;
+        out << endl;
+        return;
+      }
+      case GSN_NF_COMPLETEREP:
+        break;
+      case GSN_NODE_FAILREP:
+      {
+        if (node_failrep_has_node(signal, nodeId)) {
+          out << "result: List user aliases failed due to node failure"
+              << endl;
+          out << "error_code: 1" << endl;
+          out << endl;
+          return;
+        }
+        break;
+      }
+      case GSN_API_REGCONF:
+      case GSN_TAKE_OVERTCCONF:
+      case GSN_CONNECT_REP:
+        break;
+      default:
+        report_unknown_signal(signal);
+        out << "result: Send or Receive failed" << endl;
+        out << "error_code: " << SEND_OR_RECEIVE_FAILED << endl;
+        out << endl;
+        return;
+    }
+  }
+}
+
+/**
+ * USER CAPACITY: the rate pool of every data node, one block per node in
+ * node id order. Each node sizes its pool from its own threads and keeps
+ * its own allocated total, so every active data node is asked, and one
+ * that is not started or fails before it answers fails the command: an
+ * answer without it could hide the cluster's most restrictive node. The
+ * replies are not consistent with each other as of one moment.
+ */
+void MgmtSrvr::get_user_capacity(NdbOut& out) {
+  SignalSender ss(theFacade);
+  ss.lock();
+
+  NodeId unsupported_node;
+  if (check_user_alias_version(unsupported_node)) {
+    print_user_alias_unsupported(out, unsupported_node);
+    return;
+  }
+  NodeBitmask nodes;
+  {
+    Guard g(m_local_config_mutex);
+    m_local_config->get_nodemask(nodes, NDB_MGM_NODE_TYPE_NDB);
+  }
+  for (Uint32 nodeId = nodes.find_first(); nodeId != NodeBitmask::NotFound;
+       nodeId = nodes.find_next(nodeId + 1)) {
+    if (okToSendTo(nodeId, false) != 0) {
+      out << "result: Data node " << nodeId << " is not started" << endl;
+      out << "error_code: " << NO_CONTACT_WITH_PROCESS << endl;
+      out << endl;
+      return;
+    }
+  }
+
+  SimpleSignal ssig;
+  GetRateCapacityReq* req =
+    CAST_PTR(GetRateCapacityReq, ssig.getDataPtrSend());
+  ssig.set(ss, TestOrd::TraceAPI, DBDICT, GSN_GET_RATE_CAPACITY_REQ,
+           GetRateCapacityReq::SignalLength);
+  req->senderRef = ss.getOwnRef();
+  req->senderData = 89;
+
+  /* Every node sent to is waited for, also after a failure, so that no
+   * late reply reaches a later command that reuses this block reference. */
+  NodeBitmask waiting;
+  NodeId failed_node = 0;
+  for (Uint32 nodeId = nodes.find_first(); nodeId != NodeBitmask::NotFound;
+       nodeId = nodes.find_next(nodeId + 1)) {
+    if (ss.sendSignal(nodeId, &ssig) == SEND_OK) {
+      waiting.set(nodeId);
+    } else if (failed_node == 0) {
+      failed_node = nodeId;
+    }
+  }
+  GetRateCapacityConf replies[ABS_MAX_NDB_NODES];
+  while (!waiting.isclear()) {
+    SimpleSignal *signal = ss.waitFor();
+    int gsn = signal->readSignalNumber();
+    switch (gsn) {
+      case GSN_GET_RATE_CAPACITY_CONF:
+      {
+        const GetRateCapacityConf * conf =
+          CAST_CONSTPTR(GetRateCapacityConf, signal->getDataPtr());
+        const NodeId nodeId = refToNode(conf->senderRef);
+        replies[nodeId] = *conf;
+        waiting.clear(nodeId);
+        break;
+      }
+      case GSN_NF_COMPLETEREP:
+        break;
+      case GSN_NODE_FAILREP:
+      {
+        NodeBitmask mask;
+        node_failrep_get_mask(signal, mask);
+        mask.bitAND(waiting);
+        if (!mask.isclear()) {
+          if (failed_node == 0) {
+            failed_node = mask.find_first();
+          }
+          waiting.bitANDC(mask);
+        }
+        break;
+      }
+      case GSN_API_REGCONF:
+      case GSN_TAKE_OVERTCCONF:
+      case GSN_CONNECT_REP:
+        break;
+      default:
+        report_unknown_signal(signal);
+        out << "result: Send or Receive failed" << endl;
+        out << "error_code: " << SEND_OR_RECEIVE_FAILED << endl;
+        out << endl;
+        return;
+    }
+  }
+  if (failed_node != 0) {
+    out << "result: Data node " << failed_node << " failed before it answered"
+        << endl;
+    out << "error_code: " << NO_CONTACT_WITH_PROCESS << endl;
+    out << endl;
+    return;
+  }
+  /* num_rows must match the rows printed, see get_quotas. */
+  out << "result: Ok" << endl;
+  out << "num_rows: " << 5 * nodes.count() << endl;
+  out << endl;
+  for (Uint32 nodeId = nodes.find_first(); nodeId != NodeBitmask::NotFound;
+       nodeId = nodes.find_next(nodeId + 1)) {
+    out << "Data node " << nodeId << endl;
+    out << "  NumThreads = " << replies[nodeId].numThreads << endl;
+    out << "  RateLimitBudgetPercent = "
+        << replies[nodeId].rateLimitBudgetPercent << endl;
+    out << "  AllocatedRatePerSec = " << replies[nodeId].allocatedRate << endl;
+    out << endl;
   }
 }
 

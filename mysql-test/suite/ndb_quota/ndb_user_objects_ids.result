@@ -1,0 +1,22 @@
+# A private one-node cluster per case.
+# Lowering MaxNoOfUserObjects under live objects.
+MaxNoOfUserObjects=4: lo_a 320, lo_b 321, lo_c 322, alias lo_x 323 -> lo_a
+Restarted with MaxNoOfUserObjects=3: Trying to start with less table objects than exists in schema file, started with 320 table objects and 3 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
+Restarted with MaxNoOfUserObjects=2: Trying to start with less table objects than exists in schema file, started with 320 table objects and 2 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
+Restarted with MaxNoOfUserObjects=4 again: started
+Unchanged: lo_a 320, lo_b 321, lo_c 322, alias lo_x 323 -> lo_a
+Dropping lo_x and lo_c frees the two highest ids.
+Restarted with MaxNoOfUserObjects=2: started
+lo_a 320, lo_b 321, lo_c none
+With both added ids taken, lo_d takes a table id: yes
+# Raising MaxNoOfTables over live objects.
+10 table ids: tb_a 10, alias tb_x 11 -> tb_a
+Restarted with 18 table ids: started
+Kept: tb_a 10, alias tb_x 11 -> tb_a
+A new USER takes the first added id: tb_b 18
+Table ids in TEST_DB: 4 5 6 7 8 9 12 14
+No table took the id of tb_a or tb_x: yes
+Tables took ids above them: yes
+Restarted with tables and objects sharing the ids: started
+Kept: tb_a 10, alias tb_x 11 -> tb_a, tb_b 18, table ids 4 5 6 7 8 9 12 14
+Restarted with 8 table ids again: Failed to restore schema during restart. Too many tables or too high id number for some table. Please check configuration. Have sum of MaxNoOfTables, MaxNoOfOrderedIndexes, and, MaxNoOfUniqueHashIndexes decreased, or MaxNoOfUserObjects?

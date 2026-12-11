@@ -28,6 +28,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -76,15 +77,85 @@ namespace metadata {
 struct FeatureViewMetadata;
 }
 
+/*
+RONDB-978 username-mode rate limiting: the identity a transaction is
+tagged with is the Hopsworks project-user, using the online feature
+store MySQL account convention so that REST and MySQL traffic of the
+same (project, member) share one kernel rate limit bucket:
+  identity = projectname + "_" + users.username,
+  clipped to 31 chars ONLY when longer than 32
+The clip reproduces OnlineFeaturestoreController.onlineDbUsername
+exactly: substring(0, MAX - 1) under a length > MAX guard with MAX =
+32, so a 32-char name stays 32 and longer names become 31. Do not
+"fix" the off-by-one or its boundary, or the identities stop matching
+the accounts Hopsworks provisions.
+*/
+constexpr size_t RATE_LIMIT_IDENTITY_MAX_LEN = 32;
+
+/*
+Builds that identity for one (project, member) pair. project must carry
+the project's ORIGINAL case (the MySQL account does) while username is
+hopsworks.users.username. The clip boundary is covered by
+test/api_key_test.cpp - change it there first if it ever has to move.
+*/
+std::string make_rate_limit_identity(const std::string &project,
+                                     const std::string &username);
+
+/*
+The identities of a key's owner (grants.username set), as
+UserDBs::rlIdentities holds them: (lowercased database, identity),
+sorted by database. Each member project has one, and so has each
+database reached through a store share, billed to the owner's project
+that received the share; a database that is both keeps its membership
+identity.
+*/
+std::vector<std::pair<std::string, std::string>> make_rate_limit_identities(
+  const HopsworksUserGrants &grants);
+
+/* The identity of db in identities, sorted as above, or nullptr. */
+const std::string *find_rate_limit_identity(
+  const std::vector<std::pair<std::string, std::string>> &identities,
+  std::string_view db);
+
+/*
+One database a request bills, and the rate limit identity it bills it to
+(username mode): the identity of the api key's OWNER acting in that
+database's project ("<ProjectName>_<username>"). The caller sets db, one
+of the databases of its access requests, and authenticate copies the
+identity into name while it holds the key's cache entry, so the copy
+allocates nothing. The database is matched by its lowercased name, which
+is both a project's online database name (pk-read/scan URLs) and its
+feature store name (feature-store requests). A project the owner is a
+MEMBER of has an identity, and so has a database reached through a store
+share, billed to the owner's project that received the share (the
+lowest-id recipient when several of the owner's projects did);
+membership wins when a database is both. Any other database (system
+dbs) keeps len 0, and its requests run unmetered.
+*/
+struct RateLimitIdentity {
+  std::string_view db;
+  char name[RATE_LIMIT_IDENTITY_MAX_LEN];
+  Uint32 len = 0;
+};
+
+/* The databases a request bills: entries[0] to entries[count - 1]. */
+struct RateLimitIdentities {
+  RateLimitIdentity *entries = nullptr;
+  Uint32 count = 0;
+};
+
 RS_Status authenticate_empty(const std::string &apiKey);
-RS_Status authenticate(const std::string &apiKey, PKReadParams &params);
+RS_Status authenticate(const std::string &apiKey, PKReadParams &params,
+                       RateLimitIdentities *rlIdentities = nullptr);
 RS_Status authenticate(const std::string &apiKey, const std::string_view & db);
 RS_Status authenticate(const std::string &apiKey,
                        const std::vector<std::string_view> &);
 RS_Status authenticate(const std::string &apiKey,
-                       const std::vector<TableAccessRequest> &);
+                       const std::vector<TableAccessRequest> &,
+                       RateLimitIdentities *rlIdentities = nullptr);
 RS_Status authenticate(const std::string &apiKey,
-                       const metadata::FeatureViewMetadata &fvMetadata);
+                       const metadata::FeatureViewMetadata &fvMetadata,
+                       RateLimitIdentities *rlIdentities = nullptr);
 
 struct NdbThread;
 
@@ -100,6 +171,15 @@ class UserDBs {
   std::unordered_map<std::string,
     std::unordered_map<std::string,
       std::unordered_set<std::string>>> fineGrants;
+  // Precomputed project-user rate limit identities (RONDB-978): one entry
+  // per member project, keyed by the project's lowercased name - which
+  // serves both the online db of pk-read/scan URLs and the feature store
+  // name of feature-store requests. Value is
+  // make_rate_limit_identity(ProjectName, username). RDRS never bills the
+  // Hive offline "<project>_featurestore" db, so it has no entry. Sorted by
+  // database, so a request finds one by binary search on a
+  // std::string_view without allocating.
+  std::vector<std::pair<std::string, std::string>> rlIdentities;
   NDB_TICKS m_lastUsed;
   NDB_TICKS m_lastUpdated;
   NdbMutex *m_waitLock;
@@ -154,10 +234,12 @@ class APIKeyCache {
                              const std::vector<std::string_view> &);
   /*
   Checking whether the API key satisfies the given table/column access
-  requests
+  requests. On success rlIdentities (when non-null) receives the
+  project-user identities for the requested databases (username mode).
   */
   RS_Status validate_api_key(const std::string &,
-                             const std::vector<TableAccessRequest> &);
+                             const std::vector<TableAccessRequest> &,
+                             RateLimitIdentities *rlIdentities = nullptr);
 
   Uint64 last_updated(const std::string &);
   std::string to_string();
@@ -200,7 +282,8 @@ class APIKeyCache {
                               bool &allowedAccess,
                               const std::vector<TableAccessRequest> &accessReqs,
                               Uint32 hash,
-                              bool inc_refcount_done);
+                              bool inc_refcount_done,
+                              RateLimitIdentities *rlIdentities);
 
   static RS_Status verify_api_key_hash(const std::string &clientSecret,
                                        const std::string &secret,

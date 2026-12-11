@@ -1,0 +1,76 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: MaxNoOfUserObjects at data node start, on a private one-node
+# cluster with its own management server on a free port and 320 table and
+# index ids (128 tables, 128 ordered and 64 unique hash indexes).
+#
+# A data node starts only when MaxNoOfSchemaObjects covers the table and
+# index ids plus MaxNoOfUserObjects, and its refusal names both: with
+# MaxNoOfUserObjects=20100 the default MaxNoOfSchemaObjects of 20320 is
+# refused, 20420 starts.
+#
+# MaxNoOfUserObjects cannot be lowered under a live object: a USER created
+# with MaxNoOfUserObjects=100 holds id 320, the first added id, and the
+# node then refuses to restart with MaxNoOfUserObjects=0.
+
+--echo # A private one-node cluster per case.
+--perl
+use strict;
+require "$ENV{MYSQL_TEST_DIR}/suite/ndb_quota/include/private_cluster.pl";
+our ($mgm);
+my $base = "$ENV{MYSQLTEST_VARDIR}/tmp/uo_config";
+
+for my $schema_objects (0, 20420) {
+  my $dir = fresh_dir($base, "start_$schema_objects");
+  my $port = free_port();
+  my $cs = "127.0.0.1:$port";
+  my $extra = "MaxNoOfUserObjects=20100\n";
+  $extra .= "MaxNoOfSchemaObjects=$schema_objects\n" if $schema_objects;
+  my $mgmd_pid = start_mgmd($dir, $port, $extra);
+  my ($state, $node_pid) = start_node($dir, $cs, "--initial");
+  print $schema_objects ? "MaxNoOfSchemaObjects=$schema_objects: "
+                        : "The default MaxNoOfSchemaObjects: ";
+  if ($state eq 'started') {
+    print "started\n";
+    stop_node($cs, $node_pid);
+  } else {
+    print refusal($dir), "\n";
+  }
+  stop_mgmd($mgmd_pid);
+}
+
+{
+  my $dir = fresh_dir($base, "shrink");
+  my $port = free_port();
+  my $cs = "127.0.0.1:$port";
+  my $mgmd_pid = start_mgmd($dir, $port, "MaxNoOfUserObjects=100\n");
+  my ($state, $node_pid) = start_node($dir, $cs, "--initial");
+  die "The node did not start: $state" unless $state eq 'started';
+  system("$mgm --ndb-connectstring=$cs -e"
+         . " 'USER SET uo_shrink --rate-per-sec=1' > /dev/null 2>&1") == 0
+    or die "USER SET failed";
+  my $get = `$mgm --ndb-connectstring=$cs -e 'USER GET uo_shrink'`;
+  my ($id) = $get =~ /userId = (\d+)/;
+  print "With MaxNoOfUserObjects=100 the user took id $id\n";
+  # Without a local checkpoint after the create the node would come back
+  # by an initial start, which keeps nothing.
+  system("$mgm --ndb-connectstring=$cs -e 'ALL DUMP 7099' > /dev/null 2>&1");
+  my $lcp = 0;
+  for (my $i = 0; $i < 600 && !$lcp; $i++) {
+    open(my $log, '<', "$dir/ndb_1_cluster.log") or die;
+    while (<$log>) { $lcp = 1 if /Local checkpoint 2 completed/; }
+    close($log);
+    select(undef, undef, undef, 0.2) unless $lcp;
+  }
+  die "No local checkpoint after the create" unless $lcp;
+  stop_node($cs, $node_pid);
+  stop_mgmd($mgmd_pid);
+  $mgmd_pid = start_mgmd($dir, $port, "MaxNoOfUserObjects=0\n");
+  ($state, $node_pid) = start_node($dir, $cs);
+  print "Restarted with MaxNoOfUserObjects=0: ",
+        $state eq 'started' ? "started" : refusal($dir), "\n";
+  stop_node($cs, $node_pid) if $state eq 'started';
+  stop_mgmd($mgmd_pid);
+}
+remove_tree($base);
+EOF

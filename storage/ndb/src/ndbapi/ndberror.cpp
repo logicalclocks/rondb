@@ -513,6 +513,18 @@ ErrorBundle ErrorCodes[] = {
   { 1242, DMEC, AE, "Drop File failed, Not allowed with Disk quotas" },
   { 1243,  HA_WRONG_CREATE_OPTION, SE, "Invalid partition hash definition" },
   { 1244,  HA_WRONG_CREATE_OPTION, SE, "Invalid fanout in partition hash definition" },
+  { 1246, DMEC, AE, "User Alias failed, the target is not a user" },
+  { 1247, DMEC, AE, "User Alias failed, the alias exists with another target" },
+  { 1248, DMEC, AE, "Drop User failed, user aliases point at the user,"
+                    " drop them first" },
+  { 1249, DMEC, AE, "User Alias failed, the target is dropped in the same"
+                    " schema transaction" },
+  { 1276, DMEC, AE, "The rate allocation was already changed in this schema"
+                    " transaction" },
+  { 1277, DMEC, AE, "No more schema object ids for users and user aliases"
+                    " (increase MaxNoOfUserObjects)" },
+  { 1278, DMEC, AE, "User Alias failed, the target user does not exist,"
+                    " create it first" },
   { 4256, DMEC, AE, "Must call Ndb::init() before this function" },
   { 4257, DMEC, AE, "Tried to read too much - too many getValue calls" },
   { 320,  DMEC, AE, "Invalid no of nodes specified for new nodegroup" },
@@ -1140,6 +1152,8 @@ ErrorBundle ErrorCodes[] = {
     "Data nodes failed Set Location_Domain_Id Request"},
   { 5070 /* FAILED_SET_CONFIG_PARAM_REQUEST */, DMEC, AE,
     "Data nodes failed Set Config Param Request"},
+  { 5073 /* USER_ALIAS_NOT_SUPPORTED */, DMEC, AE,
+    "User aliases need every data node on a release that supports them"},
   { 1120, DMEC, AE,
     "Set Location_Domain_Id Request failed, busy state"}
 };

@@ -1,0 +1,1958 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hopsworks OnlineFS Ratelimiting: Design (Version 2.0)</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f8fa; --paper: #fff; --text: #202a33; --muted: #566574;
+    --accent: #096b67; --line: #d7e0e5; --soft: #edf4f4; --code: #eef1f4;
+    --note: #fff7e7; --note-line: #b67a12;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141a1f; --paper: #1b232a; --text: #e6edf2; --muted: #afbec9;
+      --accent: #75d5c9; --line: #3b4a56; --soft: #203634; --code: #27323c;
+      --note: #342c1d; --note-line: #e1b45c;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-padding-top: 1.5rem; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 58rem; margin: auto; padding: 3.5rem 2rem 5rem; }
+  header { border-bottom: 2px solid var(--accent); padding-bottom: 1.8rem; }
+  .eyebrow { color: var(--accent); font-size: .8rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  h1 { max-width: 24ch; margin: .6rem 0 1rem; font-size: clamp(2rem, 5vw, 2.8rem); line-height: 1.15; letter-spacing: -.025em; }
+  h2 { margin: 3rem 0 1rem; font-size: 1.5rem; line-height: 1.3; letter-spacing: -.015em; }
+  h3 { margin: 1.8rem 0 .65rem; font-size: 1.08rem; line-height: 1.4; }
+  p, ul, ol, dl { max-width: 72ch; margin: 0 0 1rem; }
+  li { margin-bottom: .55rem; }
+  strong { font-weight: 650; }
+  a { color: var(--accent); text-underline-offset: .18em; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  .lead { font-size: 1.18rem; line-height: 1.6; max-width: 64ch; }
+  .meta, figcaption, caption { color: var(--muted); font-size: .88rem; }
+  nav { padding: 1.2rem 0; border-bottom: 1px solid var(--line); }
+  nav ol { display: grid; grid-template-columns: 1fr 1fr; gap: .35rem 2rem; padding-left: 1.3rem; margin: 0 0 .4rem; font-size: .92rem; }
+  nav li { margin: 0; }
+  .navhead { margin: 1rem 0 .4rem; font-weight: 650; font-size: .92rem; color: var(--accent); }
+  nav .navhead:first-child { margin-top: 0; }
+  .part { margin: 4rem 0 0; padding: 1.3rem 1.5rem; background: var(--soft); border-left: 4px solid var(--accent); border-radius: 5px; }
+  .part .eyebrow { margin: 0; }
+  .part h2 { margin: .25rem 0 .45rem; }
+  .part p { margin: 0; color: var(--muted); font-size: .95rem; max-width: 70ch; }
+  code, pre { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: .87em; }
+  code { background: var(--code); border-radius: 3px; padding: .12em .3em; overflow-wrap: anywhere; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 1rem; overflow-x: auto; line-height: 1.55; margin: 1rem 0; }
+  pre code { padding: 0; background: none; overflow-wrap: normal; }
+  .tablewrap { overflow-x: auto; margin: 1rem 0 1.4rem; }
+  table { width: 100%; border-collapse: collapse; background: var(--paper); font-size: .9rem; }
+  caption { text-align: left; padding: 0 0 .6rem; }
+  th, td { padding: .7rem .8rem; text-align: left; vertical-align: top; border: 1px solid var(--line); }
+  th { background: var(--soft); font-weight: 650; }
+  td p:last-child { margin: 0; }
+  .rows td, .rows th { padding: .45rem .7rem; font-size: .86rem; }
+  .rows caption { font-weight: 650; color: var(--text); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: .85rem; }
+  .rows caption span { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-weight: 400; color: var(--muted); }
+  .note, .example { padding: 1rem 1.2rem; margin: 1.3rem 0; border-radius: 5px; }
+  .note { background: var(--note); border-left: 3px solid var(--note-line); }
+  .example { background: var(--soft); border-left: 3px solid var(--accent); }
+  .note p:last-child, .example p:last-child, .example ol:last-child, .example ul:last-child { margin-bottom: 0; }
+  figure { margin: 1.3rem 0; }
+  figure.erd { margin: 1.4rem 0 1.8rem; }
+  figure.erd img { display: block; width: 100%; height: auto; background: #fff; border: 1px solid var(--line); border-radius: 6px; }
+  .mock { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mock-title { background: var(--soft); padding: .75rem 1rem; font-weight: 650; }
+  .mock dl { display: grid; grid-template-columns: 7rem 1fr; gap: .75rem; padding: 1rem; margin: 0; }
+  .mock dt { font-weight: 650; }
+  .mock dd { margin: 0; }
+  .mock-footer { border-top: 1px solid var(--line); padding: .75rem 1rem; font-size: .88rem; color: var(--muted); }
+  footer { margin-top: 3rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+  @media (max-width: 640px) {
+    main { padding: 2rem 1rem 3rem; }
+    nav ol { grid-template-columns: 1fr; }
+    th, td { padding: .55rem; }
+    .tablewrap table { min-width: 35rem; }
+    .mock dl { grid-template-columns: 5rem 1fr; }
+  }
+  @media print {
+    :root { color-scheme: light; --bg: #fff; --paper: #fff; --text: #111; --muted: #444; --accent: #075651; --line: #bbb; --soft: #f0f5f4; --code: #f3f3f3; --note: #faf7ef; --note-line: #886020; }
+    body { font-size: 10pt; }
+    main { max-width: none; padding: 0; }
+    nav { display: none; }
+    h2, h3 { break-after: avoid; }
+    h2 { margin-top: 1.8rem; }
+    .part { break-before: page; }
+    tr, .note, .example, figure { break-inside: avoid; }
+    .tablewrap { overflow: visible; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <p class="eyebrow">Hopsworks · RonDB · Internal design document · November 2026</p>
+  <h1>Hopsworks OnlineFS Ratelimiting: Design <span style="font-weight:400;color:var(--muted);font-size:.6em">Version 2.0</span></h1>
+  <p class="lead">How a team&rsquo;s shared budget for the online feature store is stored in
+  Hopsworks, how a request on either entry point, the REST server (RDRS) or the MySQL
+  server, is matched to that budget, and what RonDB enforces. This document separates
+  what is already implemented from what is new, and says how the new parts will be
+  built.</p>
+  <p>The feature introduces the <strong>rate limit group</strong>: a named budget shared
+  by a set of login users or whole projects, applied to everything they do on a RonDB
+  cluster. A group covers every cluster, or names one. Hopsworks stores groups in two new
+  tables and installs them on the right cluster itself, through the management-server
+  client it already has. Every transaction, whether it enters through RDRS with an API
+  key or through the MySQL server with a database account, is tagged with the caller&rsquo;s
+  account name, and a RonDB <em>alias</em> maps that name to the group&rsquo;s budget, which
+  RonDB charges using the per-name rate limiting it already has.</p>
+  <p>The document is written for a system architect, in three parts of increasing depth.
+  <strong>Part&nbsp;I</strong> is the bird&rsquo;s-eye view: the feature, the end-to-end flow,
+  and the admin page. <strong>Part&nbsp;II</strong> is the design: the existing machinery
+  it stands on, the data model, both request paths, the installer, the save rules, and
+  multi-cluster deployments. <strong>Part&nbsp;III</strong> is the technical reference:
+  the kernel changes, the enforcement mechanics, the build plan, the open decisions and
+  the exact definitions. Each part is self-contained enough to stop after. The document
+  is built around one worked example, four projects sharing a single RonDB cluster,
+  introduced in <a href="#scenario">section 6</a>. The customer white paper
+  <em>Hopsworks OnlineFS Ratelimiting</em> (version 2.0) describes the same feature
+  without the internals.</p>
+  <p class="meta">Version 2.0, 2026-11-17, supersedes version 1.0 on two decisions taken
+  with the design history in hand. <strong>First, budgets no longer scope to data.</strong>
+  Version 1.0 let a group cover named feature groups and feature stores; that dimension
+  existed to pin a budget to the cluster hosting the data, because the 2026-09-24
+  scouting concluded Hopsworks had no cluster identity. The premise was wrong:
+  Hopsworks enumerates satellite RonDB clusters by namespace label
+  (<code>KubeBackupController.java:74</code>, label
+  <code>hopsworks.ai/onlinefs-cluster</code>, shipped with HWORKS-2638 in February 2026),
+  so a group now names its cluster directly and the per-data machinery, including the
+  kernel&rsquo;s scoped alias rules, is removed. The v1.0 document stays in the folder as the
+  record of that design. <strong>Second, Hopsworks installs the groups</strong>, not an
+  RDRS sync loop: Hopsworks already speaks the management-server protocol in production
+  (<code>RonDbManagementClient</code>, used for database quotas), already discovers the
+  clusters, and a single primary-gated writer replaces the leaderless multi-writer
+  coordination rules of v1.0 section 8. Facts about existing code were verified on
+  2026-11-17 against Hopsworks master <code>628ebc969</code> (plus the HWORKS-2638
+  commit <code>8eb290746</code>) and RonDB 26.02.15; file and line references are given
+  where they matter.</p>
+</header>
+
+<nav aria-label="Contents">
+  <p class="navhead">Part I: The design at a glance</p>
+  <ol>
+    <li><a href="#feature">The feature</a></li>
+    <li><a href="#flow">The flow, end to end</a></li>
+    <li><a href="#admin">The admin page</a></li>
+    <li><a href="#glance">What exists and what is new</a></li>
+  </ol>
+  <p class="navhead">Part II: The design</p>
+  <ol start="5">
+    <li><a href="#today">What exists today</a></li>
+    <li><a href="#scenario">The scenario, and what Hopsworks already stores</a></li>
+    <li><a href="#tables">The new tables</a></li>
+    <li><a href="#rest">The REST path (RDRS): tag the account name, nothing else</a></li>
+    <li><a href="#sql">The SQL path, and why RonDB maps the name</a></li>
+    <li><a href="#install">Hopsworks installs the groups</a></li>
+    <li><a href="#rules">Rules when saving and deleting</a></li>
+    <li><a href="#deploy">One cluster or several</a></li>
+  </ol>
+  <p class="navhead">Part III: Technical reference</p>
+  <ol start="13">
+    <li><a href="#kernel">RonDB changes: the alias</a></li>
+    <li><a href="#reference">How RonDB enforces a limit</a></li>
+    <li><a href="#build">What needs to be built, and how</a></li>
+    <li><a href="#open">Open decisions</a></li>
+    <li><a href="#appendix">Appendix: table definitions and commands</a></li>
+  </ol>
+</nav>
+
+<div class="part">
+  <p class="eyebrow">Part I</p>
+  <h2>The design at a glance</h2>
+  <p>What the feature is, how it works end to end, and what the administrator sees.
+  Enough to evaluate the shape of the design; every claim here is grounded in a Part II
+  or Part III section that carries the detail.</p>
+</div>
+
+<section id="feature">
+<h2>1. The feature</h2>
+<p>A <strong>rate limit group</strong> is a named ceiling on how much of a RonDB cluster
+a set of people may use. It has four properties: a <strong>name</strong> (the identity
+RonDB meters), a <strong>budget</strong> as a percentage of a data node&rsquo;s
+database-work capacity, a <strong>Who</strong> list (one or more whole projects), and a
+<strong>cluster</strong> (one by name, or every cluster). The budget
+covers everything the members of those projects do on that cluster, in those
+projects: every entry point (REST, SQL, ClusterJ and, from phase 2, OnlineFS
+ingestion), own data and data shared with them alike.</p>
+<figure class="erd"><img src="img/v2/group-concept.png" alt="Two rate limit groups: recommender_team_rl, 20% on every cluster, shared by project Recommender; and backfill_rl, 2%, shared by project Backfill."><figcaption>The concept. A group is a name, a budget, a Who list and a cluster. The first group covers everything its members do, on every cluster; the second caps a small project whose members run backfills.</figcaption></figure>
+<p>What a group deliberately is <em>not</em> bounds the whole design. It is not a
+permission: listing someone in a group does not let them read anything new. It is not a
+reservation: 20% is a ceiling, not guaranteed capacity. And it has no data dimension: a
+group never names a feature group or a feature store, so there is no per-table state
+anywhere, and an account is in at most one group per cluster, so there is never a choice
+of which budget to charge. (Version 1.0 had the data dimension; the header note records
+why it is gone.)</p>
+</section>
+
+<section id="flow">
+<h2>2. The flow, end to end</h2>
+<p>Two flows make the feature, and they meet only inside the data nodes. The
+<strong>install flow</strong> is the control plane: it turns saved group rows into RonDB
+dictionary objects, and all of it runs in Hopsworks. The <strong>request flow</strong>
+is the data plane: it runs on every transaction, almost all of it already exists from
+the per-identity rate limiting of RONDB-978, and this design adds exactly one
+indirection to it (step &#9320;).</p>
+<figure class="erd"><img src="img/v2/lifecycle.png" alt="Numbered end-to-end flow. Install flow: admin page writes the group tables, the installer pass expands and converts them, the mgmd applies USER and USER ALIAS commands, Dbdict holds the objects, state is written back. Request flow: a REST, SQL or ClusterJ request is tagged with the account name, Dbtc swaps the alias for its target USER, Dblqh charges, sustained excess rejects with 429 or 1297."><figcaption>The design and implementation flow. &#9312;&ndash;&#9317; the install flow: a saved group becomes <code>USER</code> and <code>USER ALIAS</code> objects on each targeted cluster, and the outcome is written back for the admin page. &#9318;&ndash;&#9322; the request flow: every transaction is tagged with the caller&rsquo;s account name and the work is charged to the group&rsquo;s budget.</figcaption></figure>
+<p><strong>The install flow (&#9312;&ndash;&#9317;).</strong> An administrator saves a
+group on the admin page (&#9312;); the save writes rows into two <code>hopsworks</code>
+tables (&#9313;) and triggers an immediate install pass (&#9314;). The installer, inside
+Hopsworks, discovers the clusters by namespace label, expands the Who list into the
+members&rsquo; MySQL-account names, and converts the percentage into a RonDB rate using each
+cluster&rsquo;s own thread count. It then issues <code>USER SET</code> (the group&rsquo;s budget,
+one per group) and <code>USER ALIAS SET</code> (one per member account, pointing at the
+group) through each targeted cluster&rsquo;s management server (&#9315;), which stores them
+as dictionary objects on the data nodes (&#9316;). The outcome per (group, cluster) is
+written back to a state table (&#9317;), which is what the admin page shows. The same
+pass re-runs when project membership changes and on a primary-gated timer, so every
+cluster converges back to the tables after a missed event, a restore or an outage
+(<a href="#install">section 10</a>).</p>
+<p><strong>Changing and deleting a group is the same flow.</strong> There is no separate
+update path: every later change re-enters the install flow at step &#9314; and the pass
+converges each targeted cluster to the tables. A changed budget re-converts the
+percentage and alters the group&rsquo;s existing <code>USER</code> in place; no alias moves.
+A changed Who list or cluster field becomes alias commands computed from the difference:
+<code>USER ALIAS SET</code> for each account now covered, <code>USER ALIAS DROP</code>
+for each account no longer covered, and an account moving between groups gets a DROP then a
+SET, because the kernel refuses pointing an existing alias at a different target (13.3).
+Deleting a group removes its Who rows, marks the group row deleted and runs the pass:
+the installer drops the members&rsquo;
+aliases, then the group&rsquo;s <code>USER</code>, and each member&rsquo;s traffic falls back to
+whichever other group still lists their project, or to unmetered
+(<a href="#rules">section 11</a>). The deleted row stays, so every later pass
+drops whatever of the group a cluster still holds (section 10).</p>
+<p><strong>Implicit changes travel the same way, without an administrator.</strong> A
+project Who row is a rule, &ldquo;everyone in this project&rdquo;, and membership keeps changing
+after the group is saved. Suppose a group gives everyone in project Recommender 2% of a
+cluster, and Bob later joins the project. Hopsworks creates his MySQL account exactly as
+it does today (5.3), and the operation-log callback that creates the account also
+enqueues a recompute of that one account. The installer&rsquo;s writer runs it: it reads the
+current alias of Bob&rsquo;s Recommender account, sees that a group lists the project, and
+issues
+<code>USER ALIAS SET Recommender_bob91cd --target=recommender_team_rl</code> on each
+targeted cluster, with the framework&rsquo;s retries. One alias appears; the budget and every
+other alias are untouched, and Bob&rsquo;s REST keys and SQL logins in Recommender are metered
+from that moment. When Mary is removed from a covered project, the same callback enqueues
+the recompute of that account, which issues <code>USER ALIAS DROP</code> for it on the
+affected clusters; her accounts in other projects are untouched, since each follows its
+own project&rsquo;s group. No tie check and no cap check run on a membership change: an
+account belongs to exactly one project, so the change can never make two groups claim it,
+and which groups need budget on a cluster depends only on the group definitions, never on
+who is in the projects. A missed callback, for example across a Hopsworks restart, is
+repaired by the periodic reconciler, which replays the full pass and converges every
+cluster back to the tables (<a href="#install">section 10</a>). The asymmetry is
+deliberate: an alias arriving late only delays metering, while a limit outliving its
+group would throttle someone wrongly, and the reconciler exists to prevent the
+second.</p>
+<p><strong>The request flow (&#9318;&ndash;&#9322;).</strong> A request is authenticated
+and authorized exactly as today (&#9318;). RDRS, the MySQL server and ClusterJ
+applications tag the transaction with the caller&rsquo;s account name, once per
+transaction (&#9319;); the same account is the same string on every entry point, and from
+phase 2 an OnlineFS ingestion write carries the account of the user who produced it
+(13.4). Dbtc resolves the tagged name when the transaction starts, and when
+the name is an alias, the transaction runs on the group&rsquo;s <code>USER</code>
+(&#9320;). Dblqh charges the work to that budget per row operation
+(&#9321;); sustained excess queues and then rejects, 429 on REST and error 1297 on SQL
+(&#9322;). A name with no alias runs unmetered, which is today&rsquo;s behavior, so the
+feature is inert until groups are installed.</p>
+<figure class="erd"><img src="img/v2/architecture.png" alt="Hopsworks tables feed a Hopsworks installer that installs USER and USER ALIAS objects through each cluster's management server; REST, SQL and ClusterJ requests all reach Dbtc admission, which swaps the alias for its target USER and hands it to Dblqh."><figcaption>The same two flows as components. The installer (left, in Hopsworks) turns group rows into <code>USER</code> and <code>USER ALIAS</code> objects on each targeted cluster. The request paths (right) tag transactions with the account name; Dbtc swaps the alias for its group; Dblqh charges it.</figcaption></figure>
+<p>The component view places the new work: everything new on the Hopsworks side is the
+page, the tables and the installer; everything new on the RonDB side is the alias object
+and its one-step resolution. RDRS and the MySQL server only tag, and carry no group
+logic of any kind.</p>
+</section>
+
+<section id="admin">
+<h2>3. The admin page</h2>
+<p>One page: a list of groups on the left, and a form for the selected group on the
+right. Each form field writes to exactly one table, shown in the right margin.
+<strong>The list is grouped by cluster</strong> (decided 2026-11-20), because every
+capacity number is per cluster: each cluster has its own cap, its own thread count and
+its own allocated total, so a single global bar is meaningful only on a one-cluster
+deployment. Each cluster&rsquo;s section header shows, once, <em>cap · groups · other ·
+free</em>: the configured cap (section 14), the sum of the budgets desired on that
+cluster (the section 11 sum, so a fully overridden group does not count there and is
+listed only as a note, which still selects it), the budget held outside groups, operator <code>USER</code> entries and database
+quotas carrying a <code>rate-per-sec</code>, and what remains, all read live per data
+node through <code>USER CAPACITY</code> (13.3). Under the header sit the groups desired
+on that cluster, an every-cluster group appearing in each section with that
+cluster&rsquo;s own state and converted rate; an unreachable cluster&rsquo;s header says
+capacity unknown and its groups show <em>pending</em>. On one cluster the page degrades
+to a single section, today&rsquo;s view. The list
+also shows the per-cluster install state written back by the installer
+(<a href="#install">section 10</a>), so an administrator can see when a saved group has
+actually been installed.</p>
+<figure class="erd"><img src="img/v2/admin-page.png" alt="Mockup of the admin page: the group list grouped by cluster, each section header showing cap, groups, other and free; rondb-m shows a named group partially installed and a note that the overridden every-cluster group holds no budget there; an unsaved budget edit of recommender2_rl with the command saving will run; the confirmation for deleting it with the aliases and USER it drops; and callouts naming the table and column each field writes."><figcaption>The list grouped by cluster: <code>main</code> expanded with the three every-cluster groups, <code>rondb-m</code> expanded with the named <code>recommender_m_rl</code> (10%, <em>partial</em>) overriding <code>recommender_team_rl</code> there, <code>rondb-s</code> collapsed and <code>rondb-r</code> unreachable. Each header shows cap, groups, other and free once per cluster. Editing <code>recommender2_rl</code> raises the budget from 5% to 8%, not yet saved; the affected headers show the would-be totals, and a section that would exceed its cap turns red. Bottom left, the confirmation that Delete group opens. The right margin names the table and column each field writes.</figcaption></figure>
+<p>Three details carried from the design sections: the name is read-only after creation
+(renaming would drop and recreate the RonDB entry); the budget field shows the converted
+<code>rate-per-sec</code> per targeted cluster so the administrator sees what each
+cluster will receive; and the sentence preview restates the group in words, which is the
+quickest check that Who and the cluster were filled in as intended. The cluster picker
+is fed from the live discovery (<a href="#today">5.4</a>), so it offers exactly the
+clusters that exist.</p>
+<p><strong>Editing and deleting.</strong> Every field except the name is editable, and
+saving an edit is the same write as creating: the rows change and the immediate install
+pass runs, so the list&rsquo;s per-cluster state shows the outcome of the new pass within
+seconds (<a href="#flow">section 2</a>). A budget edit alters the group&rsquo;s
+<code>USER</code> in place; a Who or cluster edit adds and drops only the affected
+aliases. Before Save, the form lists the commands saving will run, and each affected cluster
+section&rsquo;s header shows the total the edit would reach, the section turning red when
+it would exceed that cluster&rsquo;s cap, so the administrator sees <em>which</em>
+cluster refuses before RonDB does. Deleting a group removes its Who rows and its state
+rows and marks the group row deleted, and the immediate pass drops the group&rsquo;s <code>USER</code> and its members&rsquo; aliases on every
+targeted cluster; an account another group still covers is repointed there, and one no
+group covers runs unmetered afterwards (<a href="#rules">section 11</a>).
+Delete group first opens a confirmation naming the aliases and the <code>USER</code> it
+drops, whose work goes unmetered on which cluster, and each cluster&rsquo;s groups
+total before and after, which rises when a named override goes and the every-cluster
+group it overrode comes back; once confirmed, the group leaves the list at once,
+because the list skips deleted rows. A cluster the immediate pass cannot reach is
+cleaned by a later pass (section 10).
+Membership churn never passes through this page: when someone joins or leaves a covered
+project, the operation-log handler adjusts the aliases by itself (section 2) and the
+page keeps showing <em>installed</em>. The state column is therefore the
+administrator&rsquo;s check for every kind of change, explicit or implicit.</p>
+</section>
+
+<section id="glance">
+<h2>4. What exists and what is new</h2>
+<p>The feature is mostly assembly of parts that already exist. The table is the map of
+the document: each row says where the part is described and whether it is implemented.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Part</th><th scope="col">Status</th><th scope="col">Where</th><th scope="col">Section</th></tr></thead>
+  <tbody>
+    <tr><td>Per-name rate limiting in the data nodes (<code>USER SET</code>, cost metering, queueing and rejection, the 50% cap)</td><td><strong>Implemented</strong>, RonDB 26.02</td><td>Dbdict, Dbtc, Dblqh, mgm server</td><td><a href="#today">5.1</a>, <a href="#reference">14</a></td></tr>
+    <tr><td>Transaction tagging from RDRS by API key</td><td><strong>Implemented</strong>, 26.02-main</td><td>RDRS</td><td><a href="#today">5.2</a></td></tr>
+    <tr><td>Transaction tagging from RDRS by project-user name (username mode)</td><td><strong>Implemented</strong> on branch <code>RONDB-1158</code> (merged from <code>RONDB-978-Cont</code>)</td><td>RDRS</td><td><a href="#today">5.2</a></td></tr>
+    <tr><td>Transaction tagging from the MySQL server by login account</td><td><strong>Implemented</strong>, 26.02; off by default</td><td><code>ha_ndbcluster</code></td><td><a href="#today">5.2</a></td></tr>
+    <tr><td>One MySQL account per project member, named <code>Project_username</code></td><td><strong>Implemented</strong></td><td>Hopsworks</td><td><a href="#today">5.3</a></td></tr>
+    <tr><td>Hopsworks speaks the management-server protocol; cluster discovery by namespace label</td><td><strong>Implemented</strong> (quotas; backups)</td><td>Hopsworks</td><td><a href="#today">5.4</a></td></tr>
+    <tr><td>The two group tables and the admin page</td><td><em>New</em></td><td>Hopsworks</td><td><a href="#tables">7</a>, <a href="#admin">3</a></td></tr>
+    <tr><td>The alias object: tagged name &rarr; group, for all paths</td><td><em>New</em></td><td>Dbdict, Dbtc, mgm server</td><td><a href="#sql">9</a>, <a href="#kernel">13</a></td></tr>
+    <tr><td>Transaction tagging from ClusterJ (a session setting that reaches <code>setUserId</code>)</td><td><em>New</em></td><td>ClusterJ, ndbjtie</td><td><a href="#today">5.2</a>, <a href="#kernel">13.4</a></td></tr>
+    <tr><td>OnlineFS ingestion tags the producing user&rsquo;s account</td><td><em>New</em>, phase 2</td><td><a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a></td><td><a href="#today">5.2</a>, <a href="#kernel">13.4</a></td></tr>
+    <tr><td>The installer and reconciler that turn rows into <code>USER</code> and <code>USER ALIAS</code> objects on the right cluster</td><td><em>New</em></td><td>Hopsworks</td><td><a href="#install">10</a></td></tr>
+    <tr><td>Turning the switches on (<code>ndb_user_rate_limits</code>, <code>ActivateRateLimits</code>)</td><td><em>New</em> configuration</td><td>rondb-helm</td><td><a href="#build">15</a></td></tr>
+  </tbody>
+</table></div>
+</section>
+
+<div class="part">
+  <p class="eyebrow">Part II</p>
+  <h2>The design</h2>
+  <p>The existing machinery the feature stands on, the worked example, the data model,
+  both request paths, the installer, the rules Hopsworks enforces on save, and what
+  changes when a deployment has several RonDB clusters. Each decision is stated with the
+  alternative it displaced.</p>
+</div>
+
+<section id="today">
+<h2>5. What exists today</h2>
+
+<h3>5.1 RonDB meters work per name</h3>
+<p>Since RonDB 26.02 the data nodes can put a budget on a name:</p>
+<pre><code>ndb_mgm&gt; USER SET etl_jobs --rate-per-sec=10000</code></pre>
+<p>All database work tagged <code>etl_jobs</code> may then use 10,000 microseconds of
+CPU per second on each data node, about 1% of one thread. A <code>USER</code> is a
+dictionary object stored as <code>$name</code> in the same namespace as
+<code>DATABASE QUOTA</code> objects (<code>Dbdict.cpp:33182</code>). The client resolves
+the name to an object id once (<code>ClusterMgr::retrieveUserId</code>,
+<code>ClusterMgr.cpp:1535</code>, a cache filled from <code>LIST_DATABASE</code> and
+refreshed every 60 s) and sends only the id; Dbtc admits or queues at
+<code>TCKEYREQ</code>, <code>SCAN_TABREQ</code> and <code>TCINDXREQ</code>; Dblqh charges
+per row operation (<code>update_rate_usage</code>, <code>DblqhMain.cpp:40541</code>). An
+unknown name runs unmetered. The full mechanics, the cost model and the rate cap are in
+<a href="#reference">section 14</a>.</p>
+
+<h3>5.2 Two entry points, one identity</h3>
+<p>Data in the online feature store is reached through two servers, and each already tags
+the NDB transactions it starts:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Entry point</th><th scope="col">Caller identified by</th><th scope="col">What is tagged today</th><th scope="col">Status</th></tr></thead>
+  <tbody>
+    <tr><td>REST server (RDRS)</td><td>API key &rarr; <code>api_key.user_id</code> &rarr; login user; project memberships from <code>project_team</code> by the user&rsquo;s email</td><td>The API key (apikey mode), or the project-user name <code>clip31(ProjectName_username)</code> (username mode)</td><td>apikey mode merged on 26.02-main; username mode on the <code>RONDB-1158</code> branch</td></tr>
+    <tr><td>MySQL server</td><td>The login account, one per project member (5.3)</td><td>The account name, no host: <code>security_context()-&gt;user()</code> in <code>ha_ndbcluster::set_user_id</code> (<code>ha_ndbcluster.cc:7756</code>)</td><td>26.02; behind the read-only server variable <code>ndb_user_rate_limits</code>, default OFF</td></tr>
+  </tbody>
+</table></div>
+<p>Three properties of the MySQL server&rsquo;s tagging shape everything that follows:</p>
+<ul>
+  <li><strong>Once per transaction, before any table is known.</strong> All handlers in a
+  session share one <code>Thd_ndb::trans</code>; <code>set_user_id</code> runs right after
+  <code>startTransaction</code> in each of the four places a transaction is started
+  (<code>ha_ndbcluster.cc:7786</code>, <code>7819</code>, <code>7853</code>,
+  <code>7875</code>). A <code>JOIN</code> or a <code>BEGIN &hellip; COMMIT</code> block carries
+  one tag.</li>
+  <li><strong>The login name only.</strong> No host part, not the privilege user. Inside
+  a routine declared <code>SQL SECURITY DEFINER</code> it is the definer.</li>
+  <li><strong>Off by default, and internal work is untagged.</strong> Both
+  <code>ndb_user_rate_limits</code> (mysqld) and <code>ActivateRateLimits</code> (data
+  nodes, <code>common/mgmcommon/ConfigInfo.cpp:651</code>) default to off. The binlog thread, schema
+  distribution and stored-grant replication never tag.</li>
+</ul>
+<p>Online ingestion (<code>onlinefs</code>) writes through ClusterJ and tags nothing today.
+The NDB API call exists (<code>NdbTransaction::setUserId</code>,
+<code>NdbTransaction.hpp:573</code>; it is what mysqld and RDRS use), but ClusterJ does
+not expose it to Java. This design brings the path in scope in two phases. Phase 1:
+ClusterJ gains a session setting for the tag (13.4), with tests that drive a
+rate-limited cluster from Java. Phase 2: the OnlineFS application
+(<a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a>) tags
+each write transaction with the account of the user who produced the data (how it learns
+that user is open, section 16), so ingestion work is metered through the same alias
+mechanism as REST and SQL. Until phase 2, ingestion
+runs unmetered, as today.</p>
+
+<h3>5.3 Hopsworks creates one MySQL account per project member</h3>
+<p>When a project&rsquo;s online feature store is first used, and again whenever a member is
+added, Hopsworks creates a MySQL account for each member
+(<code>OnlineFeaturestoreController.createDatabaseUser</code>). The name is the project
+name, an underscore, and the login user&rsquo;s <code>username</code>, cut to 31 characters if
+longer than 32 (<code>onlineDbUsername</code>, lines 694-700;
+<code>ONLINE_FEATURESTORE_USERNAME_MAX_LENGTH = 32</code>). The host part is
+<code>'%'</code>. A data owner gets <code>ALL</code> on the project&rsquo;s database, a data
+scientist <code>SELECT</code>. A share grants <code>SELECT</code> on the owner&rsquo;s database
+or table to the <em>receiving</em> project&rsquo;s member accounts, so a reader of shared data
+always connects as their own project&rsquo;s account.</p>
+<div class="tablewrap"><table class="rows">
+  <caption>Accounts for the cast of section 6 <span>(usernames are the generated 8-character handles; illustrative)</span></caption>
+  <thead><tr><th scope="col">Person</th><th scope="col">users.username</th><th scope="col">Project</th><th scope="col">MySQL account</th><th scope="col">Grants</th></tr></thead>
+  <tbody>
+    <tr><td>Mary (1001)</td><td><code>mary01ab</code></td><td>Marketing (11)</td><td><code>Marketing_mary01ab</code></td><td>ALL on <code>marketing.*</code></td></tr>
+    <tr><td>Mike (1002)</td><td><code>mike7c3d</code></td><td>Marketing (11)</td><td><code>Marketing_mike7c3d</code></td><td>ALL on <code>marketing.*</code></td></tr>
+    <tr><td>Sam (1003)</td><td><code>sam00035</code></td><td>Sales (12)</td><td><code>Sales_sam00035</code></td><td>ALL on <code>sales.*</code></td></tr>
+    <tr><td>Alice (1004)</td><td><code>alice4f2</code></td><td>Recommender (13)</td><td><code>Recommender_alice4f2</code></td><td>ALL on <code>recommender.*</code>; SELECT on <code>marketing.*</code>; SELECT on <code>sales.sales_orders_1</code></td></tr>
+    <tr><td>Ava (1005)</td><td><code>ava3b7c0</code></td><td>Recommender (13)</td><td><code>Recommender_ava3b7c0</code></td><td>same as Alice</td></tr>
+    <tr><td>Rosa (1006)</td><td><code>rosa9e1f</code></td><td>Recommender2 (14)</td><td><code>Recommender2_rosa9e1f</code></td><td>ALL on <code>recommender2.*</code>; SELECT on <code>marketing.*</code></td></tr>
+    <tr><td>Mary (1001)</td><td><code>mary01ab</code></td><td>Backfill (15)</td><td><code>Backfill_mary01ab</code></td><td>ALL on <code>backfill.*</code>; SELECT on <code>marketing.*</code></td></tr>
+    <tr><td>Mike (1002)</td><td><code>mike7c3d</code></td><td>Backfill (15)</td><td><code>Backfill_mike7c3d</code></td><td>same as Mary</td></tr>
+  </tbody>
+</table></div>
+<p><strong>The account name is the same string RDRS&rsquo;s username mode produces</strong>
+(it builds it with the same clip, byte for byte), so one project member
+is one name on both entry points. A person who is a member of two projects has two
+accounts, one per project: Mary is <code>Marketing_mary01ab</code> and
+<code>Backfill_mary01ab</code>. <strong>It also decodes back to (project, user) without a
+lookup table:</strong> project names are at most 25 characters from
+<code>[A-Za-z0-9_]</code> with no double underscore
+(<code>FolderNameValidator.java:57-67</code>, length at <code>:105-107</code>) and unique
+ignoring case (checked before insert in <code>ProjectController.java:740-747</code>; the
+database unique key is case-sensitive); generated usernames are exactly eight
+lowercase alphanumerics, derived from the email and padded or truncated
+(<code>UsersController.java:536-571</code>); service usernames
+(<code>onlinefs</code>, <code>srvmanager</code>) contain no underscore. The last
+underscore therefore always splits off the exact project name, and at least five
+characters of the username survive the clip; the resolver recomputes the clip over that
+project&rsquo;s members and compares.</p>
+<div class="note">
+  <p><strong>Collisions exist today and are not solved here.</strong> Two members of a
+  24- or 25-character project whose usernames share their first five or six characters
+  clip to the same account. Hopsworks has no guard (<code>CREATE USER IF NOT EXISTS</code>
+  silently reuses the account), the second member&rsquo;s login already fails, and removing
+  either member drops the shared account. Such a pair shares one identity for rate
+  limiting; document it as a limitation of the account scheme.</p>
+  <p>Service accounts: <code>onlinefs</code> (data scientist) and <code>srvmanager</code>
+  (data owner) are on every team and get accounts; <code>airflow</code> is on the team but
+  is filtered out before accounts are created (<code>ProjectUtils.java:361-365</code>) and
+  has none. One timing caveat: account creation runs in the lazy online-feature-store
+  setup, which runs once and returns early afterwards
+  (<code>OnlineFeaturestoreController.java:134-136</code>), and adding a service user
+  later never calls <code>createDatabaseUser</code>; a service user only has an account if
+  it was already a member when that setup first ran.</p>
+</div>
+<p>Who uses these accounts: every user-facing SQL path, including the Hopsworks backend&rsquo;s
+own preview and feature-group DDL on the caller&rsquo;s behalf. Only administrative work (grants,
+<code>INFORMATION_SCHEMA</code>, tracing and ingestion-result reads) runs as the admin
+account, which is never metered.</p>
+
+<h3>5.4 Hopsworks already talks to every RonDB cluster&rsquo;s management server</h3>
+<p>New in this revision: the inventory of the Hopsworks-side machinery that
+<a href="#install">section 10</a> builds on. All of it is in production today.</p>
+<ul>
+  <li><strong>The management-server client.</strong>
+  <code>RonDbManagementClient</code> (<code>hopsworks-common/&hellip;/util/RonDbManagementClient.java:52</code>,
+  <code>@Stateless</code>, ~500 lines) speaks the mgmd text protocol over a raw socket. It
+  already issues the <code>DATABASE QUOTA</code> family for
+  <code>ProjectQuotasController</code> (project create and delete set and drop RonDB
+  quotas through it), discovers the main cluster&rsquo;s mgmd through service discovery
+  (<code>HopsworksService.RONDB_MGMD</code>, import at <code>:38</code>), and has
+  <code>(host, port)</code> overloads (<code>setQuotas</code> at <code>:224</code>) that
+  take an explicit endpoint, which is what satellite clusters need. The <code>USER</code>
+  command family it must now also speak uses the same request and reply framing as the
+  quota commands it already sends.</li>
+  <li><strong>Cluster discovery.</strong> A satellite RonDB cluster is a Kubernetes
+  namespace labeled <code>hopsworks.ai/onlinefs-cluster</code>; Hopsworks enumerates them
+  with one API call (<code>KubeBackupController.java:74</code> defines the label,
+  <code>:503</code> lists the namespaces; shipped with the HWORKS-2638 backup API, which
+  offers per-satellite backup targets generated from exactly this list). Discovery adopts
+  every labeled namespace, so the stated platform assumption is <strong>one Hopsworks
+  installation per Kubernetes cluster</strong> (decided 2026-11-19), the same assumption
+  the backup API shipped with (its listing says so,
+  <code>KubeBackupController.java:497</code>). Two installations sharing one Kubernetes
+  cluster would each adopt the other&rsquo;s satellites, and two groups with the same name
+  would fight over the same <code>USER</code> there; the label&rsquo;s value cannot
+  distinguish owners today, since deploy.hopsworks.ai sets it to the satellite&rsquo;s own
+  namespace (<code>onlinefs_cluster_deployer.go:86</code>). If that topology ever becomes
+  real, an owner label naming the Hopsworks install namespace is the additive fix. The main
+  cluster&rsquo;s namespace is the <code>HOPS_HELM_INSTALL_NAMESPACE</code> setting
+  (<code>KubeBackupController.java:93</code>). Inside each such namespace, rondb-helm
+  creates a stable mgmd Service: <code>headless-mgmds</code>, port 1186
+  (<code>rondb-helm values.yaml:153-154</code>, <code>templates/mgmd.yaml:127</code>),
+  so a satellite&rsquo;s management server is reachable from Hopsworks at
+  <code>headless-mgmds.&lt;namespace&gt;.svc:1186</code> with no registry and no
+  configuration. For externally-managed RonDB, the chart renders an
+  <code>ExternalName</code> Service <code>mgm</code> pointing at the external mgmd
+  (<code>templates/mgmd.yaml:147</code>), reachable only if the deployment&rsquo;s networking
+  allows it (<a href="#open">section 16</a>).</li>
+  <li><strong>Reacting to membership changes.</strong> Hopsworks already runs an async
+  operation log with retries for exactly the events a group cares about: the
+  <code>OnlinefsOperationHandler</code> CDI interface
+  (<code>hopsworks-common/&hellip;/async/service/OnlinefsOperationHandler.java:21</code>)
+  delivers <code>onlineFsDbCreateUser</code> / <code>onlineFsDbRemoveUser</code>
+  callbacks (<code>:33</code>, <code>:46</code>; dispatched from
+  <code>OperationHandlerHelper.java:200</code>) whenever a member account is created or
+  removed, with the account name and an <code>is_service_user</code> flag.
+  <code>OperationLogTimer</code> retries failed handlers (10 immediate, then exponential
+  backoff), and <code>SupersetUserAccountHandler</code> is the copy template.</li>
+  <li><strong>Desired-state reconciliation.</strong> <code>TrinoReconciler</code>
+  (<code>hopsworks-common/&hellip;/trino/TrinoReconciler.java:73</code>) is the house
+  pattern for a periodic repair loop: a <code>@Singleton</code> timer on every instance
+  whose <code>@Timeout</code> body gates on <code>amIThePrimary()</code>
+  (PayaraClusterManager), so normally one Hopsworks instance reconciles, plus a Hazelcast
+  topic for an on-demand trigger. The gate is each instance&rsquo;s own view of the
+  Hazelcast membership, so it does not exclude two writers in every case (section 10).</li>
+</ul>
+</section>
+
+<section id="scenario">
+<h2>6. The scenario, and what Hopsworks already stores</h2>
+<p>In Hopsworks a <strong>project</strong> is a team&rsquo;s workspace: it has members and owns a
+<strong>feature store</strong>, the project&rsquo;s collection of <strong>feature groups</strong>
+(tables of features). A project can share its whole store, or single feature groups, with
+other projects. In RonDB a feature store is one database named after the project in lower
+case (<code>marketing</code>), and each online feature group is a table in it named
+<code>&lt;name&gt;_&lt;version&gt;</code> (<code>marketing_clicks_1</code>).</p>
+<p>The example has five projects on one RonDB cluster. Marketing has shared its feature
+store with Recommender, with Recommender2 and with Backfill, the project from which Mary
+and Mike run their backfills. Sales has shared <code>sales_orders</code>
+with Recommender.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Project</th><th scope="col">Members</th><th scope="col">Feature groups it owns</th><th scope="col">Shared with</th></tr></thead>
+  <tbody>
+    <tr><td>Marketing</td><td>Mary, Mike</td><td><code>marketing_clicks</code>, <code>marketing_campaigns</code></td><td>Recommender, Recommender2, Backfill (whole store)</td></tr>
+    <tr><td>Sales</td><td>Sam</td><td><code>sales_orders</code></td><td>Recommender (that one feature group)</td></tr>
+    <tr><td>Recommender</td><td>Alice, Ava</td><td><code>recommender_features</code></td><td>nobody</td></tr>
+    <tr><td>Recommender2</td><td>Rosa</td><td><code>recommender2_features</code></td><td>nobody</td></tr>
+    <tr><td>Backfill</td><td>Mary, Mike</td><td>none</td><td>nobody</td></tr>
+  </tbody>
+</table></div>
+<p>The group tables refer to projects by the ids Hopsworks already has.
+Here are the existing rows the examples will point at:</p>
+<figure class="erd"><img src="img/v2/existing-tables.png" alt="The existing Hopsworks rows the examples point at, with their foreign keys: api_key, users, project_team, project, feature_group, feature_store."><figcaption>Existing rows with their foreign keys. Ids are illustrative; only the columns that matter are shown. Grey italic text is explanation, not a column. The feature-store and feature-group rows locate data; groups no longer reference them, but the sharing walk-throughs do.</figcaption></figure>
+<p>The shares are in <code>shared_feature_store</code> (store 21 &rarr; projects 13, 14 and 15)
+and <code>shared_feature_group</code> (feature group 33 &rarr; project 13). RDRS already reads
+all of these tables to authenticate a key and to decide whether a read is allowed.
+Nothing in them changes.</p>
+<p>The administrator has three requirements. Group names are free text; the examples end
+in <code>_rl</code> (for &ldquo;rate limit&rdquo;) so that a group is never confused with the project
+it is named after.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Requirement</th><th scope="col">Group</th><th scope="col">Who</th><th scope="col">Cluster</th><th scope="col">Budget</th></tr></thead>
+  <tbody>
+    <tr><td>&ldquo;Recommender gets 20% of the cluster, whatever its members do.&rdquo;</td><td><code>recommender_team_rl</code></td><td>project 13</td><td>every cluster</td><td>20%</td></tr>
+    <tr><td>&ldquo;The members of project Backfill together may use at most 2%, so their backfills cannot disturb production serving.&rdquo;</td><td><code>backfill_rl</code></td><td>project 15</td><td>every cluster</td><td>2%</td></tr>
+    <tr><td>&ldquo;Recommender2 may use at most 5%.&rdquo;</td><td><code>recommender2_rl</code></td><td>project 14</td><td>every cluster</td><td>5%</td></tr>
+  </tbody>
+</table></div>
+<p>With one cluster, &ldquo;every cluster&rdquo; is just that cluster. Version 1.0 scoped the second
+and third requirements to named data (&ldquo;2% on <code>marketing_clicks</code>&rdquo;, &ldquo;5% on the
+Marketing store&rdquo;); in this version a budget bounds <em>people on a cluster</em>, not
+people on data, and the per-cluster form of the third requirement (&ldquo;5% of
+<em>Marketing&rsquo;s</em> cluster&rdquo;) is written with the cluster column in
+<a href="#deploy">section 12</a>.</p>
+</section>
+
+<section id="tables">
+<h2>7. The new tables</h2>
+<p>Two tables in the <code>hopsworks</code> database, plus one state table the installer
+writes and a one-row lock table that serializes changes to them. They refer to the
+existing rows above by id and change nothing in the existing tables. Column definitions are in the <a href="#appendix">appendix</a>.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Table</th><th scope="col">Answers the question</th><th scope="col">One row is</th></tr></thead>
+  <tbody>
+    <tr><td><code>rate_limit_group</code></td><td>Which groups exist, how big is each, and on which cluster?</td><td>One group: a name, a percentage, and a cluster (one by name, or NULL for every cluster).</td></tr>
+    <tr><td><code>rate_limit_group_project</code></td><td>Who shares the group?</td><td>One whole project (<code>project.id</code>).</td></tr>
+    <tr><td><code>rate_limit_group_cluster_state</code></td><td>Is it live?</td><td>One (group, cluster) install state, written by the installer, read by the admin page.</td></tr>
+  </tbody>
+</table></div>
+<p>Here is every row written for the three requirements:</p>
+<figure class="erd"><img src="img/v2/new-tables.png" alt="Every row written for the three requirements (teal headers) and the existing rows they reference (grey headers), with arrows from each foreign key to the row it names."><figcaption>Six rows. Teal headers are new rows, grey headers existing rows. Arrows point from a foreign key to the row it names. <code>cluster</code> NULL means every cluster. The three budgets add up to 27%, under the default 50% cap.</figcaption></figure>
+
+<h3>7.1 <code>rate_limit_group</code></h3>
+<ul>
+  <li><code>name</code> is the string RonDB meters: each targeted cluster gets a
+  <code>USER SET &lt;name&gt;</code> entry (section 10). Unique, deleted rows included:
+  deleting a group marks its row deleted and keeps the name, which is how the installer
+  recognizes the group&rsquo;s leftover objects (section 10), and recreating the name reuses
+  the row. Renaming would mean
+  dropping and recreating the RonDB entry, so the UI does not allow it.</li>
+  <li><code>budget_percent</code> is a share of a data node&rsquo;s capacity. It is stored as
+  a percentage, not as a RonDB rate, and converted at install time, because each cluster
+  converts with its own thread count (section 12). The range is 0.01 to the targeted
+  clusters&rsquo; cap, with at most two decimals (the column is <code>decimal(5,2)</code>);
+  the conversion of a two-decimal percentage is always a whole rate. Zero is refused
+  (section 11): RonDB reads a rate of 0 as unlimited.</li>
+  <li><code>cluster</code> is NULL (&ldquo;every cluster&rdquo;) or one cluster&rsquo;s name, which is its
+  Kubernetes namespace (5.4): the main cluster&rsquo;s install namespace or a satellite&rsquo;s
+  labeled namespace. The admin page offers the live list; a name that matches no
+  discovered cluster installs nowhere and shows as <em>pending</em>, never an error, so
+  a group can be created before its cluster.</li>
+</ul>
+
+<h3>7.2 <code>rate_limit_group_project</code></h3>
+<p>A row names one whole project. A group lists one or more projects, each at most once.</p>
+<ul>
+  <li>A <strong>project row is a rule, not a list.</strong> It means &ldquo;every user who has a
+  <code>project_team</code> row for this project at the moment the installer runs&rdquo;
+  (<code>team_member</code> holds an email, not a uid; every role counts;
+  <code>team_role</code> is not consulted). Hopsworks&rsquo; service users are excluded
+  from this person expansion with the existing <code>isServiceUser</code> check
+  (<code>OperationHandlerHelper.java:72-76</code>, decided 2026-11-19):
+  <code>onlinefs</code>, <code>srvmanager</code> and the configured Airflow user, never a
+  copied list. The first two are on every team with ordinary roles and real accounts, so
+  aliasing them would charge platform machinery to a team budget; the Airflow user never
+  gets an account (5.3) and is excluded for uniformity. Membership changes
+  write nothing here: when Bob joins Recommender he is covered after the next install
+  pass, and when Ava leaves she drops out the same way (section 10).</li>
+</ul>
+<p><strong>A group covers accounts: the account of every member of each listed project,
+in that project only.</strong> Project Recommender in a group means the Recommender
+account of each of its members (<code>Recommender_alice4f2</code> and
+<code>Recommender_ava3b7c0</code> today, Bob&rsquo;s once he joins), because an account
+belongs to exactly one project. A person who is a member of two projects has two
+accounts, and each follows its own project&rsquo;s group: Mary&rsquo;s
+<code>Backfill_mary01ab</code> charges <code>backfill_rl</code>, her
+<code>Marketing_mary01ab</code> charges nothing, since Marketing is in no group. The
+same account is one name on either entry point (5.3). <strong>Why projects and not API
+keys?</strong> A key has a <code>user_id</code> and no project. RDRS already turns a key
+into its owner and tags the owner&rsquo;s account in the project it acts under (section
+8), so &ldquo;is this key in a group?&rdquo; becomes &ldquo;is that account in a group?&rdquo;, and the
+answer is the same for key 501, key 502 and the key Alice creates tomorrow. Keys never
+appear in the new tables. <strong>Why projects and not accounts?</strong> The account is
+derived from (project, user) and is recomputed by the installer; storing it would be a
+second copy that drifts.</p>
+
+<h3>7.3 <code>rate_limit_group_cluster_state</code></h3>
+<p>One row per (group, cluster) the installer has acted on: <em>pending</em>,
+<em>installed</em>, <em>partial</em> (a pass stopped mid-group; the row says which
+accounts are covered and what failed), <em>refused</em> (the cap is full,
+<code>CreateDbNoAvailableRates</code>), with a timestamp and, for <em>partial</em> and
+<em>refused</em>, the failing command&rsquo;s error (<code>last_error</code>, decided
+2026-11-19). The installer writes it in the
+same pass that issues the commands (section 10), the admin page reads it (section 3).
+Version 1.0 left &ldquo;where the state is stored&rdquo; open because RDRS, in C++, would have had
+to write it back over an NDB connection; with Hopsworks as the installer it is an
+ordinary JPA row.</p>
+
+<h3>7.4 Who gets charged for what</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Who reads what</th><th scope="col">Charged to</th><th scope="col">Why</th></tr></thead>
+  <tbody>
+    <tr><td>Alice reads <code>recommender_features_1</code></td><td><code>recommender_team_rl</code></td><td>Alice is in project 13; everything she does draws from the team budget.</td></tr>
+    <tr><td>Alice reads <code>marketing_clicks_1</code></td><td><code>recommender_team_rl</code></td><td>Same. Borrowed data is no different: the budget follows the account.</td></tr>
+    <tr><td>Ava reads <code>sales_orders_1</code></td><td><code>recommender_team_rl</code></td><td>Same group; Alice and Ava share the 20%.</td></tr>
+    <tr><td>Mary, from Backfill, reads <code>marketing_clicks_1</code></td><td><code>backfill_rl</code></td><td>Project 15 is listed; everything its members do in it draws from the 2%.</td></tr>
+    <tr><td>Mary, from Backfill, reads <code>marketing_campaigns_1</code></td><td><code>backfill_rl</code></td><td>Same: the cap is on the project&rsquo;s accounts, not on a table.</td></tr>
+    <tr><td>Mary, from Marketing, reads <code>marketing_clicks_1</code></td><td>none</td><td>Marketing is in no group, and <code>Marketing_mary01ab</code> is a different account from <code>Backfill_mary01ab</code>; each follows its own project.</td></tr>
+    <tr><td>Rosa reads <code>marketing_clicks_1</code></td><td><code>recommender2_rl</code></td><td>Rosa is in project 14.</td></tr>
+    <tr><td>Rosa reads <code>sales_orders_1</code></td><td>rejected</td><td>Sales never shared with Recommender2. Authorization fails before any group is considered.</td></tr>
+    <tr><td>Sam reads <code>sales_orders_1</code></td><td>none</td><td>Sam is not in any group, so his reads are not limited.</td></tr>
+  </tbody>
+</table></div>
+<p><strong>One project, one group per cluster.</strong> Backfill&rsquo;s accounts draw from
+<code>backfill_rl</code> for everything; if a second every-cluster group also listed
+Backfill, the two would tie and Hopsworks refuses the save (section 11). The only
+sanctioned overlap is across clusters: a group that names a cluster beats a group that
+covers every cluster, <em>on that cluster only</em>, which is how &ldquo;20% everywhere but
+30% on cluster M&rdquo; is written (section 12). The precedence is resolved by the installer
+when it writes the aliases; the kernel never weighs two candidates
+(<a href="#kernel">section 13</a>).</p>
+</section>
+
+<section id="rest">
+<h2>8. The REST path (RDRS): tag the account name, nothing else</h2>
+<p>RDRS authenticates an API key and authorizes the read exactly as today, using the
+Hopsworks tables it already caches per key prefix (<code>api_key.hpp:175</code>,
+refreshed every <code>CacheRefreshIntervalMS</code>, default 180 s, with an NDB event
+watch on <code>api_key</code>). In username mode it then tags the transaction with the
+caller&rsquo;s project-user string, the same string the person&rsquo;s MySQL account is named
+(5.3). That is the whole REST-path contribution to this feature:
+<strong>RDRS carries no group code.</strong> It does not read the group tables, holds no
+group cache, and runs no sync loop; the alias installed by Hopsworks
+(<a href="#install">section 10</a>) maps the tagged name to the group inside RonDB.</p>
+<pre><code>POST /0.1.0/marketing/marketing_clicks_1/pk-read
+X-API-KEY: Qk3mZx8pL2vN7bRt.&lt;64-character secret&gt;</code></pre>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Step</th><th scope="col">Lookup</th><th scope="col">Result</th><th scope="col">Status</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Key prefix <code>Qk3mZx8pL2vN7bRt</code> &rarr; <code>api_key</code> row 501; verify the secret against the stored hash.</td><td>user_id 1004 (Alice)</td><td>exists</td></tr>
+    <tr><td>2</td><td>1004 &rarr; <code>users.email</code> &rarr; every <code>project_team</code> row with that <code>team_member</code>, any role.</td><td>member of project 13</td><td>exists</td></tr>
+    <tr><td>3</td><td>The request names database <code>marketing</code> and table <code>marketing_clicks_1</code>: is project 13 allowed to read it? Not a member of project 11; <code>shared_feature_store</code> has 21 &rarr; 13.</td><td>allowed</td><td>exists</td></tr>
+    <tr><td>4</td><td><code>setUserId("Recommender_alice4f2")</code> on the transaction (username mode: <code>clip31</code> of the caller&rsquo;s own project and username).</td><td>tagged</td><td>exists on the branch</td></tr>
+    <tr><td>5</td><td>Inside RonDB: the name resolves to Alice&rsquo;s alias; the alias&rsquo;s target is the <code>USER recommender_team_rl</code>; the work is charged there.</td><td>metered</td><td>new (sections 9, 13)</td></tr>
+  </tbody>
+</table></div>
+<p>The other keys of the cast walk the same way: keys 501 and 502 both belong to Alice
+and land on the same alias, as will a third key she creates tomorrow. Where one person&rsquo;s
+store share is received into several of their projects, the username branch tags the
+lowest recipient project id, so the request charges that project&rsquo;s group (7.2);
+which of the person&rsquo;s accounts a shared read through a key charges is RDRS&rsquo;s
+choice, the same for every key the person holds, and the v1.0 open decision about that
+interaction disappears.</p>
+<p>Version 1.0 carried an alternative here: RDRS reads the group tables, builds
+person-to-group and data-to-group maps, and picks the group per request. It was rejected
+on 2026-11-13 (one mechanism must cover both entry points) and is gone from this
+version; the v1.0 document records it.</p>
+</section>
+
+<section id="sql">
+<h2>9. The SQL path, and why RonDB maps the name</h2>
+
+<h3>9.1 The MySQL server cannot pick the group</h3>
+<p>The server tags the account name, and the account decodes to (project, user) (5.3).
+But the server cannot decide which group that person is in: it would need the group
+tables, the Hopsworks membership expansion and an event-driven cache of them, which is a
+Hopsworks-metadata cache rebuilt inside mysqld (the closest existing template, the
+index-statistics listener on <code>ndb_index_stat_head</code>,
+<code>ha_ndb_index_stat.cc:1839</code>, shows it can be done and how much machinery it
+is). ClusterJ, which is metered too (5.2), would need a second copy. And the tag is
+fixed once per transaction (5.2), so whatever mapping is used must be a property of the
+name, not of the statement.</p>
+
+<h3>9.2 What every path has in common: the tagged name</h3>
+<p>Every entry point tags the transaction with the same kind of string, a project-scoped
+account name: REST and SQL tag the caller&rsquo;s project-user account, and a ClusterJ
+application tags the name it sets, which for OnlineFS ingestion (phase 2) is the
+producing user&rsquo;s project-user account. The data nodes resolve that name to a dictionary object
+when the transaction starts. So the one place a &ldquo;this person&rsquo;s work charges that group&rdquo;
+mapping covers REST, SQL and ClusterJ at once is the dictionary itself: an object under
+the person&rsquo;s account name whose only job is to point at the group&rsquo;s <code>USER</code>.
+That is the <strong>alias</strong>, specified in <a href="#kernel">section 13</a>.</p>
+<figure class="erd"><img src="img/v2/kernel-resolution.png" alt="Dbtc resolves the tagged account name Backfill_mary01ab through its alias to the USER backfill_rl; a second example resolves Recommender_alice4f2 to recommender_team_rl."><figcaption>What the data node does with Mary&rsquo;s tag and with Alice&rsquo;s. An alias names one target <code>USER</code>; the work is charged there. A plain <code>USER</code> has no alias step and is charged directly.</figcaption></figure>
+
+<h3>9.3 Mary&rsquo;s statement, step by step</h3>
+<pre><code>mysql -u Backfill_mary01ab -p &hellip;
+mysql&gt; SELECT * FROM marketing.marketing_clicks_1 WHERE click_id = 42;</code></pre>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Step</th><th scope="col">What happens</th><th scope="col">Result</th><th scope="col">Status</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Mary logs in with her Backfill account; the server&rsquo;s security context holds <code>Backfill_mary01ab</code>.</td><td>account known</td><td>exists</td></tr>
+    <tr><td>2</td><td>The handler starts an NDB transaction and calls <code>setUserId("Backfill_mary01ab")</code>.</td><td>tagged</td><td>exists</td></tr>
+    <tr><td>3</td><td>The NDB API&rsquo;s name cache maps the name to a dictionary object id. Today only <code>USER</code> objects are in that cache; aliases join it.</td><td>id of the alias</td><td>exists; aliases listed</td></tr>
+    <tr><td>4</td><td><code>TCKEYREQ</code> arrives at Dbtc with that id.</td><td>id</td><td>exists</td></tr>
+    <tr><td>5</td><td>The object is an alias. Its target is the <code>USER backfill_rl</code>.</td><td><code>USER backfill_rl</code></td><td>new</td></tr>
+    <tr><td>6</td><td>Dbtc records that <code>USER</code> as the transaction&rsquo;s sticky record (<code>ApiConnectRecord::m_queuedDatabasePtrI</code>) and forwards it to Dblqh, which charges 1.25 &micro;s plus data read.</td><td>charged</td><td>exists</td></tr>
+  </tbody>
+</table></div>
+<p>Step 5 is the only new work on the request path, and only for names that are aliases:
+one indirection when the transaction starts, no rule evaluation, no table comparison. The same walk for
+other sessions:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Session</th><th scope="col">Tag</th><th scope="col">Alias target</th><th scope="col">Charged to</th></tr></thead>
+  <tbody>
+    <tr><td>Mary, SQL from Backfill, any table she may read</td><td><code>Backfill_mary01ab</code></td><td><code>backfill_rl</code></td><td><code>backfill_rl</code></td></tr>
+    <tr><td>Mary, SQL from Marketing</td><td><code>Marketing_mary01ab</code></td><td>no alias</td><td>unmetered: Marketing is in no group</td></tr>
+    <tr><td>Alice, SQL</td><td><code>Recommender_alice4f2</code></td><td><code>recommender_team_rl</code></td><td><code>recommender_team_rl</code></td></tr>
+    <tr><td>Alice, REST, RDRS in username mode</td><td><code>Recommender_alice4f2</code></td><td>the same alias as her SQL session</td><td><code>recommender_team_rl</code></td></tr>
+    <tr><td>Rosa, SQL</td><td><code>Recommender2_rosa9e1f</code></td><td><code>recommender2_rl</code></td><td><code>recommender2_rl</code></td></tr>
+    <tr><td>Sam, SQL</td><td><code>Sales_sam00035</code></td><td>no alias</td><td>unmetered, as today</td></tr>
+    <tr><td>Hopsworks backend, grants and schema reads</td><td>admin account</td><td>no alias</td><td>unmetered, by design</td></tr>
+  </tbody>
+</table></div>
+
+<h3>9.4 One mechanism for every entry point</h3>
+<p>The decision of 2026-11-13 (one mechanism must cover both entry points; no REST-only
+intermediate step) carries over unchanged and now extends to ClusterJ (5.2, 13.4), and
+this version makes it cheaper: with
+budgets no longer scoped to data, the alias needs no rules, Dbtc needs no per-table
+state, and the mapping each cluster holds is exactly one pointer per member account.
+The whole flow is the pair of pictures in <a href="#flow">section 2</a>.</p>
+</section>
+
+<section id="install">
+<h2>10. Hopsworks installs the groups</h2>
+<p>Tagging a transaction <code>Recommender_alice4f2</code> does nothing unless the
+cluster has that alias, and the cluster can have the alias only once it has the group&rsquo;s
+<code>USER</code>. The rows in Hopsworks therefore have to become management commands on
+the right clusters, and this is part of the design.</p>
+<p><strong>Hopsworks is the installer.</strong> It owns the tables, it already speaks
+the management protocol to RonDB in production, it already discovers every cluster, and
+it already has the retry and reconcile frameworks (5.4). One primary-gated writer
+replaces the leaderless fleet of RDRS sync loops that version 1.0 coordinated with
+version counters, two-run delete grace and idempotent-conflict rules; most of that
+section disappears because concurrent writers with stale snapshots become a short,
+rare window whose effects a later pass repairs (below). Version 1.0&rsquo;s stated reasons for RDRS, no cluster registry
+and no Hopsworks-to-cluster path, were both wrong by the time they were written: the
+namespace label and <code>RonDbManagementClient</code> predate the design
+(header note; 5.4).</p>
+<p>The install pass, given a cluster and the group rows:</p>
+<div class="example">
+  <ol>
+    <li><strong>Discover the clusters.</strong> The main cluster
+    (<code>HOPS_HELM_INSTALL_NAMESPACE</code>) plus every namespace labeled
+    <code>hopsworks.ai/onlinefs-cluster</code> (5.4). Each cluster&rsquo;s mgmd endpoint is
+    <code>headless-mgmds.&lt;namespace&gt;.svc:1186</code>. With multi-region enabled, the
+    secondary region&rsquo;s RonDB is one more target, mirrored the way database quotas
+    are: every quota command goes to the main RonDB and then to the secondary
+    region&rsquo;s, found by service discovery in that region
+    (<code>RonDbManagementClient.java:144-147</code>, <code>:151-189</code>). It receives
+    the groups the main RonDB receives, converts with its own thread count, has its own
+    state rows, and gets the same ownership and repair (below). Each regional write is
+    its own call with its own result, through the client&rsquo;s per-endpoint methods: the
+    existing quota wrappers fire both regions but discard the second response
+    (<code>RonDbManagementClient.java:194-202</code>), which cannot feed per-target state
+    rows. The state rows are keyed by a <em>stable</em> target identity: the namespace
+    for a discovered cluster, and <code>region:&lt;region name&gt;</code> for each
+    region&rsquo;s RonDB, both regions, when multi-region is enabled. With multi-region
+    on, the main RonDB <em>is</em> the primary region&rsquo;s and is keyed
+    <code>region:&lt;its region name&gt;</code>, never by namespace, so one physical
+    cluster never holds two identities; enabling multi-region on an existing install
+    re-keys it, the pass writing rows for the region key and deleting rows whose
+    namespace target left the desired set. Region names stay with
+    their physical cluster; the active and secondary <em>roles</em> swap on failover
+    (<code>MultiRegionWatchdog.java:125-129</code>), so a role must never be a key, and
+    a failed judge poll, which leaves the placeholder name
+    <code>could-not-poll-judge</code> in the role fields, must never reach a state row.
+    The pass itself runs
+    only in the primary region, where <code>amIThePrimary()</code> can answer true; in
+    the secondary region it answers false (<code>PayaraClusterManager.java:144-151</code>).
+    After a failover the new primary region&rsquo;s installer reconciles both, and no state
+    row changes meaning because the keys name regions, not roles. One failover case is an
+    accepted residual risk: the group tables reach the secondary region by asynchronous
+    binlog replication (the replica appliers pull from the binlog servers; nothing in the
+    chart enables semi-synchronous replication), while the pass installs the kernel
+    objects in both regions directly. A group saved just before a failover can therefore
+    be missing from the new primary&rsquo;s tables while its <code>USER</code> and aliases
+    already sit in both regions&rsquo; RonDB; objects whose row never arrived match nothing
+    in the ownership test and are never touched, so they keep their budget until an
+    operator drops them. A diagnostic read compares each target&rsquo;s
+    <code>USER LIST</code> and <code>USER ALIAS LIST</code> against the expected set and
+    shows the unmatched objects on the admin page; without provenance it cannot tell a
+    lost-row orphan from an operator&rsquo;s own object, which the operator contract keeps
+    recognizable by name (section 10). The failover test saves a group, fails over
+    before it replicates, and asserts the objects are reported.</li>
+    <li><strong>Pick this cluster&rsquo;s groups.</strong> Groups whose <code>cluster</code>
+    is NULL or equal to this cluster&rsquo;s name. Where one project is listed by both a
+    named-cluster group and an every-cluster group, the named one wins in that cluster&rsquo;s RonDB
+    (7.4): the project&rsquo;s accounts&rsquo; aliases here point at it. A group&rsquo;s <code>USER</code>
+    is desired on a cluster unless a named group has taken everyone it covers there: a
+    named group on its cluster, and an every-cluster group on every cluster where at
+    least one of its accounts is <em>not</em> overridden, or whose projects have no
+    members yet, since an empty group is a reservation for the members to come and keeps
+    its budget (section 11). A fully overridden every-cluster group therefore
+    has no <code>USER</code> on that cluster and its budget is not allocated there, which
+    is what makes the override idiom save capacity, since a <code>USER</code> holds its
+    budget while idle (section 14); a partially overridden one keeps its
+    <code>USER</code> for the uncovered members. When an edit or a membership change
+    makes a <code>USER</code> undesired on a cluster, the pass drops it there in the
+    release phase of the command order (below), freeing its rate.</li>
+    <li><strong>Expand Who into account names.</strong> A project row becomes one
+    account per member, <code>clip31(projectname + "_" + username)</code> for each of
+    the project&rsquo;s <code>project_team</code> rows, excluding Hopsworks&rsquo; service
+    users, <code>onlinefs</code>, <code>srvmanager</code> and the configured Airflow user
+    (7.2). A member&rsquo;s accounts in other projects are not touched.</li>
+    <li><strong>Convert each percentage</strong> using this cluster&rsquo;s data-node thread
+    count: with 20 threads, 20% &rarr; 4,000,000 (section 14). The thread count, the
+    configured cap percent and the allocated total are read
+    once per pass from the cluster itself and never cached across passes,
+    so a resized cluster is reconverted by the next pass that reads it. After a restart
+    onto <em>fewer</em> threads, or with a lowered cap, the already-allocated total can
+    exceed the new cap, a state the restart itself permits, and every data node then
+    refuses whatever would grow its total, with error 1235 (create) or 1236 (alter), and
+    accepts everything else (section 14). The pass compares the observed allocated total,
+    every <code>USER</code> allocation including operator-owned ones plus database
+    quotas, against the cluster&rsquo;s configured cap before issuing anything, and
+    while it is exceeded issues no raise and no create of a rated <code>USER</code>
+    there and marks those groups <em>refused</em> naming the condition. Drops,
+    decreases and alias <code>SET</code>s, which never grow the total, still run,
+    membership recomputes included, so lowering or deleting a group brings the cluster
+    back under its cap without hand intervention, and the next pass issues the raises
+    (decided 2026-12-09). Kernels without the single cap assert on such changes past the
+    cap (section 16), but they cannot answer <code>USER CAPACITY</code>, and a cluster
+    whose capacity cannot be read gets no command at all (below). The read is one new
+    management command (decided 2026-11-19):
+    <code>USER CAPACITY</code> (13.3), answered by each
+    cluster&rsquo;s management server from Dbdict, returns the per-node thread count, the
+    configured cap percent (section 14) and the currently allocated total, the
+    kernel&rsquo;s own counter covering every <code>USER</code> allocation, operator
+    entries and database quotas included. Every target answers it over the mgmd endpoint
+    discovery already provides (5.4), main cluster, secondary region and satellites
+    alike, with no per-cluster credentials, and the guard above uses the same
+    answer&rsquo;s allocated total. The main cluster&rsquo;s <code>ndbinfo.threads</code>
+    JDBC read and the region-addressed admin connection
+    (<code>OnlineFeaturestoreFacade.establishAdminConnection(region, &hellip;)</code>)
+    remain available but are no longer needed for this. A cluster whose capacity cannot
+    be read stays <em>pending</em>: the command fails while any data node is not
+    started or runs a release without it (13.3).</li>
+    <li><strong>Read back and fix the differences</strong>, in group-id order so a cap
+    refusal is deterministic: <code>USER LIST</code> and <code>USER ALIAS LIST</code>,
+    then
+    <pre><code>USER SET recommender_team_rl --rate-per-sec=4000000
+USER SET backfill_rl         --rate-per-sec=400000
+USER SET recommender2_rl     --rate-per-sec=1000000
+USER ALIAS SET Recommender_alice4f2  --target=recommender_team_rl
+USER ALIAS SET Recommender_ava3b7c0  --target=recommender_team_rl
+USER ALIAS SET Backfill_mary01ab     --target=backfill_rl
+USER ALIAS SET Backfill_mike7c3d     --target=backfill_rl
+USER ALIAS SET Recommender2_rosa9e1f --target=recommender2_rl</code></pre>
+    A changed budget becomes <code>USER ALTER</code>; a deleted group (its row marked
+    deleted) becomes <code>USER DROP</code> plus <code>USER ALIAS DROP</code> for every
+    alias targeting it; an account
+    no longer covered loses its alias; an account that moved between groups gets
+    <code>USER ALIAS DROP</code> then <code>SET</code> (13.3). A group that is
+    <em>refused</em> on a cluster (a wrong-kind name collision, the sum rule of section
+    11 or a raise held while a node is over its cap, step 4) never removes metering an account
+    already has. A refused group naming the cluster is narrowed to what it holds there,
+    the accounts aliased to its existing <code>USER</code> and none without one, and the
+    coverage of step 2 is recomputed with it so narrowed: the every-cluster group
+    listing the project takes the other accounts, and gets its <code>USER</code> back
+    where a full override had released it, so a refused override costs those accounts
+    the old limit, not the metering. A refused every-cluster group has no group behind
+    it, so a move to it, or the replacement of an operator&rsquo;s alias (below) for it,
+    is withheld, unless the old target <code>USER</code> is itself being dropped, which
+    needs the alias gone first (13.3): the account keeps the alias it has and stays
+    metered where it is, and its old group shows <em>partial</em> with a note naming the
+    reason. The diff is per name, and
+    nothing is dropped to be re-added: editing a Who list from {Backfill, Sales} to
+    {Backfill, Marketing} sends one <code>USER ALIAS DROP Sales_sam00035</code> and two
+    <code>USER ALIAS SET &hellip; --target=backfill_rl</code>, for
+    <code>Marketing_mary01ab</code> and <code>Marketing_mike7c3d</code>, and the
+    Backfill aliases are not touched, so Mary&rsquo;s and Mike&rsquo;s backfills are metered
+    throughout.
+    <strong>Order on each cluster:</strong> alias drops, then <code>USER DROP</code>s, then
+    rate-lowering <code>USER ALTER</code>s, then <code>USER SET</code>s and rate-raising
+    <code>ALTER</code>s in group-id order, then alias
+    <code>SET</code>s in group-id order. Drops go first because a moved alias must be
+    dropped before its <code>SET</code> (13.3), because the kernel refuses a
+    <code>USER DROP</code> while aliases still point at the target (13.3), and because every alias and
+    <code>USER</code> holds a dictionary object slot (13.5): freeing slots before taking
+    new ones keeps a pass that replaces many members from running out midway. Rate
+    releases go before rate consumers for the same reason applied to the budget pool:
+    the cluster checks creates and raises against its configured cap
+    (section 14, default 50%), while a lowering is never refused, so freed rate must be released
+    before anything needs it; a create or raise still refused after all releases is
+    re-planned once within the pass, and refused for the pass if it fails again. Aliases carry
+    no budget, so their order never affects the cap; budget changes keep group-id
+    order so a cap refusal always lands on the same group. One state is not repairable
+    by ordering: a total already past the cap, from database quotas and operator entries
+    sharing the pool or from a restart onto fewer threads (a restart never refuses);
+    the pass then records <em>refused</em> (error 1235 for a create, 1236 for an alter) and the page shows it,
+    rather than retrying silently forever. The single cap decided in section 14 keeps
+    legality history-independent: every configuration the cluster accepts can be
+    reinstalled from scratch, and under section 11&rsquo;s sum rule Hopsworks never
+    builds a total past the cap itself, so the <em>refused</em> handling is a backstop
+    for the shared pool only. Version 1.0 ran the drops last,
+    behind a two-run grace, because several writers could hold stale snapshots; a
+    primary-gated writer needs neither, because a drop sent from a stale snapshot is
+    undone by a later pass like any other stale command (below).</li>
+    <li><strong>Record the state</strong> per (group, target) in
+    <code>rate_limit_group_cluster_state</code>: <em>installed</em> on success,
+    <em>partial</em> when the pass stopped mid-group, <em>refused</em> when the cluster
+    rejects the rate (the cap), <em>pending</em>
+    otherwise, including for a cluster that is unreachable or not yet discovered.
+    <em>Installed</em> means the desired specification, the converted rate and the alias
+    assignments, was applied by a successful pass. A pass that stops mid-group records
+    <em>partial</em> with what is actually enforced (the applied rate and the covered
+    accounts), the first failed command with its error code and message
+    (<code>last_error</code>), and when it was observed, so the page never shows a
+    half-applied group as simply installed; the admin reads, say, &ldquo;rate 2%
+    installed, Mary covered, Mike not, alias <code>SET</code> failed with 721, last
+    attempt 12:03&rdquo;. There is no undo and no give-up: tearing down the commands that
+    succeeded would strip metering from the covered members because one failed, and
+    every later pass retries just the missing piece, so <em>partial</em> clears by
+    itself once the cause is gone (decided 2026-11-19). <code>last_error</code> is
+    cleared by a fully successful pass and also filled for <em>refused</em>, so a
+    refusal names its reason.</li>
+  </ol>
+</div>
+<p>When the pass runs:</p>
+<ul>
+  <li><strong>On save and delete</strong> of a group (section 11): the controller triggers
+  an immediate pass for the affected clusters; the admin sees <em>installed</em> within
+  seconds, not at the next tick.</li>
+  <li><strong>On membership change</strong>: the operation-log handler (5.4) receives the
+  member account&rsquo;s create or remove with the account name already computed and
+  enqueues a recompute of that one account, every affected cluster. The enqueue sits in
+  the facade methods that write the membership row, in the same transaction as the row
+  write, which also bumps the revision of every group that lists the project, so the
+  rollback paths of a failed member add trigger it too, and a crash can never remove a
+  member without the recompute following. The recompute runs through the same
+  primary-gated writer as every other change (below) and issues just the affected
+  <code>USER ALIAS</code> commands, with the framework&rsquo;s retries; a burst of changes
+  coalesces into one recompute per cluster. It needs no tie check and no cap check: the
+  account belongs to exactly one project, so no membership change can make two groups
+  claim it, and the set of groups whose <code>USER</code> a cluster needs (step 2)
+  depends only on the group definitions, never on who is in the projects. A group
+  listing the project picks up the new member here, minutes before any periodic
+  pass, with one exception read from the cluster&rsquo;s <code>USER LIST</code>: a group
+  naming the cluster whose <code>USER</code> is missing there, or below the rate its
+  budget asks for, takes no new account. The recompute narrows it as the pass narrows a
+  refused group, to the touched accounts already aliased to it, so a joiner falls back to
+  the every-cluster group listing the project; once the group&rsquo;s rate is in, the next
+  pass moves the joiner to it. A <code>USER</code> above its rate is not narrowed, since
+  the pass never refuses a decrease.</li>
+  <li><strong>On a timer</strong>: the reconciler (TrinoReconciler pattern, primary-gated
+  <code>@Singleton</code>, 5.4) replays the full pass on every cluster, repairing
+  entries lost to a cluster restore, a manual drop, a missed event, a stale command or a
+  cluster that was unreachable earlier, dropping the objects of deleted groups that a
+  cluster still holds, and installing groups onto a satellite that has just appeared
+  under the label.</li>
+</ul>
+<ul>
+  <li><strong>Idempotent and primary-gated, eventually repaired.</strong>
+  A repeated <code>USER ALIAS SET</code> with the same target is a no-op, and a
+  <code>USER SET</code> on an existing name is refused, usually with 721, but with 1235
+  when the rate check fires first (it runs before the duplicate-name check,
+  <code>Dbdict.cpp:33561</code> before <code>:33632</code>), so the pass classifies name
+  collisions from the lists it already holds and treats either refusal as a trigger to
+  re-read rather than a verdict; an
+  immediate pass racing the periodic one is therefore harmless. Only the primary instance writes:
+  the installer checks <code>PayaraClusterManager.amIThePrimary()</code> before each
+  management command
+  (<code>hopsworks-common/&hellip;/util/PayaraClusterManager.java:141-169</code>). The
+  check narrows concurrent writers to a short window and does not close it. An instance
+  that pauses between the check and the send (a garbage-collection pause, a network
+  stall) can send its command after another instance has become primary and acted, and
+  during a Hazelcast split every instance that sees fewer than two members answers that
+  it is the primary (<code>:155-156</code>). RonDB has no way to refuse such a stale
+  command, and this design accepts the risk instead of fencing it: a later pass
+  lists each cluster again and converges every object the installer owns back to the
+  tables. The guarantee is eventual repair, not a time bound: the repairing pass is the
+  first one that starts after the stale command has landed, completes its reads, and
+  finds the correction feasible under the caps (section 14). A command that lands after
+  a pass&rsquo;s <code>LIST</code> survives that pass and is caught by the one after; a
+  split that persists can keep producing conflicting commands until it heals; a failed
+  read or an unreachable cluster defers repair by design. Three delays also compose on
+  top of the repair itself and should not be conflated: the reconciler interval (when a
+  pass is requested), the pass&rsquo;s own execution time, and the client name-cache refresh
+  (up to 60 s, section 13). The v1.0 multi-writer rules (version-counter
+  short-circuit, two-run delete grace, staleness ties) are still not needed.</li>
+  <li><strong>Deletes are grounded, not grace-counted.</strong> The installer reads the
+  group tables in the same transaction-consistent store it is about to reconcile from,
+  and reads them again on every pass, so a drop decided from an older snapshot by a stale
+  instance is repaired like any other stale command. Two rules
+  carry over from v1.0: drop only what the installer owns, and never drop anything in a
+  pass whose reads failed; an unreachable cluster or a failed query skips the cluster and
+  leaves state <em>pending</em>.</li>
+  <li><strong>Ownership is decided against the group table, deleted rows
+  included.</strong> A <code>USER</code> is the installer&rsquo;s when its name is a
+  <code>rate_limit_group.name</code>, of a live or a deleted row; an alias is the
+  installer&rsquo;s when its <em>target</em> is. That is what lets an edit drop a removed
+  member: Sales&rsquo; Who row is gone after the edit, but Sam&rsquo;s alias still points at
+  <code>backfill_rl</code>, which is in the table, so the pass drops it. The same test
+  clears a live group off a cluster it no longer covers: when its cluster field changed,
+  when a stale command installed it elsewhere, or when the name was recreated with a
+  different cluster while one was unreachable, the pass on the no-longer-covered cluster
+  finds owned objects with no desired counterpart and drops them. Deleting a
+  group never removes its row: the row is marked deleted (appendix), and every pass drops
+  the deleted group&rsquo;s <code>USER</code> and every alias targeting it, on every
+  cluster that still holds them. A cluster the delete&rsquo;s immediate pass cannot reach is
+  therefore cleaned when a later pass reaches it, and a <code>USER</code> that a stale
+  command re-created after the drop is dropped again by a later pass. Recreating a
+  deleted name reuses its row. Every read of the groups (the admin list, the Who
+  expansion, the no-ties check) skips deleted rows. The contract with operators: they may
+  create their own <code>USER</code> and alias objects under names that are not in the
+  table, and the installer never touches those; they do not change the installer&rsquo;s
+  objects by hand. An alias is protected by its <em>target</em>, not its own name: an
+  alias an operator points at a group&rsquo;s <code>USER</code> becomes the installer&rsquo;s and
+  is dropped by a later pass as not part of the desired set. One exception reaches into
+  their objects: when a group must map an
+  account that already has an alias an operator created, the installer replaces that
+  alias, and the replacement is a <code>USER ALIAS DROP</code> followed by a
+  <code>SET</code>, because a <code>SET</code> naming a different target is refused
+  (13.3); between the two commands the account briefly charges nothing, and while the
+  group is <em>refused</em> on that cluster the replacement is withheld (step 5). The contract
+  also cuts the other way, and the page help says so: <strong>creating a group claims an
+  existing <code>USER</code> of the same name</strong>. The name enters the table, so the
+  <code>USER</code> and every alias targeting it become the installer&rsquo;s on the next
+  pass, which alters the <code>USER</code> to the group&rsquo;s rate and converges the
+  aliases; the dry run on the save dialog (section 3) shows the claim before it happens.
+  When the group&rsquo;s name exists as an <em>alias</em> instead, nothing can be claimed:
+  <code>USER</code>s and aliases share one name space (13.1), the create is refused as a
+  duplicate name, and altering across kinds is refused too. The pass stops that
+  group&rsquo;s sequence and writes <em>refused</em> naming the colliding alias; the admin
+  deletes the refused group and creates one under a different name (a group&rsquo;s name is
+  immutable, 7.1), or the operator drops the alias. The installer never drops an
+  unowned alias to free a name.</li>
+  <li><strong>Propagation delay.</strong> A saved group is live after its immediate pass
+  plus the client name-cache refresh (up to 60 s, section 13). A new member is live after
+  the operation-log handler fires. Until then that traffic runs unlimited and the page
+  shows <em>pending</em>; a limit appearing late is the designed failure mode, a limit
+  outliving its group is not, and when a stale command causes one it lasts until the
+  first repair pass that completes after it (above).</li>
+  <li><strong>Unreachable clusters.</strong> A cluster whose mgmd Hopsworks cannot reach,
+  which includes externally-managed RonDB without network access to its mgmd, keeps its
+  groups <em>pending</em> and is retried by the reconciler. This matches what database
+  quotas already do for such clusters (<a href="#open">section 16</a>).</li>
+</ul>
+</section>
+
+<section id="rules">
+<h2>11. Rules when saving and deleting</h2>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Rule checked by Hopsworks on save</th><th scope="col">Example</th></tr></thead>
+  <tbody>
+    <tr><td>A Who row names one project; a group lists at least one project, and the same project at most once, so an edit that removes every Who row is refused (Delete group removes a group).</td><td>A group with no project. Rejected.<br><br>A group listing project 15 twice. Rejected.</td></tr>
+    <tr><td>No ties: two groups with the same cluster scope may not list the same project. A project is in at most one every-cluster group and, per named cluster, in at most one group naming that cluster. A named-cluster group and an every-cluster group may overlap: the named one wins on its cluster (7.4).</td><td>Group X: {project 15}, every cluster. Group Y: {project 11, project 15}, every cluster. Project 15 is in both. Rejected.<br><br>Group X: {project 13}, every cluster, 20%. Group Z: {project 13}, cluster M, 30%. Allowed: on M the members charge Z, elsewhere X.</td></tr>
+    <tr><td>Budget between 0.01 and the configured cap of every targeted cluster (section 14, default 50%), with at most two decimals, as the table stores it. Zero is refused: RonDB reads a rate of 0 as <em>unlimited</em> (section 14), the opposite of what a zero budget would mean. RonDB will not accept one entry above its cap.</td><td>A group at 60% on a cluster with the default cap. Rejected.<br><br>A group at 0%. Rejected: 0 would run unlimited.</td></tr>
+    <tr><td>On every cluster, a save is refused when the budget sum it leaves exceeds both that cluster&rsquo;s configured cap (section 14, default 50%) and the sum before the save, the kernel&rsquo;s own test (section 14), counting exactly the groups whose <code>USER</code> is desired there (section 10 step 2): a named group on its cluster, and an every-cluster group on every cluster where at least one of its accounts is not overridden, or whose projects have no members yet, since an empty group is a reservation and keeps its <code>USER</code>. A full override (7.4) counts only the named group there; a partial override counts both, because the overridden group&rsquo;s <code>USER</code> must still exist for its uncovered members, and a <code>USER</code> holds its budget while idle. Enforced on save against each cluster whose cap is readable; a cluster whose cap cannot be read does not block the save and is not guessed at, since save validity must not depend on connectivity (section 16 item 1): the group stays <em>pending</em> there as it already would, and the installer re-checks the sum against the real cap before issuing (section 10), recording <em>refused</em> naming the sum rule when it does not fit. So a save Hopsworks accepts either fits each cluster it could see or lowers a sum that was already past the cap (after a lowered cap or a restart onto fewer threads), and every configuration that fits can, under the single cap of section 14, always be reinstalled from scratch.</td><td>Groups at 30% and 25%, both on every cluster, caps at the default. The second save is rejected: 55% on each cluster.<br><br>The three example groups (27%) on a cluster whose cap was lowered to 20%: lowering <code>recommender2_rl</code> from 5% to 3% is accepted (25%, down from 27%); raising any budget is rejected.</td></tr>
+    <tr><td>The group name may not equal any account name the group would alias: the <code>USER</code> and that member&rsquo;s alias would collide in RonDB&rsquo;s shared namespace and leave the group permanently <em>partial</em>. Checked over the group&rsquo;s own expansion at save; a collision a later join creates surfaces as <em>partial</em> with the error.</td><td>Group <code>Recommender_alice4f2</code> covering Alice. Rejected: her alias would need the group&rsquo;s own name.</td></tr>
+    <tr><td>The cluster name, when set, should name a discovered cluster; a free-text name is accepted but flagged.</td><td>A group on cluster <code>mrketing</code> (typo). Saved, shown <em>pending</em> with a &ldquo;no such cluster&rdquo; hint.</td></tr>
+  </tbody>
+</table></div>
+<p>The no-ties check never runs when someone joins or leaves a project, because a
+membership change cannot create an overlap: an account belongs to exactly one project, so
+a group for project 13 and a group for project 11 stay valid when Alice joins Marketing.
+Her new Marketing account follows Marketing&rsquo;s group and her Recommender account keeps
+following Recommender&rsquo;s. A membership change only creates or drops that one account&rsquo;s
+alias (section 10); it is never refused on the groups&rsquo; account (section 16 item 3,
+decided 2026-11-23).
+Whether all budgets <em>add up</em> under a cluster&rsquo;s cap is enforced by Hopsworks
+at save time (the sum rule above); RonDB&rsquo;s own cap remains the backstop,
+since database quotas and operator-created entries share the same pool, and a backstop
+refusal from the cluster is surfaced as the <em>refused</em> state.</p>
+<p>Who may create groups is a product decision; they live under Hopsworks
+administration, and nothing in the model requires more than one role.</p>
+<h3>What happens when something is deleted</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Deleted</th><th scope="col">Example</th><th scope="col">Result</th></tr></thead>
+  <tbody>
+    <tr><td>A group</td><td>Admin deletes <code>backfill_rl</code>.</td><td>Its Who rows and state rows are deleted and its row is marked deleted. The immediate pass runs <code>USER DROP</code> and drops the aliases; later passes repeat the drop on any cluster that still holds them. The pass recomputes the members&rsquo; assignments: an account another group still covers (an every-cluster group listing the project, say) gets its alias repointed there; an account no group covers falls back to unmetered.</td></tr>
+    <tr><td>A user</td><td>Mike leaves the company: he is removed from his projects, then an administrator deletes user 1002 (a delete is accepted only for a user in no projects).</td><td>Leaving the projects already dropped his aliases through the membership recompute. The user delete touches no group row: groups list projects, not users. <code>backfill_rl</code> now covers only Mary&rsquo;s Backfill account. Harmless.</td></tr>
+    <tr><td>The project that is a group&rsquo;s only Who row</td><td>The Data Owner deletes project Recommender2, the only Who row of <code>recommender2_rl</code>.</td><td>The group is deleted with it, in the same transaction: its state rows are deleted and its row is marked deleted, exactly as a group delete does, and the delete&rsquo;s immediate pass drops its <code>USER</code> and aliases. When a Hopsworks administrator deletes the project, the confirmation names the group beforehand; the Data Owner&rsquo;s delete shows no such notice (see below).</td></tr>
+    <tr><td>Nothing, but membership changes</td><td>Bob joins Recommender.</td><td>No group rows change. The operation-log handler sees Bob&rsquo;s new account and enqueues his recompute; the writer, because project 13 is in group 1, issues his <code>USER ALIAS SET</code>; his keys and SQL logins are covered from that moment.</td></tr>
+    <tr><td>A cluster</td><td>The satellite namespace for cluster M is torn down.</td><td>Groups naming M show <em>pending</em> (not discovered). Nothing is dropped anywhere else; recreating the namespace reinstalls on the next reconcile.</td></tr>
+  </tbody>
+</table></div>
+<p>A group that loses its last Who row to a delete is deleted, because a group that
+covers nobody would keep its budget counted against the cap for nothing. The rule
+fires only on these hard deletes: a group whose members merely left their projects keeps
+its row and its budget, visible on the page, until an administrator edits or deletes it. The rule
+lives in the backend, so every caller gets it. A project is deleted by its Data Owner
+through <code>POST /project/{projectId}/delete</code>
+(<code>hopsworks-api/&hellip;/project/ProjectService.java:768-786</code>), from the UI, the
+REST API or the Python client. The entry point cannot host the rule: every controller
+on that chain runs without a transaction
+(<code>TransactionAttributeType.NEVER</code>), the project row is removed only after the
+filesystem cleanup succeeds, and each facade call commits on its own. The rule therefore
+lives where the row actually dies, in the final facade transaction:
+<code>ProjectFacade.removeProject</code> (its own short transaction,
+<code>em.remove</code> at <code>:568</code>).
+Inside that transaction the backend finds the groups whose only Who row the row&rsquo;s
+cascade removes, deletes their state rows, marks them deleted, and then removes the
+project row; the FK cascade removes the Who row itself. Placing it there covers
+every route by construction: the owner delete, the admin delete, the admin force
+cleanup, and the removal of a project whose creation failed, all of which end in the
+same facade call. The project-delete confirmation in the UI names those
+groups to a Hopsworks administrator only, because the only read of them is the
+administrator&rsquo;s cascade read
+(<code>GET /admin/ratelimitgroups/projects/{projectId}/cascade</code>), which returns
+whole group records whose install state and account lists can name other projects&rsquo;
+accounts, and because the notice changes nothing for a Data Owner: such a group meters
+only the deleted project&rsquo;s accounts and is rightly deleted with it. A group with
+other Who rows only loses the one row. A user delete, by an
+administrator through <code>DELETE /admin/users/{id}</code>
+(<code>hopsworks-api/&hellip;/admin/UsersAdminResource.java:357-372</code>, accepted only
+for a user in no projects), touches no group row and needs no rule: groups list
+projects, not users, and leaving the projects already dropped the user&rsquo;s aliases.</p>
+<p class="meta">Version 1.0 needed a <code>data_scope</code> column here, to keep a
+cascade from a dropped feature group from silently widening a group to &ldquo;all data&rdquo;.
+With no data rows there is no such cascade and no column: a group&rsquo;s coverage can only
+change through its Who list.</p>
+</section>
+
+<section id="deploy">
+<h2>12. One cluster or several</h2>
+<p>Everything above is written for the single-cluster case: one RonDB cluster holds the
+<code>hopsworks</code> database and every project&rsquo;s online data, one RDRS and one set of
+MySQL servers sit in front of it. Some deployments add a RonDB cluster per large project
+(a <em>satellite</em>: a full RonDB cluster in its own labeled namespace, 5.4). The
+design is the same; this section says what differs.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col"></th><th scope="col">One cluster</th><th scope="col">Several clusters (main + satellites)</th></tr></thead>
+  <tbody>
+    <tr><td>Where the <code>hopsworks</code> database lives</td><td>on the main cluster</td><td>on the main cluster only; the group tables live with it, and only Hopsworks reads them</td></tr>
+    <tr><td>Where a project&rsquo;s online database lives</td><td>on the main cluster</td><td>on the project&rsquo;s satellite (or on main)</td></tr>
+    <tr><td>How a cluster is named</td><td>its namespace; the column can stay NULL</td><td>the labeled namespace (5.4); the admin page&rsquo;s cluster picker lists them</td></tr>
+    <tr><td>Which groups are installed where</td><td>all of them</td><td>per cluster: groups naming it, plus every-cluster groups (minus the per-project overrides of 7.4)</td></tr>
+    <tr><td>What a percentage means</td><td>% of this cluster&rsquo;s data nodes</td><td>a named-cluster group: % of that cluster; an every-cluster group: N% of <em>each</em> cluster</td></tr>
+    <tr><td>Percent &rarr; rate</td><td>this cluster&rsquo;s thread count</td><td>each cluster&rsquo;s own thread count, read from that cluster (section 10)</td></tr>
+    <tr><td>The rate cap (section 14)</td><td>one pool</td><td>one pool per cluster, each with its own configured cap; install in group-id order so a refusal is deterministic; the state table shows the refusal per cluster</td></tr>
+    <tr><td>Where Alice&rsquo;s request for Marketing&rsquo;s data arrives</td><td>the cluster</td><td>the RDRS or MySQL server in front of the cluster holding Marketing&rsquo;s data; routing a request to the right cluster is a pre-existing platform question</td></tr>
+  </tbody>
+</table></div>
+<p>The owner of each cluster can then say &ldquo;Recommender may use 20% of <em>my</em>
+cluster, Recommender2 30%&rdquo;: one group per consuming team, naming the cluster. The
+budget bounds everything those people do on that cluster, which on a satellite hosting
+one project&rsquo;s data is precisely &ldquo;what they may burn on our data&rdquo;, with no data rows
+needed:</p>
+<figure class="erd"><img src="img/v2/multi-cluster.png" alt="The two tables with a cluster per project: three groups naming cluster M or S by namespace, and the USER entries each cluster receives."><figcaption>The rows behind a cluster-per-project deployment. Each group names its cluster; the installer reaches each cluster&rsquo;s mgmd by namespace. M&rsquo;s 50% pool carries the two groups that name it; R carries nothing.</figcaption></figure>
+<figure class="erd"><img src="img/v2/multi-cluster-topology.png" alt="One set of group tables in Hopsworks; the Hopsworks installer pushes to cluster M and S by namespace; cluster R gets nothing."><figcaption>With a cluster per project. One set of group tables in Hopsworks; one installer; each cluster receives only the groups that name it (plus every-cluster groups).</figcaption></figure>
+<p>Version 1.0 expressed &ldquo;20% of M&rdquo; by scoping the group to data hosted on M, because no
+row could name a cluster, and reserved an override table for per-cluster sizes of ALL
+groups. The cluster column is both: a named-cluster group <em>is</em> the override
+(7.4), and the override table is gone. Two v1.0 rules survive with the installer:
+never <code>USER DROP</code> on a cluster because a read failed, and never decide from a
+stored copy of where data lives; the only cluster facts used are the live namespace list
+and the live thread count.</p>
+</section>
+
+<div class="part">
+  <p class="eyebrow">Part III</p>
+  <h2>Technical reference</h2>
+  <p>The kernel changes and the enforcement machinery they hand the work to, the build
+  plan, the open decisions, and the exact table definitions and management commands.
+  For implementers and reviewers.</p>
+</div>
+
+<section id="kernel">
+<h2>13. RonDB changes: the alias</h2>
+<p>Everything in this section is new. It builds on four facts about the 26.02
+implementation:</p>
+<ul>
+  <li>Names resolve on the client. <code>ClusterMgr::retrieveUserId</code> keeps a hash
+  filled from a <code>LIST_DATABASE</code> walk with <code>is_user=1</code>, kept current
+  by <code>CREATE/DROP_DATABASE_REP</code> and a full re-list every 60 seconds. Only a
+  32-bit object id and version go on the wire (<code>TcKeyReq</code> bit 29,
+  <code>ScanTabReq</code> bit 5). An unknown name returns <code>RNIL</code> and the
+  transaction runs unmetered, once the first list walk has completed; before that,
+  <code>setUserId</code> pays one blocking <code>GET_DATABASE_REQ</code> round trip
+  (<code>NdbTransaction.cpp:546-570</code>), and after a write-rate abort the client
+  refuses that name for one second (<code>ClusterMgr.cpp:1574-1578</code>).</li>
+  <li>Dbdict stores a <code>USER</code> as <code>$name</code>, in the same namespace and
+  id space as <code>DATABASE QUOTA</code> objects; 126 usable characters (the
+  <code>$</code> takes one byte of <code>MAX_DB_NAME_SIZE</code>), and a name may not
+  itself begin with <code>$</code>.</li>
+  <li>Dbtc keeps the first record a transaction touches in
+  <code>ApiConnectRecord::m_queuedDatabasePtrI</code> (<code>DbtcMain.cpp:28676</code>,
+  <code>:16330</code>) and forwards the user id to Dblqh only when that record is a user
+  (<code>LQHKEYREQ</code> bit 9, <code>SCAN_FRAGREQ</code> bit 27). Dbspj copies it into
+  every child operation.</li>
+  <li>Object ids are reused lowest-first after a drop, so any state that holds a target
+  by id must be refreshed when the target is dropped and recreated; the alias therefore
+  stores its target by <em>name</em> and re-resolves (13.1).</li>
+</ul>
+
+<h3>13.1 The object</h3>
+<p>A <code>USER ALIAS</code> is a Dbdict object stored like a <code>USER</code>
+(<code>$name</code>), flagged as an alias, with <strong>no budget</strong> and
+<strong>one target</strong>: the name of a <code>USER</code>. Resolution is a single
+indirection; there are no rules, no scopes and no ordering. No alias means the
+transaction runs unmetered, which is today&rsquo;s unknown-name behavior.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Property</th><th scope="col">Behavior</th></tr></thead>
+  <tbody>
+    <tr><td>Budget</td><td>None. Aliases are excluded from <code>m_current_allocated_rate</code> and never count toward the cap (section 14). A thousand aliases cost the pool nothing.</td></tr>
+    <tr><td>Target</td><td>Stored as the target&rsquo;s <em>name</em>, resolved to its object id when the alias is set and re-resolved by name when a restart rebuilds a <code>USER</code> of that name, so a group recreated during restart picks its aliases back up (object ids are reused; a stale id would silently point elsewhere). The target must exist when the alias is set (1278), and a target with aliases cannot be dropped: <code>USER DROP</code> is refused until the aliases are dropped (13.3), so outside the restart path, which resolves by name, a resolved id never outlives its object (restore replays users before aliases, 13.3). An alias a restart brings back before its target charges nothing until the target is rebuilt.</td></tr>
+    <tr><td>Name cache</td><td>The <code>LIST_DATABASE</code> walk returns aliases alongside users, so mysqld, RDRS and ClusterJ resolve an alias name to its id with no NDB API change.</td></tr>
+    <tr><td>Persistence</td><td>Stored in the schema file like quota objects, recreated on system restart, included in <code>USER BACKUP</code> / restore.</td></tr>
+    <tr><td>Name rules</td><td>Same as <code>USER</code>: at most 126 characters, no leading <code>$</code>, exact case-sensitive match. An alias and a user may not share a name.</td></tr>
+  </tbody>
+</table></div>
+
+<h3>13.2 Dbtc</h3>
+<p>A transaction runs on one <code>USER</code>. The request that starts it resolves the
+tagged id (<code>Dbtc::resolve_user</code>): a <code>USER</code> stands for itself, an
+alias for its target, and the transaction keeps that <code>USER</code>&rsquo;s id and
+version, never the alias (<code>set_trans_user</code>). Every request of the transaction
+is charged to that <code>USER</code>, which is the sticky record and what Dbtc forwards
+to Dblqh and Dbspj (<code>TCKEYREQ</code> <code>DbtcMain.cpp:3766</code>,
+<code>SCAN_TABREQ</code> <code>:16338</code>, <code>TCINDXREQ</code> <code>:22573</code>),
+a request re-sent from the rate queue included. A later request&rsquo;s tagged id is
+checked: no id, an id that resolves to the same <code>USER</code> (also through another
+alias) and an id that no longer resolves are accepted; an id that resolves to another
+<code>USER</code> aborts the transaction with 2207, as before. Dropping an alias while a
+transaction tagged with it runs therefore changes nothing for the transaction. A
+<code>USER</code> dropped between two statements of a transaction (its completed
+committed reads release the reference that holds a drop back) is charged as an id that
+does not resolve: the table&rsquo;s database record, as an unknown name runs, also when
+its id has been reused. No id that fails to resolve stops a debug data node, a stale id
+from an API&rsquo;s cache included. Dblqh and Dbspj are unchanged; a request that names a
+user costs one more hash lookup, for the check. There is no per-table state in Dbtc for
+this feature, no attach or detach on DDL, and no precedence: whatever two-group
+arithmetic exists (a named-cluster group overriding an every-cluster group, 7.4) was
+already resolved by the installer before the alias was written.</p>
+<p>One adjacent gap: query threads hold no user records in 26.02, because
+<code>CREATE_DB_REQ</code> is routed only to the LDM workers
+(<code>DblqhProxy.cpp:2080</code>), so user-tagged reads executed by query threads
+under-charge. This is a RONDB-978 defect, not part of the alias; the fix (resolve the
+user by raw id at charge time under the owning LDM&rsquo;s hash mutex) is built and under
+review on the <code>RONDB-1158-query-threads</code> branch. Group budgets inherit
+whichever behavior that review lands.</p>
+
+<h3>13.3 Management commands</h3>
+<pre><code>ndb_mgm&gt; USER ALIAS SET  Backfill_mary01ab     --target=backfill_rl
+ndb_mgm&gt; USER ALIAS SET  Recommender_alice4f2  --target=recommender_team_rl
+ndb_mgm&gt; USER ALIAS DROP Backfill_mary01ab
+ndb_mgm&gt; USER ALIAS GET  Backfill_mary01ab
+ndb_mgm&gt; USER ALIAS LIST</code></pre>
+<p>A <code>SET</code> creates the alias or confirms it: repeating a <code>SET</code> with
+the same target is a no-op, and a <code>SET</code> naming a <em>different</em> target for
+an existing alias is refused (error 1247, &ldquo;User Alias failed, the alias exists with
+another target&rdquo;), so moving an account between groups is an explicit
+<code>DROP</code> followed by a <code>SET</code> (the installer computes that diff).
+The refusal protects against an out-of-order writer: a command that would silently
+repoint an account&rsquo;s budget must instead fail loudly and be reconciled.
+<code>DROP</code> drops the alias. The management-server side mirrors the existing
+<code>set user</code> family in <code>Services.cpp</code>.</p>
+<p><strong>A <code>USER</code> with aliases cannot be dropped (decided 2026-11-19).</strong>
+<code>USER DROP</code> on a target that aliases still point at is refused with error 1248,
+&ldquo;Drop User failed, user aliases point at the user, drop them first&rdquo;. Object ids are reused, so an alias
+holding the id of a dropped target would silently charge whatever object the id is given
+next; the refusal makes that state impossible to create, from any client, in any command
+order, and no use-time check is needed. The check runs in Dbdict&rsquo;s drop parse,
+inside the same serialized schema transaction as the drop, against a per-target alias
+count; a check in the
+management server alone would race a concurrent alias <code>SET</code>. The count
+follows live alias objects: it changes at alias create commit and alias drop complete,
+never at parse, so a failed or aborted operation leaves it untouched, and a repeated
+<code>SET</code> that falls back to the management server&rsquo;s ALTER changes no
+object and does not count; the target resolver also refuses a target whose drop is
+pending in the same schema transaction (1249), and the drop refuses a target that a pending
+alias create in the same transaction references (1248), both orders of a state nothing checks
+today, since the count itself moves only at commit. System restart
+is waived (the kernel&rsquo;s restart flag, set only on node and system restart), since
+restart rebuilds objects in id order and an alias may briefly exist before its target,
+resolving by name; the count is rebuilt when the target is rebuilt, or a waiting
+alias&rsquo;s reference would never be counted and its target could be dropped under it.
+Outside a restart an alias never waits: it is set only for an existing <code>USER</code>
+(1278), also within one schema transaction. Backup restore needs
+no waiver and gets none: <code>USER BACKUP</code> writes users before aliases exactly so
+a replayed restore creates targets first, and <code>USER RESTORE</code> is ordinary
+command replay with no kernel flag.</p>
+<p><code>GET</code> shows one alias. <code>LIST</code> takes no arguments and shows every
+alias in the RonDB it is run against, in object-id order; there is no filter by target. The installer
+reconciles every group of the cluster in one pass and needs the whole set, including
+aliases whose target is no longer wanted and aliases whose stored target name does not
+currently resolve, which <code>LIST</code> and <code>GET</code> show with that stored
+name; a membership recompute (section 10) never takes the alias list: it reads each
+account it touches with one <code>GET</code> and the cluster&rsquo;s <code>USER LIST</code>,
+a few rows per group, and reconciles that observation against the desired state under
+the same ownership, dependency and failure rules as a full pass, deferring to the
+reconciler when a read fails. Over the management API the list is paged
+one alias per round trip (<code>ndb_mgm_list_user_aliases(handle, &amp;nextAliasId,
+&amp;buf)</code> until <code>nextAliasId</code> is <code>RNIL</code>), so its cost grows
+with the alias count: 64&nbsp;ms for 306 objects on a debug build (13.5).
+<code>USER LIST</code> excludes aliases, so the two lists never overlap. The output has
+<code>USER LIST</code>&rsquo;s form: per alias a <code>User alias</code> line, its
+<code>aliasId</code> and <code>target</code>, and a blank line; ids are
+illustrative and the listing is cut to three of section 10&rsquo;s five aliases:</p>
+<pre><code>ndb_mgm&gt; USER ALIAS LIST
+User alias Recommender_alice4f2
+  aliasId = 412
+  target = recommender_team_rl
+
+User alias Backfill_mary01ab
+  aliasId = 415
+  target = backfill_rl
+
+User alias Recommender2_rosa9e1f
+  aliasId = 418
+  target = recommender2_rl
+
+User Alias List command completed</code></pre>
+<p>Over the protocol each page (<code>list user alias</code>) replies
+<code>result: Ok</code>, <code>num_rows: 4</code>, the next <code>nextAliasId</code>, a
+blank line and that one alias&rsquo;s block; the terminal page replies <code>result: Ok</code>
+and <code>num_rows: 0</code>. <code>GET</code> prints one alias, unindented:</p>
+<pre><code>ndb_mgm&gt; USER ALIAS GET Backfill_mary01ab
+User alias Backfill_mary01ab
+aliasId = 415
+target = backfill_rl</code></pre>
+<p><strong><code>USER CAPACITY</code> (decided 2026-11-19).</strong>
+One more command in the same family. Each data node sizes its rate pool from its own
+thread count and keeps its own allocated counter, and with automatic thread
+configuration the layout follows each host&rsquo;s CPUs, so nodes can differ even under
+one configuration file; no existing signal exposes any of it (<code>GET</code> and
+<code>LIST DATABASE</code> carry per-database fields only). The management server
+therefore asks the Dbdict of <em>every</em> active data node with a new request/reply
+pair (<code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code>, GSN 988/989). The protocol
+command is <code>user capacity</code> with no arguments, the mgmapi function
+<code>ndb_mgm_get_user_capacity</code>. The reply is <code>result: Ok</code>,
+<code>num_rows: </code><em>5 &times; data nodes</em>, a blank line, then one block per
+data node in node-id order with its thread count, its configured cap percent (section
+14) and its allocated total; the pool is the thread count times 1,000,000 and the cap is
+pool / 100 &times; <code>RateLimitBudgetPercent</code>. <code>ndb_mgm</code> prints the
+same blocks; on two 20-thread data nodes carrying the example&rsquo;s three groups:</p>
+<pre><code>ndb_mgm&gt; USER CAPACITY
+Data node 1
+  NumThreads = 20
+  RateLimitBudgetPercent = 50
+  AllocatedRatePerSec = 5400000
+
+Data node 2
+  NumThreads = 20
+  RateLimitBudgetPercent = 50
+  AllocatedRatePerSec = 5400000</code></pre>
+<p>A data node that is not started fails the command
+(<code>result: Data node N is not started</code>, <code>error_code: 5000</code>), as
+does one that fails before it answers (<code>Data node N failed before it
+answered</code>, 5000); there is never a partial answer, so an answer cannot hide the
+most restrictive node. The per-node
+replies are gathered per command, not transaction-consistent across nodes; the gate
+stays conservative and the kernel&rsquo;s own refusal is the backstop. The installer takes the most restrictive node&rsquo;s allowance as
+the cluster&rsquo;s cap for the save-time sum rule (section 11) and the resize gate
+(section 10), converts percentages with the minimum thread count, and treats a failed
+command as unreadable, leaving the cluster <em>pending</em>. All over the same
+mgmd socket the other commands use, with no per-cluster database credentials, and
+gated like the alias commands (below): a cluster with a data node on a release without
+it stays <em>pending</em>.</p>
+<p><strong>Capability gate.</strong> <code>ndbd_support_user_alias_v2</code>
+(<code>ndb_version.h.in</code>) is true on the 26.02 line from 26.02.16 and on no other
+line until the feature is merged into it; each merge adds that line&rsquo;s first release.
+The threshold must equal the first release that ships the feature: 26.02.15 was released
+without it, and if 26.02.16 is released without it as well, the threshold moves again
+to the release that carries it.
+A newer line&rsquo;s release can therefore lack what an older line&rsquo;s has, so the
+cluster&rsquo;s minimum version cannot decide: the management server checks each connected
+data node&rsquo;s own version on every <code>USER ALIAS</code> command, on the alias part
+of <code>USER BACKUP</code> (<code>USER RESTORE</code> replays through
+<code>USER ALIAS SET</code>) and on <code>USER CAPACITY</code>, and refuses with
+management error 5073. Dbdict also refuses an alias create with 794 while a live data
+node lacks support, so a client that skips the management server&rsquo;s check cannot
+put an alias into a schema transaction an older node joins; restarts replay without the
+check. A data node that rejoins on an older release is a downgrade, which requires
+dropping every alias first. Upgrade order: data nodes, then the management servers,
+then the Hopsworks installer.</p>
+<div class="tablewrap"><table>
+  <caption>Errors the alias and capacity commands return</caption>
+  <thead><tr><th scope="col">Code</th><th scope="col">Meaning</th></tr></thead>
+  <tbody>
+    <tr><td>709</td><td>No such alias.</td></tr>
+    <tr><td>721</td><td>The name exists. A repeated <code>SET</code> falls back to an alter, which accepts the same target.</td></tr>
+    <tr><td>723</td><td>The name is a <code>USER</code>, not an alias.</td></tr>
+    <tr><td>1246</td><td>The alias target is not a user.</td></tr>
+    <tr><td>1247</td><td>The alias exists with another target (kernel name <code>AliasTargetConflict</code>).</td></tr>
+    <tr><td>1248</td><td><code>USER DROP</code> refused while aliases point at the user; drop them first.</td></tr>
+    <tr><td>1249</td><td>The alias target is dropped in the same schema transaction.</td></tr>
+    <tr><td>1278</td><td>The alias target does not exist: an alias is set only for an existing <code>USER</code>, so create the user first.</td></tr>
+    <tr><td>1235, 1236</td><td>A create (1235) or an alter (1236) would leave the allocated total past both the cap and the total before it (section 14).</td></tr>
+    <tr><td>1276</td><td>The rate allocation was already changed in this schema transaction: one rate-changing database operation per schema transaction.</td></tr>
+    <tr><td>1277</td><td>No more schema object ids for users and user aliases; increase <code>MaxNoOfUserObjects</code> (13.5).</td></tr>
+    <tr><td>794</td><td>Dbdict refuses an alias create while a live data node lacks alias support.</td></tr>
+    <tr><td>5073</td><td>The management server refuses: user aliases need every data node on a release that supports them.</td></tr>
+    <tr><td>5000</td><td><code>USER CAPACITY</code>: a data node is not started or failed before it answered.</td></tr>
+    <tr><td>4572</td><td>The cluster does not support quotas or rate limits (data nodes before 24.10.0).</td></tr>
+  </tbody>
+</table></div>
+
+<h3>13.4 What the other components do</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Component</th><th scope="col">Change</th></tr></thead>
+  <tbody>
+    <tr><td>MySQL server</td><td>None. <code>ndb_user_rate_limits</code> must be on; it is read-only at runtime, so it is set in the server configuration by rondb-helm.</td></tr>
+    <tr><td>Data nodes</td><td><code>ActivateRateLimits=true</code> in the cluster configuration.</td></tr>
+    <tr><td>RDRS</td><td>Tag REST transactions with the project-user string (username mode). No group code of any kind (section 8).</td></tr>
+    <tr><td>ClusterJ</td><td>Phase 1. <code>Session.setRateLimitUser(String name)</code>, with its getter <code>getRateLimitUser()</code>, sets the name every transaction the session begins afterwards carries, explicit or autocommit. The name is 1 to 126 bytes of UTF-8, anything else throws <code>ClusterJUserException</code>, and <code>null</code> clears it. The name is captured when a transaction begins, so a change applies from the next transaction and one process can tag each transaction differently (OnlineFS writes for many projects). clusterj-tie applies the name right after the native transaction is created (<code>ClusterTransactionImpl.enlist</code>, <code>ClusterTransactionImpl.java:163-173</code>) through a new <code>ndbjtie</code> binding, <code>NdbTransaction.setUserId(ByteBuffer, int)</code>. Two details. <code>setUserId</code> keeps the caller&rsquo;s pointer, and <code>rateOverflowError()</code> reads it after the call returns (<code>NdbTransaction.cpp:525</code>, <code>:516</code>), so the binding passes a direct <code>ByteBuffer</code> the session owns, never a JNI-converted <code>String</code>, which is freed when the call returns; there is no copy, and the transaction keeps the buffer until it closes. A <code>setUserId</code> failure closes the native transaction before the exception is thrown, so nothing runs uncharged. And with the session cache on, a session handed back to it (<code>closeCache</code>) rolls back a transaction still open, with a logged warning, and clears its name (decided 2026-11-19): <code>SessionCache.storeCachedSession</code> checks nothing (<code>SessionCache.java:102-122</code>), so without this the next borrower would silently join the previous owner&rsquo;s transaction and charge the previous owner&rsquo;s name. The invariant is that a session coming out of the cache is clean: no transaction, no name. A name RonDB does not know runs unmetered. A throttled operation fails with NDB error 243 (write) or 2203 (read) (<code>ndberror.cpp:360</code>) as a <code>ClusterJDatastoreException</code>. Tested by <code>RateLimitTest</code>, run by the MTR test <code>ndb_quota.ndb_clusterj_rate_limit</code> (section 15).</td></tr>
+    <tr><td>OnlineFS (<a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a>)</td><td>Phase 2. Until then ingestion runs unmetered, as today. Tag each write transaction with the project-user account of the user who produced the data, through the ClusterJ setting above. That account is a group member&rsquo;s, which the installer already aliases, so ingestion charges the producing user&rsquo;s group with no installer change, and a user in no group writes unmetered. How OnlineFS learns the user is open (section 16).</td></tr>
+    <tr><td>NDB API</td><td><code>setUserId</code> exists. <code>NdbTransaction::release()</code> now clears the rate limit user id and name, so a transaction object reused from the pool carries no previous owner&rsquo;s tag and no pointer to a name its caller has freed.</td></tr>
+  </tbody>
+</table></div>
+
+<h3>13.5 To verify before committing</h3>
+<p><strong>Alias-scale measurement (run 2026-11-18, MTR cluster, debug build; shapes
+matter, absolutes are inflated).</strong> Creation costs 20&ndash;30 ms per single
+<code>USER ALIAS SET</code> and about 11 ms per alias in bulk over one management
+connection; lookups stay flat at 300+ objects (<code>GET</code> 16 ms,
+<code>USER ALIAS LIST</code> 64 ms, <code>USER BACKUP</code> 53 ms, no truncation);
+management-server memory is flat. Two findings came out of it, one decided and one a
+defect:</p>
+<ul>
+  <li><strong>Aliases consume the shared dictionary object budget.</strong> Every
+  <code>USER</code> and <code>USER ALIAS</code> takes an object id from the schema file,
+  the same id space tables and indexes use (<code>getFreeObjId</code>,
+  <code>Dbdict.cpp:2918</code>), and a record from Dbdict&rsquo;s database pool
+  (<code>:33664</code>); the id-indexed table arrays of DICT, LQH, SPJ and TC are sized
+  from the table-and-index sum (<code>Configuration.cpp:2323-2325</code>, <code>:2399</code>,
+  <code>:2595-2603</code>, <code>:2679</code>). On the default MTR configuration creation
+  was refused at 306 aliases, when the schema file&rsquo;s page-rounded capacity (381
+  entries on that configuration) ran out. Aliases scale as
+  members &times; projects per member, hundreds to a few thousand in a large deployment,
+  so they would eat the headroom tables and indexes need. <strong>Decided 2026-11-18: a
+  dedicated <code>MaxNoOfUserObjects</code> configuration parameter</strong> (data node,
+  config id 714, range 0 to 1,000,000), so alias capacity has its
+  own labeled budget instead of overloading <code>MaxNoOfTables</code> (which also
+  sizes trigger pools through the index parameters). <code>USER</code> and
+  <code>USER ALIAS</code> objects take schema-object ids from the
+  <code>MaxNoOfUserObjects</code> ids added above the table and index ids first, then
+  share the table and index ids as before; tables, indexes and every other object kind
+  stay below the table and index sum, because those ids index the per-block table
+  arrays (<code>Dbdict::getFreeUserObjId</code>, <code>Dbdict.cpp:2953</code>;
+  <code>getFreeObjId</code>, <code>:2922</code>). Dbtc and Dblqh keep database records
+  in hash tables, so only Dbdict indexes by these ids.
+  <strong>Its kernel default is 0
+  (decided 2026-11-19)</strong>: with 0, those objects share the table and index ids
+  as today, the startup sum does not change, and a cluster upgraded from a cached
+  binary configuration that still says 20,320 (mgmd starts from its saved configuration
+  when one exists, <code>ConfigManager.cpp:366</code>) starts as before. rondb-helm
+  refuses to render when rate limiting is enabled
+  (<code>mysql.config.ndbUserRateLimits</code>, <code>rdrs.rateLimit.enable</code> or
+  the data-node switch <code>rondbConfig.ActivateRateLimits</code>)
+  and <code>rondbConfig.MaxNoOfUserObjects</code> is unset; it renders the allowance and
+  the computed <code>MaxNoOfSchemaObjects</code> whenever they are set, whatever the
+  flags say, because <strong>the configured capacity must never shrink while objects
+  exist</strong>: the schema file is rewritten to the configured size on every start,
+  and the shrink path kills a node when any live object holds an id at or above the new
+  sum (<code>resizeSchemaFile</code>, <code>Dbdict.cpp:22782-22802</code>), a
+  data-dependent failure that can pass on a young cluster and fail after churn. Lowering
+  <code>MaxNoOfUserObjects</code> under a live object in the added range is refused at
+  restart the same way (&ldquo;Trying to start with less table objects than exists in
+  schema file &hellip; increase MaxNoOfTables or MaxNoOfUserObjects&rdquo;). For
+  rolling upgrades the parameter has a registered default and the data node reads a
+  missing value as 0 (<code>Configuration.cpp:2268</code>, <code>:2298-2300</code>), so
+  a binary configuration from an older mgmd starts as before; in the chart this matters
+  less, because rondb-helm starts
+  every mgmd with <code>--initial</code>, which rebuilds the configuration from
+  <code>config.ini</code>. A slot stores no rows in DataMemory, but its records come out
+  of the memory that automatic memory configuration would otherwise give to DataMemory,
+  so every object <code>MaxNoOfUserObjects</code> allows is added to the automatic
+  SchemaMemory sizing (<code>Configuration.cpp:623-636</code>): about 0.5&nbsp;KB in
+  Dbdict (database record 120&nbsp;B, dictionary object 80&nbsp;B, two names) plus
+  208&nbsp;B per TC thread and 88&nbsp;B per LDM thread, about 2&nbsp;KB on a node with
+  4 TC and 8 LDM threads, so about 40&nbsp;MB per data node for 20,000 objects, and
+  nothing at the default 0. Mikael agreed on 2026-11-18, provided it
+  integrates with RONDB-136 (in 26.02-main and later), which lets the schema file hold
+  more than 20,320 objects (tested at about 200,000): <code>MaxNoOfSchemaObjects</code>
+  (default and minimum 20,320, <code>ConfigInfo.cpp:777-787</code>; read at
+  <code>Dbdict.cpp:3204-3207</code>) must
+  cover the whole configured object-slot sum, <code>MaxNoOfUserObjects</code> included.
+  The table and index sum is <code>MaxNoOfTables + MaxNoOfOrderedIndexes +
+  MaxNoOfUniqueHashIndexes</code> (<code>Configuration.cpp:2323-2325</code>; the two
+  system tables are added after the sum, <code>:2343-2345</code>, and are not in it),
+  and a data node refuses to start when <code>MaxNoOfSchemaObjects</code> is below that
+  sum plus <code>MaxNoOfUserObjects</code>, with a message naming both parameters
+  (RONDB-136&rsquo;s check, extended, <code>:2398-2414</code>). With
+  <code>AutomaticMemoryConfig</code>, the default (<code>ConfigInfo.cpp:797</code>) and
+  what rondb-helm sets, the sum is 8,000 + 128 + 2,300 = 10,428: the ordered-index
+  default is 128 (<code>ConfigInfo.cpp:425-428</code>), and the 10,000 substitution fires
+  only on an explicit 0 (<code>Configuration.cpp:2307-2313</code>), which neither the
+  defaults nor rondb-helm set. The schema <em>file</em> is sized from that sum plus
+  <code>MaxNoOfUserObjects</code>, rounded up to 127-entry pages
+  (<code>Dbdict.cpp:3624-3625</code>; recomputed on restart,
+  <code>:2294-2295</code>); <code>MaxNoOfSchemaObjects</code> itself only bounds the
+  in-memory page buffer (<code>:3244-3254</code>) and the startup check. An allowance
+  therefore grows the sum directly, and <code>MaxNoOfSchemaObjects</code> must grow with
+  it past its 20,320 floor only when the sum does.
+  So whenever rondb-helm renders an allowance it also renders a
+  <code>MaxNoOfSchemaObjects</code> covering tables, indexes and the allowance, unless
+  <code>MaxNoOfSchemaObjects</code> is set explicitly.
+  <strong>The id range is made safe end to end.</strong> Page rounding leaves a tail
+  of ids above the configured sum (113 on the helm default, 61 on the MTR configuration),
+  and in 26.02 <code>getFreeObjId</code> hands them out once everything below is in use
+  (<code>Dbdict.cpp:2921-2922</code>; the USER create path never checks the sum,
+  <code>:33705-33715</code>, only tables are protected, <code>:2946-2949</code>), while
+  <code>LIST</code> stops at the sum (<code>:36349</code>), <code>ALTER</code> and
+  <code>DROP</code> hit an <code>ndbrequire</code> on such an id (<code>:34970</code>,
+  <code>:35619</code>), and a restart refuses the schema file outright
+  (<code>progError</code>, <code>:22785-22797</code>, <code>:4649-4659</code>): an object
+  in the tail is invisible, immutable and fatal to the next restart. The branch bounds
+  allocation: no create takes an id in the page-rounding tail (tables and indexes stop at
+  the table and index sum, user objects at that sum plus
+  <code>MaxNoOfUserObjects</code>), so every id a create can return is enumerable,
+  alterable, droppable and restart-safe, and a full id space refuses a user or alias
+  create with error 1277 and no node stops (MTR <code>ndb_quota.ndb_user_objects</code>
+  creates into the last id and past it). The kernel gets no automatic
+  sentinel: mgmd fills every omitted integer parameter with its registered default
+  (<code>ConfigInfo.cpp</code> <code>applyDefaultValues</code>), so &ldquo;not set&rdquo; cannot
+  be detected on the data node. An explicit value below the sum stays refused. The tests
+  cover the 0 default (value omitted, a start on 20,320, an upgrade from a cached binary
+  configuration) as well as non-zero allowances; Mikael is still to confirm this as the
+  RONDB-136 integration. Tested beyond 20,320 objects with automatic memory
+  configuration (<code>ndb_quota.ndb_user_objects_big</code>): 21,000 aliases, tables
+  and indexes created and used beside them, a system restart, and
+  <code>USER BACKUP</code> / <code>USER RESTORE</code>.</li>
+  <li><strong>Exhaustion crashed the cluster (defect, fixed on this branch).</strong> With
+  the pool full, each refused <code>USER ALIAS SET</code> took longer than the one before
+  (0.3 s, then 9.8 s, then 55 s) until the watchdog killed the DBDICT thread mid
+  <code>CREATE_DATABASE_REQ</code> (error 6050, block 250, gsn 645) and the second data
+  node followed with an abort: a reconciler retrying creates against a full pool took
+  the cluster down. Probably reachable with plain <code>USER</code> creates on the base
+  version too; error logs and traces are preserved in the ticket workspace
+  (<code>RONDB-1158_alias_bench/</code>). The saved jam trail (33706, 33709, 33777,
+  33786, 5811, 5820) pointed at the create error path, which called
+  <code>release_object</code> on an object the name hash had not yet received. The
+  create parse now finds the object id before it seizes anything, so a create into a
+  full id space is refused at once with error 1277, leaves nothing behind, and no node
+  stops; <code>ndb_quota.ndb_user_objects</code> drives creates past the limit.</li>
+  <li>Restart and backup paths for a new object flag, including that restore re-resolves
+  targets by name.</li>
+  <li>The alias drop protection (13.3, decided 2026-11-19): the per-target alias count
+  in Dbdict&rsquo;s drop parse, error 1248, and the restart waiver,
+  reviewed with the kernel team.</li>
+  <li>The cost of the one extra indirection on the <code>TCKEYREQ</code> path, and
+  sign-off on the new management syntax.</li>
+  <li>The rate caps (section 14), decided 2026-11-19 and built on this branch: the
+  separate create (50%) and alter (70%) caps, hardcoded per node in 26.02
+  (<code>Dbdict.cpp:2706-2709</code>) with no comment explaining the split, are replaced
+  by a single cap, the data-node parameter <code>RateLimitBudgetPercent</code> (default
+  50, 1 to 100) in <code>config.ini</code> (section 15). The single cap removes the history-dependent
+  50&ndash;70% stretch zone (a total above the create cap was reachable only by raising
+  existing entries and could not be rebuilt after a drop) and lets large deployments
+  tune the ceiling. The rework also closes the oversubscription assert with parse-time
+  refusals (decided 2026-11-19): one monotonic rule for the parse and commit checks, a
+  command is refused with error 1235 (create) or 1236 (alter) when its post-change total would exceed both the
+  node&rsquo;s cap and the pre-change total, so nothing may worsen an over-cap total,
+  while a lowering, which never worsens it, stays legal and a node drains stepwise; on a
+  node under its cap the rule reduces to today&rsquo;s check, and a zero-rate alias
+  create still reaches the duplicate-name path unchanged. A total past the cap arises
+  from a restart onto fewer threads, from an upgrade that brings the 50% default to a
+  cluster allocated into the old 50&ndash;70% stretch, or from a lowered cap; the parse
+  checks already run on every participating node and a refusal aborts the schema
+  transaction cleanly, which is why the fix lives at parse, where refusing is allowed,
+  and not at commit, which cannot fail. Every management client sends one database
+  operation per schema transaction and the dictionary serializes transactions, so parse
+  always sees the committed total; the rework also refuses a second allocation-changing
+  operation inside one schema transaction (error 1276; restarts, which replay many
+  creates in one transaction, are exempt), closing the one path, a hand-built signal
+  client, where parse could not. The change and the refusals go through the kernel team
+  in review.</li>
+  <li>The 60-second client re-list: a recreated alias is invisible to a connected mysqld
+  for up to a minute.</li>
+  <li>The query-thread gap of 13.2 (its own branch and review).</li>
+  <li>Install mechanics at scale: the management server under the installer&rsquo;s combined
+  <code>USER LIST</code> / <code>USER ALIAS LIST</code> and command rate during a full
+  reconcile of a large deployment. RonDB&rsquo;s own test rigs (MTR
+  <code>suite/ndb_quota</code>, the rdrs2 C++ test binary) drive the same command
+  sequences the installer issues, so kernel enforcement and install mechanics are tested
+  inside RonDB without a Hopsworks deployment.</li>
+</ul>
+</section>
+
+<section id="reference">
+<h2>14. How RonDB enforces a limit</h2>
+<p>Nothing here is new apart from the single rate cap; it is the machinery a group name
+is handed to.</p>
+<h3>A limit measures work, not requests</h3>
+<p>A limit is CPU microseconds of accounted work per second on each data node. Dblqh
+charges per operation (<code>Dblqh.hpp:4707</code>):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Operation</th><th scope="col">Cost</th></tr></thead>
+  <tbody>
+    <tr><td>Primary-key read</td><td>1.25 &micro;s</td></tr>
+    <tr><td>Insert, update, delete</td><td>4 &micro;s</td></tr>
+    <tr><td>Scanned row</td><td>0.75 &micro;s</td></tr>
+    <tr><td>Data read / written</td><td>+ 6 ns / 12 ns per word; 12 ns per interpreter instruction</td></tr>
+  </tbody>
+</table></div>
+<p>Failed operations charge reduced costs, scans also pay 6 ns per word they send, and
+any operation that is not a committed read is charged the write cost. Dblqh reports
+usage to the owning Dbtc instance, <code>(databaseId % number of TC threads) + 1</code>
+(<code>DbtcMain.cpp:26648</code>), when the local sum reaches the larger of the rate and
+256 &micro;s, or after 50 ms; that instance decays usage by 10% of the allowance every 100 ms.
+Sustained excess escalates with the overload factor (used &divide; allowance,
+<code>set_queueing_environment</code>): at 1&times; new transactions queue, at 2&times; everything
+queues, at 30&times; reads are aborted and at 60&times; all operations are; scans are refused with
+error 2203, key operations with 243; SQL reports 1297, RDRS answers 429. For a
+<code>USER</code> only <code>rate_per_sec</code> and
+<code>max_transaction_size</code> are enforced; <code>max_parallel_transactions</code> is
+database-only and <code>max_parallel_complex_queries</code> is never enforced.</p>
+<h3>What a budget of 20% means</h3>
+<p>Think of each data node as able to do a fixed amount of database work every second; a
+budget is a slice of that. In RonDB&rsquo;s unit, a node with 20 worker threads has
+20 &times; 1,000,000 microseconds of CPU per second, so 20% is 4,000,000:</p>
+<pre><code>rate-per-sec = budget_percent / 100 &times; thread_count &times; 1,000,000
+20% on a 20-thread data node = 4,000,000</code></pre>
+<p>If the group did only one kind of work, on one such node per second: about 3 million
+small key reads, or about 1 million writes, or about 5 million rows scanned. Each node
+enforces the full rate on its own work; there is no cluster-wide counter.</p>
+<h3>The rate cap, and why it exists</h3>
+<p>At start, Dbdict sizes a pool of 1,000,000 units per block thread (LDM, TC, receive,
+main and rep): every block thread hosts a query block that charges rate, and with no LDM
+threads the receive threads host DBLQH too. Send threads run no metered work and are
+not counted (decided 2026-12-09; 26.02 counts them, so its pool is the node&rsquo;s CPU
+count under automatic thread configuration). In 26.02 configured rates may sum to 50% of it on create and 70% on
+alter (<code>Dbdict::initCommonData</code>, <code>Dbdict.cpp:2702-2709</code>); a restart
+never refuses. A rate of 0 means unlimited and consumes nothing. <strong>Decided
+2026-11-19, built on this branch:</strong> a single cap replaces the two limits, the
+data-node parameter <code>RateLimitBudgetPercent</code> in <code>config.ini</code>
+(default 50, 1 to 100; cap = pool / 100 &times; percent), for creates and alters alike
+(section 15). One rule applies at parse and at commit: an operation is refused when the
+total it leaves exceeds both the cap and the total before it, with error 1235 for a
+create and 1236 for an alter. Under the cap that is the plain cap; on a node already
+over it (a restart onto fewer threads, a lowered cap) nothing may grow the total while a
+lowering, a drop or a zero-rate alias is still allowed, so the node drains step by step.
+The restart exemption stays, so a node restarting onto fewer threads still restores its
+entries.</p>
+<p>The reason the cap exists is the cost model above: <strong>the meter only charges row
+operations</strong>. Redo logging, local and global checkpoints, send and receive
+threads, schema operations, backups, and every unmetered identity (the admin account,
+unknown names, databases without a quota) still need CPU. Half the node is kept for them
+by default, so that even with every group at its ceiling the metered work cannot saturate
+the node and the ceilings keep meaning something. The old 50/70 split let an
+administrator grow an existing entry without first shrinking another; its cost was that
+a total above 50% depended on its history (created low, then raised) and could not be
+rebuilt after a drop. The single cap removes that: every configuration it accepts can be
+recreated from scratch, and a deployment that wants more headroom raises the cap instead
+of relying on the alter path. Section 11&rsquo;s sum rule keeps group budgets within the
+cap at save time; database quotas and operator entries share the same pool, so the
+cluster&rsquo;s own refusal remains the backstop.</p>
+<p>For this design: a <code>USER</code> counts toward the cap while idle, so there is one
+budgeted <code>USER</code> per group per cluster and aliases are deliberately free; the
+example uses 27 of the 50 points; and on a given cluster the installer applies groups in
+a fixed order because the last group may be refused.</p>
+<h3>Managing names</h3>
+<pre><code>ndb_mgm&gt; USER SET   etl_jobs --rate-per-sec=10000
+ndb_mgm&gt; USER ALTER etl_jobs --rate-per-sec=20000
+ndb_mgm&gt; USER GET   etl_jobs
+ndb_mgm&gt; USER LIST
+ndb_mgm&gt; USER DROP  etl_jobs</code></pre>
+<p>A name may be up to 126 characters and may not begin with <code>$</code>. The NDB API attaches a name to a transaction with
+<code>NdbTransaction::setUserId</code>. A name with no configured limit runs unlimited:
+the group&rsquo;s <code>USER</code> and its members&rsquo; aliases are both required in each
+targeted RonDB.</p>
+</section>
+
+<section id="build">
+<h2>15. What needs to be built, and how</h2>
+<div class="tablewrap"><table>
+  <thead><tr><th scope="col">Area</th><th scope="col">Status</th><th scope="col">Work, and how</th></tr></thead>
+  <tbody>
+    <tr><td>Hopsworks tables</td><td>new</td><td>Flyway migration with the two group tables, the state table and the lock table with its one row (appendix); JPA entities (<code>RateLimitGroup</code>, <code>RateLimitGroupProject</code>, the state row); the save rules of section 11 in the controller; in the facade transaction that writes <code>project_team</code>, under the same lock as the save rules (the <code>rate_limit_group_lock</code> row), bump the revision of every group that lists the project and enqueue the one-account recompute (section 10); no tie check there, because an account belongs to one project (section 16 item 3); in the project-delete path, mark deleted every group whose only Who row the delete removes, and name those groups in an administrator&rsquo;s project-delete confirmation; a Data Owner&rsquo;s delete shows no such notice (section 11).</td></tr>
+    <tr><td>Hopsworks installer</td><td>new</td><td>Section 10: extend <code>RonDbManagementClient</code> with the <code>USER</code> / <code>USER ALIAS</code> command family (same framing as its quota commands) and per-cluster endpoints from the namespace discovery; the expansion of Who rows into account names (the clip is <code>OnlineFeaturestoreController.onlineDbUsername</code>&rsquo;s); an <code>OnlinefsOperationHandler</code> implementation for membership churn; a primary-gated reconciler on the <code>TrinoReconciler</code> template; state rows per (group, cluster).</td></tr>
+    <tr><td>Hopsworks admin page</td><td>new</td><td>Section 3: the list grouped by cluster with <em>cap · groups · other · free</em> once per section header (from <code>USER CAPACITY</code> and the desired budgets; red would-be totals while editing; capacity unknown for an unreachable cluster) + form, cluster picker from discovery, per-cluster state badges (installed, pending, partial, refused; partial and refused expand to the applied coverage and <code>last_error</code>, section 10), converted rate shown per cluster, the commands a save will run, the delete confirmation.</td></tr>
+    <tr><td>RDRS</td><td>exists</td><td>Username mode (merged on the ticket branch): tag the project-user name. <strong>No group code.</strong></td></tr>
+    <tr><td>RonDB kernel</td><td>new</td><td>Section 13: alias flag and single target (by name) on the <code>$name</code> object in Dbdict (not budgeted, persisted, backed up, set only for an existing target, error 1278, re-resolved by name at restart); <code>USER DROP</code> refused while aliases point at the target (per-target alias count in the drop parse, error 1248, restart and restore waived; 13.3); the alias-to-target swap at the three Dbtc admission points; <code>USER ALIAS SET/DROP/GET/LIST</code> and <code>USER CAPACITY</code> (per-node thread count, configured cap percent, allocated total, over <code>GET_RATE_CAPACITY_REQ</code>/<code>CONF</code> to every data node&rsquo;s Dbdict; 13.3) in the mgm server (<code>Services.cpp</code>), mgmapi and <code>ndb_mgm</code>; the capability gate <code>ndbd_support_user_alias_v2</code> (5072 from the management server, 794 from Dbdict; 13.3); <code>NdbTransaction::release()</code> clearing the rate limit user id and name (13.4); MTR tests in <code>suite/ndb_quota</code>: lifecycle, enforcement through an alias on both key and scan paths, restart and backup/restore, a refused target drop with a live alias, target drop and recreate. Two additions from the scale
+    measurement (13.5): a <code>MaxNoOfUserObjects</code> configuration parameter whose
+    added ids user objects take first, so aliases stop competing with tables for
+    <code>MaxNoOfTables</code>, with a kernel default of 0 (today&rsquo;s sharing, tested,
+    including an upgrade from a cached 20,320 configuration), required by rondb-helm when
+    rate limiting is enabled, and RONDB-136&rsquo;s <code>MaxNoOfSchemaObjects</code>
+    covering the full configured sum, rendered by rondb-helm from the allowance unless set
+    explicitly (an explicit smaller value stays refused),
+    the user objects included in automatic memory accounting, and a test with automatic
+    memory configuration that creates more than 20,320 live objects and then uses tables
+    and indexes at the high ids; and a clean refusal (1277) when the id space is full
+    (exhaustion used to escalate per attempt and end in a watchdog kill of the data node,
+    13.5). One addition from the cap decision (section 14):
+    the separate create (50%) and alter (70%) limits
+    (<code>Dbdict.cpp:2706-2709</code>) replaced by a single cap,
+    <code>RateLimitBudgetPercent</code> per data node (default 50, 1 to 100; a binary
+    configuration from an older mgmd has no value and gets the default); creates, raises
+    and the commit-time checks all use
+    the one limit, the restart exemption stays, parse-time refusals replace the
+    commit-time asserts for an oversubscribed node, a second rate-changing operation in
+    one schema transaction is refused (1276; section 14), and the tests cover the default
+    matching today&rsquo;s create behavior, a raised cap accepting what formerly needed
+    create-then-alter, a recreate after a drop at the same total, and an omitted
+    parameter on upgrade.</td></tr>
+    <tr><td>ClusterJ</td><td>new, phase 1</td><td>Section 13.4: <code>Session.setRateLimitUser</code> and <code>getRateLimitUser</code> in clusterj-api and clusterj-core, applied in <code>ClusterTransactionImpl.enlist</code> right after the native transaction is created, the <code>NdbTransaction.setUserId(ByteBuffer, int)</code> binding in <code>ndbjtie</code> over a session-owned direct buffer, and the reset on <code>closeCache</code>, which also rolls back a transaction still open, a logged caller bug, so a cached session is always clean (13.4). Tests: a <code>RateLimitTest</code> class in clusterj-test, run by the <code>ndb_quota</code> MTR test <code>ndb_clusterj_rate_limit</code>, which turns rate limits on, sets <code>USER</code> and <code>USER ALIAS</code> entries through <code>ndb_mgm</code> and runs <code>AllTests -n RateLimitTest</code>. The class carries a new <code>@NamedOnly</code> annotation (clusterj-unit), which <code>AllTests</code> treats like <code>@Ignore</code> unless the class is named with <code>-n</code>, so the plain <code>ndb.clusterj</code> run, which has rate limits off, skips it, while a run that names it still executes it (<code>AllTests.java:96-100</code>, <code>:139-148</code>). Cases: a tagged session is throttled (243 / 2203) and an untagged session on the same table is not; a tag naming an alias charges the alias&rsquo;s target; an unknown name runs unmetered; explicit and autocommit transactions are both tagged; a transaction keeps the name it began with and a new name takes effect at the next transaction; a session back from the cache carries no name; a session returned with an open transaction is rolled back, its writes invisible and the next borrower clean; an empty name or one over 126 UTF-8 bytes is refused with <code>ClusterJUserException</code>, counted in bytes, and <code>null</code> clears the name.</td></tr>
+    <tr><td>OnlineFS ingestion</td><td>new, phase 2</td><td>Section 13.4: <a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a> sets the tag per write transaction to the producing user&rsquo;s project-user account; how it learns that user is open (section 16). No installer change.</td></tr>
+    <tr><td>MySQL server</td><td>exists</td><td>Nothing to code. Enable <code>ndb_user_rate_limits</code> through rondb-helm.</td></tr>
+    <tr><td>Data nodes</td><td>exists</td><td><code>ActivateRateLimits=true</code> in the cluster configuration.</td></tr>
+    <tr><td>Testing without a Hopsworks deployment</td><td>new tests</td><td>RonDB&rsquo;s rigs replicate the installer&rsquo;s mechanics: MTR and the rdrs2 C++ tests issue the same <code>USER</code> / <code>USER ALIAS</code> sequences the installer would, against a live cluster, and assert enforcement, restart survival and the cap refusal order. Hopsworks unit tests mock the management client; the end-to-end check on a deployed cluster drives the admin page and reads the state table.</td></tr>
+    <tr><td>Unmetered paths</td><td>open</td><td>Rondis traffic (never tagged) and RDRS&rsquo;s own metadata reads run unmetered; the service users stay excluded by design (7.2). OnlineFS ingestion stays unmetered until phase 2, when each write is tagged with the producing user&rsquo;s account (13.4). Decide whether the remaining paths should ever be metered.</td></tr>
+    <tr><td>Several clusters</td><td>new, small</td><td>Section 12: the cluster column, the picker, per-cluster endpoints. No override table, no location data.</td></tr>
+    <tr><td>Multi-region</td><td>new, small</td><td>Section 10: with multi-region enabled, the secondary region&rsquo;s RonDB as one more target of the primary region&rsquo;s pass, reached as database quotas reach it, with its own thread count and state rows. Tests: both regions converge; an unreachable secondary region stays <em>pending</em>; a failover, then convergence.</td></tr>
+  </tbody>
+</table></div>
+</section>
+
+<section id="open">
+<h2>16. Open decisions</h2>
+<ol>
+  <li><strong>Externally-managed RonDB</strong>, decided 2026-11-19: a cluster whose
+  mgmd Hopsworks cannot reach keeps its groups <em>pending</em> (section 10), the
+  documented behavior, matching database quotas on such clusters; the groups install on
+  the first pass after the path appears. The <code>mgm</code>
+  <code>ExternalName</code> Service (5.4) reaches it when the deployment&rsquo;s networking
+  allows. Requiring the network path was rejected: a save&rsquo;s validity would depend
+  on current network conditions, against section 7.1&rsquo;s rule that a group may be
+  created before its cluster is reachable.</li>
+  <li><strong>Service accounts</strong> (7.2), decided 2026-11-19: the person expansion
+  excludes exactly Hopsworks&rsquo; service users, by the existing
+  <code>isServiceUser</code> check (<code>OperationHandlerHelper.java:72-76</code>):
+  <code>onlinefs</code>, <code>srvmanager</code> and the configured Airflow user.</li>
+  <li><strong>A tie created by a membership change</strong> (section 11), decided
+  2026-11-23: it cannot happen, because a group lists projects only and an account
+  belongs to exactly one project, so a membership change creates or drops one account&rsquo;s
+  alias and can never make two groups claim one account, nor change which groups need
+  budget on a cluster; no tie check and no cap check run on a membership change
+  (sections 10 and 11).</li>
+  <li><strong>Ingestion identity, phase 2</strong> (13.4): the ClusterJ tag is phase 1,
+  the OnlineFS change phase 2 (decided 2026-11-18; the writes were untagged and unmetered
+  in v1.0). OnlineFS tags each write with the producing user&rsquo;s project-user account;
+  how it learns that user is open. Either OnlineFS derives the user the way RDRS does
+  from an API key, or the producer adds the user to the Kafka message for OnlineFS to
+  read. A name the producer supplies is not authenticated: a producer could name a user
+  in no group and write unmetered, or name someone else and charge their group, so the
+  second option needs OnlineFS to check the name against the producer&rsquo;s identity.</li>
+  <li><strong>Unmetered online paths</strong> (section 15): Rondis traffic and RDRS&rsquo;s own
+  metadata reads. Meter either, or exempt them explicitly.</li>
+  <li><strong>Cluster metadata transport</strong> (section 10 step 4), decided
+  2026-11-19: the <code>USER CAPACITY</code> management command (13.3) answers with the
+  per-node thread count, the configured cap percent and the allocated total, for every
+  target over its mgmd endpoint, so satellites need no JDBC connection and no
+  credentials. A cluster whose kernel does not answer it stays <em>pending</em>.</li>
+  <li><strong>The query-thread metering gap</strong> (13.2): fixed on its own branch
+  (<code>RONDB-1158-query-threads</code>); the locking approach on the LDM hot path needs
+  kernel-team sign-off.</li>
+  <li><strong>Per-data budgets</strong> are out of this version. Version 1.0 specified
+  them (feature-group and feature-store scoped groups, kernel alias rules, most-specific
+  precedence); they were removed on 2026-11-17 because their motivating constraint, no
+  cluster identity in Hopsworks, did not hold (header note). If a genuine per-table
+  budget requirement ever appears, the v1.0 document is the starting point, and the
+  decision to reintroduce that machinery should weigh the kernel cost recorded in the
+  RONDB-1158 review notes.</li>
+  <li><strong>Tickets</strong>: Hopsworks (tables, installer, page), RonDB kernel
+  (alias), deployment (settings). Unrelated defects found while scouting and verifying
+  deserve their own tickets. In Hopsworks: cross-satellite share grants that silently do
+  nothing, and <code>DatasetSharedWithFacade.java:169</code> filtering on the dropped
+  <code>accepted</code> column. In RonDB, still open: <code>ClusterMgr::deleteUserId</code> unlocks
+  <code>theUserIdMutex</code> without locking it and edits the hash chain unlocked
+  (<code>ClusterMgr.cpp:1723-1772</code>); an NDB API table whose name starts with
+  <code>$</code> can hit <code>ndbrequire(m_is_user == false)</code>
+  (<code>DbtcMain.cpp:27798</code>) and crash the node;
+  <code>execLIST_DATABASE_REQ</code> never increments its <code>loop_count</code>, so the
+  300-object break never fires; and the rate-decay timer computes a constant 99 ms
+  instead of the elapsed time (<code>DbtcMain.cpp:27573-27575</code>). Fixed on this
+  branch, because the installer hits them: a node restart after a <code>USER</code> or
+  quota was dropped or altered while the node was down failed with error 703 and the
+  node stopped (the restart drop now parses the object by id); Dbtc read a dropped
+  database record&rsquo;s reply address after releasing the record, so after many drops
+  every data node stopped with &ldquo;Unknown node in sendSignal&rdquo; (Dbtc now replies
+  before it releases); after a restart that permits an oversubscribed total (fewer
+  threads), the commit-time cap checks were <code>ndbrequire</code>s that killed the
+  data node instead of refusing the command (<code>Dbdict.cpp:34687</code>,
+  <code>:36034-36037</code> in 26.02; the single cap&rsquo;s parse-time refusals close it,
+  section 14, and the installer holds only raises on an over-cap cluster, section 10);
+  exhausting the dictionary object pool with repeated creates escalated per refused
+  attempt until the watchdog killed the data node (13.5; now error 1277); and a
+  127-byte <code>USER</code> name overran <code>DatabaseName</code> (the management
+  server and Dbdict now refuse names over 126 bytes). The first two predate this
+  series.</li>
+</ol>
+</section>
+
+<section id="appendix">
+<h2>17. Appendix: table definitions and commands</h2>
+<p>In the style of the existing Hopsworks Flyway migrations. Every id column matches the
+<code>int(11)</code> key it references. Names and constraints are open to review. Two
+constraints on <code>name</code> come from the cluster: at most 126 characters, no
+leading <code>$</code>, and it must survive the management command line unquoted, so the
+save rules of section 11 should restrict it to something like <code>[A-Za-z0-9_]</code>.
+The cluster name is a Kubernetes namespace, at most 63 characters by the DNS label rule;
+a state row&rsquo;s target key may also be the region-qualified form
+<code>region:&lt;region name&gt;</code> (section 10), which is why that column is wider.</p>
+<pre><code>CREATE TABLE `hopsworks`.`rate_limit_group` (
+  `id`             int(11)      NOT NULL AUTO_INCREMENT,
+  `name`           varchar(63)  COLLATE latin1_general_cs NOT NULL,
+  `budget_percent` decimal(5,2) NOT NULL,
+  `cluster`        varchar(63)  COLLATE latin1_general_cs DEFAULT NULL,  -- NULL = every cluster
+  `created`        timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `created_by`     int(11)      DEFAULT NULL,   -- kept after the creator is deleted
+  `deleted`        tinyint(1)   NOT NULL DEFAULT 0,  -- 1 = deleted; the row and name stay
+  `revision`       bigint       NOT NULL DEFAULT 0,  -- bumped by every change to the group or its coverage; never reset, so it stays monotonic across delete and name reuse
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `name` (`name`),
+  CONSTRAINT `rlg_created_by_fk` FOREIGN KEY (`created_by`) REFERENCES `users` (`uid`)
+    ON DELETE SET NULL ON UPDATE NO ACTION
+) ENGINE = ndbcluster;
+
+CREATE TABLE `hopsworks`.`rate_limit_group_project` (
+  `id`         int(11) NOT NULL AUTO_INCREMENT,
+  `group_id`   int(11) NOT NULL,
+  `project_id` int(11) NOT NULL,           -- a whole project
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `rlgp_group_project` (`group_id`, `project_id`),
+  CONSTRAINT `rlgp_group_fk`   FOREIGN KEY (`group_id`)   REFERENCES `rate_limit_group` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `rlgp_project_fk` FOREIGN KEY (`project_id`) REFERENCES `project` (`id`)  ON DELETE CASCADE
+) ENGINE = ndbcluster;
+
+-- Written by the installer (section 10), read by the admin page (section 3).
+CREATE TABLE `hopsworks`.`rate_limit_group_cluster_state` (
+  `group_id`     int(11)     NOT NULL,
+  `cluster_name` varchar(127) COLLATE latin1_general_cs NOT NULL,  -- namespace, or region:&lt;region name&gt; (section 10); a namespace alone may use 63
+  `state`        varchar(10) NOT NULL,   -- 'PENDING', 'INSTALLED', 'PARTIAL' or 'REFUSED'
+  `desired_revision` bigint   NOT NULL,   -- the group revision this row's desired specification was computed from
+  `desired_spec` mediumtext   NOT NULL,   -- the desired specification: the converted rate (recomputed on resize with no revision change) and the alias assignments
+  `applied_revision` bigint   DEFAULT NULL,  -- the revision a successful pass applied; INSTALLED means applied = desired, spec included
+  `applied_spec` mediumtext   DEFAULT NULL,  -- what is actually enforced: the applied rate and the aliases confirmed applied, so a partial outcome names which accounts are covered by what
+  `last_error`   mediumtext   DEFAULT NULL,  -- the last pass's first failed command with its error code and message; NULL after a fully successful pass (section 11)
+  `updated`      bigint      NOT NULL,   -- epoch milliseconds; when the applied state was observed
+  PRIMARY KEY (`group_id`, `cluster_name`),
+  CONSTRAINT `rlgs_group_fk` FOREIGN KEY (`group_id`) REFERENCES `rate_limit_group` (`id`) ON DELETE RESTRICT  -- not CASCADE: NDB error 21034 with TEXT columns
+) ENGINE = ndbcluster;
+
+-- Every group mutation, membership change and pass snapshot locks row 1 first.
+CREATE TABLE `hopsworks`.`rate_limit_group_lock` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE = ndbcluster;
+
+INSERT INTO `hopsworks`.`rate_limit_group_lock` (`id`) VALUES (1);</code></pre>
+<p>The &ldquo;no ties&rdquo; rule is enforced in application
+code, as the existing sharing tables do; the unique key refuses the same project twice
+in one group.
+A group row is never deleted (section 10): a group delete deletes its Who rows and state
+rows itself and sets <code>deleted</code>, so the one <code>ON DELETE CASCADE</code>
+constraint from <code>rate_limit_group</code>, the Who table&rsquo;s, does not fire on that
+path, and the unique
+<code>name</code> key keeps a deleted name for reuse by the same row. The state
+table&rsquo;s key to <code>rate_limit_group</code> is <code>ON DELETE RESTRICT</code>:
+the table has <code>MEDIUMTEXT</code> columns, and RonDB refuses
+<code>ON DELETE CASCADE</code> on a child table with TEXT or BLOB columns (NDB error
+21034). Groups are soft-deleted, so the key never acts; a hard delete of a group that
+still has state rows is refused. The one-row <code>rate_limit_group_lock</code> table
+(row 1, seeded by the migration) serializes every group mutation, membership change and
+installer pass snapshot: each takes row 1&rsquo;s lock first. Locking the group rows
+cannot do this, because in RonDB a locking read of a missing key locks nothing, so two
+transactions creating the same new group would not see each other. The
+<code>project_id</code> cascade does fire: a project delete
+removes its Who rows, and a group left with none is marked deleted in the same
+transaction (section 11); a user delete touches no group row. The <code>revision</code> column is what lets a pass refuse to
+publish stale state (section 10): every transaction that changes the group or its
+coverage bumps it, delete and recreate included, so a state write computed from an older
+revision, a stale primary&rsquo;s or the deleted incarnation&rsquo;s, compares lower and is not
+published; a test spans delete and recreation of the same name.
+Version 1.0&rsquo;s <code>rate_limit_group_data</code> and
+<code>rate_limit_group_cluster_override</code> tables and the <code>data_scope</code>
+column are gone: data rows with the budgets, the override into the <code>cluster</code>
+column.</p>
+<h3>Proposed management commands (section 13)</h3>
+<pre><code>USER ALIAS SET  &lt;name&gt; --target=&lt;user&gt;
+USER ALIAS DROP &lt;name&gt;
+USER ALIAS GET  &lt;name&gt;
+USER ALIAS LIST
+USER CAPACITY</code></pre>
+<p>The management-server protocol commands mirror the existing <code>set user</code> /
+<code>alter user</code> / <code>drop user</code> / <code>get user</code> /
+<code>list user</code> family (<code>Services.cpp</code>): <code>set user alias</code>
+takes <code>aliasname</code> and <code>target</code>; <code>drop user alias</code> and
+<code>get user alias</code> take <code>aliasname</code>; <code>list user alias</code>
+and <code>backup user alias</code> take <code>nextAliasId</code> and return one alias
+per round trip; <code>user capacity</code> takes no arguments.</p>
+<footer>
+  <p class="meta">Basis: the RonDB 26.02 rate-limit implementation (Dbdict, Dbtc, Dblqh,
+  ClusterMgr, ha_ndbcluster), the RONDB-1158 branches, the Hopsworks schema at migration
+  V141, the Hopsworks online-feature-store account code
+  (<code>OnlineFeaturestoreController</code>, <code>OnlineFeaturestoreFacade</code>), the
+  Hopsworks management-server client and cluster discovery
+  (<code>RonDbManagementClient</code>, <code>KubeBackupController</code>, HWORKS-2638),
+  and the rondb-helm source. Examples describe proposed behavior; they are not a claim
+  that the feature has shipped. Version 1.0, in this folder, records the superseded
+  data-scoped design.</p>
+</footer>
+</section>
+</main>
+</body>
+</html>

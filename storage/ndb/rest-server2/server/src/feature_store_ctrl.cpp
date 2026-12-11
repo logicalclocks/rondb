@@ -738,9 +738,10 @@ void FeatureStoreCtrl::featureStore(
   }
   // Authenticate
   DEB_FS_CTRL("Authenticate Feature Store request");
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     if (unlikely(err != nullptr)) {
       resp->setBody(err->Error());
       resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
@@ -749,7 +750,9 @@ void FeatureStoreCtrl::featureStore(
     }
     // Validate access to the FV's store and to every constituent feature
     // group's table/columns (shared and restricted grants included)
-    auto status = authenticate(api_key, *metadata);
+    rlIdentity.db = metadata->featureStoreName;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
+    RS_Status status = authenticate(api_key, *metadata, &rlIdentities);
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
                    drogon::HttpStatusCode::k200OK)) {
       resp->setBody(std::string(status.message));
@@ -757,7 +760,11 @@ void FeatureStoreCtrl::featureStore(
       callback(resp);
       return;
     }
-    rl_identity = get_rate_limit_identity(api_key);
+    // Billed to the feature view's own project (its store), even when
+    // constituent feature groups live in shared stores: the caller acts
+    // in the FV's project, matching MySQL's attribution when a project
+    // account selects from a shared database.
+    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
   }
   ArenaMalloc amalloc(64 * 1024);
   // Execute
@@ -840,14 +847,14 @@ void FeatureStoreCtrl::featureStore(
       DEB_FS_CTRL("Perform Batch PK Read for Feature Store request");
       const std::vector<RS_RowSizeHint *> rowSizeHints =
         GetRowSizeHints(readParams);
-      RS_Status status = pk_batch_read((void*)&amalloc,
+      RS_Status status = pk_batch_read_one_identity((void*)&amalloc,
                                        noOps,
                                        true,
                                        req_chain.views(),
                                        &resp_chain,
                                        currentThreadIndex,
                                        rl_identity.empty() ? nullptr
-                                                           : rl_identity.c_str(),
+                                                           : rl_identity.data(),
                                        (unsigned int)rl_identity.size(),
                                        nullptr,
                                        nullptr,

@@ -775,6 +775,32 @@ const ConfigInfo::ParamInfo ConfigInfo::m_ParamInfo[] = {
     STR_VALUE(MAX_INT_RNIL) },
 
   {
+    CFG_DB_RATE_LIMIT_BUDGET_PERCENT,
+    "RateLimitBudgetPercent",
+    DB_TOKEN,
+    "Percent of a data node's rate that USER and DATABASE QUOTA rate limits"
+    " may allocate in total",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_INT,
+    "50",
+    "1",
+    "100" },
+
+  {
+    CFG_DB_MAX_USER_OBJECTS,
+    "MaxNoOfUserObjects",
+    DB_TOKEN,
+    "Schema object ids added for USER and USER ALIAS objects, beyond those of"
+    " tables and indexes; MaxNoOfSchemaObjects must cover both",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_INT,
+    "0",
+    "0",
+    "1000000" },
+
+  {
     CFG_DB_MAX_NUM_SCHEMA_OBJECTS,
     "MaxNoOfSchemaObjects",
     DB_TOKEN,

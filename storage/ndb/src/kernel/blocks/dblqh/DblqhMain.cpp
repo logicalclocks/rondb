@@ -6056,10 +6056,18 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
    * execCONNECT_TABLE_DB_REQ) appends to this buffer from any thread under
    * the database hash mutex, so the drain holds it too: an append landing
    * between the count read and the reset below would otherwise be wiped
-   * unsent. */
+   * unsent. This runs at every execSEND_PACKED, so the mutex is taken only
+   * when a report is buffered or a record deferred; one appended after this
+   * check is sent at the next execSEND_PACKED, like one appended after the
+   * drain. */
+  if (m_num_send_database_quota_rep.load(std::memory_order_relaxed) == 0 &&
+      m_num_deferred_quota_reports.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
-  Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
+  Uint32 num_send_database_quota_rep =
+      m_num_send_database_quota_rep.load(std::memory_order_relaxed);
 #ifdef DEBUG_RATE_SEND
   if (num_send_database_quota_rep > 0) {
     DEB_RATE_SEND(("(%u) Send %u DATABASE_QUOTA_REP signals",
@@ -6084,7 +6092,7 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
     sendSignal(ref, GSN_DATABASE_QUOTA_REP, signal,
                DatabaseQuotaRep::SignalLength, JBB);
   }
-  m_num_send_database_quota_rep = 0;
+  m_num_send_database_quota_rep.store(0, std::memory_order_relaxed);
   if (unlikely(m_num_deferred_quota_reports > 0)) {
     /* Reports the full buffer turned away: appended now, into the emptied
      * buffer, and sent at the next drain. The walk resumes at the bucket
@@ -40504,7 +40512,8 @@ Dblqh::update_memory_usage(Uint32 tableId,
    * reach it through m_ldm_instance_used), so m_is_query_block is never set
    * here. The owning thread and the query threads update these records and
    * append quota reports concurrently, so the hash mutex is taken under the
-   * rule update_rate_usage and the execSEND_PACKED drain follow. */
+   * rule update_rate_usage and the execSEND_PACKED drain follow, and no jam
+   * is recorded, for the reason update_rate_usage gives. */
   lock_database_hash();
   Uint32 tab_in_memory_page8k =
     tabPtr.p->m_in_memory_page8k += change_num_page8k;
@@ -40544,7 +40553,6 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40605,7 +40613,6 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -40623,11 +40630,13 @@ Dblqh::update_rate_usage(Uint32 tableId,
    * instance's records concurrently with each other, with the owning LDM
    * thread's charges and with its CREATE/DROP mutations of the hash and
    * pool. Every charge therefore takes the instance's database hash mutex,
-   * the convention the transaction hash follows. The user is resolved by
-   * its raw id here, under the same mutex, instead of trusting a pool
-   * index cached at operation setup: a cached index could outlive a
-   * concurrent USER DROP and charge a released or reused record (the
-   * pool's magic check makes that a node failure).
+   * the convention the transaction hash follows. It records no jam: this
+   * block's jam buffer belongs to the owning thread, and the jam macro's
+   * owner check stops the node when another thread writes to it. The user
+   * is resolved by its raw id here, under the same mutex, instead of
+   * trusting a pool index cached at operation setup: a cached index could
+   * outlive a concurrent USER DROP and charge a released or reused record
+   * (the pool's magic check makes that a node failure).
    */
   lock_database_hash();
   DatabaseRecordPtr dbPtr;
@@ -40669,7 +40678,6 @@ Dblqh::update_rate_usage(Uint32 tableId,
         ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
         (milli_secs >= 50))) {
     /* Send report about changes to DBTC */
-    jam();
     send_database_quota_rep(dbPtr, now);
   }
   unlock_database_hash();
@@ -40762,11 +40770,13 @@ Dblqh::send_database_quota_rep(DatabaseRecordPtr dbPtr,
      * is sometimes not safe to use the signal object.
      */
     SendDatabaseQuotaRepPtr sendPtr;
-    sendPtr.i = m_num_send_database_quota_rep;
+    sendPtr.i = m_num_send_database_quota_rep.load(std::memory_order_relaxed);
     ptrCheckGuard(sendPtr,
                   c_send_database_quota_rep_file_size,
                   c_send_database_quota_rec);
-    m_num_send_database_quota_rep++;
+    /* Under the mutex, so no read-modify-write is needed. */
+    m_num_send_database_quota_rep.store(sendPtr.i + 1,
+                                        std::memory_order_relaxed);
     sendPtr.p->m_database_id = dbPtr.p->m_database_id;
     sendPtr.p->m_requestInfo = requestInfo;
     sendPtr.p->m_diff_memory_usage = abs_diff_memory_space;
