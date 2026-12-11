@@ -22232,10 +22232,12 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
         const NdbQueryOperand* lowKeys[MAX_JOIN_KEY_COLS * 2 + 1];
         const NdbQueryOperand* highKeys[MAX_JOIN_KEY_COLS * 2 + 1];
 
+        // The join-key prefix of both bounds: the operands made above.
+        // An operand may be bound more than once to the same column
+        // (NdbQueryOperandImpl::bindOperand), and a new linkedValue here
+        // would leave keys[] unbound.
         for (Uint32 k = 0; k < op.num_key_cols; k++) {
-          lowKeys[k] = highKeys[k] = qb->linkedValue(
-              opDefs[op.key_parent_op_idx[k]], op.parent_key_col_names[k]);
-          require_qb(qb, lowKeys[k] != NULL, "Failed to create linked value.");
+          lowKeys[k] = highKeys[k] = keys[k];
         }
 
         // child_bounds: a RangeBound with const_cond carries a
