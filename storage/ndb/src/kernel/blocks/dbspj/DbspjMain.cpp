@@ -11736,6 +11736,24 @@ void Dbspj::lookup_send(Signal *signal, Ptr<Request> requestPtr,
 
     Uint32 nodeId = refToNode(ref);
     LqhKeyReq::setJoinAggFlag(req->attrLen, 1);
+    /**
+     * An outer-joined aggregate leaf of a CTE body, as a main-query leaf
+     * below: for a key without a row, or a row the pushed filter
+     * rejects, DBLQH feeds a NULL-extended row to the CTE's aggregation
+     * and answers LQHKEYCONF (handleOuterJoinAggKeyNotFound).  Without
+     * the flag DBLQH answered LQHKEYREF, DBSPJ makes no NULL row for a
+     * lookup leaf, and the parent row was lost from the CTE: a body
+     * "t LEFT JOIN d ON d.pk = t.x" counted only the rows d matched
+     * (RONDB-1124, testCteNdbApiOuterJoin Tests 23, 25, 28).  The scans
+     * of a body set their flag in scanFrag_send (S-6b).  Only a leaf with
+     * a parent: a root has no parent row to NULL-extend.
+     */
+    if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) &&
+        !(treeNodePtr.p->m_bits & TreeNode::T_INNER_JOIN) &&
+        treeNodePtr.p->m_parentPtrI != RNIL) {
+      jam();
+      LqhKeyReq::setOuterJoinAggFlag(req->attrLen, 1);
+    }
     const Uint32 cteId = treeNodePtr.p->m_cteId;
     agg_extra = 1;
     if (likely(requestPtr.p->m_joinAggQueryTag <= 0xFFFF)) {
