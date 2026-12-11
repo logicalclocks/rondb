@@ -3363,8 +3363,14 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
            * m_agg_range_cnt to track parent rows for the match bitmask,
            * and this counter accumulates across ALL scan ancestor
            * fragments in a single batch.
+           * Only a fragment scan: the data of a CTE scan ancestor is
+           * m_cteScan_data, and read as m_scanFrag_data it gave a
+           * fragment count and a request pointer that are other fields.
+           * A CTE scan with child nodes reads one part at a time
+           * (cte_scan_partsAtOnce), at most MaxCorrelationId rows of it
+           * (CteScanBatchNoBreak, setLocalBatchSizes).
            */
-          {
+          if (scanAncestorPtr.p->m_info == &g_ScanFragOpInfo) {
             ScanFragReq *ancestorReq = reinterpret_cast<ScanFragReq *>(
                 scanAncestorPtr.p->m_scanFrag_data.m_scanFragReq);
             const Uint32 fragCount =
@@ -3467,10 +3473,13 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
      * parent rows were lost from the CTE: "s JOIN e LEFT JOIN f LEFT ON
      * f.pk = e.x" in a CTE body counted only the rows e matched
      * (testCteNdbApiOuterJoin Test 27).  The mark on an INNER ancestor
-     * only makes the sweeps pass it by.  Only a body whose root is a
-     * fragment scan: below a CTE scan root the sweep would read the rows
-     * of a CTE scan, which completes only at its end, and no test runs
-     * that.
+     * only makes the sweeps pass it by.  A body whose root is a scan: a
+     * fragment scan, or a CTE scan of an earlier CTE, whose batches the
+     * sweep takes as they come (handleAggCteScanBatchComplete).  Before
+     * the CTE scan was taken, "m JOIN x LEFT JOIN e LEFT JOIN f ON f.pk =
+     * e.x" in a body with the CTE scan m lost the rows e did not match
+     * (Test 33).  Below a root that is a lookup no ancestor is a scan,
+     * and nothing is swept.
      */
     for (list.first(treeNodePtr); !treeNodePtr.isNull();
          list.next(treeNodePtr)) {
@@ -3484,7 +3493,7 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
       while (rootPtr.p->m_parentPtrI != RNIL) {
         ndbrequire(m_treenode_pool.getPtr(rootPtr, rootPtr.p->m_parentPtrI));
       }
-      if (rootPtr.p->m_info != &g_ScanFragOpInfo) {
+      if (!rootPtr.p->isScan()) {
         jam();
         continue;
       }
@@ -3497,8 +3506,7 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
         if ((ancestorPtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0 &&
             ancestorPtr.p->m_parentPtrI != RNIL) {
           /* Match tracking on its nearest scan ancestor, as for an
-           * outer-joined ancestor of the main query above.  All the
-           * scans of this body are fragment scans. */
+           * outer-joined ancestor of the main query above. */
           jam();
           Uint32 scanPtrI = ancestorPtr.p->m_parentPtrI;
           while (scanPtrI != RNIL) {
@@ -4504,6 +4512,28 @@ void Dbspj::checkBatchComplete(Signal *signal, Ptr<Request> requestPtr) {
 void Dbspj::batchComplete(Signal *signal, Ptr<Request> requestPtr) {
   ndbrequire(requestPtr.p->m_outstanding ==
              0);  // "definition" of batchComplete
+
+  /**
+   * RONDB-1124: the outer-joined lookups below the CTE scans of an
+   * aggregation are swept before the rows of the batch go
+   * (handleAggCteScanBatchComplete), here also before a CTE body reports
+   * that it is done.  When NULL rows went out, the request waits for
+   * them: checkBatchComplete comes back here once they have answered,
+   * and the sweep then sends nothing more.
+   */
+  if ((requestPtr.p->m_bits & Request::RT_AGG_ANCESTOR_MATCH) != 0 &&
+      (requestPtr.p->m_state & Request::RS_ABORTING) == 0) {
+    jam();
+    const Uint32 err = handleAggCteScanBatchComplete(signal, requestPtr);
+    if (unlikely(err != 0)) {
+      jam();
+      abort(signal, requestPtr, err);
+    }
+    if (requestPtr.p->m_outstanding != 0) {
+      jam();
+      return;
+    }
+  }
 
   /**
    * CTE phase: current phase's CTE scans completed on this DBSPJ instance.
@@ -13187,12 +13217,27 @@ Uint32 Dbspj::handleAggScanBatchComplete(Signal *signal,
                                           Ptr<TreeNode> treeNodePtr) {
   ndbassert(treeNodePtr.p->isScan() &&
             (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR));
-  const ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
-  if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0 ||
-      data.m_frags_complete == data.m_fragCount ||
-      !requestPtr.p->m_completed_tree_nodes.get(treeNodePtr.p->m_node_no)) {
+  if ((requestPtr.p->m_state & Request::RS_ABORTING) != 0) {
     jam();
-    return 0;  // the final sweep is handleScanAggAncestorComplete's
+    return 0;
+  }
+  if (treeNodePtr.p->m_info == &g_CteScanOpInfo) {
+    /**
+     * RONDB-1124: a CTE scan has its batch when it has no batch
+     * outstanding (handleAggAncestorComplete).  It has no
+     * handleScanAggAncestorComplete, so this is its final sweep too.
+     */
+    if (treeNodePtr.p->m_cteScan_data.m_outstanding != 0) {
+      jam();
+      return 0;
+    }
+  } else {
+    const ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
+    if (data.m_frags_complete == data.m_fragCount ||
+        !requestPtr.p->m_completed_tree_nodes.get(treeNodePtr.p->m_node_no)) {
+      jam();
+      return 0;  // the final sweep is handleScanAggAncestorComplete's
+    }
   }
   Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
   Ptr<TreeNode> walkPtr;
@@ -13207,6 +13252,48 @@ Uint32 Dbspj::handleAggScanBatchComplete(Signal *signal,
       if (unlikely(err != 0)) {
         return err;
       }
+    }
+  }
+  return 0;
+}
+
+/**
+ * handleAggCteScanBatchComplete()
+ *
+ * RONDB-1124: the request has nothing outstanding (batchComplete), so
+ * each of its CTE scans has all the rows of its batch, and every lookup
+ * below them has answered for those rows.  Sweep the outer-joined
+ * lookups below the CTE scans that are ancestors in an aggregation now,
+ * before cleanupBatch releases the rows of the batch.  A CTE scan sets
+ * its completed bit only after its last batch (cte_scan_checkComplete),
+ * so before it, the sweep of such a lookup runs only when the lookup
+ * itself completes.  When an INNER lookup above it answered last, for
+ * rows it found nothing for, its completion did not reach the sweep
+ * (handleTreeNodeComplete reports only once all predecessors, the CTE
+ * scan among them, are complete), and the NULL rows of the lookup's
+ * misses in that batch were lost.  A row whose NULL row went out is
+ * marked (handleAggAncestorComplete), so the sweep, which comes again
+ * once those NULL rows have answered, sends none of them twice.
+ *
+ * @return 0 on success, error code on failure
+ */
+Uint32 Dbspj::handleAggCteScanBatchComplete(Signal *signal,
+                                             Ptr<Request> requestPtr) {
+  ndbassert(requestPtr.p->m_outstanding == 0);
+  Local_TreeNode_list list(m_treenode_pool, requestPtr.p->m_nodes);
+  Ptr<TreeNode> treeNodePtr;
+  for (list.first(treeNodePtr); !treeNodePtr.isNull();
+       list.next(treeNodePtr)) {
+    if (treeNodePtr.p->m_info != &g_CteScanOpInfo ||
+        (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) == 0) {
+      continue;
+    }
+    jam();
+    const Uint32 err =
+        handleAggScanBatchComplete(signal, requestPtr, treeNodePtr);
+    if (unlikely(err != 0)) {
+      jam();
+      return err;
     }
   }
   return 0;
@@ -13360,7 +13447,6 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
    */
   if (treeNodePtr.p->isLookup() && scanAncestorPtr.p->isScan()) {
     jam();
-    const ScanFragData &sfData = scanAncestorPtr.p->m_scanFrag_data;
     /**
      * RONDB-1124: also once the scan ancestor has completed all its
      * fragments, this node and the nodes run before it below the scan
@@ -13375,9 +13461,28 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
      * reportAncestorsComplete runs the sweep again.  While the scan
      * ancestor still has fragments to scan, its own batch must be
      * complete too, as before.
+     *
+     * A CTE scan sets its completed bit only after its last batch
+     * (cte_scan_checkComplete), so the bit does not tell that a batch of
+     * it has come.  The rows of its batch have all come when it has no
+     * batch outstanding; it is then left out of the wait, as a fragment
+     * scan that has completed its fragments is.  Its data was read as
+     * m_scanFrag_data, which gave its CTE id and the flags of its first
+     * part as the fragment counts: the sweep ran after a batch of a scan
+     * of CTE 0 only because those were both 0 (testCteNdbApiOuterJoin
+     * Test 31).
      */
+    bool scanDone;
+    if (scanAncestorPtr.p->m_info == &g_CteScanOpInfo) {
+      jam();
+      scanDone = (scanAncestorPtr.p->m_cteScan_data.m_outstanding == 0);
+    } else {
+      jam();
+      const ScanFragData &sfData = scanAncestorPtr.p->m_scanFrag_data;
+      scanDone = (sfData.m_frags_complete == sfData.m_fragCount);
+    }
     TreeNodeBitMask waitFor(treeNodePtr.p->m_predecessors);
-    if (sfData.m_frags_complete == sfData.m_fragCount) {
+    if (scanDone) {
       jam();
       waitFor.bitANDC(scanAncestorPtr.p->m_predecessors);
       waitFor.clear(scanAncestorPtr.p->m_node_no);
@@ -13388,12 +13493,11 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
           !requestPtr.p->m_suspended_tree_nodes.overlaps(waitFor))) {
       jam();
       DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: node=%u deferred, "
-                 "scan ancestor node=%u frags %u/%u",
+                 "scan ancestor node=%u done=%u",
                  instance(),
                  treeNodePtr.p->m_node_no,
                  scanAncestorPtr.p->m_node_no,
-                 sfData.m_frags_complete,
-                 sfData.m_fragCount));
+                 Uint32(scanDone)));
       return 0;
     }
   }

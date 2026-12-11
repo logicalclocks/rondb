@@ -2251,6 +2251,7 @@ class Dbspj : public SimulatedBlock {
   Uint32 handleScanAggAncestorComplete(Signal *, Ptr<Request>,
                                        Ptr<TreeNode>, ScanFragData &);
   Uint32 handleAggScanBatchComplete(Signal *, Ptr<Request>, Ptr<TreeNode>);
+  Uint32 handleAggCteScanBatchComplete(Signal *, Ptr<Request>);
   Uint32 mergeAggMatchBitmask(Ptr<TreeNode>, ScanFragData &,
                                SegmentedSectionPtr &);
   Uint32 handleAggLeafScanComplete(Signal *, Ptr<Request>, Ptr<TreeNode>);

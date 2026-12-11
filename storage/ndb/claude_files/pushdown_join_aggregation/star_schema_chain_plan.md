@@ -75,12 +75,12 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   root is a real table is chained as the main query is; MTR sa-40 to
   sa-48 (sa-P7 became sa-40) and `spj_cte_lookup_beside_chain` cb-5 to
   cb-7 (§4.6). Written 2026-12-11, not yet run.
-- **Open: CTE scan roots.** A LEFT lookup in the middle below a CTE scan,
-  in the main query or a body, gets its NULL-extended rows from a sweep
-  that reads the state of a fragment scan for its scan ancestor; a body
-  with a CTE scan for root gets no ancestor marks (`a05add5ac3d`) and is
-  not chained (Phase 4). Block tests `testCteNdbApiOuterJoin` 30-33
-  written 2026-12-11, not yet run (§4.6).
+- **CTE scan roots.** Block tests `testCteNdbApiOuterJoin` 30-33 ran
+  2026-12-11: 30-32 passed, 33 (a LEFT lookup in the middle of a body
+  whose root is a CTE scan) lost the NULL-extended rows. Test 31 passed
+  only by chance: the sweep read the CTE scan's state as a fragment
+  scan's. Fixed in DBSPJ the same day, not yet rerun (§4.6). Open: the
+  Phase 4 rule for a body with a CTE scan for root, and MTR cases.
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -903,26 +903,40 @@ the body's plan, the expected rows computed from the data:
 No other recorded body plan changes (a replay of the walk over the
 printed plans), and sa-P7 was the only refusal of a body.
 
-**CTE scan roots (open).** Phase 4 leaves a body with a CTE scan for
-root unchained. Under a CTE scan only lookups can move (a scan below a
-CTE scan is refused), and an INNER-only chain there would be low risk;
-the gap is the NULL-extended rows of a LEFT lookup in the middle:
-- `Dbspj::handleAggAncestorComplete` reads `m_scanFrag_data` of the
+**CTE scan roots.** Phase 4 leaves a body with a CTE scan for root
+unchained. Under a CTE scan only lookups can move (a scan below a CTE
+scan is refused), and an INNER-only chain there would be low risk; the
+gap was the NULL-extended rows of a LEFT lookup in the middle:
+- `Dbspj::handleAggAncestorComplete` read `m_scanFrag_data` of the
   lookup's nearest scan ancestor to decide when to sweep.  For a CTE
-  scan that member holds `m_cteScan_data` (a union in `TreeNode`), and a
-  CTE scan completes only at its end, where the sweep is built around
-  the batches of a fragment scan;
-- `a05add5ac3d` marks the ancestors of a body's leaf only when the body's
-  root is a fragment scan.
+  scan that member holds `m_cteScan_data` (a union in `TreeNode`):
+  `m_frags_complete` is the low half of the CTE id, `m_fragCount` the
+  four flags of the first part's slot.  Between batches of a scan of
+  CTE 0 both are 0, the scan counted as complete and the sweep ran
+  after each batch, which is what it should do; for a scan of another
+  CTE they differ, the sweep waited for the scan's completed bit, which
+  a CTE scan sets only after its last batch, and the rows of the earlier
+  batches were released unswept.  `handleAggScanBatchComplete` read the
+  same fields, and the batch cap for an outer-joined scan leaf read a
+  `ScanFragReq` pointer from them and wrote through it;
+- the sweep of such a lookup ran only when the lookup itself completed:
+  when an INNER lookup above it answered last, for rows it found nothing
+  for, its completion did not reach the sweep (`handleTreeNodeComplete`
+  reports only once every predecessor is complete, the CTE scan among
+  them), and nothing swept that batch;
+- `a05add5ac3d` marked the ancestors of a body's leaf only when the
+  body's root was a fragment scan.
 The main query marks its ancestors whatever its root, so a main query
 such as `FROM cte LEFT JOIN t ON t.k = cte.x LEFT JOIN u ON u.k = t.y`
-reaches that sweep today, without chaining; whether it gives the right
-rows is not known.  A LEFT lookup as the last table is not affected: it
-gets its NULL rows from DBLQH (`0e57668030a` for a body).
+reached that sweep, without chaining; the same in a body lost the NULL
+rows.  A LEFT lookup as the last table is not affected: it gets its NULL
+rows from DBLQH (`0e57668030a` for a body).
 
-Block tests, written 2026-12-11, not yet run: `testCteNdbApiOuterJoin`
-30-33. The CTE scanned is pcte (`oj_bt_parent` grouped by `id`, 3000 rows,
-several batches); x is the lookup of `oj_bt_parent` on `m.grp`, which
+Block tests `testCteNdbApiOuterJoin` 30-33, run 2026-12-11: 30, 31 and
+32 passed, 33 lost the 250 NULL-extended rows of each class (125 of 375
+rows).  The CTE scanned is pcte (`oj_bt_parent` grouped by `id`, 3000
+rows, batches of 990 on the one data node of the suites, so the CTE
+id 0 case above); x is the lookup of `oj_bt_parent` on `m.grp`, which
 gives the GROUP BY column; e and f are lookups of `oj_bt_src`:
 - Test 30: `m -> x -> e(m.grp)`, e moved below x, INNER and LEFT, the
   main query aggregating;
@@ -930,9 +944,22 @@ gives the GROUP BY column; e and f are lookups of `oj_bt_src`:
   in the middle below the CTE scan, the main query aggregating;
 - Tests 32 and 33: the same in the body of a second CTE whose root is the
   CTE scan.
-Then: the sweep with a CTE scan ancestor (its batch and completion from
-the CTE scan's own state), the marks for such bodies, and the rule
-without the condition on the root, with MTR cases.
+
+The fix in DBSPJ, 2026-12-11, not yet rerun:
+- a CTE scan ancestor has its batch when it has no batch outstanding
+  (`CteScanData::m_outstanding == 0`), in `handleAggAncestorComplete`
+  and `handleAggScanBatchComplete`; the batch cap is for fragment scans
+  only;
+- `handleAggCteScanBatchComplete`, called from `batchComplete` while
+  nothing is outstanding, sweeps the outer-joined lookups below each CTE
+  scan of the aggregation before `cleanupBatch` releases the batch's
+  rows, and before a CTE body reports that it is done; when it sends
+  NULL rows the request waits for them and comes back, and the rows that
+  got theirs are marked;
+- the marks of `a05add5ac3d` are made for a body whose root is any scan.
+Then: the rule without the condition on the root (Phase 4), with MTR
+cases for the main query and for bodies, a scan of a CTE other than
+CTE 0 among them.
 
 ### 4.7 Phase 5: join reordering (a decision)
 
@@ -973,8 +1000,8 @@ That work is tracked there.
    faults in the LEFT lookups of a CTE body, fixed the same day
    (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
    and its MTR cases written the same day, not yet run. Then CTE scan
-   roots: block tests 30-33 written 2026-12-11, not yet run; the sweep,
-   the marks and the rule after them.
+   roots: block tests 30-33 ran 2026-12-11, 33 failed; the sweep and
+   the marks fixed the same day, not yet rerun; the rule after them.
 7. Phase 5 when decided.
 
 Decisions made:
