@@ -245,4 +245,63 @@ WITH a AS (
 SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
+# bs-19 and bs-20 (RONDB-1124): INNER joins only, so there is no sweep.
+# The CTE body is not chained, and the INNER supplier, which reads
+# nothing, is beside the path to the aggregation leaf: DBSPJ starts
+# customer from the rows of supplier.  DBSPJ gave such a lookup a read
+# of its correlation, which brings its rows back to DBSPJ, only in the
+# main query (Dbspj::parseDA, aggInnerLookupWithoutReads): in the body
+# the rows of supplier were dropped, customer never ran, and the CTE
+# had no row, in bs-18 too.  72, 69 and 73 orders a status find both a
+# supplier and a customer.
+
+--echo
+--echo === bs-19: bs-18 with INNER joins only ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[INNER] PK_LOOKUP supplier AS s  <- o2
+[INNER] PK_LOOKUP customer AS c  <- o2
+[INNER] PK_LOOKUP nation AS nt  <- c|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey),
+     b AS (
+  SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+         COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+         SUM(nt.n_regionkey) AS sr
+  FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+  JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+  JOIN customer AS c ON c.c_custkey = o2.o_clerk
+  JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+  GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === bs-20: CTE body that scans a CTE, an INNER lookup beside the INNER aggregation leaf ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[INNER] PK_LOOKUP supplier AS s  <- o2
+[INNER] PK_LOOKUP customer AS c  <- o2|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey),
+     b AS (
+  SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+         COUNT(c.c_custkey) AS mc
+  FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+  JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+  JOIN customer AS c ON c.c_custkey = o2.o_clerk
+  GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
 DELIMITER ;|

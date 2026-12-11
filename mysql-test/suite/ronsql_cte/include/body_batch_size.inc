@@ -34,12 +34,15 @@
 #   bs-15  scan of a CTE, an INNER lookup that drops rows, a LEFT lookup
 #          below it.
 #   bs-16  to bs-18: bs-13 to bs-15 in a CTE body.
+#   bs-19  bs-18 with INNER joins only.
+#   bs-20  CTE body that scans a CTE, an INNER lookup beside the INNER
+#          aggregation leaf.
 #   bs-9   bs-4 with the batch statistics printed (DUMP 2651): the lines
 #          go to the node logs and are not compared, the case is that
 #          printing them leaves the statement alone.  It runs once, after
 #          the others.
 #
-# bs-10 to bs-18 are in batch_size_cte_scan_cases.inc, which
+# bs-10 to bs-20 are in batch_size_cte_scan_cases.inc, which
 # body_batch_size_break.inc runs again with a real-time break after
 # every group.
 #

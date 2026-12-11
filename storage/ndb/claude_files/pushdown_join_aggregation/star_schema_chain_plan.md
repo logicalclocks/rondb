@@ -81,8 +81,12 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   only by chance: the sweep read the CTE scan's state as a fragment
   scan's. Fixed in DBSPJ the same day (`ac5180ca7ed`), Tests 30-33 pass.
   Block tests 34-37 (a scan of CTE 1, an INNER lookup that drops rows)
-  and MTR bs-13 to bs-18 written 2026-12-11, not yet run (§4.6). Open:
-  the Phase 4 rule for a body with a CTE scan for root.
+  and MTR bs-13 to bs-18 written 2026-12-11. bs-18 returned no row: an
+  INNER lookup that reads nothing dropped its rows in a CTE body, a
+  fault of DBSPJ's parseDA, not of the sweep. Fixed the same day
+  (`1606d0e7cf6`), with MTR bs-19 and bs-20 (INNER joins only), not
+  yet run (§4.6). Open: the Phase 4 rule for a body with a CTE scan
+  for root.
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -977,6 +981,18 @@ Tests for the fix, written 2026-12-11, not yet run:
   and in a CTE body (bs-16 to bs-18, not chained: supplier beside
   customer).  The aggregation reads the CTE's column too, also in the
   NULL-extended rows.
+
+bs-18 returned no row on its first run (2026-12-11), with INNER joins
+only too.  In the body, which is not chained, supplier is an INNER
+lookup beside the path to the aggregation leaf that reads nothing, and
+DBSPJ starts customer from its rows.  parseDA gave such a lookup a
+read of its correlation (`aggInnerLookupWithoutReads`) only in an
+aggregating main query: in the body its rows were dropped as
+unexpected (execTRANSID_AI), customer never ran, and the CTE was
+empty.  Fixed the same day (`1606d0e7cf6`): a lookup in a CTE body
+gets the read too.  MTR bs-19 (bs-18 with INNER joins only) and bs-20
+(an INNER lookup beside the INNER aggregation leaf) written then, not
+yet run.
 Then: the rule without the condition on the root (Phase 4).
 
 ### 4.7 Phase 5: join reordering (a decision)
@@ -1020,7 +1036,9 @@ That work is tracked there.
    and its MTR cases written the same day, not yet run. Then CTE scan
    roots: block tests 30-33 ran 2026-12-11, 33 failed; the sweep and
    the marks fixed the same day (`ac5180ca7ed`), 30-33 pass; block tests
-   34-37 and MTR bs-13 to bs-18 written the same day, not yet run; the
+   34-37 and MTR bs-13 to bs-18 written the same day; bs-18 found a
+   fault of parseDA (an INNER lookup without reads in a CTE body),
+   fixed (`1606d0e7cf6`), with MTR bs-19 and bs-20, not yet run; the
    rule after them.
 7. Phase 5 when decided.
 
