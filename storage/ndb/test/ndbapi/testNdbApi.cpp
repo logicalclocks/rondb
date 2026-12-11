@@ -8108,6 +8108,56 @@ int runExecuteAfterCommit(NDBT_Context *ctx, NDBT_Step *step) {
   return result;
 }
 
+int runExecuteNeedAbort(NDBT_Context *ctx, NDBT_Step *step) {
+  // An operation that cannot be defined leaves a started transaction in
+  // state NeedAbort. The next execute rolls the transaction back, and must
+  // fail with the error of that operation, not with error 0
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  const NdbRecord *rec = tab->getDefaultRecord();
+  const Uint32 len = NdbDictionary::getRecordRowLength(rec);
+  std::unique_ptr<Uint8[]> row(new Uint8[len]());
+  HugoCalculator calc(*tab);
+
+  const char *pkName = nullptr;
+  for (int i = 0; i < tab->getNoOfColumns(); i++) {
+    if (tab->getColumn(i)->getPrimaryKey()) {
+      pkName = tab->getColumn(i)->getName();
+      break;
+    }
+  }
+  CHECK(pkName != nullptr);
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHECKE(trans != nullptr, (*ndb));
+  /* CHECK and CHECKE return from the middle of the function */
+  TransGuard transGuard(trans);
+
+  // Start the transaction in the data nodes
+  CHECK(calc.setValues(row.get(), rec, 0, 0) == 0);
+  CHECKE(trans->writeTuple(rec, (const char *)row.get(), rec,
+                           (const char *)row.get()) != nullptr,
+         (*trans));
+  CHECKE(trans->execute(NdbTransaction::NoCommit) == 0, (*trans));
+
+  // A NULL value for a key column: error 4505, and the transaction needs
+  // an abort
+  NdbOperation *op = trans->getNdbOperation(tab);
+  CHECKE(op != nullptr, (*trans));
+  CHECKE(op->readTuple() == 0, (*op));
+  CHECK(op->equal(pkName, (const char *)nullptr) == -1);
+  CHECK(trans->commitStatus() == NdbTransaction::NeedAbort);
+
+  const int res = trans->execute(NdbTransaction::Commit);
+  const int err = trans->getNdbError().code;
+  if (res != -1 || err != 4505) {
+    g_err << "Execute of a transaction that needs an abort returned " << res
+          << " with error " << err << ", expected -1 with error 4505" << endl;
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(testNdbApi);
 TESTCASE("MaxNdb", "Create Ndb objects until no more can be created\n") {
   INITIALIZER(runTestMaxNdb);
@@ -8552,6 +8602,13 @@ TESTCASE("ExecuteAfterCommit",
          "Check that an execute of a key operation or scan defined on a "
          "committed transaction fails with 4114, and of nothing with 0") {
   STEP(runExecuteAfterCommit);
+  FINALIZER(runClearTable);
+}
+TESTCASE("ExecuteNeedAbort",
+         "Check that an execute of a transaction that needs an abort, since "
+         "an operation could not be defined, fails with that operation's "
+         "error and not with error 0") {
+  STEP(runExecuteNeedAbort);
   FINALIZER(runClearTable);
 }
 

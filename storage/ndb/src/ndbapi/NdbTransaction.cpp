@@ -1314,6 +1314,7 @@ void NdbTransaction::executeAsynchPrepare(
    * for timeout (4012) we want sendROLLBACK to behave differently.
    * Else, normal behaviour of reset errcode
    */
+  const int tErrorBeforeReset = theError.code;
   if (theError.code != 4012) theError.code = 0;
 
   /***************************************************************************
@@ -1370,6 +1371,16 @@ void NdbTransaction::executeAsynchPrepare(
           (theFirstOpInList != nullptr || m_theFirstScanOperation != nullptr ||
            m_firstQuery != nullptr)) {
         setErrorCode(4114);
+      } else if (theCommitStatus == NeedAbort) {
+        /*
+         * The transaction needs an abort, since an operation could not be
+         * defined or the previous execute could not be sent, and this
+         * execute rolls it back. The reset above has cleared the error
+         * that asked for the abort, and without a code the execute fails
+         * with error 0. Report that error again. 4350 is a fallback: every
+         * way into NeedAbort sets a code.
+         */
+        setErrorCode(tErrorBeforeReset != 0 ? tErrorBeforeReset : 4350);
       }
     }  // if
     if (theCommitStatus == Aborted) {
