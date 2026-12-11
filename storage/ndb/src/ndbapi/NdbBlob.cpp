@@ -3091,7 +3091,15 @@ NdbBlob::BlobAction NdbBlob::handleBlobTask(
 
         bool updateHead = false;
         if (setNull) {
-          if (!theNullFlag || oldLenUnknown) {
+          /*
+           * TTL related: an NdbRecord insert writes the NULL head itself
+           * (see NdbOperation::buildSignalsNdbRecord), also when it lands on
+           * an expired row and the kernel runs it as an update. The unknown
+           * old length is then no reason to write the head once more: only
+           * the parts need the probe.
+           */
+          const bool headWrittenByInsert = (theNdbRecordFlag && isInsertOp());
+          if (!theNullFlag || (oldLenUnknown && !headWrittenByInsert)) {
             DBUG_PRINT("info", ("Setting head to NULL"));
             theNullFlag = true;
             updateHead = true;
