@@ -4,8 +4,8 @@
 # key, INNER), LEFT JOIN with genuine NULL injection (CTE omits some keys),
 # cte JOIN real_table (CTE as scanned root), anti-join, multiple CTEs joined
 # to one parent, LEFT->INNER promotion, multi-key CTE complete-key lookup,
-# 3-table INNER chains.  Plus a partial-key rejection-assert and a CTE_SCAN
-# outer-join-child probe.
+# 3-table INNER chains, LEFT JOINs of real tables in a CTE body (J21-J23).
+# Plus a partial-key rejection-assert and a CTE_SCAN outer-join-child probe.
 #
 # NULL-injection technique: every custkey 1..300 has orders, so an unfiltered
 # orders CTE matches every customer.  To force unmatched parent rows, the CTE
@@ -440,6 +440,69 @@ FROM customer AS c
 JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 JOIN x ON x.k1 = c.c_custkey
 GROUP BY n.n_name|
+
+# J21-J23: LEFT JOINs of real tables by primary key in a CTE body.  The
+# CTE's aggregation runs on the body's last table, and the parent rows a
+# LEFT lookup does not match must reach it as NULL-extended rows.  DBSPJ
+# lost them (RONDB-1124, testCteNdbApiOuterJoin Tests 23-28): the last
+# table got no OuterJoinAggFlag, so DBLQH answered a key without a row
+# with LQHKEYREF instead of feeding a NULL-extended row (J21), and the
+# ancestors of a body's last table were not T_AGGREGATE_ANCESTOR, so the
+# sweep that sends the NULL rows of a LEFT lookup in the middle never ran
+# (J22, a key without a row; J23, a NULL key).  supplier has the keys
+# 1..50, so a customer key above 50 finds no supplier; o_clerk is NULL
+# for every seventh order and a customer key (1..40) for the others.
+
+--echo
+--echo === J21: LEFT lookup as the CTE body's last table, keys without a row ===
+# 250 of the 300 customers find no supplier: 12 customers a nation, 2
+# with a supplier, whose nation is the customer's.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- c|
+let $QUERY=
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS m, SUM(s.s_nationkey) AS sn
+           FROM customer AS c
+           LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+           GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.m, b.sn FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J22: LEFT lookup in the middle of a CTE body, a LEFT lookup keyed from it ===
+# The 250 orders of the customers 1..50 find a supplier and its nation;
+# the others get a NULL-extended row for supplier, and so for nation.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- o
+[LEFT JOIN] PK_LOOKUP nation AS n  <- s|
+let $QUERY=
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS ms, COUNT(n.n_nationkey) AS mn,
+                  SUM(n.n_regionkey) AS sr
+           FROM orders AS o
+           LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+           LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+           GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.mn, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J23: LEFT lookup in the middle of a CTE body on a nullable key ===
+# The 214 orders with a NULL clerk send no customer lookup and get a
+# NULL-extended row for customer and nation; every other clerk is a
+# customer.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP customer AS c  <- o
+[LEFT JOIN] PK_LOOKUP nation AS n  <- c|
+let $QUERY=
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+                  COUNT(c.c_custkey) AS mc, SUM(n.n_regionkey) AS sr
+           FROM orders AS o
+           LEFT JOIN customer AS c ON c.c_custkey = o.o_clerk
+           LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.mc, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
 
 # ============================================================================
 # REJECTION-ASSERTS (clean permanent reject — kept ENABLED via ronsql_cli)

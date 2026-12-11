@@ -62,11 +62,16 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   to two keys). The rule: an INNER or LEFT CTE lookup with a key moves
   below INNER PK, unique-key and CTE lookups, unless that keeps a table
   off the chain that the rule before kept on it; MTR sa-29 to sa-39 and
-  `spj_cte_lookup_beside_chain` cb-4 (§4.5). Written 2026-12-11, not yet
-  run.
+  `spj_cte_lookup_beside_chain` cb-4 (§4.5). Written 2026-12-11; the
+  full regression passed the same day.
+- **Wrong results found and fixed 2026-12-11, not yet rerun:** a LEFT
+  lookup of a real table in a CTE body lost the NULL-extended rows of
+  the parent rows it did not match, as the body's last table
+  (`0e57668030a`) and in the middle (`a05add5ac3d`). RonSQL makes both
+  without chaining; MTR `body_joins.inc` J21-J23 (§4.6).
 - **Open, features.** Chaining in CTE bodies (§4.6, Phase 4; block tests
-  `testCteNdbApiOuterJoin` 23-29 written 2026-12-11, not yet run), join
-  reordering (§4.7, Phase 5, a decision).
+  `testCteNdbApiOuterJoin` 23-29 found the faults above, not yet rerun),
+  join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -654,7 +659,7 @@ R22 as value compares.
 **Status, 2026-12-11.** The block tests of both halves passed, the
 first ones after a DBSPJ fix. The first half of the rule and its MTR
 cases were written 2026-12-10 and passed the full regression 2026-12-11;
-the second half and its cases were written 2026-12-11, not yet run.
+the second half and its cases were written and passed it 2026-12-11.
 
 **Block tests.** `testCteNdbApiOuterJoin` 14-17 (3000 parent rows in
 root batches of 64, `cte0` with groups for 500 of the 550 refs,
@@ -744,7 +749,7 @@ and m2, and an operand binds to one column only
 makes a linked value for every key of every op, so it cannot do the
 same.
 
-**The rule, second half (written 2026-12-11).** An INNER or LEFT CTE
+**The rule, second half (written and tested 2026-12-11).** An INNER or LEFT CTE
 lookup with a key moves below INNER PK and unique-key lookups and INNER
 CTE lookups (`isChainableCteLookup` in `QueryPlanner.cpp`), keeping its
 tree parent as an ancestor: a CTE lookup that `plan()` chained to the CTE
@@ -821,7 +826,7 @@ body of three tables (`testCteNdbApi` Test 14: a scan, a CTE lookup, a
 lookup keyed from it), none with a key from two levels up or a scan below
 another table.
 
-**Block tests, written 2026-12-11, not yet run**:
+**Block tests, written 2026-12-11**:
 `testCteNdbApiOuterJoin` 23-29, each move as the body of a CTE that the
 main query scans (`scanCte`). The body's scan of `oj_bt_parent` (3000
 rows, batches of 64) is the root; every op is pinned below the one
@@ -840,6 +845,30 @@ lookup of cte0:
 - Test 29, 3 second half: `p -> d(p.id) -> m(p.ref)`.
 Each but Test 27 with the leaf INNER and LEFT. The expected results are
 computed from the data.
+
+The first run failed in the test (`6bb09774a6e`: the body's scan is not
+operation 0, each CTE body follows an operation of its own). The second
+run passed Tests 24, 26 and 29 and failed 23, 25, 27 and 28 with the
+LEFT leaf: the NULL-extended rows of a LEFT lookup of a real table in a
+CTE body were missing, the rows it matched were right. Two DBSPJ faults,
+both there without chaining:
+- `lookup_send` set `OuterJoinAggFlag` only for the main query's
+  aggregation leaf, so for a LEFT lookup as a body's last table DBLQH
+  answered a key without a row with LQHKEYREF instead of feeding a
+  NULL-extended row (Tests 23, 25, 28). Fixed in `0e57668030a`, as
+  `scanFrag_send` does for a body's scans (S-6b);
+- `validateAggregateFlags` marked only the ancestors of the main
+  query's leaves `T_AGGREGATE_ANCESTOR`, in its `RT_AGGREGATE` branch,
+  so the sweep that sends the NULL rows of a LEFT lookup in the middle
+  (`handleAggAncestorComplete`) never ran in a body (Test 27). Fixed in
+  `a05add5ac3d`: the ancestors of a body's leaf are marked and the
+  nearest scan ancestor of a LEFT one tracks matches, for a body whose
+  root is a fragment scan.
+RonSQL makes both shapes in a CTE body today (`t LEFT JOIN d ON d.pk =
+t.x`, and `t LEFT JOIN c ... LEFT JOIN n ON n.k = c.k`), which no MTR
+case had: `body_joins.inc` J21-J23 compare them with mysqld (a key
+without a row at the last table, and a key without a row and a NULL key
+in the middle). Not yet rerun.
 
 **MTR tests** after the rule: body versions of sa-2 and sa-3 (lookups),
 sa-8 (a scan below a lookup) and the later phases' cases, and cb-5/cb-6
@@ -880,8 +909,10 @@ That work is tracked there.
    `1688adcbaa1`; the first half of the rule (a lookup moves below an
    INNER CTE lookup) written the same day, tested 2026-12-11; block tests
    18-22 passed 2026-12-11, the second half (a CTE lookup that moves)
-   written the same day, not yet run.
-6. Phase 4: block tests 23-29 written 2026-12-11, not yet run; the rule
+   written and tested the same day.
+6. Phase 4: block tests 23-29 written 2026-12-11; they found two DBSPJ
+   faults in the LEFT lookups of a CTE body, fixed the same day
+   (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
    and its MTR cases after they pass.
 7. Phase 5 when decided.
 

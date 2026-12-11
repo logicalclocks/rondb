@@ -2499,6 +2499,100 @@ NATION7	120
 NATION8	180
 NATION9	240
 
+=== J21: LEFT lookup as the CTE body's last table, keys without a row ===
+== Query ==
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS m, SUM(s.s_nationkey) AS sn
+FROM customer AS c
+LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.m, b.sn FROM b;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	cnt	m	sn
+0	12	2	0
+1	12	2	2
+10	12	2	20
+11	12	2	22
+12	12	2	24
+13	12	2	26
+14	12	2	28
+15	12	2	30
+16	12	2	32
+17	12	2	34
+18	12	2	36
+19	12	2	38
+2	12	2	4
+20	12	2	40
+21	12	2	42
+22	12	2	44
+23	12	2	46
+24	12	2	48
+3	12	2	6
+4	12	2	8
+5	12	2	10
+6	12	2	12
+7	12	2	14
+8	12	2	16
+9	12	2	18
+== Explain Query ==
+
+=== J22: LEFT lookup in the middle of a CTE body, a LEFT lookup keyed from it ===
+== Query ==
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS ms, COUNT(n.n_nationkey) AS mn,
+SUM(n.n_regionkey) AS sr
+FROM orders AS o
+LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.mn, b.sr FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	ms	mn	sr
+F	500	85	85	175
+O	500	80	80	165
+P	500	85	85	160
+== Explain Query ==
+
+=== J23: LEFT lookup in the middle of a CTE body on a nullable key ===
+== Query ==
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+COUNT(c.c_custkey) AS mc, SUM(n.n_regionkey) AS sr
+FROM orders AS o
+LEFT JOIN customer AS c ON c.c_custkey = o.o_clerk
+LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.mc, b.sr FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	mc	sr
+F	500	428	853
+O	500	429	858
+P	500	429	860
+== Explain Query ==
+
 == J20 (D21): WRONG-column multi-key lookup — binds aggregate output x.n, not PK col k2 — permanent rejection ==
 Error handling: RPE
 ronsql_cli caught exception: CTE lookup key references a CTE output column that is not part of the virtual primary key.  The virtual CTE primary key matches the CTE body's GROUP BY column list.
