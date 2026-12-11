@@ -634,19 +634,45 @@ mayMoveBelowScan(const JoinOp &op)
   return isChainableScan(op) && innerOrLeft && !op.first_match;
 }
 
-/* A CTE lookup idx below which chainForAggregation may hang the lookup
+/* A CTE lookup that chainForAggregation may hang below the chain's end
+ * (star_schema_chain_plan.md Phase 3, second half): an INNER or LEFT one
+ * with a key, as testCteNdbApiOuterJoin 18-22 run it below a lookup,
+ * batched (Tests 18-20, 22) or one per row (Test 21, a CTE with a
+ * constant owner).  Not an ANTI or semi-join one, not the keyless lookup
+ * of a scalar or single-row CTE (num_key_cols 0, a cross join), and not
+ * in a plan whose root is a CTE scan: below a CTE scan the CTE lookups go
+ * one per row, and no test runs one there below a lookup. */
+static bool
+isChainableCteLookup(const JoinPlan &plan, const JoinOp &op)
+{
+  return op.type == JoinOp::CTE_LOOKUP && op.num_key_cols > 0 &&
+         !op.first_match &&
+         (op.match_type == JoinOp::INNER ||
+          op.match_type == JoinOp::LEFT_OUTER) &&
+         plan.ops[0].type != JoinOp::CTE_SCAN;
+}
+
+/* A CTE lookup idx below which chainForAggregation may hang the op
  * op_idx (star_schema_chain_plan.md Phase 3): an INNER one.  It finds at
  * most one row for a parent row, its CTE's group, as a PK lookup does.
- * Not one that plan() chained a CTE lookup written after op_idx to: the
- * lookup hung below it would be a sibling of that CTE lookup, off the
- * path to the last op, a tree no test runs.  The lookup then stays below
- * its key source, as before Phase 3. */
+ *
+ * keep_cte_siblings is the walk without moving CTE lookups (see
+ * chainForAggregation).  There, not a CTE lookup that plan() chained a
+ * CTE lookup written after op_idx to: that CTE lookup does not move, so
+ * op_idx hung below idx would be its sibling, off the path to the last
+ * op, a tree no test runs.  op_idx then stays below its key source, as
+ * before Phase 3.  In the walk that moves CTE lookups, the later CTE
+ * lookup can follow op_idx; the comparison of the two walks catches the
+ * case where it does not. */
 static bool
-isInnerCteLookupAncestor(const JoinPlan &plan, Uint32 idx, Uint32 op_idx)
+isInnerCteLookupAncestor(const JoinPlan &plan, Uint32 idx, Uint32 op_idx,
+                         bool keep_cte_siblings)
 {
   const JoinOp &op = plan.ops[idx];
   if (op.type != JoinOp::CTE_LOOKUP || op.match_type != JoinOp::INNER)
     return false;
+  if (!keep_cte_siblings)
+    return true;
   for (Uint32 j = op_idx + 1; j < plan.num_ops; j++)
   {
     if (plan.ops[j].type == JoinOp::CTE_LOOKUP &&
@@ -657,15 +683,17 @@ isInnerCteLookupAncestor(const JoinPlan &plan, Uint32 idx, Uint32 op_idx)
 }
 
 /* An op that may move below such a CTE lookup, the kinds that
- * testCteNdbApiOuterJoin 14-17 run there: an INNER or LEFT PK or
- * unique-key lookup, with a LEFT lookup between the CTE lookup and a
- * LEFT one (Test 16).  A scan and an ANTI lookup stay, which no test
- * runs below a CTE lookup. */
+ * testCteNdbApiOuterJoin runs there: an INNER or LEFT PK or unique-key
+ * lookup (Tests 14-17, with a LEFT lookup between the CTE lookup and a
+ * LEFT one in Test 16), and an INNER or LEFT CTE lookup (Test 19, and
+ * the CTE lookups plan() chains).  A scan and an ANTI lookup stay, which
+ * no test runs below a CTE lookup. */
 static bool
 mayMoveBelowCteLookup(const JoinOp &op)
 {
-  return isChainableLookup(op) && (op.match_type == JoinOp::INNER ||
-                                   op.match_type == JoinOp::LEFT_OUTER);
+  return (isChainableLookup(op) || op.type == JoinOp::CTE_LOOKUP) &&
+         (op.match_type == JoinOp::INNER ||
+          op.match_type == JoinOp::LEFT_OUTER);
 }
 
 /* True if anc is op_idx or one of its tree ancestors. */
@@ -685,8 +713,8 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 }
 
 /*
- * star_schema_chain_plan.md Phase 1a, 2(a), 2(b) and 2(c).  A pushed join
- * aggregation has one aggregating table, the last op, and it reads the
+ * star_schema_chain_plan.md Phase 1a, 2(a), 2(b), 2(c) and 3.  A pushed
+ * join aggregation has one aggregating table, the last op, and it reads the
  * columns of other tables only through its tree ancestors.  In a star
  * every dimension takes its key from the fact table, so the dimensions are
  * siblings and the aggregation cannot read them (TPC-H Q9).  Walk the ops
@@ -726,14 +754,31 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
  *    CTE lookup (Phase 3: `customer, cust, nation`, where nation is keyed
  *    from customer and the aggregation reads the CTE cust).  The CTE
  *    lookup finds at most one row for a parent row, so the lookup runs
- *    no more often than before.  Not below a CTE lookup that plan()
- *    chained a CTE lookup written after the lookup to.
- * A CTE lookup itself does not move: it stays below its key source, or
- * below the CTE lookup before it that plan() chained it to.
+ *    no more often than before.  In the walk without moving CTE lookups
+ *    (below), not below a CTE lookup that plan() chained a CTE lookup
+ *    written after the lookup to;
+ *  - an INNER or LEFT CTE lookup with a key also moves below INNER PK
+ *    and unique-key lookups and INNER CTE lookups (Phase 3, second half:
+ *    `customer, nation, cust`, where cust is keyed from customer and the
+ *    aggregation on cust reads nation; and `customer, cte1, nation,
+ *    cte2`, where nation moves below cte1 and cte2, which plan() chained
+ *    to cte1, below nation).  Not below a scan, and not in a plan whose
+ *    root is a CTE scan.
  * Everything else stays where plan() put it.
+ *
+ * A moved CTE lookup can keep a later op off the chain: in `customer,
+ * nation, cte, orders`, orders, an index scan keyed from customer, moves
+ * below nation, but not below the CTE lookup, so with the CTE lookup
+ * below nation it stays beside the chain, and the aggregation on it can
+ * no longer read nation (sa-17 and sa-38 of body_star_agg.inc).  So the
+ * walk runs twice, with CTE lookups that move and without (the rule
+ * before the second half), and keeps the first tree only when every op
+ * on the second one's chain is on its chain too.  Then every op has the
+ * ancestors it has in the second tree, and more: an op that moves keeps
+ * its tree parent as an ancestor.
  */
-void
-QueryPlanner::chainForAggregation(JoinPlan &plan)
+static Uint32
+chainWalk(JoinPlan &plan, bool cte_lookups_move)
 {
   Uint32 tail = 0;
   for (Uint32 i = 1; i < plan.num_ops; i++)
@@ -744,7 +789,8 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
       tail = i;
       continue;
     }
-    if ((!isChainableLookup(op) && !isChainableScan(op)) ||
+    const bool cte_mover = cte_lookups_move && isChainableCteLookup(plan, op);
+    if ((!isChainableLookup(op) && !isChainableScan(op) && !cte_mover) ||
         op.num_key_cols == 0)
       continue;
     /* Every key source must be the chain's end or above it. */
@@ -756,13 +802,17 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
     }
     if (!keys_on_chain)
       continue;
+    /* The op keeps its tree parent as an ancestor.  That is its deepest
+     * key source, which keys_on_chain put above tail, except for a CTE
+     * lookup that plan() chained to the CTE lookup before it. */
+    if (!isTreeAncestorOrSelf(plan, op.tree_parent_op_idx, tail))
+      continue;
     /* The new ancestors: the chain from its end up to, but not including,
-     * the deepest key source.  The walk stops there, since keys_on_chain
-     * put parent_op_idx above tail; the root check is a guard. */
+     * the tree parent.  The root check is a guard. */
     const bool below_scan_allowed = mayMoveBelowScan(op);
     const bool below_cte_allowed = mayMoveBelowCteLookup(op);
     bool transparent = true;
-    for (Uint32 a = tail; a != op.parent_op_idx;
+    for (Uint32 a = tail; a != op.tree_parent_op_idx;
          a = plan.ops[a].tree_parent_op_idx)
     {
       const JoinOp &anc = plan.ops[a];
@@ -770,7 +820,8 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
           anc.match_type == JoinOp::INNER && isChainableLookup(anc);
       const bool scan_anc = below_scan_allowed && isInnerScanAncestor(anc);
       const bool cte_anc =
-          below_cte_allowed && isInnerCteLookupAncestor(plan, a, i);
+          below_cte_allowed &&
+          isInnerCteLookupAncestor(plan, a, i, !cte_lookups_move);
       if (anc.is_root || (!lookup_anc && !scan_anc && !cte_anc))
       {
         transparent = false;
@@ -782,6 +833,45 @@ QueryPlanner::chainForAggregation(JoinPlan &plan)
     op.tree_parent_op_idx = tail;
     tail = i;
   }
+  return tail;
+}
+
+/* The ops on the chain that ends at tail, a bit for each. */
+static Uint32
+chainMask(const JoinPlan &plan, Uint32 tail)
+{
+  static_assert(MAX_SPJ_TREE_NODES <= 32, "one bit for each op");
+  Uint32 mask = 0;
+  Uint32 cur = tail;
+  for (Uint32 guard = 0; guard <= plan.num_ops; guard++)
+  {
+    mask |= Uint32(1) << cur;
+    if (plan.ops[cur].is_root)
+      break;
+    cur = plan.ops[cur].tree_parent_op_idx;
+  }
+  return mask;
+}
+
+void
+QueryPlanner::chainForAggregation(JoinPlan &plan)
+{
+  Uint32 planned[MAX_SPJ_TREE_NODES];
+  Uint32 moved[MAX_SPJ_TREE_NODES];
+  for (Uint32 i = 0; i < plan.num_ops; i++)
+    planned[i] = plan.ops[i].tree_parent_op_idx;
+
+  const Uint32 moved_chain = chainMask(plan, chainWalk(plan, true));
+  for (Uint32 i = 0; i < plan.num_ops; i++)
+  {
+    moved[i] = plan.ops[i].tree_parent_op_idx;
+    plan.ops[i].tree_parent_op_idx = planned[i];
+  }
+  const Uint32 kept_chain = chainMask(plan, chainWalk(plan, false));
+  if ((moved_chain & kept_chain) != kept_chain)
+    return;
+  for (Uint32 i = 0; i < plan.num_ops; i++)
+    plan.ops[i].tree_parent_op_idx = moved[i];
 }
 
 bool

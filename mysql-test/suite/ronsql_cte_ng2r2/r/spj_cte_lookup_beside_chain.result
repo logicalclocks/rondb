@@ -52,14 +52,14 @@ WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderke
 cnt	keysum
 200	40100
 
-=== cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+=== cb-4: a lookup, then the CTE lookup below it and a lookup below that one ===
 == Explain Query ==
 == RonSQL plan ==
     Body root: TABLE_SCAN
 ├─ 0: [ROOT] TABLE_SCAN customer AS c
 ├─ 1: [INNER] PK_LOOKUP nation AS n  <- c
-├─ 2: [INNER] CTE_LOOKUP CTE:oc AS oc  <- c
-╰─ 3: [INNER] PK_LOOKUP region AS r  <- n
+├─ 2: [INNER] CTE_LOOKUP CTE:oc AS oc  <- n
+╰─ 3: [INNER] PK_LOOKUP region AS r  <- oc
      ** Aggregation leaf **
 == RonSQL ==
 cnt	keysum
@@ -184,7 +184,7 @@ FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nation
 cnt	keysum
 200	40100
 
-=== cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+=== cb-4: a lookup, then the CTE lookup below it and a lookup below that one ===
 == Query ==
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
 SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum

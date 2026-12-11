@@ -6268,8 +6268,9 @@ RonSQLPreparer::load_join()
   // star_schema_chain_plan.md Phase 1a, 2(a), 2(b), 2(c) and 3: the
   // aggregation leaf reads other tables only through its tree ancestors,
   // so chain the lookups of a star, an index scan written after them, the
-  // lookups and index scans written after an INNER index scan, and the
-  // lookups written after an INNER CTE lookup.  After
+  // lookups and index scans written after an INNER index scan, the
+  // lookups written after an INNER CTE lookup, and the CTE lookups
+  // written after INNER lookups and CTE lookups.  After
   // the promotion above, which fixes the match types the chain depends
   // on, and before the index bounds are assigned and the linked
   // projections registered.

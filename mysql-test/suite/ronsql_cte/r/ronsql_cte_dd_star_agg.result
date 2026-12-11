@@ -1140,6 +1140,300 @@ n_name	cnt	sm
 NATION17	1	5
 == Explain Query ==
 
+=== sa-29: a CTE lookup below a lookup, the leaf reads the lookup ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(oc.ks) AS sk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	sl	sk
+0	40	40	56100
+1	40	40	55940
+2	40	40	55980
+3	40	40	56020
+4	40	40	56060
+== Explain Query ==
+
+=== sa-30: a LEFT CTE lookup below a lookup ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(oc.ck) AS cm, SUM(oc.ks) AS sk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN oc ON oc.ck = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	cm	sk
+0	60	40	56100
+1	60	40	55940
+2	60	40	55980
+3	60	40	56020
+4	60	40	56060
+== Explain Query ==
+
+=== sa-31: a lookup between two CTE lookups ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN os ON os.ck = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	sl	ssp
+0	29	29	0
+1	30	30	30
+2	30	30	60
+3	30	30	90
+4	30	30	120
+== Explain Query ==
+
+=== sa-32: a lookup between two CTE lookups, the second one LEFT ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(os.ck) AS cm, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN os ON os.ck = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	cm	ssp
+0	40	29	0
+1	40	30	30
+2	40	30	60
+3	40	30	90
+4	40	30	120
+== Explain Query ==
+
+=== sa-33: a CTE lookup below a lookup, a lookup below it ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT r.r_name, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(n.n_nationkey) AS sn
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+GROUP BY r.r_name;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+r_name	cnt	sl	sn
+AFRICA	40	40	400
+AMERICA	40	40	440
+ASIA	40	40	480
+EUROPE	40	40	520
+MIDEAST	40	40	560
+== Explain Query ==
+
+=== sa-34: a LEFT CTE lookup below a lookup, a LEFT lookup keyed from it ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(c2.c_custkey) AS cm,
+SUM(oc.late) AS sl
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN customer AS c2 ON c2.c_custkey = oc.ck
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	cm	sl
+0	60	40	40
+1	60	40	40
+2	60	40	40
+3	60	40	40
+4	60	40	40
+== Explain Query ==
+
+=== sa-35: a LEFT single-group CTE lookup below a lookup ===
+== Query ==
+WITH cf AS (SELECT o_custkey AS k, COUNT(*) AS m
+FROM orders WHERE o_custkey = 42 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(cf.k) AS cm, SUM(cf.m) AS sm
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN cf ON cf.k = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	cm	sm
+0	60	0	NULL
+1	60	0	NULL
+2	60	1	5
+3	60	0	NULL
+4	60	0	NULL
+== Explain Query ==
+
+=== sa-36: a CTE lookup below a lookup, keyed on a nullable root column ===
+== Query ==
+WITH ow AS (SELECT o_custkey AS ck, COUNT(*) AS m
+FROM orders WHERE o_orderkey <= 20 GROUP BY o_custkey)
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(ow.m) AS sm
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+JOIN ow ON ow.ck = o.o_clerk
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_mktsegment	cnt	sm
+AUTOMOBILE	131	131
+BUILDING	130	130
+FURNITURE	130	130
+HOUSEHOLD	131	131
+MACHINERY	129	129
+== Explain Query ==
+
+=== sa-37: sa-36 with the CTE lookup LEFT ===
+== Query ==
+WITH ow AS (SELECT o_custkey AS ck, COUNT(*) AS m
+FROM orders WHERE o_orderkey <= 20 GROUP BY o_custkey)
+SELECT c.c_mktsegment, COUNT(*) AS cnt, COUNT(ow.ck) AS cm, SUM(ow.m) AS sm
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+LEFT JOIN ow ON ow.ck = o.o_clerk
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c_mktsegment	cnt	cm	sm
+AUTOMOBILE	300	131	131
+BUILDING	300	130	130
+FURNITURE	300	130	130
+HOUSEHOLD	300	131	131
+MACHINERY	300	129	129
+== Explain Query ==
+
+=== sa-38: the CTE lookup stays beside when the scan after it cannot follow ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(o.o_orderkey) AS ks
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	cnt	ks
+0	200	160500
+1	200	159700
+2	200	159900
+3	200	160100
+4	200	160300
+== Explain Query ==
+
+=== sa-39: a LEFT lookup between two CTE lookups stays beside them ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN os ON os.ck = c.c_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cnt	sl	ssp
+149	149	300
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

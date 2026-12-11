@@ -30,7 +30,10 @@
 #
 # Phase 3: an INNER or LEFT lookup written after an INNER CTE lookup and
 # keyed from above it hangs below the CTE lookup, so the aggregation reads
-# the CTE (customer, CTE, nation).  A CTE lookup itself does not move.
+# the CTE (customer, CTE, nation).  Second half: an INNER or LEFT CTE
+# lookup written after INNER lookups or CTE lookups and keyed from above
+# them hangs below them too (customer, nation, CTE), unless that keeps a
+# later table off the chain, which would then be beside it (sa-38, sa-39).
 #
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
@@ -137,6 +140,24 @@
 #      INNER CTE lookup and a LEFT lookup leaf keyed from it, reading the
 #      CTE (testCteNdbApiOuterJoin Test 16)
 #   28 Phase 3 with a single-group CTE, whose lookups go one per row
+#   29 Phase 3, second half: c -> n -> oc, the CTE lookup keyed from c
+#      below nation, the leaf reading nation (testCteNdbApiOuterJoin
+#      Test 18)
+#   30 sa-29 with the CTE lookup LEFT
+#   31 c -> oc -> n -> os, nation between two CTE lookups that plan()
+#      chained (Test 19)
+#   32 sa-31 with os LEFT
+#   33 c -> n -> oc -> r, a lookup below the moved CTE lookup (Test 20)
+#   34 c -> n -> oc (LEFT) -> c2 (LEFT), keyed from the CTE lookup's output
+#      (Test 20)
+#   35 sa-30 with a single-group CTE, one lookup per row (Test 21)
+#   36 o -> c -> ow, the CTE lookup keyed from the root on the nullable
+#      o_clerk: a NULL key removes the order
+#   37 sa-36 with the CTE lookup LEFT: a NULL key gives a NULL-extended row
+#   38 sa-17's tables pinned: the CTE lookup stays beside the chain, since
+#      the scan written after it could not follow it
+#   39 sa-31 with nation LEFT: nation stays below customer, since os could
+#      not follow it
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P6 rejection: an index scan does not move below a LEFT lookup
@@ -828,6 +849,218 @@ FROM customer AS c
 JOIN cf ON cf.k = c.c_custkey
 JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-29: a CTE lookup below a lookup, the leaf reads the lookup ===
+# Phase 3, second half, the shape of testCteNdbApiOuterJoin Test 18.  oc,
+# keyed from customer, moves below nation, so the aggregation on the CTE
+# reads nation.  Before, oc was nation's sibling and the query was refused.
+# oc has a row for the customers 101..300, with the key of their one order
+# above 1300, c_custkey + 1200: 40 customers a region.
+let $explain_greps=
+[INNER] PK_LOOKUP nation AS n  <- c
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(oc.ks) AS sk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-30: a LEFT CTE lookup below a lookup ===
+# sa-29 with oc LEFT: the customers 1..100 give a NULL-extended row, 20
+# of the 60 customers of each region.
+let $explain_greps=
+[LEFT JOIN] CTE_LOOKUP CTE:oc AS oc  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(oc.ck) AS cm, SUM(oc.ks) AS sk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN oc ON oc.ck = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-31: a lookup between two CTE lookups ===
+# testCteNdbApiOuterJoin Test 19.  plan() chains os below oc, both keyed
+# from customer.  nation moves below oc and os below nation.  Before, os
+# stayed below oc and nation beside them.  The two CTE lookups take their
+# keys from the same customer column, each with a linked value of its own.
+# os has a row for the customers 1..249, the priority of their order below
+# 250, c_custkey mod 5: the customers 101..249 are in both.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- c
+[INNER] PK_LOOKUP nation AS n  <- oc
+[INNER] CTE_LOOKUP CTE:os AS os  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+            FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN os ON os.ck = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-32: a lookup between two CTE lookups, the second one LEFT ===
+# sa-31 with os LEFT: the customers 250..300 give a NULL-extended row.
+let $explain_greps=
+[INNER] PK_LOOKUP nation AS n  <- oc
+[LEFT JOIN] CTE_LOOKUP CTE:os AS os  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+            FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(os.ck) AS cm, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN os ON os.ck = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-33: a CTE lookup below a lookup, a lookup below it ===
+# testCteNdbApiOuterJoin Test 20 with an INNER CTE lookup.  oc moves below
+# nation and region, keyed from nation, below oc; the aggregation on
+# region reads oc and nation.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- n
+[INNER] PK_LOOKUP region AS r  <- oc|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT r.r_name, COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(n.n_nationkey) AS sn
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN region AS r ON r.r_regionkey = n.n_regionkey
+GROUP BY r.r_name;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-34: a LEFT CTE lookup below a lookup, a LEFT lookup keyed from it ===
+# testCteNdbApiOuterJoin Test 20 with a LEFT CTE lookup.  c2 is keyed from
+# oc's output, which is NULL in the NULL-extended row of the customers
+# 1..100: a NULL key, so c2 gives a NULL-extended row too.
+let $explain_greps=
+[LEFT JOIN] CTE_LOOKUP CTE:oc AS oc  <- n
+[LEFT JOIN] PK_LOOKUP customer AS c2  <- oc|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(c2.c_custkey) AS cm,
+       SUM(oc.late) AS sl
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN customer AS c2 ON c2.c_custkey = oc.ck
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-35: a LEFT single-group CTE lookup below a lookup ===
+# testCteNdbApiOuterJoin Test 21.  cf has one group, customer 42 (region
+# 2) with its 5 orders, and a constant owner, so its lookups go one per
+# row; every other customer gives a NULL-extended row.
+let $explain_greps=
+[LEFT JOIN] CTE_LOOKUP CTE:cf AS cf  <- n|
+let $QUERY=
+WITH cf AS (SELECT o_custkey AS k, COUNT(*) AS m
+            FROM orders WHERE o_custkey = 42 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, COUNT(cf.k) AS cm, SUM(cf.m) AS sm
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN cf ON cf.k = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-36: a CTE lookup below a lookup, keyed on a nullable root column ===
+# ow, keyed from the root on o_clerk, moves below customer.  o_clerk is
+# NULL for every seventh order: a NULL key, for which DBSPJ sends no
+# lookup, so the INNER join removes the order.  ow has a row for the
+# customers 1..20, the clerks of 651 of the 1500 orders.
+let $explain_greps=
+[INNER] PK_LOOKUP customer AS c  <- o
+[INNER] CTE_LOOKUP CTE:ow AS ow  <- c|
+let $QUERY=
+WITH ow AS (SELECT o_custkey AS ck, COUNT(*) AS m
+            FROM orders WHERE o_orderkey <= 20 GROUP BY o_custkey)
+SELECT c.c_mktsegment, COUNT(*) AS cnt, SUM(ow.m) AS sm
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+JOIN ow ON ow.ck = o.o_clerk
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-37: sa-36 with the CTE lookup LEFT ===
+# The orders with a NULL clerk, as those whose clerk is above 20, give a
+# NULL-extended row.
+let $explain_greps=
+[LEFT JOIN] CTE_LOOKUP CTE:ow AS ow  <- c|
+let $QUERY=
+WITH ow AS (SELECT o_custkey AS ck, COUNT(*) AS m
+            FROM orders WHERE o_orderkey <= 20 GROUP BY o_custkey)
+SELECT c.c_mktsegment, COUNT(*) AS cnt, COUNT(ow.ck) AS cm, SUM(ow.m) AS sm
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+LEFT JOIN ow ON ow.ck = o.o_clerk
+GROUP BY c.c_mktsegment;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-38: the CTE lookup stays beside when the scan after it cannot follow ===
+# sa-17's tables.  oc may move below nation, but the scan of orders does
+# not move below a CTE lookup, so it would stay beside the chain and the
+# aggregation on it could not read nation.  chainForAggregation keeps the tree
+# in which orders is below nation and oc beside the chain.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- c
+[INNER] INDEX_SCAN orders AS o  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
+SELECT n.n_regionkey, COUNT(*) AS cnt, SUM(o.o_orderkey) AS ks
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-39: a LEFT lookup between two CTE lookups stays beside them ===
+# sa-31 with nation LEFT.  nation may move below oc, but os does not move
+# below a LEFT lookup, so it would stay below oc, beside nation.  The tree
+# before Phase 3 is kept: os below oc, nation below customer.  The
+# aggregation does not read nation.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP nation AS n  <- c
+[INNER] CTE_LOOKUP CTE:os AS os  <- oc|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     os AS (SELECT o_custkey AS ck, SUM(o_shippriority) AS sp
+            FROM orders WHERE o_orderkey < 250 GROUP BY o_custkey)
+SELECT COUNT(*) AS cnt, SUM(oc.late) AS sl, SUM(os.sp) AS ssp
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN os ON os.ck = c.c_custkey;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|

@@ -26,11 +26,14 @@
 #         lookup, which is then on the path to the aggregation
 #   cb-3  customer, CTE, nation, region: the CTE lookup first, then, as
 #         in cb-2, nation below it and region below nation
-#   cb-4  customer, nation, CTE, region: the CTE lookup after nation,
-#         region below nation
+#   cb-4  customer, nation, CTE, region: the CTE lookup after nation.
+#         Since the second half of Phase 3 the CTE lookup, keyed from
+#         customer, hangs below nation, and region, keyed from nation,
+#         below the CTE lookup
 #
-# cb-1 and cb-4 keep the CTE lookup beside the path: a scan does not move
-# below a CTE lookup, and a CTE lookup does not move.
+# cb-1 keeps the CTE lookup beside the path: a scan does not move below a
+# CTE lookup.  body_star_agg.inc sa-17 and sa-38 keep one beside a path of
+# lookups, where a scan written after it could not follow it.
 #
 # The same inside a CTE body, whose tables RonSQL does not chain: a
 # filtered lookup beside the path to the body's last table (orders,
@@ -114,7 +117,7 @@ WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderke
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
 
 --echo
---echo === cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+--echo === cb-4: a lookup, then the CTE lookup below it and a lookup below that one ===
 --let $EXPLAIN_FILE=$MYSQL_TMP_DIR/expl_cb_4.out
 --let $QUERY=WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey) SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON oc.ck = c.c_custkey JOIN region AS r ON r.r_regionkey = n.n_regionkey;
 --source suite/ronsql/include/ronsql_explain.inc
@@ -197,7 +200,7 @@ SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum
 FROM customer AS c JOIN oc ON oc.ck = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN region AS r ON r.r_regionkey = n.n_regionkey|
 
 --echo
---echo === cb-4: a lookup, the CTE lookup, then a lookup below the first one ===
+--echo === cb-4: a lookup, then the CTE lookup below it and a lookup below that one ===
 let $QUERY=
 WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey)
 SELECT COUNT(*) AS cnt, SUM(c.c_custkey) AS keysum

@@ -54,12 +54,18 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   between them) passed 2026-12-10 after the DBSPJ fix `1688adcbaa1`.
   The rule: an INNER or LEFT lookup written after an INNER CTE lookup
   and keyed from above it moves below the CTE lookup; J16/J17 become
-  value compares, MTR sa-27/sa-28 (§4.5). Written 2026-12-10, not yet
+  value compares, MTR sa-27/sa-28 (§4.5). Written 2026-12-10; the full
+  regression passed 2026-12-11.
+- **Phase 3, the second half.** Block tests `testCteNdbApiOuterJoin`
+  18-22 (a CTE lookup below a real-table lookup) passed 2026-12-11, after
+  a fix of the test itself (`94dbafcbf58`: Test 19 bound one linked value
+  to two keys). The rule: an INNER or LEFT CTE lookup with a key moves
+  below INNER PK, unique-key and CTE lookups, unless that keeps a table
+  off the chain that the rule before kept on it; MTR sa-29 to sa-39 and
+  `spj_cte_lookup_beside_chain` cb-4 (§4.5). Written 2026-12-11, not yet
   run.
-- **Open, features.** A CTE lookup that moves (Phase 3, second half,
-  §4.5; block tests `testCteNdbApiOuterJoin` 18-22 written 2026-12-10,
-  not yet run), chaining in CTE bodies (§4.6, Phase 4), join reordering
-  (§4.7, Phase 5, a decision).
+- **Open, features.** Chaining in CTE bodies (§4.6, Phase 4), join
+  reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -644,9 +650,10 @@ R22 as value compares.
 
 ### 4.5 Phase 3: CTE lookups in the chain
 
-**Status, 2026-12-10.** The block tests passed after a DBSPJ fix; the
-first half of the rule and its MTR cases are written, not yet run. The
-second half, a CTE lookup that moves, waits for its block test.
+**Status, 2026-12-11.** The block tests of both halves passed, the
+first ones after a DBSPJ fix. The first half of the rule and its MTR
+cases were written 2026-12-10 and passed the full regression 2026-12-11;
+the second half and its cases were written 2026-12-11, not yet run.
 
 **Block tests.** `testCteNdbApiOuterJoin` 14-17 (3000 parent rows in
 root batches of 64, `cte0` with groups for 500 of the 550 refs,
@@ -680,7 +687,7 @@ became the chain's end, nation could not move below it, and the emit
 guard refused the query. Writing nation first does not help: a CTE
 lookup does not move.
 
-**The rule, first half (written 2026-12-10).** An INNER CTE lookup is
+**The rule, first half (written 2026-12-10, tested 2026-12-11).** An INNER CTE lookup is
 transparent for an INNER or LEFT PK or unique-key lookup
 (`isInnerCteLookupAncestor`, `mayMoveBelowCteLookup` in
 `QueryPlanner.cpp`): such a lookup, written after the CTE lookup and
@@ -708,16 +715,16 @@ MTR:
 
 The expected rows are computed from the data formulas.
 
-**Second half, open.** A CTE lookup that moves below the chain's end
+**Second half.** A CTE lookup that moves below the chain's end
 (`customer, nation, cust`, the aggregation on the CTE reading nation),
 which also chains `customer, cte1, nation, cte2`. The CTE lookup's key
 pattern then takes a value from a grandparent row, and its
 parent-batch-complete hook follows a lookup parent.
 
-Block tests written 2026-12-10, not yet run: `testCteNdbApiOuterJoin`
-18-22, with d the INNER lookup of `oj_bt_src` on `p.id` (it removes
-the ids 1000..2999), each op pinned below the one before it, and the
-leaf grouping by `p.cls` and reading every table above it:
+Block tests, passed 2026-12-11: `testCteNdbApiOuterJoin` 18-22, with d
+the INNER lookup of `oj_bt_src` on `p.id` (it removes the ids
+1000..2999), each op pinned below the one before it, and the leaf
+grouping by `p.cls` and reading every table above it:
 - Test 18: `p -> d -> m`, the CTE lookup the leaf, INNER and LEFT;
 - Test 19: `p -> m1 -> d -> m2`, a real lookup between two CTE lookups
   (`customer, cte1, nation, cte2`), m2 on `cte1` keyed on `p.id`, INNER
@@ -729,9 +736,57 @@ leaf grouping by `p.cls` and reading every table above it:
   constant owner), so the CTE lookup goes one per row;
 - Test 22: Tests 18-20 under error insert 17543.
 
-The rule follows when they pass: an INNER or LEFT CTE lookup as a
-movable op, below INNER PK, unique-key and CTE lookups (not below a
-scan, which no test runs).
+The first run failed Tests 19 and 22 while the query was being
+defined: Test 19 gave the same `linkedValue(p, "id")` to the keys of d
+and m2, and an operand binds to one column only
+(QRY_OPERAND_ALREADY_BOUND). Fixed in the test (`94dbafcbf58`); RonSQL
+makes a linked value for every key of every op, so it cannot do the
+same.
+
+**The rule, second half (written 2026-12-11).** An INNER or LEFT CTE
+lookup with a key moves below INNER PK and unique-key lookups and INNER
+CTE lookups (`isChainableCteLookup` in `QueryPlanner.cpp`), keeping its
+tree parent as an ancestor: a CTE lookup that `plan()` chained to the CTE
+lookup before it moves only to a chain end below that one. Kept out, as
+no test runs them: a move below a scan, ANTI and semi-join CTE lookups,
+keyless ones (scalar and single-row cross joins), and plans with a CTE
+scan for root.
+
+A moved CTE lookup can keep a later table off the chain: in sa-17
+(`customer, nation, cte, orders`) the scan of orders moves below nation
+but not below a CTE lookup, so with the CTE lookup below nation it would
+stay beside the chain, and the aggregation on it could not read nation:
+a query that runs today would be refused. So `chainForAggregation` walks
+twice, with CTE lookups that move and with the rule of the first half
+(which keeps the exclusion for a CTE lookup that `plan()` chained one to),
+and keeps the first tree only when its chain holds every op of the
+second one's. Then every op has at least the ancestors it had before: an
+op that moves keeps its tree parent as an ancestor, so the aggregation
+reads what it read and the scans on the leaf's path stay on it (G1).
+
+MTR (`body_star_agg.inc`), value compares with EXPLAIN pins:
+- sa-29/30: `customer, nation, oc`, the CTE lookup INNER and LEFT below
+  nation (Test 18);
+- sa-31/32: `customer, oc, nation, os`, nation between two CTE lookups
+  that `plan()` chained, os INNER and LEFT (Test 19); oc and os take
+  their keys from the same customer column;
+- sa-33: `customer, nation, oc, region`, a lookup below the moved CTE
+  lookup; sa-34: the CTE lookup LEFT with a LEFT lookup keyed from its
+  output, a NULL key in its NULL-extended rows (Test 20);
+- sa-35: a LEFT single-group CTE below nation, one lookup per row
+  (Test 21);
+- sa-36/37: `orders, customer, ow`, the CTE lookup keyed from the root on
+  the nullable `o_clerk`, INNER and LEFT: a NULL key sends no lookup;
+- sa-38: sa-17's tables pinned, the CTE lookup kept beside the chain;
+- sa-39: sa-31 with nation LEFT: os could not follow nation, so nation
+  stays below customer (the exclusion of the first half, now decided by
+  the comparison).
+`spj_cte_lookup_beside_chain` cb-4 (`customer, nation, CTE, region`) has
+the CTE lookup below nation and region below it (re-pinned); cb-1 keeps
+it beside the path. The expected rows are computed from the data
+formulas. No other recorded plan changes: the other existing queries
+with a CTE lookup written after a lookup key it from that lookup, or
+have a CTE scan for root.
 
 **API and kernel.** A linked value from a CTE op resolves on its virtual
 table (NdbQueryBuilder.cpp:1082-1105), the CTE lookup's serialization
@@ -792,12 +847,12 @@ That work is tracked there.
    (§4.3).
 4. Phase 2(c): block tests F1-F4, then the rule. Done and tested
    2026-12-10.
-5. Phase 3: block tests passed 2026-12-10 after the DBSPJ fix
+5. Phase 3: block tests 14-17 passed 2026-12-10 after the DBSPJ fix
    `1688adcbaa1`; the first half of the rule (a lookup moves below an
-   INNER CTE lookup) written the same day, not yet run; the second half
-   (a CTE lookup that moves) after its block tests, 18-22 written
-   2026-12-10, not yet run. Then Phase 4, with its block test or MTR
-   cases first.
+   INNER CTE lookup) written the same day, tested 2026-12-11; block tests
+   18-22 passed 2026-12-11, the second half (a CTE lookup that moves)
+   written the same day, not yet run. Then Phase 4, with its block test
+   or MTR cases first.
 6. Phase 5 when decided.
 
 Decisions made:
