@@ -1,0 +1,19 @@
+SET time_zone = '+00:00';
+CREATE TABLE t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(20)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=5@ttl_col";
+# --- row A (id=7), expires 5 s after the insert
+INSERT INTO t1 VALUES (7, NOW(), 7, 'A');
+# --- force an LCP, so that A is the row a restart restores
+# --- wait until A is expired
+# --- insert id=7 again with only the key and the TTL column: a gets its
+#     default and b is NULL. The operation is in the REDO log only.
+INSERT INTO t1 (id, ttl_col) VALUES (7, NOW() + INTERVAL 1 HOUR);
+SELECT id, a, b FROM t1 WHERE id = 7;
+id	a	b
+7	5	NULL
+# --- wait for a global checkpoint, so that the insert survives the crash
+# --- crash all nodes and start them: LCP (A) + REDO (the second insert)
+# --- the row is the same after the restart
+SELECT id, a, b FROM t1 WHERE id = 7;
+id	a	b
+7	5	NULL
+DROP TABLE t1;

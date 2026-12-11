@@ -995,6 +995,62 @@ int NdbOperation::getBlobHandlesNdbRecordDelete(NdbTransaction *aCon,
   return 0;
 }
 
+/*
+  TTL related: an insert on a TTL table can land on an expired row that is
+  not purged yet. The data node then runs it as an in-place update of that
+  row. For a blob column that the record or the mask leaves out, nobody
+  deletes the parts of the expired value. A data node from before
+  ndbd_ttl_insert_as_insert, or with such a replica, also keeps the column
+  itself: the new row would read back the expired value.
+
+  So such an insert gets a blob handle for every blob column of the table.
+  The handles for the columns it leaves out are created here, after the ones
+  the record asked for (see getBlobHandlesNdbRecord): buildSignalsNdbRecord
+  walks the record's handles first and then writes a NULL head for the rest.
+  With no value set, each handle probes for parts of an expired value to
+  delete (see NdbBlob::initBlobTask).
+
+  A column whose head the caller writes itself, with an extra setValue, is
+  left alone.
+*/
+int NdbOperation::getBlobHandlesNdbRecordTTLInsert(NdbTransaction *aCon,
+                                                   const Uint32 *m_read_mask) {
+  assert(theOperationType == InsertRequest);
+
+  /* Continue after the last handle that the record asked for */
+  NdbBlob *lastBlob = theBlobList;
+  while (lastBlob != nullptr && lastBlob->theNext != nullptr) {
+    lastBlob = lastBlob->theNext;
+  }
+
+  for (Uint32 i = 0; i < m_currentTable->m_columns.size(); i++) {
+    const NdbColumnImpl *c = m_currentTable->m_columns[i];
+    assert(c != nullptr);
+    if (!c->getBlobType()) continue;
+
+    /* The mask has a bit only for a column of the record: it has a handle */
+    if (BitmaskImpl::get((NDB_MAX_ATTRIBUTES_IN_TABLE + 31) >> 5, m_read_mask,
+                         c->m_attrId))
+      continue;
+
+    bool headSetByCaller = false;
+    if (m_extraSetValues != nullptr) {
+      for (Uint32 j = 0; j < m_numExtraSetValues; j++) {
+        if (m_extraSetValues[j].column->getAttrId() == c->m_attrId) {
+          headSetByCaller = true;
+          break;
+        }
+      }
+    }
+    if (headSetByCaller) continue;
+
+    NdbBlob *bh = linkInBlobHandle(aCon, c, lastBlob);
+    if (bh == nullptr) return -1;
+  }
+
+  return 0;
+}
+
 NdbRecAttr *NdbOperation::getVarValue(const NdbColumnImpl *tAttrInfo,
                                       char *aBareValue, Uint16 *aLenLoc) {
   NdbRecAttr *ra = getValue(tAttrInfo, aBareValue);

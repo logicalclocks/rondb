@@ -1,0 +1,20 @@
+--source include/have_ndb.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys.
+--source include/have_case_sensitive_file_system.inc
+
+# Runs testBlobTTL -n RollbackUnsentInsert against the MTR cluster: an
+# insert on a TTL table that takes a blob handle and is never executed must
+# be dropped by execute(Rollback). The rollback used to send it NoCommit
+# first, for the blob's part probe, and then failed with 630 on the live row
+# that has the same key.
+#
+# The test program creates and drops its own table T_BLOB_TTL in TEST_DB.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n RollbackUnsentInsert;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

@@ -2529,7 +2529,14 @@ NdbBlob::BlobAction NdbBlob::preExecute(NdbTransaction::ExecType anExecType) {
       rc = BA_EXEC;
     }
   }
-  if (isInsertOp() && theSetFlag) {
+  /*
+   * TTL related: an insert on a TTL table has blob work even when no value
+   * was set, since the old length is unknown (see initBlobTask): the NULL
+   * head rewrite and the part probe. That work must start before a Commit
+   * batch, here or through the BA_EXEC below, which makes the batch
+   * NoCommit: a postExecute after the commit can no longer send it.
+   */
+  if (isInsertOp() && (theSetFlag || theTable->isTTLEnabled())) {
     /* If the main operation uses AbortOnError then
      * we can add operations to insert parts and update
      * the Blob head+inline here.
@@ -2767,16 +2774,24 @@ int NdbBlob::initBlobTask(NdbTransaction::ExecType anExecType
      * all-miss probe). Non-TTL tables keep old length 0 -- an insert there
      * can never land on an existing row.
      */
-    const Uint64 insert_old_len =
-        (theTable->m_ttl_sec != RNIL && theTable->m_ttl_col_no != RNIL)
-            ? ~Uint64(0)
-            : 0;
+    const Uint64 insert_old_len = theTable->isTTLEnabled() ? ~Uint64(0) : 0;
 
     /* Define Set op */
     if (theNdbRecordFlag) {
       m_blobOp.m_state = BlobTask::BTS_WRITE_HEAD;
       m_blobOp.m_writeBuffer = theSetBuf;
       m_blobOp.m_writeBufferLen = theGetSetBytes;
+      m_blobOp.m_oldLen = insert_old_len;
+      m_blobOp.m_position = 0;
+    } else if (!theSetFlag && insert_old_len == ~Uint64(0)) {
+      /*
+       * TTL related: NdbRecAttr writes the head only from setValue(). With
+       * no value set, an insert over an expired row would keep the old head
+       * while the probe below deletes its parts, so rewrite the head NULL.
+       */
+      m_blobOp.m_state = BlobTask::BTS_WRITE_HEAD;
+      m_blobOp.m_writeBuffer = nullptr;
+      m_blobOp.m_writeBufferLen = 0;
       m_blobOp.m_oldLen = insert_old_len;
       m_blobOp.m_position = 0;
     } else {
@@ -3076,7 +3091,15 @@ NdbBlob::BlobAction NdbBlob::handleBlobTask(
 
         bool updateHead = false;
         if (setNull) {
-          if (!theNullFlag || oldLenUnknown) {
+          /*
+           * TTL related: an NdbRecord insert writes the NULL head itself
+           * (see NdbOperation::buildSignalsNdbRecord), also when it lands on
+           * an expired row and the kernel runs it as an update. The unknown
+           * old length is then no reason to write the head once more: only
+           * the parts need the probe.
+           */
+          const bool headWrittenByInsert = (theNdbRecordFlag && isInsertOp());
+          if (!theNullFlag || (oldLenUnknown && !headWrittenByInsert)) {
             DBUG_PRINT("info", ("Setting head to NULL"));
             theNullFlag = true;
             updateHead = true;

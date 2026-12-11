@@ -1,0 +1,10 @@
+# Same recovery setup as ttl_insert_over_expired_unset_columns_redo: two
+# data nodes with NoOfReplicas=1 (two node groups), so each row has one
+# replica and a system restart recovers every node from its own checkpoint
+# and REDO log, with nothing copied from another node. No local checkpoint
+# starts on its own (TimeBetweenLocalCheckpoints is at its maximum there),
+# so the inserts of the test are in the REDO log only when the nodes stop.
+#
+# A config of its own also makes mtr start a new cluster for the test, with
+# both data nodes on ndbmtd_v2.
+!include suite/ndb_ttl/t/ttl_insert_over_expired_unset_columns_redo.cnf

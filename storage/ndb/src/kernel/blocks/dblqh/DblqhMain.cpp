@@ -4742,11 +4742,9 @@ bool Dblqh::is_ttl_table(Uint32 table_id) {
     TablerecPtr t_primary_tabptr;
     t_primary_tabptr.i = t_tabptr.p->primaryTableId;
     ptrCheckGuard(t_primary_tabptr, ctabrecFileSize, tablerec);
-    return (t_primary_tabptr.p->m_ttl_sec != RNIL &&
-            t_primary_tabptr.p->m_ttl_col_no != RNIL);
+    return t_primary_tabptr.p->isTTLEnabled();
   } else {
-    return (t_tabptr.p->m_ttl_sec != RNIL &&
-            t_tabptr.p->m_ttl_col_no != RNIL);
+    return t_tabptr.p->isTTLEnabled();
   }
 }
 /*
@@ -9659,6 +9657,44 @@ void Dblqh::execLQHKEYREQ(Signal *signal) {
   regTcPtr->m_disk_table = tabptr.p->m_disk_table;
   Uint32 senderBlockNo = refToMain(signal->senderBlockRef());
   /*
+   * TTL related: insert semantics for an insert over an expired row.
+   *
+   * An insert that lands on an expired row of a TTL table runs as an
+   * in-place update of that row (ZINSERT_TTL). With
+   * OP_TTL_INSERT_AS_INSERT, DBTUP makes it act as the insert it is: every
+   * column the insert does not set becomes NULL or gets its default value,
+   * where the update kept the expired row's value (Dbtup::handleUpdateReq).
+   *
+   * All replicas must run the operation the same way, so one node decides
+   * and the others follow:
+   * - A request from DBTC makes this the first DBLQH of the replica chain:
+   *   DBTC sends an insert to the primary replica only. It uses the new
+   *   behaviour if every later replica supports it. Only for a table that
+   *   has TTL itself, hence isTTLEnabled() and not is_ttl_table(): an
+   *   insert in one of its unique index tables sets every column of the
+   *   index row. Not for a dirty operation: it is forwarded as ZWRITE
+   *   (packLqhkeyreqLab), which the next replica runs as an update that
+   *   keeps the columns.
+   * - Any other sender decides nothing here: the request follows its
+   *   TTLInsertAsInsert flag. DBLQH sets it when it forwards the operation
+   *   to the next replica and when it executes the REDO log, from the
+   *   record's ZINSERT_TTL_V2 (see readLogHeader). The inserts of a
+   *   restore in a restart, from RESTORE or a query block, never carry it.
+   */
+  if (op == ZINSERT) {
+    if (senderBlockNo == DBTC) {
+      ndbassert(regTcPtr->seqNoReplica == 0);
+      if (regTcPtr->dirtyOp == ZFALSE && tabptr.p->isTTLEnabled() &&
+          ttl_insert_as_insert_supported(regTcPtr)) {
+        jamDebug();
+        regTcPtr->m_flags |= TcConnectionrec::OP_TTL_INSERT_AS_INSERT;
+      }
+    } else if (LqhKeyReq::getTTLInsertAsInsertFlag(attrLenFlags)) {
+      jamDebug();
+      regTcPtr->m_flags |= TcConnectionrec::OP_TTL_INSERT_AS_INSERT;
+    }
+  }
+  /*
    * TTL related. LCP restore is a PHYSICAL reconstruction from full row images,
    * NOT a replay of incremental changes: every row present in the restored LCP
    * -- including one whose last change during the LCP was an UPDATE -- is
@@ -13061,6 +13097,14 @@ void Dblqh::packLqhkeyreqLab(Signal *signal,
   /* Long LQHKeyReq uses section size for AttrInfo length */
   UintR TotReclenAi = 0;
   LqhKeyReq::setReorgFlag(TotReclenAi, regTcPtr->m_reorg);
+  /*
+   * TTL related: the receiver runs an insert over an expired row the way
+   * this node does, or the way the REDO record says (see execLQHKEYREQ).
+   * The flag is set only when every later replica understands it.
+   */
+  LqhKeyReq::setTTLInsertAsInsertFlag(
+      TotReclenAi,
+      (regTcPtr->m_flags & TcConnectionrec::OP_TTL_INSERT_AS_INSERT) ? 1 : 0);
 
   if (unlikely(regTcPtr->dirtyOp)) {
     /* Only supports replication of dirty write operations */
@@ -13303,6 +13347,16 @@ void Dblqh::writeLogHeader(Signal *signal, const TcConnectionrec *regTcPtr,
   Uint32 logPos = logPagePtr.p->logPageWord[ZCURR_PAGE_INDEX];
   Uint32 hashValue = regTcPtr->hashValue;
   Uint32 operation = regTcPtr->operation;
+  /*
+   * TTL related: an insert over an expired row that ran with insert
+   * semantics is logged as ZINSERT_TTL_V2, so that the execution of the
+   * log runs it the same way. A record with ZINSERT_TTL ran as an in-place
+   * update that kept the columns the insert did not set.
+   */
+  if (operation == ZINSERT_TTL &&
+      (regTcPtr->m_flags & TcConnectionrec::OP_TTL_INSERT_AS_INSERT)) {
+    operation = ZINSERT_TTL_V2;
+  }
   logPartPtrP->m_total_written_words += totLogLen;
 
   if ((logPos + ZLOG_HEAD_SIZE) < ZPAGE_SIZE) {
@@ -34809,7 +34863,8 @@ void Dblqh::initReqinfoExecSr(Signal *signal,
   regTcPtr->m_dealloc_state = TcConnectionrec::DA_IDLE;
   regTcPtr->m_dealloc_data.m_unused = RNIL;
   regTcPtr->indTakeOver = ZFALSE;
-  regTcPtr->m_flags = 0;
+  /* Keep only what readLogHeader took from the log record (ZINSERT_TTL_V2) */
+  regTcPtr->m_flags &= (Uint32)TcConnectionrec::OP_TTL_INSERT_AS_INSERT;
   /*
    * TTL related. REDO replay physically reconstructs already-committed state
    * and must NOT re-apply TTL expiry. Without this, a replayed UPDATE/DELETE
@@ -35402,7 +35457,18 @@ void Dblqh::readLogHeader(LogPageRecordPtr &logPagePtr,
    * rather than dropping it -- a ZUPDATE on a missing tuple is tolerated as 626
    * (logLqhkeyrefLab) and would silently lose the committed row.
    */
-  if (tcConnectptr.p->operation == ZINSERT_TTL) {
+  /*
+   * ZINSERT_TTL_V2 is the same operation run with insert semantics. It is
+   * replayed as ZINSERT too, with OP_TTL_INSERT_AS_INSERT, which
+   * initReqinfoExecSr keeps and packLqhkeyreqLab puts into the replayed
+   * LQHKEYREQ. If the target row is absent the replay inserts it, and the
+   * result is the same row.
+   */
+  tcConnectptr.p->m_flags &= ~(Uint32)TcConnectionrec::OP_TTL_INSERT_AS_INSERT;
+  if (tcConnectptr.p->operation == ZINSERT_TTL_V2) {
+    tcConnectptr.p->m_flags |= TcConnectionrec::OP_TTL_INSERT_AS_INSERT;
+    tcConnectptr.p->operation = ZINSERT;
+  } else if (tcConnectptr.p->operation == ZINSERT_TTL) {
     tcConnectptr.p->operation = ZINSERT;
   }
   tcConnectptr.p->m_use_rowid = (tcConnectptr.p->operation == ZINSERT);

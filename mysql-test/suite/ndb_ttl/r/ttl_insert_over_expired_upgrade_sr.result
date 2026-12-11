@@ -1,0 +1,31 @@
+SET time_zone = '+00:00';
+CREATE TABLE test.t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+#
+# Both data nodes run the old version
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+#
+# Stop all data nodes and start them on the new version: it replays
+# the old version's REDO log
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+#
+# Both data nodes run the new version
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	5	NULL	9	16
+#
+# Stop all data nodes and start them again: the new version replays
+# its own REDO log
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	5	NULL	9	16
+DROP TABLE test.t1;

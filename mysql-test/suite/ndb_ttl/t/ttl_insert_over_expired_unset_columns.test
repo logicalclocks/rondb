@@ -1,0 +1,84 @@
+# ==========================================================================
+# An insert over an expired row is an insert: the columns it leaves out
+# become NULL or get their default value.
+#
+# An insert on a TTL table can land on an expired row that is not purged
+# yet. The data node runs it as an in-place update of that row, and the
+# update used to keep every column the insert did not set: the new row read
+# back the expired row's values. mysqld leaves a column out of the insert
+# when the statement does not name it and the table has a native default
+# value, so
+#   INSERT INTO t (id, ttl_col) VALUES (...)
+# over an expired row brought the old values of all other columns back. What
+# the statement returned depended on whether the purge had removed the
+# expired row yet.
+#
+# Each table below gets one full row, which expires, and then an insert of
+# the same key that names only the key and the TTL column:
+#   t1: a column with a default, a nullable column, a NOT NULL column with a
+#       default
+#   t2: a unique key that the second insert leaves out. Its old value must
+#       be free again: no row is found by it, and another row can take it
+#   t3: columns stored on disk
+#
+# Rows on a TTL=2 table expire 2-3 s after a NOW() write. The rows that are
+# read back carry a ttl_col an hour ahead.
+# ==========================================================================
+
+--source include/have_ndb.inc
+
+SET time_zone = '+00:00';
+
+--echo #
+--echo # t1: a default, a nullable column, NOT NULL with a default
+--echo #
+CREATE TABLE test.t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+INSERT INTO test.t1 VALUES (1, NOW(), 7, 'old', 8);
+
+--let $ttl_wait_condition = SELECT COUNT(*) = 0 FROM test.t1
+--let $ttl_wait_timeout = 30
+--source suite/ndb_ttl/include/ttl_wait_expired.inc
+
+INSERT INTO test.t1 (id, ttl_col) VALUES (1, NOW() + INTERVAL 1 HOUR);
+--echo # a and c have their defaults, b is NULL
+SELECT id, a, b, c FROM test.t1;
+
+--echo #
+--echo # t2: a unique key that the second insert leaves out
+--echo #
+CREATE TABLE test.t2 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, u INT, UNIQUE KEY (u)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+INSERT INTO test.t2 VALUES (1, NOW(), 7, 100);
+
+--let $ttl_wait_condition = SELECT COUNT(*) = 0 FROM test.t2
+--let $ttl_wait_timeout = 30
+--source suite/ndb_ttl/include/ttl_wait_expired.inc
+
+INSERT INTO test.t2 (id, ttl_col) VALUES (1, NOW() + INTERVAL 1 HOUR);
+SELECT id, a, u FROM test.t2;
+--echo # no row has the expired row's unique value
+SELECT id FROM test.t2 WHERE u = 100;
+--echo # another row can take it
+INSERT INTO test.t2 VALUES (2, NOW() + INTERVAL 1 HOUR, 1, 100);
+SELECT id FROM test.t2 WHERE u = 100;
+SELECT id, a, u FROM test.t2 ORDER BY id;
+
+--echo #
+--echo # t3: columns stored on disk
+--echo #
+CREATE LOGFILE GROUP lg_ioe ADD UNDOFILE 'lg_ioe_undofile.dat' INITIAL_SIZE 16M UNDO_BUFFER_SIZE 1M ENGINE NDB;
+CREATE TABLESPACE ts_ioe ADD DATAFILE 'ts_ioe_datafile.dat' USE LOGFILE GROUP lg_ioe INITIAL_SIZE 64M ENGINE NDB;
+CREATE TABLE test.t3 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, d INT STORAGE DISK, e VARCHAR(10) STORAGE DISK) TABLESPACE ts_ioe ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+INSERT INTO test.t3 VALUES (1, NOW(), 7, 10000, 'old');
+
+--let $ttl_wait_condition = SELECT COUNT(*) = 0 FROM test.t3
+--let $ttl_wait_timeout = 30
+--source suite/ndb_ttl/include/ttl_wait_expired.inc
+
+INSERT INTO test.t3 (id, ttl_col) VALUES (1, NOW() + INTERVAL 1 HOUR);
+--echo # a has its default, the disk columns are NULL
+SELECT id, a, d, e FROM test.t3;
+
+DROP TABLE test.t1, test.t2, test.t3;
+ALTER TABLESPACE ts_ioe DROP DATAFILE 'ts_ioe_datafile.dat';
+DROP TABLESPACE ts_ioe;
+DROP LOGFILE GROUP lg_ioe ENGINE NDB;

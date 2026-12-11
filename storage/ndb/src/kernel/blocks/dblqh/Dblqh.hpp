@@ -2707,6 +2707,10 @@ class Dblqh : public SimulatedBlock {
     Uint32 m_ttl_col_no;
     Uint32 tmp_ttl_sec;
     Uint32 tmp_ttl_col_no;
+    /* TTL is defined on this table itself (see also Dblqh::is_ttl_table) */
+    bool isTTLEnabled() const {
+      return (m_ttl_sec != RNIL && m_ttl_col_no != RNIL);
+    }
   };  // Size 100 bytes
   typedef Ptr<Tablerec> TablerecPtr;
   bool is_ttl_table(Uint32 table_id);
@@ -3058,7 +3062,17 @@ class Dblqh : public SimulatedBlock {
        * same-owner duplicate check, so genuine recovery/replication replays stay
        * exempt while an ordinary same-transaction duplicate is still rejected.
        */
-      OP_TTL_OWNER_CHECK_BYPASS = 0x200
+      OP_TTL_OWNER_CHECK_BYPASS = 0x200,
+      /*
+       * TTL related: if this insert lands on an existing row and becomes
+       * ZINSERT_TTL, DBTUP runs it with insert semantics: every column the
+       * insert does not set becomes NULL or gets its default value, where
+       * the in-place update kept the expired row's value. Set in
+       * execLQHKEYREQ: decided there by the first DBLQH of the replica
+       * chain, taken from the LQHKEYREQ on the other replicas and when the
+       * REDO log is executed. Written to the REDO log as ZINSERT_TTL_V2.
+       */
+      OP_TTL_INSERT_AS_INSERT = 0x400
     };
     Uint32 m_flags;
     LogPartRecord *m_log_part_ptr_p;
@@ -4611,6 +4625,36 @@ public:
     }
 #endif
     return ndbd_replica_rowid_forwarding(getNodeInfo(nodeId).m_version);
+  }
+
+  /*
+   * TTL related: insert semantics for an insert over an expired row (see
+   * execLQHKEYREQ and ndbd_ttl_insert_as_insert). True when every replica
+   * after this one in the operation's chain runs a version that supports
+   * it. A node id that cannot be looked up counts as not supporting.
+   */
+  bool ttl_insert_as_insert_node_supported(Uint32 nodeId) const {
+    if (nodeId == 0 || nodeId >= MAX_NDB_NODES) {
+      return false;
+    }
+    return ndbd_ttl_insert_as_insert(getNodeInfo(nodeId).m_version);
+  }
+  bool ttl_insert_as_insert_supported(const TcConnectionrec *regTcPtr) const {
+    const Uint32 laterReplicas =
+        Uint32(regTcPtr->lastReplicaNo) - Uint32(regTcPtr->seqNoReplica);
+    if (laterReplicas >= 1 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nextReplica)) {
+      return false;
+    }
+    if (laterReplicas >= 2 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nodeAfterNext[0])) {
+      return false;
+    }
+    if (laterReplicas >= 3 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nodeAfterNext[1])) {
+      return false;
+    }
+    return true;
   }
 
   void evict(LogPartRecord::RedoPageCache &, Uint32 cnt,
