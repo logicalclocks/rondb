@@ -1,0 +1,29 @@
+--source include/have_ndb.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys and replay can
+# recreate the database during a later mysqld restart.
+--source include/have_case_sensitive_file_system.inc
+
+# Runs the NDB API test cases for the error code of an execute on a
+# transaction that cannot run any more, against the MTR cluster:
+#  - ExecuteAfterCommit: a key operation, synchronous and asynchronous, or a
+#    scan that is defined on a committed transaction fails with 4114, on the
+#    transaction and on its error operation. With nothing defined the
+#    execute keeps error 0.
+#  - ExecuteNeedAbort: an operation that cannot be defined leaves a started
+#    transaction in need of an abort. The next execute rolls it back and
+#    fails with that operation's error, 4505 here, not with error 0.
+#
+# The test program creates and drops table T1 in TEST_DB.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n ExecuteAfterCommit T1;
+--source suite/ndb/include/run_ndbapitest.inc
+
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n ExecuteNeedAbort T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc
