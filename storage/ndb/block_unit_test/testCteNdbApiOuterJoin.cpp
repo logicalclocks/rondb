@@ -4186,9 +4186,14 @@ runCteRootQuery(Ndb *ndb, const BtCteRootShape &shape,
     printf("FAILED (leafAgg: %s)\n", leafAgg.GetError().err_msg_);
     return -1;
   }
-  /* CTE 1, the copy of pcte: GROUP BY grp, SUM(total) */
+  /* CTE 1, the copy of pcte: GROUP BY grp, SUM(total).  The scan of CTE
+   * 0 is the aggregation leaf of CTE 1's body, and DBLQH feeds each
+   * group of CTE 0 to this program as linked values, its group columns
+   * first and then its aggregates (testCteNdbApi Test 10): read as table
+   * columns (GroupBy, LoadColumn) the first group failed with 1869. */
   NdbAggregator copyAgg(virtTab);
-  if (!copyAgg.GroupBy("grp") || !copyAgg.LoadColumn("total", 0) ||
+  if (!copyAgg.GroupByLinked(0, virtTab->getColumn("grp")) ||
+      !copyAgg.LoadLinkedColumn(1, 0, virtTab->getColumn("total")) ||
       !copyAgg.Sum(0, 0) || !copyAgg.Finalize()) {
     printf("FAILED (copyAgg: %s)\n", copyAgg.GetError().err_msg_);
     return -1;
