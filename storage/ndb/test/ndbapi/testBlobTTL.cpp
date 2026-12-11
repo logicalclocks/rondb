@@ -35,6 +35,11 @@
  * defined and never executed is dropped by execute(Rollback), with its blob
  * work. Sent NoCommit first, it would fail on the live row with the same
  * key, and the rollback would fail with it.
+ *
+ * RecordInsertNoBlobColumn, RecordInsertBlobMaskedOut: an NdbRecord insert
+ * that leaves the blob column out, of the record or of the mask, over an
+ * expired multi-part row, must leave the blob NULL with no part rows. The
+ * new row must not read back the expired value.
  */
 
 #include <NDBT.hpp>
@@ -301,12 +306,11 @@ static int checkBlobIsNull(Ndb *ndb, const NdbDictionary::Table *tab,
   return NDBT_OK;
 }
 
-int runRecAttrInsertOverExpired(NDBT_Context *ctx, NDBT_Step *step) {
-  Ndb *ndb = GETNDB(step);
-  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(TabName);
-  CHK_NDB(tab != nullptr, ndb->getDictionary());
-  CHK(tab->isTTLEnabled());
-
+/*
+ * Insert the key with a 5-part value and wait until the row is expired
+ * while its parts remain: the row an insert of the same key then lands on.
+ */
+static int insertAndWaitExpired(Ndb *ndb, const NdbDictionary::Table *tab) {
   char *value = new char[BlobLen];
   memset(value, 'a', BlobLen);
   const int insertRes = insertNdbRecord(ndb, tab, value);
@@ -335,12 +339,94 @@ int runRecAttrInsertOverExpired(NDBT_Context *ctx, NDBT_Step *step) {
           << " part rows): nothing to check" << endl;
     return NDBT_FAILED;
   }
+  return NDBT_OK;
+}
+
+int runRecAttrInsertOverExpired(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(TabName);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  CHK(tab->isTTLEnabled());
+
+  CHK(insertAndWaitExpired(ndb, tab) == NDBT_OK);
 
   CHK(insertRecAttrNoBlobValue(ndb, tab) == NDBT_OK);
   CHK(checkBlobIsNull(ndb, tab, "an insert that set no value") == NDBT_OK);
 
+  Uint32 parts = 0;
   CHK(countParts(ndb, tab, parts) == NDBT_OK);
   g_info << "Part rows after the NdbRecAttr insert: " << parts << endl;
+  CHK(parts == 0);
+  return NDBT_OK;
+}
+
+/*
+ * Insert the key through NdbRecord and leave the blob column out: out of
+ * the record, or in the record and out of the mask.
+ */
+static int insertNdbRecordBlobLeftOut(Ndb *ndb,
+                                      const NdbDictionary::Table *tab,
+                                      bool blobInRecord) {
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const Uint32 idOffset = 0;
+  const Uint32 ttlOffset = 4;
+  const Uint32 blobOffset = 8;
+  const Uint32 blobNullOffset = blobOffset + sizeof(NdbBlob *);
+
+  NdbDictionary::RecordSpecification spec[3];
+  memset(spec, 0, sizeof(spec));
+  spec[0].column = tab->getColumn("id");
+  spec[0].offset = idOffset;
+  spec[1].column = tab->getColumn("ttl");
+  spec[1].offset = ttlOffset;
+  spec[2].column = tab->getColumn("v");
+  spec[2].offset = blobOffset;
+  spec[2].nullbit_byte_offset = blobNullOffset;
+  spec[2].nullbit_bit_in_byte = 0;
+  NdbRecord *rec =
+      dict->createRecord(tab, spec, blobInRecord ? 3 : 2, sizeof(spec[0]));
+  CHK_NDB(rec != nullptr, dict);
+  /* Declared before the transaction guard: released after the close */
+  RecordGuard recGuard(dict, rec);
+
+  Uint64 rowBuf[4];
+  char *row = reinterpret_cast<char *>(rowBuf);
+  memset(rowBuf, 0, sizeof(rowBuf));
+  memcpy(row + idOffset, &Key, sizeof(Key));
+  /* An hour ahead, so that the read-back cannot find the row expired. */
+  packTimestamp2(reinterpret_cast<unsigned char *>(row + ttlOffset),
+                 Uint32(time(nullptr)) + 3600);
+
+  /* One bit per column id: id is 0, ttl is 1, v is 2 and stays out. */
+  const unsigned char mask[1] = {0x03};
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
+  const NdbOperation *op = trans->insertTuple(rec, row, mask);
+  CHK_NDB(op != nullptr, trans);
+  CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
+  return NDBT_OK;
+}
+
+int runRecordInsertBlobLeftOut(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(TabName);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  CHK(tab->isTTLEnabled());
+  const bool blobInRecord = (ctx->getProperty("BlobInRecord", Uint32(0)) != 0);
+
+  CHK(insertAndWaitExpired(ndb, tab) == NDBT_OK);
+
+  CHK(insertNdbRecordBlobLeftOut(ndb, tab, blobInRecord) == NDBT_OK);
+  CHK(checkBlobIsNull(ndb, tab,
+                      "an NdbRecord insert that left the blob column out") ==
+      NDBT_OK);
+
+  Uint32 parts = 0;
+  CHK(countParts(ndb, tab, parts) == NDBT_OK);
+  g_info << "Part rows after the NdbRecord insert without the blob column: "
+         << parts << endl;
   CHK(parts == 0);
   return NDBT_OK;
 }
@@ -394,6 +480,21 @@ TESTCASE("RollbackUnsentInsert",
          "work, instead of sending it first") {
   INITIALIZER(runCreateTable);
   STEP(runRollbackUnsentInsert);
+  FINALIZER(runDropTable);
+}
+TESTCASE("RecordInsertNoBlobColumn",
+         "An NdbRecord insert whose record has no blob column, over an "
+         "expired multi-part row, leaves the blob NULL with no part rows") {
+  INITIALIZER(runCreateTable);
+  STEP(runRecordInsertBlobLeftOut);
+  FINALIZER(runDropTable);
+}
+TESTCASE("RecordInsertBlobMaskedOut",
+         "An NdbRecord insert whose mask leaves the blob column out, over an "
+         "expired multi-part row, leaves the blob NULL with no part rows") {
+  TC_PROPERTY("BlobInRecord", Uint32(1));
+  INITIALIZER(runCreateTable);
+  STEP(runRecordInsertBlobLeftOut);
   FINALIZER(runDropTable);
 }
 NDBT_TESTSUITE_END(testBlobTTL)

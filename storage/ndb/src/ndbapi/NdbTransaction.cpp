@@ -3132,6 +3132,17 @@ NdbOperation *NdbTransaction::setupRecordOp(
   }
 
   /*
+   * TTL related: an insert on a TTL table also needs handles for the blob
+   * columns it leaves out, in case it lands on an expired row.
+   */
+  if (type == NdbOperation::InsertRequest &&
+      (attribute_record->flags & NdbRecord::RecTableHasBlob) &&
+      attribute_record->table->isTTLEnabled()) {
+    if (op->getBlobHandlesNdbRecordTTLInsert(this, readMask.rep.data) == -1)
+      return nullptr;
+  }
+
+  /*
    * Now prepare the signals to be sent...
    *
    */

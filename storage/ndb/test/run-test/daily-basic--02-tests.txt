@@ -68,6 +68,14 @@ cmd: testBlobTTL
 args: -n RollbackUnsentInsert
 max-time: 180
 
+cmd: testBlobTTL
+args: -n RecordInsertNoBlobColumn
+max-time: 180
+
+cmd: testBlobTTL
+args: -n RecordInsertBlobMaskedOut
+max-time: 180
+
 cmd: testBasic
 args: -n NoCommit630 T1 T6 D1 D2
 max-time: 180

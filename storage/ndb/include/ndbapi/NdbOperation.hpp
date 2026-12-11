@@ -1433,6 +1433,8 @@ class NdbOperation {
   int getBlobHandlesNdbRecord(NdbTransaction *aCon, const Uint32 *mask);
   int getBlobHandlesNdbRecordDelete(NdbTransaction *aCon, bool checkReadSet,
                                     const Uint32 *mask);
+  int getBlobHandlesNdbRecordTTLInsert(NdbTransaction *aCon,
+                                       const Uint32 *mask);
 
   // Handle ATTRINFO signals
   int insertATTRINFO(Uint32 aData);
