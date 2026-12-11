@@ -36,6 +36,7 @@
 #include <NdbRestarter.hpp>
 #include <UtilTransactions.hpp>
 #include <signaldata/DumpStateOrd.hpp>
+#include <time.h>
 #include <string>
 #include "../../src/ndbapi/NdbInfo.hpp"
 #include "util/require.h"
@@ -1937,6 +1938,522 @@ static int restartDataNodesAtHalfWay(NDBT_Context *ctx, NDBT_Step *step) {
   return rc;
 }
 
+/**
+ * Upgrade_TtlInsertOverExpired
+ *
+ * An insert on a TTL table can land on an expired row that is not purged
+ * yet. A data node runs it as an in-place update of that row. From the
+ * version that ndbd_ttl_insert_as_insert() names it acts as an insert: the
+ * columns it does not set become NULL or get their default value. Before
+ * that version the update kept the expired row's values in them.
+ *
+ * All replicas of a row must run such an insert the same way, so the new
+ * behaviour is used only when every replica of the row supports it. This
+ * test checks that through a rolling upgrade, one node of each node group
+ * first:
+ *
+ *  before  all data nodes run the old version
+ *  half    every node group has one node of each version
+ *  after   all data nodes run the new version
+ *
+ * In each phase it writes rows the way the feature is about: a full row
+ * that expires, then an insert of the same key that sets only the key and
+ * the TTL column. The columns a and b of the new row must then hold
+ * - the default of a and NULL, if every data node supports the feature
+ * - the expired row's values otherwise, also on the nodes that would
+ *   support it
+ * Rows from an earlier phase must never change: a node that is restarted
+ * in the new version executes REDO records that the old version wrote, and
+ * must run them the way they ran.
+ *
+ * In the half and the after phase every replica is checked on its own: one
+ * node of each node group is stopped, all rows are read from the nodes that
+ * are left, and then the same with the other nodes. A row that differs
+ * between its replicas fails one of the two reads.
+ *
+ * The data nodes keep their file system (KeepFS), so a node restart
+ * executes the node's own REDO log instead of copying all rows.
+ *
+ * What the test expects follows the versions of the data nodes that are
+ * running, so it also passes between two versions that both have, or both
+ * lack, the feature. It is the upgrade over the floor that tests the change
+ * of behaviour.
+ */
+static const char *const TtlUpgTabName = "T_TTL_UPG";
+static const Uint32 TtlUpgTtlSec = 2;
+static const Uint32 TtlUpgRowsPerPhase = 8;
+static const Uint32 TtlUpgPhases = 3;
+static const Uint32 TtlUpgOldA = 7;
+static const Uint32 TtlUpgOldB = 8;
+static const Uint32 TtlUpgDefaultA = 5;
+static const char *const TtlUpgUpgradeDone = "TtlUpgUpgradeDone";
+
+struct TtlUpgRow {
+  Uint32 key;
+  bool aNull;
+  Uint32 a;
+  bool bNull;
+  Uint32 b;
+};
+/* What each row must hold, from the phase that wrote it and onwards */
+static TtlUpgRow ttlUpgRows[TtlUpgPhases * TtlUpgRowsPerPhase];
+static Uint32 ttlUpgRowCount = 0;
+
+/**
+ * Copy of ndbd_ttl_insert_as_insert() in ndb_version.h. This file must
+ * also build in a version from before that function, which is the version
+ * the test starts in. Keep the floors in step with it.
+ */
+static bool ttlUpgSupported(Uint32 version) {
+  const Uint32 major = ndbGetMajor(version);
+  const Uint32 minor = ndbGetMinor(version);
+  if (major > 26) {
+    return true;
+  }
+  if (major == 26 && minor == 2) {
+    return version >= NDB_MAKE_VERSION(26, 2, 17);
+  }
+  return false;
+}
+
+/* TIMESTAMP2 with precision 0: UTC epoch seconds, 4 bytes, big-endian. */
+static void ttlUpgPackTimestamp2(unsigned char *buf, Uint32 sec) {
+  buf[0] = (unsigned char)(sec >> 24);
+  buf[1] = (unsigned char)(sec >> 16);
+  buf[2] = (unsigned char)(sec >> 8);
+  buf[3] = (unsigned char)sec;
+}
+
+static int runTtlUpgCreateTable(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *pDict = pNdb->getDictionary();
+  if (pDict->getTable(TtlUpgTabName) != nullptr &&
+      pDict->dropTable(TtlUpgTabName) != 0) {
+    g_err << "Failed to drop " << TtlUpgTabName << ": " << pDict->getNdbError()
+          << endl;
+    return NDBT_FAILED;
+  }
+
+  NdbDictionary::Table tab(TtlUpgTabName);
+  {
+    NdbDictionary::Column col("id");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setPrimaryKey(true);
+    tab.addColumn(col);
+  }
+  {
+    NdbDictionary::Column col("ttl");
+    col.setType(NdbDictionary::Column::Timestamp2);
+    col.setPrecision(0);
+    col.setNullable(false);
+    tab.addColumn(col);
+  }
+  {
+    NdbDictionary::Column col("a");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setNullable(true);
+    const Uint32 defaultA = TtlUpgDefaultA;
+    col.setDefaultValue(&defaultA, sizeof(defaultA));
+    tab.addColumn(col);
+  }
+  {
+    NdbDictionary::Column col("b");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setNullable(true);
+    tab.addColumn(col);
+  }
+  tab.setTTLSec(TtlUpgTtlSec);
+  tab.setTTLColumnNo(1);
+  if (pDict->createTable(tab) != 0) {
+    g_err << "Failed to create " << TtlUpgTabName << ": "
+          << pDict->getNdbError() << endl;
+    return NDBT_FAILED;
+  }
+  ttlUpgRowCount = 0;
+  return NDBT_OK;
+}
+
+static int runTtlUpgDropTable(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  if (pDict->getTable(TtlUpgTabName) != nullptr &&
+      pDict->dropTable(TtlUpgTabName) != 0) {
+    g_err << "Failed to drop " << TtlUpgTabName << ": " << pDict->getNdbError()
+          << endl;
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+/**
+ * Insert one row. fullRow: all columns, with a ttl of now, so that the row
+ * expires TtlUpgTtlSec later. Otherwise only the key and the TTL column,
+ * with a ttl an hour ahead.
+ */
+static int ttlUpgInsert(Ndb *pNdb, const NdbDictionary::Table *tab, Uint32 key,
+                        bool fullRow) {
+  for (int retries = 0; retries < 20; retries++) {
+    unsigned char ttl[4];
+    ttlUpgPackTimestamp2(ttl, Uint32(time(nullptr)) + (fullRow ? 0 : 3600));
+
+    NdbTransaction *pTx = pNdb->startTransaction();
+    if (pTx == nullptr) {
+      g_err << "startTransaction failed: " << pNdb->getNdbError() << endl;
+      return NDBT_FAILED;
+    }
+    NdbOperation *pOp = pTx->getNdbOperation(tab);
+    if (pOp == nullptr || pOp->insertTuple() != 0 ||
+        pOp->equal("id", key) != 0 ||
+        pOp->setValue("ttl", reinterpret_cast<const char *>(ttl)) != 0 ||
+        (fullRow && (pOp->setValue("a", TtlUpgOldA) != 0 ||
+                     pOp->setValue("b", TtlUpgOldB) != 0))) {
+      g_err << "Failed to define the insert of key " << key << ": "
+            << pTx->getNdbError() << endl;
+      pNdb->closeTransaction(pTx);
+      return NDBT_FAILED;
+    }
+    const int res = pTx->execute(NdbTransaction::Commit);
+    const NdbError err = pTx->getNdbError();
+    pNdb->closeTransaction(pTx);
+    if (res == 0) {
+      return NDBT_OK;
+    }
+    if (err.status != NdbError::TemporaryError) {
+      g_err << "Insert of key " << key << (fullRow ? " (full row)" : "")
+            << " failed: " << err << endl;
+      return NDBT_FAILED;
+    }
+    g_err << "Insert of key " << key << ", temporary error: " << err << endl;
+    NdbSleep_MilliSleep(200);
+  }
+  g_err << "Insert of key " << key << ": too many temporary errors" << endl;
+  return NDBT_FAILED;
+}
+
+/**
+ * Read a row. found is false when the row is not there, which is what a
+ * read of an expired row returns.
+ */
+static int ttlUpgRead(Ndb *pNdb, const NdbDictionary::Table *tab, Uint32 key,
+                      bool &found, TtlUpgRow &row) {
+  for (int retries = 0; retries < 20; retries++) {
+    NdbTransaction *pTx = pNdb->startTransaction();
+    if (pTx == nullptr) {
+      g_err << "startTransaction failed: " << pNdb->getNdbError() << endl;
+      return NDBT_FAILED;
+    }
+    NdbOperation *pOp = pTx->getNdbOperation(tab);
+    NdbRecAttr *raA = nullptr;
+    NdbRecAttr *raB = nullptr;
+    if (pOp == nullptr || pOp->readTuple(NdbOperation::LM_Read) != 0 ||
+        pOp->equal("id", key) != 0 ||
+        (raA = pOp->getValue("a")) == nullptr ||
+        (raB = pOp->getValue("b")) == nullptr) {
+      g_err << "Failed to define the read of key " << key << ": "
+            << pTx->getNdbError() << endl;
+      pNdb->closeTransaction(pTx);
+      return NDBT_FAILED;
+    }
+    /*
+     * A read ignores its errors by default: with no such row the execute
+     * returns 0, and the transaction has error 626.
+     */
+    const int res = pTx->execute(NdbTransaction::Commit);
+    const NdbError err = pTx->getNdbError();
+    if (res == 0 && err.code == 0) {
+      found = true;
+      row.key = key;
+      row.aNull = (raA->isNULL() == 1);
+      row.a = row.aNull ? 0 : raA->u_32_value();
+      row.bNull = (raB->isNULL() == 1);
+      row.b = row.bNull ? 0 : raB->u_32_value();
+      pNdb->closeTransaction(pTx);
+      return NDBT_OK;
+    }
+    pNdb->closeTransaction(pTx);
+    if (err.code == 626) {
+      found = false;
+      return NDBT_OK;
+    }
+    if (err.status != NdbError::TemporaryError) {
+      g_err << "Read of key " << key << " failed: " << err << endl;
+      return NDBT_FAILED;
+    }
+    g_err << "Read of key " << key << ", temporary error: " << err << endl;
+    NdbSleep_MilliSleep(200);
+  }
+  g_err << "Read of key " << key << ": too many temporary errors" << endl;
+  return NDBT_FAILED;
+}
+
+/* Check every row written so far against what it must hold */
+static int ttlUpgVerifyRows(Ndb *pNdb, const NdbDictionary::Table *tab,
+                            const char *what) {
+  int result = NDBT_OK;
+  for (Uint32 i = 0; i < ttlUpgRowCount; i++) {
+    const TtlUpgRow &expRow = ttlUpgRows[i];
+    bool found = false;
+    TtlUpgRow row;
+    if (ttlUpgRead(pNdb, tab, expRow.key, found, row) != NDBT_OK) {
+      return NDBT_FAILED;
+    }
+    if (!found) {
+      g_err << what << ": key " << expRow.key << " is not found" << endl;
+      result = NDBT_FAILED;
+      continue;
+    }
+    if (row.aNull != expRow.aNull || row.a != expRow.a ||
+        row.bNull != expRow.bNull || row.b != expRow.b) {
+      g_err << what << ": key " << expRow.key << " has a=";
+      if (row.aNull) {
+        g_err << "NULL";
+      } else {
+        g_err << row.a;
+      }
+      g_err << " b=";
+      if (row.bNull) {
+        g_err << "NULL";
+      } else {
+        g_err << row.b;
+      }
+      g_err << ", expected a=";
+      if (expRow.aNull) {
+        g_err << "NULL";
+      } else {
+        g_err << expRow.a;
+      }
+      g_err << " b=";
+      if (expRow.bNull) {
+        g_err << "NULL";
+      } else {
+        g_err << expRow.b;
+      }
+      g_err << endl;
+      result = NDBT_FAILED;
+    }
+  }
+  if (result == NDBT_OK) {
+    ndbout_c("%s: %u rows as expected", what, ttlUpgRowCount);
+  }
+  return result;
+}
+
+/**
+ * Write the rows of one phase: a full row that expires, then an insert of
+ * the same key with only the key and the TTL column. Record what the rows
+ * must hold, which follows from the versions of the data nodes that are
+ * running, and check all rows written so far.
+ */
+static int ttlUpgWritePhase(NDBT_Context *ctx, NDBT_Step *step,
+                            const char *phase) {
+  Ndb *pNdb = GETNDB(step);
+  const NdbDictionary::Table *tab =
+      pNdb->getDictionary()->getTable(TtlUpgTabName);
+  if (tab == nullptr) {
+    g_err << "No table " << TtlUpgTabName << ": "
+          << pNdb->getDictionary()->getNdbError() << endl;
+    return NDBT_FAILED;
+  }
+  if (ttlUpgRowCount + TtlUpgRowsPerPhase >
+      TtlUpgPhases * TtlUpgRowsPerPhase) {
+    g_err << "Too many phases" << endl;
+    return NDBT_FAILED;
+  }
+
+  NdbRestarter restarter;
+  int minVer = 0;
+  int maxVer = 0;
+  if (restarter.getNodeTypeVersionRange(NDB_MGM_NODE_TYPE_NDB, minVer,
+                                        maxVer) != 0) {
+    g_err << "Failed to get the versions of the data nodes" << endl;
+    return NDBT_FAILED;
+  }
+  /* With a node of each version in every node group the lowest decides */
+  const bool asInsert = ttlUpgSupported(Uint32(minVer));
+  ndbout_c("Phase %s: data nodes run %u.%u.%u to %u.%u.%u, an insert over "
+           "an expired row must %s the columns it does not set",
+           phase, ndbGetMajor(Uint32(minVer)), ndbGetMinor(Uint32(minVer)),
+           ndbGetBuild(Uint32(minVer)), ndbGetMajor(Uint32(maxVer)),
+           ndbGetMinor(Uint32(maxVer)), ndbGetBuild(Uint32(maxVer)),
+           asInsert ? "reset" : "keep");
+
+  const Uint32 firstKey = ttlUpgRowCount;
+  for (Uint32 i = 0; i < TtlUpgRowsPerPhase; i++) {
+    if (ttlUpgInsert(pNdb, tab, firstKey + i, true) != NDBT_OK) {
+      return NDBT_FAILED;
+    }
+  }
+
+  /* Wait until every row is expired: 60 polls of 500 ms */
+  for (Uint32 i = 0; i < TtlUpgRowsPerPhase; i++) {
+    bool found = true;
+    for (int poll = 0; found && poll < 60; poll++) {
+      TtlUpgRow row;
+      if (ttlUpgRead(pNdb, tab, firstKey + i, found, row) != NDBT_OK) {
+        return NDBT_FAILED;
+      }
+      if (found) {
+        NdbSleep_MilliSleep(500);
+      }
+    }
+    if (found) {
+      g_err << "Phase " << phase << ": key " << (firstKey + i)
+            << " did not expire" << endl;
+      return NDBT_FAILED;
+    }
+  }
+
+  for (Uint32 i = 0; i < TtlUpgRowsPerPhase; i++) {
+    if (ttlUpgInsert(pNdb, tab, firstKey + i, false) != NDBT_OK) {
+      return NDBT_FAILED;
+    }
+    TtlUpgRow &expRow = ttlUpgRows[ttlUpgRowCount];
+    expRow.key = firstKey + i;
+    expRow.aNull = false;
+    expRow.a = asInsert ? TtlUpgDefaultA : TtlUpgOldA;
+    expRow.bNull = asInsert;
+    expRow.b = asInsert ? 0 : TtlUpgOldB;
+    ttlUpgRowCount++;
+  }
+
+  BaseString what;
+  what.assfmt("Phase %s", phase);
+  return ttlUpgVerifyRows(pNdb, tab, what.c_str());
+}
+
+/**
+ * Check the rows on every replica: stop one node of each node group, read
+ * all rows from the nodes that are left, start the nodes again, and then
+ * the same with the second node of each node group.
+ */
+static int ttlUpgVerifyEachReplica(NDBT_Context *ctx, NDBT_Step *step,
+                                   const char *phase) {
+  Ndb *pNdb = GETNDB(step);
+  const NdbDictionary::Table *tab =
+      pNdb->getDictionary()->getTable(TtlUpgTabName);
+  if (tab == nullptr) {
+    g_err << "No table " << TtlUpgTabName << ": "
+          << pNdb->getDictionary()->getNdbError() << endl;
+    return NDBT_FAILED;
+  }
+
+  NdbRestarter restarter;
+  const int numNodes = restarter.getNumDbNodes();
+  if (numNodes <= 0) {
+    g_err << "Failed to get the data nodes" << endl;
+    return NDBT_FAILED;
+  }
+
+  for (int half = 0; half < 2; half++) {
+    int nodes[256];
+    int cnt = 0;
+    Bitmask<8> seenOnce;
+    Bitmask<8> seenTwice;
+    for (int i = 0; i < numNodes && cnt < 256; i++) {
+      const int nodeId = restarter.getDbNodeId(i);
+      const int nodeGroup = restarter.getNodeGroup(nodeId);
+      if (nodeGroup < 0 || nodeGroup >= 256) {
+        g_err << "Node " << nodeId << " has no node group" << endl;
+        return NDBT_FAILED;
+      }
+      if (!seenOnce.get(nodeGroup)) {
+        seenOnce.set(nodeGroup);
+        if (half == 0) {
+          nodes[cnt++] = nodeId;
+        }
+      } else if (!seenTwice.get(nodeGroup)) {
+        seenTwice.set(nodeGroup);
+        if (half == 1) {
+          nodes[cnt++] = nodeId;
+        }
+      }
+    }
+    if (cnt == 0) {
+      continue;
+    }
+
+    ndbout_c("Phase %s: stopping %d data node(s), node %d first, to read "
+             "from the other replica",
+             phase, cnt, nodes[0]);
+    if (restarter.restartNodes(nodes, cnt, NdbRestarter::NRRF_NOSTART) != 0 ||
+        restarter.waitNodesNoStart(nodes, cnt) != 0) {
+      g_err << "Failed to stop the data nodes" << endl;
+      return NDBT_FAILED;
+    }
+
+    BaseString what;
+    what.assfmt("Phase %s, node %d and its half stopped", phase, nodes[0]);
+    const int verifyRes = ttlUpgVerifyRows(pNdb, tab, what.c_str());
+
+    if (restarter.startNodes(nodes, cnt) != 0 ||
+        restarter.waitClusterStarted() != 0) {
+      g_err << "Failed to start the data nodes" << endl;
+      return NDBT_FAILED;
+    }
+    CHK_NDB_READY(pNdb);
+
+    if (verifyRes != NDBT_OK) {
+      return verifyRes;
+    }
+  }
+  return NDBT_OK;
+}
+
+/* Before the upgrade: all data nodes run the old version */
+static int runTtlUpgBefore(NDBT_Context *ctx, NDBT_Step *step) {
+  return ttlUpgWritePhase(ctx, step, "before");
+}
+
+/* The rolling upgrade, and a note to the checking step when it has ended */
+static int runTtlUpgUpgrade(NDBT_Context *ctx, NDBT_Step *step) {
+  const int res = runUpgrade_Half(ctx, step);
+  ctx->setProperty(TtlUpgUpgradeDone, Uint32(res == NDBT_OK ? 1 : 2));
+  return res;
+}
+
+/* The half and the after phase, run beside the upgrade */
+static int runTtlUpgChecks(NDBT_Context *ctx, NDBT_Step *step) {
+  while (ctx->getProperty("HalfStartedDone", Uint32(0)) == 0) {
+    if (ctx->getProperty(TtlUpgUpgradeDone, Uint32(0)) != 0 ||
+        ctx->isTestStopped()) {
+      g_err << "The upgrade ended before it was half way" << endl;
+      return NDBT_FAILED;
+    }
+    ndbout_c("Wait for half started...");
+    NdbSleep_SecSleep(5);
+  }
+  ndbout_c("Got half started");
+
+  int result = ttlUpgWritePhase(ctx, step, "half");
+  if (result == NDBT_OK) {
+    result = ttlUpgVerifyEachReplica(ctx, step, "half");
+  }
+  /* Let the upgrade go on, also after a failure, so that it can end */
+  ndbout_c("Clear half started hold...");
+  ctx->setProperty("HalfStartedHold", Uint32(0));
+  if (result != NDBT_OK) {
+    return result;
+  }
+
+  while (ctx->getProperty(TtlUpgUpgradeDone, Uint32(0)) == 0) {
+    if (ctx->isTestStopped()) {
+      g_err << "The test stopped before the upgrade was done" << endl;
+      return NDBT_FAILED;
+    }
+    ndbout_c("Wait for the upgrade to complete...");
+    NdbSleep_SecSleep(5);
+  }
+  if (ctx->getProperty(TtlUpgUpgradeDone, Uint32(0)) != 1) {
+    g_err << "The upgrade failed" << endl;
+    return NDBT_FAILED;
+  }
+
+  result = ttlUpgWritePhase(ctx, step, "after");
+  if (result == NDBT_OK) {
+    result = ttlUpgVerifyEachReplica(ctx, step, "after");
+  }
+  return result;
+}
+
 NDBT_TESTSUITE(testUpgrade);
 TESTCASE("ShowVersions", "Upgrade API, showing actual versions run") {
   /**
@@ -2165,6 +2682,29 @@ TESTCASE("Bug14702377", "Dirty PK read of non-existent tuple  6.3->7.x hangs") {
 POSTUPGRADE("Bug14702377") {
   INITIALIZER(runCheckStarted);
   INITIALIZER(runPostUpgradeChecks);
+}
+TESTCASE("Upgrade_TtlInsertOverExpired",
+         "An insert over an expired row of a TTL table keeps the columns it "
+         "does not set until every replica runs a version that resets "
+         "them, and all replicas agree in each phase of the upgrade") {
+  TC_PROPERTY("KeepFS", Uint32(1));
+  TC_PROPERTY("WaitNode", Uint32(1));
+  TC_PROPERTY("HalfStartedHold", Uint32(1));
+  INITIALIZER(runCheckStarted);
+  INITIALIZER(runReadVersions);
+  INITIALIZER(checkForUpgrade);
+  INITIALIZER(runSkipIfCannotKeepFS);
+  INITIALIZER(runTtlUpgCreateTable);
+  INITIALIZER(runTtlUpgBefore);
+  STEP(runTtlUpgUpgrade);
+  STEP(runTtlUpgChecks);
+  VERIFIER(startPostUpgradeChecks);
+}
+POSTUPGRADE("Upgrade_TtlInsertOverExpired") {
+  TC_PROPERTY("KeepFS", Uint32(1));
+  INITIALIZER(runCheckStarted);
+  INITIALIZER(runPostUpgradeChecks);
+  INITIALIZER(runTtlUpgDropTable);
 }
 TESTCASE("Upgrade_SR_ManyTablesMaxFrag",
          "Check that number of tables has no impact") {

@@ -55,6 +55,10 @@ args: -n Bug14702377 T1
 max-time: 600
 
 cmd: testUpgrade
+args: -n Upgrade_TtlInsertOverExpired T1
+max-time: 2400
+
+cmd: testUpgrade
 args: -n Upgrade_Api_Only T1
 max-time: 1200
 
