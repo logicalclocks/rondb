@@ -3713,6 +3713,9 @@ runBodyQuery(Ndb *ndb, const BtBodyShape &shape, BtMoveResult res[BT_CLASSES])
     qb->destroy();
     return -1;
   }
+  /* The position of the body's scan in the query, from its definition:
+   * each CTE body follows an operation of its own (beginCteSubtree). */
+  const Uint32 bodyRootOpNo = p->getOpNo();
   qb->endCteSubtree();
   if (qb->defineCte(bodyCteId, leafTab, bodyAgg,
                     /*depMask=*/usesCte0 ? 1 : 0) != 0) {
@@ -3733,8 +3736,7 @@ runBodyQuery(Ndb *ndb, const BtBodyShape &shape, BtMoveResult res[BT_CLASSES])
     return -1;
   }
   qb->destroy();
-  /* cte0's scan and leaf are operations 0 and 1 */
-  return btRunBodyQuery(ndb, queryDef, usesCte0 ? 2 : 0, res);
+  return btRunBodyQuery(ndb, queryDef, bodyRootOpNo, res);
 }
 
 /* Runs queryDef with the body's scan, operation bodyRootOpNo, in batches
