@@ -85,8 +85,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   INNER lookup that reads nothing dropped its rows in a CTE body, a
   fault of DBSPJ's parseDA, not of the sweep. Fixed the same day
   (`1606d0e7cf6`), with MTR bs-19 and bs-20 (INNER joins only), not
-  yet run (§4.6). Open: the Phase 4 rule for a body with a CTE scan
-  for root.
+  yet run (§4.6). Tests 34-37 failed with 1869 on their first run,
+  2026-12-12, a fault of the test (CTE 1's aggregation read the groups
+  of CTE 0 as table columns, `0e86e0bed81`), and pass since.
+- **Phase 4 for a body with a CTE scan for root**, written 2026-12-12,
+  not yet run: the condition on the root is gone, so such a body is
+  chained as the main query is (§4.6). bs-18 to bs-20 pin the chained
+  trees, bs-21 keeps the tree bs-18 had, sa-49 and sa-50 are new.
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -993,7 +998,33 @@ empty.  Fixed the same day (`1606d0e7cf6`): a lookup in a CTE body
 gets the read too.  MTR bs-19 (bs-18 with INNER joins only) and bs-20
 (an INNER lookup beside the INNER aggregation leaf) written then, not
 yet run.
-Then: the rule without the condition on the root (Phase 4).
+
+**The rule for a body with a CTE scan for root (written 2026-12-12, not
+yet run).** `build_cte_scopes` chains every aggregating body of more
+than two tables, whatever its root. Under a CTE scan only lookups move:
+a scan there is refused (`validate_cte_execution_shapes`), and a CTE
+lookup does not move (`isChainableCteLookup`). A lookup can move below
+INNER lookups (1a) and below an INNER CTE lookup (3), which goes one
+per row below a CTE scan. When the body's WHERE binds the CTE's key,
+the root becomes a lookupCte at emit (`decide_root_access`), with
+INNER joins only (F19). DBSPJ needs nothing new: Tests 32, 33, 35 and
+37 run such a body chained (e moved below x), with the fixes
+`ac5180ca7ed` and `1606d0e7cf6`. Of the recorded MTR cases, only the
+bodies of bs-18 to bs-20 change (a replay of the walk over every body
+with a CTE for root and two joins or more; no recorded EXPLAIN prints
+such a body, and no recorded refusal is one). MTR:
+- bs-18 to bs-20 pin the chained trees: customer, keyed from orders,
+  below supplier, so bs-18 is bs-15 in a body;
+- bs-21 keeps the tree bs-18 had: customer written before supplier,
+  which cannot move below the LEFT customer and stays beside the path
+  to the leaf, reading nothing, and DBSPJ starts customer from its rows
+  (the parseDA fault);
+- sa-49: a body whose WHERE binds the key of the CTE it reads, its
+  root a lookupCte, and customer moved below supplier, INNER joins only;
+- sa-50: customer moved below the lookup of the CTE oc in a body that
+  scans the CTE a (a move of Phase 3 below a CTE scan, which no block
+  test runs; the main query has made it since Phase 3).
+No new block test. The expected rows are computed from the data.
 
 ### 4.7 Phase 5: join reordering (a decision)
 
@@ -1038,8 +1069,10 @@ That work is tracked there.
    the marks fixed the same day (`ac5180ca7ed`), 30-33 pass; block tests
    34-37 and MTR bs-13 to bs-18 written the same day; bs-18 found a
    fault of parseDA (an INNER lookup without reads in a CTE body),
-   fixed (`1606d0e7cf6`), with MTR bs-19 and bs-20, not yet run; the
-   rule after them.
+   fixed (`1606d0e7cf6`), with MTR bs-19 and bs-20, not yet run; block
+   tests 34-37 pass 2026-12-12 after a fix of the test (`0e86e0bed81`);
+   the rule for a body with a CTE scan for root written 2026-12-12, with
+   MTR bs-18 to bs-21, sa-49 and sa-50, not yet run.
 7. Phase 5 when decided.
 
 Decisions made:

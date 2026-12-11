@@ -1712,6 +1712,65 @@ O	500	80	165
 P	500	85	160
 == Explain Query ==
 
+=== sa-49: Phase 4, lookups chained below a CTE read by key in a CTE body ===
+== Query ==
+WITH a AS (SELECT o_orderkey AS k, COUNT(*) AS n
+FROM orders GROUP BY o_orderkey),
+b AS (SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(c.c_custkey) AS mc, SUM(nt.n_regionkey) AS sr
+FROM a
+JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+JOIN customer AS c ON c.c_custkey = o2.o_clerk
+JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+WHERE a.k = 31
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.sr FROM b;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	mc	sr
+F	1	1	1	2
+== Explain Query ==
+
+=== sa-50: Phase 4, a lookup below a CTE lookup in a CTE body that scans a CTE ===
+== Query ==
+WITH a AS (SELECT o_orderkey AS k, COUNT(*) AS n
+FROM orders GROUP BY o_orderkey),
+oc AS (SELECT o_custkey AS ck, SUM(o_orderkey) AS ks
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+b AS (SELECT nt.n_regionkey AS rk, COUNT(*) AS cnt, SUM(a.n) AS an,
+SUM(oc.ks) AS sk
+FROM a
+JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN oc ON oc.ck = o2.o_custkey
+JOIN customer AS c ON c.c_custkey = o2.o_custkey
+JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY nt.n_regionkey)
+SELECT b.rk, b.cnt, b.an, b.sk FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	an	sk
+0	200	200	280500
+1	200	200	279700
+2	200	200	279900
+3	200	200	280100
+4	200	200	280300
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.

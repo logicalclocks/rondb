@@ -35,9 +35,10 @@
 # them hangs below them too (customer, nation, CTE), unless that keeps a
 # later table off the chain, which would then be beside it (sa-38, sa-39).
 #
-# Phase 4: the body of an aggregating CTE whose root is a real table is
-# chained the same way (sa-40 to sa-48, each move of the phases above in
-# a body; the plan pins are on the body's plan).
+# Phase 4: the body of an aggregating CTE is chained the same way (sa-40
+# to sa-48, each move of the phases above in a body; the plan pins are on
+# the body's plan), also when its root is a CTE (sa-49, sa-50, and bs-18
+# to bs-20 of batch_size_cte_scan_cases.inc).
 #
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
@@ -179,6 +180,12 @@
 #   48 c -> o -> s (LEFT) -> n (LEFT, keyed from s): a LEFT lookup moved
 #      below a scan, in the middle, its NULL rows from DBSPJ's sweep
 #      (testCteNdbApiOuterJoin Test 27)
+#   49 a -> o2 -> s -> c -> nt in a body whose WHERE binds the key of
+#      the CTE a: the root reads one group (lookupCte), and customer,
+#      keyed from orders, moves below supplier (1a)
+#   50 a -> o2 -> oc -> c -> nt in a body that scans the CTE a: customer,
+#      keyed from orders, moves below the lookup of the CTE oc, which
+#      goes one per row below a CTE scan (3)
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P6 rejection: an index scan does not move below a LEFT lookup
@@ -1242,6 +1249,61 @@ WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
            LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
            GROUP BY o.o_orderstatus)
 SELECT b.st, b.cnt, b.ms, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-49: Phase 4, lookups chained below a CTE read by key in a CTE body ===
+# The body's WHERE binds the key of the CTE a, so its root reads one group
+# (lookupCte, decide_root_access), and customer, keyed from orders, moves
+# below supplier.  Order 31 has the status F, the customer 31, so a
+# supplier, and the clerk 32, whose nation 7 is in region 2.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+Root access: lookupCte on the CTE key
+[INNER] PK_LOOKUP supplier AS s  <- o2
+[INNER] PK_LOOKUP customer AS c  <- s
+[INNER] PK_LOOKUP nation AS nt  <- c|
+let $QUERY=
+WITH a AS (SELECT o_orderkey AS k, COUNT(*) AS n
+           FROM orders GROUP BY o_orderkey),
+     b AS (SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+                  COUNT(c.c_custkey) AS mc, SUM(nt.n_regionkey) AS sr
+           FROM a
+           JOIN orders AS o2 ON o2.o_orderkey = a.k
+           JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+           JOIN customer AS c ON c.c_custkey = o2.o_clerk
+           JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+           WHERE a.k = 31
+           GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-50: Phase 4, a lookup below a CTE lookup in a CTE body that scans a CTE ===
+# customer, keyed from orders, moves below the lookup of oc, which goes
+# one per row below the scan of the CTE a.  oc has a group for each of
+# the customers 101..300, the sum of its one order above 1300 (1200 plus
+# the customer), so the INNER lookup of oc drops the 500 orders of the
+# customers 1..100.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- o2
+[INNER] PK_LOOKUP customer AS c  <- oc
+[INNER] PK_LOOKUP nation AS nt  <- c|
+let $QUERY=
+WITH a AS (SELECT o_orderkey AS k, COUNT(*) AS n
+           FROM orders GROUP BY o_orderkey),
+     oc AS (SELECT o_custkey AS ck, SUM(o_orderkey) AS ks
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     b AS (SELECT nt.n_regionkey AS rk, COUNT(*) AS cnt, SUM(a.n) AS an,
+                  SUM(oc.ks) AS sk
+           FROM a
+           JOIN orders AS o2 ON o2.o_orderkey = a.k
+           JOIN oc ON oc.ck = o2.o_custkey
+           JOIN customer AS c ON c.c_custkey = o2.o_custkey
+           JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+           GROUP BY nt.n_regionkey)
+SELECT b.rk, b.cnt, b.an, b.sk FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|

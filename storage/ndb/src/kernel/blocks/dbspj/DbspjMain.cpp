@@ -20572,13 +20572,14 @@ Uint32 Dbspj::parseDA(Build_context &ctx, Ptr<Request> requestPtr,
      *
      * The same for such a lookup in a CTE body, which aggregates into
      * its CTE: the nodes of a body never set RT_AGGREGATE, and a body
-     * is built before the main query that may set it.  A body that is
-     * not chained (its root is a CTE scan) has its INNER lookups beside
-     * the path to its aggregation leaf, and the plan starts the
-     * outer-joined branch, or the next INNER lookup, from their rows:
-     * "a JOIN o2 JOIN s LEFT JOIN c" in a body, s and c both keyed from
-     * o2, discarded the rows of s as unexpected (execTRANSID_AI), c
-     * never ran, and the CTE had no row (ronsql_cte_dd_batch_size bs-18).
+     * is built before the main query that may set it.  An INNER lookup
+     * of a body can be beside the path to its aggregation leaf, and the
+     * plan starts the outer-joined branch, or the next INNER lookup,
+     * from its rows: "a JOIN o2 JOIN s LEFT JOIN c" in a body, s and c
+     * both keyed from o2, discarded the rows of s as unexpected
+     * (execTRANSID_AI), c never ran, and the CTE had no row
+     * (ronsql_cte_dd_batch_size bs-18, when RonSQL did not chain a body
+     * with a CTE scan for root; bs-21 keeps the tree).
      */
     const bool aggInnerLookupWithoutReads =
         treeNodePtr.p->m_info == &g_LookupOpInfo &&

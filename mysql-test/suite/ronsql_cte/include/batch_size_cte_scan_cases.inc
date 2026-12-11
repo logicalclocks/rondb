@@ -218,15 +218,17 @@ SELECT b.st, b.cnt, b.an, b.ms, b.mn, b.sr FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
---echo === bs-18: CTE body that scans a CTE, an INNER lookup that drops rows beside a LEFT lookup ===
+--echo === bs-18: CTE body that scans a CTE, an INNER lookup that drops rows, a LEFT lookup below it ===
 
-# bs-15 in a CTE body, which is not chained: supplier and customer are
-# both below orders, and DBSPJ runs the INNER supplier first.
+# bs-15 in a CTE body, chained as the main query is: customer, keyed
+# from orders, below supplier.  Before RonSQL chained a body with a CTE
+# scan for root, supplier and customer were both below orders, and
+# DBSPJ ran the INNER supplier first (bs-21 keeps that tree).
 --let $RONSQL_PREFIX=PARALLEL_SCANS = 1
 let $explain_greps=
 [ROOT] CTE_SCAN CTE:a AS a
 [INNER] PK_LOOKUP supplier AS s  <- o2
-[LEFT JOIN] PK_LOOKUP customer AS c  <- o2
+[LEFT JOIN] PK_LOOKUP customer AS c  <- s
 [LEFT JOIN] PK_LOOKUP nation AS nt  <- c|
 let $QUERY=
 WITH a AS (
@@ -246,14 +248,15 @@ SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 # bs-19 and bs-20 (RONDB-1124): INNER joins only, so there is no sweep.
-# The CTE body is not chained, and the INNER supplier, which reads
-# nothing, is beside the path to the aggregation leaf: DBSPJ starts
-# customer from the rows of supplier.  DBSPJ gave such a lookup a read
-# of its correlation, which brings its rows back to DBSPJ, only in the
-# main query (Dbspj::parseDA, aggInnerLookupWithoutReads): in the body
-# the rows of supplier were dropped, customer never ran, and the CTE
-# had no row, in bs-18 too.  72, 69 and 73 orders a status find both a
-# supplier and a customer.
+# customer, keyed from orders two levels up, is below supplier.  Before
+# RonSQL chained a body with a CTE scan for root, the INNER supplier,
+# which reads nothing, was beside the path to the aggregation leaf, and
+# DBSPJ started customer from the rows of supplier.  DBSPJ gave such a
+# lookup a read of its correlation, which brings its rows back to DBSPJ,
+# only in the main query (Dbspj::parseDA, aggInnerLookupWithoutReads):
+# in the body the rows of supplier were dropped, customer never ran,
+# and the CTE had no row, in bs-18 too.  72, 69 and 73 orders a status
+# find both a supplier and a customer.
 
 --echo
 --echo === bs-19: bs-18 with INNER joins only ===
@@ -262,7 +265,7 @@ SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
 let $explain_greps=
 [ROOT] CTE_SCAN CTE:a AS a
 [INNER] PK_LOOKUP supplier AS s  <- o2
-[INNER] PK_LOOKUP customer AS c  <- o2
+[INNER] PK_LOOKUP customer AS c  <- s
 [INNER] PK_LOOKUP nation AS nt  <- c|
 let $QUERY=
 WITH a AS (
@@ -282,13 +285,13 @@ SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
---echo === bs-20: CTE body that scans a CTE, an INNER lookup beside the INNER aggregation leaf ===
+--echo === bs-20: CTE body that scans a CTE, the INNER aggregation leaf below an INNER lookup ===
 
 --let $RONSQL_PREFIX=PARALLEL_SCANS = 1
 let $explain_greps=
 [ROOT] CTE_SCAN CTE:a AS a
 [INNER] PK_LOOKUP supplier AS s  <- o2
-[INNER] PK_LOOKUP customer AS c  <- o2|
+[INNER] PK_LOOKUP customer AS c  <- s|
 let $QUERY=
 WITH a AS (
   SELECT o.o_orderkey AS k, COUNT(*) AS n
@@ -302,6 +305,40 @@ WITH a AS (
   JOIN customer AS c ON c.c_custkey = o2.o_clerk
   GROUP BY o2.o_orderstatus)
 SELECT b.st, b.cnt, b.an, b.mc FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+# bs-21 (RONDB-1124): the tree bs-18 had before RonSQL chained a body
+# with a CTE scan for root: an INNER lookup that reads nothing beside the
+# path to the aggregation leaf, and a LEFT lookup that DBSPJ starts from
+# its rows (Dbspj::parseDA, aggInnerLookupWithoutReads, in a CTE body).
+# customer is written before supplier, and supplier cannot move below
+# the LEFT customer, so it stays below orders.  The join is bs-18's, and
+# so are the rows.
+
+--echo
+--echo === bs-21: CTE body that scans a CTE, an INNER lookup beside a LEFT lookup written before it ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[LEFT JOIN] PK_LOOKUP customer AS c  <- o2
+[INNER] PK_LOOKUP supplier AS s  <- o2
+[LEFT JOIN] PK_LOOKUP nation AS nt  <- c|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey),
+     b AS (
+  SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+         COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+         SUM(nt.n_regionkey) AS sr
+  FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+  LEFT JOIN customer AS c ON c.c_custkey = o2.o_clerk
+  JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+  LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+  GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|

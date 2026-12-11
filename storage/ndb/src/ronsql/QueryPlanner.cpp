@@ -715,11 +715,11 @@ isTreeAncestorOrSelf(const JoinPlan &plan, Uint32 anc, Uint32 op_idx)
 /*
  * star_schema_chain_plan.md Phase 1a, 2(a), 2(b), 2(c) and 3; for the
  * main query (RonSQLPreparer::load_join) and, Phase 4, for the body of an
- * aggregating CTE whose root is a real table (build_cte_scopes).  A pushed
- * join aggregation has one aggregating table, the last op, and it reads the
- * columns of other tables only through its tree ancestors.  In a star
- * every dimension takes its key from the fact table, so the dimensions are
- * siblings and the aggregation cannot read them (TPC-H Q9).  Walk the ops
+ * aggregating CTE (build_cte_scopes).  A pushed join aggregation has one
+ * aggregating table, the last op, and it reads the columns of other
+ * tables only through its tree ancestors.  In a star every dimension
+ * takes its key from the fact table, so the dimensions are siblings and
+ * the aggregation cannot read them (TPC-H Q9).  Walk the ops
  * in declaration order and hang each lookup and each index scan below the
  * end of the chain built so far, instead of below its key source.
  *

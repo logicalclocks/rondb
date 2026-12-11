@@ -11230,15 +11230,19 @@ RonSQLPreparer::build_cte_scopes()
     // table.  After the promotion above, which fixes the match types the
     // chain depends on, and before the index bounds are assigned; the
     // body's linked projections are registered after compile()
-    // (build_cte_linked_projections).  Only below a real table: with a
-    // CTE scan for root DBSPJ sends no NULL-extended rows for a LEFT
-    // lookup in the middle of the body (Dbspj::validateAggregateFlags
-    // marks the ancestors in a body with a fragment scan for root), and
-    // no block test moves an op there.
+    // (build_cte_linked_projections).  Whatever the root, as in the main
+    // query.  Below a CTE scan only lookups move (a scan below a CTE scan
+    // is refused, validate_cte_execution_shapes), and a CTE lookup does
+    // not (isChainableCteLookup).  That root was left out until DBSPJ
+    // sent the NULL-extended rows of a LEFT lookup in the middle of such
+    // a body (Dbspj::handleAggCteScanBatchComplete) and read the rows of
+    // an INNER lookup of a body that reads nothing (Dbspj::parseDA,
+    // aggInnerLookupWithoutReads); testCteNdbApiOuterJoin Tests 32, 33,
+    // 35 and 37 run such a body chained.  A CTE scan root whose key the
+    // body's WHERE binds becomes a lookupCte at emit (decide_root_access),
+    // then with INNER joins only (F19).
     if (scope->agg != NULL &&
-        scope->join_plan.num_ops > 2 &&
-        scope->join_plan.ops[0].type != JoinOp::CTE_SCAN &&
-        scope->join_plan.ops[0].type != JoinOp::CTE_LOOKUP)
+        scope->join_plan.num_ops > 2)
     {
       QueryPlanner::chainForAggregation(scope->join_plan);
     }
