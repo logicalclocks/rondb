@@ -61,6 +61,39 @@ static const int ExpiryPolls = 40;
     return NDBT_FAILED;                                                 \
   }
 
+/*
+ * Close the transaction, and release the record, on every way out of a
+ * function: CHK and CHK_NDB return from the middle of it.
+ */
+class TransGuard {
+ public:
+  TransGuard(Ndb *ndb, NdbTransaction *trans) : m_ndb(ndb), m_trans(trans) {}
+  ~TransGuard() {
+    if (m_trans != nullptr) m_ndb->closeTransaction(m_trans);
+  }
+  TransGuard(const TransGuard &) = delete;
+  TransGuard &operator=(const TransGuard &) = delete;
+
+ private:
+  Ndb *m_ndb;
+  NdbTransaction *m_trans;
+};
+
+class RecordGuard {
+ public:
+  RecordGuard(NdbDictionary::Dictionary *dict, NdbRecord *rec)
+      : m_dict(dict), m_rec(rec) {}
+  ~RecordGuard() {
+    if (m_rec != nullptr) m_dict->releaseRecord(m_rec);
+  }
+  RecordGuard(const RecordGuard &) = delete;
+  RecordGuard &operator=(const RecordGuard &) = delete;
+
+ private:
+  NdbDictionary::Dictionary *m_dict;
+  NdbRecord *m_rec;
+};
+
 /* TIMESTAMP2 with precision 0: UTC epoch seconds, 4 bytes, big-endian. */
 static void packTimestamp2(unsigned char *buf, Uint32 sec) {
   buf[0] = (unsigned char)(sec >> 24);
@@ -134,6 +167,8 @@ static int insertNdbRecord(Ndb *ndb, const NdbDictionary::Table *tab,
   spec[2].nullbit_bit_in_byte = 0;
   NdbRecord *rec = dict->createRecord(tab, spec, 3, sizeof(spec[0]));
   CHK_NDB(rec != nullptr, dict);
+  /* Declared before the transaction guard: released after the close */
+  RecordGuard recGuard(dict, rec);
 
   Uint64 rowBuf[4];
   char *row = reinterpret_cast<char *>(rowBuf);
@@ -144,14 +179,13 @@ static int insertNdbRecord(Ndb *ndb, const NdbDictionary::Table *tab,
 
   NdbTransaction *trans = ndb->startTransaction();
   CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
   const NdbOperation *op = trans->insertTuple(rec, row);
   CHK_NDB(op != nullptr, trans);
   NdbBlob *bh = op->getBlobHandle("v");
   CHK_NDB(bh != nullptr, op);
   CHK_NDB(bh->setValue(value, BlobLen) == 0, bh);
   CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
-  ndb->closeTransaction(trans);
-  dict->releaseRecord(rec);
   return NDBT_OK;
 }
 
@@ -167,6 +201,7 @@ static int insertRecAttrNoBlobValue(Ndb *ndb,
 
   NdbTransaction *trans = ndb->startTransaction();
   CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
   NdbOperation *op = trans->getNdbOperation(tab);
   CHK_NDB(op != nullptr, trans);
   CHK_NDB(op->insertTuple() == 0, op);
@@ -175,7 +210,6 @@ static int insertRecAttrNoBlobValue(Ndb *ndb,
   NdbBlob *bh = op->getBlobHandle("v");
   CHK_NDB(bh != nullptr, op);
   CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
-  ndb->closeTransaction(trans);
   return NDBT_OK;
 }
 
@@ -184,6 +218,7 @@ static int readKeyError(Ndb *ndb, const NdbDictionary::Table *tab,
                         int &errCode) {
   NdbTransaction *trans = ndb->startTransaction();
   CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
   NdbOperation *op = trans->getNdbOperation(tab);
   CHK_NDB(op != nullptr, trans);
   CHK_NDB(op->readTuple(NdbOperation::LM_CommittedRead) == 0, op);
@@ -191,7 +226,6 @@ static int readKeyError(Ndb *ndb, const NdbDictionary::Table *tab,
   CHK_NDB(op->getValue("id") != nullptr, op);
   trans->execute(NdbTransaction::Commit);
   errCode = trans->getNdbError().code;
-  ndb->closeTransaction(trans);
   return NDBT_OK;
 }
 
@@ -204,6 +238,7 @@ static int countParts(Ndb *ndb, const NdbDictionary::Table *tab,
 
   NdbTransaction *trans = ndb->startTransaction();
   CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
   NdbScanOperation *sop = trans->getNdbScanOperation(partTab);
   CHK_NDB(sop != nullptr, trans);
   CHK_NDB(sop->readTuples(NdbOperation::LM_CommittedRead) == 0, sop);
@@ -213,7 +248,41 @@ static int countParts(Ndb *ndb, const NdbDictionary::Table *tab,
   int rc;
   while ((rc = sop->nextResult(true)) == 0) count++;
   CHK_NDB(rc == 1, sop);
-  ndb->closeTransaction(trans);
+  return NDBT_OK;
+}
+
+/*
+ * Read the key with its blob handle and fail unless the blob is NULL. what
+ * names the insert that wrote the row.
+ */
+static int checkBlobIsNull(Ndb *ndb, const NdbDictionary::Table *tab,
+                           const char *what) {
+  NdbTransaction *trans = ndb->startTransaction();
+  CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
+  NdbOperation *op = trans->getNdbOperation(tab);
+  CHK_NDB(op != nullptr, trans);
+  CHK_NDB(op->readTuple(NdbOperation::LM_Read) == 0, op);
+  CHK_NDB(op->equal("id", Key) == 0, op);
+  NdbBlob *bh = op->getBlobHandle("v");
+  CHK_NDB(bh != nullptr, op);
+  CHK_NDB(trans->execute(NdbTransaction::NoCommit) == 0, trans);
+  int isNull = -1;
+  CHK_NDB(bh->getNull(isNull) == 0, bh);
+  if (isNull != 1) {
+    Uint64 len = 0;
+    CHK_NDB(bh->getLength(len) == 0, bh);
+    g_err << "Blob not NULL after " << what << ", length " << len << endl;
+    char *buf = new char[len + 1];
+    Uint32 bytes = Uint32(len);
+    const int readRes = bh->readData(buf, bytes);
+    delete[] buf;
+    if (readRes != 0) {
+      g_err << "Reading it fails: " << bh->getNdbError() << endl;
+    }
+    return NDBT_FAILED;
+  }
+  CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
   return NDBT_OK;
 }
 
@@ -253,35 +322,7 @@ int runRecAttrInsertOverExpired(NDBT_Context *ctx, NDBT_Step *step) {
   }
 
   CHK(insertRecAttrNoBlobValue(ndb, tab) == NDBT_OK);
-
-  NdbTransaction *trans = ndb->startTransaction();
-  CHK_NDB(trans != nullptr, ndb);
-  NdbOperation *op = trans->getNdbOperation(tab);
-  CHK_NDB(op != nullptr, trans);
-  CHK_NDB(op->readTuple(NdbOperation::LM_Read) == 0, op);
-  CHK_NDB(op->equal("id", Key) == 0, op);
-  NdbBlob *bh = op->getBlobHandle("v");
-  CHK_NDB(bh != nullptr, op);
-  CHK_NDB(trans->execute(NdbTransaction::NoCommit) == 0, trans);
-  int isNull = -1;
-  CHK_NDB(bh->getNull(isNull) == 0, bh);
-  if (isNull != 1) {
-    Uint64 len = 0;
-    CHK_NDB(bh->getLength(len) == 0, bh);
-    g_err << "Blob not NULL after an insert that set no value, length "
-          << len << endl;
-    char *buf = new char[len + 1];
-    Uint32 bytes = Uint32(len);
-    const int readRes = bh->readData(buf, bytes);
-    delete[] buf;
-    if (readRes != 0) {
-      g_err << "Reading it fails: " << bh->getNdbError() << endl;
-    }
-    ndb->closeTransaction(trans);
-    return NDBT_FAILED;
-  }
-  CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
-  ndb->closeTransaction(trans);
+  CHK(checkBlobIsNull(ndb, tab, "an insert that set no value") == NDBT_OK);
 
   CHK(countParts(ndb, tab, parts) == NDBT_OK);
   g_info << "Part rows after the NdbRecAttr insert: " << parts << endl;

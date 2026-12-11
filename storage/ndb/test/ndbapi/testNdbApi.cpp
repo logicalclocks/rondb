@@ -3665,6 +3665,8 @@ class TransGuard {
     if (pTrans) pTrans->close();
     pTrans = 0;
   }
+  /* For a transaction that cannot be closed: an execute is outstanding */
+  void keepOpen() { pTrans = 0; }
 };
 
 int runBug51775(NDBT_Context *ctx, NDBT_Step *step) {
@@ -8039,6 +8041,8 @@ static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
 
   NdbTransaction *trans = ndb->startTransaction();
   CHECKE(trans != nullptr, (*ndb));
+  /* CHECK and CHECKE return from the middle of the function */
+  TransGuard transGuard(trans);
   CHECK(calc.setValues(row.get(), rec, rowId, 0) == 0);
   CHECKE(trans->writeTuple(rec, (const char *)row.get(), rec,
                            (const char *)row.get()) != nullptr,
@@ -8057,17 +8061,26 @@ static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
 
   int res;
   if (work == WacKeyOpAsynch) {
-    res = 1;  // The callback sets 0 or -1
+    /*
+     * Static: a callback that arrives after the poll loop has given up must
+     * not write to a stack slot that is gone.
+     */
+    static int asynchRes;
+    asynchRes = 1;  // The callback sets 0 or -1
     trans->executeAsynch(NdbTransaction::Commit, executeAfterCommitCallback,
-                         &res);
-    for (int i = 0; res == 1 && i < 100; i++) ndb->pollNdb(100);
-    CHECK(res != 1);
+                         &asynchRes);
+    for (int i = 0; asynchRes == 1 && i < 100; i++) ndb->pollNdb(100);
+    if (asynchRes == 1) {
+      g_err << "No callback for the asynch execute after the commit" << endl;
+      transGuard.keepOpen();
+      return NDBT_FAILED;
+    }
+    res = asynchRes;
   } else {
     res = trans->execute(work == WacScan ? NdbTransaction::NoCommit
                                          : NdbTransaction::Commit);
   }
   const int err = trans->getNdbError().code;
-  ndb->closeTransaction(trans);
   if (res != -1 || err != expectedError) {
     g_err << "Execute of " << WorkAfterCommitName[work]
           << " after the commit returned " << res << " with error " << err
