@@ -3452,6 +3452,73 @@ Dbspj::validateAggregateFlags(Build_context &ctx, Ptr<Request> requestPtr) {
         }
       }
     }
+
+    /**
+     * RONDB-1124: the ancestors of the aggregation leaf of a CTE body are
+     * T_AGGREGATE_ANCESTOR, as those of the main query's leaves are in
+     * the RT_AGGREGATE branch above, which skips the leaves of CTE
+     * bodies and which a request whose main query does not aggregate
+     * does not run.  An outer-joined lookup between a body's root and
+     * its leaf gets the NULL-extended rows of the parent rows it did not
+     * match from the completion-time sweep (handleAggAncestorComplete,
+     * propagateNullToAggLeaf), which runs only for T_AGGREGATE_ANCESTOR
+     * nodes and reads the match bits on the nearest scan ancestor, so
+     * that scan buffers its rows with match bits.  Without the mark those
+     * parent rows were lost from the CTE: "s JOIN e LEFT JOIN f LEFT ON
+     * f.pk = e.x" in a CTE body counted only the rows e matched
+     * (testCteNdbApiOuterJoin Test 27).  The mark on an INNER ancestor
+     * only makes the sweeps pass it by.  Only a body whose root is a
+     * fragment scan: below a CTE scan root the sweep would read the rows
+     * of a CTE scan, which completes only at its end, and no test runs
+     * that.
+     */
+    for (list.first(treeNodePtr); !treeNodePtr.isNull();
+         list.next(treeNodePtr)) {
+      if ((treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0 ||
+          treeNodePtr.p->m_cteId == RNIL ||
+          treeNodePtr.p->m_parentPtrI == RNIL) {
+        continue;
+      }
+      jam();
+      Ptr<TreeNode> rootPtr = treeNodePtr;
+      while (rootPtr.p->m_parentPtrI != RNIL) {
+        ndbrequire(m_treenode_pool.getPtr(rootPtr, rootPtr.p->m_parentPtrI));
+      }
+      if (rootPtr.p->m_info != &g_ScanFragOpInfo) {
+        jam();
+        continue;
+      }
+      Uint32 parentPtrI = treeNodePtr.p->m_parentPtrI;
+      while (parentPtrI != RNIL) {
+        jam();
+        Ptr<TreeNode> ancestorPtr;
+        ndbrequire(m_treenode_pool.getPtr(ancestorPtr, parentPtrI));
+        ancestorPtr.p->m_bits |= TreeNode::T_AGGREGATE_ANCESTOR;
+        if ((ancestorPtr.p->m_bits & TreeNode::T_INNER_JOIN) == 0 &&
+            ancestorPtr.p->m_parentPtrI != RNIL) {
+          /* Match tracking on its nearest scan ancestor, as for an
+           * outer-joined ancestor of the main query above.  All the
+           * scans of this body are fragment scans. */
+          jam();
+          Uint32 scanPtrI = ancestorPtr.p->m_parentPtrI;
+          while (scanPtrI != RNIL) {
+            jam();
+            Ptr<TreeNode> scanAncestorPtr;
+            ndbrequire(m_treenode_pool.getPtr(scanAncestorPtr, scanPtrI));
+            if (scanAncestorPtr.p->isScan()) {
+              jam();
+              scanAncestorPtr.p->m_bits |= TreeNode::T_BUFFER_ROW |
+                                           TreeNode::T_BUFFER_MAP |
+                                           TreeNode::T_BUFFER_MATCH;
+              requestPtr.p->m_bits |= Request::RT_AGG_ANCESTOR_MATCH;
+              break;
+            }
+            scanPtrI = scanAncestorPtr.p->m_parentPtrI;
+          }
+        }
+        parentPtrI = ancestorPtr.p->m_parentPtrI;
+      }
+    }
   }
   return 0;
 }
