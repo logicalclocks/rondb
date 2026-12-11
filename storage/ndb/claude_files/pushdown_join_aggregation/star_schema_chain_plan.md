@@ -57,8 +57,9 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   value compares, MTR sa-27/sa-28 (§4.5). Written 2026-12-10, not yet
   run.
 - **Open, features.** A CTE lookup that moves (Phase 3, second half,
-  §4.5), chaining in CTE bodies (§4.6, Phase 4), join reordering (§4.7,
-  Phase 5, a decision).
+  §4.5; block tests `testCteNdbApiOuterJoin` 18-22 written 2026-12-10,
+  not yet run), chaining in CTE bodies (§4.6, Phase 4), join reordering
+  (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -709,11 +710,28 @@ The expected rows are computed from the data formulas.
 
 **Second half, open.** A CTE lookup that moves below the chain's end
 (`customer, nation, cust`, the aggregation on the CTE reading nation),
-which also chains `customer, cte1, nation, cte2`. Block test first: a
-CTE lookup leaf, batched and per row, below a real lookup and keyed from
-above it, so the CTE lookup's key pattern takes a value from a
-grandparent row and its parent-batch-complete hook follows a lookup
-parent.
+which also chains `customer, cte1, nation, cte2`. The CTE lookup's key
+pattern then takes a value from a grandparent row, and its
+parent-batch-complete hook follows a lookup parent.
+
+Block tests written 2026-12-10, not yet run: `testCteNdbApiOuterJoin`
+18-22, with d the INNER lookup of `oj_bt_src` on `p.id` (it removes
+the ids 1000..2999), each op pinned below the one before it, and the
+leaf grouping by `p.cls` and reading every table above it:
+- Test 18: `p -> d -> m`, the CTE lookup the leaf, INNER and LEFT;
+- Test 19: `p -> m1 -> d -> m2`, a real lookup between two CTE lookups
+  (`customer, cte1, nation, cte2`), m2 on `cte1` keyed on `p.id`, INNER
+  and LEFT;
+- Test 20: `p -> d -> m -> x`, the CTE lookup in the middle with a real
+  leaf below it: INNER m with x keyed on `p.id`, LEFT m with x LEFT on
+  `m.grp`;
+- Test 21: Tests 18 and 20 on a single-group CTE (`WHERE grp = 7`, a
+  constant owner), so the CTE lookup goes one per row;
+- Test 22: Tests 18-20 under error insert 17543.
+
+The rule follows when they pass: an INNER or LEFT CTE lookup as a
+movable op, below INNER PK, unique-key and CTE lookups (not below a
+scan, which no test runs).
 
 **API and kernel.** A linked value from a CTE op resolves on its virtual
 table (NdbQueryBuilder.cpp:1082-1105), the CTE lookup's serialization
@@ -777,8 +795,9 @@ That work is tracked there.
 5. Phase 3: block tests passed 2026-12-10 after the DBSPJ fix
    `1688adcbaa1`; the first half of the rule (a lookup moves below an
    INNER CTE lookup) written the same day, not yet run; the second half
-   (a CTE lookup that moves) after its block test. Then Phase 4, with
-   its block test or MTR cases first.
+   (a CTE lookup that moves) after its block tests, 18-22 written
+   2026-12-10, not yet run. Then Phase 4, with its block test or MTR
+   cases first.
 6. Phase 5 when decided.
 
 Decisions made:

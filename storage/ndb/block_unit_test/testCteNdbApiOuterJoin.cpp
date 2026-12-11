@@ -74,10 +74,20 @@
  *   keyed from the parent, whose misses get NULL rows; Test 16: a LEFT
  *   lookup between the CTE lookup and a LEFT leaf.  The NULL rows of
  *   that lookup come from DBSPJ's sweep of the parent rows
- *   (handleAggAncestorComplete), which skips a row an INNER lookup on
- *   the path removed only when that lookup is on a real table, so the
- *   parent rows the CTE lookup removed may get NULL rows they must not.
- *   Test 17 runs them under DBSPJ error insert 17543.
+ *   (handleAggAncestorComplete), which must wait for the batched CTE
+ *   lookup's last batches and skip the parent rows it removed (both
+ *   wrong before 1688adcbaa1).  Test 17 runs them under DBSPJ error
+ *   insert 17543.
+ *
+ * A CTE lookup moved below a real-table lookup (Tests 18-22, RONDB-1124,
+ *   star_schema_chain_plan.md §4.5, Phase 3, the second half): the CTE
+ *   lookup is keyed on a column of the root two levels up and its parent
+ *   is a lookup, oj_bt_src keyed on p.id.  Test 18: the CTE lookup is the
+ *   leaf (p -> d -> m); Test 19: a real lookup between two CTE lookups
+ *   (p -> m1 -> d -> m2); Test 20: the CTE lookup in the middle, a real
+ *   leaf below it (p -> d -> m -> x); each INNER and LEFT.  Test 21: Tests
+ *   18 and 20 on a single-group CTE, whose lookups go one per row; Test 22
+ *   Tests 18-20 under DBSPJ error insert 17543.
  *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
@@ -107,6 +117,7 @@
 #include <ndb_global.h>
 #include <ndb_opts.h>
 #include <NdbApi.hpp>
+#include <signaldata/QueryTree.hpp>
 #include <NdbAggregator.hpp>
 #include <NdbSleep.h>
 #include "NdbQueryBuilder.hpp"
@@ -2553,6 +2564,655 @@ testCteLookupRealCap2(Ndb *ndb, MYSQL * /*conn*/)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tests 18-22 (RONDB-1124, star_schema_chain_plan.md §4.5, Phase 3,   */
+/* the second half): a CTE lookup moved below a real-table lookup and  */
+/* keyed from above it, the tree RonSQL makes when a CTE lookup moves  */
+/* below the chain's end:                                              */
+/*                                                                     */
+/*   MOVE_LEAF (Test 18), customer, nation, CTE:                       */
+/*     p -> d -> m          m on cte0 keyed on p.ref, the leaf         */
+/*   MOVE_BETWEEN_CTES (Test 19), customer, CTE, nation, CTE:          */
+/*     p -> m1 -> d -> m2   m1 on cte0 keyed on p.ref, m2 on cte1      */
+/*                          keyed on p.id, the leaf                    */
+/*   MOVE_MIDDLE (Test 20), customer, nation, CTE, a table:            */
+/*     p -> d -> m -> x     m on cte0 keyed on p.ref, x the leaf on    */
+/*                          oj_bt_src keyed on p.id (INNER m) or on    */
+/*                          m.grp (LEFT m)                             */
+/*                                                                     */
+/* d is the INNER readTuple of oj_bt_src keyed on p.id: it removes the */
+/* ids 1000..2999.  Each op is pinned below the one before it.  The    */
+/* moved CTE lookup is INNER or LEFT; its key pattern takes p.ref or   */
+/* p.id from a grandparent row, and its parent batch is the batch of a */
+/* lookup.  The leaf groups by p.cls and reads every table above it    */
+/* through linked projections.  Test 21 runs MOVE_LEAF and MOVE_MIDDLE */
+/* with cte0 a single-group CTE (WHERE grp = 7, a constant owner), so  */
+/* the CTE lookup goes one per row instead of in batches; Test 22 runs */
+/* Tests 18-20 under DBSPJ error insert 17543 (2 keys per batch).      */
+/* Expected results are computed from the data.                        */
+/* ------------------------------------------------------------------ */
+
+enum BtMoveKind { MOVE_LEAF, MOVE_BETWEEN_CTES, MOVE_MIDDLE };
+
+struct BtMoveShape {
+  BtMoveKind kind;
+  bool cteLeft;      // the moved CTE lookup (m, m2) LEFT; MOVE_MIDDLE: x
+                     // LEFT on m.grp, else INNER on p.id below m
+  bool singleGroup;  // cte0 has one group, grp BT_SINGLE_GROUP
+};
+
+static const Uint32 BT_MOVE_VALUES = 3;
+static const Int32 BT_SINGLE_GROUP = 7;
+
+/* Per class of oj_bt_parent: COUNT(*), then COUNT and SUM of each value
+ * the leaf reads (btMoveValueNames). */
+struct BtMoveResult {
+  Int64 rows;
+  Int64 hits[BT_MOVE_VALUES];
+  Int64 sum[BT_MOVE_VALUES];
+  bool sumNull[BT_MOVE_VALUES];
+  bool seen;
+};
+
+static Uint32
+btMoveNumValues(const BtMoveShape &shape)
+{
+  return shape.kind == MOVE_LEAF ? 2 : 3;
+}
+
+static const char *
+btMoveValueName(const BtMoveShape &shape, Uint32 v)
+{
+  switch (shape.kind) {
+    case MOVE_LEAF:
+      return v == 0 ? "d.val" : "m.total";
+    case MOVE_BETWEEN_CTES:
+      return v == 0 ? "m1.total" : v == 1 ? "d.val" : "m2.total";
+    case MOVE_MIDDLE:
+      return v == 0 ? "d.val" : v == 1 ? "m.total" : "x.val";
+  }
+  return "?";
+}
+
+static void
+btMoveClear(BtMoveResult res[BT_CLASSES])
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    res[c].rows = 0;
+    for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+      res[c].hits[v] = 0;
+      res[c].sum[v] = 0;
+      res[c].sumNull[v] = true;
+    }
+    res[c].seen = false;
+  }
+}
+
+static void
+btMoveExpected(const BtMoveShape &shape, BtMoveResult exp[BT_CLASSES])
+{
+  btMoveClear(exp);
+  for (Uint32 id = 0; id < BT_PARENT_ROWS; id++) {
+    if (id >= BT_SRC_ROWS) continue;  // d is INNER on p.id
+    const Uint32 cls = id % BT_CLASSES;
+    const Int32 ref = btParentRef(id);
+    const bool cte0Hit = shape.singleGroup
+                             ? ref == BT_SINGLE_GROUP
+                             : (ref >= 0 && ref < Int32(BT_GROUPS));
+    bool have[BT_MOVE_VALUES] = {false, false, false};
+    Int64 val[BT_MOVE_VALUES] = {0, 0, 0};
+    if (shape.kind == MOVE_LEAF) {
+      if (!cte0Hit && !shape.cteLeft) continue;
+      have[0] = true;                   // d.val = d.pk = p.id
+      val[0] = Int64(id);
+      have[1] = cte0Hit;                // m.total
+      val[1] = btTotal(ref);
+    } else if (shape.kind == MOVE_BETWEEN_CTES) {
+      if (!cte0Hit) continue;           // m1 is INNER
+      const bool m2Hit = id < BT_GROUPS;  // cte1 keyed on p.id
+      if (!m2Hit && !shape.cteLeft) continue;
+      have[0] = true;                   // m1.total
+      val[0] = btTotal(ref);
+      have[1] = true;                   // d.val
+      val[1] = Int64(id);
+      have[2] = m2Hit;                  // m2.total
+      val[2] = btTotal(Int32(id));
+    } else {
+      if (!cte0Hit && !shape.cteLeft) continue;
+      have[0] = true;                   // d.val
+      val[0] = Int64(id);
+      have[1] = cte0Hit;                // m.total
+      val[1] = btTotal(ref);
+      if (shape.cteLeft) {
+        have[2] = cte0Hit;              // x.val = x.pk = m.grp = p.ref
+        val[2] = Int64(ref);
+      } else {
+        have[2] = true;                 // x.val = x.pk = p.id
+        val[2] = Int64(id);
+      }
+    }
+    BtMoveResult &r = exp[cls];
+    r.seen = true;
+    r.rows++;
+    for (Uint32 v = 0; v < btMoveNumValues(shape); v++) {
+      if (have[v]) {
+        r.hits[v]++;
+        r.sum[v] += val[v];
+        r.sumNull[v] = false;
+      }
+    }
+  }
+}
+
+static int
+btMoveCompare(const char *what, const BtMoveShape &shape,
+              const BtMoveResult exp[BT_CLASSES],
+              const BtMoveResult act[BT_CLASSES])
+{
+  const Uint32 numValues = btMoveNumValues(shape);
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    const BtMoveResult &e = exp[c];
+    const BtMoveResult &a = act[c];
+    bool same = e.seen == a.seen && (!e.seen || e.rows == a.rows);
+    for (Uint32 v = 0; same && e.seen && v < numValues; v++) {
+      same = e.hits[v] == a.hits[v] && e.sumNull[v] == a.sumNull[v] &&
+             (e.sumNull[v] || e.sum[v] == a.sum[v]);
+    }
+    if (same) continue;
+    printf("FAILED (%s: class %u: expected seen=%d rows=%lld, got seen=%d "
+           "rows=%lld", what, c, e.seen ? 1 : 0, (long long)e.rows,
+           a.seen ? 1 : 0, (long long)a.rows);
+    for (Uint32 v = 0; v < numValues; v++) {
+      printf("; %s expected %lld/%lld%s got %lld/%lld%s",
+             btMoveValueName(shape, v), (long long)e.hits[v],
+             (long long)e.sum[v], e.sumNull[v] ? "(NULL)" : "",
+             (long long)a.hits[v], (long long)a.sum[v],
+             a.sumNull[v] ? "(NULL)" : "");
+    }
+    printf(")\n");
+    return -1;
+  }
+  return 0;
+}
+
+/* CTE cteId = SELECT grp, SUM(val) FROM oj_bt_src WHERE grp =
+ * BT_SINGLE_GROUP GROUP BY grp, defined CTE_SINGLE_GROUP: one group
+ * (pks 7 and 507, total 514 = btTotal(7)) at a constant owner.
+ * bodyFilter must outlive qb.  false = FAILED printed. */
+static bool
+btDefineSingleGroupCte(NdbQueryBuilder *qb, const NdbDictionary::Table *srcTab,
+                       const NdbAggregator &cteAgg, Uint32 cteId,
+                       NdbInterpretedCode &bodyFilter)
+{
+  const NdbDictionary::Column *grpCol = srcTab->getColumn("grp");
+  if (grpCol == nullptr) {
+    printf("FAILED (column lookup: grp)\n");
+    return false;
+  }
+  /* branch_col_eq is not inverted: to PASS on equal, else exit_nok */
+  const Uint32 grp = Uint32(BT_SINGLE_GROUP);
+  const Uint32 PASS = 0;
+  if (bodyFilter.branch_col_eq(&grp, sizeof(grp), grpCol->getColumnNo(),
+                               PASS) != 0 ||
+      bodyFilter.interpret_exit_nok() != 0 ||
+      bodyFilter.def_label(PASS) != 0 ||
+      bodyFilter.interpret_exit_ok() != 0 ||
+      bodyFilter.finalise() != 0) {
+    printf("FAILED (single-group body filter: %s)\n",
+           bodyFilter.getNdbError().message);
+    return false;
+  }
+  qb->beginCteSubtree(cteId);
+  NdbQueryOptions scanOpts;
+  if (scanOpts.setInterpretedCode(bodyFilter) != 0) {
+    printf("FAILED (single-group body filter option)\n");
+    return false;
+  }
+  const NdbQueryTableScanOperationDef *scan = qb->scanTable(srcTab, &scanOpts);
+  if (scan == nullptr) {
+    printf("FAILED (CTE %u scan: %s)\n", cteId, qb->getNdbError().message);
+    return false;
+  }
+  const NdbQueryOperand *key[] = { qb->linkedValue(scan, "pk"), nullptr };
+  NdbQueryOptions leafOpts;
+  leafOpts.setMatchType(NdbQueryOptions::MatchNonNull);
+  leafOpts.setAggregation(cteAgg);
+  if (qb->readTuple(srcTab, key, &leafOpts) == nullptr) {
+    printf("FAILED (CTE %u leaf: %s)\n", cteId, qb->getNdbError().message);
+    return false;
+  }
+  qb->endCteSubtree();
+  if (qb->defineCte(cteId, srcTab, cteAgg, /*depMask=*/0,
+                    QN_CteSubtreeNode::CTE_SINGLE_GROUP) != 0) {
+    printf("FAILED (defineCte %u: %s)\n", cteId, qb->getNdbError().message);
+    return false;
+  }
+  return true;
+}
+
+/* The leaf's aggregation: GroupByLinked(0, p.cls), COUNT(*) from
+ * LoadUint64, then COUNT and SUM of each value of btMoveValueName.  The
+ * leaf's linked buffer holds its linked projections in the order of
+ * addLinkedProjection (p.cls first), then, on a CTE leaf, its own grp
+ * and total:
+ *   MOVE_LEAF          p.cls, d.val, | m.grp, m.total
+ *   MOVE_BETWEEN_CTES  p.cls, m1.total, d.val, | m2.grp, m2.total
+ *   MOVE_MIDDLE        p.cls, d.val, m.total; x.val is LoadColumn */
+static bool
+btMoveBuildAgg(const BtMoveShape &shape, NdbAggregator &agg,
+               const NdbDictionary::Column *clsCol,
+               const NdbDictionary::Column *valCol,
+               const NdbDictionary::Column *totalCol)
+{
+  if (!agg.GroupByLinked(0, clsCol) || !agg.LoadUint64(1, 0)) return false;
+  bool ok = false;
+  switch (shape.kind) {
+    case MOVE_LEAF:
+      ok = agg.LoadLinkedColumn(1, 1, valCol) &&
+           agg.LoadLinkedColumn(3, 2, totalCol);
+      break;
+    case MOVE_BETWEEN_CTES:
+      ok = agg.LoadLinkedColumn(1, 1, totalCol) &&
+           agg.LoadLinkedColumn(2, 2, valCol) &&
+           agg.LoadLinkedColumn(4, 3, totalCol);
+      break;
+    case MOVE_MIDDLE:
+      ok = agg.LoadLinkedColumn(1, 1, valCol) &&
+           agg.LoadLinkedColumn(2, 2, totalCol) &&
+           agg.LoadColumn("val", 3);
+      break;
+  }
+  if (!ok || !agg.Count(0, 0)) return false;
+  for (Uint32 v = 0; v < btMoveNumValues(shape); v++) {
+    if (!agg.Count(1 + 2 * v, v + 1) || !agg.Sum(2 + 2 * v, v + 1)) {
+      return false;
+    }
+  }
+  return agg.Finalize();
+}
+
+/* The options of a lookup pinned below parent: INNER unless left, and,
+ * on the leaf, its linked projections and the aggregation.  false =
+ * FAILED printed. */
+static bool
+btMoveOptions(NdbQueryOptions &opts, bool left,
+              const NdbQueryOperationDef *parent,
+              const NdbLinkedOperand *const *projections,
+              const NdbAggregator *agg)
+{
+  if (!left) {
+    opts.setMatchType(NdbQueryOptions::MatchNonNull);
+  }
+  if (parent != nullptr && opts.setParent(parent) != 0) {
+    printf("FAILED (setParent)\n");
+    return false;
+  }
+  for (Uint32 i = 0; projections != nullptr && projections[i] != nullptr;
+       i++) {
+    if (opts.addLinkedProjection(projections[i]) != 0) {
+      printf("FAILED (addLinkedProjection)\n");
+      return false;
+    }
+  }
+  if (agg != nullptr && opts.setAggregation(*agg) != 0) {
+    printf("FAILED (setAggregation)\n");
+    return false;
+  }
+  return true;
+}
+
+static int btRunMoveQuery(Ndb *ndb, const NdbQueryDef *queryDef,
+                          Uint32 rootOpNo, Uint32 numValues,
+                          BtMoveResult res[BT_CLASSES]);
+
+/* 0 = result in res, -1 = FAILED printed. */
+static int
+runMoveQuery(Ndb *ndb, const BtMoveShape &shape, BtMoveResult res[BT_CLASSES])
+{
+  btMoveClear(res);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(BT_SRC_TABLE);
+  dict->invalidateTable(BT_VIRT_TABLE);
+  dict->invalidateTable(BT_PARENT_TABLE);
+  const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
+  const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
+  const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr) {
+    printf("FAILED (table lookup)\n");
+    return -1;
+  }
+
+  NdbAggregator cteAgg0(srcTab);
+  NdbAggregator cteAgg1(srcTab);
+  if (!buildCteAgg(cteAgg0) || !buildCteAgg(cteAgg1)) {
+    printf("FAILED (cteAgg build)\n");
+    return -1;
+  }
+
+  const NdbDictionary::Column *totalCol = virtTab->getColumn("total");
+  const NdbDictionary::Column *clsCol = parentTab->getColumn("cls");
+  const NdbDictionary::Column *valCol = srcTab->getColumn("val");
+  NdbAggregator mainAgg(shape.kind == MOVE_MIDDLE ? srcTab : virtTab);
+  if (!btMoveBuildAgg(shape, mainAgg, clsCol, valCol, totalCol)) {
+    printf("FAILED (mainAgg: %s)\n", mainAgg.GetError().err_msg_);
+    return -1;
+  }
+
+  Uint32 codeBuf[32];
+  NdbInterpretedCode bodyFilter(srcTab, codeBuf,
+                                sizeof(codeBuf) / sizeof(codeBuf[0]));
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (NdbQueryBuilder::create)\n");
+    return -1;
+  }
+  const bool ctesDefined =
+      (shape.singleGroup
+           ? btDefineSingleGroupCte(qb, srcTab, cteAgg0, 0, bodyFilter)
+           : btDefineCte(qb, srcTab, cteAgg0, 0)) &&
+      (shape.kind != MOVE_BETWEEN_CTES || btDefineCte(qb, srcTab, cteAgg1, 1));
+  if (!ctesDefined) {
+    qb->destroy();
+    return -1;
+  }
+
+  const NdbQueryTableScanOperationDef *p = qb->scanTable(parentTab);
+  if (p == nullptr) {
+    printf("FAILED (scanTable: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryOperand *refKey[] = { qb->linkedValue(p, "ref"), nullptr };
+  const NdbQueryOperand *idKey[] = { qb->linkedValue(p, "id"), nullptr };
+  const NdbLinkedOperand *pCls = qb->linkedValue(p, "cls");
+  if (refKey[0] == nullptr || idKey[0] == nullptr || pCls == nullptr) {
+    printf("FAILED (linkedValue p: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+
+  bool built = false;
+  Uint32 opsAfterRoot = 0;
+  if (shape.kind == MOVE_LEAF) {
+    /* p -> d -> m, m the leaf */
+    NdbQueryOptions dOpts;
+    const NdbQueryOperationDef *d =
+        btMoveOptions(dOpts, false, nullptr, nullptr, nullptr)
+            ? qb->readTuple(srcTab, idKey, &dOpts) : nullptr;
+    const NdbLinkedOperand *dVal =
+        d != nullptr ? qb->linkedValue(d, "val") : nullptr;
+    const NdbLinkedOperand *proj[] = { pCls, dVal, nullptr };
+    NdbQueryOptions mOpts;
+    built = dVal != nullptr &&
+            btMoveOptions(mOpts, shape.cteLeft, d, proj, &mainAgg) &&
+            qb->lookupCte(0, 2, virtTab, refKey, &mOpts) != nullptr;
+    opsAfterRoot = 2;
+  } else if (shape.kind == MOVE_BETWEEN_CTES) {
+    /* p -> m1 -> d -> m2, m2 the leaf */
+    NdbQueryOptions m1Opts;
+    const NdbQueryOperationDef *m1 =
+        btMoveOptions(m1Opts, false, nullptr, nullptr, nullptr)
+            ? qb->lookupCte(0, 2, virtTab, refKey, &m1Opts) : nullptr;
+    NdbQueryOptions dOpts;
+    const NdbQueryOperationDef *d =
+        m1 != nullptr && btMoveOptions(dOpts, false, m1, nullptr, nullptr)
+            ? qb->readTuple(srcTab, idKey, &dOpts) : nullptr;
+    const NdbLinkedOperand *m1Total =
+        m1 != nullptr ? qb->linkedValue(m1, "total") : nullptr;
+    const NdbLinkedOperand *dVal =
+        d != nullptr ? qb->linkedValue(d, "val") : nullptr;
+    const NdbLinkedOperand *proj[] = { pCls, m1Total, dVal, nullptr };
+    NdbQueryOptions m2Opts;
+    built = m1Total != nullptr && dVal != nullptr &&
+            btMoveOptions(m2Opts, shape.cteLeft, d, proj, &mainAgg) &&
+            qb->lookupCte(1, 2, virtTab, idKey, &m2Opts) != nullptr;
+    opsAfterRoot = 3;
+  } else {
+    /* p -> d -> m -> x, x the leaf */
+    NdbQueryOptions dOpts;
+    const NdbQueryOperationDef *d =
+        btMoveOptions(dOpts, false, nullptr, nullptr, nullptr)
+            ? qb->readTuple(srcTab, idKey, &dOpts) : nullptr;
+    NdbQueryOptions mOpts;
+    const NdbQueryOperationDef *m =
+        d != nullptr && btMoveOptions(mOpts, shape.cteLeft, d, nullptr, nullptr)
+            ? qb->lookupCte(0, 2, virtTab, refKey, &mOpts) : nullptr;
+    const NdbLinkedOperand *dVal =
+        d != nullptr ? qb->linkedValue(d, "val") : nullptr;
+    const NdbLinkedOperand *mTotal =
+        m != nullptr ? qb->linkedValue(m, "total") : nullptr;
+    /* LEFT m: x LEFT, keyed on m.grp, below m as its key source; INNER
+     * m: x INNER, keyed on p.id, pinned below m */
+    const NdbQueryOperand *xKey[] = {
+        m == nullptr       ? nullptr
+        : shape.cteLeft    ? qb->linkedValue(m, "grp")
+                           : qb->linkedValue(p, "id"),
+        nullptr
+    };
+    const NdbLinkedOperand *proj[] = { pCls, dVal, mTotal, nullptr };
+    NdbQueryOptions xOpts;
+    built = dVal != nullptr && mTotal != nullptr && xKey[0] != nullptr &&
+            btMoveOptions(xOpts, shape.cteLeft, shape.cteLeft ? nullptr : m,
+                          proj, &mainAgg) &&
+            qb->readTuple(srcTab, xKey, &xOpts) != nullptr;
+    opsAfterRoot = 3;
+  }
+  if (!built) {
+    printf("FAILED (build: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+  return btRunMoveQuery(ndb, queryDef,
+                        queryDef->getNoOfOperations() - 1 - opsAfterRoot,
+                        btMoveNumValues(shape), res);
+}
+
+/* Runs queryDef with the root scan, operation rootOpNo, in batches of
+ * BT_ROOT_BATCH rows, and reads its groups into res: p.cls, COUNT(*),
+ * then COUNT and SUM of numValues values.  queryDef is destroyed.  0 =
+ * result in res, -1 = FAILED printed. */
+static int
+btRunMoveQuery(Ndb *ndb, const NdbQueryDef *queryDef, Uint32 rootOpNo,
+               Uint32 numValues, BtMoveResult res[BT_CLASSES])
+{
+  btMoveClear(res);
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (startTransaction: %s)\n", ndb->getNdbError().message);
+    queryDef->destroy();
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (createQuery: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQueryOperation *rootOp = query->getQueryOperation(rootOpNo);
+  if (rootOp == nullptr || rootOp->setBatchSize(BT_ROOT_BATCH) != 0) {
+    printf("FAILED (setBatchSize: %s)\n", query->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {}
+  if (outcome == NdbQuery::NextResult_error) {
+    printf("FAILED (nextResult: %d %s)\n", query->getNdbError().code,
+           query->getNdbError().message);
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbAggregator *resultAgg = query->getAggregator();
+  if (resultAgg == nullptr) {
+    printf("FAILED (getAggregator)\n");
+    query->close(); trans->close(); queryDef->destroy();
+    return -1;
+  }
+  int rc = 0;
+  for (NdbAggregator::ResultRecord rec = resultAgg->FetchResultRecord();
+       !rec.end(); rec = resultAgg->FetchResultRecord()) {
+    const Int32 c = rec.FetchGroupbyColumn().data_int32();
+    if (c < 0 || c >= Int32(BT_CLASSES) || res[c].seen) {
+      printf("FAILED (unexpected group cls=%d)\n", c);
+      rc = -1;
+      break;
+    }
+    BtMoveResult &r = res[c];
+    r.seen = true;
+    r.rows = rec.FetchAggregationResult().data_int64();
+    for (Uint32 v = 0; v < numValues; v++) {
+      r.hits[v] = rec.FetchAggregationResult().data_int64();
+      NdbAggregator::Result s = rec.FetchAggregationResult();
+      r.sumNull[v] = s.is_null();
+      r.sum[v] = r.sumNull[v] ? 0 : s.data_int64();
+    }
+    V("  cls=%d COUNT(*)=%lld", c, (long long)r.rows);
+    for (Uint32 v = 0; v < numValues; v++) {
+      V(" %lld/%lld%s", (long long)r.hits[v], (long long)r.sum[v],
+        r.sumNull[v] ? "(NULL)" : "");
+    }
+    V("\n");
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+static int
+runMoveShapes(Ndb *ndb, const char *tag, const BtMoveShape *shapes,
+              Uint32 count)
+{
+  for (Uint32 s = 0; s < count; s++) {
+    const BtMoveShape &shape = shapes[s];
+    BtMoveResult exp[BT_CLASSES];
+    BtMoveResult act[BT_CLASSES];
+    btMoveExpected(shape, exp);
+    if (runMoveQuery(ndb, shape, act) != 0) {
+      return -1;
+    }
+    const char *tree =
+        shape.kind == MOVE_LEAF ? "p -> d -> m"
+        : shape.kind == MOVE_BETWEEN_CTES ? "p -> m1 -> d -> m2"
+        : "p -> d -> m -> x";
+    char what[160];
+    snprintf(what, sizeof(what), "%s %s, %s CTE lookup%s", tag, tree,
+             shape.cteLeft ? "LEFT" : "INNER",
+             shape.singleGroup ? ", single-group CTE" : "");
+    if (btMoveCompare(what, shape, exp, act) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static const BtMoveShape g_cteMovedLeaf[] = {
+    { MOVE_LEAF, /*cteLeft=*/false, /*singleGroup=*/false },
+    { MOVE_LEAF, /*cteLeft=*/true,  /*singleGroup=*/false },
+};
+static const BtMoveShape g_cteMovedBetween[] = {
+    { MOVE_BETWEEN_CTES, /*cteLeft=*/false, /*singleGroup=*/false },
+    { MOVE_BETWEEN_CTES, /*cteLeft=*/true,  /*singleGroup=*/false },
+};
+static const BtMoveShape g_cteMovedMiddle[] = {
+    { MOVE_MIDDLE, /*cteLeft=*/false, /*singleGroup=*/false },
+    { MOVE_MIDDLE, /*cteLeft=*/true,  /*singleGroup=*/false },
+};
+static const BtMoveShape g_cteMovedSingleGroup[] = {
+    { MOVE_LEAF,   /*cteLeft=*/false, /*singleGroup=*/true },
+    { MOVE_LEAF,   /*cteLeft=*/true,  /*singleGroup=*/true },
+    { MOVE_MIDDLE, /*cteLeft=*/false, /*singleGroup=*/true },
+    { MOVE_MIDDLE, /*cteLeft=*/true,  /*singleGroup=*/true },
+};
+
+static int
+testCteLookupMovedLeaf(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 18: CTE lookup leaf below a real-table lookup ... ");
+  fflush(stdout);
+  if (runMoveShapes(ndb, "Test 18", g_cteMovedLeaf, 2) != 0) {
+    return -1;
+  }
+  printf("OK (INNER and LEFT CTE lookup)\n");
+  return 0;
+}
+
+static int
+testCteLookupMovedBetweenCtes(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 19: real-table lookup between two CTE lookups ... ");
+  fflush(stdout);
+  if (runMoveShapes(ndb, "Test 19", g_cteMovedBetween, 2) != 0) {
+    return -1;
+  }
+  printf("OK (INNER and LEFT second CTE lookup)\n");
+  return 0;
+}
+
+static int
+testCteLookupMovedMiddle(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 20: CTE lookup below a real-table lookup, a leaf below "
+         "it ... ");
+  fflush(stdout);
+  if (runMoveShapes(ndb, "Test 20", g_cteMovedMiddle, 2) != 0) {
+    return -1;
+  }
+  printf("OK (INNER and LEFT CTE lookup)\n");
+  return 0;
+}
+
+static int
+testCteLookupMovedSingleGroup(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 21: Tests 18 and 20 with a single-group CTE (per row) ... ");
+  fflush(stdout);
+  if (runMoveShapes(ndb, "Test 21", g_cteMovedSingleGroup, 4) != 0) {
+    return -1;
+  }
+  printf("OK\n");
+  return 0;
+}
+
+static int
+testCteLookupMovedCap2(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 22: Tests 18-20, 2 keys per batch (%d) ... ",
+         ERR_CTE_BATCH_CAP_2);
+  fflush(stdout);
+  NdbRestarter restarter(g_connectString);
+  if (restarter.insertErrorInAllNodes(ERR_CTE_BATCH_CAP_2) != 0) {
+    printf("FAILED (insertErrorInAllNodes %d)\n", ERR_CTE_BATCH_CAP_2);
+    return -1;
+  }
+  int rc = runMoveShapes(ndb, "Test 22", g_cteMovedLeaf, 2);
+  if (rc == 0) {
+    rc = runMoveShapes(ndb, "Test 22", g_cteMovedBetween, 2);
+  }
+  if (rc == 0) {
+    rc = runMoveShapes(ndb, "Test 22", g_cteMovedMiddle, 2);
+  }
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    printf("FAILED (clearing the error insert)\n");
+    return -1;
+  }
+  if (rc != 0) return -1;
+  printf("OK\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -2579,6 +3239,11 @@ static const TestEntry g_tests[] = {
     { 15, testCteLookupRealLeftLeaf },
     { 16, testCteLookupLeftMiddle },
     { 17, testCteLookupRealCap2 },
+    { 18, testCteLookupMovedLeaf },
+    { 19, testCteLookupMovedBetweenCtes },
+    { 20, testCteLookupMovedMiddle },
+    { 21, testCteLookupMovedSingleGroup },
+    { 22, testCteLookupMovedCap2 },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 
