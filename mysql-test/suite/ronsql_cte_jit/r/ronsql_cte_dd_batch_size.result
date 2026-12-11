@@ -200,6 +200,194 @@ Number of output lines, including header: 2
 
 
 
+=== bs-13: scan of a CTE, a LEFT lookup in the middle below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-14: bs-13 with a scan of the statement's second CTE ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+a1 AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a1.n2) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a1 JOIN orders AS o2 ON o2.o_orderkey = a1.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-15: scan of a CTE, an INNER lookup that drops rows, a LEFT lookup below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN customer AS c ON c.c_custkey = o2.o_clerk
+LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	mc	mn	sr
+F	85	85	72	72	133
+O	80	80	69	69	152
+P	85	85	73	73	145
+== Explain Query ==
+
+=== bs-16: CTE body that scans a CTE, a LEFT lookup in the middle below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.ms, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-17: bs-16 with a scan of the statement's second CTE ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+a1 AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a1.n2) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a1 JOIN orders AS o2 ON o2.o_orderkey = a1.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.ms, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-18: CTE body that scans a CTE, an INNER lookup that drops rows beside a LEFT lookup ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN customer AS c ON c.c_custkey = o2.o_clerk
+LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	mc	mn	sr
+F	85	85	72	72	133
+O	80	80	69	69	152
+P	85	85	73	73	145
+== Explain Query ==
+
 ##### The batch DBSPJ chooses #####
 
 === bs-1: first table over a batch, a table read by key below it ===
@@ -397,6 +585,194 @@ Number of output lines, including header: 2
 
 
 
+
+=== bs-13: scan of a CTE, a LEFT lookup in the middle below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-14: bs-13 with a scan of the statement's second CTE ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+a1 AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a1.n2) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a1 JOIN orders AS o2 ON o2.o_orderkey = a1.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-15: scan of a CTE, an INNER lookup that drops rows, a LEFT lookup below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN customer AS c ON c.c_custkey = o2.o_clerk
+LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY o2.o_orderstatus;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	mc	mn	sr
+F	85	85	72	72	133
+O	80	80	69	69	152
+P	85	85	73	73	145
+== Explain Query ==
+
+=== bs-16: CTE body that scans a CTE, a LEFT lookup in the middle below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.ms, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-17: bs-16 with a scan of the statement's second CTE ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+a1 AS (
+SELECT k, SUM(n) AS n2
+FROM a GROUP BY k),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a1.n2) AS an,
+COUNT(s.s_suppkey) AS ms, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a1 JOIN orders AS o2 ON o2.o_orderkey = a1.k
+LEFT JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN nation AS nt ON nt.n_nationkey = s.s_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.ms, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	ms	mn	sr
+F	500	500	85	85	175
+O	500	500	80	80	165
+P	500	500	85	85	160
+== Explain Query ==
+
+=== bs-18: CTE body that scans a CTE, an INNER lookup that drops rows beside a LEFT lookup ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey),
+b AS (
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+COUNT(c.c_custkey) AS mc, COUNT(nt.n_nationkey) AS mn,
+SUM(nt.n_regionkey) AS sr
+FROM a JOIN orders AS o2 ON o2.o_orderkey = a.k
+JOIN supplier AS s ON s.s_suppkey = o2.o_custkey
+LEFT JOIN customer AS c ON c.c_custkey = o2.o_clerk
+LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	an	mc	mn	sr
+F	85	85	72	72	133
+O	80	80	69	69	152
+P	85	85	73	73	145
+== Explain Query ==
 
 === bs-9: three scanned tables, the batch statistics printed ===
 == Query ==

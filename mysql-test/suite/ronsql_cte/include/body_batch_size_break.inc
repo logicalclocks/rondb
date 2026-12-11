@@ -11,8 +11,11 @@
 # of a batch, a batch that ends at its row limit, and the last group of
 # the scan.
 #
-#   bsb-1..3  the statements of batch_size_cte_scan_cases.inc (bs-10 to
-#             bs-12): the rows go to DBSPJ, 990 a batch.
+#   bsb-1..9  the statements of batch_size_cte_scan_cases.inc (bs-10 to
+#             bs-18): the rows go to DBSPJ, 990 a batch.  A request
+#             reads the parts of the CTE one at a time, a batch or more
+#             each, so bs-13 to bs-18 sweep a LEFT lookup's misses after
+#             each of those batches.
 #   bsb-4     rows to the NDB API over several batches (700 groups, 256 a
 #             batch).
 #   bsb-5     rows to the NDB API with a filter that rejects most groups:
@@ -41,7 +44,7 @@ call mtr.add_suppression("Participant timeout");
 --exec $NDB_MGM -e "ALL ERROR 5165" > /dev/null
 
 --echo
---echo ##### bsb-1..3: the rows go to DBSPJ #####
+--echo ##### bsb-1..9: the rows go to DBSPJ #####
 
 --source suite/ronsql_cte/include/batch_size_cte_scan_cases.inc
 

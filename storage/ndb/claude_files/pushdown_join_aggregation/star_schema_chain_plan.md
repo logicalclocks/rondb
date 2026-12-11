@@ -79,8 +79,10 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   2026-12-11: 30-32 passed, 33 (a LEFT lookup in the middle of a body
   whose root is a CTE scan) lost the NULL-extended rows. Test 31 passed
   only by chance: the sweep read the CTE scan's state as a fragment
-  scan's. Fixed in DBSPJ the same day, not yet rerun (§4.6). Open: the
-  Phase 4 rule for a body with a CTE scan for root, and MTR cases.
+  scan's. Fixed in DBSPJ the same day (`ac5180ca7ed`), Tests 30-33 pass.
+  Block tests 34-37 (a scan of CTE 1, an INNER lookup that drops rows)
+  and MTR bs-13 to bs-18 written 2026-12-11, not yet run (§4.6). Open:
+  the Phase 4 rule for a body with a CTE scan for root.
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -945,7 +947,7 @@ gives the GROUP BY column; e and f are lookups of `oj_bt_src`:
 - Tests 32 and 33: the same in the body of a second CTE whose root is the
   CTE scan.
 
-The fix in DBSPJ, 2026-12-11, not yet rerun:
+The fix in DBSPJ, `ac5180ca7ed`, 2026-12-11; Tests 30-33 pass with it:
 - a CTE scan ancestor has its batch when it has no batch outstanding
   (`CteScanData::m_outstanding == 0`), in `handleAggAncestorComplete`
   and `handleAggScanBatchComplete`; the batch cap is for fragment scans
@@ -957,9 +959,25 @@ The fix in DBSPJ, 2026-12-11, not yet rerun:
   NULL rows the request waits for them and comes back, and the rows that
   got theirs are marked;
 - the marks of `a05add5ac3d` are made for a body whose root is any scan.
-Then: the rule without the condition on the root (Phase 4), with MTR
-cases for the main query and for bodies, a scan of a CTE other than
-CTE 0 among them.
+Tests for the fix, written 2026-12-11, not yet run:
+- `testCteNdbApiOuterJoin` 34 and 35: the trees of Tests 30-33 where the
+  CTE scan reads CTE 1, a copy of pcte made by a scan of CTE 0, in the
+  main query and in the body of CTE 2.  Before the fix the sweep took a
+  scan of CTE 1 as unfinished until its end;
+- 36 and 37: x has a filter (`ref < 500`) and drops rows, so an INNER
+  lookup above e misses, reading CTE 0 and CTE 1; class 7 has no group;
+- MTR bs-13 to bs-18 in `batch_size_cte_scan_cases.inc`
+  (`ronsql_cte_dd_batch_size` with the NDB API's batch of at most 256
+  and with DBSPJ's, and `ronsql_cte_dd_batch_size_break` with a
+  real-time break after every group; all topologies): a LEFT lookup of
+  supplier in the middle below a scan of a CTE of 1500 groups, a scan
+  of the statement's second CTE, and an INNER lookup of supplier that
+  drops rows before a LEFT lookup of customer on the nullable o_clerk;
+  each in the main query (bs-13 to bs-15, chained below the CTE scan)
+  and in a CTE body (bs-16 to bs-18, not chained: supplier beside
+  customer).  The aggregation reads the CTE's column too, also in the
+  NULL-extended rows.
+Then: the rule without the condition on the root (Phase 4).
 
 ### 4.7 Phase 5: join reordering (a decision)
 
@@ -1001,7 +1019,9 @@ That work is tracked there.
    (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
    and its MTR cases written the same day, not yet run. Then CTE scan
    roots: block tests 30-33 ran 2026-12-11, 33 failed; the sweep and
-   the marks fixed the same day, not yet rerun; the rule after them.
+   the marks fixed the same day (`ac5180ca7ed`), 30-33 pass; block tests
+   34-37 and MTR bs-13 to bs-18 written the same day, not yet run; the
+   rule after them.
 7. Phase 5 when decided.
 
 Decisions made:

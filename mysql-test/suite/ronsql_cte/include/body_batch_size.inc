@@ -29,12 +29,17 @@
 #   bs-10  scan of a CTE (1500 groups), a table read by key below it.
 #   bs-11  CTE body that scans a CTE, a table read by key below it.
 #   bs-12  bs-11 with 16 fragment scans at once.
+#   bs-13  scan of a CTE, a LEFT lookup in the middle below it.
+#   bs-14  bs-13 with a scan of the statement's second CTE.
+#   bs-15  scan of a CTE, an INNER lookup that drops rows, a LEFT lookup
+#          below it.
+#   bs-16  to bs-18: bs-13 to bs-15 in a CTE body.
 #   bs-9   bs-4 with the batch statistics printed (DUMP 2651): the lines
 #          go to the node logs and are not compared, the case is that
 #          printing them leaves the statement alone.  It runs once, after
 #          the others.
 #
-# bs-10 to bs-12 are in batch_size_cte_scan_cases.inc, which
+# bs-10 to bs-18 are in batch_size_cte_scan_cases.inc, which
 # body_batch_size_break.inc runs again with a real-time break after
 # every group.
 #
