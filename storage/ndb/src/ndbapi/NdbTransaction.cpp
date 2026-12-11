@@ -918,6 +918,21 @@ int NdbTransaction::execute(ExecType aTypeOfExec,
   ExecType tExecType;
   OpList completedOps(theCompletedFirstOp, theCompletedLastOp);
 
+  /*
+   * A rollback sends nothing more. An operation that is not sent yet is
+   * dropped with the transaction, so its blobs have no work to prepare:
+   * preparing it can ask for a NoCommit execute first (a blob read before an
+   * update or delete, the part probe of an insert on a TTL table), which
+   * sends the operation, takes its locks and fails the rollback on its
+   * errors. Keep such operations aside while the rollback runs. They return
+   * to the list when unsentOps goes out of scope, and are released when the
+   * transaction is closed, as they are without blobs.
+   */
+  OpList unsentOps(theFirstOpInList, theLastOpInList);
+  if (aTypeOfExec == Rollback) {
+    unsentOps.save();
+  }
+
   BlobBatchChecker batchChecker;
 
   int ret = 0;

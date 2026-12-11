@@ -30,6 +30,11 @@
  * takes a blob handle but sets no value must leave the blob NULL, with no
  * part rows: its head must not keep the expired value's length while the
  * part probe deletes the parts behind it.
+ *
+ * RollbackUnsentInsert: a rollback sends nothing more. An insert that was
+ * defined and never executed is dropped by execute(Rollback), with its blob
+ * work. Sent NoCommit first, it would fail on the live row with the same
+ * key, and the rollback would fail with it.
  */
 
 #include <NDBT.hpp>
@@ -189,9 +194,12 @@ static int insertNdbRecord(Ndb *ndb, const NdbDictionary::Table *tab,
   return NDBT_OK;
 }
 
-/* Insert the key through NdbRecAttr: take the blob handle, set no value. */
-static int insertRecAttrNoBlobValue(Ndb *ndb,
-                                    const NdbDictionary::Table *tab) {
+/*
+ * Define an insert of the key through NdbRecAttr, without executing it:
+ * take the blob handle, set no value.
+ */
+static int defineRecAttrInsertNoBlobValue(NdbTransaction *trans,
+                                          const NdbDictionary::Table *tab) {
   /*
    * An hour ahead: written with the current second, the row would expire
    * again 1-2 s later and the read-back after this insert could get 626.
@@ -199,9 +207,6 @@ static int insertRecAttrNoBlobValue(Ndb *ndb,
   unsigned char ttl[4];
   packTimestamp2(ttl, Uint32(time(nullptr)) + 3600);
 
-  NdbTransaction *trans = ndb->startTransaction();
-  CHK_NDB(trans != nullptr, ndb);
-  TransGuard transGuard(ndb, trans);
   NdbOperation *op = trans->getNdbOperation(tab);
   CHK_NDB(op != nullptr, trans);
   CHK_NDB(op->insertTuple() == 0, op);
@@ -209,6 +214,16 @@ static int insertRecAttrNoBlobValue(Ndb *ndb,
   CHK_NDB(op->setValue("ttl", reinterpret_cast<const char *>(ttl)) == 0, op);
   NdbBlob *bh = op->getBlobHandle("v");
   CHK_NDB(bh != nullptr, op);
+  return NDBT_OK;
+}
+
+/* Insert the key through NdbRecAttr: take the blob handle, set no value. */
+static int insertRecAttrNoBlobValue(Ndb *ndb,
+                                    const NdbDictionary::Table *tab) {
+  NdbTransaction *trans = ndb->startTransaction();
+  CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
+  CHK(defineRecAttrInsertNoBlobValue(trans, tab) == NDBT_OK);
   CHK_NDB(trans->execute(NdbTransaction::Commit) == 0, trans);
   return NDBT_OK;
 }
@@ -330,12 +345,55 @@ int runRecAttrInsertOverExpired(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+int runRollbackUnsentInsert(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(TabName);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  CHK(tab->isTTLEnabled());
+
+  /* A live row with the key: its ttl is an hour ahead. */
+  CHK(insertRecAttrNoBlobValue(ndb, tab) == NDBT_OK);
+
+  /*
+   * Once on a transaction the data nodes have not seen, once on one that a
+   * locking read has started there.
+   */
+  for (int started = 0; started < 2; started++) {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHK_NDB(trans != nullptr, ndb);
+    TransGuard transGuard(ndb, trans);
+    if (started == 1) {
+      NdbOperation *rop = trans->getNdbOperation(tab);
+      CHK_NDB(rop != nullptr, trans);
+      CHK_NDB(rop->readTuple(NdbOperation::LM_Read) == 0, rop);
+      CHK_NDB(rop->equal("id", Key) == 0, rop);
+      CHK_NDB(rop->getValue("id") != nullptr, rop);
+      CHK_NDB(trans->execute(NdbTransaction::NoCommit) == 0, trans);
+    }
+    CHK(defineRecAttrInsertNoBlobValue(trans, tab) == NDBT_OK);
+    if (trans->execute(NdbTransaction::Rollback) != 0) {
+      g_err << "Rollback of an insert that was never executed fails on a "
+            << (started == 1 ? "started" : "new")
+            << " transaction: " << trans->getNdbError() << endl;
+      return NDBT_FAILED;
+    }
+  }
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(testBlobTTL);
 TESTCASE("RecAttrInsertOverExpired",
          "An NdbRecAttr insert that sets no blob value, over an expired "
          "multi-part row, leaves the blob NULL with no part rows") {
   INITIALIZER(runCreateTable);
   STEP(runRecAttrInsertOverExpired);
+  FINALIZER(runDropTable);
+}
+TESTCASE("RollbackUnsentInsert",
+         "A rollback drops an insert that was never executed, with its blob "
+         "work, instead of sending it first") {
+  INITIALIZER(runCreateTable);
+  STEP(runRollbackUnsentInsert);
   FINALIZER(runDropTable);
 }
 NDBT_TESTSUITE_END(testBlobTTL)
