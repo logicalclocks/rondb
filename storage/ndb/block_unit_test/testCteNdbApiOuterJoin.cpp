@@ -89,6 +89,18 @@
  *   18 and 20 on a single-group CTE, whose lookups go one per row; Test 22
  *   Tests 18-20 under DBSPJ error insert 17543.
  *
+ * The chains in the body of a CTE (Tests 23-29, RONDB-1124,
+ *   star_schema_chain_plan.md §4.6, Phase 4): the trees above and those
+ *   of testJoinAggScanBelowLookup as the body of a CTE that the main
+ *   query scans, its leaf grouping by p.cls and reading every table
+ *   above it.  Test 23 a lookup below a lookup, Test 24 an index scan
+ *   below a lookup, Test 25 a lookup below an index scan, Test 26 an
+ *   index scan below an index scan, Test 27 a LEFT lookup between an
+ *   index scan and a LEFT leaf (its NULL rows come from DBSPJ's sweep),
+ *   Test 28 a lookup below a CTE lookup, Test 29 a CTE lookup below a
+ *   lookup; each but Test 27 with the leaf INNER and LEFT.  The keys
+ *   come from the body's root two levels up.
+ *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
  *   oj_cte_virtual(grp INT PK, total BIGINT)           -- virtual table
@@ -96,9 +108,13 @@
  *   oj_rhs(id INT PK, label CHAR(8))                   -- outer-join RHS
  *   oj_rhs_nk(id INT PK, grp_ref INT NULL)             -- nullable join key
  *   oj_bt_src(pk INT PK, grp INT, val BIGINT)          -- Tests 8-10 CTE
+ *                                     source; ordered index on grp for
+ *                                     the scans of Tests 23-29
  *   oj_bt_virtual(grp INT PK, total BIGINT)            -- its virtual table
  *   oj_bt_parent(id INT PK, ref INT, cls INT)          -- 3000 parent rows
  *   oj_bt_cte1_virtual(cls INT PK, s BIGINT NULL)      -- Test 9/10 CTE 1
+ *   oj_bt_body_virtual(cls INT PK, cnt, c0, s0, c1, s1, c2, s2
+ *                      BIGINT NULL)                    -- Tests 23-29
  *
  * Test data:
  *   oj_cte_src: (1,1,10),(2,1,20),(3,2,30),(4,2,40),(5,3,50)
@@ -145,6 +161,8 @@ static const char *BT_SRC_TABLE    = "oj_bt_src";
 static const char *BT_VIRT_TABLE   = "oj_bt_virtual";
 static const char *BT_PARENT_TABLE = "oj_bt_parent";
 static const char *BT_CTE1_VIRT_TABLE = "oj_bt_cte1_virtual";
+static const char *BT_BODY_VIRT_TABLE = "oj_bt_body_virtual";
+static const char *BT_SRC_GRP_INDEX = "ix_bt_src_grp";
 /* Test 7 needs the management server: set from -c in main. */
 static const char *g_connectString = "localhost:1186";
 static const Uint32 ZJOIN_AGG_INTERPRETER_ERROR = 1253;
@@ -193,6 +211,7 @@ createTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_virtual");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_parent");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_cte1_virtual");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_body_virtual");
 
   if (sqlExec(conn,
       "CREATE TABLE oj_cte_src ("
@@ -224,7 +243,8 @@ createTestTables(MYSQL *conn)
       "CREATE TABLE oj_bt_src ("
       "  pk INT NOT NULL PRIMARY KEY,"
       "  grp INT NOT NULL,"
-      "  val BIGINT NOT NULL"
+      "  val BIGINT NOT NULL,"
+      "  KEY ix_bt_src_grp (grp)"
       ") ENGINE=NDB") != 0) return -1;
 
   if (sqlExec(conn,
@@ -244,6 +264,16 @@ createTestTables(MYSQL *conn)
       "CREATE TABLE oj_bt_cte1_virtual ("
       "  cls INT NOT NULL PRIMARY KEY,"
       "  s BIGINT NULL"
+      ") ENGINE=NDB") != 0) return -1;
+
+  /* Tests 23-29: the output of the CTE whose body is a chain */
+  if (sqlExec(conn,
+      "CREATE TABLE oj_bt_body_virtual ("
+      "  cls INT NOT NULL PRIMARY KEY,"
+      "  cnt BIGINT NULL,"
+      "  c0 BIGINT NULL, s0 BIGINT NULL,"
+      "  c1 BIGINT NULL, s1 BIGINT NULL,"
+      "  c2 BIGINT NULL, s2 BIGINT NULL"
       ") ENGINE=NDB") != 0) return -1;
 
   return 0;
@@ -416,6 +446,7 @@ dropTestTables(MYSQL *conn)
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_virtual");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_parent");
   sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_cte1_virtual");
+  sqlExec(conn, "DROP TABLE IF EXISTS oj_bt_body_virtual");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3216,6 +3247,696 @@ testCteLookupMovedCap2(Ndb *ndb, MYSQL * /*conn*/)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tests 23-29 (RONDB-1124, star_schema_chain_plan.md §4.6, Phase 4):  */
+/* the chains chainForAggregation makes, in the body of a CTE.  The    */
+/* main query scans the CTE:                                           */
+/*   WITH b AS (SELECT p.cls, COUNT(*), COUNT(v0), SUM(v0), ...,       */
+/*                     COUNT(v2), SUM(v2)                              */
+/*              FROM oj_bt_parent p JOIN ... GROUP BY p.cls)           */
+/*   SELECT * FROM b;                                                  */
+/* Each op is pinned below the one before it, also when its key comes  */
+/* from p, and the last op is the body's aggregation leaf, which reads */
+/* the tables above it through linked projections:                     */
+/*                                                                     */
+/*   Test 23 BODY_LOOKUPS, Phase 1a:                                   */
+/*     p -> d(pk = p.ref) -> e(pk = p.id)        v: d.val e.val p.id   */
+/*   Test 24 BODY_SCAN_BELOW_LOOKUP, Phase 2(a):                       */
+/*     p -> d(pk = p.id) -> s(grp = p.ref)       v: d.val s.val p.id   */
+/*   Test 25 BODY_LOOKUP_BELOW_SCAN, Phase 2(b):                       */
+/*     p -> s(grp = p.ref) -> e(pk = p.id)       v: s.val e.val p.id   */
+/*   Test 26 BODY_SCAN_BELOW_SCAN, Phase 2(c):                         */
+/*     p -> s1(grp = p.ref) -> s2(grp = p.id)    v: s1.val s2.val p.id */
+/*   Test 27 BODY_LEFT_MIDDLE, a LEFT lookup in the middle below a     */
+/*     scan, whose NULL rows come from DBSPJ's sweep:                  */
+/*     p -> s(grp = p.ref) -> e(pk = p.id, LEFT)                       */
+/*       -> f(pk = e.grp, LEFT)                  v: s.val e.val f.val  */
+/*   Test 28 BODY_LOOKUP_BELOW_CTE, Phase 3:                           */
+/*     p -> m(cte0 on p.ref) -> e(pk = p.id)     v: m.total e.val p.id */
+/*   Test 29 BODY_CTE_BELOW_LOOKUP, Phase 3, second half:              */
+/*     p -> d(pk = p.id) -> m(cte0 on p.ref)     v: d.val m.total p.id */
+/*                                                                     */
+/* d, e and f are readTuples of oj_bt_src; s, s1 and s2 equality scans */
+/* of its ordered index on grp (the rows grp and grp + 500 for a grp   */
+/* below 500, none above); m a lookup of cte0, one per row in a CTE    */
+/* body.  pk = p.id finds a row for the ids 0..999, pk = p.ref always, */
+/* grp = p.ref none for the refs 500..549 and 600..649.  The leaf is   */
+/* INNER or LEFT (Test 27: e and f LEFT), the ops above it INNER.  The */
+/* body's scan of p reads 3000 rows in batches of 64.  Expected        */
+/* results are computed from the data.                                 */
+/* ------------------------------------------------------------------ */
+
+enum BtBodyKind {
+  BODY_LOOKUPS,
+  BODY_SCAN_BELOW_LOOKUP,
+  BODY_LOOKUP_BELOW_SCAN,
+  BODY_SCAN_BELOW_SCAN,
+  BODY_LEFT_MIDDLE,
+  BODY_LOOKUP_BELOW_CTE,
+  BODY_CTE_BELOW_LOOKUP
+};
+
+struct BtBodyShape {
+  BtBodyKind kind;
+  bool left;  // the leaf LEFT (BODY_LEFT_MIDDLE: e and f, always)
+};
+
+/* cls and the seven aggregates of the body's CTE (oj_bt_body_virtual) */
+static const Uint32 BT_BODY_COLS = 8;
+
+static const char *
+btBodyTree(BtBodyKind kind)
+{
+  switch (kind) {
+    case BODY_LOOKUPS:           return "p -> d -> e";
+    case BODY_SCAN_BELOW_LOOKUP: return "p -> d -> s";
+    case BODY_LOOKUP_BELOW_SCAN: return "p -> s -> e";
+    case BODY_SCAN_BELOW_SCAN:   return "p -> s1 -> s2";
+    case BODY_LEFT_MIDDLE:       return "p -> s -> e -> f";
+    case BODY_LOOKUP_BELOW_CTE:  return "p -> m -> e";
+    case BODY_CTE_BELOW_LOOKUP:  return "p -> d -> m";
+  }
+  return "?";
+}
+
+static const char *
+btBodyValueName(BtBodyKind kind, Uint32 v)
+{
+  static const char *const names[][BT_MOVE_VALUES] = {
+      { "d.val", "e.val", "p.id" },     // BODY_LOOKUPS
+      { "d.val", "s.val", "p.id" },     // BODY_SCAN_BELOW_LOOKUP
+      { "s.val", "e.val", "p.id" },     // BODY_LOOKUP_BELOW_SCAN
+      { "s1.val", "s2.val", "p.id" },   // BODY_SCAN_BELOW_SCAN
+      { "s.val", "e.val", "f.val" },    // BODY_LEFT_MIDDLE
+      { "m.total", "e.val", "p.id" },   // BODY_LOOKUP_BELOW_CTE
+      { "d.val", "m.total", "p.id" },   // BODY_CTE_BELOW_LOOKUP
+  };
+  return names[kind][v];
+}
+
+/* One row of the body's join, its values present or NULL. */
+static void
+btBodyAddRow(BtMoveResult &r, bool have0, Int64 val0, bool have1,
+             Int64 val1, bool have2, Int64 val2)
+{
+  const bool have[BT_MOVE_VALUES] = { have0, have1, have2 };
+  const Int64 val[BT_MOVE_VALUES] = { val0, val1, val2 };
+  r.seen = true;
+  r.rows++;
+  for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+    if (have[v]) {
+      r.hits[v]++;
+      r.sum[v] += val[v];
+      r.sumNull[v] = false;
+    }
+  }
+}
+
+static void
+btBodyExpected(const BtBodyShape &shape, BtMoveResult exp[BT_CLASSES])
+{
+  btMoveClear(exp);
+  for (Uint32 id = 0; id < BT_PARENT_ROWS; id++) {
+    const Int32 ref = btParentRef(id);
+    const Int64 pid = Int64(id);
+    const bool idHit = id < BT_SRC_ROWS;          // pk = p.id
+    const bool refScan = ref < Int32(BT_GROUPS);  // grp = p.ref: 2 rows
+    const bool idScan = id < BT_GROUPS;           // grp = p.id: 2 rows
+    const bool cteHit = ref >= 0 && ref < Int32(BT_GROUPS);
+    BtMoveResult &r = exp[id % BT_CLASSES];
+    switch (shape.kind) {
+      case BODY_LOOKUPS:
+        /* d (pk = p.ref) always finds its row, d.val = p.ref */
+        if (idHit || shape.left) {
+          btBodyAddRow(r, true, ref, idHit, pid, true, pid);
+        }
+        break;
+      case BODY_SCAN_BELOW_LOOKUP:
+        if (!idHit) break;  // d INNER
+        if (!refScan) {
+          if (shape.left) btBodyAddRow(r, true, pid, false, 0, true, pid);
+          break;
+        }
+        for (Uint32 k = 0; k < 2; k++) {
+          btBodyAddRow(r, true, pid, true, ref + Int64(k * BT_GROUPS), true,
+                       pid);
+        }
+        break;
+      case BODY_LOOKUP_BELOW_SCAN:
+        if (!refScan) break;  // s INNER
+        for (Uint32 k = 0; k < 2 && (idHit || shape.left); k++) {
+          btBodyAddRow(r, true, ref + Int64(k * BT_GROUPS), idHit, pid, true,
+                       pid);
+        }
+        break;
+      case BODY_SCAN_BELOW_SCAN:
+        if (!refScan) break;  // s1 INNER
+        for (Uint32 k1 = 0; k1 < 2; k1++) {
+          const Int64 v1 = ref + Int64(k1 * BT_GROUPS);
+          if (!idScan) {
+            if (shape.left) btBodyAddRow(r, true, v1, false, 0, true, pid);
+            continue;
+          }
+          for (Uint32 k2 = 0; k2 < 2; k2++) {
+            btBodyAddRow(r, true, v1, true, pid + Int64(k2 * BT_GROUPS),
+                         true, pid);
+          }
+        }
+        break;
+      case BODY_LEFT_MIDDLE:
+        if (!refScan) break;  // s INNER
+        /* f.pk = e.grp = p.id % 500: f finds a row when e does */
+        for (Uint32 k = 0; k < 2; k++) {
+          btBodyAddRow(r, true, ref + Int64(k * BT_GROUPS), idHit, pid,
+                       idHit, Int64(id % BT_GROUPS));
+        }
+        break;
+      case BODY_LOOKUP_BELOW_CTE:
+        if (!cteHit) break;  // m INNER
+        if (idHit || shape.left) {
+          btBodyAddRow(r, true, btTotal(ref), idHit, pid, true, pid);
+        }
+        break;
+      case BODY_CTE_BELOW_LOOKUP:
+        if (!idHit) break;  // d INNER
+        if (cteHit || shape.left) {
+          btBodyAddRow(r, true, pid, cteHit, cteHit ? btTotal(ref) : 0,
+                       true, pid);
+        }
+        break;
+    }
+  }
+}
+
+static int
+btBodyCompare(const char *what, const BtBodyShape &shape,
+              const BtMoveResult exp[BT_CLASSES],
+              const BtMoveResult act[BT_CLASSES])
+{
+  for (Uint32 c = 0; c < BT_CLASSES; c++) {
+    const BtMoveResult &e = exp[c];
+    const BtMoveResult &a = act[c];
+    bool same = e.seen == a.seen && (!e.seen || e.rows == a.rows);
+    for (Uint32 v = 0; same && e.seen && v < BT_MOVE_VALUES; v++) {
+      same = e.hits[v] == a.hits[v] && e.sumNull[v] == a.sumNull[v] &&
+             (e.sumNull[v] || e.sum[v] == a.sum[v]);
+    }
+    if (same) continue;
+    printf("FAILED (%s: class %u: expected seen=%d rows=%lld, got seen=%d "
+           "rows=%lld", what, c, e.seen ? 1 : 0, (long long)e.rows,
+           a.seen ? 1 : 0, (long long)a.rows);
+    for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+      printf("; %s expected %lld/%lld%s got %lld/%lld%s",
+             btBodyValueName(shape.kind, v), (long long)e.hits[v],
+             (long long)e.sum[v], e.sumNull[v] ? "(NULL)" : "",
+             (long long)a.hits[v], (long long)a.sum[v],
+             a.sumNull[v] ? "(NULL)" : "");
+    }
+    printf(")\n");
+    return -1;
+  }
+  return 0;
+}
+
+/* The leaf's aggregation: GroupByLinked(0, p.cls), COUNT(*) from
+ * LoadUint64, then COUNT and SUM of the three values of
+ * btBodyValueName.  The leaf's linked buffer holds its linked
+ * projections in the order of addLinkedProjection (p.cls first), then,
+ * on the CTE leaf, its own grp and total:
+ *   BODY_LEFT_MIDDLE       p.cls, s.val, e.val; f.val is LoadColumn
+ *   BODY_LOOKUP_BELOW_CTE  p.cls, m.total, p.id; e.val is LoadColumn
+ *   BODY_CTE_BELOW_LOOKUP  p.cls, d.val, p.id, | m.grp, m.total
+ *   the others             p.cls, X.val, p.id; the leaf's val is
+ *                          LoadColumn */
+static bool
+btBodyBuildAgg(const BtBodyShape &shape, NdbAggregator &agg,
+               const NdbDictionary::Column *clsCol,
+               const NdbDictionary::Column *idCol,
+               const NdbDictionary::Column *valCol,
+               const NdbDictionary::Column *totalCol)
+{
+  if (!agg.GroupByLinked(0, clsCol) || !agg.LoadUint64(1, 0)) return false;
+  bool ok = false;
+  switch (shape.kind) {
+    case BODY_LEFT_MIDDLE:
+      ok = agg.LoadLinkedColumn(1, 1, valCol) &&
+           agg.LoadLinkedColumn(2, 2, valCol) &&
+           agg.LoadColumn("val", 3);
+      break;
+    case BODY_LOOKUP_BELOW_CTE:
+      ok = agg.LoadLinkedColumn(1, 1, totalCol) &&
+           agg.LoadColumn("val", 2) &&
+           agg.LoadLinkedColumn(2, 3, idCol);
+      break;
+    case BODY_CTE_BELOW_LOOKUP:
+      ok = agg.LoadLinkedColumn(1, 1, valCol) &&
+           agg.LoadLinkedColumn(4, 2, totalCol) &&
+           agg.LoadLinkedColumn(2, 3, idCol);
+      break;
+    default:
+      ok = agg.LoadLinkedColumn(1, 1, valCol) &&
+           agg.LoadColumn("val", 2) &&
+           agg.LoadLinkedColumn(2, 3, idCol);
+      break;
+  }
+  if (!ok || !agg.Count(0, 0)) return false;
+  for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+    if (!agg.Count(1 + 2 * v, v + 1) || !agg.Sum(2 + 2 * v, v + 1)) {
+      return false;
+    }
+  }
+  return agg.Finalize();
+}
+
+/* The ops of a body: a readTuple of oj_bt_src on pk, an equality scan of
+ * its index on grp, and a lookup of cte0, each keyed on keyCol of keyOp
+ * and pinned below parent, INNER unless left; projections and agg on
+ * the leaf only.  A new linked value for each key: an operand binds to
+ * one column.  nullptr = failed. */
+static const NdbQueryOperationDef *
+btBodyLookup(NdbQueryBuilder *qb, const NdbDictionary::Table *srcTab,
+             const NdbQueryOperationDef *keyOp, const char *keyCol,
+             const NdbQueryOperationDef *parent, bool left,
+             const NdbLinkedOperand *const *projections,
+             const NdbAggregator *agg)
+{
+  const NdbQueryOperand *key[] = { qb->linkedValue(keyOp, keyCol), nullptr };
+  NdbQueryOptions opts;
+  if (key[0] == nullptr ||
+      !btMoveOptions(opts, left, parent, projections, agg)) {
+    return nullptr;
+  }
+  return qb->readTuple(srcTab, key, &opts);
+}
+
+static const NdbQueryOperationDef *
+btBodyScan(NdbQueryBuilder *qb, const NdbDictionary::Table *srcTab,
+           const NdbDictionary::Index *grpIdx,
+           const NdbQueryOperationDef *keyOp, const char *keyCol,
+           const NdbQueryOperationDef *parent, bool left,
+           const NdbLinkedOperand *const *projections,
+           const NdbAggregator *agg)
+{
+  const NdbQueryOperand *key[] = { qb->linkedValue(keyOp, keyCol), nullptr };
+  NdbQueryOptions opts;
+  if (key[0] == nullptr ||
+      !btMoveOptions(opts, left, parent, projections, agg)) {
+    return nullptr;
+  }
+  const NdbQueryIndexBound bound(key);
+  return qb->scanIndex(grpIdx, srcTab, &bound, &opts);
+}
+
+static const NdbQueryOperationDef *
+btBodyCteLookup(NdbQueryBuilder *qb, const NdbDictionary::Table *virtTab,
+                const NdbQueryOperationDef *keyOp, const char *keyCol,
+                const NdbQueryOperationDef *parent, bool left,
+                const NdbLinkedOperand *const *projections,
+                const NdbAggregator *agg)
+{
+  const NdbQueryOperand *key[] = { qb->linkedValue(keyOp, keyCol), nullptr };
+  NdbQueryOptions opts;
+  if (key[0] == nullptr ||
+      !btMoveOptions(opts, left, parent, projections, agg)) {
+    return nullptr;
+  }
+  return qb->lookupCte(0, 2, virtTab, key, &opts);
+}
+
+/* The leaf's projections p.cls, a.aCol, b.bCol.  false = failed. */
+static bool
+btBodyProjections(NdbQueryBuilder *qb, const NdbQueryOperationDef *p,
+                  const NdbQueryOperationDef *a, const char *aCol,
+                  const NdbQueryOperationDef *b, const char *bCol,
+                  const NdbLinkedOperand *proj[4])
+{
+  proj[0] = qb->linkedValue(p, "cls");
+  proj[1] = qb->linkedValue(a, aCol);
+  proj[2] = qb->linkedValue(b, bCol);
+  proj[3] = nullptr;
+  return proj[0] != nullptr && proj[1] != nullptr && proj[2] != nullptr;
+}
+
+/* The body's ops below its scan p.  true = built. */
+static bool
+btBodyChain(NdbQueryBuilder *qb, const BtBodyShape &shape,
+            const NdbDictionary::Table *srcTab,
+            const NdbDictionary::Table *virtTab,
+            const NdbDictionary::Index *grpIdx,
+            const NdbQueryOperationDef *p, const NdbAggregator &agg)
+{
+  const NdbLinkedOperand *proj[4];
+  const bool left = shape.left;
+  switch (shape.kind) {
+    case BODY_LOOKUPS: {
+      const NdbQueryOperationDef *d =
+          btBodyLookup(qb, srcTab, p, "ref", p, false, nullptr, nullptr);
+      return d != nullptr &&
+             btBodyProjections(qb, p, d, "val", p, "id", proj) &&
+             btBodyLookup(qb, srcTab, p, "id", d, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_SCAN_BELOW_LOOKUP: {
+      const NdbQueryOperationDef *d =
+          btBodyLookup(qb, srcTab, p, "id", p, false, nullptr, nullptr);
+      return d != nullptr &&
+             btBodyProjections(qb, p, d, "val", p, "id", proj) &&
+             btBodyScan(qb, srcTab, grpIdx, p, "ref", d, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_LOOKUP_BELOW_SCAN: {
+      const NdbQueryOperationDef *s = btBodyScan(
+          qb, srcTab, grpIdx, p, "ref", p, false, nullptr, nullptr);
+      return s != nullptr &&
+             btBodyProjections(qb, p, s, "val", p, "id", proj) &&
+             btBodyLookup(qb, srcTab, p, "id", s, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_SCAN_BELOW_SCAN: {
+      const NdbQueryOperationDef *s1 = btBodyScan(
+          qb, srcTab, grpIdx, p, "ref", p, false, nullptr, nullptr);
+      return s1 != nullptr &&
+             btBodyProjections(qb, p, s1, "val", p, "id", proj) &&
+             btBodyScan(qb, srcTab, grpIdx, p, "id", s1, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_LEFT_MIDDLE: {
+      const NdbQueryOperationDef *s = btBodyScan(
+          qb, srcTab, grpIdx, p, "ref", p, false, nullptr, nullptr);
+      const NdbQueryOperationDef *e =
+          s != nullptr
+              ? btBodyLookup(qb, srcTab, p, "id", s, true, nullptr, nullptr)
+              : nullptr;
+      return e != nullptr &&
+             btBodyProjections(qb, p, s, "val", e, "val", proj) &&
+             btBodyLookup(qb, srcTab, e, "grp", e, true, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_LOOKUP_BELOW_CTE: {
+      const NdbQueryOperationDef *m =
+          btBodyCteLookup(qb, virtTab, p, "ref", p, false, nullptr, nullptr);
+      return m != nullptr &&
+             btBodyProjections(qb, p, m, "total", p, "id", proj) &&
+             btBodyLookup(qb, srcTab, p, "id", m, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_CTE_BELOW_LOOKUP: {
+      const NdbQueryOperationDef *d =
+          btBodyLookup(qb, srcTab, p, "id", p, false, nullptr, nullptr);
+      return d != nullptr &&
+             btBodyProjections(qb, p, d, "val", p, "id", proj) &&
+             btBodyCteLookup(qb, virtTab, p, "ref", d, left, proj, &agg) !=
+                 nullptr;
+    }
+  }
+  return false;
+}
+
+static int btRunBodyQuery(Ndb *ndb, const NdbQueryDef *queryDef,
+                          Uint32 bodyRootOpNo, BtMoveResult res[BT_CLASSES]);
+
+/* 0 = result in res, -1 = FAILED printed. */
+static int
+runBodyQuery(Ndb *ndb, const BtBodyShape &shape, BtMoveResult res[BT_CLASSES])
+{
+  btMoveClear(res);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  dict->invalidateTable(BT_SRC_TABLE);
+  dict->invalidateTable(BT_VIRT_TABLE);
+  dict->invalidateTable(BT_PARENT_TABLE);
+  dict->invalidateTable(BT_BODY_VIRT_TABLE);
+  const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
+  const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
+  const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
+  const NdbDictionary::Table *bodyTab   = dict->getTable(BT_BODY_VIRT_TABLE);
+  const NdbDictionary::Index *grpIdx =
+      dict->getIndex(BT_SRC_GRP_INDEX, BT_SRC_TABLE);
+  if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr ||
+      bodyTab == nullptr || grpIdx == nullptr) {
+    printf("FAILED (table or index lookup: %s)\n",
+           dict->getNdbError().message);
+    return -1;
+  }
+
+  const bool usesCte0 = shape.kind == BODY_LOOKUP_BELOW_CTE ||
+                        shape.kind == BODY_CTE_BELOW_LOOKUP;
+  const bool cteLeaf = shape.kind == BODY_CTE_BELOW_LOOKUP;
+  const NdbDictionary::Table *leafTab = cteLeaf ? virtTab : srcTab;
+  NdbAggregator cteAgg0(srcTab);
+  if (usesCte0 && !buildCteAgg(cteAgg0)) {
+    printf("FAILED (cteAgg build)\n");
+    return -1;
+  }
+  NdbAggregator bodyAgg(leafTab);
+  if (!btBodyBuildAgg(shape, bodyAgg, parentTab->getColumn("cls"),
+                      parentTab->getColumn("id"), srcTab->getColumn("val"),
+                      virtTab->getColumn("total"))) {
+    printf("FAILED (bodyAgg: %s)\n", bodyAgg.GetError().err_msg_);
+    return -1;
+  }
+
+  NdbQueryBuilder *qb = NdbQueryBuilder::create();
+  if (qb == nullptr) {
+    printf("FAILED (NdbQueryBuilder::create)\n");
+    return -1;
+  }
+  if (usesCte0 && !btDefineCte(qb, srcTab, cteAgg0, 0)) {
+    qb->destroy();
+    return -1;
+  }
+  /* The body's CTE follows cte0, or is the only one. */
+  const Uint32 bodyCteId = usesCte0 ? 1 : 0;
+  qb->beginCteSubtree(bodyCteId);
+  const NdbQueryTableScanOperationDef *p = qb->scanTable(parentTab);
+  if (p == nullptr ||
+      !btBodyChain(qb, shape, srcTab, virtTab, grpIdx, p, bodyAgg)) {
+    printf("FAILED (body build: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->endCteSubtree();
+  if (qb->defineCte(bodyCteId, leafTab, bodyAgg,
+                    /*depMask=*/usesCte0 ? 1 : 0) != 0) {
+    printf("FAILED (defineCte %u: %s)\n", bodyCteId,
+           qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  if (qb->scanCte(bodyCteId, BT_BODY_COLS, bodyTab, nullptr) == nullptr) {
+    printf("FAILED (scanCte %u: %s)\n", bodyCteId, qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  const NdbQueryDef *queryDef = qb->prepare(ndb);
+  if (queryDef == nullptr) {
+    printf("FAILED (prepare: %s)\n", qb->getNdbError().message);
+    qb->destroy();
+    return -1;
+  }
+  qb->destroy();
+  /* cte0's scan and leaf are operations 0 and 1 */
+  return btRunBodyQuery(ndb, queryDef, usesCte0 ? 2 : 0, res);
+}
+
+/* Runs queryDef with the body's scan, operation bodyRootOpNo, in batches
+ * of BT_ROOT_BATCH rows, and reads the rows of the main query's scan of
+ * the CTE into res.  queryDef is destroyed.  0 = result in res, -1 =
+ * FAILED printed. */
+static int
+btRunBodyQuery(Ndb *ndb, const NdbQueryDef *queryDef, Uint32 bodyRootOpNo,
+               BtMoveResult res[BT_CLASSES])
+{
+  static const char *const cols[BT_BODY_COLS] = {
+      "cls", "cnt", "c0", "s0", "c1", "s1", "c2", "s2" };
+  btMoveClear(res);
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (startTransaction: %s)\n", ndb->getNdbError().message);
+    queryDef->destroy();
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (createQuery: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQueryOperation *bodyRoot = query->getQueryOperation(bodyRootOpNo);
+  if (bodyRoot == nullptr || bodyRoot->setBatchSize(BT_ROOT_BATCH) != 0) {
+    printf("FAILED (setBatchSize: %s)\n", query->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  NdbQueryOperation *mainOp =
+      query->getQueryOperation(queryDef->getNoOfOperations() - 1);
+  NdbRecAttr *ra[BT_BODY_COLS];
+  for (Uint32 i = 0; i < BT_BODY_COLS; i++) {
+    ra[i] = mainOp != nullptr ? mainOp->getValue(cols[i]) : nullptr;
+    if (ra[i] == nullptr) {
+      printf("FAILED (getValue %s: %s)\n", cols[i],
+             query->getNdbError().message);
+      trans->close(); queryDef->destroy();
+      return -1;
+    }
+  }
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    trans->close(); queryDef->destroy();
+    return -1;
+  }
+  int rc = 0;
+  NdbQuery::NextResultOutcome outcome;
+  while ((outcome = query->nextResult(true)) == NdbQuery::NextResult_gotRow) {
+    const Int32 c = ra[0]->int32_value();
+    if (c < 0 || c >= Int32(BT_CLASSES) || res[c].seen) {
+      printf("FAILED (unexpected CTE row cls=%d)\n", c);
+      rc = -1;
+      break;
+    }
+    BtMoveResult &r = res[c];
+    r.seen = true;
+    r.rows = ra[1]->isNULL() ? -1 : ra[1]->int64_value();
+    for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+      const NdbRecAttr *hits = ra[2 + 2 * v];
+      const NdbRecAttr *sum = ra[3 + 2 * v];
+      r.hits[v] = hits->isNULL() ? -1 : hits->int64_value();
+      r.sumNull[v] = sum->isNULL() != 0;
+      r.sum[v] = r.sumNull[v] ? 0 : sum->int64_value();
+    }
+    V("  cls=%d COUNT(*)=%lld", c, (long long)r.rows);
+    for (Uint32 v = 0; v < BT_MOVE_VALUES; v++) {
+      V(" %lld/%lld%s", (long long)r.hits[v], (long long)r.sum[v],
+        r.sumNull[v] ? "(NULL)" : "");
+    }
+    V("\n");
+  }
+  if (rc == 0 && outcome == NdbQuery::NextResult_error) {
+    printf("FAILED (nextResult: %d %s)\n", query->getNdbError().code,
+           query->getNdbError().message);
+    rc = -1;
+  }
+  query->close();
+  trans->close();
+  queryDef->destroy();
+  return rc;
+}
+
+static int
+runBodyShapes(Ndb *ndb, const char *tag, const BtBodyShape *shapes,
+              Uint32 count)
+{
+  for (Uint32 s = 0; s < count; s++) {
+    const BtBodyShape &shape = shapes[s];
+    BtMoveResult exp[BT_CLASSES];
+    BtMoveResult act[BT_CLASSES];
+    btBodyExpected(shape, exp);
+    if (runBodyQuery(ndb, shape, act) != 0) {
+      return -1;
+    }
+    char what[160];
+    snprintf(what, sizeof(what), "%s CTE body %s, %s leaf", tag,
+             btBodyTree(shape.kind), shape.left ? "LEFT" : "INNER");
+    if (btBodyCompare(what, shape, exp, act) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static const BtBodyShape g_bodyLookups[] = {
+    { BODY_LOOKUPS, /*left=*/false },
+    { BODY_LOOKUPS, /*left=*/true },
+};
+static const BtBodyShape g_bodyScanBelowLookup[] = {
+    { BODY_SCAN_BELOW_LOOKUP, /*left=*/false },
+    { BODY_SCAN_BELOW_LOOKUP, /*left=*/true },
+};
+static const BtBodyShape g_bodyLookupBelowScan[] = {
+    { BODY_LOOKUP_BELOW_SCAN, /*left=*/false },
+    { BODY_LOOKUP_BELOW_SCAN, /*left=*/true },
+};
+static const BtBodyShape g_bodyScanBelowScan[] = {
+    { BODY_SCAN_BELOW_SCAN, /*left=*/false },
+    { BODY_SCAN_BELOW_SCAN, /*left=*/true },
+};
+static const BtBodyShape g_bodyLeftMiddle[] = {
+    { BODY_LEFT_MIDDLE, /*left=*/true },
+};
+static const BtBodyShape g_bodyLookupBelowCte[] = {
+    { BODY_LOOKUP_BELOW_CTE, /*left=*/false },
+    { BODY_LOOKUP_BELOW_CTE, /*left=*/true },
+};
+static const BtBodyShape g_bodyCteBelowLookup[] = {
+    { BODY_CTE_BELOW_LOOKUP, /*left=*/false },
+    { BODY_CTE_BELOW_LOOKUP, /*left=*/true },
+};
+
+static int
+runBodyTest(Ndb *ndb, int number, const char *title,
+            const BtBodyShape *shapes, Uint32 count)
+{
+  printf("Test %d: %s ... ", number, title);
+  fflush(stdout);
+  char tag[16];
+  snprintf(tag, sizeof(tag), "Test %d", number);
+  if (runBodyShapes(ndb, tag, shapes, count) != 0) {
+    return -1;
+  }
+  printf("OK\n");
+  return 0;
+}
+
+static int
+testCteBodyLookups(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 23, "CTE body, a lookup below a lookup",
+                     g_bodyLookups, 2);
+}
+
+static int
+testCteBodyScanBelowLookup(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 24, "CTE body, an index scan below a lookup",
+                     g_bodyScanBelowLookup, 2);
+}
+
+static int
+testCteBodyLookupBelowScan(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 25, "CTE body, a lookup below an index scan",
+                     g_bodyLookupBelowScan, 2);
+}
+
+static int
+testCteBodyScanBelowScan(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 26, "CTE body, an index scan below an index scan",
+                     g_bodyScanBelowScan, 2);
+}
+
+static int
+testCteBodyLeftMiddle(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 27,
+                     "CTE body, a LEFT lookup between an index scan and a "
+                     "LEFT leaf",
+                     g_bodyLeftMiddle, 1);
+}
+
+static int
+testCteBodyLookupBelowCte(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 28, "CTE body, a lookup below a CTE lookup",
+                     g_bodyLookupBelowCte, 2);
+}
+
+static int
+testCteBodyCteBelowLookup(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 29, "CTE body, a CTE lookup below a lookup",
+                     g_bodyCteBelowLookup, 2);
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -3247,6 +3968,13 @@ static const TestEntry g_tests[] = {
     { 20, testCteLookupMovedMiddle },
     { 21, testCteLookupMovedSingleGroup },
     { 22, testCteLookupMovedCap2 },
+    { 23, testCteBodyLookups },
+    { 24, testCteBodyScanBelowLookup },
+    { 25, testCteBodyLookupBelowScan },
+    { 26, testCteBodyScanBelowScan },
+    { 27, testCteBodyLeftMiddle },
+    { 28, testCteBodyLookupBelowCte },
+    { 29, testCteBodyCteBelowLookup },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 

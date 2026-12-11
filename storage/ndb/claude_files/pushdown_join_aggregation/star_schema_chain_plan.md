@@ -64,7 +64,8 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   off the chain that the rule before kept on it; MTR sa-29 to sa-39 and
   `spj_cte_lookup_beside_chain` cb-4 (§4.5). Written 2026-12-11, not yet
   run.
-- **Open, features.** Chaining in CTE bodies (§4.6, Phase 4), join
+- **Open, features.** Chaining in CTE bodies (§4.6, Phase 4; block tests
+  `testCteNdbApiOuterJoin` 23-29 written 2026-12-11, not yet run), join
   reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -797,25 +798,53 @@ cb-12..17).
 
 ### 4.6 Phase 4: chaining in CTE bodies
 
-**Today.** `build_cte_scopes` (RonSQLPreparer.cpp:11174) plans a body
+**Today.** `build_cte_scopes` (RonSQLPreparer.cpp:11179) plans a body
 without chaining, so a body whose aggregation reads a table that is not an
 ancestor of its last table gets the same emit error. `d3727cf994d` made a
 body with a lookup beside its path run (cb-5, cb-6).
 
 **Change.** Call `chainForAggregation(scope->join_plan)` between
-`promote_left_to_inner_for_where(*scope)` (:11221) and
-`assign_child_index_bounds(*scope)` (:11224) when the body aggregates and
+`promote_left_to_inner_for_where(*scope)` (:11226) and
+`assign_child_index_bounds(*scope)` (:11229) when the body aggregates and
 has more than two tables. A body's linked values are registered after
-`compile()` (`build_cte_linked_projections`, :7537), so their order needs
+`compile()` (`build_cte_linked_projections`, :7543), so their order needs
 no change. G1 (§4.1) covers bodies the same way. Unchanged: a scan below a
 CTE scan root stays refused (`validate_cte_execution_shapes`).
+`chainForAggregation` now makes the moves of every phase (1a, 2(a)-(c),
+3), so a body gets all of them.
 
-Risk: a moved scan in a body is untested (`T_CTE_INDIRECT_FEED`, the body's
-scan shares and fragments).
+Risk: no block test ran a chain in a body. In a body every real table is
+`T_CTE_SCAN`, the tables above the last one return their rows to DBSPJ
+(`T_CTE_INDIRECT_FEED`), CTE lookups go one per row, and the body's scans
+are started by the CTE scheduling, not by DBTC. One block test had a
+body of three tables (`testCteNdbApi` Test 14: a scan, a CTE lookup, a
+lookup keyed from it), none with a key from two levels up or a scan below
+another table.
 
-**Tests**: body versions of sa-2 and sa-3 (lookups) and sa-8 (a scan below
-a lookup), and cb-5/cb-6 with the aggregation reading the table beside the
-path, as value compares.
+**Block tests, written 2026-12-11, not yet run**:
+`testCteNdbApiOuterJoin` 23-29, each move as the body of a CTE that the
+main query scans (`scanCte`). The body's scan of `oj_bt_parent` (3000
+rows, batches of 64) is the root; every op is pinned below the one
+before it, the keys of the moved ones come from the root, and the leaf
+groups by `p.cls` and reads every table above it (COUNT and SUM of three
+values). d and e are lookups of `oj_bt_src`, s an equality scan of a new
+ordered index on its `grp` (two rows a key below 500, none above), m a
+lookup of cte0:
+- Test 23, 1a: `p -> d(p.ref) -> e(p.id)`;
+- Test 24, 2(a): `p -> d(p.id) -> s(p.ref)`;
+- Test 25, 2(b): `p -> s(p.ref) -> e(p.id)`;
+- Test 26, 2(c): `p -> s1(p.ref) -> s2(p.id)`;
+- Test 27: `p -> s -> e (LEFT) -> f (LEFT, keyed from e)`, the NULL rows
+  of a LEFT lookup in the middle below a scan, from DBSPJ's sweep;
+- Test 28, 3: `p -> m(p.ref) -> e(p.id)`;
+- Test 29, 3 second half: `p -> d(p.id) -> m(p.ref)`.
+Each but Test 27 with the leaf INNER and LEFT. The expected results are
+computed from the data.
+
+**MTR tests** after the rule: body versions of sa-2 and sa-3 (lookups),
+sa-8 (a scan below a lookup) and the later phases' cases, and cb-5/cb-6
+with the aggregation reading the table beside the path, as value
+compares.
 
 ### 4.7 Phase 5: join reordering (a decision)
 
@@ -851,9 +880,10 @@ That work is tracked there.
    `1688adcbaa1`; the first half of the rule (a lookup moves below an
    INNER CTE lookup) written the same day, tested 2026-12-11; block tests
    18-22 passed 2026-12-11, the second half (a CTE lookup that moves)
-   written the same day, not yet run. Then Phase 4, with its block test
-   or MTR cases first.
-6. Phase 5 when decided.
+   written the same day, not yet run.
+6. Phase 4: block tests 23-29 written 2026-12-11, not yet run; the rule
+   and its MTR cases after they pass.
+7. Phase 5 when decided.
 
 Decisions made:
 - §4.3: every lookup the rule allows moves below a scan, (a)
