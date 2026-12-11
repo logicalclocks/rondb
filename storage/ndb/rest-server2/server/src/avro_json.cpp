@@ -421,7 +421,9 @@ inline bool putTime(std::vector<char> &out, std::int64_t sec,
   unsigned mo, d;
   civilFromDays(days, y, mo, d);
   if (y < 0 || y > 9999) return false;
-  char buf[48];
+  /* gcc's -Wformat-truncation sizes an int and five unsigned conversions
+   * at 68 bytes, 61 when it knows the year has four digits. */
+  char buf[72];
   int n = std::snprintf(buf, sizeof(buf), "\"%04d-%02u-%02uT%02u:%02u:%02u",
                         static_cast<int>(y), mo, d,
                         static_cast<unsigned>(sod / 3600),
