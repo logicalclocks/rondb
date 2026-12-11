@@ -11224,6 +11224,24 @@ RonSQLPreparer::build_cte_scopes()
     if (cte->stmt->is_single_row_cte)
       enforce_single_row_cte_body(cte, *scope);
     promote_left_to_inner_for_where(*scope);
+    // star_schema_chain_plan.md Phase 4: the tables of an aggregating body
+    // are chained as the main query's are in load_join(), so that the
+    // body's aggregation reads them through the ancestors of its last
+    // table.  After the promotion above, which fixes the match types the
+    // chain depends on, and before the index bounds are assigned; the
+    // body's linked projections are registered after compile()
+    // (build_cte_linked_projections).  Only below a real table: with a
+    // CTE scan for root DBSPJ sends no NULL-extended rows for a LEFT
+    // lookup in the middle of the body (Dbspj::validateAggregateFlags
+    // marks the ancestors in a body with a fragment scan for root), and
+    // no block test moves an op there.
+    if (scope->agg != NULL &&
+        scope->join_plan.num_ops > 2 &&
+        scope->join_plan.ops[0].type != JoinOp::CTE_SCAN &&
+        scope->join_plan.ops[0].type != JoinOp::CTE_LOOKUP)
+    {
+      QueryPlanner::chainForAggregation(scope->join_plan);
+    }
     // child_bounds: constant bounds on multi-op CTE-body child index
     // scans (no-op for single-op bodies — the loop starts at op 1).
     assign_child_index_bounds(*scope);
@@ -11596,11 +11614,11 @@ RonSQLPreparer::validate_cte_execution_shapes()
  * RonSQL accepted such a join whenever the aggregation read no column of
  * the scan.  chainForAggregation moves a scan onto the path where it can
  * (an INNER or LEFT index scan written after lookups or after an INNER
- * index scan, star_schema_chain_plan.md Phase 2(a) and 2(c)); what is
- * still off the path, below a LEFT scan or in a CTE body, is refused
- * here, before anything is compiled.  Lookups off the path stay: an
- * INNER one runs before the scans and its miss stops the row, a LEFT one
- * has at most one row.  The leaves of a multi-leaf
+ * index scan, star_schema_chain_plan.md Phase 2(a) and 2(c), in the main
+ * query and, Phase 4, in the body of a CTE); what is still off the path,
+ * below a LEFT op, is refused here, before anything is compiled.  Lookups
+ * off the path stay: an INNER one runs before the scans and its miss
+ * stops the row, a LEFT one has at most one row.  The leaves of a multi-leaf
  * aggregation (merged select-list subqueries) are beside each other by
  * design.  DBSPJ refuses the same trees from other NDB API users
  * (DbspjErr::OffPathAggScan, 20026).
@@ -11642,12 +11660,9 @@ RonSQLPreparer::check_scans_on_aggregation_path(const JoinPlan& plan,
         ") is neither '" + plan.ops[leaf].alias.c_str() + "', the last"
         " table, on which the aggregation runs, nor joined above it, so its"
         " rows would not take part in the aggregation.  Write '" + alias +
-        "' as the last table when the tables after it are lookups; " +
-        (body == NULL
-             ? "a table written after a LEFT JOIN of a scanned table is"
-               " not joined below it."
-             : "in the body of a CTE a table written after a scanned"
-               " table is not joined below it.");
+        "' as the last table when the tables after it are lookups; a table"
+        " written after a LEFT JOIN of a scanned table is not joined below"
+        " it.";
     throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED, msg);
   }
 }

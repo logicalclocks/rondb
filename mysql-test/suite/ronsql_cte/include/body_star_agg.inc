@@ -35,6 +35,10 @@
 # them hangs below them too (customer, nation, CTE), unless that keeps a
 # later table off the chain, which would then be beside it (sa-38, sa-39).
 #
+# Phase 4: the body of an aggregating CTE whose root is a real table is
+# chained the same way (sa-40 to sa-48, each move of the phases above in
+# a body; the plan pins are on the body's plan).
+#
 # Local tables:
 #   sa_partsupp: (ps_partkey, ps_suppkey) hash PK, the pairs of part x
 #                supplier with MOD(partkey + suppkey, 4) <> 0, so the
@@ -158,10 +162,27 @@
 #      the scan written after it could not follow it
 #   39 sa-31 with nation LEFT: nation stays below customer, since os could
 #      not follow it
+#   40 Phase 4, was the rejection sa-P7: sa-21's tables in a CTE body,
+#      c -> o -> n, nation keyed from c below the scan of orders (2(b))
+#   41 a body with lookups only: o -> c -> cl, cl keyed on the nullable
+#      o_clerk below c, the body's aggregation on cl grouping by c (1a)
+#   42 o -> c -> s (LEFT), supplier keyed on o_custkey below c, a key
+#      without a row for the customers above 50 (1a, LEFT leaf)
+#   43 c -> n -> o, the scan of orders keyed from c below nation (2(a))
+#   44 c -> n -> o (LEFT), the LEFT scan of orders by o_clerk below nation
+#      (2(a)): customers 41..300 are no order's clerk
+#   45 c -> o -> e, the scan of sa_evt keyed from c below the scan of
+#      orders (2(c))
+#   46 c -> oc -> n, nation below a CTE lookup (3), one lookup per row in a
+#      body
+#   47 c -> n -> oc, the CTE lookup below nation (3, second half)
+#   48 c -> o -> s (LEFT) -> n (LEFT, keyed from s): a LEFT lookup moved
+#      below a scan, in the middle, its NULL rows from DBSPJ's sweep
+#      (testCteNdbApiOuterJoin Test 27)
 #   P1 rejection: a LEFT JOIN in the middle stops the chain, and the
 #      aggregation reads a dimension after it (put LEFT JOINs last)
 #   P6 rejection: an index scan does not move below a LEFT lookup
-#   P5, P7: guard G1 (plan §4.1).  A scan beside the path to the last
+#   P5: guard G1 (plan §4.1).  A scan beside the path to the last
 #      table is not joined as SQL joins it, even when the aggregation
 #      reads none of its columns: beside a lookup leaf DBSPJ never runs
 #      it, beside a scan leaf the leaf is not multiplied by its rows.
@@ -169,7 +190,6 @@
 #      where mysqld has 7730)
 #   P5 rejection: sa-24 with a LEFT index scan (stays refused: the leaf
 #      cannot move below a LEFT op)
-#   P7 rejection: sa-21's tables in a CTE body, which is not chained
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -1063,6 +1083,167 @@ LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 JOIN os ON os.ck = c.c_custkey;|
 --source suite/ronsql/include/ronsql_check.inc
 
+--echo
+--echo === sa-40: Phase 4, nation below the scan of orders in a CTE body ===
+# Was the rejection sa-P7: sa-21's tables in a CTE body.  The body is
+# chained as the main query: nation, keyed from customer, moves below the
+# scan of orders, so the body's aggregation runs on nation once for each
+# order.  Before Phase 4 nation stayed beside the scan and G1 refused the
+# body.  Every customer has 5 orders, keys c_custkey + 300 * j.
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] PK_LOOKUP nation AS n  <- o|
+let $QUERY=
+WITH sp7 AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+                    SUM(o.o_orderkey) AS ks
+             FROM customer AS c
+             JOIN orders AS o ON o.o_custkey = c.c_custkey
+             JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+             GROUP BY n.n_regionkey)
+SELECT sp7.rk, sp7.cnt, sp7.ks FROM sp7;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-41: Phase 4, a lookup below a lookup in a CTE body ===
+# cl, keyed from orders on o_clerk, moves below c, so the body's
+# aggregation on cl groups by a column of c.  The orders with a NULL
+# clerk (every seventh) send no lookup and drop out.
+let $explain_greps=
+[INNER] PK_LOOKUP customer AS c  <- o
+[INNER] PK_LOOKUP customer AS cl  <- c|
+let $QUERY=
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+                  SUM(cl.c_nationkey) AS scl
+           FROM orders AS o
+           JOIN customer AS c ON c.c_custkey = o.o_custkey
+           JOIN customer AS cl ON cl.c_custkey = o.o_clerk
+           GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.scl FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-42: Phase 4, a LEFT lookup below a lookup in a CTE body ===
+# supplier, keyed from orders on o_custkey, moves below c.  The orders of
+# the customers above 50 find no supplier and get a NULL-extended row.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- c|
+let $QUERY=
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS ms, SUM(s.s_nationkey) AS sn
+           FROM orders AS o
+           JOIN customer AS c ON c.c_custkey = o.o_custkey
+           LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+           GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.ms, b.sn FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-43: Phase 4, an index scan below a lookup in a CTE body ===
+# sa-8 in a body: the scan of orders, keyed from customer, moves below
+# nation and the body's aggregation on orders reads nation.
+let $explain_greps=
+[INNER] PK_LOOKUP nation AS n  <- c
+[INNER] INDEX_SCAN orders AS o  <- n|
+let $QUERY=
+WITH b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+                  SUM(o.o_shippriority) AS sp, MAX(o.o_orderkey) AS mk
+           FROM customer AS c
+           JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           JOIN orders AS o ON o.o_custkey = c.c_custkey
+           GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sp, b.mk FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-44: Phase 4, a LEFT index scan below a lookup in a CTE body ===
+# The scan of orders by o_clerk moves below nation.  Customers 1..40 are
+# the clerk of some orders; the 52 others of each region give a
+# NULL-extended row.
+let $explain_greps=
+[LEFT JOIN] INDEX_SCAN orders AS o  <- n|
+let $QUERY=
+WITH b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+                  COUNT(o.o_orderkey) AS mo, SUM(o.o_orderkey) AS ks
+           FROM customer AS c
+           JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey
+           GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.mo, b.ks FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-45: Phase 4, an index scan below an index scan in a CTE body ===
+# sa-24 in a body: sa_evt, keyed from customer, moves below the scan of
+# orders, so each event of a customer counts once for each of the
+# customer's orders above 1300 (customers 101..300 have one).
+let $explain_greps=
+[INNER] INDEX_SCAN orders AS o  <- c
+[INNER] INDEX_SCAN sa_evt AS e  <- o|
+let $QUERY=
+WITH b AS (SELECT e.e_day AS d, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+           FROM customer AS c
+           JOIN orders AS o ON o.o_custkey = c.c_custkey
+           JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+           WHERE o.o_orderkey > 1300
+           GROUP BY e.e_day)
+SELECT b.d, b.cnt, b.vs FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-46: Phase 4, a lookup below a CTE lookup in a CTE body ===
+# sa-27 in a body: nation, keyed from customer, moves below the lookup of
+# oc, which goes one per row in a body.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- c
+[INNER] PK_LOOKUP nation AS n  <- oc|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt, SUM(oc.late) AS sl
+           FROM customer AS c
+           JOIN oc ON oc.ck = c.c_custkey
+           JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sl FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-47: Phase 4, a CTE lookup below a lookup in a CTE body ===
+# sa-29 in a body: the lookup of oc, keyed from customer, moves below
+# nation.
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:oc AS oc  <- n|
+let $QUERY=
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+            FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+     b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt, SUM(oc.ks) AS sk
+           FROM customer AS c
+           JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           JOIN oc ON oc.ck = c.c_custkey
+           GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sk FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sa-48: Phase 4, a LEFT lookup moved below a scan, in the middle of a CTE body ===
+# supplier, keyed from customer, moves below the scan of orders, and
+# nation, keyed from supplier, follows it: a LEFT lookup in the middle
+# below a scan, whose NULL-extended rows (customers above 50) come from
+# DBSPJ's sweep and reach nation (testCteNdbApiOuterJoin Test 27).
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- o
+[LEFT JOIN] PK_LOOKUP nation AS n  <- s|
+let $QUERY=
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS ms, SUM(n.n_regionkey) AS sr
+           FROM customer AS c
+           JOIN orders AS o ON o.o_custkey = c.c_custkey
+           LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+           LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+           GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
 DELIMITER ;|
 
 --echo
@@ -1089,14 +1270,6 @@ DELIMITER ;|
 # of orders.
 --error 1
 --exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'SELECT e.e_day, COUNT(*) AS cnt, SUM(e.e_val) AS vs FROM customer AS c LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey JOIN sa_evt AS e ON e.e_cust = c.c_custkey GROUP BY e.e_day;' 2>&1
-
---echo
---echo === sa-P7 (rejection, G1): the tables of sa-21 in a CTE body ===
-# A CTE body is not chained (plan §4.6), so its last table, nation, is
-# beside the scan of orders.  Without sa-21's filter: the scan's rows
-# per customer are lost all the same.
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH sp7 AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt FROM customer AS c JOIN orders AS o ON o.o_custkey = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_regionkey) SELECT sp7.rk, sp7.cnt FROM sp7;' 2>&1
 
 --disable_query_log
 --disable_warnings

@@ -70,13 +70,13 @@ WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late FROM orders WHERE o_orderke
 cnt	keysum
 200	40100
 
-=== cb-5: CTE body with a filtered lookup beside its last table, aggregating main query ===
+=== cb-5: CTE body with a filtered lookup above its last table, aggregating main query ===
 == Explain Query ==
 == RonSQL plan ==
     Body root: TABLE_SCAN
       ├─ 0: [ROOT] TABLE_SCAN orders AS o
       ├─ 1: [INNER] PK_LOOKUP customer AS c2  <- o
-      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- o
+      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- c2
            ** Aggregation leaf **
 ├─ 0: [ROOT] TABLE_SCAN customer AS c
 ╰─ 1: [INNER] CTE_LOOKUP CTE:x AS x  <- c
@@ -95,7 +95,7 @@ cnt	ordsum
     Body root: TABLE_SCAN
       ├─ 0: [ROOT] TABLE_SCAN orders AS o
       ├─ 1: [INNER] PK_LOOKUP customer AS c2  <- o
-      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- o
+      ╰─ 2: [INNER] PK_LOOKUP customer AS c3  <- c2
            ** Aggregation leaf **
 ├─ 0: [ROOT] TABLE_SCAN customer AS c
 ╰─ 1: [INNER] CTE_LOOKUP CTE:x AS x  <- c
@@ -122,6 +122,26 @@ c_custkey	cnt
 27	5
 28	5
 29	5
+
+=== cb-7: CTE body with a filtered lookup that stays beside its last table, aggregating main query ===
+== Explain Query ==
+== RonSQL plan ==
+    Body root: TABLE_SCAN
+      ├─ 0: [ROOT] TABLE_SCAN orders AS o
+      ├─ 1: [LEFT JOIN] PK_LOOKUP customer AS c2  <- o
+      ├─ 2: [INNER] PK_LOOKUP customer AS c3  <- o
+      ╰─ 3: [LEFT JOIN] PK_LOOKUP nation AS n  <- c2
+           ** Aggregation leaf **
+├─ 0: [ROOT] TABLE_SCAN customer AS c
+╰─ 1: [INNER] CTE_LOOKUP CTE:x AS x  <- c
+     ** Aggregation leaf **
+== RonSQL ==
+cnt	ordsum
+60	300
+== MySQL ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_clerk JOIN customer AS c3 ON c3.c_custkey = o.o_custkey LEFT JOIN nation AS n ON n.n_nationkey = c2.c_nationkey WHERE c3.c_nationkey < 5 GROUP BY o.o_custkey) SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum FROM customer AS c JOIN x ON x.ck = c.c_custkey;
+cnt	ordsum
+60	300
 
 ##### Part B: strict comparison #####
 
@@ -205,7 +225,7 @@ FROM customer AS c JOIN nation AS n ON n.n_nationkey = c.c_nationkey JOIN oc ON 
 cnt	keysum
 200	40100
 
-=== cb-5: CTE body with a filtered lookup beside its last table, aggregating main query ===
+=== cb-5: CTE body with a filtered lookup above its last table, aggregating main query ===
 == Query ==
 WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o JOIN customer AS c2 ON c2.c_custkey = o.o_custkey JOIN customer AS c3 ON c3.c_custkey = o.o_custkey WHERE c2.c_nationkey < 5 GROUP BY o.o_custkey)
 SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum
@@ -252,6 +272,26 @@ c_custkey	cnt
 29	5
 3	5
 4	5
+
+=== cb-7: CTE body with a filtered lookup that stays beside its last table, aggregating main query ===
+== Query ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_clerk JOIN customer AS c3 ON c3.c_custkey = o.o_custkey LEFT JOIN nation AS n ON n.n_nationkey = c2.c_nationkey WHERE c3.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum
+FROM customer AS c JOIN x ON x.ck = c.c_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH x AS (SELECT o.o_custkey AS ck, COUNT(*) AS cnt FROM orders AS o LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_clerk JOIN customer AS c3 ON c3.c_custkey = o.o_custkey LEFT JOIN nation AS n ON n.n_nationkey = c2.c_nationkey WHERE c3.c_nationkey < 5 GROUP BY o.o_custkey)
+SELECT COUNT(*) AS cnt, SUM(x.cnt) AS ordsum
+FROM customer AS c JOIN x ON x.ck = c.c_custkey|
+cnt	ordsum
+60	300
 SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
 AS spj_cte_lookup_beside_chain_jit_fallback_delta;
 spj_cte_lookup_beside_chain_jit_fallback_delta

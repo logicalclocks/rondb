@@ -1434,6 +1434,283 @@ cnt	sl	ssp
 149	149	300
 == Explain Query ==
 
+=== sa-40: Phase 4, nation below the scan of orders in a CTE body ===
+== Query ==
+WITH sp7 AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+SUM(o.o_orderkey) AS ks
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey)
+SELECT sp7.rk, sp7.cnt, sp7.ks FROM sp7;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	ks
+0	300	225750
+1	300	224550
+2	300	224850
+3	300	225150
+4	300	225450
+== Explain Query ==
+
+=== sa-41: Phase 4, a lookup below a lookup in a CTE body ===
+== Query ==
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+SUM(cl.c_nationkey) AS scl
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+JOIN customer AS cl ON cl.c_custkey = o.o_clerk
+GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.scl FROM b;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	cnt	scl
+0	52	482
+1	52	514
+10	51	476
+11	52	539
+12	52	591
+13	51	619
+14	51	505
+15	52	467
+16	51	507
+17	51	568
+18	52	623
+19	52	525
+2	51	553
+20	51	481
+21	51	517
+22	52	591
+23	51	624
+24	51	510
+3	51	614
+4	52	520
+5	52	467
+6	51	502
+7	51	563
+8	52	623
+9	51	520
+== Explain Query ==
+
+=== sa-42: Phase 4, a LEFT lookup below a lookup in a CTE body ===
+== Query ==
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS ms, SUM(s.s_nationkey) AS sn
+FROM orders AS o
+JOIN customer AS c ON c.c_custkey = o.o_custkey
+LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.ms, b.sn FROM b;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	cnt	ms	sn
+0	60	10	0
+1	60	10	10
+10	60	10	100
+11	60	10	110
+12	60	10	120
+13	60	10	130
+14	60	10	140
+15	60	10	150
+16	60	10	160
+17	60	10	170
+18	60	10	180
+19	60	10	190
+2	60	10	20
+20	60	10	200
+21	60	10	210
+22	60	10	220
+23	60	10	230
+24	60	10	240
+3	60	10	30
+4	60	10	40
+5	60	10	50
+6	60	10	60
+7	60	10	70
+8	60	10	80
+9	60	10	90
+== Explain Query ==
+
+=== sa-43: Phase 4, an index scan below a lookup in a CTE body ===
+== Query ==
+WITH b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+SUM(o.o_shippriority) AS sp, MAX(o.o_orderkey) AS mk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sp, b.mk FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	sp	mk
+0	300	0	1500
+1	300	300	1496
+2	300	600	1497
+3	300	900	1498
+4	300	1200	1499
+== Explain Query ==
+
+=== sa-44: Phase 4, a LEFT index scan below a lookup in a CTE body ===
+== Query ==
+WITH b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt,
+COUNT(o.o_orderkey) AS mo, SUM(o.o_orderkey) AS ks
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+LEFT JOIN orders AS o ON o.o_clerk = c.c_custkey
+GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.mo, b.ks FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	mo	ks
+0	309	257	193243
+1	310	258	194145
+2	309	257	192042
+3	309	257	192944
+4	309	257	192341
+== Explain Query ==
+
+=== sa-45: Phase 4, an index scan below an index scan in a CTE body ===
+== Query ==
+WITH b AS (SELECT e.e_day AS d, COUNT(*) AS cnt, SUM(e.e_val) AS vs
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+JOIN sa_evt AS e ON e.e_cust = c.c_custkey
+WHERE o.o_orderkey > 1300
+GROUP BY e.e_day)
+SELECT b.d, b.cnt, b.vs FROM b;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+d	cnt	vs
+0	142	114513
+1	143	115356
+2	144	115900
+3	144	114644
+4	143	113587
+5	142	112829
+6	142	113671
+== Explain Query ==
+
+=== sa-46: Phase 4, a lookup below a CTE lookup in a CTE body ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt, SUM(oc.late) AS sl
+FROM customer AS c
+JOIN oc ON oc.ck = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sl FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	sl
+0	40	40
+1	40	40
+2	40	40
+3	40	40
+4	40	40
+== Explain Query ==
+
+=== sa-47: Phase 4, a CTE lookup below a lookup in a CTE body ===
+== Query ==
+WITH oc AS (SELECT o_custkey AS ck, COUNT(*) AS late, SUM(o_orderkey) AS ks
+FROM orders WHERE o_orderkey > 1300 GROUP BY o_custkey),
+b AS (SELECT n.n_regionkey AS rk, COUNT(*) AS cnt, SUM(oc.ks) AS sk
+FROM customer AS c
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+JOIN oc ON oc.ck = c.c_custkey
+GROUP BY n.n_regionkey)
+SELECT b.rk, b.cnt, b.sk FROM b;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	cnt	sk
+0	40	56100
+1	40	55940
+2	40	55980
+3	40	56020
+4	40	56060
+== Explain Query ==
+
+=== sa-48: Phase 4, a LEFT lookup moved below a scan, in the middle of a CTE body ===
+== Query ==
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS ms, SUM(n.n_regionkey) AS sr
+FROM customer AS c
+JOIN orders AS o ON o.o_custkey = c.c_custkey
+LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.sr FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	ms	sr
+F	500	85	175
+O	500	80	165
+P	500	85	160
+== Explain Query ==
+
 === sa-P1 (rejection): LEFT JOIN in the middle, dimension read after it ===
 Error handling: RPE
 ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
@@ -1445,7 +1722,3 @@ ronsql_cli caught exception: Aggregation references a column from a join branch 
 === sa-P5 (rejection, G1): scan leaf, a LEFT index scan beside it ===
 Error handling: RPE
 ronsql_cli caught exception: An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'e', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; a table written after a LEFT JOIN of a scanned table is not joined below it.
-
-=== sa-P7 (rejection, G1): the tables of sa-21 in a CTE body ===
-Error handling: RPE
-ronsql_cli caught exception: In the body of CTE 'sp7': An aggregating join with a table scanned beside the last table is not supported: 'o' (table orders) is neither 'n', the last table, on which the aggregation runs, nor joined above it, so its rows would not take part in the aggregation.  Write 'o' as the last table when the tables after it are lookups; in the body of a CTE a table written after a scanned table is not joined below it.

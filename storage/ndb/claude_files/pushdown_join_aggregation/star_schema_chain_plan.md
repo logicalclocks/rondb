@@ -69,9 +69,13 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   the parent rows it did not match, as the body's last table
   (`0e57668030a`) and in the middle (`a05add5ac3d`). RonSQL makes both
   without chaining; MTR `body_joins.inc` J21-J23 (§4.6).
-- **Open, features.** Chaining in CTE bodies (§4.6, Phase 4; block tests
-  `testCteNdbApiOuterJoin` 23-29 found the faults above, not yet rerun),
-  join reordering (§4.7, Phase 5, a decision).
+- **Phase 4, chaining in CTE bodies.** Block tests `testCteNdbApiOuterJoin`
+  23-29 (each move of the phases above in a CTE body) found the faults
+  above, not yet rerun. The rule: the body of an aggregating CTE whose
+  root is a real table is chained as the main query is; MTR sa-40 to
+  sa-48 (sa-P7 became sa-40) and `spj_cte_lookup_beside_chain` cb-5 to
+  cb-7 (§4.6). Written 2026-12-11, not yet run.
+- **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
   and copying one range's parameters per real-time break (§3.2).
@@ -808,12 +812,16 @@ without chaining, so a body whose aggregation reads a table that is not an
 ancestor of its last table gets the same emit error. `d3727cf994d` made a
 body with a lookup beside its path run (cb-5, cb-6).
 
-**Change.** Call `chainForAggregation(scope->join_plan)` between
+**Change (written 2026-12-11).** Call
+`chainForAggregation(scope->join_plan)` between
 `promote_left_to_inner_for_where(*scope)` (:11226) and
-`assign_child_index_bounds(*scope)` (:11229) when the body aggregates and
-has more than two tables. A body's linked values are registered after
+`assign_child_index_bounds(*scope)` (:11229) when the body aggregates,
+has more than two tables and has a real table for root (not a CTE scan:
+there `a05add5ac3d` sends no NULL rows for a LEFT lookup in the middle,
+and no block test moves an op). A body's linked values are registered after
 `compile()` (`build_cte_linked_projections`, :7543), so their order needs
-no change. G1 (§4.1) covers bodies the same way. Unchanged: a scan below a
+no change. G1 (§4.1) covers bodies the same way; its message for a body
+no longer says that a body is not chained. Unchanged: a scan below a
 CTE scan root stays refused (`validate_cte_execution_shapes`).
 `chainForAggregation` now makes the moves of every phase (1a, 2(a)-(c),
 3), so a body gets all of them.
@@ -870,10 +878,24 @@ case had: `body_joins.inc` J21-J23 compare them with mysqld (a key
 without a row at the last table, and a key without a row and a NULL key
 in the middle). Not yet rerun.
 
-**MTR tests** after the rule: body versions of sa-2 and sa-3 (lookups),
-sa-8 (a scan below a lookup) and the later phases' cases, and cb-5/cb-6
-with the aggregation reading the table beside the path, as value
-compares.
+**MTR** (written 2026-12-11, not yet run), value compares with pins on
+the body's plan, the expected rows computed from the data:
+- `body_star_agg.inc` sa-40 to sa-48, one move of each phase in a body:
+  sa-40 (was the rejection sa-P7, sa-21's tables in a body) nation below
+  the scan of orders (2(b)); sa-41 a lookup on the nullable `o_clerk`
+  below a lookup (1a); sa-42 a LEFT lookup with keys without a row below
+  a lookup (1a); sa-43 the scan of orders below nation (2(a), sa-8);
+  sa-44 a LEFT scan of orders by `o_clerk` below nation (2(a)); sa-45
+  sa_evt below the scan of orders (2(c), sa-24); sa-46 nation below a CTE
+  lookup and sa-47 a CTE lookup below nation (3); sa-48 a LEFT lookup
+  moved below a scan with a LEFT lookup keyed from it (Test 27);
+- `spj_cte_lookup_beside_chain`: in cb-5 and cb-6 c3 now hangs below c2
+  (re-pinned, retitled), and cb-7 keeps a filtered lookup beside a
+  body's path, as cb-5 had it before: c3 cannot move below the LEFT
+  lookup c2 written before it, and nation, keyed from c2, is the last
+  table (60 rows of x, 300 orders, as cb-5).
+No other recorded body plan changes (a replay of the walk over the
+printed plans), and sa-P7 was the only refusal of a body.
 
 ### 4.7 Phase 5: join reordering (a decision)
 
@@ -913,7 +935,7 @@ That work is tracked there.
 6. Phase 4: block tests 23-29 written 2026-12-11; they found two DBSPJ
    faults in the LEFT lookups of a CTE body, fixed the same day
    (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
-   and its MTR cases after they pass.
+   and its MTR cases written the same day, not yet run.
 7. Phase 5 when decided.
 
 Decisions made:
