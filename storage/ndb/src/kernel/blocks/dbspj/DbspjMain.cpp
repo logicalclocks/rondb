@@ -20569,11 +20569,22 @@ Uint32 Dbspj::parseDA(Build_context &ctx, Ptr<Request> requestPtr,
      * to DBSPJ, and a scan leaf beside it, below the same parent, was
      * never started and aggregated nothing (testJoinAggScanBelowLookup
      * X1).
+     *
+     * The same for such a lookup in a CTE body, which aggregates into
+     * its CTE: the nodes of a body never set RT_AGGREGATE, and a body
+     * is built before the main query that may set it.  A body that is
+     * not chained (its root is a CTE scan) has its INNER lookups beside
+     * the path to its aggregation leaf, and the plan starts the
+     * outer-joined branch, or the next INNER lookup, from their rows:
+     * "a JOIN o2 JOIN s LEFT JOIN c" in a body, s and c both keyed from
+     * o2, discarded the rows of s as unexpected (execTRANSID_AI), c
+     * never ran, and the CTE had no row (ronsql_cte_dd_batch_size bs-18).
      */
     const bool aggInnerLookupWithoutReads =
         treeNodePtr.p->m_info == &g_LookupOpInfo &&
-        (requestPtr.p->m_bits & Request::RT_AGGREGATE) != 0 &&
-        requestPtr.p->isScan() && ctx.m_cteSubtreeRemaining == 0 &&
+        ((requestPtr.p->m_bits & Request::RT_AGGREGATE) != 0 ||
+         ctx.m_cteSubtreeRemaining > 0) &&
+        requestPtr.p->isScan() &&
         (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_LEAF) == 0 &&
         (treeNodePtr.p->m_bits &
          (TreeNode::T_INNER_JOIN | TreeNode::T_FIRST_MATCH)) != 0;
