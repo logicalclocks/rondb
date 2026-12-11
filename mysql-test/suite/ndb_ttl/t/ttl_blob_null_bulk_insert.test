@@ -21,7 +21,8 @@
 # The last part checks the leak side: a multi-row NULL insert over two
 # expired 5-part rows must delete all their parts. Rows on the TTL=2
 # table expire 1-2 s after a NOW() write, so the rows that are read back
-# right away carry a later ttl_col.
+# right away carry a later ttl_col: 10 s ahead for the first two, which
+# then stay visible for 12 s, and an hour ahead for the re-insert.
 #
 # BLOB layout: 256 bytes inline in the base row + 2000-byte parts.
 #   10256 bytes = 256 + 5*2000 -> exactly 5 parts
@@ -98,8 +99,8 @@ CREATE TABLE test.tbl (
   ttl_col DATETIME,
   v       TEXT
 ) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
-INSERT INTO test.tbl VALUES (1, NOW() + INTERVAL 2 SECOND, REPEAT('a', 10256)),
-                            (2, NOW() + INTERVAL 2 SECOND, REPEAT('b', 10256));
+INSERT INTO test.tbl VALUES (1, NOW() + INTERVAL 10 SECOND, REPEAT('a', 10256)),
+                            (2, NOW() + INTERVAL 10 SECOND, REPEAT('b', 10256));
 SELECT id, LENGTH(v) FROM test.tbl ORDER BY id;
 --echo # part rows: 2 rows x 5 parts (= 20 across 2 replicas)
 SELECT SUM(fixed_elem_count) AS part_rows_x_replicas
@@ -108,7 +109,7 @@ SELECT SUM(fixed_elem_count) AS part_rows_x_replicas
                    FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/tbl');
 
 --let $ttl_wait_condition = SELECT COUNT(*) = 0 FROM test.tbl
---let $ttl_wait_timeout = 20
+--let $ttl_wait_timeout = 60
 --source suite/ndb_ttl/include/ttl_wait_expired.inc
 
 --echo # part rows before the NULL insert: still 20, expired but not purged
