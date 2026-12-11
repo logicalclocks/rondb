@@ -2960,11 +2960,14 @@ runMoveQuery(Ndb *ndb, const BtMoveShape &shape, BtMoveResult res[BT_CLASSES])
         m1 != nullptr ? qb->linkedValue(m1, "total") : nullptr;
     const NdbLinkedOperand *dVal =
         d != nullptr ? qb->linkedValue(d, "val") : nullptr;
+    /* An operand binds to one key only: m2 needs its own p.id, d has
+     * bound idKey */
+    const NdbQueryOperand *m2Key[] = { qb->linkedValue(p, "id"), nullptr };
     const NdbLinkedOperand *proj[] = { pCls, m1Total, dVal, nullptr };
     NdbQueryOptions m2Opts;
-    built = m1Total != nullptr && dVal != nullptr &&
+    built = m1Total != nullptr && dVal != nullptr && m2Key[0] != nullptr &&
             btMoveOptions(m2Opts, shape.cteLeft, d, proj, &mainAgg) &&
-            qb->lookupCte(1, 2, virtTab, idKey, &m2Opts) != nullptr;
+            qb->lookupCte(1, 2, virtTab, m2Key, &m2Opts) != nullptr;
     opsAfterRoot = 3;
   } else {
     /* p -> d -> m -> x, x the leaf */
