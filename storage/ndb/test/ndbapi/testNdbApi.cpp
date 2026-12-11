@@ -8029,7 +8029,8 @@ static void executeAfterCommitCallback(int res, NdbTransaction *,
 /*
  * Commits a write of row rowId, defines work on the committed transaction
  * and executes it. Fails unless the execute returns -1 with error code
- * expectedError.
+ * expectedError, and unless the transaction's error operation, when there
+ * is work, carries that code too.
  */
 static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
                                    int rowId, WorkAfterCommit work,
@@ -8086,6 +8087,16 @@ static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
           << " after the commit returned " << res << " with error " << err
           << ", expected -1 with error " << expectedError << endl;
     return NDBT_FAILED;
+  }
+  if (work != WacNone) {
+    const NdbOperation *errOp = trans->getNdbErrorOperation();
+    const int opErr = (errOp != nullptr) ? errOp->getNdbError().code : 0;
+    if (opErr != expectedError) {
+      g_err << "Execute of " << WorkAfterCommitName[work]
+            << " after the commit: the error operation has error " << opErr
+            << ", expected " << expectedError << endl;
+      return NDBT_FAILED;
+    }
   }
   return NDBT_OK;
 }
@@ -8600,7 +8611,8 @@ TESTCASE("IgnoreDisconnectFromInvalidNodeTypes",
 }
 TESTCASE("ExecuteAfterCommit",
          "Check that an execute of a key operation or scan defined on a "
-         "committed transaction fails with 4114, and of nothing with 0") {
+         "committed transaction fails with 4114, on the transaction and on "
+         "its error operation, and of nothing with 0") {
   STEP(runExecuteAfterCommit);
   FINALIZER(runClearTable);
 }

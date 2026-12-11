@@ -1371,6 +1371,29 @@ void NdbTransaction::executeAsynchPrepare(
           (theFirstOpInList != nullptr || m_theFirstScanOperation != nullptr ||
            m_firstQuery != nullptr)) {
         setErrorCode(4114);
+        /*
+         * The pending operations get the code too, and the first of them
+         * becomes the error operation. Left alone, a key operation keeps
+         * error 0, and a scan gets 4342 "Scan defined but not prepared"
+         * from executeCursor() in doSend(), since it is never finalised
+         * here, and becomes the error operation: the transaction then
+         * reports 4114 and its error operation 4342.
+         */
+        NdbOperation *tPendingOp = theFirstOpInList;
+        while (tPendingOp != nullptr) {
+          tPendingOp->theError.code = 4114;
+          tPendingOp = tPendingOp->next();
+        }
+        tPendingOp = m_theFirstScanOperation;
+        while (tPendingOp != nullptr) {
+          tPendingOp->theError.code = 4114;
+          tPendingOp = tPendingOp->next();
+        }
+        if (theFirstOpInList != nullptr) {
+          theErrorOperation = theFirstOpInList;
+        } else if (m_theFirstScanOperation != nullptr) {
+          theErrorOperation = m_theFirstScanOperation;
+        }
       } else if (theCommitStatus == NeedAbort) {
         /*
          * The transaction needs an abort, since an operation could not be
