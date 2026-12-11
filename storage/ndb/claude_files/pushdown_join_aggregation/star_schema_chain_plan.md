@@ -75,6 +75,12 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   root is a real table is chained as the main query is; MTR sa-40 to
   sa-48 (sa-P7 became sa-40) and `spj_cte_lookup_beside_chain` cb-5 to
   cb-7 (§4.6). Written 2026-12-11, not yet run.
+- **Open: CTE scan roots.** A LEFT lookup in the middle below a CTE scan,
+  in the main query or a body, gets its NULL-extended rows from a sweep
+  that reads the state of a fragment scan for its scan ancestor; a body
+  with a CTE scan for root gets no ancestor marks (`a05add5ac3d`) and is
+  not chained (Phase 4). Block tests `testCteNdbApiOuterJoin` 30-33
+  written 2026-12-11, not yet run (§4.6).
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -897,6 +903,37 @@ the body's plan, the expected rows computed from the data:
 No other recorded body plan changes (a replay of the walk over the
 printed plans), and sa-P7 was the only refusal of a body.
 
+**CTE scan roots (open).** Phase 4 leaves a body with a CTE scan for
+root unchained. Under a CTE scan only lookups can move (a scan below a
+CTE scan is refused), and an INNER-only chain there would be low risk;
+the gap is the NULL-extended rows of a LEFT lookup in the middle:
+- `Dbspj::handleAggAncestorComplete` reads `m_scanFrag_data` of the
+  lookup's nearest scan ancestor to decide when to sweep.  For a CTE
+  scan that member holds `m_cteScan_data` (a union in `TreeNode`), and a
+  CTE scan completes only at its end, where the sweep is built around
+  the batches of a fragment scan;
+- `a05add5ac3d` marks the ancestors of a body's leaf only when the body's
+  root is a fragment scan.
+The main query marks its ancestors whatever its root, so a main query
+such as `FROM cte LEFT JOIN t ON t.k = cte.x LEFT JOIN u ON u.k = t.y`
+reaches that sweep today, without chaining; whether it gives the right
+rows is not known.  A LEFT lookup as the last table is not affected: it
+gets its NULL rows from DBLQH (`0e57668030a` for a body).
+
+Block tests, written 2026-12-11, not yet run: `testCteNdbApiOuterJoin`
+30-33. The CTE scanned is pcte (`oj_bt_parent` grouped by `id`, 3000 rows,
+several batches); x is the lookup of `oj_bt_parent` on `m.grp`, which
+gives the GROUP BY column; e and f are lookups of `oj_bt_src`:
+- Test 30: `m -> x -> e(m.grp)`, e moved below x, INNER and LEFT, the
+  main query aggregating;
+- Test 31: `m -> x -> e (LEFT) -> f (LEFT, keyed from e)`, a LEFT lookup
+  in the middle below the CTE scan, the main query aggregating;
+- Tests 32 and 33: the same in the body of a second CTE whose root is the
+  CTE scan.
+Then: the sweep with a CTE scan ancestor (its batch and completion from
+the CTE scan's own state), the marks for such bodies, and the rule
+without the condition on the root, with MTR cases.
+
 ### 4.7 Phase 5: join reordering (a decision)
 
 `plan()` keeps the FROM order and makes the last table the leaf
@@ -935,7 +972,9 @@ That work is tracked there.
 6. Phase 4: block tests 23-29 written 2026-12-11; they found two DBSPJ
    faults in the LEFT lookups of a CTE body, fixed the same day
    (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
-   and its MTR cases written the same day, not yet run.
+   and its MTR cases written the same day, not yet run. Then CTE scan
+   roots: block tests 30-33 written 2026-12-11, not yet run; the sweep,
+   the marks and the rule after them.
 7. Phase 5 when decided.
 
 Decisions made:
