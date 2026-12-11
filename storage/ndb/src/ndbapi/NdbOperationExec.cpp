@@ -1301,10 +1301,10 @@ int NdbOperation::buildSignalsNdbRecord(Uint32 aTC_ConnectPtr, Uint64 aTransId,
      * are for the columns the insert leaves out (see
      * getBlobHandlesNdbRecordTTLInsert). Write a NULL head for each, as the
      * loop above does for the record's nullable blob columns: over an
-     * expired row the kernel runs the insert as an update and would keep
-     * the expired head. A column that is not nullable gets an empty head,
-     * and the insert then fails with 839 in NdbBlob::preExecute, since no
-     * value is set.
+     * expired row a data node from before ndbd_ttl_insert_as_insert runs
+     * the insert as an update that keeps the expired head. A column that is
+     * not nullable gets an empty head, and the insert then fails with 839
+     * in NdbBlob::preExecute, since no value is set.
      */
     if (tOpType == InsertRequest) {
       while (currentBlob != nullptr) {

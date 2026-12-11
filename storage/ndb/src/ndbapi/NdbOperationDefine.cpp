@@ -997,10 +997,11 @@ int NdbOperation::getBlobHandlesNdbRecordDelete(NdbTransaction *aCon,
 
 /*
   TTL related: an insert on a TTL table can land on an expired row that is
-  not purged yet. The kernel then runs it as an update, which keeps every
-  column the insert does not set. A blob column that the record or the mask
-  leaves out would keep the expired row's head and parts, and the new row
-  would read back the expired value.
+  not purged yet. The data node then runs it as an in-place update of that
+  row. For a blob column that the record or the mask leaves out, nobody
+  deletes the parts of the expired value. A data node from before
+  ndbd_ttl_insert_as_insert, or with such a replica, also keeps the column
+  itself: the new row would read back the expired value.
 
   So such an insert gets a blob handle for every blob column of the table.
   The handles for the columns it leaves out are created here, after the ones
