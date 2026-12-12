@@ -127,6 +127,15 @@ format, the API or `P_ATTRINFO`. The NDB API builds the shape already
 
 ### A1. DBSPJ: a CTE scan reports the end of each batch
 
+**Status:** written 2026-12-12 (`Dbspj::cte_scan_finishBatch`,
+`execCTE_SCAN_CONF`, the `feedsBlocks` cap in `setLocalBatchSizes`,
+`ndbd_support_cte_scan_scan_child` at 26.10.1;
+testCteNdbApiOuterJoin Tests 38 and 39); not yet built or tested.
+The block tests use the 3000-group CTE of Tests 30-37 in batches of
+64 rows, with the index scan below the lookup of the group's parent
+row, in the main query and in a CTE body, reading CTE 0 or CTE 1,
+and with an INNER lookup above it that drops rows.
+
 **Changes in DbspjMain.cpp:**
 1. **Report each batch.** When the last outstanding slot of a round
    finishes (`cte_scan_finishBatch`, `data.m_outstanding` reaches 0 with

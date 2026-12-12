@@ -1518,6 +1518,23 @@ ndbd_support_cte_lookup_batch(Uint32 x) {
 }
 
 /*
+ * A scan below a CTE scan (RONDB-1124, ronsql_release_plan.md A): DBSPJ
+ * reports the end of each batch of a CTE scan, so an index scan below it
+ * runs for the CTE rows of every batch.  Before, a CTE scan reported only
+ * the end of its last batch, and the ranges the scan below collected for
+ * the rows of the other batches were released unsent: the rows of every
+ * batch but the last were lost (finding F18).  RonSQL plans such a scan
+ * only when every data node has the fix.
+ */
+#define NDBD_CTE_SCAN_SCAN_CHILD_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+
+static inline
+bool
+ndbd_support_cte_scan_scan_child(Uint32 x) {
+  return x >= NDBD_CTE_SCAN_SCAN_CHILD_MIN_VERSION;
+}
+
+/*
  * Configurable fragsPerWorker for pushed-aggregation (JoinAgg) queries.
  * The API may bundle 2/4/8 root fragments per SPJ worker by encoding
  * log2(fragsPerWorker) in bits 16-17 of SCAN_TABREQ::storedProcId (see

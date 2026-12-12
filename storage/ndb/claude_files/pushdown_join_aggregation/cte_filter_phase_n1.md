@@ -2,6 +2,13 @@
 
 ## Status
 
+**Replaced by `ronsql_release_plan.md` A (RONDB-1124, 2026-12-12).**
+The cause was found in DBSPJ, not in the bound format, the NDB API or
+`P_ATTRINFO`: a CTE scan reported only the end of its last batch, so
+the ranges an index scan below it collected for the CTE rows of every
+other batch were released unsent (`Dbspj::cte_scan_finishBatch`).
+The text below is the plan of the time.
+
 **Plan, not yet implemented.**  Phase N.1 is the first sub-phase of
 the wrap-up phase scoped in `cte_filter_phase_n.md`.  Originally
 narrow ("fix Test 4 string-CTE re-aggregation"); widened after

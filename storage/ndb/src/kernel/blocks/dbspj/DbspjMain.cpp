@@ -3021,6 +3021,14 @@ void Dbspj::setLocalBatchSizes(Ptr<Request> requestPtr) {
       jam();
       CteScanData &data = treeNodePtr.p->m_cteScan_data;
       Uint32 cteRows = MAX(data.m_batchSize, LocalBatchRows);
+      if (feedsBlocks.get(treeNodePtr.p->m_node_no) &&
+          data.m_batchSize != 0 && data.m_batchSize < cteRows) {
+        /* RONDB-1124 (A1): an index scan below the CTE scan gets a block
+         * of values with every range, as below a fragment scan: the API's
+         * batch fits them in one request of that scan. */
+        jam();
+        cteRows = data.m_batchSize;
+      }
       if (cteRows > budget) {
         jam();
         cteRows = budget;
@@ -10668,12 +10676,30 @@ Uint32 Dbspj::cte_scan_sendBatch(Signal *signal, Ptr<Request> requestPtr,
  * A source batch holds one obligation until its reply and all rows arrive.
  * Do not send a close until that batch drains: its reply has the iterator
  * token and its row signals may still be in transit.
+ *
+ * RONDB-1124 (ronsql_release_plan.md A1): when that ends the batch, no
+ * part having a request outstanding, set the scan's completed bit, as a
+ * fragment scan does at the end of each batch.  The caller reports it
+ * (handleTreeNodeComplete): execCTE_SCAN_CONF when the reply came last,
+ * execTRANSID_AI when a row did.  An index scan below the CTE scan only
+ * collects the ranges of the CTE rows and sends them when its parent's
+ * batch is complete (scanFrag_parent_batch_complete).  The CTE scan set
+ * the bit only after its last batch (cte_scan_checkComplete), so at each
+ * other batch boundary cleanupBatch released the ranges unsent, and the
+ * rows of every batch but the last were lost (finding F18).  The nodes
+ * resumed when the CTE scan's batch is complete (TN_RESUME_NODE) were
+ * held back the same way.  cte_scan_execSCAN_NEXTREQ clears the bit for
+ * the next batch; TN_INACTIVE stays for the real end
+ * (cte_scan_checkComplete).  A close request sent here counts as
+ * outstanding, so it is checked after it.
+ *
+ * @return true when this ends a batch of the scan
  */
-void Dbspj::cte_scan_finishBatch(Signal *signal, Ptr<Request> requestPtr,
+bool Dbspj::cte_scan_finishBatch(Signal *signal, Ptr<Request> requestPtr,
                                    Ptr<TreeNode> treeNodePtr,
                                    CteScanData::NodeSlot &slot) {
   if (!slot.m_batchPending || slot.m_confPending ||
-      slot.m_rowsOutstanding != 0) return;
+      slot.m_rowsOutstanding != 0) return false;
   CteScanData &data = treeNodePtr.p->m_cteScan_data;
   ndbrequire(data.m_outstanding > 0 && requestPtr.p->m_outstanding > 0);
   slot.m_batchPending = false;
@@ -10686,6 +10712,13 @@ void Dbspj::cte_scan_finishBatch(Signal *signal, Ptr<Request> requestPtr,
                           slot.m_sourceNodeId, slot.m_ownerInstance,
                           slot.m_scanIterI);
   }
+  if (data.m_outstanding == 0 &&
+      treeNodePtr.p->m_state == TreeNode::TN_ACTIVE) {
+    jam();
+    requestPtr.p->m_completed_tree_nodes.set(treeNodePtr.p->m_node_no);
+    return true;
+  }
+  return false;
 }
 
 bool Dbspj::cte_scan_checkComplete(Ptr<Request> requestPtr,
@@ -10725,7 +10758,9 @@ void Dbspj::cte_scan_countSignal(Signal *signal, Ptr<Request> requestPtr,
   ndbrequire(rows >= -Int32(data.m_batchSize));
   ndbrequire(slot->m_confPending || rows >= 0);
   slot->m_rowsOutstanding = rows;
-  cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
+  // When this row ends a batch, the completed bit is set and
+  // execTRANSID_AI reports it after it has processed the row.
+  (void)cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
   // execTRANSID_AI processes this last row before notifying descendants
   // and calling checkBatchComplete.
   cte_scan_checkComplete(requestPtr, treeNodePtr);
@@ -10831,14 +10866,35 @@ void Dbspj::execCTE_SCAN_CONF(Signal *signal) {
   }
 
   // This may send a close and overwrite the incoming signal.
-  cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
+  const bool batchDone =
+      cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
   if (unlikely(badReply)) {
     jam();
     // abort() is a no-op if an earlier failure already started cleanup.
     abort(signal, requestPtr, DbspjErr::InternalError);
   }
-  if (cte_scan_checkComplete(requestPtr, treeNodePtr)) {
+  const bool scanDone = cte_scan_checkComplete(requestPtr, treeNodePtr);
+  /**
+   * RONDB-1124 (A1): the end of a batch is reported as the end of the
+   * scan was, once: the last batch ends both.  As for a fragment scan
+   * (scanFrag_execSCAN_FRAGCONF), an aggregation ancestor then sweeps the
+   * outer-joined lookups below it; a row whose NULL row went out is
+   * marked, so the sweep at quiescence (handleAggCteScanBatchComplete)
+   * sends none of them again.
+   */
+  if (batchDone || scanDone) {
+    jam();
     handleTreeNodeComplete(signal, requestPtr, treeNodePtr);
+    if (treeNodePtr.p->m_bits & TreeNode::T_AGGREGATE_ANCESTOR) {
+      jam();
+      const Uint32 err =
+          handleAggScanBatchComplete(signal, requestPtr, treeNodePtr);
+      if (unlikely(err != 0)) {
+        jam();
+        abortAndCheckBatchComplete(signal, requestPtr, err);
+        return;
+      }
+    }
   }
 
   checkBatchComplete(signal, requestPtr);
@@ -10875,7 +10931,7 @@ void Dbspj::execCTE_SCAN_REF(Signal *signal) {
   slot->m_scanIterI = RNIL;
   slot->m_endOfData = true;
   slot->m_close_pending = false;
-  cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
+  (void)cte_scan_finishBatch(signal, requestPtr, treeNodePtr, *slot);
 
   abort(signal, requestPtr, errorCode);
   // abort() is a no-op if an earlier failure already started cleanup.
@@ -13264,14 +13320,17 @@ Uint32 Dbspj::handleAggScanBatchComplete(Signal *signal,
  * each of its CTE scans has all the rows of its batch, and every lookup
  * below them has answered for those rows.  Sweep the outer-joined
  * lookups below the CTE scans that are ancestors in an aggregation now,
- * before cleanupBatch releases the rows of the batch.  A CTE scan sets
+ * before cleanupBatch releases the rows of the batch.  A CTE scan set
  * its completed bit only after its last batch (cte_scan_checkComplete),
- * so before it, the sweep of such a lookup runs only when the lookup
- * itself completes.  When an INNER lookup above it answered last, for
+ * so before it, the sweep of such a lookup ran only when the lookup
+ * itself completed.  When an INNER lookup above it answered last, for
  * rows it found nothing for, its completion did not reach the sweep
  * (handleTreeNodeComplete reports only once all predecessors, the CTE
  * scan among them, are complete), and the NULL rows of the lookup's
- * misses in that batch were lost.  A row whose NULL row went out is
+ * misses in that batch were lost.  Since RONDB-1124 A1 the CTE scan
+ * reports the end of each batch (cte_scan_finishBatch) and sweeps then
+ * too (execCTE_SCAN_CONF, execTRANSID_AI); this sweep stays for the
+ * lookups that answer after it.  A row whose NULL row went out is
  * marked (handleAggAncestorComplete), so the sweep, which comes again
  * once those NULL rows have answered, sends none of them twice.
  *
@@ -13462,15 +13521,15 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
      * ancestor still has fragments to scan, its own batch must be
      * complete too, as before.
      *
-     * A CTE scan sets its completed bit only after its last batch
-     * (cte_scan_checkComplete), so the bit does not tell that a batch of
-     * it has come.  The rows of its batch have all come when it has no
-     * batch outstanding; it is then left out of the wait, as a fragment
-     * scan that has completed its fragments is.  Its data was read as
-     * m_scanFrag_data, which gave its CTE id and the flags of its first
-     * part as the fragment counts: the sweep ran after a batch of a scan
-     * of CTE 0 only because those were both 0 (testCteNdbApiOuterJoin
-     * Test 31).
+     * A CTE scan set its completed bit only after its last batch
+     * (cte_scan_checkComplete); since RONDB-1124 A1 it sets it at the end
+     * of each batch (cte_scan_finishBatch).  The rows of its batch have
+     * all come when it has no batch outstanding; it is then left out of
+     * the wait, as a fragment scan that has completed its fragments is.
+     * Its data was read as m_scanFrag_data, which gave its CTE id and the
+     * flags of its first part as the fragment counts: the sweep ran after
+     * a batch of a scan of CTE 0 only because those were both 0
+     * (testCteNdbApiOuterJoin Test 31).
      */
     bool scanDone;
     if (scanAncestorPtr.p->m_info == &g_CteScanOpInfo) {
