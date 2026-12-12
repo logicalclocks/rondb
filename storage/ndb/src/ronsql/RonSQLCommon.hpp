@@ -26,6 +26,7 @@
 #define STORAGE_NDB_SRC_RONSQL_RONSQLCOMMON_HPP 1
 
 #include <cstring>
+#include <ostream>
 #include <string>
 #include "Ndb.hpp"
 #include "NdbOperation.hpp"
@@ -825,6 +826,29 @@ class RonSQLPermanentError : public std::runtime_error {
   RonSQLErrorClass m_class;
   int m_ndb_error_code = 0;
 };
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B4): stop the statement when its
+ * output refuses more rows.  RDRS writes the response into a CappedOStream
+ * (Internal.MaxRespSize), which sets badbit at the cap and drops every
+ * later write.  The printers did not look, so a statement over the cap
+ * scanned and formatted its whole result into nothing, holding a worker,
+ * and RDRS answered 413 only at the end.  The row printers
+ * (ResultPrinter::print_passthrough_row, print_record, print_registers)
+ * call this before each row; the error closes the transaction, and with
+ * it the scans (handle_ronsql_exception).  "Response too large" makes it
+ * a 413 (ronsql_http_code_for).  A subquery's output stream throws on
+ * badbit by itself (SubqueryOutputBuf).
+ */
+inline void ronsql_check_output(const std::ostream& out) {
+  if (out.bad()) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::LIMIT,
+        "Response too large: the output refused more rows (in RDRS the "
+        "response reached Internal.MaxRespSize), so the statement was "
+        "stopped.");
+  }
+}
 /*
  * Carries the Ndb error code because the transaction is closed before the
  * exception escapes the executor, so the caller can no longer read it off the

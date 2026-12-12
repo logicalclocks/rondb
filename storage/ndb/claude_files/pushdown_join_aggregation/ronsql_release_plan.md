@@ -624,6 +624,12 @@ RESOURCE (503).
 
 ### B4. `MaxRespSize` does not stop the statement
 
+**Status:** written 2026-12-12 (`ronsql_check_output` in
+RonSQLCommon.hpp, called by the three row printers; the 413 of a
+stopped statement in ronsql_ctrl.cpp and the MySQL-router handler;
+MTR `ronsql_size_limits` rl-3 and rl-5..7); not yet built or
+tested.
+
 **Verified.**
 - `CappedOStream` refuses writes past the cap and sets badbit. Every later
   write is a no-op, by design (capped_ostream.hpp).

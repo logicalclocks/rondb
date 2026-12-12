@@ -285,15 +285,12 @@ static bool mysql_router_ronsql_handler(
   RS_Status status = ronsql_dal(database, &params,
                                 (unsigned int)thread_index);
 
-  if (status.http_code != SUCCESS) {
-    error_out = err_stream.str();
-    if (error_out.empty()) {
-      error_out = status.message;
-    }
-    return false;
-  }
-
-  if (out_stream.exceeded()) {
+  // RONDB-1124 B4: RonSQL stops a statement whose output reaches the
+  // cap with a 413 of its own (ronsql_check_output); report the cap
+  // as for a statement that ended over it.
+  if (out_stream.exceeded() &&
+      (status.http_code == SUCCESS ||
+       status.http_code == PAYLOAD_TOO_LARGE)) {
     std::ostringstream msg;
     msg << rdrsErrorMessage(ERROR_RESPONSE_TOO_LARGE)
         << " (Internal.MaxRespSize = "
@@ -301,6 +298,14 @@ static bool mysql_router_ronsql_handler(
         << " bytes). Narrow the query or add LIMIT, or raise"
            " Internal.MaxRespSize in the RDRS configuration.";
     error_out = msg.str();
+    return false;
+  }
+
+  if (status.http_code != SUCCESS) {
+    error_out = err_stream.str();
+    if (error_out.empty()) {
+      error_out = status.message;
+    }
     return false;
   }
 

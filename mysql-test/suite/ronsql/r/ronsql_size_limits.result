@@ -9,7 +9,7 @@ s_id
 7
 
 === rl-3: response over MaxRespSize -> 413 + clean error ===
-response refused with 413 + MaxRespSize message
+response refused with 413 + MaxRespSize message, statement stopped at the cap
 
 === rl-4: same query + LIMIT -> 200 under the cap ===
 s_pad
@@ -18,3 +18,12 @@ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== rl-5: grouped aggregate over MaxRespSize -> statement stopped, 413 ===
+statement stopped at the cap, 413 + MaxRespSize message
+
+=== rl-6: grouped aggregate with ORDER BY over MaxRespSize -> statement stopped, 413 ===
+statement stopped at the cap, 413 + MaxRespSize message
+
+=== rl-7: sorted pass-through, JSON over MaxRespSize -> statement stopped, 413 ===
+statement stopped at the cap, 413 + MaxRespSize message

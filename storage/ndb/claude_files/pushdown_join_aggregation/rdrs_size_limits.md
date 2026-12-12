@@ -68,9 +68,13 @@ Two previously inconsistent gates:
 
 ### Deliberate v1 limits (named follow-ups)
 
-- The drain is **not aborted early** — past the cap the scan keeps
+- ~~The drain is **not aborted early** — past the cap the scan keeps
   streaming server-side into no-op writes; bounding memory is the
-  goal.  Early abort needs engine-side stream-state checks.
+  goal.  Early abort needs engine-side stream-state checks.~~  Done in
+  RONDB-1124 B4 (`ronsql_release_plan.md`): the row printers check the
+  stream before each row (`ronsql_check_output`) and stop the statement
+  with a 413; the message then adds "The statement was stopped when the
+  response reached the limit." (MTR `ronsql_size_limits` rl-3, rl-5..7).
 - The **subquery inner ostringstream** (`RonSQLPreparer.cpp`, scalar
   subquery substitution) and the **scan/pk endpoints** (same
   accumulate-then-send shape in `scan_read_ctrl.cpp`) are not capped;

@@ -485,22 +485,35 @@ void RonSQLRequest::execute(Uint32 ndb_thread_index) {
     out_stream << "}\n";
   }
 
+  // RONDB-1124 B4: RonSQL stops a statement whose output reaches the
+  // cap (ronsql_check_output) with a 413 of its own.
+  const bool stopped_at_cap =
+      out_stream.exceeded() && status.http_code == PAYLOAD_TOO_LARGE;
   if (out_stream.exceeded() &&
-      static_cast<drogon::HttpStatusCode>(status.http_code) ==
-        drogon::HttpStatusCode::k200OK) {
+      (static_cast<drogon::HttpStatusCode>(status.http_code) ==
+         drogon::HttpStatusCode::k200OK ||
+       stopped_at_cap)) {
     // Internal.MaxRespSize exceeded: the accumulated body was capped
     // (writes past the cap were dropped), so the partial output is
     // useless — discard it and fail cleanly.  A genuine execution
-    // error (status != 200) takes precedence below instead.  The result
-    // exceeds a configured limit, so this is the class "limit" and 413
-    // like any other too-large result, not a server failure (500).
+    // error takes precedence below instead.  The result exceeds a
+    // configured limit, so this is the class "limit" and 413 like any
+    // other too-large result, not a server failure (500).  Since
+    // RONDB-1124 B4 RonSQL stops the statement at the next row after
+    // the cap, and the message says so; a statement whose last rows
+    // passed the cap ends normally and gets the message without it.
     DEB_TRACE();
     std::ostringstream msg;
     msg << "[limit] " << rdrsErrorMessage(ERROR_RESPONSE_TOO_LARGE)
         << " (Internal.MaxRespSize = "
         << globalConfigs.internal.maxRespSize
         << " bytes). Narrow the query or add LIMIT, or raise"
-           " Internal.MaxRespSize in the RDRS configuration.\n";
+           " Internal.MaxRespSize in the RDRS configuration.";
+    if (stopped_at_cap) {
+      msg << " The statement was stopped when the response reached"
+             " the limit.";
+    }
+    msg << "\n";
     resp->setStatusCode(
         static_cast<drogon::HttpStatusCode>(PAYLOAD_TOO_LARGE));
     resp->setContentTypeCodeAndCustomString(
