@@ -242,7 +242,7 @@ let $explain_greps=
 let $QUERY=
 WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
             FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, SUM(o.o_orderkey) AS so,
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS nord, SUM(o.o_orderkey) AS so,
        SUM(cc.cnt) AS sc
 FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;|
 --source suite/ronsql/include/ronsql_check.inc
@@ -256,11 +256,11 @@ let $explain_greps=
 let $QUERY=
 WITH cn AS (SELECT c_custkey AS k, c_nationkey AS nk, COUNT(*) AS cnt
             FROM customer GROUP BY c_custkey, c_nationkey),
-     b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS no,
+     b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS nord,
                   SUM(o.o_orderkey) AS so
            FROM cn LEFT JOIN orders AS o ON o.o_clerk = cn.k
            GROUP BY cn.nk)
-SELECT b.nk, b.n, b.no, b.so FROM b;|
+SELECT b.nk, b.n, b.nord, b.so FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
@@ -304,7 +304,7 @@ let $explain_greps=
 let $QUERY=
 WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
             FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, COUNT(c2.c_custkey) AS nc,
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS nord, COUNT(c2.c_custkey) AS nc,
        SUM(c2.c_nationkey) AS snk
 FROM cc
 LEFT JOIN orders AS o ON o.o_clerk = cc.k

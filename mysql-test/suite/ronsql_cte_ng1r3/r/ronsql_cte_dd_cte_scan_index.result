@@ -317,7 +317,7 @@ rk	n	so	sc
 == Query ==
 WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
 FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, SUM(o.o_orderkey) AS so,
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS nord, SUM(o.o_orderkey) AS so,
 SUM(cc.cnt) AS sc
 FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;
 
@@ -329,7 +329,7 @@ Number of output lines, including header: 2
 
 
 == Expected result ==
-n	no	so	sc
+n	nord	so	sc
 1546	1286	964715	1546
 == Explain Query ==
 
@@ -337,11 +337,11 @@ n	no	so	sc
 == Query ==
 WITH cn AS (SELECT c_custkey AS k, c_nationkey AS nk, COUNT(*) AS cnt
 FROM customer GROUP BY c_custkey, c_nationkey),
-b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS no,
+b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS nord,
 SUM(o.o_orderkey) AS so
 FROM cn LEFT JOIN orders AS o ON o.o_clerk = cn.k
 GROUP BY cn.nk)
-SELECT b.nk, b.n, b.no, b.so FROM b;
+SELECT b.nk, b.n, b.nord, b.so FROM b;
 
 Number of output lines, including header: 26
 
@@ -351,7 +351,7 @@ Number of output lines, including header: 26
 
 
 == Expected result ==
-nk	n	no	so
+nk	n	nord	so
 0	43	32	23608
 1	74	64	48160
 10	74	64	48296
@@ -455,7 +455,7 @@ k	o_orderkey
 == Query ==
 WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
 FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, COUNT(c2.c_custkey) AS nc,
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS nord, COUNT(c2.c_custkey) AS nc,
 SUM(c2.c_nationkey) AS snk
 FROM cc
 LEFT JOIN orders AS o ON o.o_clerk = cc.k
@@ -469,6 +469,6 @@ Number of output lines, including header: 2
 
 
 == Expected result ==
-n	no	nc	snk
+n	nord	nc	snk
 1546	1286	1286	15415
 == Explain Query ==
