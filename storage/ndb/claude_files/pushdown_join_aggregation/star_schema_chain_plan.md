@@ -64,17 +64,19 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   off the chain that the rule before kept on it; MTR sa-29 to sa-39 and
   `spj_cte_lookup_beside_chain` cb-4 (§4.5). Written 2026-12-11; the
   full regression passed the same day.
-- **Wrong results found and fixed 2026-12-11, not yet rerun:** a LEFT
+- **Wrong results found and fixed 2026-12-11:** a LEFT
   lookup of a real table in a CTE body lost the NULL-extended rows of
   the parent rows it did not match, as the body's last table
   (`0e57668030a`) and in the middle (`a05add5ac3d`). RonSQL makes both
-  without chaining; MTR `body_joins.inc` J21-J23 (§4.6).
+  without chaining; MTR `body_joins.inc` J21-J23 (§4.6), not yet run.
+  The block tests that found them pass (2026-12-12).
 - **Phase 4, chaining in CTE bodies.** Block tests `testCteNdbApiOuterJoin`
   23-29 (each move of the phases above in a CTE body) found the faults
-  above, not yet rerun. The rule: the body of an aggregating CTE whose
-  root is a real table is chained as the main query is; MTR sa-40 to
-  sa-48 (sa-P7 became sa-40) and `spj_cte_lookup_beside_chain` cb-5 to
-  cb-7 (§4.6). Written 2026-12-11, not yet run.
+  above, and pass since (2026-12-12). The rule: the body of an
+  aggregating CTE whose root is a real table is chained as the main
+  query is; MTR sa-40 to sa-48 (sa-P7 became sa-40) and
+  `spj_cte_lookup_beside_chain` cb-5 to cb-7 (§4.6). Written 2026-12-11;
+  sa-40 to sa-48 passed 2026-12-12, cb-5 to cb-7 not yet run.
 - **CTE scan roots.** Block tests `testCteNdbApiOuterJoin` 30-33 ran
   2026-12-11: 30-32 passed, 33 (a LEFT lookup in the middle of a body
   whose root is a CTE scan) lost the NULL-extended rows. Test 31 passed
@@ -84,14 +86,17 @@ Status, rewritten 2026-12-10 from the code, the tests and the history:
   and MTR bs-13 to bs-18 written 2026-12-11. bs-18 returned no row: an
   INNER lookup that reads nothing dropped its rows in a CTE body, a
   fault of DBSPJ's parseDA, not of the sweep. Fixed the same day
-  (`1606d0e7cf6`), with MTR bs-19 and bs-20 (INNER joins only), not
-  yet run (§4.6). Tests 34-37 failed with 1869 on their first run,
+  (`1606d0e7cf6`), with MTR bs-19 and bs-20 (INNER joins only)
+  (§4.6); bs-13 to bs-20 passed 2026-12-12 on every topology, with the
+  batch of the NDB API, DBSPJ's batch and a real-time break after every
+  group. Tests 34-37 failed with 1869 on their first run,
   2026-12-12, a fault of the test (CTE 1's aggregation read the groups
   of CTE 0 as table columns, `0e86e0bed81`), and pass since.
-- **Phase 4 for a body with a CTE scan for root**, written 2026-12-12,
-  not yet run: the condition on the root is gone, so such a body is
-  chained as the main query is (§4.6). bs-18 to bs-20 pin the chained
-  trees, bs-21 keeps the tree bs-18 had, sa-49 and sa-50 are new.
+- **Phase 4 for a body with a CTE scan for root**, written and tested
+  2026-12-12 (`71a743ee636`): the condition on the root is gone, so
+  such a body is chained as the main query is (§4.6). bs-18 to bs-20
+  pin the chained trees, bs-21 keeps the tree bs-18 had, sa-49 and
+  sa-50 are new.
 - **Open, features.** Join reordering (§4.7, Phase 5, a decision).
 - **Not pursued**, by the maintainer's decisions: a parallel dimension
   group (§2.2), raising the 32768-word request limit behind error 874,
@@ -895,7 +900,8 @@ case had: `body_joins.inc` J21-J23 compare them with mysqld (a key
 without a row at the last table, and a key without a row and a NULL key
 in the middle). Not yet rerun.
 
-**MTR** (written 2026-12-11, not yet run), value compares with pins on
+**MTR** (written 2026-12-11; sa-40 to sa-48 passed 2026-12-12, cb-5 to
+cb-7 not yet run), value compares with pins on
 the body's plan, the expected rows computed from the data:
 - `body_star_agg.inc` sa-40 to sa-48, one move of each phase in a body:
   sa-40 (was the rejection sa-P7, sa-21's tables in a body) nation below
@@ -968,7 +974,8 @@ The fix in DBSPJ, `ac5180ca7ed`, 2026-12-11; Tests 30-33 pass with it:
   NULL rows the request waits for them and comes back, and the rows that
   got theirs are marked;
 - the marks of `a05add5ac3d` are made for a body whose root is any scan.
-Tests for the fix, written 2026-12-11, not yet run:
+Tests for the fix, written 2026-12-11, passed 2026-12-12 (34-37 after
+a fix of the test itself, `0e86e0bed81`):
 - `testCteNdbApiOuterJoin` 34 and 35: the trees of Tests 30-33 where the
   CTE scan reads CTE 1, a copy of pcte made by a scan of CTE 0, in the
   main query and in the body of CTE 2.  Before the fix the sweep took a
@@ -996,12 +1003,12 @@ aggregating main query: in the body its rows were dropped as
 unexpected (execTRANSID_AI), customer never ran, and the CTE was
 empty.  Fixed the same day (`1606d0e7cf6`): a lookup in a CTE body
 gets the read too.  MTR bs-19 (bs-18 with INNER joins only) and bs-20
-(an INNER lookup beside the INNER aggregation leaf) written then, not
-yet run.
+(an INNER lookup beside the INNER aggregation leaf) written then;
+passed 2026-12-12, after the rule below changed their trees.
 
-**The rule for a body with a CTE scan for root (written 2026-12-12, not
-yet run).** `build_cte_scopes` chains every aggregating body of more
-than two tables, whatever its root. Under a CTE scan only lookups move:
+**The rule for a body with a CTE scan for root (written and tested
+2026-12-12, `71a743ee636`).** `build_cte_scopes` chains every
+aggregating body of more than two tables, whatever its root. Under a CTE scan only lookups move:
 a scan there is refused (`validate_cte_execution_shapes`), and a CTE
 lookup does not move (`isChainableCteLookup`). A lookup can move below
 INNER lookups (1a) and below an INNER CTE lookup (3), which goes one
@@ -1063,16 +1070,17 @@ That work is tracked there.
    written and tested the same day.
 6. Phase 4: block tests 23-29 written 2026-12-11; they found two DBSPJ
    faults in the LEFT lookups of a CTE body, fixed the same day
-   (`0e57668030a`, `a05add5ac3d`, MTR J21-J23), not yet rerun; the rule
-   and its MTR cases written the same day, not yet run. Then CTE scan
-   roots: block tests 30-33 ran 2026-12-11, 33 failed; the sweep and
+   (`0e57668030a`, `a05add5ac3d`, MTR J21-J23 not yet run), block tests
+   23-29 pass 2026-12-12; the rule and its MTR cases written the same
+   day, sa-40 to sa-48 passed 2026-12-12, cb-5 to cb-7 not yet run.
+   Then CTE scan roots: block tests 30-33 ran 2026-12-11, 33 failed; the sweep and
    the marks fixed the same day (`ac5180ca7ed`), 30-33 pass; block tests
    34-37 and MTR bs-13 to bs-18 written the same day; bs-18 found a
    fault of parseDA (an INNER lookup without reads in a CTE body),
-   fixed (`1606d0e7cf6`), with MTR bs-19 and bs-20, not yet run; block
-   tests 34-37 pass 2026-12-12 after a fix of the test (`0e86e0bed81`);
-   the rule for a body with a CTE scan for root written 2026-12-12, with
-   MTR bs-18 to bs-21, sa-49 and sa-50, not yet run.
+   fixed (`1606d0e7cf6`), with MTR bs-19 and bs-20; block tests 34-37
+   pass 2026-12-12 after a fix of the test (`0e86e0bed81`); the rule for
+   a body with a CTE scan for root written and tested 2026-12-12
+   (`71a743ee636`), with MTR bs-18 to bs-21, sa-49 and sa-50.
 7. Phase 5 when decided.
 
 Decisions made:
