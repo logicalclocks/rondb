@@ -701,6 +701,41 @@ class RonSQLRetryableError : public std::runtime_error {
 };
 
 /*
+ * RONDB-1124 (ronsql_release_plan.md B3): the NDB errors that say the data
+ * nodes ran out of query memory for the statement:
+ *  - 20008, "Query aborted due to out of query memory"
+ *    (DbspjErr::OutOfQueryMemory, also a refused JOIN_AGG_SETUP_REQ);
+ *  - 1870, "Failed to allocate memory", for example a group of a CTE
+ *    materialization, which cannot evict groups.
+ *
+ * NDB classes both as temporary, and a concurrent query may indeed have
+ * held the memory.  But a statement that needs more query memory than the
+ * data nodes have fails the same way every time.  Each attempt first takes
+ * the free query memory from every other query, RonSQL's and mysqld's
+ * pushed joins alike, and ten attempts did that ten times.
+ *
+ * So the retry loops (RDRS ronsql_op, ronsql_cli) give such an error
+ * RONSQL_QUERY_MEMORY_ATTEMPTS attempts in all, one retry, and then report
+ * it with ronsql_query_memory_message.  1250, out of join aggregation
+ * state records, is a pool that concurrent queries share; it keeps the
+ * normal retries.
+ */
+static constexpr int RONSQL_QUERY_MEMORY_ATTEMPTS = 2;
+
+inline bool ronsql_is_query_memory_error(int ndb_error_code) {
+  return ndb_error_code == 20008 || ndb_error_code == 1870;
+}
+
+inline std::string ronsql_query_memory_message(int ndb_error_code,
+                                               int attempts) {
+  return "The statement ran out of query memory on the data nodes (NDB "
+         "error " + std::to_string(ndb_error_code) + ") in each of its " +
+         std::to_string(attempts) + " attempts.  It needs more query "
+         "memory than the data nodes have free.  Fewer groups need less: "
+         "filter inside the CTE body, or group by fewer columns.";
+}
+
+/*
  * RONDB-1124: the class of a permanent RonSQL error decides how the caller
  * reports it - RDRS maps it to an HTTP status (400 for syntax / semantic /
  * unsupported, 413 for a result that exceeds a size limit, 503 for an

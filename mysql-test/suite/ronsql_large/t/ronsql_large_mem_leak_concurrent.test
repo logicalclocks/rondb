@@ -4,8 +4,8 @@
 # all shapes mixed.  Concurrent queries spread over all LDM / TC / SPJ
 # instances, use distinct join-aggregation state keys, and under the MTR
 # memory budget (SharedGlobalMemory 20M per data node) some are refused
-# with "out of query memory" (20008, retried by RDRS up to 10 times, then
-# HTTP 503): that abort-and-retry path must free its memory too.  HTTP 503
+# with "out of query memory" (20008, retried once by RDRS, RONDB-1124 B3,
+# then HTTP 503): that abort-and-retry path must free its memory too.  HTTP 503
 # is therefore tolerated in the rounds (counted in the report file), any
 # other error or a wrong result fails the test.  A data node failure here
 # is the census finding F27 (8 concurrent many-group CTE queries), not a

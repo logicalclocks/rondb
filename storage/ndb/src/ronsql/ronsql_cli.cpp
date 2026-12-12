@@ -412,6 +412,7 @@ read_stdin(ArenaMalloc* amalloc, char** buffer, size_t* buffer_len)
 static ExitCode
 run_ronsql(RonSQLExecParams& params) {
   static int max_attempts = 3;
+  int memory_attempts = 0;
   for (int attempt = 0; attempt < max_attempts; attempt++) {
     bool is_last_attempt = attempt == max_attempts - 1;
     try {
@@ -420,6 +421,16 @@ run_ronsql(RonSQLExecParams& params) {
       return 0;
     }
     catch (RonSQLRetryableError& e) {
+      // RONDB-1124 B3: out of query memory has a budget of its own.
+      if (ronsql_is_query_memory_error(e.ndb_error_code()) &&
+          ++memory_attempts >= RONSQL_QUERY_MEMORY_ATTEMPTS) {
+        cerr << "ronsql_cli: "
+             << ronsql_query_memory_message(e.ndb_error_code(),
+                                            memory_attempts)
+             << endl;
+        // Exit with code 3 (temporary error), as when the retries run out
+        return 3;
+      }
       if (is_last_attempt) {
         // Avoid exit code 2 as it is used by e.g. bash.
         cerr << "ronsql_cli caught retryable error after " << max_attempts

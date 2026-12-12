@@ -131,7 +131,7 @@ Number of output lines, including header: 6
 
 === mem-leak harness: error inserts ===
 
---- mle-e5149a: error insert 5149 on every data node, shape mle-1: every JOIN_AGG_SETUP_REQ refused with OutOfQueryMemory, 10 RDRS attempts per request ---
+--- mle-e5149a: error insert 5149 on every data node, shape mle-1: every JOIN_AGG_SETUP_REQ refused with OutOfQueryMemory, 2 RDRS attempts per request ---
 baseline: QUERY_MEMORY and TRANSACTION_MEMORY recorded on all 4 data nodes
 3 request(s) with the insert armed: every request failed, as the insert intends
 after the error insert: QUERY_MEMORY and TRANSACTION_MEMORY back to the baseline on all 4 data nodes

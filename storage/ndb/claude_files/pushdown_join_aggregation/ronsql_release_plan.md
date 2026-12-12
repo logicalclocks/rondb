@@ -577,6 +577,11 @@ merge and send still holds its worker until that ends, until K2.
 
 ### B3. An out-of-memory error is retried ten times
 
+**Status:** written 2026-12-12 (`ronsql_is_query_memory_error`,
+`RONSQL_QUERY_MEMORY_ATTEMPTS` in RonSQLCommon.hpp, the RDRS and
+ronsql_cli retry loops, ErrorClassUnitTest, MTR
+`ronsql.ronsql_query_memory_retry`); not yet built or tested.
+
 **Verified.**
 - The RDRS loop retries every `RonSQLRetryableError` up to
   `max_attempts = 10` times, with backoff up to 1 s

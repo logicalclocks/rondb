@@ -424,6 +424,25 @@ test_ndb_error_verdict()
   }
 }
 
+/*
+ * RONDB-1124 B3: out of query memory has a retry budget of its own in the
+ * retry loops (ronsql_op, ronsql_cli): one retry.  1250, a pool shared by
+ * concurrent queries, keeps the normal retries.
+ */
+static void
+test_query_memory_budget()
+{
+  CHECK(ronsql_is_query_memory_error(20008));
+  CHECK(ronsql_is_query_memory_error(1870));
+  CHECK(!ronsql_is_query_memory_error(1250));
+  CHECK(!ronsql_is_query_memory_error(1218));
+  CHECK(!ronsql_is_query_memory_error(0));
+  CHECK(RONSQL_QUERY_MEMORY_ATTEMPTS == 2);
+  const std::string msg = ronsql_query_memory_message(20008, 2);
+  CHECK(msg.find("NDB error 20008") != std::string::npos);
+  CHECK(msg.find("each of its 2 attempts") != std::string::npos);
+}
+
 int
 main()
 {
@@ -432,6 +451,7 @@ main()
   test_ronsql_bug();
   test_ndb_predicates();
   test_ndb_error_verdict();
+  test_query_memory_budget();
   if (g_failures != 0)
   {
     printf("FAIL: %d checks failed\n", g_failures);

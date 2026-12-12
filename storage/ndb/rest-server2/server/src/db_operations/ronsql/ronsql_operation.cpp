@@ -101,6 +101,9 @@ RS_Status ronsql_op(RonSQLExecParams& params) {
   if (rewind_out != nullptr) {
     params.output_discardable = true;
   }
+  // RONDB-1124 B3: the attempts that ran out of query memory, which have a
+  // budget of their own (ronsql_is_query_memory_error).
+  int memory_attempts = 0;
   for (int attempt = 0; attempt < max_attempts; attempt++) {
     bool is_last_attempt = attempt == max_attempts - 1;
     try {
@@ -166,6 +169,23 @@ RS_Status ronsql_op(RonSQLExecParams& params) {
       // ran out), for the x-ronsql-phases header.
       STAT_COUNT(params.phase_stats, retry_ndb,
                  (Uint32)(e.ndb_error_code() > 0 ? e.ndb_error_code() : 0));
+      if (ronsql_is_query_memory_error(e.ndb_error_code()) &&
+          ++memory_attempts >= RONSQL_QUERY_MEMORY_ATTEMPTS) {
+        /*
+         * RONDB-1124 B3: out of query memory again.  A statement that needs
+         * more query memory than the data nodes have fails the same way
+         * on every attempt and takes the free memory from every other
+         * query each time, so it gets one retry, not nine.
+         */
+        const std::string msg =
+            ronsql_query_memory_message(e.ndb_error_code(), memory_attempts);
+        err << "[resource] " << msg << " Detail: " << e.what() << ".\n";
+        params.error_class = "resource";
+        params.error_ndb_code = e.ndb_error_code();
+        return __RS_ERROR(SERVICE_UNAVAILABLE, -1, -1, e.ndb_error_code(), -1,
+                          msg + " Detail: " + e.what(),
+                          __LINE__, __MYFILENAME__);
+      }
       if (is_last_attempt) {
         /*
          * RONDB-1124: an exhausted retry budget is "try again later", not a

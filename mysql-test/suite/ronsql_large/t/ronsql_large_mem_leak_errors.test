@@ -10,8 +10,11 @@
 #
 # RDRS retries temporary NDB errors up to 10 times with back-off, so a
 # one-shot insert that fails with a temporary error (5125, 5139) must
-# still give the reference result; a persistent refusal (5149) makes all
-# 10 attempts fail (HTTP 503) -- 30 aborted executions per case; inserts
+# still give the reference result; out of query memory (20008, 1870)
+# gets one retry only (RONDB-1124 B3), so a persistent refusal (5149)
+# fails after 2 attempts (HTTP 503) -- 6 aborted executions per case;
+# 5125 refuses one SETUP on each node, all in the first attempt, which
+# the retry covers; inserts
 # with an internal error or rows already streamed (5124, 5129, 5132,
 # 17534) may or may not fail the request, only a hang or a wrong result
 # fails the case; slow-path inserts (5130, 5137, 4041, 5126, 5134) must
@@ -140,7 +143,7 @@ DELIMITER ;|
 --let $ei_extra = 0
 --let $ei_shape = 1
 --let $ei_accept = fail
---let $ei_what = every JOIN_AGG_SETUP_REQ refused with OutOfQueryMemory, 10 RDRS attempts per request
+--let $ei_what = every JOIN_AGG_SETUP_REQ refused with OutOfQueryMemory, 2 RDRS attempts per request
 --source suite/ronsql_large/include/mem_leak_error_case.inc
 
 --let $ei_name = e5149b
