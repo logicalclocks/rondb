@@ -272,6 +272,22 @@ Run them on 2 and 4 data nodes. LEFT and anti-join variants go with A3.
 
 ### A3. A LEFT index scan below a CTE scan
 
+**Status:** written 2026-12-12; not yet built or tested.
+- **No kernel change.** `validateAggregateFlags` already buffers the CTE
+  scan's rows with match bits for an outer-joined scan leaf below it, and
+  `handleAggLeafScanComplete` makes the NULL-extended rows when the leaf
+  completes, which since A1 is once per CTE batch.  The block tests and
+  MTR cases below check that.
+- **RonSQL.** `check_cte_execution_shape` accepts every index scan below
+  a CTE scan on 26.10.1 data nodes (INNER, LEFT, anti).
+- **Tests.**
+  - testCteNdbApiOuterJoin Tests 38 and 39 with LEFT shapes.
+  - `ronsql_cte_dd_cte_scan_index` cx-13..17: LEFT directly below the
+    CTE scan, in a body grouped by a CTE column, anti, a LEFT
+    projection, and a LEFT index scan in the middle.
+  - bs-24 and bs-25: a LEFT index scan below a 1500-group CTE scan, with
+    and without a real-time break after every group.
+
 **Kernel.**
 - `validateAggregateFlags` already buffers the CTE scan's rows with match
   bits when it is an ancestor.

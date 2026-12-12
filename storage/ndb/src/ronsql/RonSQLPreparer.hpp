@@ -1382,8 +1382,8 @@ private:
    * CTE_SCAN as an outer-join child (a defensive tripwire — the
    * planner doesn't emit it; see cte_filter_phase_g.md) and an index
    * or table scan below a CTE_SCAN root (RONDB-1121 F18), except an
-   * INNER index scan on 26.10.1 data nodes (RONDB-1124,
-   * ronsql_release_plan.md A2).  Then the order of each CTE's outputs
+   * index scan on 26.10.1 data nodes (RONDB-1124,
+   * ronsql_release_plan.md A2, A3).  Then the order of each CTE's outputs
    * (check_cte_output_layouts).
    */
   void validate_cte_execution_shapes();

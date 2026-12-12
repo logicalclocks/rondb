@@ -11239,8 +11239,8 @@ RonSQLPreparer::build_cte_scopes()
     // body's linked projections are registered after compile()
     // (build_cte_linked_projections).  Whatever the root, as in the main
     // query.  Below a CTE scan the lookups move, and since RONDB-1124 A2
-    // an INNER index scan too (a LEFT one stays refused,
-    // validate_cte_execution_shapes); a CTE lookup does not
+    // and A3 the INNER and LEFT index scans too
+    // (validate_cte_execution_shapes); a CTE lookup does not
     // (isChainableCteLookup).  That root was left out until DBSPJ
     // sent the NULL-extended rows of a LEFT lookup in the middle of such
     // a body (Dbspj::handleAggCteScanBatchComplete) and read the rows of
@@ -11554,11 +11554,13 @@ RonSQLPreparer::check_cte_output_layout(const CteDefinition* cte,
 // aggregate over the ~800 CTE rows, lost 171 of its 400 groups — because
 // DBSPJ ran the index scan only for the CTE rows of the CTE scan's last
 // batch.  Since RONDB-1124 (ronsql_release_plan.md A1) DBSPJ reports the
-// end of each batch of a CTE scan, so an INNER index scan below it runs
-// (A2) when every data node has that (26.10.1,
-// ndbd_support_cte_scan_scan_child).  Still refused: a LEFT or anti
-// index scan (A3), and a table scan, which the planner does not make
-// below any parent (no linked key to scan by).
+// end of each batch of a CTE scan, so an index scan below it runs when
+// every data node has that (26.10.1, ndbd_support_cte_scan_scan_child):
+// INNER (A2), and LEFT or anti (A3), whose NULL-extended rows DBSPJ
+// makes from the match bits on the buffered rows of the CTE scan at the
+// end of each of its batches (validateAggregateFlags,
+// handleAggLeafScanComplete).  Still refused: a table scan, which the
+// planner does not make below any parent (no linked key to scan by).
 void
 RonSQLPreparer::validate_cte_execution_shapes()
 {
@@ -11596,19 +11598,18 @@ RonSQLPreparer::check_cte_execution_shape(const JoinPlan& plan,
     const JoinOp& op = plan.ops[i];
     if (op.type != JoinOp::INDEX_SCAN && op.type != JoinOp::TABLE_SCAN)
       continue;
-    const bool inner_index_scan =
-        op.type == JoinOp::INDEX_SCAN && op.match_type == JoinOp::INNER;
-    if (inner_index_scan && scan_below_cte_scan) continue;  // A2
+    const bool index_scan = op.type == JoinOp::INDEX_SCAN;
+    if (index_scan && scan_below_cte_scan) continue;  // A2, A3
     const char* alias = op.alias.c_str();
     const char* table = op.table->getName();
-    // Why it is refused: the data nodes are too old, or the join is not
-    // INNER (an outer or anti join of a scan below a CTE scan, A3).
+    // Why it is refused: the data nodes are too old, or it is a table
+    // scan (which the planner does not make).
     const std::string why =
-        inner_index_scan
+        index_scan
             ? std::string("a scan below a CTE scan is not supported until"
                           " every data node runs RonDB 26.10.1 or later")
-            : std::string("an outer join or NOT EXISTS of a scanned table"
-                          " below a CTE scan is not supported");
+            : std::string("a table scan below a CTE scan is not"
+                          " supported");
     std::string msg;
     if (body == NULL && m_partial_key_demoted_alias.len > 0 &&
         op.alias == m_partial_key_demoted_alias) {

@@ -9,7 +9,7 @@
 # index scan collected for the other batches were released unsent
 # (RONDB-1121 F18: 229 of 400 groups).  RonSQL refused the shape.  Since
 # DBSPJ reports the end of each batch of a CTE scan (26.10.1), RonSQL
-# runs an INNER index scan below a CTE scan; a LEFT one waits for A3.
+# runs an index scan below a CTE scan, INNER (A2), LEFT or anti (A3).
 #
 # The CTEs scanned have 25 to 1500 groups, so their scans take several
 # batches on every topology.  Every statement is compared with MySQL;
@@ -28,6 +28,11 @@
 #   cx-10  a DATE key, a CTE of 1000 groups.
 #   cx-11  NULL keys: the CTE's NULL group finds no row.
 #   cx-12  lookups below the index scan.
+#   cx-13  LEFT (A3): NULL-extended rows for the CTE rows without a match.
+#   cx-14  cx-13 in the body of a CTE, grouped by a column of the CTE.
+#   cx-15  NOT EXISTS as an anti join.
+#   cx-16  LEFT projection: the NULL-extended row to the client.
+#   cx-17  a LEFT index scan in the middle, a LEFT lookup below it.
 
 --source include/have_ndb.inc
 --disable_warnings
@@ -224,6 +229,86 @@ JOIN orders AS o ON o.o_custkey = pc.k
 JOIN customer AS c ON c.c_custkey = o.o_clerk
 JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
 GROUP BY nt.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cx-13: LEFT: an index scan below the CTE scan, NULL-extended rows ===
+# cc has a group for each of the 300 customers; o reads the orders whose
+# clerk is the customer by idx_o_clerk.  Only the customers 1..40 are
+# clerks, so the other 260 groups get a NULL-extended row (A3).
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:cc AS cc
+[LEFT JOIN] INDEX_SCAN orders AS o  <- cc|
+let $QUERY=
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+            FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, SUM(o.o_orderkey) AS so,
+       SUM(cc.cnt) AS sc
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cx-14: LEFT in the body of a CTE, grouped by a column of the CTE ===
+# As cx-13, in the body of b, grouped by the nation of the customer.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:cn AS cn
+[LEFT JOIN] INDEX_SCAN orders AS o  <- cn|
+let $QUERY=
+WITH cn AS (SELECT c_custkey AS k, c_nationkey AS nk, COUNT(*) AS cnt
+            FROM customer GROUP BY c_custkey, c_nationkey),
+     b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS no,
+                  SUM(o.o_orderkey) AS so
+           FROM cn LEFT JOIN orders AS o ON o.o_clerk = cn.k
+           GROUP BY cn.nk)
+SELECT b.nk, b.n, b.no, b.so FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cx-15: NOT EXISTS as an anti join: the CTE rows the index scan finds nothing for ===
+# LEFT JOIN ... WHERE ... IS NULL becomes an anti join (Phase K): the
+# customers that are not clerks.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:cc AS cc
+[ANTI] INDEX_SCAN orders AS o  <- cc|
+let $QUERY=
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+            FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, SUM(cc.k) AS sk
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k
+WHERE o.o_orderkey IS NULL;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cx-16: LEFT projection: the NULL-extended row comes to the client ===
+# The customers 40 and 41: the orders of clerk 40, and a NULL-extended
+# row for 41, who is no clerk.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:cc AS cc
+[LEFT JOIN] INDEX_SCAN orders AS o  <- cc|
+let $QUERY=
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+            FROM customer WHERE c_custkey >= 40 AND c_custkey <= 41
+            GROUP BY c_custkey)
+SELECT cc.k, o.o_orderkey
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cx-17: a LEFT index scan in the middle, a LEFT lookup below it ===
+# c2, keyed from o, finds a customer for every order; the 260 groups
+# without an order get one NULL-extended row, for o and c2 alike.
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:cc AS cc
+[LEFT JOIN] INDEX_SCAN orders AS o  <- cc
+[LEFT JOIN] PK_LOOKUP customer AS c2  <- o|
+let $QUERY=
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+            FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, COUNT(c2.c_custkey) AS nc,
+       SUM(c2.c_nationkey) AS snk
+FROM cc
+LEFT JOIN orders AS o ON o.o_clerk = cc.k
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|

@@ -1,7 +1,7 @@
 call mtr.add_suppression("Schema dist coordinator detected timeout");
 call mtr.add_suppression("Participant timeout");
 
-##### bsb-1..14: the rows go to DBSPJ #####
+##### bsb-1..16: the rows go to DBSPJ #####
 
 === bs-10: scan of a CTE, a table read by key below it ===
 == Query ==
@@ -400,6 +400,52 @@ st	cnt	an	ak
 F	2500	2500	1873750
 O	2500	2500	1878750
 P	2500	2500	1876250
+== Explain Query ==
+
+=== bs-24: scan of a CTE, a LEFT index scan below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey, o.o_custkey)
+SELECT COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS mo, SUM(a.k) AS ak
+FROM a LEFT JOIN orders AS o2 ON o2.o_clerk = a.ck;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cnt	mo	ak
+7730	6430	4990655
+== Explain Query ==
+
+=== bs-25: CTE body that scans a CTE, a LEFT index scan below it ===
+== Query ==
+WITH a AS (
+SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+FROM orders AS o
+GROUP BY o.o_orderkey, o.o_custkey),
+b AS (
+SELECT COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS mo, SUM(a.k) AS ak
+FROM a LEFT JOIN orders AS o2 ON o2.o_clerk = a.ck)
+SELECT b.cnt, b.mo, b.ak FROM b;
+RonSQL-side prefix: PARALLEL_SCANS = 1
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+cnt	mo	ak
+7730	6430	4990655
 == Explain Query ==
 
 === bsb-4: rows from a CTE to the API over several batches ===

@@ -112,11 +112,11 @@
  *   Tests 34 and 35: the same where the CTE scan reads CTE 1, a copy of
  *   pcte; Tests 36 and 37: where the lookup of oj_bt_parent, INNER, has
  *   a filter that drops rows, reading CTE 0 and CTE 1.
- *   Tests 38 and 39 (RONDB-1124, ronsql_release_plan.md A1): an index
- *   scan below the CTE scan, of oj_bt_src on grp = m.grp below the
- *   lookup of oj_bt_parent, in the main query and in the body of a CTE.
- *   The CTE scan takes several batches; DBSPJ ran the index scan only
- *   for the CTE rows of the last one.
+ *   Tests 38 and 39 (RONDB-1124, ronsql_release_plan.md A1, A3): an
+ *   index scan below the CTE scan, of oj_bt_src on grp = m.grp below the
+ *   lookup of oj_bt_parent, INNER and LEFT, in the main query and in the
+ *   body of a CTE.  The CTE scan takes several batches; DBSPJ ran the
+ *   index scan only for the CTE rows of the last one.
  *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
@@ -4000,8 +4000,9 @@ testCteBodyCteBelowLookup(Ndb *ndb, MYSQL * /*conn*/)
 /*     m -> x(id = m.grp) -> e(scan of oj_bt_src on grp = m.grp)       */
 /*                                              v: x.ref e.val m.total */
 /* e finds the two rows pk = m.grp and pk = m.grp + 500 for the ids    */
-/* 0..499.  Before the fix DBSPJ sent e's ranges only for the CTE rows */
-/* of the CTE scan's last batch.                                       */
+/* 0..499; a LEFT e gives a NULL-extended row for the others.  Before  */
+/* the fix DBSPJ sent e's ranges only for the CTE rows of the CTE      */
+/* scan's last batch.                                                  */
 /*                                                                     */
 /* Tests 34-37: the same trees where the CTE scan reads CTE 1, a copy  */
 /* of pcte made by a scan of CTE 0 (Tests 34 and 35), and where x has  */
@@ -4371,16 +4372,24 @@ static const BtCteRootShape g_cteRootBodyXFilter[] = {
     { CTEROOT_LEFT_MIDDLE, true,  true, 1, true },
 };
 
-/* A1: INNER e only; the LEFT shapes come with A3 */
+/* e INNER (A1) and LEFT (A3): a LEFT e gives a NULL-extended row for
+ * the ids 500..2999, which DBSPJ makes at the end of each batch of the
+ * CTE scan from the match bits on x's buffered rows. */
 static const BtCteRootShape g_cteRootScan[] = {
     { CTEROOT_SCAN, false, false, 0, false },
     { CTEROOT_SCAN, false, false, 1, false },
     { CTEROOT_SCAN, false, false, 0, true },
+    { CTEROOT_SCAN, true,  false, 0, false },
+    { CTEROOT_SCAN, true,  false, 1, false },
+    { CTEROOT_SCAN, true,  false, 0, true },
 };
 static const BtCteRootShape g_cteRootBodyScan[] = {
     { CTEROOT_SCAN, false, true, 0, false },
     { CTEROOT_SCAN, false, true, 1, false },
     { CTEROOT_SCAN, false, true, 0, true },
+    { CTEROOT_SCAN, true,  true, 0, false },
+    { CTEROOT_SCAN, true,  true, 1, false },
+    { CTEROOT_SCAN, true,  true, 0, true },
 };
 
 static int
@@ -4455,7 +4464,7 @@ testCteScanRootScan(Ndb *ndb, MYSQL * /*conn*/)
 {
   return runCteRootTest(ndb, 38,
                         "CTE scan root, an index scan below a lookup",
-                        g_cteRootScan, 3);
+                        g_cteRootScan, 6);
 }
 
 static int
@@ -4464,7 +4473,7 @@ testCteScanRootBodyScan(Ndb *ndb, MYSQL * /*conn*/)
   return runCteRootTest(ndb, 39,
                         "CTE body with a CTE scan root, an index scan "
                         "below a lookup",
-                        g_cteRootBodyScan, 3);
+                        g_cteRootBodyScan, 6);
 }
 
 /* ------------------------------------------------------------------ */

@@ -312,3 +312,163 @@ rk	n	so	sc
 3	257	192944	1285
 4	257	192341	1285
 == Explain Query ==
+
+=== cx-13: LEFT: an index scan below the CTE scan, NULL-extended rows ===
+== Query ==
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, SUM(o.o_orderkey) AS so,
+SUM(cc.cnt) AS sc
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	no	so	sc
+1546	1286	964715	1546
+== Explain Query ==
+
+=== cx-14: LEFT in the body of a CTE, grouped by a column of the CTE ===
+== Query ==
+WITH cn AS (SELECT c_custkey AS k, c_nationkey AS nk, COUNT(*) AS cnt
+FROM customer GROUP BY c_custkey, c_nationkey),
+b AS (SELECT cn.nk AS nk, COUNT(*) AS n, COUNT(o.o_orderkey) AS no,
+SUM(o.o_orderkey) AS so
+FROM cn LEFT JOIN orders AS o ON o.o_clerk = cn.k
+GROUP BY cn.nk)
+SELECT b.nk, b.n, b.no, b.so FROM b;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	n	no	so
+0	43	32	23608
+1	74	64	48160
+10	74	64	48296
+11	74	64	48175
+12	74	64	47984
+13	74	64	47863
+14	75	65	49205
+15	74	64	49056
+16	44	33	25015
+17	43	32	24192
+18	44	33	24881
+19	43	32	24016
+2	75	65	48025
+20	44	33	24747
+21	44	33	25380
+22	42	31	23091
+23	43	32	23744
+24	42	31	22913
+3	74	64	47848
+4	74	64	47727
+5	74	64	47536
+6	74	64	47415
+7	75	65	48750
+8	74	64	48608
+9	75	65	48480
+== Explain Query ==
+
+=== cx-15: NOT EXISTS as an anti join: the CTE rows the index scan finds nothing for ===
+== Query ==
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, SUM(cc.k) AS sk
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k
+WHERE o.o_orderkey IS NULL;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	sk
+260	44330
+== Explain Query ==
+
+=== cx-16: LEFT projection: the NULL-extended row comes to the client ===
+== Query ==
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+FROM customer WHERE c_custkey >= 40 AND c_custkey <= 41
+GROUP BY c_custkey)
+SELECT cc.k, o.o_orderkey
+FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k;
+
+Number of output lines, including header: 34
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	o_orderkey
+40	1039
+40	1079
+40	1119
+40	1159
+40	1199
+40	1279
+40	1319
+40	1359
+40	1399
+40	1439
+40	1479
+40	159
+40	199
+40	239
+40	279
+40	319
+40	359
+40	39
+40	439
+40	479
+40	519
+40	559
+40	599
+40	639
+40	719
+40	759
+40	79
+40	799
+40	839
+40	879
+40	919
+40	999
+41	NULL
+== Explain Query ==
+
+=== cx-17: a LEFT index scan in the middle, a LEFT lookup below it ===
+== Query ==
+WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
+FROM customer GROUP BY c_custkey)
+SELECT COUNT(*) AS n, COUNT(o.o_orderkey) AS no, COUNT(c2.c_custkey) AS nc,
+SUM(c2.c_nationkey) AS snk
+FROM cc
+LEFT JOIN orders AS o ON o.o_clerk = cc.k
+LEFT JOIN customer AS c2 ON c2.c_custkey = o.o_custkey;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	no	nc	snk
+1546	1286	1286	15415
+== Explain Query ==
