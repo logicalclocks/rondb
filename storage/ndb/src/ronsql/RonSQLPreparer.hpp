@@ -1381,11 +1381,17 @@ private:
    * Reject CTE shapes the kernel/SPJ doesn't currently support:
    * CTE_SCAN as an outer-join child (a defensive tripwire — the
    * planner doesn't emit it; see cte_filter_phase_g.md) and an index
-   * or table scan below a CTE_SCAN root (RONDB-1121 F18: unfinished
-   * Phase N.1, wrong results).  Then the order of each CTE's outputs
+   * or table scan below a CTE_SCAN root (RONDB-1121 F18), except an
+   * INNER index scan on 26.10.1 data nodes (RONDB-1124,
+   * ronsql_release_plan.md A2).  Then the order of each CTE's outputs
    * (check_cte_output_layouts).
    */
   void validate_cte_execution_shapes();
+  // The scan checks of validate_cte_execution_shapes for the plan of the
+  // main query (body NULL) or of the body of a CTE.
+  void check_cte_execution_shape(const JoinPlan& plan,
+                                 const CteDefinition* body,
+                                 bool scan_below_cte_scan);
   /**
    * RONDB-1124 G1 (star_schema_chain_plan.md §4.1): refuse an aggregating
    * join, in the main query or a CTE body, with an index or table scan

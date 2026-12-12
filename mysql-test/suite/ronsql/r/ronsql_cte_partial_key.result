@@ -122,7 +122,7 @@ c_id	s
 
 === Test 5: partial CTE key, LEFT JOIN on the CTE itself — still I.16a rejects ===
 Error handling: RPE
-ronsql_cli caught exception: Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it.
+ronsql_cli caught exception: Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it, or group the CTE by the join columns only.
 
 
 === Test 6: 3-table inner chain with multikey CTE in the middle ===
@@ -225,19 +225,93 @@ ronsql_cli caught exception: CTE lookup key references a CTE output column that 
 
 === Test 10: partial-key CTE join to non-root parent — rejected ===
 Error handling: RPE
-ronsql_cli caught exception: Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it.
+ronsql_cli caught exception: Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it, or group the CTE by the join columns only.
 
 
-=== Test 11: partial CTE key, demoted root joined on a PK prefix — rejected (F18) ===
-Error handling: RPE
-ronsql_cli caught exception: Partial CTE lookup key not supported.  The join binds only part of the GROUP BY key of CTE 'pairs', so the CTE is scanned and 'b' (table cte_bal) is read for each CTE row, but 'b' is not joined on its primary key or a unique key, and a scan below a CTE scan is not supported.  Join on every GROUP BY column of the CTE, or on a primary key or unique key of 'b'.
+=== Test 11: partial CTE key, demoted root joined on a PK prefix (F18) ===
+== Query ==
+WITH pairs AS (SELECT o_custkey AS k, o_amt AS amt, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey, o_amt)
+SELECT b.b_cust, SUM(pairs.cnt) AS s
+FROM cte_bal AS b
+JOIN pairs ON pairs.k = b.b_cust
+GROUP BY b.b_cust;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
 
 
-=== Test 12: partial CTE key, projection-only, demoted root on a secondary index — rejected ===
-Error handling: RPE
-ronsql_cli caught exception: Partial CTE lookup key not supported.  The join binds only part of the GROUP BY key of CTE 'pairs', so the CTE is scanned and 'o' (table cte_orders) is read for each CTE row, but 'o' is not joined on its primary key or a unique key, and a scan below a CTE scan is not supported.  Join on every GROUP BY column of the CTE, or on a primary key or unique key of 'o'.
+
+== Expected result ==
+WITH pairs AS (SELECT o_custkey AS k, o_amt AS amt, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey, o_amt)
+SELECT b.b_cust, SUM(pairs.cnt) AS s
+FROM cte_bal AS b
+JOIN pairs ON pairs.k = b.b_cust
+GROUP BY b.b_cust|
+b_cust	s
+100	4
+200	2
+300	3
 
 
-=== Test 13: CTE root joined to a table on a secondary index — rejected ===
-Error handling: RPE
-ronsql_cli caught exception: A scan below a CTE scan is not supported: 'o' (table cte_orders) is joined below the scan of CTE 'pc' on columns that are not its primary key or a unique key.  Join it on its primary key or a unique key, or make it the root and join the CTE on every GROUP BY column.
+=== Test 12: partial CTE key, projection-only, demoted root on a secondary index ===
+== Query ==
+WITH pairs AS (SELECT o_custkey AS k, o_amt AS amt, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey, o_amt)
+SELECT o.o_id, pairs.cnt
+FROM cte_orders AS o
+JOIN pairs ON pairs.k = o.o_custkey;
+
+Number of output lines, including header: 10
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pairs AS (SELECT o_custkey AS k, o_amt AS amt, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey, o_amt)
+SELECT o.o_id, pairs.cnt
+FROM cte_orders AS o
+JOIN pairs ON pairs.k = o.o_custkey|
+o_id	cnt
+1	1
+1	1
+2	1
+2	1
+3	1
+3	1
+4	1
+4	1
+5	1
+
+
+=== Test 13: CTE root joined to a table on a secondary index ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey)
+SELECT SUM(o.o_amt) AS s
+FROM pc
+JOIN cte_orders AS o ON o.o_custkey = pc.k;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM cte_orders GROUP BY o_custkey)
+SELECT SUM(o.o_amt) AS s
+FROM pc
+JOIN cte_orders AS o ON o.o_custkey = pc.k|
+s
+315
+
+

@@ -1,0 +1,319 @@
+SET @jit_c0 = (SELECT SUM(programs_fallback) FROM ndbinfo.jit);
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== cx-1: a CTE of 300 groups, an index scan below its scan, one group ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT COUNT(*) AS n, SUM(o.o_orderkey) AS so, SUM(pc.cnt) AS sc
+FROM pc JOIN orders AS o ON o.o_custkey = pc.k;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	so	sc
+1500	1125750	7500
+== Explain Query ==
+
+=== cx-2: a CTE of 1500 groups, the index scan grouped by its own column ===
+== Query ==
+WITH oc AS (SELECT o_orderkey AS k, o_custkey AS ck, COUNT(*) AS n
+FROM orders GROUP BY o_orderkey, o_custkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(oc.k) AS sk,
+SUM(o2.o_shippriority) AS sp
+FROM oc JOIN orders AS o2 ON o2.o_custkey = oc.ck
+GROUP BY o2.o_orderstatus;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	sk	sp
+F	2500	1873750	5000
+O	2500	1878750	5000
+P	2500	1876250	5000
+== Explain Query ==
+
+=== cx-3: grouped by a column of the scanned CTE ===
+== Query ==
+WITH ns AS (SELECT c_nationkey AS nk, COUNT(*) AS cc
+FROM customer GROUP BY c_nationkey)
+SELECT ns.nk, COUNT(*) AS cnt, SUM(ns.cc) AS scc, SUM(c2.c_custkey) AS sck
+FROM ns JOIN customer AS c2 ON c2.c_nationkey = ns.nk
+GROUP BY ns.nk;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	cnt	scc	sck
+0	12	144	1950
+1	12	144	1662
+10	12	144	1770
+11	12	144	1782
+12	12	144	1794
+13	12	144	1806
+14	12	144	1818
+15	12	144	1830
+16	12	144	1842
+17	12	144	1854
+18	12	144	1866
+19	12	144	1878
+2	12	144	1674
+20	12	144	1890
+21	12	144	1902
+22	12	144	1914
+23	12	144	1926
+24	12	144	1938
+3	12	144	1686
+4	12	144	1698
+5	12	144	1710
+6	12	144	1722
+7	12	144	1734
+8	12	144	1746
+9	12	144	1758
+== Explain Query ==
+
+=== cx-4: the same in the body of a CTE ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey),
+b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS n, SUM(pc.cnt) AS sc,
+SUM(o.o_orderkey) AS so
+FROM pc JOIN orders AS o ON o.o_custkey = pc.k
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.n, b.sc, b.so FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	n	sc	so
+F	500	2500	374750
+O	500	2500	375750
+P	500	2500	375250
+== Explain Query ==
+
+=== cx-5: projection: the rows of the index scan below the CTE scan ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders WHERE o_custkey <= 3 GROUP BY o_custkey)
+SELECT pc.k, o.o_orderkey, pc.cnt
+FROM pc JOIN orders AS o ON o.o_custkey = pc.k;
+
+Number of output lines, including header: 16
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+k	o_orderkey	cnt
+1	1	5
+1	1201	5
+1	301	5
+1	601	5
+1	901	5
+2	1202	5
+2	2	5
+2	302	5
+2	602	5
+2	902	5
+3	1203	5
+3	3	5
+3	303	5
+3	603	5
+3	903	5
+== Explain Query ==
+
+=== cx-6: projection with ORDER BY and LIMIT over 300 groups ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT o.o_orderkey, pc.k, pc.cnt
+FROM pc JOIN orders AS o ON o.o_custkey = pc.k
+ORDER BY o.o_orderkey LIMIT 10;
+
+Number of output lines, including header: 11
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+o_orderkey	k	cnt
+1	1	5
+2	2	5
+3	3	5
+4	4	5
+5	5	5
+6	6	5
+7	7	5
+8	8	5
+9	9	5
+10	10	5
+== Explain Query ==
+
+=== cx-7: the I.16 rewrite: a partial CTE key, the demoted root read by index ===
+== Query ==
+WITH pairs AS (SELECT o_custkey AS k, o_orderdate AS d, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey, o_orderdate)
+SELECT o.o_orderstatus AS st, COUNT(*) AS n, SUM(pairs.cnt) AS sc
+FROM orders AS o
+JOIN pairs ON pairs.k = o.o_custkey
+GROUP BY o.o_orderstatus;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	n	sc
+F	2500	2500
+O	2500	2500
+P	2500	2500
+== Explain Query ==
+
+=== cx-8: an index scan below a lookup below the CTE scan ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT c.c_mktsegment AS seg, COUNT(*) AS n, SUM(s.s_suppkey) AS ss,
+SUM(pc.cnt) AS sc
+FROM pc
+JOIN customer AS c ON c.c_custkey = pc.k
+JOIN supplier AS s ON s.s_nationkey = c.c_nationkey
+GROUP BY c.c_mktsegment;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+seg	n	ss	sc
+AUTOMOBILE	120	3300	600
+BUILDING	120	2820	600
+FURNITURE	120	2940	600
+HOUSEHOLD	120	3060	600
+MACHINERY	120	3180	600
+== Explain Query ==
+
+=== cx-9: a string key: the bound of the index scan is a VARCHAR of the CTE ===
+== Query ==
+WITH ms AS (SELECT c_mktsegment AS seg, COUNT(*) AS cc
+FROM customer GROUP BY c_mktsegment)
+SELECT ms.seg, COUNT(*) AS n, SUM(c2.c_custkey) AS sck, SUM(ms.cc) AS scc
+FROM ms JOIN customer AS c2 ON c2.c_mktsegment = ms.seg
+GROUP BY ms.seg;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+seg	n	sck	scc
+AUTOMOBILE	60	9150	3600
+BUILDING	60	8910	3600
+FURNITURE	60	8970	3600
+HOUSEHOLD	60	9030	3600
+MACHINERY	60	9090	3600
+== Explain Query ==
+
+=== cx-10: a DATE key over a CTE of 1000 groups ===
+== Query ==
+WITH od AS (SELECT o_orderdate AS d, COUNT(*) AS cnt
+FROM orders GROUP BY o_orderdate)
+SELECT COUNT(*) AS n, SUM(od.cnt) AS sc, SUM(o2.o_orderkey) AS so
+FROM od JOIN orders AS o2 ON o2.o_orderdate = od.d;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	sc	so
+1500	2500	1125750
+== Explain Query ==
+
+=== cx-11: NULL keys: the CTE's NULL group finds no row ===
+== Query ==
+WITH cl AS (SELECT o_clerk AS c, COUNT(*) AS cnt
+FROM orders GROUP BY o_clerk)
+SELECT COUNT(*) AS n, SUM(cl.cnt) AS sc, SUM(o2.o_orderkey) AS so
+FROM cl JOIN orders AS o2 ON o2.o_clerk = cl.c;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	sc	so
+1286	41362	964715
+== Explain Query ==
+
+=== cx-12: lookups below the index scan ===
+== Query ==
+WITH pc AS (SELECT o_custkey AS k, COUNT(*) AS cnt
+FROM orders GROUP BY o_custkey)
+SELECT nt.n_regionkey AS rk, COUNT(*) AS n, SUM(o.o_orderkey) AS so,
+SUM(pc.cnt) AS sc
+FROM pc
+JOIN orders AS o ON o.o_custkey = pc.k
+JOIN customer AS c ON c.c_custkey = o.o_clerk
+JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
+GROUP BY nt.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+rk	n	so	sc
+0	257	193243	1285
+1	258	194145	1290
+2	257	192042	1285
+3	257	192944	1285
+4	257	192341	1285
+== Explain Query ==
+SELECT CAST((SELECT SUM(programs_fallback) FROM ndbinfo.jit) - @jit_c0 AS SIGNED)
+AS ronsql_cte_dd_cte_scan_index_jit_fallback_delta;
+ronsql_cte_dd_cte_scan_index_jit_fallback_delta
+0

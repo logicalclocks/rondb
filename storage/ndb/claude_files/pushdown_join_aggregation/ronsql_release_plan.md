@@ -193,6 +193,23 @@ Run them on 2 and 4 data nodes. LEFT and anti-join variants go with A3.
 
 ### A2. RonSQL: an INNER index scan below a CTE scan
 
+**Status:** written 2026-12-12; not yet built or tested.
+- `check_cte_execution_shape` (the lambda of `validate_cte_execution_shapes`
+  as a member) accepts an INNER INDEX_SCAN below a CTE_SCAN root when
+  `ndbd_support_cte_scan_scan_child`; the rest is refused as before,
+  with the reason in the message (data nodes too old, or an outer or
+  anti join).
+- `cross_table_bound_op` leaves a comparison with a CTE output as a
+  filter; the I.16a messages also advise grouping the CTE by the join
+  columns.
+- MTR: `ronsql_cte_partial_key` Tests 11-13 and two `ronsql_parser_cte`
+  cases run; `ronsql_minmax_string` Test 4b restores the Phase N.1
+  shape; new family `ronsql_cte_dd_cte_scan_index` (cx-1..12, five
+  topologies and jit); bs-22 and bs-23 in the batch-size families; the
+  fuzzer's `cte-partial-key` probe compares.
+- Not done: the EXPLAIN line on the fragments an index scan below a
+  CTE scan reaches per CTE row (item 7).
+
 **Changes:**
 1. **The refusal.** `validate_cte_execution_shapes` accepts an INNER
    INDEX_SCAN child below a CTE_SCAN root when every data node runs at

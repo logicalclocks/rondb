@@ -1769,7 +1769,8 @@ RonSQLPreparer::prepare_projection_only_query()
                  " column.  Workaround: place the multi-key CTE on"
                  " the joined root and join the smaller table to it"
                  " (an INNER join from the root parent is rewritten"
-                 " that way automatically).\n";
+                 " that way automatically), or group the CTE by the"
+                 " join columns only.\n";
           throw RonSQLPermanentError(
               "Partial CTE lookup key not supported.");
         }
@@ -3188,7 +3189,10 @@ RonSQLPreparer::normalize_cte_join_key_order()
  * Other joins in the chain may be INNER or LEFT_OUTER and any count.
  * Non-root CTE_SCAN child shapes are out of scope — scanCte() in the
  * NDB API doesn't take a key array, so RonSQL follows what the API
- * supports.
+ * supports.  The demoted root is a lookup child of the CTE scan when it
+ * is joined on its primary key or a unique key, and an index scan child
+ * otherwise, which runs on 26.10.1 data nodes (INNER,
+ * validate_cte_execution_shapes, ronsql_release_plan.md A2).
  *
  * Called from two sites (non_aggregate_phase_6.md): load_join() (the
  * original aggregate-path timing, byte-identical behavior) and, for
@@ -6967,10 +6971,13 @@ RonSQLPreparer::cross_table_bound_op(QueryScope& scope, Uint32 op_idx,
       scope.resolved_columns[left_cidx];
   const QueryScope::ResolvedColumnRef& right_ref =
       scope.resolved_columns[right_cidx];
-  require_prm(
-      left_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn &&
-      right_ref.kind == QueryScope::ResolvedColumnRef::Kind::StoredColumn,
-      "Cross-table index bound setup requires stored-table columns.");
+  // RONDB-1124 (ronsql_release_plan.md A2): below a CTE scan, an index
+  // scan can be compared with an output of the CTE, which is not a
+  // stored column.  Such a comparison is not a bound here; it stays a
+  // filter of the scan.
+  if (left_ref.kind != QueryScope::ResolvedColumnRef::Kind::StoredColumn ||
+      right_ref.kind != QueryScope::ResolvedColumnRef::Kind::StoredColumn)
+    return (TokenKind)0;  // Not a bound for this operation
 
   bool left_is_child = (left_ref.join_op_idx == op_idx);
   Uint32 child_cidx = left_is_child ? left_cidx : right_cidx;
@@ -11231,9 +11238,10 @@ RonSQLPreparer::build_cte_scopes()
     // chain depends on, and before the index bounds are assigned; the
     // body's linked projections are registered after compile()
     // (build_cte_linked_projections).  Whatever the root, as in the main
-    // query.  Below a CTE scan only lookups move (a scan below a CTE scan
-    // is refused, validate_cte_execution_shapes), and a CTE lookup does
-    // not (isChainableCteLookup).  That root was left out until DBSPJ
+    // query.  Below a CTE scan the lookups move, and since RONDB-1124 A2
+    // an INNER index scan too (a LEFT one stays refused,
+    // validate_cte_execution_shapes); a CTE lookup does not
+    // (isChainableCteLookup).  That root was left out until DBSPJ
     // sent the NULL-extended rows of a LEFT lookup in the middle of such
     // a body (Dbspj::handleAggCteScanBatchComplete) and read the rows of
     // an INNER lookup of a body that reads nothing (Dbspj::parseDA,
@@ -11539,69 +11547,90 @@ RonSQLPreparer::check_cte_output_layout(const CteDefinition* cte,
 // cte_filter_phase_g.md.
 //
 // An index or table scan below a CTE_SCAN root (RONDB-1121 F18): the
-// kernel's scanCte parent + scanIndex child path is unfinished
-// (cte_filter_phase_n1.md, Phase N.1) and returns wrong results — the
-// F18 fuzzer case, an aggregate over the ~800 CTE rows, lost 171 of
-// its 400 groups.  The planner produces it when a table is joined to a
-// CTE root on columns that are not its primary key or a unique key,
-// either as written or after the I.16b/c partial-key rewrite demotes
-// the original root below the promoted CTE.  Lookup children (PK /
-// unique / CTE_LOOKUP) are unaffected; Hopsworks snowflake templates
-// only join a child on its full primary key.  Lift together with N.1.
+// planner produces it when a table is joined to a CTE root on columns
+// that are not its primary key or a unique key, either as written or
+// after the I.16b/c partial-key rewrite demotes the original root below
+// the promoted CTE.  It returned wrong results — the F18 fuzzer case, an
+// aggregate over the ~800 CTE rows, lost 171 of its 400 groups — because
+// DBSPJ ran the index scan only for the CTE rows of the CTE scan's last
+// batch.  Since RONDB-1124 (ronsql_release_plan.md A1) DBSPJ reports the
+// end of each batch of a CTE scan, so an INNER index scan below it runs
+// (A2) when every data node has that (26.10.1,
+// ndbd_support_cte_scan_scan_child).  Still refused: a LEFT or anti
+// index scan (A3), and a table scan, which the planner does not make
+// below any parent (no linked key to scan by).
 void
 RonSQLPreparer::validate_cte_execution_shapes()
 {
-  auto check_plan = [this](const JoinPlan& plan, const CteDefinition* body) {
-    for (Uint32 i = 1; i < plan.num_ops; i++) {
-      const JoinOp& op = plan.ops[i];
-      if (op.type == JoinOp::CTE_SCAN &&
-          op.match_type == JoinOp::LEFT_OUTER) {
-        throw RonSQLPermanentError(
-            "CTE_SCAN as outer-join child is not supported by NDB.");
-      }
-    }
-    if (plan.num_ops < 2 || plan.ops[0].type != JoinOp::CTE_SCAN) return;
-    const char* cte_name = plan.ops[0].cte_def->name.c_str();
-    for (Uint32 i = 1; i < plan.num_ops; i++) {
-      const JoinOp& op = plan.ops[i];
-      if (op.type != JoinOp::INDEX_SCAN && op.type != JoinOp::TABLE_SCAN)
-        continue;
-      const char* alias = op.alias.c_str();
-      const char* table = op.table->getName();
-      std::string msg;
-      if (body == NULL && m_partial_key_demoted_alias.len > 0 &&
-          op.alias == m_partial_key_demoted_alias) {
-        msg = std::string("Partial CTE lookup key not supported.  The join"
-                          " binds only part of the GROUP BY key of CTE '") +
-              cte_name + "', so the CTE is scanned and '" + alias +
-              "' (table " + table + ") is read for each CTE row, but '" +
-              alias + "' is not joined on its primary key or a unique key,"
-              " and a scan below a CTE scan is not supported.  Join on"
-              " every GROUP BY column of the CTE, or on a primary key or"
-              " unique key of '" + alias + "'.";
-      } else {
-        msg = std::string(body == NULL ? "" : "In the body of CTE '") +
-              (body == NULL ? "" : body->name.c_str()) +
-              (body == NULL ? "" : "': ") +
-              "A scan below a CTE scan is not supported: '" + alias +
-              "' (table " + table + ") is joined below the scan of CTE '" +
-              cte_name + "' on columns that are not its primary key or a"
-              " unique key.  Join it on its primary key or a unique key,"
-              " or make it the root and join the CTE on every GROUP BY"
-              " column.";
-      }
-      throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED, msg);
-    }
-  };
-  check_plan(m_main_scope.join_plan, NULL);
+  const bool scan_below_cte_scan =
+      ndbd_support_cte_scan_scan_child(m_conf.ndb->getMinDbNodeVersion());
+  check_cte_execution_shape(m_main_scope.join_plan, NULL,
+                            scan_below_cte_scan);
   Uint32 c = 0;
   for (const CteDefinition* cte = m_context.ast_root.cte_list;
        cte != NULL && c < m_cte_scopes.size(); cte = cte->next, c++) {
     if (m_cte_scopes[c] != NULL) {
-      check_plan(m_cte_scopes[c]->join_plan, cte);
+      check_cte_execution_shape(m_cte_scopes[c]->join_plan, cte,
+                                scan_below_cte_scan);
     }
   }
   check_cte_output_layouts();
+}
+
+void
+RonSQLPreparer::check_cte_execution_shape(const JoinPlan& plan,
+                                          const CteDefinition* body,
+                                          bool scan_below_cte_scan)
+{
+  for (Uint32 i = 1; i < plan.num_ops; i++) {
+    const JoinOp& op = plan.ops[i];
+    if (op.type == JoinOp::CTE_SCAN &&
+        op.match_type == JoinOp::LEFT_OUTER) {
+      throw RonSQLPermanentError(
+          "CTE_SCAN as outer-join child is not supported by NDB.");
+    }
+  }
+  if (plan.num_ops < 2 || plan.ops[0].type != JoinOp::CTE_SCAN) return;
+  const char* cte_name = plan.ops[0].cte_def->name.c_str();
+  for (Uint32 i = 1; i < plan.num_ops; i++) {
+    const JoinOp& op = plan.ops[i];
+    if (op.type != JoinOp::INDEX_SCAN && op.type != JoinOp::TABLE_SCAN)
+      continue;
+    const bool inner_index_scan =
+        op.type == JoinOp::INDEX_SCAN && op.match_type == JoinOp::INNER;
+    if (inner_index_scan && scan_below_cte_scan) continue;  // A2
+    const char* alias = op.alias.c_str();
+    const char* table = op.table->getName();
+    // Why it is refused: the data nodes are too old, or the join is not
+    // INNER (an outer or anti join of a scan below a CTE scan, A3).
+    const std::string why =
+        inner_index_scan
+            ? std::string("a scan below a CTE scan is not supported until"
+                          " every data node runs RonDB 26.10.1 or later")
+            : std::string("an outer join or NOT EXISTS of a scanned table"
+                          " below a CTE scan is not supported");
+    std::string msg;
+    if (body == NULL && m_partial_key_demoted_alias.len > 0 &&
+        op.alias == m_partial_key_demoted_alias) {
+      msg = std::string("Partial CTE lookup key not supported.  The join"
+                        " binds only part of the GROUP BY key of CTE '") +
+            cte_name + "', so the CTE is scanned and '" + alias +
+            "' (table " + table + ") is read for each CTE row, but '" +
+            alias + "' is not joined on its primary key or a unique key,"
+            " and " + why + ".  Join on every GROUP BY column of the CTE,"
+            " or on a primary key or unique key of '" + alias + "'.";
+    } else {
+      msg = std::string(body == NULL ? "" : "In the body of CTE '") +
+            (body == NULL ? "" : body->name.c_str()) +
+            (body == NULL ? "" : "': ") +
+            "'" + alias + "' (table " + table + ") is joined below the"
+            " scan of CTE '" + cte_name + "' on columns that are not its"
+            " primary key or a unique key, and " + why + ".  Join it on"
+            " its primary key or a unique key, or make it the root and"
+            " join the CTE on every GROUP BY column.";
+    }
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED, msg);
+  }
 }
 
 /*
@@ -18267,6 +18296,9 @@ RonSQLPreparer::decide_root_access(QueryScope& scope, bool aggregating,
       }
     }
 
+    // Since RONDB-1124 A2 a CTE root can have an index scan child
+    // (validate_cte_execution_shapes).  A lookupCte root cannot, so the
+    // CTE is then scanned with the WHERE as its filter.
     bool root_has_scan_child = false;
     if (root_pk_covered)
     {
@@ -22340,7 +22372,8 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
                   "GROUP BY column list and the join must bind "
                   "every key column.  Workaround: place the "
                   "multi-key CTE on the joined root and join the "
-                  "smaller table to it.");
+                  "smaller table to it, or group the CTE by the join "
+                  "columns only.");
       require_prm(coverage.state != CteKeyCoverage::ExactPermuted,
                   "CTE lookup keys were not ordered by the virtual "
                   "primary key.  Please report a bug.");

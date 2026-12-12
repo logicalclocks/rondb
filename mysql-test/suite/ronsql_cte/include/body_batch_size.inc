@@ -39,12 +39,14 @@
 #          INNER lookup.
 #   bs-21  CTE body that scans a CTE, an INNER lookup beside a LEFT
 #          lookup written before it (bs-18's tree before the chain).
+#   bs-22  scan of a CTE (1500 groups), an index scan below it.
+#   bs-23  bs-22 in a CTE body.
 #   bs-9   bs-4 with the batch statistics printed (DUMP 2651): the lines
 #          go to the node logs and are not compared, the case is that
 #          printing them leaves the statement alone.  It runs once, after
 #          the others.
 #
-# bs-10 to bs-21 are in batch_size_cte_scan_cases.inc, which
+# bs-10 to bs-23 are in batch_size_cte_scan_cases.inc, which
 # body_batch_size_break.inc runs again with a real-time break after
 # every group.
 #
