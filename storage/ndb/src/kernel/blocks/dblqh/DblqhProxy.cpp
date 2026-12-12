@@ -3838,9 +3838,11 @@ DblqhProxy::execJOIN_AGG_SETUP_REQ(Signal *signal) {
 
   state->m_state.store(JoinAggregationState::SETUP_COMPLETE);
 
-  if (ERROR_INSERTED(5126)) {
+  if (ERROR_INSERTED(5126) || ERROR_INSERTED(5170)) {
     jam();
-    // Force eviction by limiting each interpreter to 3 groups max.
+    // Force eviction by limiting each interpreter to 3 groups max
+    // (5170 also routes the evicted groups through DBTC,
+    // Dblqh::joinAggResultRoute).
     // When a 4th distinct group arrives, processRecWithLinkedAttrs()
     // returns AGG_EVICT_NEEDED, triggering the eviction path in
     // handleJoinAggRow().

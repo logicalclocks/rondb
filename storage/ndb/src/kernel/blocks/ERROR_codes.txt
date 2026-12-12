@@ -275,7 +275,15 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       antijoin leaf) sends the rows found so far at every row its
       filter rejects while the batch has rows (scanTupkeyRefLab), as
       after 100 ms without a row.  While set; cleared by the test.
-Next DBLQH 5169
+5169: The rows of a main join aggregation (evicted groups, the row of a
+      scalar aggregation, the groups of continueJoinAggSend) and of a
+      CTE final read go through DBTC (TRANSID_AI_R) as when the API node
+      is not connected to this node (Dblqh::joinAggResultRoute,
+      ronsql_release_plan.md B1).  While set; cleared by the test.
+5170: As 5169, and each join aggregation interpreter is limited to 3
+      groups as with 5126 (DblqhProxy), so the evicted groups take the
+      route too.  While set; cleared by the test.
+Next DBLQH 5171
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135

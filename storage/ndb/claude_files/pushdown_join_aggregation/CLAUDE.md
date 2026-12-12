@@ -262,6 +262,12 @@ Build all: `make -j$(sysctl -n hw.ncpu) testJoinAgg testJoinAggSpj testJoinAggNd
   20 ms (clear-on-first).  Exercises the RONDB-1120 P4
   identity-addressed COMPLETE / redistribute / FINAL_REP forms and the
   cteMarkReady H2-remnant deferral deterministically
+- **5169 / 5170** (DblqhMain.cpp, DblqhProxy.cpp): the rows of a main join
+  aggregation and of a CTE final read go through DBTC (TRANSID_AI_R) as
+  when the API node is not connected (`Dblqh::joinAggResultRoute`,
+  `ronsql_release_plan.md` B1); 5170 also limits each interpreter to 3
+  groups as 5126, so evicted groups take the route.  While set; MTR
+  `ronsql.ronsql_joinagg_route`
 
 ### DUMP State Commands (debug/test builds only)
 - **2359** (LqhSkipTcNodeCheck): Disables the `get_node_status(refToNode(tcRef)) != ZNODE_UP`

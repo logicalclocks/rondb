@@ -1,0 +1,88 @@
+--source include/have_ndb.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+
+# RONDB-1124 (ronsql_release_plan.md B1): the rows of a join aggregation go
+# through DBTC while the API node is not connected to the data node that
+# sends them.
+#
+# A data node owns aggregation groups from the copy phase of its restart,
+# but API nodes connect to it only at the end of the restart.  The groups
+# of a main join aggregation went straight to the API: the evicted groups
+# (Dblqh::sendEvictedAggGroup), the row of a scalar aggregation and the
+# groups of Dblqh::continueJoinAggSend.  In that window the rows were lost,
+# and the API waited for the rows the COMPLETE_CONF had promised.  Now
+# Dblqh::joinAggResultRoute sends them through DBTC (TRANSID_AI_R), as a
+# table scan and the CTE final read already did.
+#
+# The error inserts take the route as if the API node were not connected:
+#   5169 - every row of a join aggregation and of a CTE final read
+#   5170 - the same, and at most 3 groups per interpreter (as 5126), so
+#          the evicted groups take the route too.  A CTE body cannot
+#          evict, so 5170 runs main aggregations only.
+# Every result is compared with mysqld, through RDRS and ronsql_cli.
+
+--let $route_mgm = $MYSQLTEST_VARDIR/tmp/ronsql_joinagg_route_mgm.log
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+# 300 customers in 7 groups, 3000 orders, 10 for each customer.
+CREATE TABLE r_c (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_grp INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE r_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_g INT NOT NULL,
+  o_amt INT NOT NULL,
+  INDEX ix_o_c (o_c)
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO r_c
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT n, n % 7 FROM seq;
+INSERT INTO r_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+  SELECT n, (n - 1) % 300 + 1, n % 7, n % 97 FROM seq;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === ERROR_INSERT 5169: rows of join aggregations through DBTC ===
+--exec $NDB_MGM -e "all error 5169" >> $route_mgm
+--echo # The row of a scalar aggregation
+--let QUERY = SELECT COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id;
+--source suite/ronsql/include/ronsql_compare.inc
+--echo # A few groups
+--let QUERY = SELECT o.o_g, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_g;
+--source suite/ronsql/include/ronsql_compare.inc
+--echo # 3000 groups, several send batches
+--let QUERY = SELECT o.o_id, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_id;
+--source suite/ronsql/include/ronsql_compare.inc
+--echo # The rows of a CTE scan to the API (CTE final read)
+--let QUERY = WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT k, cnt, amt FROM s;
+--source suite/ronsql/include/ronsql_compare.inc
+--echo # A scalar aggregation over a CTE scan
+--let QUERY = WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT COUNT(*), SUM(s.amt) FROM s;
+--source suite/ronsql/include/ronsql_compare.inc
+--echo # A grouped aggregation over CTE lookups
+--let QUERY = WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT c.c_grp, SUM(s.cnt), SUM(s.amt) FROM r_c AS c JOIN s ON s.k = c.c_id GROUP BY c.c_grp;
+--source suite/ronsql/include/ronsql_compare.inc
+--exec $NDB_MGM -e "all error 0" >> $route_mgm
+
+--echo
+--echo === ERROR_INSERT 5170: evicted groups through DBTC too ===
+--exec $NDB_MGM -e "all error 5170" >> $route_mgm
+--let QUERY = SELECT o.o_g, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_g;
+--source suite/ronsql/include/ronsql_compare.inc
+--let QUERY = SELECT o.o_id, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_id;
+--source suite/ronsql/include/ronsql_compare.inc
+--exec $NDB_MGM -e "all error 0" >> $route_mgm
+
+--remove_file $route_mgm
+
+--disable_query_log
+DROP TABLE r_c, r_o;
+--enable_query_log

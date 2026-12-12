@@ -269,6 +269,10 @@ join to a CTE, which is the CTE-scan-below shape that is out of scope.
 
 ### B1. The rows of a join aggregation bypass DBTC while the API is not connected
 
+**Status:** written 2026-12-12 (`Dblqh::joinAggResultRoute`, error
+inserts 5169 and 5170, MTR `ronsql.ronsql_joinagg_route`); not yet built
+or tested.
+
 **Verified 2026-12-12.**
 - DBTC sends `routeRef = reference()` in JOIN_AGG_SETUP_REQ
   (DbtcMain.cpp:33063). DblqhProxy stores it in `state->m_routeRef`

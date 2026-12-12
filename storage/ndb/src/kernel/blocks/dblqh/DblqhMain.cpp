@@ -17073,8 +17073,58 @@ bool Dblqh::sendEvictedAggGroup(Signal *signal,
           c_tup->getAggXfrmBuf(), c_tup->getAggXfrmBufLen()));  // D26
   sendTransIdAIRow(signal, state->m_resultRef, receiverData,
                    state->m_transid, cevictBuffer, words_written,
-                   /*corrAtEnd=*/false);
+                   /*corrAtEnd=*/false, joinAggResultRoute(state));
   return true;
+}
+
+/**
+ * RONDB-1124 (ronsql_release_plan.md B1): the route of a row of a main
+ * join aggregation.  These rows are the evicted groups
+ * (sendEvictedAggGroup), the row of a scalar aggregation and the groups
+ * of continueJoinAggSend.  They went straight to the API, without a route.
+ *
+ * Why that lost rows: an API node connects to a restarting data node
+ * only at the end of the restart, but the node owns aggregation groups
+ * from its copy phase on.  In that window the rows of its groups were
+ * lost, and the API waited for the rows the COMPLETE_CONF had promised.
+ *
+ * So, as a table scan (set_scan_api_route) and the CTE final read
+ * (emitCteGroupOutput) do, these rows now go through DBTC (TRANSID_AI_R)
+ * while the API node is not connected.  The DBTC is the one that set the
+ * state up (JoinAggSetupReq::routeRef).
+ *
+ * The route is decided for each row.  An aggregation row has no KEYINFO20
+ * to pair with, and the API counts the rows against the COMPLETE_CONF, so
+ * rows that take different ways need no order.
+ *
+ * Error inserts 5169 and 5170 route every row, as if the API node were
+ * not connected.
+ */
+Uint32 Dblqh::joinAggResultRoute(const JoinAggregationState *state) {
+  const NodeInfo &info = getNodeInfo(refToNode(state->m_resultRef));
+  if (unlikely(info.m_type < NodeInfo::API || info.m_type > NodeInfo::MGM)) {
+    /* Not an API node: sendTransIdAIRow sends a long row to a data node
+     * block only without a route. */
+    jam();
+    return 0;
+  }
+  bool route = !info.m_connected;
+#ifdef ERROR_INSERT
+  if (ERROR_INSERTED(5169) || ERROR_INSERTED(5170)) {
+    route = true;
+  }
+#endif
+  if (likely(!route)) {
+    return 0;
+  }
+  if (unlikely(refToMain(state->m_routeRef) != DBTC)) {
+    /* A JOIN_AGG_SETUP_REQ that did not come from DBTC: a block test
+     * that sends it to DBLQH itself.  Send straight, as before. */
+    jam();
+    return 0;
+  }
+  jam();
+  return state->m_routeRef;
 }
 
 /*
@@ -22051,7 +22101,8 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
       pos));
 
     sendTransIdAIRow(signal, state->m_resultRef, state->m_receiverIds[0],
-                     state->m_transid, buf, pos, /*corrAtEnd=*/false);
+                     state->m_transid, buf, pos, /*corrAtEnd=*/false,
+                     joinAggResultRoute(state));
 
     state->m_state.store(JoinAggregationState::COMPLETED);
 
@@ -22235,7 +22286,8 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
 #endif
       if (likely(sendGroup)) {
         sendTransIdAIRow(signal, state->m_resultRef, receiverData,
-                         state->m_transid, buf, pos, /*corrAtEnd=*/false);
+                         state->m_transid, buf, pos, /*corrAtEnd=*/false,
+                         joinAggResultRoute(state));
       }
 
       num_result_rows++;
@@ -23032,7 +23084,14 @@ Int32 Dblqh::emitCteGroupOutput(Signal *signal,
         }
         /* A pushed-join scan's API row ends with its CORR_FACTOR64. */
         const bool corrAtEnd = (corr64End == outPos);
-        if (likely(getNodeInfo(refToNode(fRef)).m_connected)) {
+        bool routeRow = !getNodeInfo(refToNode(fRef)).m_connected;
+#ifdef ERROR_INSERT
+        /* As if the API node were not connected (joinAggResultRoute). */
+        if (ERROR_INSERTED(5169) || ERROR_INSERTED(5170)) {
+          routeRow = true;
+        }
+#endif
+        if (likely(!routeRow)) {
           jam();
           sendTransIdAIRow(signal, fRef, fData, params.transId, outBuf,
                            outPos, corrAtEnd);
