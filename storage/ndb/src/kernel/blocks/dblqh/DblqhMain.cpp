@@ -17039,9 +17039,11 @@ bool Dblqh::sendEvictedAggGroup(Signal *signal,
                 sizeof(cevictBuffer) / sizeof(Uint32));
   Int32 evict_ret;
   {
-    /* The other LDM threads feeding this state run ProcessRec under the
-     * interpreter's lock; the eviction unlinks and frees a group, and
-     * m_rows_sent is one counter for all of them, so both need it too.
+    /* The other LDM threads feeding this interpreter (MUTEX_BASED) run
+     * ProcessRec under its lock; the eviction unlinks and frees a group,
+     * so it needs the lock too.  m_rows_sent is one counter for every
+     * thread of the state, also with MUTEX_FREE where each thread has
+     * its own interpreter and no lock is taken: it is atomic.
      * The group is copied to this thread's cevictBuffer, so the send
      * below runs unlocked. */
     std::unique_lock<std::mutex> lock = interp->lockFeederMutex();
@@ -17051,7 +17053,7 @@ bool Dblqh::sendEvictedAggGroup(Signal *signal,
         &words_written,
         c_tup->getAggXfrmBuf(), c_tup->getAggXfrmBufLen());  // D26: per-thread buf
     if (likely(evict_ret == 0)) {
-      state->m_rows_sent++;
+      state->m_rows_sent.fetch_add(1, std::memory_order_relaxed);
     }
   }
   if (unlikely(evict_ret != 0)) {

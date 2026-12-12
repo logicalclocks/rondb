@@ -169,9 +169,9 @@ public:
       const char *database = nullptr,
       const CteDefinition *cte_list = nullptr);
 
-  // star_schema_chain_plan.md Phase 1a and 2(a): for an aggregating join,
-  // move the PK and unique-key lookups of a star, and an index scan written
-  // after them, into one chain in declaration order, so that the
+  // star_schema_chain_plan.md Phase 1a, 2 and 3: for an aggregating join,
+  // move the lookups of a star, the index scans and the CTE lookups
+  // written after them, into one chain in declaration order, so that the
   // aggregation leaf (the last op) has them as tree ancestors.  Changes
   // only tree_parent_op_idx; key sources stay.
   static void chainForAggregation(JoinPlan &plan);

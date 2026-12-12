@@ -188,6 +188,7 @@ ErrorBundle ErrorCodes[] = {
   { 20023, DMEC, AE, "Query aborted due to a CTE group or lookup key longer than 4092 bytes" },
   { 20024, DMEC, TR, "Query aborted: the result of a scalar CTE that a CTE scan filter reads did not reach the data node" },
   { 20025, DMEC, AE, "Query refused: a first-match aggregation leaf scan must be pruned to one fragment" },
+  { 20026, DMEC, AE, "Query refused: a scan of a pushed join aggregation must be the aggregation leaf or its ancestor" },
 
   /**
    * DICT FK kernel and ndbapi error codes

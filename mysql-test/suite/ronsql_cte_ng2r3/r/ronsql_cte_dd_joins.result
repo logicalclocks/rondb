@@ -2335,6 +2335,79 @@ o_custkey	SUM(x.n)
 98	25
 99	25
 
+=== J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey ===
+== Query ==
+WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t
+FROM orders GROUP BY o_custkey)
+SELECT n.n_regionkey, SUM(cust.t)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_regionkey	SUM(cust.t)
+0	0
+1	300
+2	600
+3	900
+4	1200
+== Explain Query ==
+
+=== J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs ===
+== Query ==
+WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n,
+SUM(o_shippriority) AS prio
+FROM orders GROUP BY o_custkey)
+SELECT n.n_name, SUM(cust.n), SUM(cust.prio)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;
+
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n_name	SUM(cust.n)	SUM(cust.prio)
+NATION0	60	0
+NATION1	60	60
+NATION10	60	0
+NATION11	60	60
+NATION12	60	120
+NATION13	60	180
+NATION14	60	240
+NATION15	60	0
+NATION16	60	60
+NATION17	60	120
+NATION18	60	180
+NATION19	60	240
+NATION2	60	120
+NATION20	60	0
+NATION21	60	60
+NATION22	60	120
+NATION23	60	180
+NATION24	60	240
+NATION3	60	180
+NATION4	60	240
+NATION5	60	0
+NATION6	60	60
+NATION7	60	120
+NATION8	60	180
+NATION9	60	240
+== Explain Query ==
+
 === J18: real JOIN cte(agg-leaf), main-query WHERE on a parent column (D19 — now green) ===
 == Query ==
 WITH cust AS (
@@ -2426,13 +2499,99 @@ NATION7	120
 NATION8	180
 NATION9	240
 
-== J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey — fan-out agg across non-ancestor sibling, permanent rejection ==
-Error handling: RPE
-ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
+=== J21: LEFT lookup as the CTE body's last table, keys without a row ===
+== Query ==
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS m, SUM(s.s_nationkey) AS sn
+FROM customer AS c
+LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.m, b.sn FROM b;
 
-== J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs — permanent rejection ==
-Error handling: RPE
-ronsql_cli caught exception: Aggregation references a column from a join branch that is not an ancestor of the aggregation leaf. Fan-out aggregation across a non-ancestor sibling (e.g. a real-table child alongside a CTE lookup under the same parent) is not yet supported.
+Number of output lines, including header: 26
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+nk	cnt	m	sn
+0	12	2	0
+1	12	2	2
+10	12	2	20
+11	12	2	22
+12	12	2	24
+13	12	2	26
+14	12	2	28
+15	12	2	30
+16	12	2	32
+17	12	2	34
+18	12	2	36
+19	12	2	38
+2	12	2	4
+20	12	2	40
+21	12	2	42
+22	12	2	44
+23	12	2	46
+24	12	2	48
+3	12	2	6
+4	12	2	8
+5	12	2	10
+6	12	2	12
+7	12	2	14
+8	12	2	16
+9	12	2	18
+== Explain Query ==
+
+=== J22: LEFT lookup in the middle of a CTE body, a LEFT lookup keyed from it ===
+== Query ==
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+COUNT(s.s_suppkey) AS ms, COUNT(n.n_nationkey) AS mn,
+SUM(n.n_regionkey) AS sr
+FROM orders AS o
+LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.mn, b.sr FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	ms	mn	sr
+F	500	85	85	175
+O	500	80	80	165
+P	500	85	85	160
+== Explain Query ==
+
+=== J23: LEFT lookup in the middle of a CTE body on a nullable key ===
+== Query ==
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+COUNT(c.c_custkey) AS mc, SUM(n.n_regionkey) AS sr
+FROM orders AS o
+LEFT JOIN customer AS c ON c.c_custkey = o.o_clerk
+LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.mc, b.sr FROM b;
+
+Number of output lines, including header: 4
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+st	cnt	mc	sr
+F	500	428	853
+O	500	429	858
+P	500	429	860
+== Explain Query ==
 
 == J20 (D21): WRONG-column multi-key lookup — binds aggregate output x.n, not PK col k2 — permanent rejection ==
 Error handling: RPE

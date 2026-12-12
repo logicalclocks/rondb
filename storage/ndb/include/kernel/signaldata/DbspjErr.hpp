@@ -65,7 +65,12 @@ struct DbspjErr {
     // A first-match fragment scan as the aggregation leaf (a semi-join)
     // that is not pruned to one fragment: it would aggregate a parent row
     // once for each fragment with a match.
-    UnprunedFirstMatchAggLeaf = 20025
+    UnprunedFirstMatchAggLeaf = 20025,
+    // RONDB-1124: a scan of an aggregating query that is neither the
+    // aggregation leaf nor its ancestor.  Beside a lookup leaf it would
+    // never run; beside a scan leaf the leaf would not be multiplied by
+    // its rows.
+    OffPathAggScan = 20026
   };
 };
 

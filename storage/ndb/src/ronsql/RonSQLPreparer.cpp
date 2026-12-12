@@ -378,6 +378,7 @@ RonSQLPreparer::RonSQLPreparer(RonSQLExecParams conf):
       check_cte_groupby_key_types();
       check_cte_temporal_outputs();
     }
+    check_aggregation_scans_on_path();  // RONDB-1124 G1
     check_string_arithmetic();  // RONDB-1124
     check_bit_orderby_columns();  // T-15
     if (m_cte_scopes.size() > 0 && is_join_query())
@@ -6264,11 +6265,15 @@ RonSQLPreparer::load_join()
   // their column — see cte_filter_phase_j.md.
   promote_left_to_inner_for_where(m_main_scope);
 
-  // star_schema_chain_plan.md Phase 1a and 2(a): the aggregation leaf reads
-  // other tables only through its tree ancestors, so chain the lookups of
-  // a star and an index scan written after them.  After the promotion
-  // above, which fixes the match types the chain depends on, and before
-  // the index bounds are assigned and the linked projections registered.
+  // star_schema_chain_plan.md Phase 1a, 2(a), 2(b), 2(c) and 3: the
+  // aggregation leaf reads other tables only through its tree ancestors,
+  // so chain the lookups of a star, an index scan written after them, the
+  // lookups and index scans written after an INNER index scan, the
+  // lookups written after an INNER CTE lookup, and the CTE lookups
+  // written after INNER lookups and CTE lookups.  After
+  // the promotion above, which fixes the match types the chain depends
+  // on, and before the index bounds are assigned and the linked
+  // projections registered.
   // Not for pass-through queries (the API joins sibling rows itself), nor
   // with merged select-list subqueries: DBSPJ requires their leaves to
   // share one parent.
@@ -11219,6 +11224,28 @@ RonSQLPreparer::build_cte_scopes()
     if (cte->stmt->is_single_row_cte)
       enforce_single_row_cte_body(cte, *scope);
     promote_left_to_inner_for_where(*scope);
+    // star_schema_chain_plan.md Phase 4: the tables of an aggregating body
+    // are chained as the main query's are in load_join(), so that the
+    // body's aggregation reads them through the ancestors of its last
+    // table.  After the promotion above, which fixes the match types the
+    // chain depends on, and before the index bounds are assigned; the
+    // body's linked projections are registered after compile()
+    // (build_cte_linked_projections).  Whatever the root, as in the main
+    // query.  Below a CTE scan only lookups move (a scan below a CTE scan
+    // is refused, validate_cte_execution_shapes), and a CTE lookup does
+    // not (isChainableCteLookup).  That root was left out until DBSPJ
+    // sent the NULL-extended rows of a LEFT lookup in the middle of such
+    // a body (Dbspj::handleAggCteScanBatchComplete) and read the rows of
+    // an INNER lookup of a body that reads nothing (Dbspj::parseDA,
+    // aggInnerLookupWithoutReads); testCteNdbApiOuterJoin Tests 32, 33,
+    // 35 and 37 run such a body chained.  A CTE scan root whose key the
+    // body's WHERE binds becomes a lookupCte at emit (decide_root_access),
+    // then with INNER joins only (F19).
+    if (scope->agg != NULL &&
+        scope->join_plan.num_ops > 2)
+    {
+      QueryPlanner::chainForAggregation(scope->join_plan);
+    }
     // child_bounds: constant bounds on multi-op CTE-body child index
     // scans (no-op for single-op bodies — the loop starts at op 1).
     assign_child_index_bounds(*scope);
@@ -11575,6 +11602,73 @@ RonSQLPreparer::validate_cte_execution_shapes()
     }
   }
   check_cte_output_layouts();
+}
+
+/*
+ * RONDB-1124 G1 (star_schema_chain_plan.md §4.1).  A pushed join
+ * aggregation runs on its last table, and DBSPJ does not join a scan that
+ * is neither that table nor above it as SQL does (ronsql_cte_dd_star_agg
+ * sa-P3..P5, testJoinAggScanBelowLookup X2, X3):
+ *  - beside a lookup leaf the scan never runs.  DBSPJ plans the INNER
+ *    lookups first, the leaf among them, and the scan after them; it
+ *    starts the scan from rows that come back to it, and the leaf's rows
+ *    go to the aggregation.  The scan's filter and its rows are lost;
+ *  - beside a scan leaf the leaf runs once for each parent row, not once
+ *    for each row of the scan.
+ * RonSQL accepted such a join whenever the aggregation read no column of
+ * the scan.  chainForAggregation moves a scan onto the path where it can
+ * (an INNER or LEFT index scan written after lookups or after an INNER
+ * index scan, star_schema_chain_plan.md Phase 2(a) and 2(c), in the main
+ * query and, Phase 4, in the body of a CTE); what is still off the path,
+ * below a LEFT op, is refused here, before anything is compiled.  Lookups
+ * off the path stay: an INNER one runs before the scans and its miss
+ * stops the row, a LEFT one has at most one row.  The leaves of a multi-leaf
+ * aggregation (merged select-list subqueries) are beside each other by
+ * design.  DBSPJ refuses the same trees from other NDB API users
+ * (DbspjErr::OffPathAggScan, 20026).
+ */
+void
+RonSQLPreparer::check_aggregation_scans_on_path()
+{
+  if (m_is_aggregate_query && is_join_query()) {
+    check_scans_on_aggregation_path(m_main_scope.join_plan, NULL);
+  }
+  Uint32 c = 0;
+  for (const CteDefinition* cte = m_context.ast_root.cte_list;
+       cte != NULL && c < m_cte_scopes.size(); cte = cte->next, c++) {
+    if (m_cte_scopes[c] != NULL && m_cte_scopes[c]->agg != NULL) {
+      check_scans_on_aggregation_path(m_cte_scopes[c]->join_plan, cte);
+    }
+  }
+}
+
+void
+RonSQLPreparer::check_scans_on_aggregation_path(const JoinPlan& plan,
+                                                const CteDefinition* body)
+{
+  if (plan.num_ops < 2 || plan.num_agg_leaves > 0) return;
+  const Uint32 leaf = plan.agg_leaf_idx;
+  for (Uint32 i = 0; i < plan.num_ops; i++) {
+    const JoinOp& op = plan.ops[i];
+    if (op.is_root || i == leaf) continue;
+    if (op.type != JoinOp::INDEX_SCAN && op.type != JoinOp::TABLE_SCAN)
+      continue;
+    if (linked_source_is_leaf_ancestor(plan, leaf, i)) continue;
+    const std::string alias = op.alias.c_str();
+    const std::string msg =
+        std::string(body == NULL ? "" : "In the body of CTE '") +
+        (body == NULL ? "" : body->name.c_str()) +
+        (body == NULL ? "" : "': ") +
+        "An aggregating join with a table scanned beside the last table is"
+        " not supported: '" + alias + "' (table " + op.table->getName() +
+        ") is neither '" + plan.ops[leaf].alias.c_str() + "', the last"
+        " table, on which the aggregation runs, nor joined above it, so its"
+        " rows would not take part in the aggregation.  Write '" + alias +
+        "' as the last table when the tables after it are lookups; a table"
+        " written after a LEFT JOIN of a scanned table is not joined below"
+        " it.";
+    throw RonSQLPermanentError(RonSQLErrorClass::UNSUPPORTED, msg);
+  }
 }
 
 /*
@@ -22158,10 +22252,12 @@ RonSQLPreparer::emit_child_ops(NdbQueryBuilder* qb, QueryScope& scope,
         const NdbQueryOperand* lowKeys[MAX_JOIN_KEY_COLS * 2 + 1];
         const NdbQueryOperand* highKeys[MAX_JOIN_KEY_COLS * 2 + 1];
 
+        // The join-key prefix of both bounds: the operands made above.
+        // An operand may be bound more than once to the same column
+        // (NdbQueryOperandImpl::bindOperand), and a new linkedValue here
+        // would leave keys[] unbound.
         for (Uint32 k = 0; k < op.num_key_cols; k++) {
-          lowKeys[k] = highKeys[k] = qb->linkedValue(
-              opDefs[op.key_parent_op_idx[k]], op.parent_key_col_names[k]);
-          require_qb(qb, lowKeys[k] != NULL, "Failed to create linked value.");
+          lowKeys[k] = highKeys[k] = keys[k];
         }
 
         // child_bounds: a RangeBound with const_cond carries a

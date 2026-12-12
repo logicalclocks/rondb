@@ -585,17 +585,19 @@ GROUP BY c.customer_id|
 
 --echo
 --echo
---echo === R22: Star join two fact tables (DISABLED - star join not yet supported) ===
+--echo === R22: Star join two fact tables ===
 
-# TODO: Star joins (multiple scan children on same parent) crash in
-#       NdbQueryBuilder::appendParamConstructor. Separate work item.
-# let $QUERY=
-# SELECT c.customer_id, SUM(t.amount), COUNT(e.event_id)
-# FROM fv_customers AS c
-# JOIN fv_transactions AS t ON t.customer_id = c.customer_id
-# JOIN fv_events AS e ON e.customer_id = c.customer_id
-# GROUP BY c.customer_id;|
-# --source suite/ronsql/include/ronsql_compare.inc
+# Both fact tables are keyed from the customer.  RonSQL hangs the scan of
+# fv_events below the scan of fv_transactions (star_schema_chain_plan.md
+# Phase 2(c)), so each event counts once for each of the customer's
+# transactions, as in mysqld.
+let $QUERY=
+SELECT c.customer_id, SUM(t.amount), COUNT(e.event_id)
+FROM fv_customers AS c
+JOIN fv_transactions AS t ON t.customer_id = c.customer_id
+JOIN fv_events AS e ON e.customer_id = c.customer_id
+GROUP BY c.customer_id;|
+--source suite/ronsql/include/ronsql_compare.inc
 
 --echo == Expected result ==
 --sorted_result
@@ -895,8 +897,9 @@ GROUP BY c.customer_id|
 --echo
 --echo === R37: Double LEFT JOIN sparse transactions + sparse events (DISABLED - star join not yet supported) ===
 
-# TODO: Star joins (multiple scan children on same parent) crash in
-#       NdbQueryBuilder::appendParamConstructor. Separate work item.
+# RonSQL refuses this (guard G1, star_schema_chain_plan.md §4.1 and
+# §4.4): fv_events cannot hang below the LEFT scan of fv_transactions,
+# and beside it its rows would not take part in the aggregation.
 # let $QUERY=
 # SELECT c.customer_id, COUNT(t.tx_id), COUNT(e.event_id)
 # FROM fv_customers AS c

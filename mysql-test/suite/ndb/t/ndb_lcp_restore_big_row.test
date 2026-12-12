@@ -95,6 +95,14 @@ eval SELECT COUNT(*) AS row_count, $rows_md5 = '$before' AS unchanged FROM t1;
 let $waiter_timeout_start = 600;
 --source suite/ndb/include/restart_cluster.inc
 --source include/ndb_not_readonly.inc
+# The second MySQL Server must also be connected again before the tables
+# are dropped, otherwise it misses the schema distribution of the DROP
+# and keeps the tables in its data dictionary
+connect (mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1);
+connection mysqld2;
+--source include/ndb_not_readonly.inc
+disconnect mysqld2;
+connection default;
 --disable_query_log
 eval SELECT COUNT(*) AS row_count, $rows_md5 = '$before' AS unchanged FROM t1;
 --enable_query_log

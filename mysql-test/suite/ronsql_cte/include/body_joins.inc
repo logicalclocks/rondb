@@ -4,8 +4,8 @@
 # key, INNER), LEFT JOIN with genuine NULL injection (CTE omits some keys),
 # cte JOIN real_table (CTE as scanned root), anti-join, multiple CTEs joined
 # to one parent, LEFT->INNER promotion, multi-key CTE complete-key lookup,
-# 3-table INNER chains.  Plus a partial-key rejection-assert and a CTE_SCAN
-# outer-join-child probe.
+# 3-table INNER chains, LEFT JOINs of real tables in a CTE body (J21-J23).
+# Plus a partial-key rejection-assert and a CTE_SCAN outer-join-child probe.
 #
 # NULL-injection technique: every custkey 1..300 has orders, so an unfiltered
 # orders CTE matches every customer.  To force unmatched parent rows, the CTE
@@ -346,13 +346,47 @@ JOIN x ON x.k2 = o2.o_orderstatus AND x.k1 = o2.o_custkey GROUP BY o2.o_custkey|
 
 # D5 (J16/J17): 3-table INNER chain real customer JOIN cte cust JOIN real nation.
 # The pushed aggregation needs columns from BOTH children of customer — SUM over
-# the CTE child (cust) and GROUP BY a real-table child (nation) — i.e. a fan-out
-# whose agg references a NON-ANCESTOR sibling.  This used to CRASH the RDRS server
-# (NdbQueryBuilder.cpp appendLinkedOperand assert / null deref, finding D5 — was
-# mis-recorded as a hang).  RonSQL now rejects it cleanly at prepare time
-# (linked_source_is_leaf_ancestor guard in emit_child_ops).  Kept ENABLED as
-# rejection-asserts in the REJECTION-ASSERTS section below.  Supporting fan-out
-# aggregation across a real-table/CTE sibling is tracked for a later phase.
+# the CTE child (cust) and GROUP BY a real-table child (nation).  As siblings
+# below customer this used to CRASH the RDRS server (NdbQueryBuilder.cpp
+# appendLinkedOperand assert / null deref, finding D5), and then was rejected at
+# prepare (linked_source_is_leaf_ancestor guard in emit_child_ops).  Since
+# star_schema_chain_plan.md Phase 3 (RONDB-1124) nation, keyed from customer,
+# moves below the INNER CTE lookup (QueryPlanner::chainForAggregation), so the
+# aggregation on nation reads cust as an ancestor.  The kernel shape is
+# testCteNdbApiOuterJoin Test 14.  Every customer has 5 orders of priority
+# c_custkey mod 5, and c_nationkey mod 5 = c_custkey mod 5, so region r has 60
+# customers of priority sum 5r each.
+
+--echo
+--echo === J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey ===
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:cust AS cust  <- c
+[INNER] PK_LOOKUP nation AS n  <- cust|
+let $QUERY=
+WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t
+              FROM orders GROUP BY o_custkey)
+SELECT n.n_regionkey, SUM(cust.t)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_regionkey;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs ===
+let $explain_greps=
+[INNER] CTE_LOOKUP CTE:cust AS cust  <- c
+[INNER] PK_LOOKUP nation AS n  <- cust|
+let $QUERY=
+WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n,
+                     SUM(o_shippriority) AS prio
+              FROM orders GROUP BY o_custkey)
+SELECT n.n_name, SUM(cust.n), SUM(cust.prio)
+FROM customer AS c
+JOIN cust ON cust.k = c.c_custkey
+JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+GROUP BY n.n_name;|
+--source suite/ronsql/include/ronsql_check.inc
 
 --echo
 --echo === J18: real JOIN cte(agg-leaf), main-query WHERE on a parent column (D19 — now green) ===
@@ -407,22 +441,75 @@ JOIN nation AS n ON n.n_nationkey = c.c_nationkey
 JOIN x ON x.k1 = c.c_custkey
 GROUP BY n.n_name|
 
+# J21-J23: LEFT JOINs of real tables by primary key in a CTE body.  The
+# CTE's aggregation runs on the body's last table, and the parent rows a
+# LEFT lookup does not match must reach it as NULL-extended rows.  DBSPJ
+# lost them (RONDB-1124, testCteNdbApiOuterJoin Tests 23-28): the last
+# table got no OuterJoinAggFlag, so DBLQH answered a key without a row
+# with LQHKEYREF instead of feeding a NULL-extended row (J21), and the
+# ancestors of a body's last table were not T_AGGREGATE_ANCESTOR, so the
+# sweep that sends the NULL rows of a LEFT lookup in the middle never ran
+# (J22, a key without a row; J23, a NULL key).  supplier has the keys
+# 1..50, so a customer key above 50 finds no supplier; o_clerk is NULL
+# for every seventh order and a customer key (1..40) for the others.
+
+--echo
+--echo === J21: LEFT lookup as the CTE body's last table, keys without a row ===
+# 250 of the 300 customers find no supplier: 12 customers a nation, 2
+# with a supplier, whose nation is the customer's.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- c|
+let $QUERY=
+WITH b AS (SELECT c.c_nationkey AS nk, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS m, SUM(s.s_nationkey) AS sn
+           FROM customer AS c
+           LEFT JOIN supplier AS s ON s.s_suppkey = c.c_custkey
+           GROUP BY c.c_nationkey)
+SELECT b.nk, b.cnt, b.m, b.sn FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J22: LEFT lookup in the middle of a CTE body, a LEFT lookup keyed from it ===
+# The 250 orders of the customers 1..50 find a supplier and its nation;
+# the others get a NULL-extended row for supplier, and so for nation.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP supplier AS s  <- o
+[LEFT JOIN] PK_LOOKUP nation AS n  <- s|
+let $QUERY=
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+                  COUNT(s.s_suppkey) AS ms, COUNT(n.n_nationkey) AS mn,
+                  SUM(n.n_regionkey) AS sr
+           FROM orders AS o
+           LEFT JOIN supplier AS s ON s.s_suppkey = o.o_custkey
+           LEFT JOIN nation AS n ON n.n_nationkey = s.s_nationkey
+           GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.ms, b.mn, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === J23: LEFT lookup in the middle of a CTE body on a nullable key ===
+# The 214 orders with a NULL clerk send no customer lookup and get a
+# NULL-extended row for customer and nation; every other clerk is a
+# customer.
+let $explain_greps=
+[LEFT JOIN] PK_LOOKUP customer AS c  <- o
+[LEFT JOIN] PK_LOOKUP nation AS n  <- c|
+let $QUERY=
+WITH b AS (SELECT o.o_orderstatus AS st, COUNT(*) AS cnt,
+                  COUNT(c.c_custkey) AS mc, SUM(n.n_regionkey) AS sr
+           FROM orders AS o
+           LEFT JOIN customer AS c ON c.c_custkey = o.o_clerk
+           LEFT JOIN nation AS n ON n.n_nationkey = c.c_nationkey
+           GROUP BY o.o_orderstatus)
+SELECT b.st, b.cnt, b.mc, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
 # ============================================================================
 # REJECTION-ASSERTS (clean permanent reject — kept ENABLED via ronsql_cli)
 # ============================================================================
 # Rejection happens at prepare time, before any NDB execution.
 
 DELIMITER ;|
-
---echo
---echo == J16 (D5): customer JOIN cte cust JOIN real nation, GROUP BY n_regionkey — fan-out agg across non-ancestor sibling, permanent rejection ==
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH cust AS (SELECT o_custkey AS k, SUM(o_shippriority) AS t FROM orders GROUP BY o_custkey) SELECT n.n_regionkey, SUM(cust.t) FROM customer AS c JOIN cust ON cust.k = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_regionkey;' 2>&1
-
---echo
---echo == J17 (D5): same 3-table chain, GROUP BY n_name, two SUMs — permanent rejection ==
---error 1
---exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH cust AS (SELECT o_custkey AS k, COUNT(*) AS n, SUM(o_shippriority) AS prio FROM orders GROUP BY o_custkey) SELECT n.n_name, SUM(cust.n), SUM(cust.prio) FROM customer AS c JOIN cust ON cust.k = c.c_custkey JOIN nation AS n ON n.n_nationkey = c.c_nationkey GROUP BY n.n_name;' 2>&1
 
 --echo
 --echo == J20 (D21): WRONG-column multi-key lookup — binds aggregate output x.n, not PK col k2 — permanent rejection ==

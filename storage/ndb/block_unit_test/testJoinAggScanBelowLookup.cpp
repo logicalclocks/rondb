@@ -94,6 +94,99 @@
  *       takes (error 874).  The NDB API gives the scan above a batch
  *       whose blocks fit (NdbQueryOperationImpl::calculateBatchedRows)
  *
+ * A LEFT scan as the last table below a LEFT scan (star_schema_chain_plan.md
+ * §4.2), a chain RonSQL makes today, e.g. customer LEFT JOIN orders LEFT
+ * JOIN lineitem.  After each round of the last scan,
+ * Dbspj::handleAggLeafScanComplete looks for the parent rows without a
+ * row of an outer-joined scan above it (handleAggAncestorComplete)
+ * whenever that scan had completed a batch; the wait until such a scan
+ * has completed all its fragments was for lookups only.  A root row whose
+ * fact rows came in a later batch of the fact scan got a NULL-extended
+ * row as well, so COUNT(*) was too high, by a number that changed from
+ * run to run (L1 and L2 failed on 2026-12-10, L0 passed).  Fixed in
+ * Dbspj::handleAggAncestorComplete: a scan is swept only when it has
+ * completed all its fragments.  COUNT and SUM are over a column of the
+ * last table, sbl_det.
+ *
+ *   L0  scan -> scan -> scan, INNER, each bounded from the one before:
+ *       the control (no aggregate test had a scan below a scan below
+ *       the root as the last table)
+ *   L1  L0 with both scans LEFT
+ *   L2  scan -> lookup -> LEFT scan (bound from the root) -> LEFT scan:
+ *       L1 below an INNER lookup, the chain RonSQL makes for customer,
+ *       nation, LEFT orders, LEFT lineitem
+ *
+ * Tables beside the path to the last table (star_schema_chain_plan.md
+ * §4.1): an operation joined below the root beside the one before it,
+ * not pinned below it.  A scan there is not joined as SQL joins it:
+ * beside a lookup leaf it never runs, beside a scan leaf the leaf is not
+ * multiplied by its rows.  DBSPJ refuses such a tree
+ * (DbspjErr::OffPathAggScan, 20026); a lookup beside the path is joined
+ * right.
+ *
+ *   X1  scan -> lookup, and a scan leaf beside the lookup: B3 with the
+ *       scan not pinned below the lookup.  Gave no group at all on
+ *       2026-12-10, where mysqld has 7 (B3, the same chained, is right):
+ *       the lookup, with no child, filter or user projection, read
+ *       nothing, so its rows never came back to DBSPJ to start the scan
+ *       that the execution plan puts after it.  Fixed in Dbspj::parseDA:
+ *       such a lookup reads its correlation factor
+ *   X2  scan -> scan, and a lookup leaf beside the scan: refused
+ *   X3  scan -> scan, and a scan leaf beside it: refused
+ *   X4  X1 with the lookup LEFT.  DBSPJ plans an outer-joined lookup
+ *       after the scan, so the scan starts from the root's rows and not
+ *       from the lookup's: tells whether X1's fault is in starting a
+ *       scan from the rows of a lookup beside it
+ *   X5  scan -> INNER lookup, and beside it LEFT scan -> LEFT scan leaf,
+ *       the tree RonSQL makes for ronsql_cte_dd_star_agg sa-23.  The
+ *       lookup removes a fifth of the root rows; DBSPJ starts the LEFT
+ *       branch from the rows it keeps, but gave each root row it removed
+ *       a NULL-extended row of the first LEFT scan, since only the INNER
+ *       lookups on the path were checked (2026-12-10; fixed in
+ *       Dbspj::handleAggAncestorComplete)
+ *
+ * A lookup below an INNER scan that is not the root, keyed from the root
+ * above the scan (star_schema_chain_plan.md §4.3, Phase 2(b): RonSQL moves
+ * an INNER or LEFT lookup written after an INNER scan below it; MTR
+ * ronsql_cte_dd_star_agg sa-20 to sa-22).
+ * The lookup runs once for each row of the scan, and its key comes from
+ * the row of the root, which DBSPJ keeps while the scan runs in several
+ * batches.  An outer-joined lookup without a row gets a NULL-extended row
+ * built from the scan row.  COUNT and SUM are over f_val, which the
+ * aggregation reads from the scan row, so a NULL-extended row that lost
+ * it is counted by COUNT(*) and not by COUNT(f_val).
+ *
+ *   E1  scan -> scan (bound from the root) -> lookup leaf keyed from the
+ *       root; the lookup has no row for a fifth of the root rows
+ *   E2  E1 with the lookup LEFT: the root rows with dim_id 40..49 go to
+ *       the group of a NULL d_label
+ *   E3  scan -> scan (bound from the root) -> lookup keyed from the root
+ *       -> lookup leaf keyed from the lookup above it, first all INNER,
+ *       then with both lookups LEFT: an outer-joined lookup in the middle
+ *       below a scan that is not the root, which no aggregate test had
+ *
+ * A scan below an INNER scan that is not the root, bound from the root
+ * above it (star_schema_chain_plan.md §4.4, Phase 2(c): RonSQL moves an
+ * INNER or LEFT index scan written after an INNER scan below it; MTR
+ * ronsql_cte_dd_star_agg sa-24 to sa-26).  The lower scan gets a range
+ * for each row of the upper one, all with the same bound from the root
+ * row, which DBSPJ keeps while the upper scan runs in several batches.
+ *
+ *   F1  scan -> scan -> scan leaf bound from the root: sbl_factp, a copy
+ *       of sbl_fact, below sbl_fact, so a root row with n fact rows gives
+ *       n * n rows
+ *   F2  scan -> scan -> scan bound from the root -> lookup leaf keyed
+ *       from the lower scan
+ *   F3  F1 with a LEFT leaf, sbl_det bound by the root's id: a root row
+ *       whose id 3 divides has no such row, and each of its fact rows
+ *       gets a NULL-extended row
+ *   F4  scan -> scan -> scan -> lookup leaf, each keyed from the one
+ *       before it: a lookup leaf below two scans with no lookup between
+ *       them, which no aggregate test had
+ *
+ * SBL_CASES in the environment runs only the cases whose label starts
+ * with one of its comma-separated prefixes, e.g. SBL_CASES=X1,X4.
+ *
  * The tables are large enough for several batches at both scan levels.
  * All cases are run again with error insert 4041, which makes the data
  * nodes send groups before the scan is done, so that the API merges them.
@@ -182,7 +275,8 @@ static const int numDim2s = 8;
 static const int numLeafs = 25;
 
 static const char *const allTables =
-    "sbl_top, sbl_root, sbl_dim, sbl_dim2, sbl_fact, sbl_factp, sbl_leaf";
+    "sbl_top, sbl_root, sbl_dim, sbl_dim2, sbl_fact, sbl_factp, sbl_leaf, "
+    "sbl_det";
 
 /* Collects the rows of one table and inserts them a thousand at a time */
 class RowInserter {
@@ -226,6 +320,8 @@ class RowInserter {
  *            the COUNT and the SUM of a group tell which rows are in it.
  *            leaf_id runs over 0..29 and sbl_leaf has 0..24.
  * sbl_factp  the rows of sbl_fact, partitioned on root_id.
+ * sbl_det    0, 1 or 2 rows for each fact row (its id MOD 3), with an
+ *            ordered index on fact_id.  x_amt is different in every row.
  */
 static int setupSchema(MYSQL *conn) {
   const std::string drop = std::string("DROP TABLE IF EXISTS ") + allTables;
@@ -277,6 +373,14 @@ static int setupSchema(MYSQL *conn) {
         "  id INT NOT NULL PRIMARY KEY,"
         "  l_w INT NOT NULL"
         ") ENGINE=NDB") != 0) return -1;
+  if (runQuery(conn,
+        "CREATE TABLE sbl_det ("
+        "  id INT NOT NULL PRIMARY KEY,"
+        "  fact_id INT NOT NULL,"
+        "  x_seq INT NOT NULL,"
+        "  x_amt INT NOT NULL,"
+        "  INDEX idx_sbl_det_fact (fact_id, x_seq)"
+        ") ENGINE=NDB") != 0) return -1;
 
   char row[128];
   RowInserter top(conn, "sbl_top");
@@ -312,7 +416,9 @@ static int setupSchema(MYSQL *conn) {
   RowInserter root(conn, "sbl_root");
   RowInserter fact(conn, "sbl_fact");
   RowInserter factp(conn, "sbl_factp");
+  RowInserter det(conn, "sbl_det");
   int factId = 0;
+  int detId = 0;
   for (int id = 1; id <= numRoots; id++) {
     snprintf(row, sizeof(row), "(%d, %d, %d, %d)", id, 1 + id % numTops,
              id % 7, id % 50);
@@ -326,12 +432,20 @@ static int setupSchema(MYSQL *conn) {
       if (fact.add(row) != 0) return -1;
       snprintf(row, sizeof(row), "(%d, %d, %d)", id, seq, 3 * id + seq);
       if (factp.add(row) != 0) return -1;
+      for (int detSeq = 0; detSeq < factId % 3; detSeq++) {
+        detId++;
+        snprintf(row, sizeof(row), "(%d, %d, %d, %d)", detId, factId, detSeq,
+                 7 * factId + detSeq);
+        if (det.add(row) != 0) return -1;
+      }
     }
   }
-  if (root.flush() != 0 || fact.flush() != 0 || factp.flush() != 0) {
+  if (root.flush() != 0 || fact.flush() != 0 || factp.flush() != 0 ||
+      det.flush() != 0) {
     return -1;
   }
-  V("Loaded %d root rows and %d fact rows\n", numRoots, factId);
+  V("Loaded %d root rows, %d fact rows and %d detail rows\n", numRoots,
+    factId, detId);
   return 0;
 }
 
@@ -363,6 +477,9 @@ struct OpSpec {
   int rangeOp;
   const char *rangeCol;
   bool leftJoin;
+  /* Beside the operation before it: the child of its key source, not
+   * pinned below the operation before it (the X cases) */
+  bool beside;
 };
 
 /* A GROUP BY key: a column of an operation.  Keys of operations above the
@@ -387,7 +504,14 @@ struct CaseSpec {
   /* The same query for mysqld: the keys, COUNT(*), and COUNT and
    * COALESCE(SUM, 0) of the value column */
   const char *sql;
+  /* 0, or the error the data nodes must refuse the query with; sql is
+   * then not run */
+  int expectError;
 };
+
+/* DbspjErr::OffPathAggScan: a scan that is neither the aggregation leaf
+ * nor its ancestor */
+static const int offPathAggScan = 20026;
 
 /* A column of another operation that the aggregation reads */
 struct LinkSpec {
@@ -520,7 +644,8 @@ static const NdbQueryOperationDef *defineJoined(
     return nullptr;
   }
   /* RonSQL pins the tree parent when it is not the key source */
-  if (op.keyOp != opNo - 1 && opts.setParent(opDefs[opNo - 1]) != 0) {
+  if (!op.beside && op.keyOp != opNo - 1 &&
+      opts.setParent(opDefs[opNo - 1]) != 0) {
     fprintf(stderr, "setParent failed\n");
     return nullptr;
   }
@@ -583,10 +708,13 @@ static const NdbQueryOperationDef *defineJoined(
   return def;
 }
 
-/* Runs the pushed join of a case and returns its groups */
+/* Runs the pushed join of a case and returns its groups.  ndbError gets
+ * the error code when the query fails to execute; that failure is printed
+ * only when the case does not expect it. */
 static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
-                         std::vector<std::string> &groups) {
+                         std::vector<std::string> &groups, int &ndbError) {
   groups.clear();
+  ndbError = 0;
   NdbDictionary::Dictionary *dict = ndb->getDictionary();
   const NdbDictionary::Table *tabs[maxJoined + 1];
   tabs[0] = dict->getTable(cs.rootTable);
@@ -661,8 +789,11 @@ static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
       break;
     }
     if (trans->execute(NdbTransaction::NoCommit) != 0) {
-      fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
-              trans->getNdbError().message);
+      ndbError = trans->getNdbError().code;
+      if (cs.expectError == 0) {
+        fprintf(stderr, "execute failed: %d %s\n", trans->getNdbError().code,
+                trans->getNdbError().message);
+      }
       break;
     }
     NdbQuery::NextResultOutcome outcome;
@@ -670,8 +801,11 @@ static int runPushedJoin(Ndb *ndb, const CaseSpec &cs,
            NdbQuery::NextResult_gotRow) {
     }
     if (outcome == NdbQuery::NextResult_error) {
-      fprintf(stderr, "nextResult failed: %d %s\n",
-              query->getNdbError().code, query->getNdbError().message);
+      ndbError = query->getNdbError().code;
+      if (cs.expectError == 0) {
+        fprintf(stderr, "nextResult failed: %d %s\n",
+                query->getNdbError().code, query->getNdbError().message);
+      }
       break;
     }
     NdbAggregator *resultAgg = query->getAggregator();
@@ -699,12 +833,26 @@ static void printGroups(const char *what,
   fprintf(stderr, "\n");
 }
 
-/* Runs a case in mysqld and as a pushed join, and compares the groups */
+/* Runs a case in mysqld and as a pushed join, and compares the groups.
+ * A case that expects an error only runs the pushed join, which the data
+ * nodes must refuse with that error. */
 static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
   std::vector<std::string> expected;
   std::vector<std::string> actual;
+  int ndbError = 0;
+  if (cs.expectError != 0) {
+    const int rc = runPushedJoin(ndb, cs, actual, ndbError);
+    if (rc == 0 || ndbError != cs.expectError) {
+      fprintf(stderr, "FAIL %s: the data nodes must refuse the query with "
+              "error %d; it gave %s %d\n", cs.label, cs.expectError,
+              rc == 0 ? "groups, error" : "error", ndbError);
+      return -1;
+    }
+    V("  OK  %-22s refused, error %d\n", cs.label, ndbError);
+    return 0;
+  }
   if (runRowsQuery(conn, cs.sql, expected) != 0) return -1;
-  if (runPushedJoin(ndb, cs, actual) != 0) {
+  if (runPushedJoin(ndb, cs, actual, ndbError) != 0) {
     fprintf(stderr, "FAIL %s: the pushed join failed (%s)\n", cs.label,
             cs.sql);
     return -1;
@@ -733,58 +881,63 @@ static int checkCase(Ndb *ndb, MYSQL *conn, const CaseSpec &cs) {
 
 #define SBL_AGGS "COUNT(*), COUNT(f.f_val), COALESCE(SUM(f.f_val), 0)"
 #define SBL_LEAF_AGGS "COUNT(*), COUNT(l.l_w), COALESCE(SUM(l.l_w), 0)"
+#define SBL_DET_AGGS "COUNT(*), COUNT(x.x_amt), COALESCE(SUM(x.x_amt), 0)"
+#define SBL_FACTP_AGGS "COUNT(*), COUNT(p.f_val), COALESCE(SUM(p.f_val), 0)"
+#define SBL_DET_IDX "idx_sbl_det_fact"
 #define SBL_ROOT_DIM \
   "FROM sbl_root AS r JOIN sbl_dim AS d ON d.id = r.dim_id "
 #define SBL_FACT_IDX "idx_sbl_fact_root"
+#define SBL_ROOT_FACT \
+  "FROM sbl_root AS r JOIN sbl_fact AS f ON f.root_id = r.id "
 
 static const CaseSpec allCases[] = {
   /* B0: fact is bounded by the lookup it hangs below.  d.id is 0..39, so
    * the facts of the root rows 1..39 are read, once for each root row
    * with that dim_id. */
   {"B0 bound from parent", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 20,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = d.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B1 bound from root", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B2 two lookups", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    3, "f_val", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
 
   {"B3 filtering lookup", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    1, {{0, "r_grp"}},
    2, "f_val", 7,
    "SELECT r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY r.r_grp"},
+   "GROUP BY r.r_grp", 0},
 
   {"B4 Q9 shape", "sbl_top", 5,
-   {{"sbl_root", "idx_sbl_root_top", 0, "id", -1, nullptr, false},
-    {"sbl_dim", nullptr, 1, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false},
-    {"sbl_leaf", nullptr, 4, "leaf_id", -1, nullptr, false}},
+   {{"sbl_root", "idx_sbl_root_top", 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 1, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 1, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 4, "leaf_id", -1, nullptr, false, false}},
    3, {{0, "t_zone"}, {3, "a_area"}, {5, "l_w"}},
    4, "f_val", 30,
    "SELECT t.t_zone, d2.a_area, l.l_w, " SBL_AGGS " "
@@ -793,110 +946,304 @@ static const CaseSpec allCases[] = {
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "JOIN sbl_fact AS f ON f.root_id = r.id "
    "JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY t.t_zone, d2.a_area, l.l_w"},
+   "GROUP BY t.t_zone, d2.a_area, l.l_w", 0},
 
   {"B5 LEFT scan", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B5 LEFT scan, 2 lookups", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    3, "f_val", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
 
   {"B6 pruned scan", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_factp AS f ON f.root_id = r.id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"B7 bound from 2 levels", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", 1, "d_cut", false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", 1, "d_cut", false, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_label, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id AND f.f_seq >= d.d_cut "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"D1 wide key", "sbl_root", 2,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false}},
    2, {{1, "d_text"}, {0, "r_grp"}},
    2, "f_val", 30,
    "SELECT d.d_text, r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_fact AS f ON f.root_id = r.id "
-   "GROUP BY d.d_text, r.r_grp"},
+   "GROUP BY d.d_text, r.r_grp", 0},
 
   /* C1: sbl_dim2 has no row for dim2_id 8 and 9. */
   {"C1 LEFT lookup in middle", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_leaf AS l ON l.id = d2.a_area "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   /* C2: sbl_dim2 has a row for the root rows with dim_id 0..7 only. */
   {"C2 the same, key from root", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 0, "dim_id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "a_area", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_dim2 AS d2 ON d2.id = r.dim_id "
    "LEFT JOIN sbl_leaf AS l ON l.id = d2.a_area "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   /* C3: a root row whose id 4 divides has no fact row, and sbl_leaf has
    * no row for leaf_id 25..29. */
   {"C3 LEFT scan in middle", "sbl_root", 3,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, true, false}},
    2, {{1, "d_label"}, {0, "r_grp"}},
    3, "l_w", 30,
    "SELECT d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY d.d_label, r.r_grp"},
+   "GROUP BY d.d_label, r.r_grp", 0},
 
   {"C4 the same, 2 lookups", "sbl_root", 4,
-   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false},
-    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false},
-    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true},
-    {"sbl_leaf", nullptr, 3, "leaf_id", -1, nullptr, true}},
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 1, "dim2_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_leaf", nullptr, 3, "leaf_id", -1, nullptr, true, false}},
    3, {{2, "a_area"}, {1, "d_label"}, {0, "r_grp"}},
    4, "l_w", 50,
    "SELECT d2.a_area, d.d_label, r.r_grp, " SBL_LEAF_AGGS " " SBL_ROOT_DIM
    "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
    "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
    "LEFT JOIN sbl_leaf AS l ON l.id = f.leaf_id "
-   "GROUP BY d2.a_area, d.d_label, r.r_grp"},
+   "GROUP BY d2.a_area, d.d_label, r.r_grp", 0},
+
+  /* L0-L2: the keys are root columns, 350 groups for L0 and L1.  A root
+   * row whose id 4 divides has no fact row, and a fact row whose id 3
+   * divides has no sbl_det row. */
+  {"L0 scan below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {0, "dim_id"}},
+   2, "x_amt", 300,
+   "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
+   "FROM sbl_root AS r JOIN sbl_fact AS f ON f.root_id = r.id "
+   "JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY r.r_grp, r.dim_id", 0},
+
+  {"L1 LEFT scan below LEFT scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {0, "dim_id"}},
+   2, "x_amt", 300,
+   "SELECT r.r_grp, r.dim_id, " SBL_DET_AGGS " "
+   "FROM sbl_root AS r LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY r.r_grp, r.dim_id", 0},
+
+  {"L2 the same below a lookup", "sbl_root", 3,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, false},
+    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true, false}},
+   2, {{1, "d_label"}, {0, "r_grp"}},
+   3, "x_amt", 30,
+   "SELECT d.d_label, r.r_grp, " SBL_DET_AGGS " " SBL_ROOT_DIM
+   "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY d.d_label, r.r_grp", 0},
+
+  /* X1-X3: the last operation is beside the one before it, below the
+   * root.  The aggregation reads the root only. */
+  {"X1 scan leaf beside lookup", "sbl_root", 2,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 7,
+   "SELECT r.r_grp, " SBL_AGGS " " SBL_ROOT_DIM
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY r.r_grp", 0},
+
+  {"X2 lookup leaf beside scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "d_cut", 0, nullptr, offPathAggScan},
+
+  {"X3 scan leaf beside scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 0, nullptr, offPathAggScan},
+
+  {"X4 scan leaf beside LEFT lookup", "sbl_root", 2,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, true}},
+   1, {{0, "r_grp"}},
+   2, "f_val", 7,
+   "SELECT r.r_grp, " SBL_AGGS " FROM sbl_root AS r "
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "GROUP BY r.r_grp", 0},
+
+  /* X5: sbl_fact is beside sbl_dim below the root, sbl_det below
+   * sbl_fact.  A root row whose id 4 divides has no fact row, a fact row
+   * whose id 3 divides has no sbl_det row: both get their NULL-extended
+   * row.  sbl_dim has no row for dim_id 40..49, and those root rows are
+   * not in the join. */
+  {"X5 LEFT scans beside INNER lookup", "sbl_root", 3,
+   {{"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, true, true},
+    {"sbl_det", SBL_DET_IDX, 2, "id", -1, nullptr, true, false}},
+   1, {{0, "r_grp"}},
+   3, "x_amt", 7,
+   "SELECT r.r_grp, " SBL_DET_AGGS " " SBL_ROOT_DIM
+   "LEFT JOIN sbl_fact AS f ON f.root_id = r.id "
+   "LEFT JOIN sbl_det AS x ON x.fact_id = f.id "
+   "GROUP BY r.r_grp", 0},
+
+  /* E1-E3: the lookups hang below the fact scan, pinned with setParent,
+   * sbl_dim keyed from the root.  The aggregation reads r_grp from the
+   * root and f_val from the scan.  E1, E2: 35 groups, 42 with the NULL
+   * d_label.  E3: sbl_dim2 has no row for dim2_id 8 and 9; 21 groups, 28
+   * with the NULL a_area. */
+  {"E1 lookup leaf below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {2, "d_label"}},
+   1, "f_val", 30,
+   "SELECT r.r_grp, d.d_label, " SBL_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "GROUP BY r.r_grp, d.d_label", 0},
+
+  {"E2 LEFT lookup leaf below scan", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {2, "d_label"}},
+   1, "f_val", 35,
+   "SELECT r.r_grp, d.d_label, " SBL_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "GROUP BY r.r_grp, d.d_label", 0},
+
+  {"E3 lookup in middle", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, false, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "a_area"}},
+   1, "f_val", 15,
+   "SELECT r.r_grp, d2.a_area, " SBL_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
+   "GROUP BY r.r_grp, d2.a_area", 0},
+
+  {"E3 LEFT lookup in middle", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_dim", nullptr, 0, "dim_id", -1, nullptr, true, false},
+    {"sbl_dim2", nullptr, 2, "dim2_id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {3, "a_area"}},
+   1, "f_val", 21,
+   "SELECT r.r_grp, d2.a_area, " SBL_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_dim AS d ON d.id = r.dim_id "
+   "LEFT JOIN sbl_dim2 AS d2 ON d2.id = d.dim2_id "
+   "GROUP BY r.r_grp, d2.a_area", 0},
+
+  /* F1-F4: the lower scan hangs below the upper one, pinned with
+   * setParent when it is bound from the root.  F1, F3: 35 groups of
+   * r_grp and f_seq.  F2: sbl_leaf has no row for leaf_id 25..29; 42
+   * groups of r_grp and l_w.  F4: x_seq is 0 or 1; 14 groups. */
+  {"F1 scan below scan, bound from root", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {1, "f_seq"}},
+   2, "f_val", 30,
+   "SELECT r.r_grp, f.f_seq, " SBL_FACTP_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_factp AS p ON p.root_id = r.id "
+   "GROUP BY r.r_grp, f.f_seq", 0},
+
+  {"F2 lookup leaf below it", "sbl_root", 3,
+   {{"sbl_factp", "PRIMARY", 0, "id", -1, nullptr, false, false},
+    {"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 2, "leaf_id", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "l_w"}},
+   3, "l_w", 35,
+   "SELECT r.r_grp, l.l_w, " SBL_LEAF_AGGS " FROM sbl_root AS r "
+   "JOIN sbl_factp AS p ON p.root_id = r.id "
+   "JOIN sbl_fact AS f ON f.root_id = r.id "
+   "JOIN sbl_leaf AS l ON l.id = f.leaf_id "
+   "GROUP BY r.r_grp, l.l_w", 0},
+
+  {"F3 LEFT scan leaf below scan, bound from root", "sbl_root", 2,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 0, "id", -1, nullptr, true, false}},
+   2, {{0, "r_grp"}, {1, "f_seq"}},
+   2, "x_amt", 30,
+   "SELECT r.r_grp, f.f_seq, " SBL_DET_AGGS " " SBL_ROOT_FACT
+   "LEFT JOIN sbl_det AS x ON x.fact_id = r.id "
+   "GROUP BY r.r_grp, f.f_seq", 0},
+
+  {"F4 lookup leaf below two scans", "sbl_root", 3,
+   {{"sbl_fact", SBL_FACT_IDX, 0, "id", -1, nullptr, false, false},
+    {"sbl_det", SBL_DET_IDX, 1, "id", -1, nullptr, false, false},
+    {"sbl_leaf", nullptr, 2, "x_seq", -1, nullptr, false, false}},
+   2, {{0, "r_grp"}, {3, "l_w"}},
+   3, "l_w", 10,
+   "SELECT r.r_grp, l.l_w, " SBL_LEAF_AGGS " " SBL_ROOT_FACT
+   "JOIN sbl_det AS x ON x.fact_id = f.id "
+   "JOIN sbl_leaf AS l ON l.id = x.x_seq "
+   "GROUP BY r.r_grp, l.l_w", 0},
 };
+
+/* True if the case is to run: SBL_CASES unset or empty, or a prefix of
+ * the label among its comma-separated prefixes */
+static bool caseSelected(const char *label) {
+  const char *selected = getenv("SBL_CASES");
+  if (selected == nullptr || *selected == '\0') return true;
+  const std::string list(selected);
+  size_t start = 0;
+  while (start <= list.size()) {
+    size_t end = list.find(',', start);
+    if (end == std::string::npos) end = list.size();
+    const std::string prefix = list.substr(start, end - start);
+    if (!prefix.empty() &&
+        strncmp(label, prefix.c_str(), prefix.size()) == 0) {
+      return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
 
 static int runCases(Ndb *ndb, MYSQL *conn) {
   const int numCases = sizeof(allCases) / sizeof(allCases[0]);
   int failed = 0;
   for (int c = 0; c < numCases; c++) {
+    if (!caseSelected(allCases[c].label)) continue;
     if (checkCase(ndb, conn, allCases[c]) != 0) failed++;
   }
   if (failed != 0) {

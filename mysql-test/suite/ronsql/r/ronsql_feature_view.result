@@ -543,7 +543,21 @@ customer_id	SUM(t.amount)
 8	1525
 
 
-=== R22: Star join two fact tables (DISABLED - star join not yet supported) ===
+=== R22: Star join two fact tables ===
+== Query ==
+SELECT c.customer_id, SUM(t.amount), COUNT(e.event_id)
+FROM fv_customers AS c
+JOIN fv_transactions AS t ON t.customer_id = c.customer_id
+JOIN fv_events AS e ON e.customer_id = c.customer_id
+GROUP BY c.customer_id;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
 == Expected result ==
 SELECT c.customer_id, SUM(t.amount), COUNT(e.event_id)
 FROM fv_customers AS c
