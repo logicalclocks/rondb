@@ -23171,13 +23171,21 @@ Int32 Dblqh::emitCteGroupOutput(Signal *signal,
         colIdx++;
       }
       if (kp < keyWords) {
-        Uint32 dataSize = AttributeHeader::getDataSize(keyData[kp]);
-        Uint32 words = 1 + dataSize;
+        const Uint32 keyHeader = keyData[kp];
+        const Uint32 dataSize = AttributeHeader::getDataSize(keyHeader);
+        /* RONDB-1124: the value's size as the group key holds it, 1 for
+         * a TINYINT, 3 for a DATE, the length byte and the bytes of a
+         * VARCHAR, as buildCteLinkedBuffer and a table row send it.
+         * Whole words (dataSize * 4) made the bound of an index scan
+         * linked from this column fail DBTUX's size check, error 744
+         * (ronsql_cte_dd_cte_scan_index cx-3). */
+        const Uint32 byteSize = AttributeHeader::getByteSize(keyHeader);
+        const Uint32 words = 1 + dataSize;
         if (unlikely(outPos + words > ZATTR_BUFFER_SIZE)) {
           jam();
           return -1;
         }
-        AttributeHeader::init(&outBuf[outPos], attrId, dataSize * 4);
+        AttributeHeader::init(&outBuf[outPos], attrId, byteSize);
         memcpy(&outBuf[outPos + 1], &keyData[kp + 1],
                dataSize * sizeof(Uint32));
         outPos += words;
