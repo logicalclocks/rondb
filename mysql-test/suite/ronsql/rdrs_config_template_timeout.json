@@ -1,9 +1,11 @@
 {
   "PIDFile": "@pid-file",
   "REST": {
+    "#comment": "A 6 s idle close for ronsql_statement_timeout.test (st-11)",
     "ServerIP": "@bind-address",
     "ServerPort": @port,
-    "ProbePort": @probeport
+    "ProbePort": @probeport,
+    "IdleConnectionTimeoutS": 6
   },
   "RonSQL": {
     "#comment": "Short statement timeouts and one worker for ronsql_statement_timeout.test",

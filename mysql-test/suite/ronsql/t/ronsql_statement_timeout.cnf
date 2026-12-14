@@ -6,8 +6,9 @@
 #   RonSQL.MaxStatementTimeoutMs     = 10000
 #   RonSQL.NumThreads                = 1
 #   RonSQL.MaxQueuedRequests         = 4
-# so the test can run into the default, the maximum and the queue in
-# seconds.  The second rdrs instance keeps the normal template.
+#   REST.IdleConnectionTimeoutS      = 6
+# so the test can run into the default, the maximum, the queue and the
+# idle close in seconds.  The second rdrs instance keeps the normal template.
 
 !include include/default_mysqld.cnf
 !include include/default_ndbd.cnf

@@ -562,6 +562,46 @@ B2.5 written 2026-12-14, not yet built or tested.
     insert 5155, is left out: 5155 fails the next key read on the node,
     from any client.
 
+B2.5 committed 2026-12-14 (`6ebf21d79b9`). B2.6 written 2026-12-14, not
+yet built or tested.
+- **The registry.** `RonSQLConnectionRegistry` (ronsql_ctrl.cpp) is a
+  multimap, since pipelined requests share a connection:
+  - key: the `trantor::TcpConnection*`;
+  - value: a weak reference to the request's `RonSQLAnswer`;
+  - guarded by a mutex, with an entry count so that a close with no entry
+    takes no lock.
+
+  A request adds its entry just before the submit, on the connection's IO
+  loop. A connection already closed there cancels the statement at once.
+  The request removes its entry in its destructor; only the request ever
+  removes it. Its callback keeps the connection alive until then, so the
+  address is not reused while the entry exists.
+- **The event.** `ronsql_connection_event` is drogon's connection callback
+  (`app().setConnectionCallback` in main.cc; the main port did not use
+  one). On a close it calls `connection_lost()` on each entry of the
+  connection, which sets `cancel` and `m_client_gone`:
+  - a queued statement is dropped (B2.5);
+  - a running one stops at its next wait (4044);
+  - its answer is dropped, and the metrics count it as 4xx (499): `send()`
+    records no response for a client that is gone.
+
+  The idle close (`REST.IdleConnectionTimeoutS`) is such a close too.
+- **Not covered.**
+  - With NumThreads = 0 nothing registers: the statement runs on the IO
+    loop that would see the close.
+  - The MySQL protocol endpoint has no disconnect cancel.
+- **Test.** `ronsql.ronsql_statement_timeout`, via
+  `include/ronsql_rdrs_disconnect.inc`. Each case reads the /ronsql
+  counters of `/metrics` before and after:
+  - st-9: `curl --max-time 1` on a held statement;
+  - st-10: the same while it waits in the queue behind a held one;
+  - st-11: the idle close; the test template now sets
+    `IdleConnectionTimeoutS` 6.
+
+  Each shows one 4xx and no 5xx, nothing answered, and the next statement
+  runs. Without the cancel the statement would end with a 2xx once the
+  merge is released.
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`

@@ -46,4 +46,23 @@ http status 200
 n	amt
 3000	143775
 
+=== st-9: the client gives up while its statement runs ===
+the client gave up (curl exit code 28)
+response to the client: none
+next statement: http status 200
+ronsql requests since: 4xx +1, 5xx +0
+
+=== st-10: the client gives up while its statement waits in the queue ===
+the client gave up (curl exit code 28)
+holding statement: http status 200
+response to the client: none
+next statement: http status 200
+ronsql requests since: 4xx +1, 5xx +0
+
+=== st-11: RDRS closes the idle connection of a running statement ===
+the server closed the connection
+response to the client: none
+next statement: http status 200
+ronsql requests since: 4xx +1, 5xx +0
+
 structural leak checks acknowledged by all 2 data nodes

@@ -60,6 +60,7 @@ constexpr const char* const usageHelp =
 #include "metrics.hpp"
 #include "rdrs_dal.hpp"
 #include "ronsql_worker_pool.hpp"
+#include "ronsql_ctrl.hpp"
 #include "storage/ndb/src/ronsql/RonSQLCommon.hpp"
 #include "probe_server.hpp"
 #include "process_setup.hpp"
@@ -938,6 +939,11 @@ int main(int argc, char *argv[]) {
       drogon::app().setIdleConnectionTimeout(
         globalConfigs.rest.idleConnectionTimeoutS);
     }
+    /* RONDB-1124 (ronsql_release_plan.md B2.6): a connection that closes
+     * (the client went away, or the idle close above) cancels the /ronsql
+     * statements still pending on it.  The main port did not use the
+     * connection callback before. */
+    drogon::app().setConnectionCallback(ronsql_connection_event);
 
     // Install Internal.MaxHttpReqSize as the HTTP server's client body
     // limit.  Without this, drogon's built-in 1 MB default silently

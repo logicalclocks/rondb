@@ -2,8 +2,8 @@
 --source include/have_util_curl.inc
 --source suite/ndb_push_agg/t/have_ndb_error_insert.inc
 
-# RONDB-1124 (ronsql_release_plan.md B2.4, B2.5): the statement timeout
-# of a /ronsql request.  ronsql_statement_timeout.cnf gives the first rdrs
+# RONDB-1124 (ronsql_release_plan.md B2.4, B2.5, B2.6): the statement
+# timeout of a /ronsql request, and the cancel when its client goes away.  ronsql_statement_timeout.cnf gives the first rdrs
 # instance ($RDRS_NOKEY_*) RonSQL.DefaultStatementTimeoutMs = 3000,
 # RonSQL.MaxStatementTimeoutMs = 10000, one RonSQL worker and a queue of
 # 4.  A request asks for a timeout with the X-RonSQL-Timeout-Ms header;
@@ -33,6 +33,14 @@
 #         and the first answers with its result.
 #   st-8  the next statement gets the worker at once: the second was
 #         dropped from the queue, not run.
+#   st-9  the client gives up after 1 s while its statement runs: the
+#         statement is cancelled, nothing is answered, and the metrics
+#         count a 4xx (499), not the 2xx it would have ended with.
+#   st-10 the same while the statement waits in the queue behind a held
+#         one: it is dropped.
+#   st-11 RDRS closes the idle connection (REST.IdleConnectionTimeoutS =
+#         6) of a statement held longer: that cancels it too.
+#   (include/ronsql_rdrs_disconnect.inc; the next statement then runs.)
 # Then the leak checks.
 
 --disable_query_log
@@ -121,6 +129,24 @@ INSERT INTO st_o
 --let ST_CLEAR_AFTER_MS = 0
 --let ST_ANSWER_WITHIN_MS = 0
 --source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-9: the client gives up while its statement runs ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = running
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
+
+--echo
+--echo === st-10: the client gives up while its statement waits in the queue ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = queued
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
+
+--echo
+--echo === st-11: RDRS closes the idle connection of a running statement ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = idle
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
 
 --echo
 --source suite/ronsql_large/include/mem_leak_dumps.inc

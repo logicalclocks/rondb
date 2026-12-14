@@ -34,7 +34,9 @@
 #include "ronsql_worker_pool.hpp"
 #include <atomic>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <strings.h>
 #include <NdbTick.h>
@@ -187,15 +189,24 @@ class RonSQLAnswer final : public RonSQLWorkerPool::Deadline {
   explicit RonSQLAnswer(
       std::function<void(const drogon::HttpResponsePtr &)> &&fn)
       : m_fn(std::move(fn)) {}
-  // Hand resp to drogon, unless the request was answered already.
+  // Hand resp to drogon, unless the request was answered already.  To a
+  // client that went away it is dropped; the metrics count it as 499.
   void send(const drogon::HttpResponsePtr &resp) {
     if (m_answered.exchange(true, std::memory_order_acq_rel)) return;
-    m_metrics.responded(resp);
+    if (!m_client_gone.load(std::memory_order_acquire)) {
+      m_metrics.responded(resp);
+    }
     m_fn(resp);
   }
   bool answered() const { return m_answered.load(std::memory_order_acquire); }
   // The watcher: cancel the statement and answer 504.
   void deadline_passed() override;
+  // B2.6: the connection of the request closed (the client went away, or
+  // the idle close): cancel the statement.
+  void connection_lost() {
+    m_client_gone.store(true, std::memory_order_release);
+    cancel.store(true, std::memory_order_release);
+  }
 
   std::atomic<bool> cancel{false};
   // Set by the worker when it starts the statement, so the 504 can say
@@ -207,10 +218,64 @@ class RonSQLAnswer final : public RonSQLWorkerPool::Deadline {
  private:
   std::function<void(const drogon::HttpResponsePtr &)> m_fn;
   std::atomic<bool> m_answered{false};
+  std::atomic<bool> m_client_gone{false};
   // The latency from acceptance and the status class of the response the
   // client got, recorded when the last reference goes.
   RonSQLEndPointMetricsUpdater m_metrics;
 };
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2.6): the pending /ronsql requests
+ * of each connection, so that a client that goes away cancels its
+ * statements: the queued ones are dropped, the running ones stop at their
+ * next wait for the data nodes (4044).
+ *
+ * Why not ask the connection: drogon's response callback holds the
+ * connection strongly, so a weak_ptr to it never expires while the
+ * request is pending, and its state is written by the IO loop without
+ * synchronisation.  Instead drogon calls ronsql_connection_event() on the
+ * IO loop when a connection closes (app().setConnectionCallback in
+ * main.cc), and the requests of that connection are found here.
+ *
+ * Keyed by the connection's address.  Its reuse is no danger: the request
+ * removes its entry when it is destroyed, and until then its callback
+ * keeps the connection alive.  A multimap, as pipelined requests share a
+ * connection.  An entry is only ever removed by its request.
+ */
+class RonSQLConnectionRegistry {
+ public:
+  typedef std::multimap<const trantor::TcpConnection *,
+                        std::weak_ptr<RonSQLAnswer>>
+      Map;
+  Map::iterator add(const trantor::TcpConnection *conn,
+                    const std::shared_ptr<RonSQLAnswer> &answer) {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_entries.fetch_add(1, std::memory_order_relaxed);
+    return m_map.emplace(conn, std::weak_ptr<RonSQLAnswer>(answer));
+  }
+  void remove(Map::iterator entry) {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_map.erase(entry);
+    m_entries.fetch_sub(1, std::memory_order_relaxed);
+  }
+  void disconnected(const trantor::TcpConnection *conn) {
+    // Every connection of every endpoint closes through here.
+    if (m_entries.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard<std::mutex> guard(m_mutex);
+    std::pair<Map::iterator, Map::iterator> range = m_map.equal_range(conn);
+    for (Map::iterator it = range.first; it != range.second; ++it) {
+      std::shared_ptr<RonSQLAnswer> answer = it->second.lock();
+      if (answer != nullptr) answer->connection_lost();
+    }
+  }
+
+ private:
+  std::mutex m_mutex;
+  Map m_map;
+  std::atomic<Uint32> m_entries{0};
+};
+
+RonSQLConnectionRegistry g_ronsql_connections;
 
 void RonSQLAnswer::deadline_passed() {
   cancel.store(true, std::memory_order_release);
@@ -273,6 +338,7 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
         loop_index(loop) {}
   ~RonSQLRequest() override {
     if (deadline_watched) g_ronsql_worker_pool->remove_deadline(deadline_id);
+    if (connection_watched) g_ronsql_connections.remove(connection_entry);
   }
 
   void run(Uint32 worker_no, Uint32 ndb_thread_index,
@@ -321,6 +387,9 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
   // B2: the deadline registered with the RonSQL worker pool.
   RonSQLWorkerPool::DeadlineId deadline_id;
   bool deadline_watched = false;
+  // B2.6: the entry of the request in g_ronsql_connections.
+  RonSQLConnectionRegistry::Map::iterator connection_entry;
+  bool connection_watched = false;
   RonSQLParams reqStruct;
   ArenaMalloc amalloc;
   RonSQLExecParams params;
@@ -371,6 +440,16 @@ void RonSQLRequest::reply_permanent(RonSQLErrorClass cls,
   callback(resp);
 }
 }  // namespace
+
+/*
+ * RONDB-1124 B2.6: drogon's connection callback (main.cc).  A closed
+ * connection cancels its pending /ronsql statements.
+ */
+void ronsql_connection_event(const trantor::TcpConnectionPtr &conn) {
+  if (conn->disconnected()) {
+    g_ronsql_connections.disconnected(conn.get());
+  }
+}
 
 void RonSQLCtrl::ronsql(
   const drogon::HttpRequestPtr &req,
@@ -583,6 +662,22 @@ void RonSQLCtrl::ronsql(
   request->deadline_id = g_ronsql_worker_pool->add_deadline(
       request->params.deadline_ms, request->answer);
   request->deadline_watched = true;
+  /*
+   * B2.6: cancel the statement if its connection closes before it ends.
+   * On the IO loop of the connection, which writes its state: a client
+   * already gone cancels it now.
+   */
+  {
+    const trantor::TcpConnectionPtr conn = req->getConnectionPtr().lock();
+    if (conn != nullptr) {
+      request->connection_entry =
+          g_ronsql_connections.add(conn.get(), request->answer);
+      request->connection_watched = true;
+    }
+    if (conn == nullptr || conn->disconnected()) {
+      request->answer->connection_lost();
+    }
+  }
   /*
    * Hand the statement to a RonSQL worker, so that it does not stall the
    * other connections of this IO loop (m3_run6_plan.md B2).  Once queued,
