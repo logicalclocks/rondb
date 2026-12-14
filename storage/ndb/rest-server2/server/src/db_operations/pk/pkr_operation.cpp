@@ -130,17 +130,6 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     return error;
   }
   Uint32 num_groups = std::max(1u, m_identities->num);
-  /* RONDB-1158: in single-transaction mode each identity keeps its own
-   * transaction open until the batch ends, and the Ndb object can have
-   * MAX_PARALLEL_KEY_OPS open, so more identities would fail part way
-   * through the batch with NDB error 4006. */
-  const Uint32 max_groups = RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS;
-  if (unlikely(m_single_transaction && num_groups > max_groups)) {
-    return RS_CLIENT_ERROR(
-      std::string(rdrsErrorMessage(ERROR_TOO_MANY_BATCH_IDENTITIES)) +
-      " Got: " + std::to_string(num_groups) +
-      ", max: " + std::to_string(max_groups));
-  }
   m_groups = amalloc->alloc<IdentityGroup>(num_groups);
   if (unlikely(m_groups == nullptr)) {
     RS_Status error = RS_SERVER_ERROR(
@@ -521,6 +510,19 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
     key_op->m_hint = (m_op_hints != nullptr && m_op_hints[i] != nullptr)
                        ? m_op_hints[i] : set_hint;
     key_op->m_declared_bytes = key_op->m_row_size->declared_bytes;
+  }
+  /* RONDB-1158: in single-transaction mode each identity keeps its own
+   * transaction open until the batch ends, and the Ndb object can have
+   * MAX_PARALLEL_KEY_OPS open, so more identities would fail part way
+   * through the batch with NDB error 4006. Checked here, before any
+   * transaction starts, since a BLOB or TEXT read above switches the
+   * batch to single-transaction mode. */
+  const Uint32 max_groups = RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS;
+  if (unlikely(m_single_transaction && num_groups > max_groups)) {
+    return RS_CLIENT_ERROR(
+      std::string(rdrsErrorMessage(ERROR_TOO_MANY_BATCH_IDENTITIES)) +
+      " Got: " + std::to_string(num_groups) +
+      ", max: " + std::to_string(max_groups));
   }
   return status;
 }

@@ -22,9 +22,11 @@
  * than one Ndb object can hold transactions for. In single-transaction
  * mode each identity keeps its transaction open until the batch ends, and
  * the pool's Ndb objects allow RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS
- * transactions. The identities here are names no USER carries, so the
+ * transactions. With a transaction per operation instead, a batch reads
+ * through a window of at most 512 open transactions, whatever its
+ * identities. The identities here are names no USER carries, so the
  * transactions run unmetered; what matters is that each identity gets a
- * transaction of its own. Needs the seeded test cluster (db004).
+ * transaction of its own. Needs the seeded test cluster (db003, db004).
  */
 
 #include <gtest/gtest.h>
@@ -35,6 +37,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "buffer_chain.hpp"
@@ -52,21 +55,41 @@ NdbMutex *globalConfigsMutex = nullptr;
 
 namespace {
 
-/* Runs a batch of reads of db004.int_table1 (0, 0), operation i billed to
- * identity i, through the DAL entry point the batch endpoint uses. */
-RS_Status run_batch(Uint32 num_ops) {
-  std::vector<PKReadParams> params(num_ops);
-  for (PKReadParams &param : params) {
-    param.path.db = "db004";
-    param.path.table = "int_table1";
-    PKReadFilter id0;
-    id0.column = "id0";
-    id0.value = {'0'};
-    PKReadFilter id1;
-    id1.column = "id1";
-    id1.value = {'0'};
-    param.filters = {id0, id1};
-  }
+PKReadParams int_table_read() {
+  PKReadParams param;
+  param.path.db = "db004";
+  param.path.table = "int_table1";
+  PKReadFilter id0;
+  id0.column = "id0";
+  id0.value = {'0'};
+  PKReadFilter id1;
+  id1.column = "id1";
+  id1.value = {'0'};
+  param.filters = {id0, id1};
+  return param;
+}
+
+PKReadParams blob_table_read() {
+  PKReadParams param;
+  param.path.db = "db003";
+  param.path.table = "blob_table";
+  PKReadFilter id0;
+  id0.column = "id0";
+  id0.value = {'1'};
+  param.filters = {id0};
+  PKReadReadColumn col1;
+  col1.column = "col1";
+  param.readColumns = {col1};
+  return param;
+}
+
+/* Runs the reads as one batch, read i billed to identity i, through the
+ * DAL entry point the batch endpoint uses. single_transaction is the
+ * configured useSingleTransaction. */
+RS_Status run_batch(bool single_transaction,
+                    std::vector<PKReadParams> params) {
+  const Uint32 num_ops = (Uint32)params.size();
+  globalConfigs.rest.useSingleTransaction = single_transaction;
   RS_BufferChain req_chain(RS_BufferChain::REQ, num_ops);
   RS_BufferChain resp_chain(RS_BufferChain::RESP, num_ops);
   RS_Status status = req_chain.take_first();
@@ -115,10 +138,6 @@ class BatchIdentityLimitTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
     RequireSeededTestDatabases();
-    /* The limit exists only in single-transaction mode, which is not the
-     * default: with a transaction per operation a batch reads through a
-     * window of at most 512 open transactions, whatever its identities. */
-    globalConfigs.rest.useSingleTransaction = true;
     rsBufferArrayManager.init_from_config();
     RS_Status status = RonDBConnection::init_rondb_connection(
       globalConfigs.ronDB, globalConfigs.ronDBMetadataCluster, 1);
@@ -134,13 +153,34 @@ class BatchIdentityLimitTest : public ::testing::Test {
 }  // namespace
 
 TEST_F(BatchIdentityLimitTest, OneTransactionPerIdentityUpToTheNdbLimit) {
-  RS_Status status = run_batch(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS);
+  RS_Status status = run_batch(
+    true, std::vector<PKReadParams>(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS,
+                                    int_table_read()));
   EXPECT_EQ(status.http_code, SUCCESS)
     << "code " << status.code << ": " << status.message;
 }
 
 TEST_F(BatchIdentityLimitTest, OneIdentityMoreIsRefusedBeforeAnyTransaction) {
-  RS_Status status = run_batch(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS + 1);
+  RS_Status status = run_batch(
+    true,
+    std::vector<PKReadParams>(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS + 1,
+                              int_table_read()));
+  EXPECT_EQ(status.http_code, CLIENT_ERROR)
+    << "code " << status.code << ": " << status.message;
+  EXPECT_NE(std::string(status.message).find(
+              "max: " +
+              std::to_string(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS)),
+            std::string::npos)
+    << status.message;
+}
+
+/* Without the setting, a read of a BLOB or TEXT column puts the batch in
+ * single-transaction mode. */
+TEST_F(BatchIdentityLimitTest, BlobReadIsRefusedBeforeAnyTransaction) {
+  std::vector<PKReadParams> params(RDRSRonDBConnection::MAX_PARALLEL_KEY_OPS,
+                                   int_table_read());
+  params.push_back(blob_table_read());
+  RS_Status status = run_batch(false, std::move(params));
   EXPECT_EQ(status.http_code, CLIENT_ERROR)
     << "code " << status.code << ": " << status.message;
   EXPECT_NE(std::string(status.message).find(
