@@ -366,6 +366,32 @@ Rolling restarts and upgrades hit this.
 
 ### B2. Statement deadline, cancellation, client disconnect, the 60 s idle close
 
+**Status:** B2.1 written 2026-12-12, not yet built or tested.
+- **NDB API.** `Ndb::setStatementLimits(deadlineMs, cancel)`,
+  `clearStatementLimits()`, `getStatementLimits()`. The deadline is on
+  the clock of `NdbTick_CurrentMillisecond()` (the public headers do not
+  use `NDB_TICKS`); 0 means none.
+- **The waits.** `NdbImpl::wait_scan_limited()` (trp_client.cpp) is used by
+  `NdbQueryImpl::awaitMoreResults`, `NdbScanOperation::nextResultNdbRecord`
+  and `NdbIndexScanOperation::ordered_send_scan_wait_for_all`. Without
+  limits it is the old `wait_scan`. With limits it waits in slices on a
+  clock of its own and sets `m_start_time` to the slice's start, so a
+  changed `m_start_time` after a slice is a TC_HBREP in it: the "3 x
+  timeout without a TC_HBREP" rule holds across the slices, and a TC_HBREP
+  no longer stretches a slice past the deadline.
+- **Errors** 4043 "Statement deadline expired" and 4044 "Statement
+  cancelled", class AE (permanent). They are handled as 4008: the scan
+  stays open at the kernel, `execCLOSE_SCAN_REP(error, true)` for
+  NdbScanOperation, `setWaitFailed(error, true)` for NdbQuery, and
+  `closeTcCursor`'s `timeoutCase` covers them (force release).
+- **Error insert 5171** (DBLQH) holds the main merge, one round every
+  100 ms, with the COMPLETE heartbeat.
+- **Tests.** testJoinAggNdbApi Tests 29-32 (`--only`, debug), MTR
+  `ndb_push_agg.testJoinAggNdbApiStatementLimits` with the leak DUMPs:
+  4043 at 2.0-2.5 s, 4044 at 1.0-1.3 s, TC_HBREP (8317) keeps a limited
+  wait going past 3 x 2 s, and without TC_HBREP a limited wait still
+  fails with 4008 at 6-7 s.
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`

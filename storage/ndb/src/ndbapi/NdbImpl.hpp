@@ -28,6 +28,7 @@
 #define NDB_IMPL_HPP
 
 #include <NdbTick.h>
+#include <atomic>
 #include <kernel/ndb_limits.h>
 #include <ndb_global.h>
 #include <NdbOut.hpp>
@@ -239,6 +240,35 @@ class NdbImpl : public trp_client {
   static inline void setForceShortRequests(Ndb *ndb, bool val) {
     ndb->theImpl->forceShortRequests = val;
   }
+
+  /**
+   * RONDB-1124 (ronsql_release_plan.md B2): the limits of
+   * Ndb::setStatementLimits() on the waits for the results of a scan.
+   * Only the thread that uses this Ndb object reads or writes them; any
+   * thread may set *m_stmt_cancel.
+   */
+  Uint64 m_stmt_deadline_ms;               // 0: no deadline
+  const std::atomic<bool> *m_stmt_cancel;  // nullptr: no cancel flag
+
+  /* What wait_scan_limited() returns besides those of wait_scan():
+   * 0 (woken), -1 (3 x timeout without a TC_HBREP), -2 (node failure). */
+  static constexpr int WAIT_SCAN_DEADLINE = -3;
+  static constexpr int WAIT_SCAN_CANCELLED = -4;
+  static constexpr int Err_StatementDeadline = 4043;
+  static constexpr int Err_StatementCancelled = 4044;
+  /* How long a wait may sleep while a cancel flag is set. */
+  static constexpr Int64 STMT_CANCEL_POLL_MS = 200;
+
+  static bool is_wait_scan_limit(int ret) {
+    return ret == WAIT_SCAN_DEADLINE || ret == WAIT_SCAN_CANCELLED;
+  }
+  /* The NDB error of a WAIT_SCAN_DEADLINE or WAIT_SCAN_CANCELLED. */
+  static int wait_scan_limit_error(int ret) {
+    return ret == WAIT_SCAN_DEADLINE ? Err_StatementDeadline
+                                     : Err_StatementCancelled;
+  }
+  int wait_scan_limited(PollGuard &guard, int maxWaitMs, Uint32 nodeId,
+                        bool forceSend);
 
   Uint32 get_waitfor_timeout() const {
     DBUG_EXECUTE_IF("ndb_reduced_api_protocol_timeout", {

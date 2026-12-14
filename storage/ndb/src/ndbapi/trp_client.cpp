@@ -552,6 +552,68 @@ int PollGuard::wait_scan(int wait_time,
                                 start_time);
 }
 
+/**
+ * RONDB-1124 (ronsql_release_plan.md B2): wait_scan() for the waits that
+ * Ndb::setStatementLimits() limits, those for the results of a scan.
+ * Without limits it is wait_scan(maxWaitMs) on m_start_time, as before.
+ *
+ * With limits it waits in slices that end at the deadline, of at most
+ * STMT_CANCEL_POLL_MS while a cancel flag is set, and returns
+ * WAIT_SCAN_DEADLINE or WAIT_SCAN_CANCELLED when one has passed.  The
+ * slices keep the old rule, that the wait fails (-1) after maxWaitMs
+ * without a TC_HBREP.  wait_scan() restarts its clock at every call, and
+ * a TC_HBREP sets m_start_time, which as wait_scan()'s clock would also
+ * stretch a slice past the deadline.  So each slice waits on a clock of
+ * its own, with m_start_time set to the slice's start, and a changed
+ * m_start_time after it is the time of a TC_HBREP in that slice.  The
+ * TC_HBREP is handled under the client lock, which the caller's
+ * PollGuard holds outside the poll.
+ */
+int NdbImpl::wait_scan_limited(PollGuard &guard, int maxWaitMs,
+                               Uint32 nodeId, bool forceSend) {
+  if (likely(m_stmt_deadline_ms == 0 && m_stmt_cancel == nullptr)) {
+    return guard.wait_scan(maxWaitMs, nodeId, forceSend, &m_start_time);
+  }
+  NDB_TICKS quietSince = NdbTick_getCurrentTicks();
+  for (;;) {
+    if (m_stmt_cancel != nullptr &&
+        m_stmt_cancel->load(std::memory_order_acquire)) {
+      return WAIT_SCAN_CANCELLED;
+    }
+    const NDB_TICKS now = NdbTick_getCurrentTicks();
+    /* -1: no time limit, as in wait_for_input_in_loop(). */
+    Int64 sliceMs = 60 * 1000;
+    if (maxWaitMs >= 0) {
+      sliceMs = Int64(maxWaitMs) -
+                Int64(NdbTick_Elapsed(quietSince, now).milliSec());
+      if (sliceMs <= 0) {
+        return -1;  // maxWaitMs without a TC_HBREP, as wait_scan()
+      }
+    }
+    if (m_stmt_deadline_ms != 0) {
+      const Uint64 nowMs = NdbTick_CurrentMillisecond();
+      if (nowMs >= m_stmt_deadline_ms) {
+        return WAIT_SCAN_DEADLINE;
+      }
+      const Uint64 leftMs = m_stmt_deadline_ms - nowMs;
+      if (Uint64(sliceMs) > leftMs) sliceMs = Int64(leftMs);
+    }
+    if (m_stmt_cancel != nullptr && sliceMs > STMT_CANCEL_POLL_MS) {
+      sliceMs = STMT_CANCEL_POLL_MS;
+    }
+    m_start_time = now;
+    NDB_TICKS sliceStart;
+    const int ret =
+        guard.wait_scan(int(sliceMs), nodeId, forceSend, &sliceStart);
+    if (ret != -1) {
+      return ret;  // woken (0) or node failure (-2)
+    }
+    if (NdbTick_Compare(m_start_time, now) != 0) {
+      quietSince = m_start_time;  // a TC_HBREP came in this slice
+    }
+  }
+}
+
 void PollGuard::flush_send() {
   m_clnt->do_forceSend(true);
 }

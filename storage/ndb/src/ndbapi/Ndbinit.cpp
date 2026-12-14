@@ -244,6 +244,8 @@ NdbImpl::NdbImpl(Ndb_cluster_connection *ndb_cluster_connection, Ndb &ndb)
       m_ndb_cluster_connection.m_conn_default_optimized_node_selection;
 
   forceShortRequests = false;
+  m_stmt_deadline_ms = 0;
+  m_stmt_cancel = nullptr;
 
 #ifdef VM_TRACE
   if (g_first_create_ndb) {

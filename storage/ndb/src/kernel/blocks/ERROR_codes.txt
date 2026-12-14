@@ -283,7 +283,13 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
 5170: As 5169, and each join aggregation interpreter is limited to 3
       groups as with 5126 (DblqhProxy), so the evicted groups take the
       route too.  While set; cleared by the test.
-Next DBLQH 5171
+5171: Hold the merge of a main join aggregation (continueJoinAggMerge,
+      not a CTE), one CONTINUEB round every 100 ms, with the COMPLETE
+      heartbeat sent each round, so the scan stays alive while the API
+      waits.  For the statement limits of Ndb::setStatementLimits()
+      (4043, 4044; ronsql_release_plan.md B2).  While set; cleared by
+      the test.
+Next DBLQH 5172
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135

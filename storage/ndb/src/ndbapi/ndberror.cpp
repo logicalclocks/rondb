@@ -504,6 +504,10 @@ ErrorBundle ErrorCodes[] = {
   { 4358, DMEC, AE, "deleteOldest is not supported on a ring buffer table with TTL" },
   { 4359, DMEC, AE, "Inserts on a ring buffer table with TTL must set every column" },
   { 4360, DMEC, AE, "TTL ignore and TTL only-expired options cannot be combined" },
+  /* RONDB-1124: a limit of Ndb::setStatementLimits() ended a wait for the
+   * results of a scan.  Permanent: the application set the limit. */
+  { 4043, DMEC, AE, "Statement deadline expired" },
+  { 4044, DMEC, AE, "Statement cancelled" },
   { 281,  HA_ERR_NO_CONNECTION, AE, "Operation not allowed due to cluster shutdown in progress" },
   { 299,  DMEC, AE, "Operation not allowed or aborted due to single user mode" },
   { 261,  DMEC, AE,

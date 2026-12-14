@@ -2241,6 +2241,7 @@ int NdbScanOperation::nextResultNdbRecord(const char *&out_row,
   NdbImpl *theImpl = theNdb->theImpl;
   Uint32 timeout = theImpl->get_waitfor_timeout();
   int retVal = 2;
+  int limitError = 0;  // 4043 or 4044 when retVal is -4
   Uint32 idx, last;
   /*
     The rest needs to be done under mutex due to synchronization with receiver
@@ -2302,10 +2303,9 @@ int NdbScanOperation::nextResultNdbRecord(const char *&out_row,
         theImpl->incClientStat(Ndb::WaitScanResultCount, 1);
         DBUG_PRINT("info", ("wait_scan"));
         
-        int ret_code= poll_guard.wait_scan(3*timeout,
-                                           nodeId,
-                                           forceSend,
-                                           &theImpl->m_start_time);
+        /* Within the limits of Ndb::setStatementLimits() (RONDB-1124). */
+        int ret_code = theImpl->wait_scan_limited(poll_guard, 3 * timeout,
+                                                  nodeId, forceSend);
         if (ret_code == 0 && seq == theImpl->getNodeSequence(nodeId)) {
           DBUG_PRINT("info", ("ret_code: %d", ret_code));
           continue;
@@ -2313,6 +2313,10 @@ int NdbScanOperation::nextResultNdbRecord(const char *&out_row,
           retVal = -1;
           DBUG_PRINT("info", ("ret_code: %d, idx: %u, last: %u",
             ret_code, idx, last));
+        } else if (NdbImpl::is_wait_scan_limit(ret_code) &&
+                   seq == theImpl->getNodeSequence(nodeId)) {
+          retVal = -4;
+          limitError = NdbImpl::wait_scan_limit_error(ret_code);
         } else {
           idx = last;
           retVal = -2;  // return_code;
@@ -2373,6 +2377,13 @@ int NdbScanOperation::nextResultNdbRecord(const char *&out_row,
       break;
     case -3:  // send_next_scan -> return fail (set error-code self)
       if (theError.code == 0) setErrorCode(4028);  // seq changed = Node fail
+      break;
+    case -4:
+      /* A statement limit (4043, 4044): as after the receive timeout
+       * 4008 above, the scan is open at the kernel and close() closes
+       * it. */
+      execCLOSE_SCAN_REP(limitError, true);
+      setErrorCode(limitError);
       break;
   }
 
@@ -4948,10 +4959,9 @@ int NdbIndexScanOperation::ordered_send_scan_wait_for_all(bool forceSend) {
       !send_next_scan_ordered(m_current_api_receiver, false)) {
     impl->incClientStat(Ndb::WaitScanResultCount, 1);
     while (m_sent_receivers_count > 0 && (m_kernel_error_code == 0)) {      
-      int ret_code= poll_guard.wait_scan(3*timeout,
-                                         nodeId,
-                                         forceSend,
-                                         &impl->m_start_time);
+      /* Within the limits of Ndb::setStatementLimits() (RONDB-1124). */
+      int ret_code = impl->wait_scan_limited(poll_guard, 3 * timeout,
+                                             nodeId, forceSend);
       DBUG_PRINT("info", ("wait_scan, ret_code: %d, seq: %u, node_seq: %u"
                           ", m_sent_receivers_count: %u",
         ret_code, seq, impl->getNodeSequence(nodeId), m_sent_receivers_count));
@@ -4964,6 +4974,12 @@ int NdbIndexScanOperation::ordered_send_scan_wait_for_all(bool forceSend) {
         /* Mark scan as failed, needing close at kernel */
         execCLOSE_SCAN_REP(4008, true);
         setErrorCode(4008);
+      } else if (NdbImpl::is_wait_scan_limit(ret_code) &&
+                 seq == impl->getNodeSequence(nodeId)) {
+        /* A statement limit (4043, 4044), handled as 4008. */
+        const int error = NdbImpl::wait_scan_limit_error(ret_code);
+        execCLOSE_SCAN_REP(error, true);
+        setErrorCode(error);
       } else {
         setErrorCode(4028);
       }

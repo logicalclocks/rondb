@@ -1,0 +1,49 @@
+# RONDB-1124 (ronsql_release_plan.md B2): the statement limits of
+# Ndb::setStatementLimits() on the waits for the results of a scan
+# (testJoinAggNdbApi Tests 29-32).  DBLQH error insert 5171 holds the
+# main merge of a join aggregation, with heartbeats, so the API waits in
+# NdbQuery::nextResult():
+#   29  a deadline 2 s after execute(): error 4043 after 2.0-2.5 s;
+#   30  a cancel flag set by another thread after 1 s: 4044 after
+#       1.0-1.3 s;
+#   31  the receive timeout cut to 3 x 2 s (DBUG
+#       ndb_reduced_api_protocol_timeout), a TC_HBREP every second
+#       (8317), a deadline at 10 s and a cancel flag never set: the
+#       TC_HBREPs keep the limited wait going, 4043 at 10 s;
+#   32  as 31 without 8317: 4008 after 6-7 s.
+# Each then clears the error inserts and closes the query, and the
+# next query must give the right result.  The DUMPs of
+# mem_leak_dumps.inc then check that no record was left behind.
+# Debug only: the DBUG keyword needs a debug NDB API, and the error
+# inserts debug data nodes.
+#
+# The program's output goes to a file and only its result lines are
+# compared.  A crash fails the --exec; a failed check prints a FAILED
+# line and "Some tests FAILED", which differ from the result file.
+--source include/have_ndb.inc
+--source include/have_debug.inc
+--source include/have_ndb_debug.inc
+
+--let $stmt_limits_out = $MYSQLTEST_VARDIR/tmp/testJoinAggNdbApiStatementLimits.out
+--let $stmt_limits_mgm = $MYSQLTEST_VARDIR/tmp/testJoinAggNdbApiStatementLimits_mgm.log
+--let $test_no = 29
+while ($test_no <= 32)
+{
+  --echo Running testJoinAggNdbApi --only $test_no
+  --error 0,1
+  --exec $NDB_PUSH_AGG_DIR/testJoinAggNdbApi -c "$NDB_CONNECTSTRING" -m $MASTER_MYPORT --only $test_no > $stmt_limits_out 2>&1
+  --exec grep -E "^(Test $test_no|FAILED|All tests|Some tests)" $stmt_limits_out
+  --remove_file $stmt_limits_out
+
+  # The program clears the error inserts, but not if it died.  The mgm
+  # output goes to a test-local file that is removed again, so that
+  # check-testcase sees the same vardir before and after.
+  --exec $NDB_MGM -e "all error 0" >> $stmt_limits_mgm
+  --remove_file $stmt_limits_mgm
+
+  --source suite/ronsql_large/include/mem_leak_dumps.inc
+  --inc $test_no
+}
+
+# Clean up database created by test program
+DROP DATABASE IF EXISTS test_db;

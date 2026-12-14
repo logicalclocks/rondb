@@ -21823,6 +21823,22 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
     sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
     return;
   }
+  if (ERROR_INSERTED(5171) && !state->m_cte_mode) {
+    jam();
+    /* Test hook (RONDB-1124 B2, statement limits): hold the merge of a
+     * main aggregation while set, one round every 100 ms.  Each round
+     * sends the COMPLETE heartbeat above, so DBTC keeps the scan alive
+     * (and sends TC_HBREP, every second with 8317) while the API waits
+     * for the result: only a statement limit ends that wait early. */
+    signal->theData[0] = ZCONTINUE_JOIN_AGG_MERGE;
+    signal->theData[1] = aggStateKey;
+    signal->theData[2] = merge_idx;
+    signal->theData[3] = senderRef;
+    signal->theData[4] = senderData;
+    signal->theData[5] = requestId;
+    sendSignalWithDelay(reference(), GSN_CONTINUEB, signal, 100, 6);
+    return;
+  }
 #endif
 
   /*
