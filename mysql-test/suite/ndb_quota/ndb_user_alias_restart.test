@@ -14,7 +14,8 @@
 # the node back with the cluster's objects and bindings. USER BACKUP
 # writes the users before the aliases, so USER RESTORE recreates each
 # target before the aliases that name it; a restore that would move an
-# alias to another target fails the restore.
+# alias to another target fails the restore. An alias and its target with
+# names of the maximum length go through USER BACKUP and RESTORE too.
 
 CREATE DATABASE marketing;
 CREATE TABLE marketing.clicks (a INT PRIMARY KEY, b INT) ENGINE ndb;
@@ -173,15 +174,36 @@ EOF
 --exec $NDB_MGM -e "USER ALIAS GET rl_norm"
 --remove_file $MYSQLTEST_VARDIR/tmp/alias_conflict.txt
 --remove_file $MYSQLTEST_VARDIR/tmp/user_backup.txt
-
---echo #
---echo # Cleanup
---echo #
 --disable_result_log
 --exec $NDB_MGM -e "USER ALIAS DROP rl_norm"
 --exec $NDB_MGM -e "USER ALIAS DROP rl_new"
 --exec $NDB_MGM -e "USER DROP rl_t2"
 --exec $NDB_MGM -e "USER DROP rl_other"
+--enable_result_log
+
+--echo #
+--echo # An alias and its target with names of the maximum length, 126 bytes:
+--echo # the USER ALIAS SET line of the backup holds both names.
+--echo #
+let $long_user = `SELECT REPEAT('u', 126)`;
+let $long_alias = `SELECT REPEAT('a', 126)`;
+--exec $NDB_MGM -e "USER SET $long_user --rate-per-sec=1" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER ALIAS SET $long_alias --target=$long_user" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER BACKUP $MYSQLTEST_VARDIR/tmp/user_backup.txt"
+--cat_file $MYSQLTEST_VARDIR/tmp/user_backup.txt
+--exec $NDB_MGM -e "USER ALIAS DROP $long_alias" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER DROP $long_user" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER RESTORE $MYSQLTEST_VARDIR/tmp/user_backup.txt"
+--replace_regex /aliasId = [0-9]+/aliasId = <id>/
+--exec $NDB_MGM -e "USER ALIAS GET $long_alias"
+--remove_file $MYSQLTEST_VARDIR/tmp/user_backup.txt
+
+--echo #
+--echo # Cleanup
+--echo #
+--disable_result_log
+--exec $NDB_MGM -e "USER ALIAS DROP $long_alias"
+--exec $NDB_MGM -e "USER DROP $long_user"
 --enable_result_log
 DROP USER 'rl_early'@'%', 'rl_norm'@'%', 'rl_new'@'%';
 DROP DATABASE marketing;

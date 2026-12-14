@@ -4794,9 +4794,10 @@ static int user_command_result(NdbMgmHandle handle, const Properties *reply) {
 }
 
 /**
- * Reads the num_rows newline-terminated rows that follow a USER ALIAS GET
- * or LIST or a USER CAPACITY reply into a NUL-terminated buffer the caller
- * frees with delete[]. A row holds at most a key and a 126-byte name. A
+ * Reads the num_rows newline-terminated rows that follow a USER ALIAS GET,
+ * LIST or BACKUP or a USER CAPACITY reply into a NUL-terminated buffer the
+ * caller frees with delete[]. The longest row is the USER ALIAS SET line
+ * of a BACKUP: the command text and two names of up to 126 bytes. A
  * timeout, a read error, or more or fewer rows than announced fail the
  * call and disconnect, since the stream is no longer in step with the
  * server.
@@ -4804,7 +4805,7 @@ static int user_command_result(NdbMgmHandle handle, const Properties *reply) {
 static int read_user_command_rows(NdbMgmHandle handle,
                                   Uint32 num_rows,
                                   char **result_buf) {
-  const Uint32 len = num_rows * 256 + 1;
+  const Uint32 len = num_rows * (2 * MAX_DB_NAME_SIZE + 64) + 1;
   char *buf = new char[len];
   Uint32 start = 0;
   Uint32 rows = 0;
