@@ -282,10 +282,32 @@ CLASS
     " match: fewer index probes, one more round per batch. false sends"
     " every key to every fragment at once. DYN_FIRST_MATCH = 0 or 1"
     " decides for one statement.")
+ CM(Uint32, defaultStatementTimeoutMs, DefaultStatementTimeoutMs, 600000,
+    "The statement timeout of a RonSQL request without an"
+    " X-RonSQL-Timeout-Ms header (or with 0), in milliseconds. It counts"
+    " from when the server accepts the request, so time in the queue"
+    " counts. A statement past it is answered with 504 and error class"
+    " 'timeout', and stops at its next wait for the data nodes. Also the"
+    " timeout of the statements of the MySQL protocol endpoint. A"
+    " statement that runs longer than REST.IdleConnectionTimeoutS (60 s"
+    " when 0) loses its connection before then.")
+ CM(Uint32, maxStatementTimeoutMs, MaxStatementTimeoutMs, 600000,
+    "The largest statement timeout an X-RonSQL-Timeout-Ms request header"
+    " may ask for, in milliseconds. A request asking for more is answered"
+    " with 400 and error class 'limit'.")
  PROBLEM(numThreads > 991, "Number of RonSQL threads too high")
  PROBLEM(numThreads > 0 && maxQueuedRequests == 0,
          "RonSQL.MaxQueuedRequests must be at least 1 when"
          " RonSQL.NumThreads is not 0")
+ PROBLEM(maxStatementTimeoutMs == 0,
+         "RonSQL.MaxStatementTimeoutMs cannot be 0: every RonSQL statement"
+         " has a timeout")
+ PROBLEM(defaultStatementTimeoutMs == 0,
+         "RonSQL.DefaultStatementTimeoutMs cannot be 0: every RonSQL"
+         " statement has a timeout")
+ PROBLEM(defaultStatementTimeoutMs > maxStatementTimeoutMs,
+         "RonSQL.DefaultStatementTimeoutMs cannot be above"
+         " RonSQL.MaxStatementTimeoutMs")
 )
 
 CLASS

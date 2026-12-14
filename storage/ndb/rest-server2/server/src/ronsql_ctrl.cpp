@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <memory>
 #include <strings.h>
+#include <NdbTick.h>
 
 #if (defined(VM_TRACE) || defined(ERROR_INSERT))
 //#define DEBUG_SQL_CTRL 1
@@ -66,6 +67,48 @@ using std::endl;
  * captured (RonSQLExecParams::phase_stats stays NULL) and no header is
  * returned.
  */
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): the statement timeout a /ronsql
+ * request asks for, in an X-RonSQL-Timeout-Ms request header (drogon
+ * gives header names in lower case).  A header, not a body field: an RDRS
+ * without this change answers an unknown body field with 400, but ignores
+ * an unknown header.
+ *  - Absent, empty or 0: RonSQL.DefaultStatementTimeoutMs.
+ *  - A decimal number of milliseconds up to RonSQL.MaxStatementTimeoutMs.
+ *  - Anything else fails the request with 400: class "limit" above the
+ *    maximum (not clamped), "semantic" for a value that is not a number.
+ */
+#define RONSQL_TIMEOUT_HEADER "x-ronsql-timeout-ms"
+
+static bool ronsql_request_timeout_ms(const drogon::HttpRequestPtr &req,
+                                      Uint32 *timeout_ms,
+                                      RonSQLErrorClass *cls,
+                                      std::string *what) {
+  const Uint32 max_ms = globalConfigs.ronsql.maxStatementTimeoutMs;
+  const std::string &value = req->getHeader(RONSQL_TIMEOUT_HEADER);
+  Uint64 ms = 0;
+  for (size_t i = 0; i < value.size(); i++) {
+    const char c = value[i];
+    if (c < '0' || c > '9') {
+      *cls = RonSQLErrorClass::SEMANTIC;
+      *what = "The X-RonSQL-Timeout-Ms header must be a decimal number of "
+              "milliseconds, not '" + value + "'.";
+      return false;
+    }
+    ms = ms * 10 + Uint64(c - '0');
+    if (ms > Uint64(max_ms)) {
+      *cls = RonSQLErrorClass::LIMIT;
+      *what = "The X-RonSQL-Timeout-Ms header asks for " + value +
+              " ms, more than RonSQL.MaxStatementTimeoutMs (" +
+              std::to_string(max_ms) + " ms).";
+      return false;
+    }
+  }
+  *timeout_ms = (ms == 0) ? globalConfigs.ronsql.defaultStatementTimeoutMs
+                          : Uint32(ms);
+  return true;
+}
+
 static bool ronsql_phases_requested(const drogon::HttpRequestPtr &req) {
   const std::string &value = req->getHeader(RONSQL_PHASES_HEADER);
   if (value.empty() || value == "0") return false;
@@ -195,6 +238,9 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
   void execute(Uint32 ndb_thread_index);
   // Answer 503 with the temporary error class "resource".
   void reply_unavailable(const std::string &why);
+  // Answer a permanent error of class cls before the statement ran: the
+  // status of the class, the "[<class>]" prefix and X-RonSQL-Error-Class.
+  void reply_permanent(RonSQLErrorClass cls, const std::string &what);
 
   drogon::HttpResponsePtr resp;
   // Records the latency (from acceptance, so it includes the queue wait)
@@ -238,12 +284,28 @@ void RonSQLRequest::reply_unavailable(const std::string &why) {
   resp->setBody(err_stream.str());
   callback(resp);
 }
+
+void RonSQLRequest::reply_permanent(RonSQLErrorClass cls,
+                                    const std::string &what) {
+  const char *cls_name = ronsql_error_class_name(cls);
+  err_stream << "[" << cls_name << "] Caught exception: " << what << "\n";
+  resp->setStatusCode(static_cast<drogon::HttpStatusCode>(
+      ronsql_http_code_for(cls, what.c_str())));
+  resp->setContentTypeCodeAndCustomString(
+    drogon::CT_TEXT_PLAIN, "content-type: text/plain; charset=utf-8; \r\n");
+  resp->addHeader("X-RonSQL-Error-Class", cls_name);
+  resp->setBody(err_stream.str());
+  callback(resp);
+}
 }  // namespace
 
 void RonSQLCtrl::ronsql(
   const drogon::HttpRequestPtr &req,
   std::function<void(const drogon::HttpResponsePtr &)> &&callback_in) {
 
+  // RONDB-1124 B2: the statement's clock starts here, when the request
+  // is accepted, so the time it waits for a RonSQL worker counts.
+  const Uint64 accepted_ms = NdbTick_CurrentMillisecond();
   size_t currentThreadIndex = drogon::app().getCurrentThreadIndex();
   std::unique_ptr<RonSQLRequest> request = std::make_unique<RonSQLRequest>(
       std::move(callback_in), (Uint32)currentThreadIndex);
@@ -256,6 +318,19 @@ void RonSQLCtrl::ronsql(
     callback(resp);
     DEB_TRACE();
     return;
+  }
+  {
+    // RONDB-1124 B2: the statement timeout (X-RonSQL-Timeout-Ms).
+    Uint32 timeout_ms = 0;
+    RonSQLErrorClass cls = RonSQLErrorClass::INTERNAL;
+    std::string what;
+    if (!ronsql_request_timeout_ms(req, &timeout_ms, &cls, &what)) {
+      request->reply_permanent(cls, what);
+      DEB_TRACE();
+      return;
+    }
+    request->params.timeout_ms = timeout_ms;
+    request->params.deadline_ms = accepted_ms + timeout_ms;
   }
   JSONParser& jsonParser = jsonParsers[currentThreadIndex];
 
@@ -384,15 +459,7 @@ void RonSQLCtrl::ronsql(
        * execution-time one: status by class, "[<class>]" prefix and the
        * X-RonSQL-Error-Class header.
        */
-      const char* cls = e.error_class_name();
-      err_stream << "[" << cls << "] Caught exception: " << e.what() << "\n";
-      resp->setStatusCode(static_cast<drogon::HttpStatusCode>(
-          ronsql_http_code_for(e.error_class(), e.what())));
-      resp->setContentTypeCodeAndCustomString(
-        drogon::CT_TEXT_PLAIN, "content-type: text/plain; charset=utf-8; \r\n");
-      resp->addHeader("X-RonSQL-Error-Class", cls);
-      resp->setBody(err_stream.str());
-      callback(resp);
+      request->reply_permanent(e.error_class(), e.what());
       DEB_TRACE();
       return;
     }

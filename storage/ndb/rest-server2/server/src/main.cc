@@ -246,8 +246,13 @@ static bool mysql_router_ronsql_handler(
     std::string& result_out,
     std::string& error_out) {
 
+  // RONDB-1124 B2: the MySQL protocol has no way to ask for a timeout, so
+  // its statements get RonSQL.DefaultStatementTimeoutMs, from now.
+  const Uint64 accepted_ms = NdbTick_CurrentMillisecond();
   ArenaMalloc amalloc(RonSQLExecParams::ARENA_MALLOC_PAGE_SIZE);
   RonSQLExecParams params;
+  params.timeout_ms = globalConfigs.ronsql.defaultStatementTimeoutMs;
+  params.deadline_ms = accepted_ms + params.timeout_ms;
 
   params.sql_len = query_len;
   params.sql_buffer = amalloc.alloc<char>(query_len + 2);

@@ -1,0 +1,33 @@
+{
+  "PIDFile": "@pid-file",
+  "REST": {
+    "ServerIP": "@bind-address",
+    "ServerPort": @port,
+    "ProbePort": @probeport
+  },
+  "RonSQL": {
+    "#comment": "Short statement timeouts and one worker for ronsql_statement_timeout.test",
+    "DefaultStatementTimeoutMs": 3000,
+    "MaxStatementTimeoutMs": 10000,
+    "NumThreads": 1,
+    "MaxQueuedRequests": 4
+  },
+  "RonDB": {
+      "Mgmds": [ { "IP": "@cluster_config.ndb_mgmd.1.1.HostName",
+                   "Port": @cluster_config.ndb_mgmd.1.1.PortNumber } ]
+  },
+  "Security": {
+    "InsecureAllowAll": @InsecureAllowAll,
+    "TLS": {
+      "EnableTLS": false,
+      "RequireAndVerifyClientCert": false
+    },
+    "APIKey": {
+      "UseHopsworksAPIKeys": @UseHopsworksAPIKeys
+    }
+  },
+  "Log": {
+    "Level": "INFO",
+    "LogQueries": true
+  }
+}

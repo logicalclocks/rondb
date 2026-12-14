@@ -1,0 +1,101 @@
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+
+# RONDB-1124 (ronsql_release_plan.md B2.4): the statement timeout of a
+# /ronsql request.  ronsql_statement_timeout.cnf gives the first rdrs
+# instance ($RDRS_NOKEY_*) RonSQL.DefaultStatementTimeoutMs = 3000,
+# RonSQL.MaxStatementTimeoutMs = 10000, one RonSQL worker and a queue of
+# 4.  A request asks for a timeout with the X-RonSQL-Timeout-Ms header;
+# absent or 0 means the default.  The clock starts when RDRS accepts the
+# request.  A statement past its deadline is answered with 504, class
+# "timeout" and, when a wait for the data nodes ended, NDB error 4043.
+#
+# ERROR_INSERT 5171 holds the merge of a main join aggregation in DBLQH,
+# so the statement waits for its result until a limit ends the wait.  Its
+# close then still waits for the merge (cancelling the main merge is K2, a
+# later step), and RDRS answers after the close, so the insert is cleared
+# 2 s after the deadline (include/ronsql_rdrs_timeout.inc).  B2.5 answers
+# at the deadline from the IO loop, and adds the time to these cases.
+#
+#   st-1  X-RonSQL-Timeout-Ms: 1000 with the merge held: 504, 4043.
+#   st-2  no header, so the default 3000 ms, with the merge held: 504.
+#   st-3  a header above the maximum: 400, class "limit", not clamped.
+#   st-4  a header that is not a number: 400, class "semantic".
+#   st-5  X-RonSQL-Timeout-Ms: 0 without the insert: the result.
+#   st-6  the maximum, 10000, without the insert: the result.
+# Then the leak checks.
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+# 300 customers, 3000 orders, 10 for each customer.
+CREATE TABLE st_c (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_grp INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE st_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_amt INT NOT NULL
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO st_c
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT n, n % 7 FROM seq;
+INSERT INTO st_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+  SELECT n, (n - 1) % 300 + 1, n % 97 FROM seq;
+--enable_warnings
+--enable_query_log
+
+# A scalar join aggregation: st_o scanned, st_c looked up by its key.
+--let ST_QUERY = SELECT COUNT(*) AS n, SUM(o.o_amt) AS amt FROM st_o AS o JOIN st_c AS c ON c.c_id = o.o_c;
+--let $st_mgm = $MYSQLTEST_VARDIR/tmp/ronsql_statement_timeout_mgm.log
+
+--echo
+--echo === st-1: X-RonSQL-Timeout-Ms 1000 with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_TIMEOUT_HEADER = 1000
+--let ST_CLEAR_AFTER_MS = 3000
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-2: no header, the default 3000 ms, with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_TIMEOUT_HEADER = none
+--let ST_CLEAR_AFTER_MS = 5000
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-3: a header above RonSQL.MaxStatementTimeoutMs ===
+--let ST_TIMEOUT_HEADER = 20000
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-4: a header that is not a number ===
+--let ST_TIMEOUT_HEADER = 1s
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-5: X-RonSQL-Timeout-Ms 0, the default, without the insert ===
+--let ST_TIMEOUT_HEADER = 0
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-6: the maximum, 10000 ms, without the insert ===
+--let ST_TIMEOUT_HEADER = 10000
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+
+--remove_file $st_mgm
+--disable_query_log
+DROP TABLE st_c, st_o;
+--enable_query_log

@@ -1,0 +1,36 @@
+
+=== st-1: X-RonSQL-Timeout-Ms 1000 with the merge held ===
+http status 504
+class timeout
+ndb error 4043
+Join query failed: Statement deadline expired (code 4043)
+[timeout] Caught exception: The statement exceeded its timeout of 1000 ms. Join query execution failed.
+
+=== st-2: no header, the default 3000 ms, with the merge held ===
+http status 504
+class timeout
+ndb error 4043
+Join query failed: Statement deadline expired (code 4043)
+[timeout] Caught exception: The statement exceeded its timeout of 3000 ms. Join query execution failed.
+
+=== st-3: a header above RonSQL.MaxStatementTimeoutMs ===
+http status 400
+class limit
+[limit] Caught exception: The X-RonSQL-Timeout-Ms header asks for 20000 ms, more than RonSQL.MaxStatementTimeoutMs (10000 ms).
+
+=== st-4: a header that is not a number ===
+http status 400
+class semantic
+[semantic] Caught exception: The X-RonSQL-Timeout-Ms header must be a decimal number of milliseconds, not '1s'.
+
+=== st-5: X-RonSQL-Timeout-Ms 0, the default, without the insert ===
+http status 200
+n	amt
+3000	143775
+
+=== st-6: the maximum, 10000 ms, without the insert ===
+http status 200
+n	amt
+3000	143775
+
+structural leak checks acknowledged by all 2 data nodes

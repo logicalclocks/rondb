@@ -468,6 +468,49 @@ yet built or tested.
   and the insert is cleared once its wait has ended, so that its close
   can end.
 
+B2.3 committed 2026-12-14 (`384fe6d57f5`). B2.4 written 2026-12-14, not
+yet built or tested.
+- **Configuration.** `RonSQL.DefaultStatementTimeoutMs` and
+  `RonSQL.MaxStatementTimeoutMs` (Uint32, both 600 000).
+  - PROBLEM if either is 0, or Default is above Max.
+  - The description of Default names the idle close
+    (`REST.IdleConnectionTimeoutS`, 60 s when 0).
+- **The header.** `ronsql_request_timeout_ms` (ronsql_ctrl.cpp) reads
+  `x-ronsql-timeout-ms`:
+  - absent, empty or 0 means the default;
+  - digits only;
+  - above Max gives 400 "limit", not clamped;
+  - not a number gives 400 "semantic".
+
+  `RonSQLRequest::reply_permanent` answers such an error. The
+  authorization's parse-time rejection now uses it too.
+- **The clock.** `RonSQLCtrl::ronsql` reads `NdbTick_CurrentMillisecond()`
+  first thing, so the queue and the parse count:
+  `deadline_ms = accepted + timeout_ms`. A request whose deadline passed
+  in the queue is answered 504 by the first attempt's check (B2.2); B2.5
+  adds the timer and the message.
+- **504.** In B2.2 already.
+- **The router path.** `mysql_router_ronsql_handler` (main.cc) gets the
+  default timeout from when it is called.
+  - Its RonSQL errors fall back to mysqld (`MysqlConn::GetRequest`), a
+    timeout too, so a statement past its deadline then runs again on
+    mysqld without one.
+  - Unchanged here; a decision for later.
+- **Test.** MTR `ronsql.ronsql_statement_timeout` (debug, error insert
+  5171, its own `.cnf` and `rdrs_config_template_timeout.json`: Default
+  3000, Max 10000, NumThreads 1, MaxQueuedRequests 4):
+  - st-1: header 1000 gives 504, timeout, 4043;
+  - st-2: no header gives 504 at the default 3000;
+  - st-3: 20000 gives 400 limit;
+  - st-4: `1s` gives 400 semantic;
+  - st-5/st-6: 0 and 10000 give the result;
+  - then the leak checks.
+
+  Until B2.5, RDRS answers only after the close, which waits for the held
+  merge, so `include/ronsql_rdrs_timeout.inc` sends the request in the
+  background and clears the insert 2 s after the deadline. B2.5 adds the
+  times, the queue cases (d), (e) and the idle close (g).
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`
