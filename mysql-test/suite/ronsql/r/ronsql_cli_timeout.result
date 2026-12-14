@@ -1,0 +1,28 @@
+
+=== ct-1: --timeout-ms 1000 with the merge held ===
+exit code 4
+no rows were printed
+Join query failed: Statement deadline expired (code 4043)
+ronsql_cli caught exception: The statement exceeded its timeout of 1000 ms. Join query execution failed.
+
+=== ct-2: SIGINT with the merge held ===
+exit code 4
+no rows were printed
+Join query failed: Statement cancelled (code 4044)
+ronsql_cli caught exception: The statement was cancelled. Join query execution failed.
+
+=== ct-3: --timeout-ms 60000 without the insert ===
+n	amt
+3000	143775
+
+=== ct-4: --timeout-ms 0 means no limit ===
+n	amt
+3000	143775
+
+=== ct-5: --timeout-ms takes a number ===
+Error parsing command line arguments: --timeout-ms takes a number of milliseconds from 0 to 4294967295.
+
+=== ct-6: --timeout-ms needs --connect-string ===
+Error parsing command line arguments: --timeout-ms needs --connect-string.
+
+structural leak checks acknowledged by all 2 data nodes

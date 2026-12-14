@@ -1,0 +1,92 @@
+--source include/have_ndb.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+
+# RONDB-1124 (ronsql_release_plan.md B2.3): ronsql_cli --timeout-ms, and
+# SIGINT cancels the statement.  Both end it with exit code 4.
+#
+# ERROR_INSERT 5171 holds the merge of a main join aggregation in DBLQH,
+# one round every 100 ms, with the COMPLETE heartbeat on, so the API waits
+# for the result for as long as it is set.  Only a statement limit ends
+# that wait: NDB error 4043 at the deadline, 4044 after a SIGINT.  The
+# close of the query then still waits for the merge (cancelling the main
+# merge is K2, a later step), so each case runs ronsql_cli in the
+# background and clears the insert once the wait has ended.
+#
+#   ct-1  --timeout-ms 1000 with the merge held: exit 4, NDB error 4043.
+#   ct-2  SIGINT with the merge held: exit 4, cancelled.  The SIGINT is
+#         sent 1 s after the start; if ronsql_cli is still connecting it
+#         cancels the statement before it starts, also exit 4, so only
+#         the exit code and the class are printed.
+#   ct-3  --timeout-ms 60000 without the insert: the result, exit 0.
+#   ct-4  --timeout-ms 0 means no limit.
+#   ct-5  --timeout-ms takes a number: exit 1.
+#   ct-6  --timeout-ms needs --connect-string: exit 1.
+# Then the leak checks.
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+# 300 customers, 3000 orders, 10 for each customer.
+CREATE TABLE ct_c (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_grp INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE ct_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_amt INT NOT NULL
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO ct_c
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT n, n % 7 FROM seq;
+INSERT INTO ct_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+  SELECT n, (n - 1) % 300 + 1, n % 97 FROM seq;
+--enable_warnings
+--enable_query_log
+
+# A scalar join aggregation: ct_o scanned, ct_c looked up by its key.
+--let CT_QUERY = SELECT COUNT(*) AS n, SUM(o.o_amt) AS amt FROM ct_o AS o JOIN ct_c AS c ON c.c_id = o.o_c;
+--let CT_OUT = $MYSQLTEST_VARDIR/tmp/ronsql_cli_timeout.out
+--let CT_ERR = $MYSQLTEST_VARDIR/tmp/ronsql_cli_timeout.err
+--let $ct_mgm = $MYSQLTEST_VARDIR/tmp/ronsql_cli_timeout_mgm.log
+
+--echo
+--echo === ct-1: --timeout-ms 1000 with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $ct_mgm
+--let CT_MODE = timeout
+--source suite/ronsql/include/ronsql_cli_held_merge.inc
+
+--echo
+--echo === ct-2: SIGINT with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $ct_mgm
+--let CT_MODE = sigint
+--source suite/ronsql/include/ronsql_cli_held_merge.inc
+
+--echo
+--echo === ct-3: --timeout-ms 60000 without the insert ===
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 60000 -e '$CT_QUERY' 2>&1
+
+--echo
+--echo === ct-4: --timeout-ms 0 means no limit ===
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 0 -e '$CT_QUERY' 2>&1
+
+--echo
+--echo === ct-5: --timeout-ms takes a number ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 1s -e '$CT_QUERY' 2>&1 > /dev/null
+
+--echo
+--echo === ct-6: --timeout-ms needs --connect-string ===
+--error 1
+--exec $RONSQL_CLI_EXE --timeout-ms 1000 --explain-mode FORCE -e '$CT_QUERY' 2>&1 > /dev/null
+
+--echo
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+
+--remove_file $ct_mgm
+--disable_query_log
+DROP TABLE ct_c, ct_o;
+--enable_query_log

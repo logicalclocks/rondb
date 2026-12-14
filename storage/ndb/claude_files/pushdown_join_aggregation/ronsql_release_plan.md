@@ -439,6 +439,35 @@ yet built or tested.
   - No caller sets a limit before B2.3 (ronsql_cli) and B2.4 (RDRS), so
     the end-to-end tests come with them.
 
+B2.2 committed 2026-12-14 (`c595d5492fc`). B2.3 written 2026-12-14, not
+yet built or tested.
+- **`--timeout-ms N`** (0, the default, means none).
+  - The deadline counts from when the connection to the cluster is ready,
+    so it bounds the statement and its retries, not the connect.
+  - It needs `--connect-string`; a value that is not a decimal number up
+    to 2^32 - 1 is a command-line error (exit 1).
+- **SIGINT.** Once connected, a handler sets the cancel flag
+  (`RonSQLExecParams::cancel`). While ronsql_cli connects, a SIGINT still
+  ends it at once. `SA_RESETHAND` makes a second SIGINT end it at once
+  too, while the close of a cancelled statement still waits (until K2 for
+  the main merge).
+- **Exit code 4** for TIMEOUT and CANCELLED.
+- **Retries.** The retry loop answers a temporary error with exit 4 in the
+  cases ronsql_op answers it with 504. Each attempt starts with the check.
+- **Help.** The help text documents the option, SIGINT and the exit codes.
+- **Test.** MTR `ronsql.ronsql_cli_timeout` (debug, error insert 5171):
+  - ct-1: `--timeout-ms 1000` gives exit 4 and NDB error 4043;
+  - ct-2: SIGINT gives exit 4 and 4044. It is sent once a DBTC scan
+    record has been in use for 5 polls, so it reaches the wait, not the
+    connect;
+  - ct-3/ct-4: the result with `--timeout-ms 60000` and `0`;
+  - ct-5/ct-6: the command-line errors;
+  - then the leak checks.
+
+  ronsql_cli runs in the background (`include/ronsql_cli_held_merge.inc`),
+  and the insert is cleared once its wait has ended, so that its close
+  can end.
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`
