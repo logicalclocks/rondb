@@ -32,8 +32,10 @@
 #include "storage/ndb/src/ronsql/RdrsSchemaCache.hpp"
 #include "ronsql_avro.hpp"
 #include "ronsql_worker_pool.hpp"
+#include <atomic>
 #include <cstdio>
 #include <memory>
+#include <sstream>
 #include <strings.h>
 #include <NdbTick.h>
 
@@ -168,21 +170,83 @@ static std::string ronsql_phase_stats_header(const RonSQLPhaseStats& s,
 #endif  // RONSQL_PHASE_STATS
 
 namespace {
-/* The drogon callback, remembering whether the request was answered. */
-class ResponseCallback {
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): what a /ronsql request shares
+ * with the deadline watcher of the RonSQL worker pool, which may answer it
+ * first: the drogon callback, the flag that says it was called, the
+ * statement's cancel flag (RonSQLExecParams::cancel) and the metrics of
+ * the response the client got.  The request holds it, the watcher a weak
+ * reference.  Whoever answers first (send() exchanges the flag) is the
+ * one the client hears: the worker with the statement's result or error,
+ * or the watcher with 504 at the deadline, while the worker still waits
+ * for the data nodes (in the close of a scan, say) and then finishes the
+ * cleanup without being heard.
+ */
+class RonSQLAnswer final : public RonSQLWorkerPool::Deadline {
  public:
-  explicit ResponseCallback(
+  explicit RonSQLAnswer(
       std::function<void(const drogon::HttpResponsePtr &)> &&fn)
       : m_fn(std::move(fn)) {}
-  void operator()(const drogon::HttpResponsePtr &resp) {
-    m_called = true;
+  // Hand resp to drogon, unless the request was answered already.
+  void send(const drogon::HttpResponsePtr &resp) {
+    if (m_answered.exchange(true, std::memory_order_acq_rel)) return;
+    m_metrics.responded(resp);
     m_fn(resp);
   }
-  bool called() const { return m_called; }
+  bool answered() const { return m_answered.load(std::memory_order_acquire); }
+  // The watcher: cancel the statement and answer 504.
+  void deadline_passed() override;
+
+  std::atomic<bool> cancel{false};
+  // Set by the worker when it starts the statement, so the 504 can say
+  // whether it waited in the queue.
+  std::atomic<bool> started{false};
+  // The statement's timeout, set before the deadline is registered.
+  Uint32 timeout_ms = 0;
 
  private:
   std::function<void(const drogon::HttpResponsePtr &)> m_fn;
-  bool m_called = false;
+  std::atomic<bool> m_answered{false};
+  // The latency from acceptance and the status class of the response the
+  // client got, recorded when the last reference goes.
+  RonSQLEndPointMetricsUpdater m_metrics;
+};
+
+void RonSQLAnswer::deadline_passed() {
+  cancel.store(true, std::memory_order_release);
+  if (answered()) return;
+  std::ostringstream body;
+  body << "[timeout] The statement exceeded its timeout of " << timeout_ms
+       << " ms";
+  if (started.load(std::memory_order_acquire)) {
+    body << ". It is cancelled, and stops at its next wait for the data "
+            "nodes.\n";
+  } else {
+    body << " while it waited for one of the RonSQL.NumThreads = "
+         << g_ronsql_worker_pool->num_workers()
+         << " RonSQL workers, so it did not run.\n";
+  }
+  drogon::HttpResponsePtr resp = drogon::HttpResponse::newHttpResponse();
+  resp->setStatusCode(static_cast<drogon::HttpStatusCode>(GATEWAY_TIMEOUT));
+  resp->setContentTypeCodeAndCustomString(
+    drogon::CT_TEXT_PLAIN, "content-type: text/plain; charset=utf-8; \r\n");
+  resp->addHeader("X-RonSQL-Error-Class", "timeout");
+  resp->setBody(body.str());
+  send(resp);
+}
+
+/* The drogon callback of a request, through its answer. */
+class ResponseCallback {
+ public:
+  explicit ResponseCallback(const std::shared_ptr<RonSQLAnswer> &answer)
+      : m_answer(answer) {}
+  void operator()(const drogon::HttpResponsePtr &resp) {
+    m_answer->send(resp);
+  }
+  bool called() const { return m_answer->answered(); }
+
+ private:
+  std::shared_ptr<RonSQLAnswer> m_answer;
 };
 
 /*
@@ -202,14 +266,18 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
   RonSQLRequest(std::function<void(const drogon::HttpResponsePtr &)> &&cb,
                 Uint32 loop)
       : resp(drogon::HttpResponse::newHttpResponse()),
-        metricsUpdater(resp),
-        callback(std::move(cb)),
+        answer(std::make_shared<RonSQLAnswer>(std::move(cb))),
+        callback(answer),
         amalloc(RonSQLExecParams::ARENA_MALLOC_PAGE_SIZE),
         out_stream(globalConfigs.internal.maxRespSize),
         loop_index(loop) {}
+  ~RonSQLRequest() override {
+    if (deadline_watched) g_ronsql_worker_pool->remove_deadline(deadline_id);
+  }
 
   void run(Uint32 worker_no, Uint32 ndb_thread_index,
            Uint64 queue_us) override {
+    answer->started.store(true, std::memory_order_release);
     worker = worker_no;
     queue_wait_us = queue_us;
     try {
@@ -233,6 +301,10 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
   void cancel() override {
     reply_unavailable("RDRS is shutting down, retry on another server");
   }
+  // B2: answered at its deadline (or cancelled) while it waited.
+  bool dropped() const override {
+    return answer->cancel.load(std::memory_order_acquire);
+  }
 
   // Run the statement with the Ndb object of ndb_thread_index and answer.
   void execute(Uint32 ndb_thread_index);
@@ -243,11 +315,12 @@ class RonSQLRequest final : public RonSQLWorkerPool::Job {
   void reply_permanent(RonSQLErrorClass cls, const std::string &what);
 
   drogon::HttpResponsePtr resp;
-  // Records the latency (from acceptance, so it includes the queue wait)
-  // and the status class when the request is destroyed, after the
-  // response was handed to drogon.
-  RonSQLEndPointMetricsUpdater metricsUpdater;
+  // B2: shared with the deadline watcher; also records the metrics.
+  std::shared_ptr<RonSQLAnswer> answer;
   ResponseCallback callback;
+  // B2: the deadline registered with the RonSQL worker pool.
+  RonSQLWorkerPool::DeadlineId deadline_id;
+  bool deadline_watched = false;
   RonSQLParams reqStruct;
   ArenaMalloc amalloc;
   RonSQLExecParams params;
@@ -331,6 +404,10 @@ void RonSQLCtrl::ronsql(
     }
     request->params.timeout_ms = timeout_ms;
     request->params.deadline_ms = accepted_ms + timeout_ms;
+    // B2: the statement is cancelled at its deadline (the watcher) or,
+    // later, when its client goes away.
+    request->answer->timeout_ms = timeout_ms;
+    request->params.cancel = &request->answer->cancel;
   }
   JSONParser& jsonParser = jsonParsers[currentThreadIndex];
 
@@ -497,6 +574,15 @@ void RonSQLCtrl::ronsql(
     request->execute((Uint32)currentThreadIndex);
     return;
   }
+  /*
+   * RONDB-1124 B2: watch the deadline, so that the client gets its 504 at
+   * the deadline even while the statement waits for the data nodes or in
+   * the queue.  Before the submit: the request is not ours afterwards.
+   * The request removes it when it is destroyed, also if it is rejected.
+   */
+  request->deadline_id = g_ronsql_worker_pool->add_deadline(
+      request->params.deadline_ms, request->answer);
+  request->deadline_watched = true;
   /*
    * Hand the statement to a RonSQL worker, so that it does not stall the
    * other connections of this IO loop (m3_run6_plan.md B2).  Once queued,

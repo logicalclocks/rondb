@@ -104,13 +104,23 @@ class BatchFsReadEndPointMetricsUpdater {
   ~BatchFsReadEndPointMetricsUpdater();
 };
 
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): a /ronsql request is answered
+ * by its worker or, at its deadline, by the deadline watcher, and can end
+ * long after that answer (a worker in the close of a scan).  So the
+ * updater records the response the client got and when (responded()),
+ * from acceptance (construction).  A request that ended without an
+ * answer, its client gone, counts as a 4xx (499).
+ */
 class RonSQLEndPointMetricsUpdater {
  private:
   drogon::HttpResponsePtr m_response;
   NDB_TICKS m_start_time;
+  NDB_TICKS m_end_time;
 
  public:
-  RonSQLEndPointMetricsUpdater(drogon::HttpResponsePtr response);
+  RonSQLEndPointMetricsUpdater();
+  void responded(const drogon::HttpResponsePtr &response);
 
   ~RonSQLEndPointMetricsUpdater();
 };

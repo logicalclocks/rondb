@@ -19,6 +19,7 @@
 
 #include "ronsql_worker_pool.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <utility>
 
@@ -57,7 +58,70 @@ bool RonSQLWorkerPool::start() {
     }
     m_threads.push_back(thread);
   }
+  // B2: the deadline watcher.
+  m_deadline_thread = NdbThread_Create(RonSQLWorkerPool::deadline_main,
+                                       (NDB_THREAD_ARG *)this,
+                                       m_stack_size,
+                                       "RonSQLDeadlines",
+                                       NDB_THREAD_PRIO_MEAN);
+  if (m_deadline_thread == nullptr) {
+    fprintf(stderr, "Failed to start the RonSQL deadline thread\n");
+    return false;
+  }
   return true;
+}
+
+RonSQLWorkerPool::DeadlineId
+RonSQLWorkerPool::add_deadline(Uint64 deadline_ms,
+                               const std::weak_ptr<Deadline> &deadline) {
+  bool first;
+  DeadlineId id;
+  {
+    std::lock_guard<std::mutex> guard(m_deadline_mutex);
+    id = DeadlineId(deadline_ms, ++m_deadline_seq);
+    m_deadlines.emplace(id, deadline);
+    first = (m_deadlines.begin()->first == id);
+  }
+  // The watcher sleeps until the earliest deadline; this one is earlier.
+  if (first) m_deadline_cond.notify_one();
+  return id;
+}
+
+void RonSQLWorkerPool::remove_deadline(const DeadlineId &id) {
+  std::lock_guard<std::mutex> guard(m_deadline_mutex);
+  m_deadlines.erase(id);
+}
+
+void *RonSQLWorkerPool::deadline_main(void *arg) {
+  static_cast<RonSQLWorkerPool *>(arg)->deadline_loop();
+  return nullptr;
+}
+
+void RonSQLWorkerPool::deadline_loop() {
+  std::unique_lock<std::mutex> lock(m_deadline_mutex);
+  while (!m_deadline_stopping) {
+    if (m_deadlines.empty()) {
+      m_deadline_cond.wait(lock);
+      continue;
+    }
+    const Uint64 first_ms = m_deadlines.begin()->first.first;
+    const Uint64 now_ms = NdbTick_CurrentMillisecond();
+    if (first_ms > now_ms) {
+      m_deadline_cond.wait_for(lock,
+                               std::chrono::milliseconds(first_ms - now_ms));
+      continue;
+    }
+    std::weak_ptr<Deadline> passed = m_deadlines.begin()->second;
+    m_deadlines.erase(m_deadlines.begin());
+    lock.unlock();
+    {
+      // Outside the lock: the call answers the client, and the last
+      // reference may go here and remove its (erased) deadline.
+      std::shared_ptr<Deadline> deadline = passed.lock();
+      if (deadline != nullptr) deadline->deadline_passed();
+    }
+    lock.lock();
+  }
 }
 
 RonSQLWorkerPool::SubmitResult
@@ -88,6 +152,18 @@ void RonSQLWorkerPool::stop() {
     cancelled.swap(m_queue);
   }
   m_cond.notify_all();
+  {
+    // B2: stop the deadline watcher.  The finishing and cancelled jobs
+    // still remove their deadlines, which nobody watches any more.
+    std::lock_guard<std::mutex> guard(m_deadline_mutex);
+    m_deadline_stopping = true;
+  }
+  m_deadline_cond.notify_all();
+  if (m_deadline_thread != nullptr) {
+    void *deadline_status;
+    NdbThread_WaitFor(m_deadline_thread, &deadline_status);
+    NdbThread_Destroy(&m_deadline_thread);
+  }
   /* Answer the jobs that never ran; the workers finish the running ones
    * and then find the queue empty and exit. */
   for (auto &job : cancelled) {
@@ -120,6 +196,9 @@ void RonSQLWorkerPool::worker_loop(Uint32 worker_no) {
       }
       job = std::move(m_queue.front());
       m_queue.pop_front();
+    }
+    if (job->dropped()) {
+      continue;  // B2: answered or cancelled in the queue; destroyed here
     }
     const Uint64 queue_us =
         NdbTick_Elapsed(job->m_enqueued, NdbTick_getCurrentTicks()).microSec();

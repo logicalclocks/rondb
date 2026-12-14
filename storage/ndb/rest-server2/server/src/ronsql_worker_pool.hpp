@@ -22,8 +22,10 @@
 
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <ndb_types.h>
@@ -47,6 +49,16 @@
  * loop.  The pool is also this server's admission limit for RonSQL: at
  * most NumThreads statements run at once and at most MaxQueuedRequests
  * wait; a request beyond that fails at once with 503 (temporary).
+ *
+ * RONDB-1124 (ronsql_release_plan.md B2): the pool also watches the
+ * deadlines of the statements.  One thread waits for the earliest
+ * registered deadline and calls deadline_passed() of its Deadline (the
+ * request's answer, which sends 504 and cancels the statement), so the
+ * client is answered at its deadline while the worker still waits for
+ * the data nodes, in the close of a scan, say.  The watcher holds weak
+ * references only, and a request removes its deadline when it ends.  A
+ * trantor timer per request would not do: an invalidated one stays in
+ * its queue until it expires, 600 s by default.
  */
 class RonSQLWorkerPool {
  public:
@@ -66,11 +78,26 @@ class RonSQLWorkerPool {
      * The pool stopped before the job ran: answer the client (503).
      */
     virtual void cancel() = 0;
+    /*
+     * B2: the job was answered or cancelled while it waited (its deadline
+     * passed); a worker drops it without running it.
+     */
+    virtual bool dropped() const { return false; }
 
    private:
     friend class RonSQLWorkerPool;
     NDB_TICKS m_enqueued;
   };
+
+  /* B2: what the deadline watcher calls at a deadline. */
+  class Deadline {
+   public:
+    virtual ~Deadline() = default;
+    /* Called on the watcher thread, at most once. */
+    virtual void deadline_passed() = 0;
+  };
+  /* A registered deadline: (deadline_ms, sequence number). */
+  typedef std::pair<Uint64, Uint64> DeadlineId;
 
   enum class SubmitResult {
     OK,          // queued; the pool owns the job
@@ -104,6 +131,17 @@ class RonSQLWorkerPool {
   void stop();
 
   Uint32 max_queued() const { return m_max_queued; }
+  Uint32 num_workers() const { return m_num_workers; }
+
+  /*
+   * B2: call deadline->deadline_passed() at deadline_ms (the clock of
+   * NdbTick_CurrentMillisecond()), unless remove_deadline() came first or
+   * the Deadline is gone by then.  Both may be called from any thread;
+   * removing a deadline that was passed already does nothing.
+   */
+  DeadlineId add_deadline(Uint64 deadline_ms,
+                          const std::weak_ptr<Deadline> &deadline);
+  void remove_deadline(const DeadlineId &id);
 
  private:
   struct WorkerArg {
@@ -112,6 +150,8 @@ class RonSQLWorkerPool {
   };
   static void *worker_main(void *arg);
   void worker_loop(Uint32 worker_no);
+  static void *deadline_main(void *arg);
+  void deadline_loop();
 
   const Uint32 m_num_workers;
   const Uint32 m_max_queued;
@@ -125,6 +165,14 @@ class RonSQLWorkerPool {
 
   std::vector<WorkerArg> m_args;
   std::vector<NdbThread *> m_threads;
+
+  // B2: the deadline watcher, all protected by m_deadline_mutex.
+  std::mutex m_deadline_mutex;
+  std::condition_variable m_deadline_cond;
+  std::map<DeadlineId, std::weak_ptr<Deadline>> m_deadlines;
+  Uint64 m_deadline_seq = 0;
+  bool m_deadline_stopping = false;
+  NdbThread *m_deadline_thread = nullptr;
 };
 
 /* Created in main.cc when RonSQL.NumThreads > 0, otherwise nullptr and

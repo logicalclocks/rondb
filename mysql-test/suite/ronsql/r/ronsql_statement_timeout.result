@@ -2,16 +2,14 @@
 === st-1: X-RonSQL-Timeout-Ms 1000 with the merge held ===
 http status 504
 class timeout
-ndb error 4043
-Join query failed: Statement deadline expired (code 4043)
-[timeout] Caught exception: The statement exceeded its timeout of 1000 ms. Join query execution failed.
+[timeout] The statement exceeded its timeout of 1000 ms. It is cancelled, and stops at its next wait for the data nodes.
+answered within 2000 ms
 
 === st-2: no header, the default 3000 ms, with the merge held ===
 http status 504
 class timeout
-ndb error 4043
-Join query failed: Statement deadline expired (code 4043)
-[timeout] Caught exception: The statement exceeded its timeout of 3000 ms. Join query execution failed.
+[timeout] The statement exceeded its timeout of 3000 ms. It is cancelled, and stops at its next wait for the data nodes.
+answered within 4000 ms
 
 === st-3: a header above RonSQL.MaxStatementTimeoutMs ===
 http status 400
@@ -29,6 +27,21 @@ n	amt
 3000	143775
 
 === st-6: the maximum, 10000 ms, without the insert ===
+http status 200
+n	amt
+3000	143775
+
+=== st-7: a statement that times out in the queue ===
+http status 504
+class timeout
+[timeout] The statement exceeded its timeout of 500 ms while it waited for one of the RonSQL.NumThreads = 1 RonSQL workers, so it did not run.
+answered within 1500 ms
+holding statement:
+http status 200
+n	amt
+3000	143775
+
+=== st-8: the next statement gets the worker ===
 http status 200
 n	amt
 3000	143775

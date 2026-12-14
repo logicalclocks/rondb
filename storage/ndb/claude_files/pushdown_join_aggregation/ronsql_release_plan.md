@@ -511,6 +511,57 @@ yet built or tested.
   background and clears the insert 2 s after the deadline. B2.5 adds the
   times, the queue cases (d), (e) and the idle close (g).
 
+B2.4 committed 2026-12-14 (`71b14c8824c`), after two fixes found by the
+B2.3 test:
+- `905d9ee6742`: `closeTcCursor` logs "closed scan after timeout" only
+  after a real 4008.
+- `84ad9b2317b`: the slices of `wait_scan_limited` wait quietly; a
+  VM_TRACE build printed two lines on stdout per slice.
+
+B2.5 written 2026-12-14, not yet built or tested.
+- **The answer** (`RonSQLAnswer`, ronsql_ctrl.cpp). It holds:
+  - the drogon callback;
+  - an atomic answered flag, exchanged by `send()`;
+  - the statement's cancel flag, which is now `RonSQLExecParams::cancel`
+    of every /ronsql statement;
+  - `started`;
+  - the metrics.
+
+  The request holds it through `ResponseCallback`, and the watcher holds a
+  weak reference. Whoever sends first is heard.
+- **The timer: a deadline watcher thread instead of a trantor timer per
+  request.**
+  - An invalidated trantor timer stays in its queue until it expires,
+    which is 600 s by default.
+  - `RonSQLWorkerPool::add_deadline` / `remove_deadline` keep a map by
+    (deadline, sequence) of weak references.
+  - Thread `RonSQLDeadlines` sleeps until the earliest deadline, then calls
+    `deadline_passed()` outside its lock. That sets `cancel` and, if
+    nothing answered yet, sends 504 "timeout":
+    - "It is cancelled, and stops at its next wait for the data nodes" if
+      it started;
+    - "while it waited for one of the RonSQL.NumThreads = N RonSQL
+      workers, so it did not run" if it had not.
+  - The request registers before the submit and removes its deadline
+    when it is destroyed.
+  - With NumThreads = 0 there is no watcher: the IO loop runs the
+    statement, and only the NDB deadline applies.
+- **The queue drop.** `worker_loop` drops a job whose `dropped()` is true
+  (cancel set) without running it.
+- **Metrics.** `RonSQLEndPointMetricsUpdater` records the response the
+  client got and when (`responded()`), so a 504 from the watcher counts as
+  5xx with its own latency. A request never answered counts as 4xx (499).
+- **Test.** `ronsql.ronsql_statement_timeout`:
+  - st-1/st-2 are now answered by the watcher within 2 s and 4 s, with the
+    merge held, and without the NDB error header;
+  - st-7: a statement in the queue behind one held statement (header 500)
+    gets 504 "so it did not run" within 1.5 s, and the held one then
+    answers with its result;
+  - st-8: the next statement runs; the queued one was dropped.
+  - (e) and (g), the disconnect, come with B2.6. (f), a 1218 retry with
+    insert 5155, is left out: 5155 fails the next key read on the node,
+    from any client.
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`

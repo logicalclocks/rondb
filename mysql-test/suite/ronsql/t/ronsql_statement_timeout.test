@@ -2,8 +2,8 @@
 --source include/have_util_curl.inc
 --source suite/ndb_push_agg/t/have_ndb_error_insert.inc
 
-# RONDB-1124 (ronsql_release_plan.md B2.4): the statement timeout of a
-# /ronsql request.  ronsql_statement_timeout.cnf gives the first rdrs
+# RONDB-1124 (ronsql_release_plan.md B2.4, B2.5): the statement timeout
+# of a /ronsql request.  ronsql_statement_timeout.cnf gives the first rdrs
 # instance ($RDRS_NOKEY_*) RonSQL.DefaultStatementTimeoutMs = 3000,
 # RonSQL.MaxStatementTimeoutMs = 10000, one RonSQL worker and a queue of
 # 4.  A request asks for a timeout with the X-RonSQL-Timeout-Ms header;
@@ -14,16 +14,25 @@
 # ERROR_INSERT 5171 holds the merge of a main join aggregation in DBLQH,
 # so the statement waits for its result until a limit ends the wait.  Its
 # close then still waits for the merge (cancelling the main merge is K2, a
-# later step), and RDRS answers after the close, so the insert is cleared
-# 2 s after the deadline (include/ronsql_rdrs_timeout.inc).  B2.5 answers
-# at the deadline from the IO loop, and adds the time to these cases.
+# later step), so the worker is busy until the insert is cleared.  The
+# deadline watcher of the RonSQL worker pool answers 504 at the deadline
+# all the same, and cancels the statement (B2.5); the worker's own answer
+# after the close is not sent.  include/ronsql_rdrs_timeout.inc sends the
+# request in the background and clears the insert later.
 #
-#   st-1  X-RonSQL-Timeout-Ms: 1000 with the merge held: 504, 4043.
-#   st-2  no header, so the default 3000 ms, with the merge held: 504.
+#   st-1  X-RonSQL-Timeout-Ms: 1000 with the merge held: 504 within 2 s.
+#   st-2  no header, so the default 3000 ms, with the merge held: 504
+#         within 4 s.
 #   st-3  a header above the maximum: 400, class "limit", not clamped.
 #   st-4  a header that is not a number: 400, class "semantic".
 #   st-5  X-RonSQL-Timeout-Ms: 0 without the insert: the result.
 #   st-6  the maximum, 10000, without the insert: the result.
+#   st-7  a statement held with header 10000 takes the one worker; a
+#         second with header 500 waits in the queue and is answered 504
+#         within 1.5 s, "so it did not run".  Then the insert is cleared
+#         and the first answers with its result.
+#   st-8  the next statement gets the worker at once: the second was
+#         dropped from the queue, not run.
 # Then the leak checks.
 
 --disable_query_log
@@ -59,6 +68,8 @@ INSERT INTO st_o
 --exec $NDB_MGM -e "all error 5171" >> $st_mgm
 --let ST_TIMEOUT_HEADER = 1000
 --let ST_CLEAR_AFTER_MS = 3000
+--let ST_ANSWER_WITHIN_MS = 2000
+--let ST_HOLD_HEADER = none
 --source suite/ronsql/include/ronsql_rdrs_timeout.inc
 
 --echo
@@ -66,12 +77,14 @@ INSERT INTO st_o
 --exec $NDB_MGM -e "all error 5171" >> $st_mgm
 --let ST_TIMEOUT_HEADER = none
 --let ST_CLEAR_AFTER_MS = 5000
+--let ST_ANSWER_WITHIN_MS = 4000
 --source suite/ronsql/include/ronsql_rdrs_timeout.inc
 
 --echo
 --echo === st-3: a header above RonSQL.MaxStatementTimeoutMs ===
 --let ST_TIMEOUT_HEADER = 20000
 --let ST_CLEAR_AFTER_MS = 0
+--let ST_ANSWER_WITHIN_MS = 0
 --source suite/ronsql/include/ronsql_rdrs_timeout.inc
 
 --echo
@@ -90,6 +103,23 @@ INSERT INTO st_o
 --echo === st-6: the maximum, 10000 ms, without the insert ===
 --let ST_TIMEOUT_HEADER = 10000
 --let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-7: a statement that times out in the queue ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_HOLD_HEADER = 10000
+--let ST_TIMEOUT_HEADER = 500
+--let ST_CLEAR_AFTER_MS = 2000
+--let ST_ANSWER_WITHIN_MS = 1500
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-8: the next statement gets the worker ===
+--let ST_HOLD_HEADER = none
+--let ST_TIMEOUT_HEADER = 2000
+--let ST_CLEAR_AFTER_MS = 0
+--let ST_ANSWER_WITHIN_MS = 0
 --source suite/ronsql/include/ronsql_rdrs_timeout.inc
 
 --echo
