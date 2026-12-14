@@ -220,16 +220,20 @@ class PollGuard {
   int wait_n_unlock(int wait_time, Uint32 nodeId, Uint32 state,
                     bool forceSend = false);
   void wait_for_input(int wait_time);
+  /* quiet: a timeout is not reported on ndbout in VM_TRACE builds
+   * (NdbImpl::wait_scan_limited, whose slices end in timeouts). */
   int wait_scan(int wait_time,
                 Uint32 nodeId,
                 bool forceSend,
-                NDB_TICKS *start_time);
+                NDB_TICKS *start_time,
+                bool quiet = false);
   void unlock_and_signal();
   void flush_send();
 private:
   int wait_for_input_in_loop(int wait_time,
                              bool forceSend,
-                             NDB_TICKS *start_time);
+                             NDB_TICKS *start_time,
+                             bool quiet = false);
   class trp_client* m_clnt;
   class NdbWaiter *m_waiter;
   bool m_complete_poll_called;

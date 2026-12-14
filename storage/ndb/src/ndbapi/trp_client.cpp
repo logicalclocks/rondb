@@ -543,13 +543,15 @@ int PollGuard::wait_n_unlock(int wait_time, Uint32 nodeId, Uint32 state,
 int PollGuard::wait_scan(int wait_time,
                          Uint32 nodeId,
                          bool forceSend,
-                         NDB_TICKS *start_time)
+                         NDB_TICKS *start_time,
+                         bool quiet)
 {
   m_waiter->set_node(nodeId);
   m_waiter->set_state(WAIT_SCAN);
   return wait_for_input_in_loop(wait_time,
                                 forceSend,
-                                start_time);
+                                start_time,
+                                quiet);
 }
 
 /**
@@ -567,7 +569,9 @@ int PollGuard::wait_scan(int wait_time,
  * its own, with m_start_time set to the slice's start, and a changed
  * m_start_time after it is the time of a TC_HBREP in that slice.  The
  * TC_HBREP is handled under the client lock, which the caller's
- * PollGuard holds outside the poll.
+ * PollGuard holds outside the poll.  The slices wait quietly: the end of
+ * one is not a timeout of the wait, and a VM_TRACE build printed two
+ * lines on ndbout for each (in ronsql_cli, among the result).
  */
 int NdbImpl::wait_scan_limited(PollGuard &guard, int maxWaitMs,
                                Uint32 nodeId, bool forceSend) {
@@ -603,8 +607,8 @@ int NdbImpl::wait_scan_limited(PollGuard &guard, int maxWaitMs,
     }
     m_start_time = now;
     NDB_TICKS sliceStart;
-    const int ret =
-        guard.wait_scan(int(sliceMs), nodeId, forceSend, &sliceStart);
+    const int ret = guard.wait_scan(int(sliceMs), nodeId, forceSend,
+                                    &sliceStart, true /* quiet */);
     if (ret != -1) {
       return ret;  // woken (0) or node failure (-2)
     }
@@ -620,7 +624,8 @@ void PollGuard::flush_send() {
 
 int PollGuard::wait_for_input_in_loop(int max_wait_ms,
                                       bool forceSend,
-                                      NDB_TICKS *start_time)
+                                      NDB_TICKS *start_time,
+                                      bool quiet)
 {
   int ret_val;
   m_clnt->do_forceSend(forceSend);
@@ -628,7 +633,9 @@ int PollGuard::wait_for_input_in_loop(int max_wait_ms,
   *start_time = NdbTick_getCurrentTicks();
   int remain_wait_ms = max_wait_ms;
 #ifdef VM_TRACE
-  const bool verbose = (m_waiter->get_state() != WAIT_EVENT);
+  const bool verbose = !quiet && (m_waiter->get_state() != WAIT_EVENT);
+#else
+  (void)quiet;
 #endif
   do {
     int maxsleep = (max_wait_ms == -1) ? 60 * 1000 : remain_wait_ms;
