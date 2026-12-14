@@ -648,6 +648,7 @@ void RonSQLRequest::execute(Uint32 ndb_thread_index) {
     case PAYLOAD_TOO_LARGE:
     case TOO_MANY_REQUESTS:
     case SERVICE_UNAVAILABLE:
+    case GATEWAY_TIMEOUT:  // RONDB-1124 B2: class "timeout"
     case SERVER_ERROR:
       break;
     default:

@@ -75,8 +75,35 @@ HTTP_CODE ronsql_http_code_for(RonSQLErrorClass cls, const char* what) {
     return SERVICE_UNAVAILABLE;
   case RonSQLErrorClass::INTERNAL:
     return SERVER_ERROR;
+  case RonSQLErrorClass::TIMEOUT:
+    return GATEWAY_TIMEOUT;  // RONDB-1124 B2
+  case RonSQLErrorClass::CANCELLED:
+    return CLIENT_CLOSED_REQUEST;  // RONDB-1124 B2
   }
   return SERVER_ERROR;
+}
+
+/*
+ * RONDB-1124: the error class chooses the HTTP status.  Syntax, semantic
+ * and unsupported errors are the client's (400); a result or request that
+ * exceeds a size limit is 413; other limits are 400; an exhausted resource
+ * is 503; a statement past its deadline is 504; an internal error stays
+ * 500.  The class name prefixes the message and is exported through
+ * params.error_class for the X-RonSQL-Error-Class header.
+ */
+static RS_Status ronsql_op_permanent_error(RonSQLExecParams& params,
+                                           const RonSQLPermanentError& e,
+                                           int line) {
+  const char* cls = e.error_class_name();
+  *params.err_stream << "[" << cls << "] Caught exception: " << e.what()
+                     << "\n";
+  params.error_class = cls;
+  params.error_ndb_code = e.ndb_error_code();
+  const HTTP_CODE http = ronsql_http_code_for(e.error_class(), e.what());
+  return __RS_ERROR(http, -1, -1, e.ndb_error_code(), -1,
+                    std::string(rdrsErrorMessage(ERROR_RONSQL_PERMANENT)) +
+                    " [" + cls + "] Detail: " + e.what(),
+                    line, __MYFILENAME__);
 }
 
 RS_Status ronsql_op(RonSQLExecParams& params) {
@@ -107,6 +134,9 @@ RS_Status ronsql_op(RonSQLExecParams& params) {
   for (int attempt = 0; attempt < max_attempts; attempt++) {
     bool is_last_attempt = attempt == max_attempts - 1;
     try {
+      // RONDB-1124 B2: no attempt starts past the deadline or after a
+      // cancel (the first one may have waited in the queue).
+      ronsql_check_statement_limits(params);
       // Phase stats are last-attempt-wins: each attempt overwrites the
       // previous attempt's values; attempts records how many ran.
       STAT_COUNT(params.phase_stats, attempts, (Uint32)(attempt + 1));
@@ -186,6 +216,27 @@ RS_Status ronsql_op(RonSQLExecParams& params) {
                           msg + " Detail: " + e.what(),
                           __LINE__, __MYFILENAME__);
       }
+      /*
+       * RONDB-1124 B2: the sleep before the retry, with the jitter of
+       * ndb_retry_sleep() (up to twice retry_sleep_ms).  A temporary error
+       * past the deadline, or one whose retry would start past it, is a
+       * timeout, and a cancelled statement is not retried: the client gets
+       * its answer at once, with the temporary error's code.
+       */
+      const unsigned sleep_ms =
+          unsigned(retry_sleep_ms) + 5 * (rand() % (retry_sleep_ms / 5));
+      RonSQLErrorClass limit_class;
+      if (ronsql_statement_limit_passed(params,
+                                        is_last_attempt ? 0 : sleep_ms,
+                                        &limit_class)) {
+        const RonSQLPermanentError limit_error(
+            limit_class,
+            ronsql_statement_limit_message(limit_class, params.timeout_ms) +
+                " The last of its " + std::to_string(attempt + 1) +
+                " attempts failed with a temporary error: " + e.what(),
+            e.ndb_error_code());
+        return ronsql_op_permanent_error(params, limit_error, __LINE__);
+      }
       if (is_last_attempt) {
         /*
          * RONDB-1124: an exhausted retry budget is "try again later", not a
@@ -217,27 +268,11 @@ RS_Status ronsql_op(RonSQLExecParams& params) {
          */
         rewind_out->truncate(rewind_size);
       }
-      ndb_retry_sleep(retry_sleep_ms);
+      ndb_milli_sleep(sleep_ms);
       retry_sleep_ms = std::min(retry_sleep_ms * 2, 1000);
     }
     catch (RonSQLPermanentError& e) {
-      /*
-       * RONDB-1124: the error class chooses the HTTP status.  Syntax,
-       * semantic and unsupported errors are the client's (400); a result
-       * or request that exceeds a size limit is 413; other limits are
-       * 400; an exhausted resource is 503; an internal error stays 500.
-       * The class name prefixes the message and is exported through
-       * params.error_class for the X-RonSQL-Error-Class header.
-       */
-      const char* cls = e.error_class_name();
-      err << "[" << cls << "] Caught exception: " << e.what() << "\n";
-      params.error_class = cls;
-      params.error_ndb_code = e.ndb_error_code();
-      const HTTP_CODE http = ronsql_http_code_for(e.error_class(), e.what());
-      return __RS_ERROR(http, -1, -1, e.ndb_error_code(), -1,
-                        std::string(rdrsErrorMessage(ERROR_RONSQL_PERMANENT)) +
-                        " [" + cls + "] Detail: " + e.what(),
-                        __LINE__, __MYFILENAME__);
+      return ronsql_op_permanent_error(params, e, __LINE__);
     }
     catch (...) {
       /*

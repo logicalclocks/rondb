@@ -31,16 +31,21 @@
  *  - the NDB error predicates and the verdict of
  *    RonSQLPreparer::handle_ronsql_exception on the error of the open
  *    transaction (RonSQLPreparerInternal.hpp), with errors as the NDB API
- *    classifies them (ndberror.cpp).
+ *    classifies them (ndberror.cpp);
+ *  - the statement limits (RONDB-1124 B2): the classes of 4043 and 4044,
+ *    the messages, and when a deadline or a cancel flag has passed.
  */
 
 #include "RonSQLPreparerInternal.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #include <my_base.h>
+#include <NdbTick.h>
+#include <ndb_init.h>
 
 using ronsql_preparer_internal::is_cluster_unavailable_error;
 using ronsql_preparer_internal::is_rate_limit_error;
@@ -88,6 +93,8 @@ test_class_names()
   CHECK(strcmp(ronsql_error_class_name(EC::LIMIT), "limit") == 0);
   CHECK(strcmp(ronsql_error_class_name(EC::RESOURCE), "resource") == 0);
   CHECK(strcmp(ronsql_error_class_name(EC::INTERNAL), "internal") == 0);
+  CHECK(strcmp(ronsql_error_class_name(EC::TIMEOUT), "timeout") == 0);
+  CHECK(strcmp(ronsql_error_class_name(EC::CANCELLED), "cancelled") == 0);
 }
 
 struct MessageCase
@@ -388,6 +395,20 @@ static const VerdictCase verdict_cases[] = {
   {"241 schema changed after output", 241, PRM, NE::SchemaError,
    HA_ERR_TABLE_DEF_CHANGED, false, true, true, true, Act::FAIL,
    EC::SEMANTIC, false, true},
+  // RONDB-1124 B2: a wait that the statement's deadline or cancel flag
+  // ended.  Permanent application errors to the NDB API, TIMEOUT and
+  // CANCELLED to RonSQL, never retried, also after output or tagged.
+  {"4043 statement deadline", 4043, PRM, NE::ApplicationError, DMEC, false,
+   false, false, false, Act::FAIL, EC::TIMEOUT, false, false},
+  {"4043 statement deadline after output", 4043, PRM, NE::ApplicationError,
+   DMEC, false, false, true, false, Act::FAIL, EC::TIMEOUT, false, false},
+  {"4043 statement deadline, tagged", 4043, PRM, NE::ApplicationError, DMEC,
+   true, false, false, false, Act::FAIL, EC::TIMEOUT, false, false},
+  {"4044 statement cancelled", 4044, PRM, NE::ApplicationError, DMEC, false,
+   false, false, false, Act::FAIL, EC::CANCELLED, false, false},
+  {"4044 statement cancelled after output", 4044, PRM,
+   NE::ApplicationError, DMEC, false, false, true, false, Act::FAIL,
+   EC::CANCELLED, false, false},
 };
 
 static void
@@ -443,15 +464,113 @@ test_query_memory_budget()
   CHECK(msg.find("each of its 2 attempts") != std::string::npos);
 }
 
+/*
+ * RONDB-1124 B2: the statement limits of RonSQLExecParams.
+ */
+static void
+test_statement_limits()
+{
+  RonSQLErrorClass cls = EC::INTERNAL;
+  CHECK(ronsql_statement_limit_error_class(4043, &cls) && cls == EC::TIMEOUT);
+  CHECK(ronsql_statement_limit_error_class(4044, &cls) &&
+        cls == EC::CANCELLED);
+  CHECK(!ronsql_statement_limit_error_class(4008, &cls));
+  CHECK(!ronsql_statement_limit_error_class(0, &cls));
+
+  CHECK(ronsql_statement_limit_message(EC::TIMEOUT, 1500) ==
+        "The statement exceeded its timeout of 1500 ms.");
+  CHECK(ronsql_statement_limit_message(EC::TIMEOUT, 0) ==
+        "The statement passed its deadline.");
+  CHECK(ronsql_statement_limit_message(EC::CANCELLED, 1500) ==
+        "The statement was cancelled.");
+  // The messages carry their class explicitly; by wording one would be a
+  // limit error ("exceeded").
+  CHECK(ronsql_classify_message("The statement exceeded its timeout of "
+                                "1500 ms.") == EC::LIMIT);
+
+  const Uint64 now = NdbTick_CurrentMillisecond();
+  RonSQLExecParams params;
+  // No limits.
+  CHECK(!ronsql_statement_limit_passed(params, 0, &cls));
+  CHECK(!ronsql_statement_limit_passed(params, 1000000, &cls));
+  // A deadline a minute away has not passed, but will have after it.
+  params.deadline_ms = now + 60000;
+  params.timeout_ms = 60000;
+  CHECK(!ronsql_statement_limit_passed(params, 0, &cls));
+  CHECK(!ronsql_statement_limit_passed(params, 1000, &cls));
+  CHECK(ronsql_statement_limit_passed(params, 120000, &cls) &&
+        cls == EC::TIMEOUT);
+  // A deadline that passed.
+  params.deadline_ms = now - 1;
+  CHECK(ronsql_statement_limit_passed(params, 0, &cls) && cls == EC::TIMEOUT);
+  bool thrown = false;
+  try
+  {
+    ronsql_check_statement_limits(params);
+  }
+  catch (const RonSQLPermanentError& e)
+  {
+    thrown = true;
+    CHECK(e.error_class() == EC::TIMEOUT);
+    CHECK(e.ndb_error_code() == 0);
+    CHECK(strcmp(e.what(),
+                 "The statement exceeded its timeout of 60000 ms.") == 0);
+  }
+  CHECK(thrown);
+  // A cancel flag that is not set changes nothing; a set one wins over
+  // the deadline.
+  std::atomic<bool> cancel(false);
+  params.cancel = &cancel;
+  params.deadline_ms = now + 60000;
+  CHECK(!ronsql_statement_limit_passed(params, 0, &cls));
+  cancel.store(true);
+  CHECK(ronsql_statement_limit_passed(params, 0, &cls) &&
+        cls == EC::CANCELLED);
+  params.deadline_ms = now - 1;
+  CHECK(ronsql_statement_limit_passed(params, 0, &cls) &&
+        cls == EC::CANCELLED);
+  thrown = false;
+  try
+  {
+    ronsql_check_statement_limits(params);
+  }
+  catch (const RonSQLPermanentError& e)
+  {
+    thrown = true;
+    CHECK(e.error_class() == EC::CANCELLED);
+    CHECK(strcmp(e.what(), "The statement was cancelled.") == 0);
+  }
+  CHECK(thrown);
+  // The limits of a statement that has none stay unchecked.
+  RonSQLExecParams none;
+  thrown = false;
+  try
+  {
+    ronsql_check_statement_limits(none);
+  }
+  catch (const RonSQLPermanentError&)
+  {
+    thrown = true;
+  }
+  CHECK(!thrown);
+}
+
 int
 main()
 {
+  // NdbTick_CurrentMillisecond() needs the tick clock.
+  if (ndb_init() != 0)
+  {
+    printf("FAIL: ndb_init\n");
+    return 1;
+  }
   test_class_names();
   test_classify_message();
   test_ronsql_bug();
   test_ndb_predicates();
   test_ndb_error_verdict();
   test_query_memory_budget();
+  test_statement_limits();
   if (g_failures != 0)
   {
     printf("FAIL: %d checks failed\n", g_failures);

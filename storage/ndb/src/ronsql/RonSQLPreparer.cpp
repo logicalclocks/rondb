@@ -405,6 +405,9 @@ RonSQLPreparer::RonSQLPreparer(RonSQLExecParams conf):
       check_printed_output_types();
       check_json_output_names();
     }
+    // RONDB-1124 B2: the dictionary loads above can take time, and the
+    // statement may have been cancelled meanwhile.
+    ronsql_check_statement_limits(m_conf);
     PERF_LOG("  prepare total", t_prep_start, t_compile_end);
     m_status = Status::PREPARED;
   }
@@ -13620,6 +13623,7 @@ RonSQLPreparer::execute_subqueries()
 {
   for (Uint32 i = 0; i < m_subquery_infos.size(); i++)
   {
+    ronsql_check_statement_limits(m_conf);  // B2
     SubqueryInfo& info = m_subquery_infos[i];
     SelectStatement* inner = info.inner_stmt;
     ronsql_require_bug(inner->sql_begin != NULL && inner->sql_end != NULL,
@@ -13711,6 +13715,11 @@ RonSQLPreparer::execute_subqueries()
       // the subqueries.
       inner_params.schema_cache = m_conf.schema_cache;
       inner_params.allocation_test_hook = m_conf.allocation_test_hook;
+      // B2: the subquery has what is left of the statement's time, and
+      // its cancel flag.
+      inner_params.deadline_ms = m_conf.deadline_ms;
+      inner_params.timeout_ms = m_conf.timeout_ms;
+      inner_params.cancel = m_conf.cancel;
 
       // Create and execute inner preparer
       {
@@ -14808,6 +14817,54 @@ RonSQLPreparer::retry_would_repeat_output() const
   return m_output_started && !m_conf.output_discardable;
 }
 
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): the statement's deadline and
+ * cancel flag as the limits of its Ndb object while it executes, so that
+ * a wait for scan results ends with 4043 or 4044.  The limits that were
+ * there come back at the end: a subquery executes inside its statement's
+ * execute(), with the same limits, and RDRS hands an Ndb object from
+ * request to request.  A statement without limits leaves the Ndb object
+ * as it is.  The close of the transaction is never limited.
+ */
+class RonSQLStatementLimitsScope
+{
+public:
+  RonSQLStatementLimitsScope(Ndb* ndb, const RonSQLExecParams& conf)
+    : m_ndb(nullptr),
+      m_saved_deadline_ms(0),
+      m_saved_cancel(nullptr)
+  {
+    if (ndb == nullptr || (conf.deadline_ms == 0 && conf.cancel == nullptr))
+      return;
+    m_ndb = ndb;
+    m_ndb->getStatementLimits(&m_saved_deadline_ms, &m_saved_cancel);
+    m_ndb->setStatementLimits(conf.deadline_ms, conf.cancel);
+  }
+  ~RonSQLStatementLimitsScope()
+  {
+    if (m_ndb == nullptr) return;
+    if (m_saved_deadline_ms == 0 && m_saved_cancel == nullptr)
+      m_ndb->clearStatementLimits();
+    else
+      m_ndb->setStatementLimits(m_saved_deadline_ms, m_saved_cancel);
+  }
+  RonSQLStatementLimitsScope(const RonSQLStatementLimitsScope&) = delete;
+  RonSQLStatementLimitsScope&
+  operator=(const RonSQLStatementLimitsScope&) = delete;
+private:
+  Ndb* m_ndb;
+  Uint64 m_saved_deadline_ms;
+  const std::atomic<bool>* m_saved_cancel;
+};
+
+/*
+ * B2: a row loop checks the statement limits once every
+ * RONSQL_LIMIT_CHECK_ROWS rows.  Its waits for the data nodes observe
+ * them already; this bounds the work between the waits, a client-side
+ * sort buffer filled from batches already received, say.
+ */
+static constexpr Uint32 RONSQL_LIMIT_CHECK_ROWS = 1024;
+
 void
 RonSQLPreparer::execute()
 {
@@ -14822,7 +14879,10 @@ RonSQLPreparer::execute()
   // close_us sums every close of this attempt (STAT_ADD).
   STAT_COUNT(m_conf.phase_stats, close_us, 0);
   DEB_TRACE();
+  // Destroyed after handle_ronsql_exception closed the transaction.
+  RonSQLStatementLimitsScope limits(ndb, m_conf);
   try {
+    ronsql_check_statement_limits(m_conf);  // B2
     if (m_do_explain) {
       DEB_TRACE();
       switch (m_conf.output_format) {
@@ -16319,6 +16379,8 @@ RonSQLPreparer::execute_single_table_passthrough(ApiRowAggregation* api_rows)
       STAT_SET(m_conf.phase_stats, firstbatch_us, s_exec_sent, s_first_row);
     }
     if (rc != 0) break;
+    if (row_count % RONSQL_LIMIT_CHECK_ROWS == RONSQL_LIMIT_CHECK_ROWS - 1)
+      ronsql_check_statement_limits(m_conf);  // B2
     if (sorting) {
       // Phase 3: buffer the row for the post-drain sort.  The streaming
       // LIMIT cutoff below must not fire — top-N needs every row.
@@ -17265,6 +17327,8 @@ RonSQLPreparer::execute_join()
     STAT_SET(m_conf.phase_stats, firstbatch_us, s_exec_sent, s_first_row);
     while (rc == NdbQuery::NextResult_gotRow) {
       n_rows++;
+      if (n_rows % RONSQL_LIMIT_CHECK_ROWS == 0)
+        ronsql_check_statement_limits(m_conf);  // B2
       rc = query->nextResult(true);
     }
     PERF_TS(t_drain_done);
@@ -17673,6 +17737,8 @@ RonSQLPreparer::execute_passthrough_drain(NdbQuery* query,
                (int)NdbQuery::NextResult_error,
                (int)NdbQuery::NextResult_bufferEmpty));
     if (rc != NdbQuery::NextResult_gotRow) break;
+    if (row_count % RONSQL_LIMIT_CHECK_ROWS == RONSQL_LIMIT_CHECK_ROWS - 1)
+      ronsql_check_statement_limits(m_conf);  // B2
     if (sorting) {
       // Phase 3: buffer the row (arena copies; op-level LEFT JOIN NULL
       // rows stored as SQL NULL) for the post-drain sort.
@@ -22611,6 +22677,13 @@ ronsql_preparer_internal::ndb_error_verdict(const NdbError& err,
     verdict.action = NdbErrorVerdict::Action::RATE_LIMIT;
     return verdict;
   }
+  // RONDB-1124 B2: the statement's deadline or cancel flag ended a wait
+  // (4043, 4044).  Never retried, whatever the output.
+  RonSQLErrorClass limit_class;
+  if (ronsql_statement_limit_error_class(err.code, &limit_class)) {
+    verdict.error_class = limit_class;
+    return verdict;
+  }
   bool temporary = false;
   // Decide whether the error is temporary
   if (err.classification == NdbError::Classification::SchemaError) {
@@ -22701,6 +22774,17 @@ RonSQLPreparer::throw_classified_ndb_error(const NdbError& op_err,
   if (m_conf.rate_limit_identity != NULL && is_rate_limit_error(op_err.code)) {
     err << "->RLE\n" << op_err << '\n';
     throw RonSQLRateLimitError(what, op_err.code);
+  }
+  // RONDB-1124 B2: a wait that the statement's deadline or cancel flag
+  // ended (the join and pass-through drains report it here).
+  RonSQLErrorClass limit_class;
+  if (ronsql_statement_limit_error_class(op_err.code, &limit_class)) {
+    err << "->RPE\n" << op_err << '\n';
+    throw RonSQLPermanentError(
+        limit_class,
+        ronsql_statement_limit_message(limit_class, m_conf.timeout_ms) +
+            " " + what,
+        op_err.code);
   }
   if (is_retryable_ndb_error(op_err)) {
     if (!retry_would_repeat_output()) {
@@ -22974,6 +23058,16 @@ RonSQLPreparer::handle_ronsql_exception(std::exception_ptr eptr) {
     }
     DEB_TRACE();
     err << "->RPE\n" << ndb_err_text.str() << '\n';
+    if (verdict.error_class == RonSQLErrorClass::TIMEOUT ||
+        verdict.error_class == RonSQLErrorClass::CANCELLED) {
+      // RONDB-1124 B2: say which limit ended the statement.
+      throw RonSQLPermanentError(
+          verdict.error_class,
+          ronsql_statement_limit_message(verdict.error_class,
+                                         m_conf.timeout_ms) +
+              " " + e.what(),
+          ndb_err.code);
+    }
     throw RonSQLPermanentError(verdict.error_class, e.what(), ndb_err.code);
   }
   catch (...) {

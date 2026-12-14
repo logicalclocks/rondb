@@ -392,6 +392,53 @@ Rolling restarts and upgrades hit this.
   wait going past 3 x 2 s, and without TC_HBREP a limited wait still
   fails with 4008 at 6-7 s.
 
+B2.1 committed 2026-12-14 (`15554c1988f`). B2.2 written 2026-12-14, not
+yet built or tested.
+- **Params.** `RonSQLExecParams` has `deadline_ms`, `timeout_ms` and
+  `cancel`. The deadline is a `Uint64` on the clock of
+  `NdbTick_CurrentMillisecond()`, the NDB API's, not `NDB_TICKS` as
+  designed below. `execute_subqueries` copies all three.
+- **Guard.** `RonSQLStatementLimitsScope` (RonSQLPreparer.cpp) installs
+  them on the Ndb object for `execute()` and puts back what was there. A
+  statement without limits leaves the Ndb object alone.
+- **Checks.** `ronsql_check_statement_limits()` (RonSQLCommon.hpp) runs:
+  - at the end of the constructor;
+  - at the start of `execute()`;
+  - before each subquery;
+  - every 1024 rows in the three drain loops (single-table pass-through,
+    the join drain, `execute_passthrough_drain`).
+
+  A set cancel flag wins over the deadline.
+- **Verdict.** `ndb_error_verdict` and `throw_classified_ndb_error` map
+  4043 to TIMEOUT and 4044 to CANCELLED, before the retryable test. The
+  message names the limit ("The statement exceeded its timeout of N
+  ms.").
+- **Classes.** TIMEOUT ("timeout") and CANCELLED ("cancelled"), only ever
+  given explicitly. The HTTP mapping moved here from B2.4, because
+  `ronsql_http_code_for` must handle every class:
+  - TIMEOUT is `GATEWAY_TIMEOUT` (504), which ronsql_ctrl.cpp allows;
+  - CANCELLED is `CLIENT_CLOSED_REQUEST` (499), never sent, so the ctrl
+    still answers it with 500 until B2.5/B2.6 send nothing.
+- **ronsql_op.**
+  - Each attempt starts with the check.
+  - A temporary error is answered at once as a TIMEOUT or CANCELLED error,
+    with its own code, in three cases:
+    - it arrived past the deadline (the last attempt too, ahead of the 503
+      for exhausted retries);
+    - its retry's sleep, with ndb_retry_sleep's jitter, would end past the
+      deadline;
+    - the statement was cancelled.
+
+    The query-memory budget (B3) is checked first.
+  - The permanent-error response is one helper,
+    `ronsql_op_permanent_error`.
+- **Tests.**
+  - ErrorClassUnitTest: class names, verdicts for 4043/4044 (after output
+    and tagged too), messages, and when a limit has passed.
+  - ronsql_http_code_test: 504 and 499.
+  - No caller sets a limit before B2.3 (ronsql_cli) and B2.4 (RDRS), so
+    the end-to-end tests come with them.
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`
