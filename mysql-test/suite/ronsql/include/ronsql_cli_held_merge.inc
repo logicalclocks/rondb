@@ -15,7 +15,9 @@
 # installs its handler after it connects, and the default action of a
 # SIGINT while it connects ends it.  Its scan stays while the merge is
 # held; a short scan of mysqld's (index statistics) does not.  Prints the
-# exit code, whether rows were printed, and the lines that name the error.
+# exit code, ronsql_cli's stdout if it wrote any (it should not: the
+# statement fails before its result, and the NDB API logs nothing for a
+# scan that a statement limit closed), and the lines that name the error.
 --perl
 use strict;
 use warnings;
@@ -71,8 +73,7 @@ die "ronsql_cli_held_merge: fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
   open(STDOUT, '>', $out) or POSIX::_exit(126);
   open(STDERR, '>', $err) or POSIX::_exit(126);
-  exec { $cmd[0] } @cmd;
-  POSIX::_exit(127);
+  exec { $cmd[0] } @cmd or POSIX::_exit(127);
 }
 
 my $status = -1;
@@ -115,7 +116,15 @@ if ($status < 0) {
 } else {
   print "exit code " . ($status >> 8) . "\n";
 }
-print((-s $out) ? "rows were printed\n" : "no rows were printed\n");
+if (-s $out) {
+  print "stdout:\n";
+  if (open(my $of, '<', $out)) {
+    print while <$of>;
+    close($of);
+  }
+} else {
+  print "no rows were printed\n";
+}
 foreach my $line (split /\n/, err_text()) {
   print "$line\n" if $line =~ /^(Join query failed:|ronsql_cli caught)/;
 }

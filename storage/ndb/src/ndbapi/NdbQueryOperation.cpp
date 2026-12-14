@@ -5459,8 +5459,11 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
   const Uint32 nodeId = m_transaction.getConnectedNodeId();
   const Uint32 seq = m_transaction.theNodeSequence;
   /* A statement limit (4043, 4044) left the scan open as a receive
-   * timeout does, with DBTC possibly ending it on its own. */
-  bool timeoutCase = (m_error.code == Err_ReceiveTimedOut ||
+   * timeout does, with DBTC possibly ending it on its own.  Only a
+   * receive timeout is logged at the end: a statement limit is the
+   * caller's, and an API program's log can be its stdout (ronsql_cli). */
+  bool receiveTimeout = (m_error.code == Err_ReceiveTimedOut);
+  bool timeoutCase = (receiveTimeout ||
                       m_error.code == NdbImpl::Err_StatementDeadline ||
                       m_error.code == NdbImpl::Err_StatementCancelled);
 
@@ -5497,6 +5500,7 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
       if (result == FetchResult_timeOut) {
         setWaitFailed(Err_ReceiveTimedOut, true);
         timeoutCase = true;
+        receiveTimeout = true;
       } else
         setWaitFailed(Err_NodeFailCausedAbort, false);
     }
@@ -5581,7 +5585,7 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
     }  // while
   }    // if
 
-  if (unlikely(timeoutCase && (m_error.code == 0))) {
+  if (unlikely(receiveTimeout && (m_error.code == 0))) {
     g_eventLogger->info(
         "NdbQueryOperation :: closeTcCursor() Successfully closed scan after "
         "timeout");
