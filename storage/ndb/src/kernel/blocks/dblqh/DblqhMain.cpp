@@ -6940,7 +6940,17 @@ Uint32 Dblqh::getHashKey(UintR Transid1,
 inline Uint32 Dblqh::getHashIndex(UintR Transid1,
                                   UintR Transid2 [[maybe_unused]],
                                   UintR TcOprec) {
-  return getHashKey(Transid1, Transid2, TcOprec) % ctransidHashSize;
+  /**
+   * The index is used in the transaction hash of m_curr_lqh, so the size
+   * must be the size of that hash. A query thread that runs a locked read
+   * uses the hash of the LDM that owns the fragment. The LDM's hash is
+   * larger than the query thread's own when the LDM has more than
+   * TRANSID_HASH_SIZE operation records, and with its own size the query
+   * thread put the operation in another bucket than the one the LDM
+   * thread searches at commit and abort.
+   */
+  return getHashKey(Transid1, Transid2, TcOprec) %
+         m_curr_lqh->ctransidHashSize;
 }
 
 inline Uint32 Dblqh::getHashIndex(TcConnectionrec *regTcPtr) {
