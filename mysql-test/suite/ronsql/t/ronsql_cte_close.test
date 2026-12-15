@@ -1,0 +1,73 @@
+--source include/have_ndb.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+
+# RONDB-1124 (ronsql_release_plan.md B2.7): a closed query ends its CTE
+# work at once.  Each case holds the work with a DBLQH error insert and
+# ends the statement with ronsql_cli --timeout-ms 1000 (NDB error 4043,
+# exit 4).  ronsql_cli must then end while the insert is still set: its
+# close may not wait for the held work.
+#
+#   cc-1  K1 and the feed check.  CTE b aggregates a scan of CTE a; 5144
+#         holds that feed (cteScanAggFeed) 20 ms at a time.  At the close
+#         the query is in the CTE stage, where DBTC used to defer the close
+#         until the feed ended; it now takes the abortCteQuery path (K1),
+#         takes a out of CTE_READY (closeReadyCteStates), and the held feed
+#         answers with a REF at its next round.
+#   cc-2  The walk check.  The main query scans CTE a (600 groups) with a
+#         filter that keeps none, so the walk sends no row and the batch
+#         does not end; 5172 walks one group every 100 ms (30 s on each
+#         node).  At the close DBTC takes a out of CTE_READY and the walk
+#         stops at its next slice (continueCteScanEmit).
+#   cc-3  The same statements without an insert give their results.
+# Then the leak checks.
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+# 3000 orders, 5 for each of 600 keys.
+CREATE TABLE cc_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_amt INT NOT NULL
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO cc_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+  SELECT n, (n - 1) % 600 + 1, n % 97 FROM seq;
+--enable_warnings
+--enable_query_log
+
+# b's body is a scan of a that feeds b's aggregation.
+--let CC_FEED_QUERY = WITH a AS (SELECT o_c AS k, SUM(o_amt) AS s FROM cc_o GROUP BY o_c), b AS (SELECT k, SUM(s) AS t FROM a GROUP BY k) SELECT COUNT(*) AS n, SUM(t) AS amt FROM b;
+# A scan of a that sends rows, with a filter that keeps none.
+--let CC_WALK_QUERY = WITH a AS (SELECT o_c AS k, SUM(o_amt) AS s FROM cc_o GROUP BY o_c) SELECT k, s FROM a WHERE s > 1000000;
+--let CC_OUT = $MYSQLTEST_VARDIR/tmp/ronsql_cte_close.out
+--let CC_ERR = $MYSQLTEST_VARDIR/tmp/ronsql_cte_close.err
+
+--echo
+--echo === cc-1: a held CTE feed in the CTE stage (5144) ===
+--let CC_INSERT = 5144
+--let CC_QUERY = $CC_FEED_QUERY
+--source suite/ronsql/include/ronsql_cli_held_close.inc
+
+--echo
+--echo === cc-2: a slow CTE walk that keeps no group (5172) ===
+--let CC_INSERT = 5172
+--let CC_QUERY = $CC_WALK_QUERY
+--source suite/ronsql/include/ronsql_cli_held_close.inc
+
+--echo
+--echo === cc-3: the statements without an insert ===
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 60000 -e '$CC_FEED_QUERY' 2>&1
+--echo # the walk keeps no group: no output
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 60000 -e '$CC_WALK_QUERY' 2>&1
+--echo # the walk with a filter that keeps one group
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test --timeout-ms 60000 -e 'WITH a AS (SELECT o_c AS k, SUM(o_amt) AS s FROM cc_o GROUP BY o_c) SELECT k, s FROM a WHERE k < 2;' 2>&1
+
+--echo
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+
+--disable_query_log
+DROP TABLE cc_o;
+--enable_query_log

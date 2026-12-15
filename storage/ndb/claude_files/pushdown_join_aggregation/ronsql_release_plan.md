@@ -602,6 +602,58 @@ yet built or tested.
   runs. Without the cancel the statement would end with a 2xx once the
   merge is released.
 
+B2.6 committed 2026-12-14 (`29720fcb5af`). B2.7 written 2026-12-14, not
+yet built or tested.
+- **K1.** `close_scan_req` (DbtcMain.cpp), in the CTE stage, used to
+  record a close and return while a CTE scan, a redistribution or a worker
+  was still running. The close then took effect only when that ended. Now
+  the close takes the `abortCteQuery` path, as a failed CTE completion
+  does: the completions still running are cancelled, the workers are
+  closed, and the close is confirmed once both have drained. This covers
+  the API's SCAN_NEXTREQ(close), TCRELEASEREQ, API failure and a failed
+  worker.
+  - Only once every SETUP and RELEASE reply is in: the abort needs the
+    state keys. A SETUP reply comes back soon, and its failure handling
+    (`joinAggSetupRoundDone`) closes again.
+- **The close check of K3.**
+  - **DBTC.** `closeReadyCteStates`, once per scan, from `close_scan_req`
+    as it closes the workers (any close of a query with CTEs, in the CTE
+    stage or the main query), sends JOIN_AGG_CANCEL_REQ to every node's
+    state of each ready CTE. Ready means its completion record is
+    REC_COMPLETE: the CONF comes after CTE_READY.
+  - **DBLQH.** `execJOIN_AGG_CANCEL_REQ` takes a CTE_READY state to ERROR
+    without a reply; its completion was answered when it became ready. The
+    state is released as before.
+  - **The loops.** Each slice checks that its CTE is still CTE_READY.
+    `continueCteScanEmit` and `cteLookupBatchExec` already did; the
+    aggregation feed (`cteScanAggFeed`) now does too, on each round,
+    before the 5144 hold. A slice that finds its CTE out of CTE_READY
+    answers with a REF (1264), its consumer closes, and DBSPJ's abort,
+    already running for the close, ignores the error.
+  - So a CTE scan whose filter keeps no group, which walks the whole CTE
+    in one batch, stops at its next slice, as do a feed and a batch of
+    lookups.
+  - The heartbeat of K3 (count the groups walked, not the rows sent)
+    comes later.
+- **Error insert 5172** (DBLQH): a CTE scan that sends rows breaks after
+  every group, as 5165, and each next slice comes 100 ms later, so a walk
+  of N groups takes N x 100 ms.
+- **Test.** MTR `ronsql.ronsql_cte_close` (debug, include
+  `ronsql_cli_held_close.inc`): ronsql_cli `--timeout-ms 1000`, and
+  ronsql_cli must end within 10 s while the insert is still set.
+  - cc-1: CTE b aggregates a scan of CTE a, and 5144 holds that feed.
+    K1 and the feed check.
+  - cc-2: the main query scans CTE a (600 groups) with a filter that
+    keeps none, and 5172 makes the walk take 30 s on each node. The walk
+    check.
+  - cc-3: the same statements without an insert give their results.
+  - Then the leak DUMPs.
+
+  Without B2.7 each case ends only when the insert is cleared. This
+  replaces the two block tests planned for B2.7. Insert 5147 holds a
+  CTE_SCAN_CONF already built, and no close check can stop that hold:
+  DBSPJ waits for the held reply in any case (testCteDbtc SM-3).
+
 **Verified 2026-12-12.**
 - **No deadline.**
   - `RonSQLParams` (ronsql_data_structs.hpp) and `RonSQLExecParams`

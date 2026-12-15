@@ -18618,6 +18618,7 @@ Uint32 Dbtc::initScanrec(ScanRecordPtr scanptr, const ScanTabReq *scanTabReq,
   scanptr.p->m_hasMainAggProgram = false;
   scanptr.p->m_aggPhaseFailed = false;
   scanptr.p->m_cteAborting = false;
+  scanptr.p->m_cteStatesClosed = false;
   scanptr.p->m_aggErrorCode = 0;
   scanptr.p->m_aggReleaseOutstanding = 0;
   scanptr.p->m_joinAggSetupRequestId = RNIL;
@@ -21297,6 +21298,26 @@ void Dbtc::close_scan_req(Signal *signal, ScanRecordPtr scanPtr,
       jam();
       recordJoinAggError(scanPtr.p, ZSCAN_LQH_ERROR);
       reconcileJoinAggSetup(signal, scanPtr);
+      /*
+       * RONDB-1124 (ronsql_release_plan.md B2.7, K1): a close in the CTE
+       * stage - the API's SCAN_NEXTREQ(close), TCRELEASEREQ, API failure,
+       * or a failed worker - waited for the current CTE scan or
+       * redistribution to end, which can take as long as the phase.  It
+       * takes the abortCteQuery path now, as a failed CTE completion
+       * does: the completions still outstanding are cancelled, the
+       * workers are closed, and the close is confirmed once both have
+       * drained.  Only once every SETUP and RELEASE reply is in: the
+       * abort needs the state keys, and a SETUP reply comes back soon;
+       * its failure handling (joinAggSetupRoundDone) closes again.
+       */
+      if (old == ScanRecord::RUNNING && cteStageActive(scanPtr.p) &&
+          !scanPtr.p->m_cteAborting &&
+          !joinAggSetupResponsesOutstanding(scanPtr.p) &&
+          scanPtr.p->m_aggReleaseOutstanding == 0) {
+        jam();
+        abortCteQuery(signal, scanPtr);
+        return;  // The close may have released the scan record.
+      }
       return;
     }
     /**
@@ -21347,6 +21368,8 @@ void Dbtc::close_scan_req(Signal *signal, ScanRecordPtr scanPtr,
   if (!scanP->m_cteAborting) {
     cancelJoinAggSetup(scanP);
   }
+  // RONDB-1124 B2.7 (K3): stop the work in flight on the ready CTEs.
+  closeReadyCteStates(signal, scanPtr);
 
   /**
    * Queue         : Action
@@ -34318,6 +34341,70 @@ void Dbtc::abortCteQuery(Signal *signal, ScanRecordPtr scanptr) {
    * CTE scans. CLOSING_SCAN suppresses subsequent phase reports. Report
    * the original failure directly; no main-query execution is needed. */
   scanError(signal, scanptr, scanptr.p->m_aggErrorCode);
+}
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2.7, the close check of K3): a
+ * closing query ends the work in flight on its ready CTEs at once.  A CTE
+ * scan, an aggregation feed from a CTE scan and a batch of CTE lookups go
+ * on in real-time slices (CONTINUEB) until they end, and a CTE scan whose
+ * filter keeps no group walks the whole CTE in one batch while DBSPJ waits
+ * for its reply to close.  Each slice checks that its CTE state is still
+ * CTE_READY.  So every node's state of each ready CTE (its completion
+ * record REC_COMPLETE: the CONF comes after CTE_READY) gets a
+ * JOIN_AGG_CANCEL_REQ, which takes it out of CTE_READY without a reply,
+ * and the slices in flight answer with a REF.  Their consumers close too;
+ * the states are released as before.  Once per scan, on any close of a
+ * query with CTEs; abortCteQuery cancels the completions still running.
+ */
+void Dbtc::closeReadyCteStates(Signal *signal, ScanRecordPtr scanptr) {
+  if (scanptr.p->m_numCtes == 0 || scanptr.p->m_cteStatesClosed) return;
+  scanptr.p->m_cteStatesClosed = true;
+  ApiConnectRecordPtr apiPtr;
+  apiPtr.i = scanptr.p->scanApiRec;
+  c_apiConnectRecordPool.getPtr(apiPtr);
+  const Uint32 errorCode = scanptr.p->m_aggErrorCode != 0
+                               ? scanptr.p->m_aggErrorCode
+                               : (Uint32)ZSCAN_LQH_ERROR;
+  for (Uint32 i = scanptr.p->m_aggRecordsHead; i != RNIL;) {
+    AggCompleteRecordPtr rec;
+    rec.i = i;
+    ndbrequire(c_aggCompleteRecordPool.getValidPtr(rec));
+    i = rec.p->m_nextI;
+    if (rec.p->m_kind != AggCompleteRecord::KIND_CTE ||
+        rec.p->m_state != AggCompleteRecord::REC_COMPLETE) {
+      continue;
+    }
+    ndbrequire(rec.p->m_cteIndex < scanptr.p->m_numCtes);
+    const ScanRecord::JoinAggNodeState *cteNodes =
+        scanptr.p->m_cteAggNodeState[rec.p->m_cteIndex];
+    if (cteNodes == nullptr) continue;
+    for (Uint32 node = cteNodes->m_aggNodes.find_first();
+         node != NdbNodeBitmask::NotFound;
+         node = cteNodes->m_aggNodes.find_next(node + 1)) {
+      if (!getNodeInfo(node).m_connected) {
+        jam();
+        continue;  // Its states go with the node failure handling.
+      }
+      jam();
+      const Uint32 key = rec.p->m_aggStateKeys[node];
+      const Uint32 owner =
+          key == RNIL ? 1 : cteNodes->m_aggOwnerInstances[node];
+      ndbrequire(owner > 0);
+      JoinAggCancelReq *req = (JoinAggCancelReq *)signal->getDataPtrSend();
+      req->senderRef = reference();
+      req->senderData = scanptr.i;
+      req->requestId = makeAggCompleteRequestId(rec.i);
+      req->transid[0] = apiPtr.p->transid[0];
+      req->transid[1] = apiPtr.p->transid[1];
+      req->aggStateKey = key;
+      req->errorCode = errorCode;
+      req->identWord = JoinAggregationState::packIdentWord(
+          scanptr.p->m_joinAggQueryTag, rec.p->m_cteIndex, 0);
+      sendSignal(numberToRef(DBLQH, owner, node), GSN_JOIN_AGG_CANCEL_REQ,
+                 signal, JoinAggCancelReq::SignalLength, JBB);
+    }
+  }
 }
 
 /* Decide CTE completion only after every reply has arrived.  A final

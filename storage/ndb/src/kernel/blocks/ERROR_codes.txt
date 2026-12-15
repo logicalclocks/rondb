@@ -289,7 +289,13 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       waits.  For the statement limits of Ndb::setStatementLimits()
       (4043, 4044; ronsql_release_plan.md B2).  While set; cleared by
       the test.
-Next DBLQH 5172
+5172: A slow CTE scan that sends rows (Dblqh cteScanEmitResults): a
+      real-time break after every group, as 5165, and each next slice
+      100 ms later (continueCteScanEmit), so that a walk of N groups takes
+      N x 100 ms.  For the close check of K3 (ronsql_release_plan.md
+      B2.7): a closing query takes its ready CTEs out of CTE_READY, and the
+      walk must stop at its next slice.  While set; cleared by the test.
+Next DBLQH 5173
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135

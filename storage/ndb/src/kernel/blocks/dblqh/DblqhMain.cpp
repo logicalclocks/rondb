@@ -21104,6 +21104,19 @@ void Dblqh::execJOIN_AGG_CANCEL_REQ(Signal *signal) {
   }
 
   const JoinAggregationState::State current = state->m_state.load();
+  if (current == JoinAggregationState::CTE_READY) {
+    jam();
+    /* RONDB-1124 (ronsql_release_plan.md B2.7, the close check of K3):
+     * the query is closing (Dbtc::closeReadyCteStates).  Take the state
+     * out of CTE_READY, so that a CTE scan, an aggregation feed or a
+     * batch of CTE lookups in flight on it answers with a REF at its next
+     * slice instead of walking on; their consumers close too.  Its
+     * completion was answered when it became ready: no reply.  The state
+     * is released as before. */
+    state->m_error_code = req->errorCode;
+    state->m_state.store(JoinAggregationState::ERROR);
+    return;
+  }
   if (current != JoinAggregationState::FINALIZING &&
       current != JoinAggregationState::SENDING_RESULTS &&
       current != JoinAggregationState::CTE_REDISTRIBUTING) {
@@ -24876,6 +24889,25 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
     }
   }
 
+  {
+    const JoinAggregationState *source = getJoinAggState(aggStateKey);
+    if (unlikely(source == nullptr ||
+                 source->m_state.load() !=
+                     JoinAggregationState::CTE_READY)) {
+      jam();
+      /* RONDB-1124 B2.7 (the close check of K3): the query is closing
+       * (execJOIN_AGG_CANCEL_REQ took the source out of CTE_READY).  Stop
+       * at this slice, as continueCteScanEmit and cteLookupBatchExec do;
+       * the CTE_SCAN_REQ found the source ready.  Before the 5144 hold,
+       * so that a held feed sees the close too. */
+      releaseCteScanIterState(aggFeedStateI);
+      sendCteScanRef(signal, senderRef, senderData,
+                     source == nullptr ? ZJOIN_AGG_STATE_NOT_FOUND
+                                       : ZCTE_LOOKUP_STATE_NOT_READY);
+      return;
+    }
+  }
+
   if (ERROR_INSERTED(5144)) {
     jam();
     /* Test hook (NF-6, NF-7): hold every aggregation feed between rounds,
@@ -25270,7 +25302,8 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
       }
       /* Executed long enough — go on from a CONTINUEB */
       if (sliceCost.reached() ||
-          (ERROR_INSERTED(5165) && sliceCost.any())) {
+          ((ERROR_INSERTED(5165) || ERROR_INSERTED(5172)) &&
+           sliceCost.any())) {
         jam();
         endOfData = false;
         realTimeBreak = true;
@@ -25567,6 +25600,13 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
     pausePtr.p->emitBreak = true;
     signal->theData[0] = ZCONTINUE_CTE_SCAN_EMIT;
     signal->theData[1] = pausePtr.i;
+    if (ERROR_INSERTED(5172)) {
+      jam();
+      /* Test hook (RONDB-1124 B2.7): a slow walk, one group every 100 ms,
+       * so that a close lands in it (the close check of K3). */
+      sendSignalWithDelay(reference(), GSN_CONTINUEB, signal, 100, 2);
+      return;
+    }
     sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
     return;
   }

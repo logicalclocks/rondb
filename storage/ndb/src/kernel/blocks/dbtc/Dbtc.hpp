@@ -2294,6 +2294,7 @@ class Dbtc : public SimulatedBlock {
     bool m_hasMainAggProgram;      // True if main query has an agg program
     bool m_aggPhaseFailed;         // Error received during current agg phase
     bool m_cteAborting;            // Closing workers and draining CTE completions
+    bool m_cteStatesClosed;        // RONDB-1124 B2.7: closeReadyCteStates sent
     Uint32 m_aggErrorCode;         // Error code from first failure
     /**
      * Root fragments bundled per SPJ worker (SCAN_FRAGREQ) for JoinAgg
@@ -2654,6 +2655,7 @@ class Dbtc : public SimulatedBlock {
   void cancelCteAggregation(Signal *signal, ScanRecordPtr scanptr,
                             AggCompleteRecordPtr rec);
   void abortCteQuery(Signal *signal, ScanRecordPtr scanptr);
+  void closeReadyCteStates(Signal *signal, ScanRecordPtr scanptr);
   bool cteCompletionsOutstanding(ScanRecordPtr scanptr);
   /* DAG scheduler (cte_dag_scheduler_plan.md): per-CTE readiness. */
   void cteMarkReady(Signal *signal, ScanRecordPtr scanptr, Uint32 cteId);
