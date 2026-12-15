@@ -1435,7 +1435,7 @@ ndbd_support_agg_wide_type(Uint32 x) {
  * aggregation words with error 1868 on the first row, so the API refuses
  * to send either (error 4576).
  */
-#define NDBD_SUBSTR_PUSHDOWN_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_SUBSTR_PUSHDOWN_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1450,7 +1450,7 @@ ndbd_support_substr_pushdown(Uint32 x) {
  * word with error 1868 on the first row, so the API refuses to send such
  * a program (error 4580).
  */
-#define NDBD_GROUP_KEY_EXTRACT_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_GROUP_KEY_EXTRACT_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1468,7 +1468,7 @@ ndbd_support_group_key_extract(Uint32 x) {
  * outer join, and take the flag for part of the range count, so the API
  * refuses to send such a query (error 4577).
  */
-#define NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_EXISTENCE_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1485,10 +1485,10 @@ ndbd_support_existence_join_agg(Uint32 x) {
  * unread (the release counter of a join aggregation scan, fixed for the
  * existence join only), and an older DBSPJ does not refuse an unpruned
  * one (DbspjErr::UnprunedFirstMatchAggLeaf), so the API refuses to send
- * such a query (error 4581).  26.10.1 was not yet released when it was
+ * such a query (error 4581).  26.10.2 was not yet released when it was
  * added.
  */
-#define NDBD_SEMI_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_SEMI_JOIN_AGG_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1506,10 +1506,10 @@ ndbd_support_semi_join_agg(Uint32 x) {
  * older owner would not know the signal.  The same gate covers CTE
  * lookups in the middle of an aggregation chain
  * (cte_lookup_batch_intermediate_plan.md: ROWS_TO_SENDER_FLAG, the rows
- * in the batch's CTE_LOOKUP_CONF), as 26.10.1 was not yet released when
+ * in the batch's CTE_LOOKUP_CONF), as 26.10.2 was not yet released when
  * they were added.
  */
-#define NDBD_CTE_LOOKUP_BATCH_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_CTE_LOOKUP_BATCH_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1526,7 +1526,7 @@ ndbd_support_cte_lookup_batch(Uint32 x) {
  * batch but the last were lost (finding F18).  RonSQL plans such a scan
  * only when every data node has the fix.
  */
-#define NDBD_CTE_SCAN_SCAN_CHILD_MIN_VERSION NDB_MAKE_VERSION(26, 10, 1)
+#define NDBD_CTE_SCAN_SCAN_CHILD_MIN_VERSION NDB_MAKE_VERSION(26, 10, 2)
 
 static inline
 bool
@@ -1575,7 +1575,7 @@ ndbd_support_joinagg_frags_per_worker(Uint32 x) {
  * optional word of SCAN_TABREQ that ask (ScanTabReq::setParallelScansFlag),
  * and an older DBSPJ the word of QN_ScanFragParameters.
  */
-#define NDBD_SUPPORT_PARALLEL_SCANS NDB_MAKE_VERSION(26,10,1)
+#define NDBD_SUPPORT_PARALLEL_SCANS NDB_MAKE_VERSION(26,10,2)
 
 static inline
 bool
@@ -1589,9 +1589,9 @@ ndbd_support_parallel_scans(Uint32 x) {
  * (Dblqh::cteScanEmitResults). An older DBLQH sends all rows of a batch
  * from the signal that asked for them, so DBSPJ asks such a node for at
  * most 256 rows a batch, the most it asked before, where it asks a node
- * with the break for up to 990. First in 26.10.1.
+ * with the break for up to 990. First in 26.10.2.
  */
-#define NDBD_SUPPORT_CTE_SCAN_RT_BREAK NDB_MAKE_VERSION(26,10,1)
+#define NDBD_SUPPORT_CTE_SCAN_RT_BREAK NDB_MAKE_VERSION(26,10,2)
 
 static inline
 bool
@@ -1608,9 +1608,9 @@ ndbd_support_cte_scan_rt_break(Uint32 x) {
  * it to the AttrInfo of the scan. An older DBSPJ refuses the tree node,
  * and an older DBTC or DBLQH never sends the result, so the NDB API
  * prepares such a query only when every data node has the support. First
- * in 26.10.1.
+ * in 26.10.2.
  */
-#define NDBD_SUPPORT_CTE_SCAN_LINKED_CTE NDB_MAKE_VERSION(26,10,1)
+#define NDBD_SUPPORT_CTE_SCAN_LINKED_CTE NDB_MAKE_VERSION(26,10,2)
 
 static inline
 bool
@@ -1624,9 +1624,9 @@ ndbd_support_cte_scan_linked_cte(Uint32 x) {
  * (RONDB-1074 Phase 5, storage/ndb/docs/partition_hash_fanout_join_plan.md).
  * Older data nodes with fanout tables drop the prune key of a fanout
  * table and scan every fragment, which is correct; the API sends the flag
- * only when every data node supports it.  First in 26.10.1.
+ * only when every data node supports it.  First in 26.10.2.
  */
-#define NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610 NDB_MAKE_VERSION(26,10,1)
+#define NDBD_SUPPORT_SPJ_FANOUT_PRUNE_2610 NDB_MAKE_VERSION(26,10,2)
 
 static inline
 bool
