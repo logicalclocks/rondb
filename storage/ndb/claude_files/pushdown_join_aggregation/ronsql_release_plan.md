@@ -287,6 +287,15 @@ Run them on 2 and 4 data nodes. LEFT and anti-join variants go with A3.
     projection, and a LEFT index scan in the middle.
   - bs-24 and bs-25: a LEFT index scan below a 1500-group CTE scan, with
     and without a real-time break after every group.
+- **Correction 2026-12-16: no statement makes the anti shape.**
+  - `LEFT JOIN t ... WHERE t.col IS NULL` becomes an anti join only with
+    a CTE on the right side (Phase K, `is_anti_join_promotable`). With a
+    table on the right side RonSQL refuses it.
+  - `NOT EXISTS` becomes an anti join only in a statement without WITH
+    and joins (`exists_as_join`).
+  - cx-15 assumed the first form. It never ran, because the test stopped
+    at cx-13 until 08a30d38e0a. It now checks the refusal.
+  - The docs say the same (rondb-docs df58daa).
 
 **Kernel.**
 - `validateAggregateFlags` already buffers the CTE scan's rows with match

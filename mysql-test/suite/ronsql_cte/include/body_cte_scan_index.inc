@@ -9,7 +9,7 @@
 # index scan collected for the other batches were released unsent
 # (RONDB-1121 F18: 229 of 400 groups).  RonSQL refused the shape.  Since
 # DBSPJ reports the end of each batch of a CTE scan (26.10.2), RonSQL
-# runs an index scan below a CTE scan, INNER (A2), LEFT or anti (A3).
+# runs an index scan below a CTE scan, INNER (A2) or LEFT (A3).
 #
 # The CTEs scanned have 25 to 1500 groups, so their scans take several
 # batches on every topology.  Every statement is compared with MySQL;
@@ -30,7 +30,7 @@
 #   cx-12  lookups below the index scan.
 #   cx-13  LEFT (A3): NULL-extended rows for the CTE rows without a match.
 #   cx-14  cx-13 in the body of a CTE, grouped by a column of the CTE.
-#   cx-15  NOT EXISTS as an anti join.
+#   cx-15  refused: LEFT JOIN ... WHERE o.col IS NULL, a table on the right.
 #   cx-16  LEFT projection: the NULL-extended row to the client.
 #   cx-17  a LEFT index scan in the middle, a LEFT lookup below it.
 
@@ -264,19 +264,15 @@ SELECT b.nk, b.n, b.nord, b.so FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 --echo
---echo === cx-15: NOT EXISTS as an anti join: the CTE rows the index scan finds nothing for ===
-# LEFT JOIN ... WHERE ... IS NULL becomes an anti join (Phase K): the
-# customers that are not clerks.
-let $explain_greps=
-[ROOT] CTE_SCAN CTE:cc AS cc
-[ANTI] INDEX_SCAN orders AS o  <- cc|
-let $QUERY=
-WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
-            FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, SUM(cc.k) AS sk
-FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k
-WHERE o.o_orderkey IS NULL;|
---source suite/ronsql/include/ronsql_check.inc
+--echo === cx-15 (rejection): LEFT JOIN ... WHERE o.col IS NULL, a table below the CTE scan ===
+# LEFT JOIN ... WHERE ... IS NULL becomes an anti join only with a CTE on
+# the right side (Phase K, is_anti_join_promotable).  With a table there
+# RonSQL refuses it, below a CTE scan as in ronsql_left_join_where lj-r1.
+# NOT EXISTS becomes an anti join only in a statement without WITH and
+# joins (exists_as_join), so no statement runs an anti index scan below a
+# CTE scan.
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e 'WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt FROM customer GROUP BY c_custkey) SELECT COUNT(*) AS n, SUM(cc.k) AS sk FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k WHERE o.o_orderkey IS NULL;' 2>&1
 
 --echo
 --echo === cx-16: LEFT projection: the NULL-extended row comes to the client ===

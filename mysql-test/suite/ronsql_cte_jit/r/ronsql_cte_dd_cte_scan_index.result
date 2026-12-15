@@ -380,25 +380,10 @@ nk	n	nord	so
 9	75	65	48480
 == Explain Query ==
 
-=== cx-15: NOT EXISTS as an anti join: the CTE rows the index scan finds nothing for ===
-== Query ==
-WITH cc AS (SELECT c_custkey AS k, COUNT(*) AS cnt
-FROM customer GROUP BY c_custkey)
-SELECT COUNT(*) AS n, SUM(cc.k) AS sk
-FROM cc LEFT JOIN orders AS o ON o.o_clerk = cc.k
-WHERE o.o_orderkey IS NULL;
-
-Number of output lines, including header: 2
-
-== Diff ==
-==========
-
-
-
-== Expected result ==
-n	sk
-260	44330
-== Explain Query ==
+=== cx-15 (rejection): LEFT JOIN ... WHERE o.col IS NULL, a table below the CTE scan ===
+WHERE condition on 'o' is not supported: 'o' is the right side of a LEFT JOIN and the condition can hold for its NULL-extended rows (as col IS NULL does). RonSQL would apply it as part of the join condition, keeping rows the WHERE should remove.
+Error handling: RPE
+ronsql_cli caught exception: WHERE on a LEFT JOIN's right side that holds for NULL is not supported.
 
 === cx-16: LEFT projection: the NULL-extended row comes to the client ===
 == Query ==
