@@ -3,9 +3,13 @@
 # RONDB-1158: the kill switch of every rate limit across restarts.
 # "set rate limits active" saves ActivateRateLimits in the configuration
 # of every mgmd before it applies it, so a data node that restarts with
-# the switch off reads 0, not the 1 of config.ini, and the load still
-# passes. The save needs every configured mgmd: with one stopped the set
-# answers saved: 0 and applies nothing.
+# the switch off reads 0, not the 1 of config.ini, in DBLQH and in DBTC,
+# and the load still passes. Switching off takes effect at once on both
+# data nodes, before and after that restart: each time the account's debt
+# is first raised until DBTC refuses its writes too and still refuses its
+# reads (include/user_high_debt.inc), and after the switch the first read
+# must pass within $pass_bound_ms ms. The save needs every configured
+# mgmd: with one stopped the set answers saved: 0 and applies nothing.
 #
 # The table is READ_BACKUP=0, so a scan reads the primary replica of each
 # fragment and both data nodes charge it, the restarted one included.
@@ -25,11 +29,14 @@ GRANT ALL PRIVILEGES ON rlrdb.* TO 'rla_rs'@'%';
 
 connect (rs_conn, 127.0.0.1, rla_rs, pw, rlrdb, $MASTER_MYPORT);
 
-let $throttle_stmt = SELECT a, b FROM rlrdb.t1;
 let $throttle_count = 300;
-let $throttle_label = rla_rs;
+let $pass_bound_ms = 1000;
 let $throttle_show_warnings = 1;
+let $throttle_stmt = SELECT a, b FROM rlrdb.t1;
+let $throttle_label = rla_rs;
 --source suite/ndb_quota/include/user_first_refusal.inc
+let $debt_write = REPLACE INTO rlrdb.t1 VALUES (1, 1);
+--source suite/ndb_quota/include/user_high_debt.inc
 
 --echo #
 --echo # 1. Data node 1 restarts with the switch off.
@@ -65,6 +72,9 @@ while (!$sent && time() - $start < 60) {
 print $sent ? "data node 1 got the saved value while not started\n"
             : "data node 1 did NOT get the saved value while not started\n";
 EOF
+# A set reaches it there too, before its DBTC has read its configuration.
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
 --exec $NDB_MGM -e "1 START" > /dev/null
 --exec $NDB_WAITER > /dev/null
 --source include/ndb_not_readonly.inc
@@ -72,12 +82,50 @@ SELECT node_id, config_value FROM ndbinfo.config_values
   WHERE config_param = 687 ORDER BY node_id;
 --let RATE_LIMITS_ACTIVE = get
 --source suite/ndb_quota/include/rate_limits_active.inc
+# DBTC's own flag on the restarted node, which it read from the saved
+# configuration. With the switch off DBLQH charges nothing, so the load
+# below passes whatever DBTC holds; DUMP 101004 writes DBTC's flag to the
+# cluster log, which the first mgmd keeps.
+--perl
+use strict;
+my $log = "$ENV{MYSQLTEST_VARDIR}/mysql_cluster.1/ndb_mgmd.1/ndb_mgmd.log";
+my $offset = -s $log;
+system("$ENV{NDB_MGM} -e \"1 DUMP 101004\" > /dev/null") == 0
+  or die "1 DUMP 101004 failed";
+my $start = time();
+my $seen_at;
+my %values;
+while (time() - $start < 30) {
+  open(my $lh, '<', $log) or die "Cannot read $log: $!";
+  seek($lh, $offset, 0);
+  %values = ();
+  for my $line (<$lh>) {
+    $values{$1} = 1
+      if $line =~ /Node 1: DBTC \d+: ActivateRateLimits is (\d+)/;
+  }
+  close($lh);
+  $seen_at = time() if %values && !defined($seen_at);
+  last if defined($seen_at) && time() - $seen_at >= 2;
+  select(undef, undef, undef, 0.5);
+}
+print "DBTC on data node 1 after the restart: ActivateRateLimits " .
+      (%values ? join(',', sort keys %values) : 'not reported') . "\n";
+EOF
 
 disconnect rs_conn;
 connect (rs_conn, 127.0.0.1, rla_rs, pw, rlrdb, $MASTER_MYPORT);
 --source suite/ndb_quota/include/user_throttle_count.inc
 --echo rla_rs after the restart with the switch off: $throttled of $throttle_count refused
 
+--let RATE_LIMITS_ACTIVE = 1
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $debt_write = REPLACE INTO rlrdb.t1 VALUES (2, 1);
+let $throttle_label = rla_rs after the restart;
+--source suite/ndb_quota/include/user_high_debt.inc
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_rs after the restart, switch off;
+--source suite/ndb_quota/include/user_first_pass.inc
 --let RATE_LIMITS_ACTIVE = 1
 --source suite/ndb_quota/include/rate_limits_active.inc
 let $throttle_label = rla_rs after the restart, switch on;

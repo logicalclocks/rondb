@@ -1469,6 +1469,10 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
   m_low_latency_trans = 0;
   ndb_mgm_get_int_parameter(p, CFG_DB_LOW_LATENCY, &m_low_latency_trans);
 
+  m_rate_limits_active = 0;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_RATE_LIMITS,
+                            &m_rate_limits_active);
+
   if (instance() == 1)
   {
     if (m_low_latency_trans)
@@ -1541,6 +1545,7 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
   }
   m_databaseRecordPool.init(RT_DBTC_DATABASE_RECORD, pc);
   m_databaseRecordHash.setSize(16384);
+  m_rate_limits_configured = true;
 }
 
 void Dbtc::execSTTOR(Signal *signal) {
@@ -20935,6 +20940,32 @@ void Dbtc::execDUMP_STATE_ORD(Signal *signal) {
   DumpStateOrd *const dumpState = (DumpStateOrd *)&signal->theData[0];
   Uint32 arg = signal->theData[0];
 
+  if (arg == DumpStateOrd::TcDumpRateLimitsActive) {
+    infoEvent("DBTC %u: ActivateRateLimits is %u", instance(),
+              m_rate_limits_active);
+    return;
+  }
+  if (arg == DumpStateOrd::TcSetRateLimitsActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    if (!m_rate_limits_configured) {
+      /**
+       * A data node that has fetched its configuration but not yet started
+       * takes the request; READ_CONFIG reads the value CMVMI has written
+       * into that configuration, and no database record exists yet.
+       */
+      jam();
+      return;
+    }
+    const Uint32 active = dumpState->args[1];
+    if (m_rate_limits_active && !active) {
+      jam();
+      stop_rate_limiting(signal);
+    }
+    m_rate_limits_active = active;
+    return;
+  }
+
   // Dump set of ScanFragRecs
   if (dumpState->args[0] == DumpStateOrd::TCSetSchedNumLqhKeyReqCount) {
     Uint32 val = dumpState->args[1];
@@ -27416,7 +27447,14 @@ Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   }
   dbPtr.p->m_current_in_memory_size8k += memory_change;
   dbPtr.p->m_current_disk_space_size32k += disk_change;
-  dbPtr.p->m_current_used_rate_us += Uint64(added_rate_us);
+  /**
+   * With rate limits off a DBLQH charges nothing, but a report it sent
+   * before it learnt the switch, or rate it charged below its report
+   * limit, can still arrive; that usage is dropped.
+   */
+  if (likely(m_rate_limits_active)) {
+    dbPtr.p->m_current_used_rate_us += Uint64(added_rate_us);
+  }
 
   DEB_QUOTAS_REP(("(%u)DATABASE_QUOTA_REP, dbId: %u, mem_change: %d,"
                   " new_mem: %llu, disk_change: %d, new_disk: %llu"
@@ -27527,6 +27565,14 @@ Dbtc::execDATABASE_RATE_ORD(Signal *signal) {
   Uint32 databaseId = ord->databaseId;
   Uint32 delay_us = ord->delay_us;
 
+  if (unlikely(!m_rate_limits_active)) {
+    /**
+     * Sent by a global instance that had not yet learnt that rate limits
+     * are off; stop_rate_limiting already cleared this instance.
+     */
+    jam();
+    return;
+  }
   DatabaseRecordPtr dbPtr;
   DatabaseRecord key(*this, databaseId);
   if (!m_databaseRecordHash.find(dbPtr, key)) {
@@ -27619,6 +27665,11 @@ Dbtc::execRATE_OVERLOAD_REP(Signal *signal)
    * This signal is only executed by the global DBTC instance.
    */
   ndbrequire(instance_tc == instance());
+  if (unlikely(!m_rate_limits_active)) {
+    /* Debt of a node that had not yet learnt that rate limits are off. */
+    jam();
+    return;
+  }
   DatabaseRecordPtr dbPtr;
   DatabaseRecord key(*this, databaseId);
   if (!m_databaseRecordHash.find(dbPtr, key)) {
@@ -27655,6 +27706,40 @@ Dbtc::set_rate_limit_supported() {
       jam();
       m_rate_limit_supported = false;
     }
+  }
+}
+
+/**
+ * Rate limits were switched off. Every record of this instance forgets its
+ * rate usage and queueing state, so no request is refused or delayed for a
+ * rate from now on and the switch back on starts every account with no
+ * debt. Requests in a rate queue now wait 0 us, so the queue handler, still
+ * running for that queue, re-sends them at its next round and ends the
+ * queueing once the queue is empty, as after a DATABASE_RATE_ORD with no
+ * delay. A record whose scans DBLQH slows down (m_continue_delay_reported,
+ * set only on the global instance) tells DBLQH to stop.
+ */
+void Dbtc::stop_rate_limiting(Signal *signal) {
+  DatabaseRecordIterator iter;
+  bool more = m_databaseRecordHash.first(iter);
+  while (more) {
+    DatabaseRecord *dbPtrP = iter.curr.p;
+    dbPtrP->m_current_used_rate_us = 0;
+    dbPtrP->m_last_time_used_rate_us = 0;
+    dbPtrP->m_derivative_delay_us = 0;
+    dbPtrP->m_queueing_time_us = 0;
+    dbPtrP->m_is_queueing_abort = false;
+    dbPtrP->m_is_queueing_abort_read = false;
+    if (!dbPtrP->m_is_delayed_signal_sent) {
+      dbPtrP->m_is_queueing_start = false;
+      dbPtrP->m_is_queueing_all = false;
+    }
+    if (dbPtrP->m_continue_delay_reported > 0) {
+      jam();
+      dbPtrP->m_continue_delay_reported = 0;
+      sendQUOTA_OVERLOAD_REP(signal, dbPtrP, false);
+    }
+    more = m_databaseRecordHash.next(iter);
   }
 }
 
@@ -29042,6 +29127,13 @@ bool Dbtc::get_next_queue_record(DatabaseRecordPtr dbPtr,
     jam();
     return true;
   }
+#ifdef ERROR_INSERT
+  if (unlikely(ERROR_INSERTED(8327)) && dbPtr.p->m_queueing_time_us > 0) {
+    /* RONDB-1158 test: keep the request queued while the database queues. */
+    jam();
+    return true;
+  }
+#endif
   DEB_RATE_QUEUE(("(%u) Send Queued %s: apiPtrI: %u, %p after %llu us wait",
                   instance(),
                   queue_record->m_gsn == GSN_TCKEYREQ ? "TCKEYREQ" :
@@ -29597,6 +29689,19 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
        * RONDB-1158 test (ndb_user_alias_lifetime_queued): every operation
        * of a started transaction is queued, so the first read of a batch
        * completes while the rest wait in the queue.
+       */
+      jam();
+      ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
+                                apiConnectptr));
+      releaseSections(handle);
+      return false;
+    }
+    if (unlikely(ERROR_INSERTED(8327)) &&
+        databaseRecordPtr.p->m_queueing_time_us > 0) {
+      /**
+       * RONDB-1158 test (ndb_rate_limits_active): while the database has
+       * a queueing time, queue the request instead of refusing it, and
+       * get_next_queue_record keeps it queued until that time is 0.
        */
       jam();
       ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,

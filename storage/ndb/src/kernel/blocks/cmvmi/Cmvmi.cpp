@@ -3558,8 +3558,9 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
   {
     jam();
     /**
-     * Every DBLQH and every DBQLQH worker holds its own copy of the flag,
-     * and a DUMP to DBLQH does not reach DBQLQH, so both proxies get it.
+     * Every DBLQH, DBQLQH and DBTC worker holds its own copy of the flag,
+     * and a DUMP to DBLQH reaches neither DBQLQH nor DBTC, so each proxy
+     * gets one.
      */
     signal->theData[0] = DumpStateOrd::LqhSetRateLimitsActive;
     signal->theData[1] = Uint32(configValue);
@@ -3567,6 +3568,9 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
     signal->theData[0] = DumpStateOrd::LqhSetRateLimitsActive;
     signal->theData[1] = Uint32(configValue);
     sendSignal(DBQLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::TcSetRateLimitsActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBTC_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
     g_eventLogger->info("ActivateRateLimits set to %u", Uint32(configValue));
     break;
   }

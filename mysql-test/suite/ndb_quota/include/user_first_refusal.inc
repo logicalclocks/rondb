@@ -13,16 +13,18 @@ while ($_refusal_left)
   --disable_abort_on_error
   eval $throttle_stmt;
   --enable_abort_on_error
-  if ($mysql_errno == 1297)
+  let $_refusal_errno = $mysql_errno;
+  if ($_refusal_errno == 1297)
   {
     let $_refused = 1;
     let $_refusal_left = 1;
   }
-  if ($mysql_errno != 1297)
+  if ($_refusal_errno != 1297)
   {
-    if ($mysql_errno)
+    if ($_refusal_errno)
     {
-      --echo UNEXPECTED error $mysql_errno from: $throttle_stmt
+      let $_unexpected = query_get_value(SHOW WARNINGS, Message, 1);
+      --echo UNEXPECTED error $_refusal_errno ($_unexpected) from: $throttle_stmt
     }
   }
   dec $_refusal_left;

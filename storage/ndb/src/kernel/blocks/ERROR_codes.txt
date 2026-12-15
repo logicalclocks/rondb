@@ -204,7 +204,7 @@ Next DBLQH 5174 (5155-5172 are used in 26.10)
 Next DBDICT 6231
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
+Next DBTC 8328 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -794,6 +794,11 @@ DBTC rate queue (RonDB)
       transaction's database reference while the rest wait
       (ndb_quota.ndb_user_alias_lifetime_queued). Stays set until
       cleared with error 0. (8319-8323 are used in 26.10.)
+8327: While a rate limit database record has a queueing time, put every
+      TCKEYREQ for it into the rate queue instead of refusing it, and
+      keep it there until the queueing time is 0
+      (ndb_quota.ndb_rate_limits_active). Stays set until cleared with
+      error 0. (8325 and 8326 are skipped.)
 
 
 TRPMAN

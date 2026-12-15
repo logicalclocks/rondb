@@ -3399,6 +3399,17 @@ class Dbtc : public SimulatedBlock {
   Uint32 m_max_database_id;
   bool m_rate_limit_supported;
   void set_rate_limit_supported();
+  /**
+   * ActivateRateLimits, from the configuration at start and from CMVMI's
+   * DUMP TcSetRateLimitsActive since. While it is 0 no rate usage reaches
+   * the database records, so no request is refused or delayed for a rate;
+   * while a rate queue that was filled before the switch drains, new
+   * requests for that database still pass through it, with no wait.
+   */
+  Uint32 m_rate_limits_active;
+  /* READ_CONFIG has set m_rate_limits_active and the database hash. */
+  bool m_rate_limits_configured;
+  void stop_rate_limiting(Signal*);
   void send_queued_query(Signal*, QueueRecord*);
   void handleBackgroundRateQueues(Signal*, Uint32 databaseId);
   void handleBackgroundRateLimits(Signal*, Uint32 nextDatabaseId);

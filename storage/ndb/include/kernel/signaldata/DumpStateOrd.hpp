@@ -83,6 +83,10 @@ class DumpStateOrd {
     TCSetSchedNumLqhKeyReqCount = 101000,
     TCSetSchedNumScanFragReqCount = 101001,
     TCSetLoadRefreshCount = 101002,
+    /* ActivateRateLimits: 0 or 1 in args[1], sent by CMVMI to DBTC. */
+    TcSetRateLimitsActive = 101003,
+    /* Each DBTC worker writes its ActivateRateLimits to the cluster log. */
+    TcDumpRateLimitsActive = 101004,
     _TCMax       = 101999,
 
     _LQHMin = 102000,
