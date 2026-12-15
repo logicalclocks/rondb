@@ -993,9 +993,11 @@ were fetched than the table holds. Extend the existing MaxRespSize test
 rondb-docs was last updated for RonSQL on 2026-09-04. Edit the LaTeX
 source and regenerate the Markdown with `./update-md`.
 
-**Done 2026-12-15:** rondb-docs commit `0e05cd4` on branch
-`ronsql-26.10.1`, from rondb-docs `origin/master` (whose RonSQL
-chapters were last updated 2026-10-21, not 2026-09-04). Not pushed.
+**Done 2026-12-15:** rondb-docs commit `124a65f` on branch
+`ronsql-26.10.2`, from rondb-docs `origin/master` (whose RonSQL
+chapters were last updated 2026-10-21, not 2026-09-04). The version is
+26.10.2, because 26.10.1 was released long ago. The new gates and the
+docs say 26.10.2; a rolling upgrade from 26.10.0 or 26.10.1 lacks them.
 - It covers the list below, and the SQL that RonSQL accepts since
   2026-10-21 (RONDB-1167 and RONDB-1124).
 - myrouter still routes a statement to mysqld after TIMEOUT or
