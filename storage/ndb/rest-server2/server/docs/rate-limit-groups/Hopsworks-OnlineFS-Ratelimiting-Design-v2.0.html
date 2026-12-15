@@ -161,7 +161,7 @@
   </ol>
   <p class="navhead">Part III: Technical reference</p>
   <ol start="13">
-    <li><a href="#kernel">RonDB changes: the alias</a></li>
+    <li><a href="#kernel">RonDB changes: the alias and the kill switch</a></li>
     <li><a href="#reference">How RonDB enforces a limit</a></li>
     <li><a href="#build">What needs to be built, and how</a></li>
     <li><a href="#open">Open decisions</a></li>
@@ -345,6 +345,7 @@ the document: each row says where the part is described and whether it is implem
     <tr><td>OnlineFS ingestion tags the producing user&rsquo;s account</td><td><em>New</em>, phase 2</td><td><a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a></td><td><a href="#today">5.2</a>, <a href="#kernel">13.4</a></td></tr>
     <tr><td>The installer and reconciler that turn rows into <code>USER</code> and <code>USER ALIAS</code> objects on the right cluster</td><td><em>New</em></td><td>Hopsworks</td><td><a href="#install">10</a></td></tr>
     <tr><td>Turning the switches on (<code>ndb_user_rate_limits</code>, <code>ActivateRateLimits</code>)</td><td><em>New</em> configuration</td><td>rondb-helm</td><td><a href="#build">15</a></td></tr>
+    <tr><td>The kill switch: <code>ActivateRateLimits</code> saved and applied at runtime, taking effect at once, kept on the wanted state by the installer pass</td><td><em>New</em></td><td>Cmvmi, Dblqh, Dbtc, mgm server, Hopsworks</td><td><a href="#kernel">13.6</a></td></tr>
   </tbody>
 </table></div>
 </section>
@@ -1226,7 +1227,7 @@ and the live thread count.</p>
 </div>
 
 <section id="kernel">
-<h2>13. RonDB changes: the alias</h2>
+<h2>13. RonDB changes: the alias and the kill switch</h2>
 <p>Everything in this section is new. It builds on four facts about the 26.02
 implementation:</p>
 <ul>
@@ -1461,7 +1462,7 @@ then the Hopsworks installer.</p>
   <thead><tr><th scope="col">Component</th><th scope="col">Change</th></tr></thead>
   <tbody>
     <tr><td>MySQL server</td><td>None. <code>ndb_user_rate_limits</code> must be on; it is read-only at runtime, so it is set in the server configuration by rondb-helm.</td></tr>
-    <tr><td>Data nodes</td><td><code>ActivateRateLimits=true</code> in the cluster configuration.</td></tr>
+    <tr><td>Data nodes</td><td><code>ActivateRateLimits=true</code> in the cluster configuration; the kill switch changes it at runtime (13.6).</td></tr>
     <tr><td>RDRS</td><td>Tag REST transactions with the project-user string (username mode). No group code of any kind (section 8).</td></tr>
     <tr><td>ClusterJ</td><td>Phase 1. <code>Session.setRateLimitUser(String name)</code>, with its getter <code>getRateLimitUser()</code>, sets the name every transaction the session begins afterwards carries, explicit or autocommit. The name is 1 to 126 bytes of UTF-8, anything else throws <code>ClusterJUserException</code>, and <code>null</code> clears it. The name is captured when a transaction begins, so a change applies from the next transaction and one process can tag each transaction differently (OnlineFS writes for many projects). clusterj-tie applies the name right after the native transaction is created (<code>ClusterTransactionImpl.enlist</code>, <code>ClusterTransactionImpl.java:163-173</code>) through a new <code>ndbjtie</code> binding, <code>NdbTransaction.setUserId(ByteBuffer, int)</code>. Two details. <code>setUserId</code> keeps the caller&rsquo;s pointer, and <code>rateOverflowError()</code> reads it after the call returns (<code>NdbTransaction.cpp:525</code>, <code>:516</code>), so the binding passes a direct <code>ByteBuffer</code> the session owns, never a JNI-converted <code>String</code>, which is freed when the call returns; there is no copy, and the transaction keeps the buffer until it closes. A <code>setUserId</code> failure closes the native transaction before the exception is thrown, so nothing runs uncharged. And with the session cache on, a session handed back to it (<code>closeCache</code>) rolls back a transaction still open, with a logged warning, and clears its name (decided 2026-11-19): <code>SessionCache.storeCachedSession</code> checks nothing (<code>SessionCache.java:102-122</code>), so without this the next borrower would silently join the previous owner&rsquo;s transaction and charge the previous owner&rsquo;s name. The invariant is that a session coming out of the cache is clean: no transaction, no name. A name RonDB does not know runs unmetered. A throttled operation fails with NDB error 243 (write) or 2203 (read) (<code>ndberror.cpp:360</code>) as a <code>ClusterJDatastoreException</code>. Tested by <code>RateLimitTest</code>, run by the MTR test <code>ndb_quota.ndb_clusterj_rate_limit</code> (section 15).</td></tr>
     <tr><td>OnlineFS (<a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a>)</td><td>Phase 2. Until then ingestion runs unmetered, as today. Tag each write transaction with the project-user account of the user who produced the data, through the ClusterJ setting above. That account is a group member&rsquo;s, which the installer already aliases, so ingestion charges the producing user&rsquo;s group with no installer change, and a user in no group writes unmetered. How OnlineFS learns the user is open (section 16).</td></tr>
@@ -1636,6 +1637,113 @@ defect:</p>
   sequences the installer issues, so kernel enforcement and install mechanics are tested
   inside RonDB without a Hopsworks deployment.</li>
 </ul>
+
+<h3>13.6 The kill switch</h3>
+<p><code>ActivateRateLimits</code> turns every rate limit of a cluster on or off: with it
+off, Dblqh charges nothing, so neither a <code>USER</code> nor a database quota refuses a
+request. The data nodes used to read it once, at start. The kill switch makes it a
+runtime setting that a restart keeps, so an administrator can stop every rate limit on
+every cluster at once, without restarting anything, and start them again.</p>
+<pre><code>set rate limits active          set rate limits active reply
+active: 0                       result: Ok
+                                saved: 1
+                                applied: 1
+
+get rate limits active          get rate limits active reply
+                                result: Ok
+                                active: 0</code></pre>
+<p>mgmapi has <code>ndb_mgm_set_rate_limits_active(handle, active, &amp;saved,
+&amp;applied)</code> and <code>ndb_mgm_get_rate_limits_active(handle, &amp;active)</code>;
+<code>ndb_mgm</code> has <code>ALL SET ActivateRateLimits 0|1</code>, for all data nodes
+only.</p>
+<ul>
+  <li><strong>Saved first.</strong> The set copies the management server&rsquo;s
+  configuration, sets <code>ActivateRateLimits</code> in every data node section and
+  saves the copy through every mgmd as a configuration change, the path a
+  <code>set config</code> takes. The save is refused unless every configured mgmd runs;
+  the reply is then <code>saved: 0</code>, <code>applied: 0</code>, the reason and error
+  5074, and nothing is applied. One set runs at a time: a mutex covers its save and its
+  apply, so the value applied last is the value saved last.</li>
+  <li><strong>Then applied.</strong> The value goes to every running data node
+  (<code>SET_CONFIG_PARAM_REQ</code>). CMVMI records it for
+  <code>ndbinfo.config_values</code> and sends DUMP 102001 to Dblqh and to the query
+  block and DUMP 101003 to Dbtc, since every LDM thread, every query thread and every
+  Dbtc worker holds its own copy of the flag; each reads it from the configuration at
+  start. The value goes only to connected data nodes of a release with the runtime
+  switch (<code>ndbd_support_rate_limits_active</code>), and the reply is
+  <code>applied: 1</code> only when each of them took it. Otherwise it is
+  <code>applied: 0</code>, error 5070 and &ldquo;Not applied on data node(s) N&rdquo;,
+  naming every connected data node that was not yet confirmed, is on an older release
+  (which would ignore the value or could not receive the signal), whose send failed,
+  that refused, or that failed while mgmd waited. A data node that is not connected
+  reads the saved value when it starts and does not count. The release check uses the
+  user alias threshold, which is set before the release is: a data node of a release
+  that reports a version at or above it without this change would answer through
+  CMVMI&rsquo;s default branch, which <code>applied: 1</code> cannot tell.</li>
+  <li><strong>A starting data node gets the saved value.</strong> A data node that
+  fetched its configuration before a set saved a new value, and was confirmed only after
+  that set&rsquo;s apply, would start with the old value, while the get answers the saved
+  one. mgmd therefore sends the saved value to each data node that is confirmed while it
+  starts (from the thread that sends it the event log levels at that point, retried until
+  it succeeds, under the set&rsquo;s mutex), and logs &ldquo;Sent ActivateRateLimits=...
+  to data node N, which is starting&rdquo;. A started data node that reconnects after an
+  mgmd restart gets nothing: it keeps its value until a set or its own restart. A
+  starting data node&rsquo;s Dbtc leaves the value to its READ_CONFIG, which reads what
+  CMVMI has written into the node&rsquo;s configuration.</li>
+  <li><strong>The get answers the saved value</strong>: 1 when any data node&rsquo;s is 1,
+  so a configuration that differs per node never reads as switched off. The other side
+  of the rule: a <code>config.ini</code> that sets the value per node by hand, with the
+  wanted state 1, reads as 1 while a node runs with 0, and the installer pass sends
+  nothing. Every set writes all data nodes the same value, so only a hand-edited
+  configuration can differ.</li>
+  <li><strong>Off takes effect at once.</strong> Stopping the charges in Dblqh is not
+  enough: Dbtc holds each account&rsquo;s debt, refuses its reads while the debt is 30
+  seconds of its rate or more and drains it at the account&rsquo;s own rate, which kept a
+  throttled account refused for seconds, up to half a minute, after the switch. When its
+  flag goes from 1 to 0, every Dbtc worker therefore clears every account&rsquo;s debt,
+  queueing time and refusal flags (<code>Dbtc::stop_rate_limiting</code>). Requests
+  waiting in a rate queue then wait 0 us and are re-sent at the queue handler&rsquo;s next
+  round, and Dblqh is told to stop slowing down the scans of a throttled database. While
+  the flag is 0, Dbtc drops the rate part of the usage reports from Dblqh (one sent
+  before the switch reached that Dblqh), the debt other nodes report and the queueing
+  orders of a Dbtc worker that has not yet learnt the switch, so nothing rebuilds a debt
+  or a refusal, and the switch back on starts every account with no debt. Memory and
+  disk quotas keep working. Measured in MTR, from the switch to the first read that is
+  not refused: 1 to 2 ms, and 0 ms for a read waiting in the rate queue; 2 to 30 seconds
+  before this change.</li>
+</ul>
+<p><strong>The saved value and rondb-helm.</strong> rondb-helm starts its one mgmd with
+<code>--initial</code> every time, so that <code>config.ini</code> changes apply
+(<code>files/scripts/mgmds.sh:15-19</code>). A saved value therefore lives in the
+mgmd&rsquo;s binary configuration only until the mgmd pod restarts; then
+<code>config.ini</code>&rsquo;s <code>ActivateRateLimits</code>
+(<code>values.yaml:428</code>, <code>files/configs/config.ini:226</code>) is back, and a
+data node that restarts after that takes it. Changing the <code>--initial</code> start is
+out of scope.</p>
+<p><strong>Hopsworks keeps every cluster on the wanted state.</strong> The wanted state is
+a column of Hopsworks&rsquo; rate limit settings row; the admin REST call writes it and asks
+for a pass, and the installer pass (section 10) is the only sender of the set. In each
+target, before group convergence, the pass reads the cluster&rsquo;s saved value with the
+get and sends the set where it differs from the wanted state, so a cluster whose mgmd
+restarted is put back by the next pass, and a cluster that could not be reached is
+retried. The fan-out is best effort per cluster, and the admin page shows each
+cluster&rsquo;s saved value until all match. One gap remains: a data node that restarts
+after an mgmd restart and before the next pass (every 300 seconds,
+<code>RateLimitPassTrigger.java:73</code>) enforces rate limits for up to that long while
+the wanted state is off.</p>
+<p>Tests: <code>ndb.ndb_config_set</code> (the CLI, the saved value read back by
+<code>ndb_config</code>, <code>ndbinfo.config_values</code>, the refusals), and in
+<code>suite/ndb_quota</code> <code>ndb_rate_limits_active</code> (an account refused
+reads and writes, off and the first read passes within 1 s and the load passes, on and
+refused again, in the LDM threads and in the query threads; a read waiting in the rate
+queue completes within 1 s of the switch) and
+<code>ndb_rate_limits_active_restart</code> (the same on two data nodes before and
+after a data node restart with the switch off; mgmd sending the saved value to the
+restarting data node, and a set reaching it before it started; Dbtc&rsquo;s own flag
+after the restart, through DUMP 101004; <code>saved: 0</code> with one of two mgmds
+stopped; a set sent while another waits between its save and its apply), and
+<code>ndb_user_alias_version_gate</code> (<code>applied: 0</code> naming a data node
+that reports an older release).</p>
 </section>
 
 <section id="reference">
@@ -1759,6 +1867,7 @@ targeted RonDB.</p>
     <tr><td>OnlineFS ingestion</td><td>new, phase 2</td><td>Section 13.4: <a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a> sets the tag per write transaction to the producing user&rsquo;s project-user account; how it learns that user is open (section 16). No installer change.</td></tr>
     <tr><td>MySQL server</td><td>exists</td><td>Nothing to code. Enable <code>ndb_user_rate_limits</code> through rondb-helm.</td></tr>
     <tr><td>Data nodes</td><td>exists</td><td><code>ActivateRateLimits=true</code> in the cluster configuration.</td></tr>
+    <tr><td>Kill switch</td><td>new</td><td>Section 13.6: <code>set rate limits active</code> and <code>get rate limits active</code> in the mgm server (<code>Services.cpp</code>), mgmapi and <code>ndb_mgm</code> (<code>ALL SET ActivateRateLimits</code>), error 5074 for a save that failed, one set at a time, <code>applied: 0</code> naming the data nodes that missed the value, the saved value sent to a data node confirmed while it starts; the <code>ActivateRateLimits</code> case in CMVMI&rsquo;s <code>SET_CONFIG_PARAM_REQ</code>, DUMP 102001 in Dblqh and the query block, and DUMP 101003 in Dbtc, which clears every account&rsquo;s debt and queueing state at the switch to off and ignores rate reports while off; in Hopsworks, the wanted state in the settings row and the step that puts each cluster on it at the start of its pass. Tests: <code>ndb_config_set</code>, <code>ndb_rate_limits_active</code>, <code>ndb_rate_limits_active_restart</code>.</td></tr>
     <tr><td>Testing without a Hopsworks deployment</td><td>new tests</td><td>RonDB&rsquo;s rigs replicate the installer&rsquo;s mechanics: MTR and the rdrs2 C++ tests issue the same <code>USER</code> / <code>USER ALIAS</code> sequences the installer would, against a live cluster, and assert enforcement, restart survival and the cap refusal order. Hopsworks unit tests mock the management client; the end-to-end check on a deployed cluster drives the admin page and reads the state table.</td></tr>
     <tr><td>Unmetered paths</td><td>open</td><td>Rondis traffic (never tagged) and RDRS&rsquo;s own metadata reads run unmetered; the service users stay excluded by design (7.2). OnlineFS ingestion stays unmetered until phase 2, when each write is tagged with the producing user&rsquo;s account (13.4). Decide whether the remaining paths should ever be metered.</td></tr>
     <tr><td>Several clusters</td><td>new, small</td><td>Section 12: the cluster column, the picker, per-cluster endpoints. No override table, no location data.</td></tr>
