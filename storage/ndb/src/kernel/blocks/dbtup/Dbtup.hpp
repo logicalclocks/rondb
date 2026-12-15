@@ -2137,6 +2137,13 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
      * ttl_ignore == 1 (same-transaction lock visibility leaves this false).
      */
     bool m_ttl_owner_check_bypass;
+    /*
+     * TTL related: run an insert over an expired row (ZINSERT_TTL) with
+     * insert semantics (Dblqh::TcConnectionrec::OP_TTL_INSERT_AS_INSERT).
+     * handleUpdateReq then resets the row to NULL and default values before
+     * it applies the insert's values.
+     */
+    bool m_ttl_insert_as_insert;
     bool m_deferred_constraints;
     bool m_disable_fk_checks;
 

@@ -1498,4 +1498,44 @@ ndbd_replica_rowid_forwarding(Uint32 x) {
   }
   return false;
 }
+
+/**
+ * Insert semantics for an insert over an expired row of a TTL table.
+ *
+ * A data node runs such an insert as an in-place update of the expired
+ * row. A node that supports this feature can make it act as the insert it
+ * is: every column the insert does not set becomes NULL or gets its
+ * default value, where the update kept the expired row's value. It
+ * understands the TTLInsertAsInsert flag of LQHKEYREQ and writes and
+ * replays the REDO operation ZINSERT_TTL_V2.
+ *
+ * All replicas of a row must run the insert the same way. The first DBLQH
+ * of the replica chain uses the new behaviour only when every later
+ * replica of the operation passes this check
+ * (Dblqh::ttl_insert_as_insert_supported), and the others follow the flag.
+ * Until then the insert keeps the old behaviour on all of them.
+ *
+ * There is no way back: a node older than the floor cannot execute a REDO
+ * log that holds a ZINSERT_TTL_V2 record.
+ *
+ * Per-series floors: the feature lands in the 26.02 series at 26.02.17.
+ * A later series gets it when 26.02 is merged into it, and its floor is
+ * added here with that merge: 26.04, 26.05 and 26.10 exist without the
+ * feature, so "later than 26.02" does not imply it. A series without a
+ * floor is treated as not supporting, which keeps the old behaviour.
+ */
+#define NDBD_TTL_INSERT_AS_INSERT_2602 NDB_MAKE_VERSION(26,2,17)
+static inline
+bool
+ndbd_ttl_insert_as_insert(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+  if (major > 26) {
+    return true;
+  }
+  if (major == 26 && minor == 2) {
+    return x >= NDBD_TTL_INSERT_AS_INSERT_2602;
+  }
+  return false;
+}
 #endif

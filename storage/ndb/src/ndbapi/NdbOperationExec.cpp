@@ -1295,6 +1295,36 @@ int NdbOperation::buildSignalsNdbRecord(Uint32 aTC_ConnectPtr, Uint64 aTransId,
       }
     }  // for noOfColumns
 
+    /*
+     * TTL related: an insert on a TTL table has a blob handle for every
+     * blob column of the table. The handles that follow the record's own
+     * are for the columns the insert leaves out (see
+     * getBlobHandlesNdbRecordTTLInsert). Write a NULL head for each, as the
+     * loop above does for the record's nullable blob columns: over an
+     * expired row a data node from before ndbd_ttl_insert_as_insert runs
+     * the insert as an update that keeps the expired head. A column that is
+     * not nullable gets an empty head, and the insert then fails with 839
+     * in NdbBlob::preExecute, since no value is set.
+     */
+    if (tOpType == InsertRequest) {
+      while (currentBlob != nullptr) {
+        const NdbColumnImpl *blobCol = currentBlob->theColumn;
+        if (blobCol->m_storageType == NDB_STORAGETYPE_DISK) no_disk_flag = 0;
+
+        Uint32 length;
+        const char *data = nullptr;
+        currentBlob->getNullOrEmptyBlobHeadDataPtr(data, length);
+
+        res = insertATTRINFOHdr_NdbRecord(Uint32(blobCol->m_attrId), length);
+        if (res) return res;
+        if (length > 0) {
+          res = insertATTRINFOData_NdbRecord(data, length);
+          if (res) return res;
+        }
+        currentBlob = currentBlob->theNext;
+      }
+    }
+
     /* Now handle any extra setValues passed in */
     if (m_extraSetValues != nullptr) {
       for (Uint32 i = 0; i < m_numExtraSetValues; i++) {

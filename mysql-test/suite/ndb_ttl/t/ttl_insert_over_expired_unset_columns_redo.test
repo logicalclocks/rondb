@@ -1,0 +1,94 @@
+# ==========================================================================
+# REDO execution of an insert over an expired row keeps its insert
+# semantics.
+#
+# An insert over an expired row runs as an in-place update in the data node,
+# with insert semantics: the columns it leaves out become NULL or get their
+# default value (see ttl_insert_over_expired_unset_columns). The REDO log
+# holds only the values the insert set, so the execution of the log must
+# reset the other columns again. The log record says so with the operation
+# ZINSERT_TTL_V2. A record with ZINSERT_TTL, from before this behaviour, is
+# executed as the update that kept those columns.
+#
+# Scenario:
+#   1. Insert row A (id=7, a=7, b='A') with a 5 s TTL and force an LCP, so
+#      that A is the row a restart restores.
+#   2. Wait until A is expired.
+#   3. Insert id=7 again, naming only the key and the TTL column. The new
+#      row has a=5 (the default) and b=NULL. The operation is in the REDO
+#      log only: no LCP follows it.
+#   4. Crash all nodes and start them. Every node restores A from the LCP
+#      and executes the second insert from the REDO log.
+#
+# The row must be the same after the restart: a=5, b=NULL. If the log is
+# executed as the update that keeps the columns, it is a=7, b='A'.
+#
+# Needs NoOfReplicas=1 with two data nodes: see the .cnf file.
+# ==========================================================================
+
+--source include/have_ndb.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+
+CREATE TABLE t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(20)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=5@ttl_col";
+
+--echo # --- row A (id=7), expires 5 s after the insert
+INSERT INTO t1 VALUES (7, NOW(), 7, 'A');
+
+--echo # --- force an LCP, so that A is the row a restart restores
+--exec $NDB_MGM -e "all dump 7099" > /dev/null 2>&1
+--sleep 8
+
+--echo # --- wait until A is expired
+--sleep 6
+
+--echo # --- insert id=7 again with only the key and the TTL column: a gets its
+--echo #     default and b is NULL. The operation is in the REDO log only.
+INSERT INTO t1 (id, ttl_col) VALUES (7, NOW() + INTERVAL 1 HOUR);
+SELECT id, a, b FROM t1 WHERE id = 7;
+
+--echo # --- wait for a global checkpoint, so that the insert survives the crash
+--sleep 6
+
+--echo # --- crash all nodes and start them: LCP (A) + REDO (the second insert)
+--exec $NDB_MGM -e "all restart -a -n" > /dev/null 2>&1
+--exec $NDB_WAITER --not-started --timeout=90 > /dev/null 2>&1
+--exec $NDB_MGM -e "all start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=180 > /dev/null 2>&1
+
+--source include/ndb_wait_connected.inc
+# NDB DDL stays refused ("Schema distribution is not ready") until the binlog
+# thread re-creates its ndb_schema event subscriptions; gate on it so the
+# final DROP TABLE cannot hit the transient refusal.
+--source include/ndb_not_readonly.inc
+
+--disable_query_log
+--disable_result_log
+let $mysql_errno= 1;
+let $counter= 600;
+while ($mysql_errno)
+{
+  --error 0,1296,4009
+  SELECT id FROM t1 WHERE id = 7;
+  if ($mysql_errno)
+  {
+    if (!$counter)
+    {
+      die Timed out waiting for test.t1 to become queryable after restart;
+    }
+    dec $counter;
+    --sleep 0.1
+  }
+}
+--enable_result_log
+--enable_query_log
+
+--echo # --- the row is the same after the restart
+SELECT id, a, b FROM t1 WHERE id = 7;
+
+DROP TABLE t1;

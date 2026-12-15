@@ -80,7 +80,8 @@ std::string gmtime_r_text(uint64_t sec) {
   time_t t = static_cast<time_t>(sec);
   struct tm utc;
   gmtime_r(&t, &utc);
-  char buf[32];
+  /* gcc's -Wformat-truncation sizes six int conversions at 72 bytes. */
+  char buf[80];
   snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
            utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
            utc.tm_min, utc.tm_sec);

@@ -1,0 +1,15 @@
+# Two data nodes in one node group with NoOfReplicas=2: every row has a
+# replica on both nodes, and each node serves all rows while the other one
+# is stopped.
+#
+# TimeBetweenLocalCheckpoints is at its maximum so that no local checkpoint
+# starts on its own between a write and the node stop that follows it: the
+# stopped node then has the write in its REDO log only, and the next
+# version has to replay it.
+#
+# A config of its own also makes mtr start a new cluster for the test, with
+# both data nodes on ndbmtd_v2.
+!include suite/ndb/my_2rpl.cnf
+
+[cluster_config.1]
+TimeBetweenLocalCheckpoints=31

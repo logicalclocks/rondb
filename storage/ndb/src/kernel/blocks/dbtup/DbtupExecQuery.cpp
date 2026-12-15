@@ -2161,6 +2161,7 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
     req_struct.m_nr_copy_or_redo = 0;
     /* Scans never reach the ZINSERT_TTL unique-index owner check; default safe. */
     req_struct.m_ttl_owner_check_bypass = false;
+    req_struct.m_ttl_insert_as_insert = false;
     req_struct.m_use_rowid = 0;
 #ifdef ERROR_INSERT
     /* Insert garbage into rowid, should not be used */
@@ -2241,6 +2242,8 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
      */
     req_struct.m_ttl_owner_check_bypass =
         ((flags & Dblqh::TcConnectionrec::OP_TTL_OWNER_CHECK_BYPASS) != 0);
+    req_struct.m_ttl_insert_as_insert =
+        ((flags & Dblqh::TcConnectionrec::OP_TTL_INSERT_AS_INSERT) != 0);
     disable_fk_checks = ((flags & Dblqh::TcConnectionrec::OP_DISABLE_FK) != 0);
     deferred_constraints =
         ((flags & Dblqh::TcConnectionrec::OP_DEFERRED_CONSTRAINTS) != 0);
@@ -3495,6 +3498,8 @@ int Dbtup::handleUpdateReq(Signal* signal,
   }
 
   Uint32 tup_version;
+  /* No initializer: the goto above jumps over these declarations */
+  bool ttl_insert_as_insert;
   change_mask_ptr = get_change_mask_ptr(regTabPtr, dst);
   if (likely(operPtrP->is_first_operation())) {
     jamDebug();
@@ -3696,6 +3701,68 @@ int Dbtup::handleUpdateReq(Signal* signal,
 
   req_struct->optimize_options = 0;
 
+  /*
+   * TTL related: insert semantics for an insert over an expired row
+   * (OP_TTL_INSERT_AS_INSERT, see Dblqh::execLQHKEYREQ).
+   *
+   * The copy tuple now holds the expired row. Before the insert's values
+   * are applied, make it the row a new insert starts from: every column
+   * NULL, then the table's default values. handleInsertReq does the same
+   * for an insert after a delete in the same transaction. Without it the
+   * columns the insert does not set keep the expired row's values.
+   *
+   * Only for the TTL table itself, not for its unique index tables. And
+   * not when the table has disk columns and the operation has no disk
+   * page, since those columns could not be reset: DBLQH loads the disk
+   * page for every insert, so this is a safeguard only.
+   */
+  ttl_insert_as_insert =
+      (operPtrP->op_type == ZINSERT_TTL &&
+       req_struct->m_ttl_insert_as_insert &&
+       is_ttl_table(regTabPtr) &&
+       (disk || regTabPtr->m_no_of_disk_attributes == 0));
+  if (ttl_insert_as_insert) {
+    jam();
+    if (regTabPtr->need_expand(disk)) {
+      jamDebug();
+      if (disk && regTabPtr->m_no_of_disk_attributes > 0) {
+        jamDebug();
+        std::memset(req_struct->m_disk_ptr->m_null_bits +
+                        regTabPtr->m_offsets[DD].m_null_offset,
+                    0xFF, 4 * regTabPtr->m_offsets[DD].m_null_words);
+      }
+      const Uint32 bm_size_in_bytes =
+          4 * (regTabPtr->m_offsets[MM].m_dyn_null_words);
+      if (bm_size_in_bytes) {
+        jamDebug();
+        Uint32 *bm_ptr = (Uint32 *)req_struct->m_var_data[MM].m_dyn_data_ptr;
+        std::memset(bm_ptr, 0, bm_size_in_bytes);
+        *bm_ptr = bm_size_in_bytes >> 2;
+      }
+    }
+    std::memset(dst->m_null_bits + regTabPtr->m_offsets[MM].m_null_offset,
+                0xFF, 4 * regTabPtr->m_offsets[MM].m_null_words);
+
+    if (!regTabPtr->m_default_value_location.isNull()) {
+      jamDebug();
+      Uint32 default_values_len;
+      Uint32 *default_values = get_default_ptr(regTabPtr, default_values_len);
+      ndbrequire(default_values_len != 0 && default_values != nullptr);
+      /* The defaults are not logged: every replica applies its own */
+      const bool save_write_log_memory =
+          req_struct->m_write_log_memory_in_update;
+      req_struct->m_write_log_memory_in_update = false;
+      const int defaultRes =
+          updateAttributes(req_struct, default_values, default_values_len);
+      req_struct->m_write_log_memory_in_update = save_write_log_memory;
+      if (unlikely(defaultRes < 0)) {
+        jam();
+        terrorCode = Uint32(-defaultRes);
+        goto error;
+      }
+    }
+  }
+
   if (!req_struct->interpreted_exec)
   {
     jamDebug();
@@ -3731,9 +3798,29 @@ int Dbtup::handleUpdateReq(Signal* signal,
     if (unlikely(interpreterStartLab(signal, req_struct) == -1)) return -1;
   }
 
-  update_change_mask_info(regTabPtr,
-      change_mask_ptr,
-      req_struct->changeMask.rep.data);
+  if (ttl_insert_as_insert) {
+    jam();
+    /*
+     * As for any insert: by now every NOT NULL column must have a value,
+     * from the defaults or from the insert.
+     */
+    if (unlikely(checkNullAttributes(req_struct, regTabPtr, false) == false)) {
+      jam();
+      terrorCode = ZNO_ILLEGAL_NULL_ATTR;
+      goto error;
+    }
+    /*
+     * Every column was written, by the reset if by nothing else. The
+     * triggers must see them all as changed: the entry of a unique index
+     * column that the insert left out, and that is NULL now, has to go.
+     */
+    req_struct->changeMask.set();
+    set_change_mask_info(regTabPtr, change_mask_ptr);
+  } else {
+    update_change_mask_info(regTabPtr,
+        change_mask_ptr,
+        req_struct->changeMask.rep.data);
+  }
 
   switch (req_struct->optimize_options) {
     case AttributeHeader::OPTIMIZE_MOVE_VARPART:

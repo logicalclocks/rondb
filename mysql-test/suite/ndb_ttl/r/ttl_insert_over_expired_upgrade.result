@@ -1,0 +1,74 @@
+SET time_zone = '+00:00';
+CREATE TABLE test.t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+#
+# Both data nodes run the old version
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+#
+# Restart node 1 on the new version: it replays the old version's
+# REDO log
+#
+#
+# Node 1 runs the new version, node 2 the old one
+#
+CREATE TABLE test.t2 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	7	old	8	16
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+2	7	old	8	16
+#
+# Stop node 2 and bring it back on the new version. While it is
+# stopped the rows are node 1's replicas, phase 1 as node 1 recovered
+# it from the old version's REDO log
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	7	old	8	16
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+2	7	old	8	16
+#
+# Both data nodes run the new version
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	7	old	8	16
+3	5	NULL	9	16
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+2	7	old	8	16
+3	5	NULL	9	16
+#
+# Node 1 stopped: the rows are node 2's replicas, phase 2 as node 2
+# recovered it from the old version's REDO log
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	7	old	8	16
+3	5	NULL	9	16
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+2	7	old	8	16
+3	5	NULL	9	16
+#
+# Node 2 stopped: the rows are node 1's replicas, phase 3 as node 1
+# recovered it from the REDO log of the new version
+#
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+1	7	old	8	16
+2	7	old	8	16
+3	5	NULL	9	16
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+phase	a	b	c	n
+2	7	old	8	16
+3	5	NULL	9	16
+DROP TABLE test.t1, test.t2;

@@ -73,6 +73,8 @@ bool printLQHKEYREQ(FILE *output, const Uint32 *theData, Uint32 len,
   if (LqhKeyReq::getInterpretedInsertFlag(reqInfo))
     fprintf(output, "InterpretedInsert ");
   if (LqhKeyReq::getScanTakeOverFlag(attrLen)) fprintf(output, "ScanTakeOver ");
+  if (LqhKeyReq::getTTLInsertAsInsertFlag(attrLen))
+    fprintf(output, "TTLInsertAsInsert ");
   if (LqhKeyReq::getReorgFlag(attrLen))
     fprintf(output, "reorg: %u ", LqhKeyReq::getReorgFlag(attrLen));
   if (LqhKeyReq::getMarkerFlag(reqInfo)) fprintf(output, "CommitAckMarker ");

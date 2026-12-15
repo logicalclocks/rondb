@@ -3665,6 +3665,8 @@ class TransGuard {
     if (pTrans) pTrans->close();
     pTrans = 0;
   }
+  /* For a transaction that cannot be closed: an execute is outstanding */
+  void keepOpen() { pTrans = 0; }
 };
 
 int runBug51775(NDBT_Context *ctx, NDBT_Step *step) {
@@ -8015,6 +8017,158 @@ int runIgnoreDisconnectFromInvalidNodeTypes(NDBT_Context *ctx,
   return NDBT_OK;
 }
 
+enum WorkAfterCommit { WacKeyOp, WacKeyOpAsynch, WacScan, WacNone };
+static const char *const WorkAfterCommitName[] = {
+    "key operation", "asynch key operation", "scan", "nothing"};
+
+static void executeAfterCommitCallback(int res, NdbTransaction *,
+                                       void *data_ptr) {
+  *static_cast<int *>(data_ptr) = res;
+}
+
+/*
+ * Commits a write of row rowId, defines work on the committed transaction
+ * and executes it. Fails unless the execute returns -1 with error code
+ * expectedError, and unless the transaction's error operation, when there
+ * is work, carries that code too.
+ */
+static int checkExecuteAfterCommit(Ndb *ndb, const NdbDictionary::Table *tab,
+                                   int rowId, WorkAfterCommit work,
+                                   int expectedError) {
+  const NdbRecord *rec = tab->getDefaultRecord();
+  const Uint32 len = NdbDictionary::getRecordRowLength(rec);
+  std::unique_ptr<Uint8[]> row(new Uint8[len]());
+  HugoCalculator calc(*tab);
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHECKE(trans != nullptr, (*ndb));
+  /* CHECK and CHECKE return from the middle of the function */
+  TransGuard transGuard(trans);
+  CHECK(calc.setValues(row.get(), rec, rowId, 0) == 0);
+  CHECKE(trans->writeTuple(rec, (const char *)row.get(), rec,
+                           (const char *)row.get()) != nullptr,
+         (*trans));
+  CHECKE(trans->execute(NdbTransaction::Commit) == 0, (*trans));
+
+  if (work == WacKeyOp || work == WacKeyOpAsynch) {
+    CHECK(calc.setValues(row.get(), rec, rowId + 1, 0) == 0);
+    CHECKE(trans->insertTuple(rec, (const char *)row.get()) != nullptr,
+           (*trans));
+  } else if (work == WacScan) {
+    NdbScanOperation *sop = trans->getNdbScanOperation(tab);
+    CHECKE(sop != nullptr, (*trans));
+    CHECKE(sop->readTuples() == 0, (*sop));
+  }
+
+  int res;
+  if (work == WacKeyOpAsynch) {
+    /*
+     * Static: a callback that arrives after the poll loop has given up must
+     * not write to a stack slot that is gone.
+     */
+    static int asynchRes;
+    asynchRes = 1;  // The callback sets 0 or -1
+    trans->executeAsynch(NdbTransaction::Commit, executeAfterCommitCallback,
+                         &asynchRes);
+    for (int i = 0; asynchRes == 1 && i < 100; i++) ndb->pollNdb(100);
+    if (asynchRes == 1) {
+      g_err << "No callback for the asynch execute after the commit" << endl;
+      transGuard.keepOpen();
+      return NDBT_FAILED;
+    }
+    res = asynchRes;
+  } else {
+    res = trans->execute(work == WacScan ? NdbTransaction::NoCommit
+                                         : NdbTransaction::Commit);
+  }
+  const int err = trans->getNdbError().code;
+  if (res != -1 || err != expectedError) {
+    g_err << "Execute of " << WorkAfterCommitName[work]
+          << " after the commit returned " << res << " with error " << err
+          << ", expected -1 with error " << expectedError << endl;
+    return NDBT_FAILED;
+  }
+  if (work != WacNone) {
+    const NdbOperation *errOp = trans->getNdbErrorOperation();
+    const int opErr = (errOp != nullptr) ? errOp->getNdbError().code : 0;
+    if (opErr != expectedError) {
+      g_err << "Execute of " << WorkAfterCommitName[work]
+            << " after the commit: the error operation has error " << opErr
+            << ", expected " << expectedError << endl;
+      return NDBT_FAILED;
+    }
+  }
+  return NDBT_OK;
+}
+
+int runExecuteAfterCommit(NDBT_Context *ctx, NDBT_Step *step) {
+  // Work defined on a committed transaction can never be sent. With
+  // nothing pending the execute keeps error 0, which ClusterJ's
+  // handleError takes as success
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  int result = NDBT_OK;
+  if (checkExecuteAfterCommit(ndb, tab, 0, WacKeyOp, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 2, WacKeyOpAsynch, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 4, WacScan, 4114) != NDBT_OK)
+    result = NDBT_FAILED;
+  if (checkExecuteAfterCommit(ndb, tab, 6, WacNone, 0) != NDBT_OK)
+    result = NDBT_FAILED;
+  return result;
+}
+
+int runExecuteNeedAbort(NDBT_Context *ctx, NDBT_Step *step) {
+  // An operation that cannot be defined leaves a started transaction in
+  // state NeedAbort. The next execute rolls the transaction back, and must
+  // fail with the error of that operation, not with error 0
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  const NdbRecord *rec = tab->getDefaultRecord();
+  const Uint32 len = NdbDictionary::getRecordRowLength(rec);
+  std::unique_ptr<Uint8[]> row(new Uint8[len]());
+  HugoCalculator calc(*tab);
+
+  const char *pkName = nullptr;
+  for (int i = 0; i < tab->getNoOfColumns(); i++) {
+    if (tab->getColumn(i)->getPrimaryKey()) {
+      pkName = tab->getColumn(i)->getName();
+      break;
+    }
+  }
+  CHECK(pkName != nullptr);
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHECKE(trans != nullptr, (*ndb));
+  /* CHECK and CHECKE return from the middle of the function */
+  TransGuard transGuard(trans);
+
+  // Start the transaction in the data nodes
+  CHECK(calc.setValues(row.get(), rec, 0, 0) == 0);
+  CHECKE(trans->writeTuple(rec, (const char *)row.get(), rec,
+                           (const char *)row.get()) != nullptr,
+         (*trans));
+  CHECKE(trans->execute(NdbTransaction::NoCommit) == 0, (*trans));
+
+  // A NULL value for a key column: error 4505, and the transaction needs
+  // an abort
+  NdbOperation *op = trans->getNdbOperation(tab);
+  CHECKE(op != nullptr, (*trans));
+  CHECKE(op->readTuple() == 0, (*op));
+  CHECK(op->equal(pkName, (const char *)nullptr) == -1);
+  CHECK(trans->commitStatus() == NdbTransaction::NeedAbort);
+
+  const int res = trans->execute(NdbTransaction::Commit);
+  const int err = trans->getNdbError().code;
+  if (res != -1 || err != 4505) {
+    g_err << "Execute of a transaction that needs an abort returned " << res
+          << " with error " << err << ", expected -1 with error 4505" << endl;
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(testNdbApi);
 TESTCASE("MaxNdb", "Create Ndb objects until no more can be created\n") {
   INITIALIZER(runTestMaxNdb);
@@ -8454,6 +8608,20 @@ TESTCASE("IgnoreDisconnectFromInvalidNodeTypes",
          "Test if disconnecting API nodes unknown to data nodes are"
          "ignored and does not make them crash") {
   STEP(runIgnoreDisconnectFromInvalidNodeTypes);
+}
+TESTCASE("ExecuteAfterCommit",
+         "Check that an execute of a key operation or scan defined on a "
+         "committed transaction fails with 4114, on the transaction and on "
+         "its error operation, and of nothing with 0") {
+  STEP(runExecuteAfterCommit);
+  FINALIZER(runClearTable);
+}
+TESTCASE("ExecuteNeedAbort",
+         "Check that an execute of a transaction that needs an abort, since "
+         "an operation could not be defined, fails with that operation's "
+         "error and not with error 0") {
+  STEP(runExecuteNeedAbort);
+  FINALIZER(runClearTable);
 }
 
 NDBT_TESTSUITE_END(testNdbApi)

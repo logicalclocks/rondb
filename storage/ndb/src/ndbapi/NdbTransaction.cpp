@@ -918,6 +918,21 @@ int NdbTransaction::execute(ExecType aTypeOfExec,
   ExecType tExecType;
   OpList completedOps(theCompletedFirstOp, theCompletedLastOp);
 
+  /*
+   * A rollback sends nothing more. An operation that is not sent yet is
+   * dropped with the transaction, so its blobs have no work to prepare:
+   * preparing it can ask for a NoCommit execute first (a blob read before an
+   * update or delete, the part probe of an insert on a TTL table), which
+   * sends the operation, takes its locks and fails the rollback on its
+   * errors. Keep such operations aside while the rollback runs. They return
+   * to the list when unsentOps goes out of scope, and are released when the
+   * transaction is closed, as they are without blobs.
+   */
+  OpList unsentOps(theFirstOpInList, theLastOpInList);
+  if (aTypeOfExec == Rollback) {
+    unsentOps.save();
+  }
+
   BlobBatchChecker batchChecker;
 
   int ret = 0;
@@ -1299,6 +1314,7 @@ void NdbTransaction::executeAsynchPrepare(
    * for timeout (4012) we want sendROLLBACK to behave differently.
    * Else, normal behaviour of reset errcode
    */
+  const int tErrorBeforeReset = theError.code;
   if (theError.code != 4012) theError.code = 0;
 
   /***************************************************************************
@@ -1345,6 +1361,50 @@ void NdbTransaction::executeAsynchPrepare(
       }
     } else {
       theSendStatus = sendABORTfail;
+      /*
+       * Work defined after the commit can never be sent, and without a
+       * code the execute fails with error 0. Only pending work gets 4114:
+       * an execute with nothing pending keeps error 0, which callers such
+       * as ClusterJ's handleError take as success.
+       */
+      if (theCommitStatus == Committed &&
+          (theFirstOpInList != nullptr || m_theFirstScanOperation != nullptr ||
+           m_firstQuery != nullptr)) {
+        setErrorCode(4114);
+        /*
+         * The pending operations get the code too, and the first of them
+         * becomes the error operation. Left alone, a key operation keeps
+         * error 0, and a scan gets 4342 "Scan defined but not prepared"
+         * from executeCursor() in doSend(), since it is never finalised
+         * here, and becomes the error operation: the transaction then
+         * reports 4114 and its error operation 4342.
+         */
+        NdbOperation *tPendingOp = theFirstOpInList;
+        while (tPendingOp != nullptr) {
+          tPendingOp->theError.code = 4114;
+          tPendingOp = tPendingOp->next();
+        }
+        tPendingOp = m_theFirstScanOperation;
+        while (tPendingOp != nullptr) {
+          tPendingOp->theError.code = 4114;
+          tPendingOp = tPendingOp->next();
+        }
+        if (theFirstOpInList != nullptr) {
+          theErrorOperation = theFirstOpInList;
+        } else if (m_theFirstScanOperation != nullptr) {
+          theErrorOperation = m_theFirstScanOperation;
+        }
+      } else if (theCommitStatus == NeedAbort) {
+        /*
+         * The transaction needs an abort, since an operation could not be
+         * defined or the previous execute could not be sent, and this
+         * execute rolls it back. The reset above has cleared the error
+         * that asked for the abort, and without a code the execute fails
+         * with error 0. Report that error again. 4350 is a fallback: every
+         * way into NeedAbort sets a code.
+         */
+        setErrorCode(tErrorBeforeReset != 0 ? tErrorBeforeReset : 4350);
+      }
     }  // if
     if (theCommitStatus == Aborted) {
       DBUG_PRINT("exit", ("theCommitStatus: Aborted"));
@@ -3068,6 +3128,17 @@ NdbOperation *NdbTransaction::setupRecordOp(
                       (type != NdbOperation::UnlockRequest))) {
     /* Create blob handles for non-delete, non-unlock operations */
     if (op->getBlobHandlesNdbRecord(this, readMask.rep.data) == -1)
+      return nullptr;
+  }
+
+  /*
+   * TTL related: an insert on a TTL table also needs handles for the blob
+   * columns it leaves out, in case it lands on an expired row.
+   */
+  if (type == NdbOperation::InsertRequest &&
+      (attribute_record->flags & NdbRecord::RecTableHasBlob) &&
+      attribute_record->table->isTTLEnabled()) {
+    if (op->getBlobHandlesNdbRecordTTLInsert(this, readMask.rep.data) == -1)
       return nullptr;
   }
 
