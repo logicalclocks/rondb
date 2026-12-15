@@ -993,6 +993,18 @@ were fetched than the table holds. Extend the existing MaxRespSize test
 rondb-docs was last updated for RonSQL on 2026-09-04. Edit the LaTeX
 source and regenerate the Markdown with `./update-md`.
 
+**Done 2026-12-15:** rondb-docs commit `0e05cd4` on branch
+`ronsql-26.10.1`, from rondb-docs `origin/master` (whose RonSQL
+chapters were last updated 2026-10-21, not 2026-09-04). Not pushed.
+- It covers the list below, and the SQL that RonSQL accepts since
+  2026-10-21 (RONDB-1167 and RONDB-1124).
+- myrouter still routes a statement to mysqld after TIMEOUT or
+  CANCELLED. The docs say nothing about this. myrouter is a testing tool,
+  and that change waits for a later version (decided 2026-12-15).
+- Found while writing it: an exhausted `JoinAggStatePoolSize` refused
+  JOIN_AGG_SETUP with 20008. That error got B3's single retry and its
+  "needs more query memory" message. It is 1250 now (`6cf8afc2ef6`).
+
 **What to cover:**
 - **Errors and retries:**
   - the error classes and their HTTP status codes (400, 413, 429, 503,
