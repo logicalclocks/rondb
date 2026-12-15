@@ -13441,6 +13441,20 @@ void Dblqh::cleanUp(Signal *signal, TcConnectionrecPtr tcConnectptr) {
   releaseTcrec(signal, tcConnectptr);
 }  // Dblqh::cleanUp()
 
+/**
+ * cleanUp() for an operation that the caller has already taken out of the
+ * transaction hash with deleteTransidHash(), because it had to leave the
+ * hash before the reply was sent. deleteTransidHash() must not run a second
+ * time: for an operation that is not in the hash it checks that no other
+ * operation has the same key, and once the reply is sent DBTC may have
+ * given that key to the next operation of the transaction.
+ */
+void Dblqh::cleanUpNoDeleteTransidHash(Signal *signal,
+                                       TcConnectionrecPtr tcConnectptr) {
+  releaseOprec(signal, tcConnectptr);
+  releaseTcrec(signal, tcConnectptr);
+}  // Dblqh::cleanUpNoDeleteTransidHash()
+
 void Dblqh::releaseOprec(Signal *signal, TcConnectionrecPtr regTcPtr) {
   if (regTcPtr.p->m_dealloc_state != TcConnectionrec::DA_IDLE) {
     handleDeallocOp(signal, regTcPtr);
@@ -16098,6 +16112,21 @@ void Dblqh::continueAfterLogAbortWriteLab(
     cleanUp(signal, tcConnectptr);
     return;
   }  // if
+  /**
+   * The operation leaves the transaction hash before the reply is sent,
+   * not after it as in cleanUp(). DBTC releases its operation record when
+   * LQHKEYREF arrives and gives the same record to the next operation of
+   * the transaction. A locked read that a query thread aborts here is in
+   * the hash of the LDM that owns the fragment, and the next operation can
+   * run in that LDM thread while this thread is still in this signal:
+   * sendSignal() makes the LQHKEYREF visible to DBTC as soon as it flushes
+   * the signals to DBTC's thread. The LDM thread then found two operations
+   * with the same transaction id and DBTC operation record when it
+   * inserted the new one, and failed the ndbrequire on checkTransaction()
+   * in execLQHKEYREQ.
+   */
+  TcConnectionrecPtr hashPtr = tcConnectptr;
+  deleteTransidHash(signal, hashPtr);
   if ((regTcPtr->abortState == TcConnectionrec::ABORT_FROM_LQH) ||
       (regTcPtr->abortState == TcConnectionrec::ABORT_FROM_LQH_REPLICA)) {
     LqhKeyRef *const lqhKeyRef = (LqhKeyRef *)signal->getDataPtrSend();
@@ -16170,7 +16199,7 @@ void Dblqh::continueAfterLogAbortWriteLab(
     signal->theData[4] = regTcPtr->transid[1];
     sendSignal(regTcPtr->reqBlockref, GSN_ABORTCONF, signal, 5, JBB);
   }  // if
-  cleanUp(signal, tcConnectptr);
+  cleanUpNoDeleteTransidHash(signal, tcConnectptr);
 }  // Dblqh::continueAfterLogAbortWriteLab()
 
 void Dblqh::sendTCKEYREF(Signal *signal, Uint32 ref, Uint32 routeRef,
