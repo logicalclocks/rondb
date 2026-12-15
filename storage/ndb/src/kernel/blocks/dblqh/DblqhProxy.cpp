@@ -2954,10 +2954,17 @@ DblqhProxy::execJOIN_AGG_SETUP_REQ(Signal *signal) {
   Uint32 key = seizeJoinAggState();
   if (key == RNIL) {
     jam();
+    /* RONDB-1124: all JoinAggStatePoolSize states are in use by the
+     * queries that run now, so this is 1250 (out of join aggregation
+     * state records, temporary), not 20008: a client gives an out of
+     * query memory error one retry only and tells the user that the
+     * query needs too much memory, while this one succeeds once other
+     * queries have ended. */
     SectionHandle handle(this, signal);
     releaseSections(handle);
     sendJoinAggSetupRef(signal, senderRef, senderData, requestId,
-                        DbspjErr::OutOfQueryMemory, __LINE__, RNIL, cteIndex);
+                        ZJOIN_AGG_STATE_ALLOC_FAILED, __LINE__, RNIL,
+                        cteIndex);
     return;
   }
 
