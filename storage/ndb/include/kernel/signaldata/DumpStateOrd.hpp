@@ -87,6 +87,9 @@ class DumpStateOrd {
 
     _LQHMin = 102000,
     LQHLogFileInitStatus = 102000,
+    /* ActivateRateLimits: 0 or 1 in args[1]. CMVMI sends it to DBLQH and
+     * to DBQLQH, since every worker of each holds its own copy. */
+    LqhSetRateLimitsActive = 102001,
     _LQHMax = 102999,
 
     _CMVMIMin = 103000,

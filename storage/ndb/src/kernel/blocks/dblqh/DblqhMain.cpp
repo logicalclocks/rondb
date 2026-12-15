@@ -36963,6 +36963,13 @@ void Dblqh::execDUMP_STATE_ORD(Signal *signal) {
   }
 #endif
 
+  if (dumpState->args[0] == DumpStateOrd::LqhSetRateLimitsActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    m_rate_limits_active = dumpState->args[1];
+    return;
+  }
+
   if (dumpState->args[0] == DumpStateOrd::CommitAckMarkersSize) {
     infoEvent("LQH: m_commitAckMarkerPool: %d free size: %d",
               m_commitAckMarkerPool.getNoOfFree(),

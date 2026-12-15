@@ -114,3 +114,61 @@ select node_id, config_value
 # Missing value: usage error
 --error 255
 --exec $NDB_MGM -e "ALL SET RdmaLogLevel"
+
+# ==========================================
+# Test: ActivateRateLimits
+# ==========================================
+#
+# A set_config_param request for ActivateRateLimits (key 687) applies the
+# value on every data node, and ndbinfo.config_values reports it. The
+# parameter is a bool, stored as a 32-bit value. The request is sent
+# raw, since ndb_mgm has no SET for the parameter.
+#
+
+--let RATE_LIMITS_ACTIVE = 1
+--perl
+use strict;
+use IO::Socket::INET;
+my $cs = $ENV{'NDB_CONNECTSTRING'} or die "NDB_CONNECTSTRING not set";
+my ($host, $port) = split(/:/, (split(/[;,]/, $cs))[0]);
+my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port,
+                                 Proto => 'tcp')
+  or die "Cannot connect to $host:$port: $!";
+print $sock "set_config_param\nnode: 0\nconfig_key: 687\n" .
+            "config_value_high: 0\nconfig_value_low: " .
+            $ENV{'RATE_LIMITS_ACTIVE'} . "\n\n";
+while (defined(my $line = <$sock>)) {
+  chomp $line;
+  last if $line eq '';
+  print "$line\n";
+}
+EOF
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 687
+  order by node_id;
+
+--let RATE_LIMITS_ACTIVE = 0
+--perl
+use strict;
+use IO::Socket::INET;
+my $cs = $ENV{'NDB_CONNECTSTRING'} or die "NDB_CONNECTSTRING not set";
+my ($host, $port) = split(/:/, (split(/[;,]/, $cs))[0]);
+my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port,
+                                 Proto => 'tcp')
+  or die "Cannot connect to $host:$port: $!";
+print $sock "set_config_param\nnode: 0\nconfig_key: 687\n" .
+            "config_value_high: 0\nconfig_value_low: " .
+            $ENV{'RATE_LIMITS_ACTIVE'} . "\n\n";
+while (defined(my $line = <$sock>)) {
+  chomp $line;
+  last if $line eq '';
+  print "$line\n";
+}
+EOF
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 687
+  order by node_id;
