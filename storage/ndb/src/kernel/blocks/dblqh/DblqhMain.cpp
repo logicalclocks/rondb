@@ -5633,7 +5633,12 @@ int Dblqh::check_tabstate(Signal *signal, const Tablerec *tablePtrP, Uint32 op,
     jam();
     if (op == ZREAD || op == ZREAD_EX || op == ZUNLOCK) {
       jam();
-      reset_curr_ldm();
+      /**
+       * execLQHKEYREQ goes on with the operation, so the pointers to the
+       * LDM must stay as they are: a query thread that runs a locked read
+       * has the operation record and the transaction hash of the LDM that
+       * owns the fragment. execLQHKEYREQ resets them when it is done.
+       */
       return 0;
     }
     errorCode = ZTABLE_READ_ONLY;
@@ -5642,6 +5647,12 @@ int Dblqh::check_tabstate(Signal *signal, const Tablerec *tablePtrP, Uint32 op,
     errorCode = get_table_state_error(tabptr);
   }
   abortErrorLab(signal, tcConnectptr, errorCode);
+  /**
+   * execLQHKEYREQ returns after this, as after LQHKEY_abort. Without the
+   * reset a query thread kept pointing at the LDM, and the next signal it
+   * executed used the LDM's operation records and transaction hash.
+   */
+  reset_curr_ldm();
   return 1;
 }
 
