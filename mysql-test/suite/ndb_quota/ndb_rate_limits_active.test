@@ -1,0 +1,109 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# RONDB-1158: the kill switch of every rate limit. "set rate limits
+# active" saves ActivateRateLimits in the configuration of every mgmd and
+# applies it to the running data nodes; "get rate limits active" reads the
+# saved value. A USER at a small rate is refused; with the switch off the
+# same load passes, and with it on again it is refused again.
+#
+# Every LDM thread (DBLQH) and every query thread (DBQLQH) holds its own
+# copy of the flag. The reads run first as locking scans, which DBTC sends
+# to the LDM threads only, then as committed-read scans, which DBTC's
+# error insert 8318 (compiled in under ERROR_INSERT, hence the data-node
+# debug guard) forces into the query threads. A committed-read scan is
+# refused with 2203; a locking scan with 2203 or, once its row unlocks
+# are refused, 243. Each path has its own account, so no debt of one path
+# is left to the other.
+#
+# The time from the switch to the first read that is not refused is
+# written to $MYSQLTEST_VARDIR/log/rate_limits_active_timing.log: DBTC
+# still drains the debt it holds at the account's rate.
+
+CREATE DATABASE rladb;
+CREATE TABLE rladb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO rladb.t1 VALUES
+  (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+
+CREATE USER 'rla_ldm'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'rla_qt'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_ldm'@'%';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_qt'@'%';
+
+--disable_result_log
+--exec $NDB_MGM -e "USER SET rla_ldm --rate-per-sec=1"
+--exec $NDB_MGM -e "USER SET rla_qt --rate-per-sec=1"
+--enable_result_log
+
+connect (ldm_conn, 127.0.0.1, rla_ldm, pw, rladb, $MASTER_MYPORT);
+connect (qt_conn,  127.0.0.1, rla_qt,  pw, rladb, $MASTER_MYPORT);
+
+let $throttle_count = 300;
+
+--echo #
+--echo # 1. Locking scans, in the LDM threads.
+--echo #
+let $throttle_stmt = SELECT a, b FROM rladb.t1 LOCK IN SHARE MODE;
+let $throttle_show_warnings = 0;
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+connection ldm_conn;
+let $throttle_label = rla_ldm;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+connection default;
+SELECT node_id, config_value FROM ndbinfo.config_values
+  WHERE config_param = 687 ORDER BY node_id;
+connection ldm_conn;
+let $throttle_label = rla_ldm, LDM threads, switch off;
+--source suite/ndb_quota/include/user_first_pass.inc
+--source suite/ndb_quota/include/user_throttle_count.inc
+--echo rla_ldm with the switch off: $throttled of $throttle_count refused
+
+--let RATE_LIMITS_ACTIVE = 1
+--source suite/ndb_quota/include/rate_limits_active.inc
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_ldm again;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+--echo #
+--echo # 2. Committed-read scans, forced into the query threads.
+--echo #
+let $throttle_stmt = SELECT a, b FROM rladb.t1;
+let $throttle_show_warnings = 1;
+--disable_result_log
+--exec $NDB_MGM -e "ALL ERROR 8318"
+--enable_result_log
+connection qt_conn;
+let $throttle_label = rla_qt;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_qt, query threads, switch off;
+--source suite/ndb_quota/include/user_first_pass.inc
+--source suite/ndb_quota/include/user_throttle_count.inc
+--echo rla_qt with the switch off: $throttled of $throttle_count refused
+
+--let RATE_LIMITS_ACTIVE = 1
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_qt again;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+# Cleanup
+connection default;
+disconnect ldm_conn;
+disconnect qt_conn;
+--disable_result_log
+--exec $NDB_MGM -e "ALL ERROR 0"
+--exec $NDB_MGM -e "USER DROP rla_ldm"
+--exec $NDB_MGM -e "USER DROP rla_qt"
+--enable_result_log
+DROP USER 'rla_ldm'@'%';
+DROP USER 'rla_qt'@'%';
+DROP DATABASE rladb;

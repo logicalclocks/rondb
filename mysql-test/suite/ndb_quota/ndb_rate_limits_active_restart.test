@@ -1,0 +1,215 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: the kill switch of every rate limit across restarts.
+# "set rate limits active" saves ActivateRateLimits in the configuration
+# of every mgmd before it applies it, so a data node that restarts with
+# the switch off reads 0, not the 1 of config.ini, and the load still
+# passes. The save needs every configured mgmd: with one stopped the set
+# answers saved: 0 and applies nothing.
+#
+# The table is READ_BACKUP=0, so a scan reads the primary replica of each
+# fragment and both data nodes charge it, the restarted one included.
+
+CREATE DATABASE rlrdb;
+CREATE TABLE rlrdb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb
+  COMMENT="NDB_TABLE=READ_BACKUP=0";
+INSERT INTO rlrdb.t1 VALUES
+  (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+
+CREATE USER 'rla_rs'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON rlrdb.* TO 'rla_rs'@'%';
+
+--disable_result_log
+--exec $NDB_MGM -e "USER SET rla_rs --rate-per-sec=1"
+--enable_result_log
+
+connect (rs_conn, 127.0.0.1, rla_rs, pw, rlrdb, $MASTER_MYPORT);
+
+let $throttle_stmt = SELECT a, b FROM rlrdb.t1;
+let $throttle_count = 300;
+let $throttle_label = rla_rs;
+let $throttle_show_warnings = 1;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+--echo #
+--echo # 1. Data node 1 restarts with the switch off.
+--echo #
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_rs, two data nodes, switch off;
+--source suite/ndb_quota/include/user_first_pass.inc
+
+connection default;
+# While a data node starts, mgmd sends it the saved value once it is
+# confirmed, whatever configuration it fetched: one fetched before a set
+# saved a new value and confirmed after that set's apply would otherwise
+# keep the old one. Node 1 waits not started after its restart; the
+# first mgmd logs what it sent.
+--perl
+use strict;
+my $log = "$ENV{MYSQLTEST_VARDIR}/mysql_cluster.1/ndb_mgmd.1/ndb_mgmd.log";
+my $offset = -s $log;
+system("$ENV{NDB_MGM} -e \"1 RESTART -n\" > /dev/null") == 0
+  or die "1 RESTART -n failed";
+system("$ENV{NDB_WAITER} --nowait-nodes=2 --not-started > /dev/null") == 0
+  or die "ndb_waiter failed";
+my $start = time();
+my $sent = 0;
+while (!$sent && time() - $start < 60) {
+  open(my $lh, '<', $log) or die "Cannot read $log: $!";
+  seek($lh, $offset, 0);
+  $sent = grep { /Sent ActivateRateLimits=0 to data node 1,/ } <$lh>;
+  close($lh);
+  select(undef, undef, undef, 0.5) unless $sent;
+}
+print $sent ? "data node 1 got the saved value while not started\n"
+            : "data node 1 did NOT get the saved value while not started\n";
+EOF
+--exec $NDB_MGM -e "1 START" > /dev/null
+--exec $NDB_WAITER > /dev/null
+--source include/ndb_not_readonly.inc
+SELECT node_id, config_value FROM ndbinfo.config_values
+  WHERE config_param = 687 ORDER BY node_id;
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+
+disconnect rs_conn;
+connect (rs_conn, 127.0.0.1, rla_rs, pw, rlrdb, $MASTER_MYPORT);
+--source suite/ndb_quota/include/user_throttle_count.inc
+--echo rla_rs after the restart with the switch off: $throttled of $throttle_count refused
+
+--let RATE_LIMITS_ACTIVE = 1
+--source suite/ndb_quota/include/rate_limits_active.inc
+let $throttle_label = rla_rs after the restart, switch on;
+--source suite/ndb_quota/include/user_first_refusal.inc
+
+--echo #
+--echo # 2. With the second mgmd stopped the set saves and applies nothing.
+--echo #
+connection default;
+--write_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.2.1.expect
+wait
+EOF
+--exec $NDB_MGM -e "$NDB_MGMD2_NODEID STOP" > /dev/null 2>&1
+
+--perl
+use strict;
+my $ndb_mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+my $id = $ENV{'NDB_MGMD2_NODEID'} or die "NDB_MGMD2_NODEID not set";
+my $start = time();
+while (`$ndb_mgm -e show 2>/dev/null` !~ /id=$id\s+\(not connected/) {
+  die "mgmd $id still connected after 120 s" if time() - $start > 120;
+  select(undef, undef, undef, 0.5);
+}
+EOF
+
+--let RATE_LIMITS_ACTIVE = 0
+--source suite/ndb_quota/include/rate_limits_active.inc
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+SELECT node_id, config_value FROM ndbinfo.config_values
+  WHERE config_param = 687 ORDER BY node_id;
+
+# MTR restarts the mgmd with --reload of config.ini, unchanged here; a
+# restart without it waits for data nodes in NO_CONTACT
+# (ndb_rolling_restart_mgmd_first.test). From config.ini the mgmd cannot
+# tell its node id from the other mgmd's on this host, so it is given.
+# After joining, the restarted mgmd sets config.ini if it differs from the
+# running configuration, and exits if another change is prepared at that
+# moment, so the set waits for that reload to end ("Config change
+# completed!" or "Config equal!" in its log).
+--perl
+use strict;
+use IO::Socket::INET;
+my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+my $id = $ENV{'NDB_MGMD2_NODEID'} or die "NDB_MGMD2_NODEID not set";
+my $expect_file = "$vardir/tmp/cluster_config.ndb_mgmd.2.1.expect";
+my $log = "$vardir/mysql_cluster.1/ndb_mgmd.2/ndb_mgmd.log";
+my $log_offset = -s $log;
+open(my $fh, '>', $expect_file) or die "Cannot write $expect_file: $!";
+print $fh "restart:--config-change --ndb-nodeid=$id\n";
+close($fh);
+my $start = time();
+while (-f $expect_file) {
+  die "MTR did not restart the mgmd in 120 s" if time() - $start > 120;
+  select(undef, undef, undef, 0.5);
+}
+while (1) {
+  open(my $lh, '<', $log) or die "Cannot read $log: $!";
+  seek($lh, $log_offset, 0);
+  my $reloaded = grep { /Config change completed!|Config equal!/ } <$lh>;
+  close($lh);
+  last if $reloaded;
+  die "The restarted mgmd did not end its reload in 120 s"
+    if time() - $start > 120;
+  select(undef, undef, undef, 0.5);
+}
+my $cs = $ENV{'NDB_CONNECTSTRING'} or die "NDB_CONNECTSTRING not set";
+my ($host, $port) = split(/:/, (split(/[;,]/, $cs))[0]);
+my @reply;
+while (1) {
+  my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port,
+                                   Proto => 'tcp')
+    or die "Cannot connect to $host:$port: $!";
+  print $sock "set rate limits active\nactive: 1\n\n";
+  @reply = ();
+  while (defined(my $line = <$sock>)) {
+    chomp $line;
+    push @reply, $line;
+    last if $line eq '';
+  }
+  last if grep { $_ eq 'saved: 1' } @reply;
+  die "set rate limits active not saved in 120 s: @reply"
+    if time() - $start > 120;
+  select(undef, undef, undef, 0.5);
+}
+print "<<< $_\n" for @reply;
+EOF
+
+--echo #
+--echo # 3. A set sent while another is between its save and its apply.
+--echo #
+# mgmd error insert 10008 makes the next set wait 3 seconds after its save.
+# A set of 1 sent in that time must not leave 1 saved and the data nodes
+# at 0: the first set's 0 is saved and applied, then the second's 1.
+--exec $NDB_MGM -e "$NDB_MGMD1_NODEID ERROR 10008" > /dev/null
+--perl
+use strict;
+use IO::Socket::INET;
+my $cs = $ENV{'NDB_CONNECTSTRING'} or die "NDB_CONNECTSTRING not set";
+my ($host, $port) = split(/:/, (split(/[;,]/, $cs))[0]);
+sub set_request {
+  my ($active) = @_;
+  my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port,
+                                   Proto => 'tcp')
+    or die "Cannot connect to $host:$port: $!";
+  print $sock "set rate limits active\nactive: $active\n\n";
+  return $sock;
+}
+sub print_reply {
+  my ($name, $sock) = @_;
+  while (defined(my $line = <$sock>)) {
+    chomp $line;
+    print "$name <<< $line\n";
+    last if $line eq '';
+  }
+}
+my $first = set_request(0);
+sleep(1);
+my $second = set_request(1);
+print_reply('first', $first);
+print_reply('second', $second);
+EOF
+SELECT node_id, config_value FROM ndbinfo.config_values
+  WHERE config_param = 687 ORDER BY node_id;
+--let RATE_LIMITS_ACTIVE = get
+--source suite/ndb_quota/include/rate_limits_active.inc
+
+# Cleanup
+disconnect rs_conn;
+--disable_result_log
+--exec $NDB_MGM -e "USER DROP rla_rs"
+--enable_result_log
+DROP USER 'rla_rs'@'%';
+DROP DATABASE rlrdb;
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_config.ini

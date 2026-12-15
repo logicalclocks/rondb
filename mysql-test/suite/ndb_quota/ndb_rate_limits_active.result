@@ -1,0 +1,78 @@
+CREATE DATABASE rladb;
+CREATE TABLE rladb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO rladb.t1 VALUES
+(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+CREATE USER 'rla_ldm'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'rla_qt'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_ldm'@'%';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_qt'@'%';
+#
+# 1. Locking scans, in the LDM threads.
+#
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+rla_ldm refused by its rate limit
+>>> set rate limits active
+>>> active: 0
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 0
+<<< 
+SELECT node_id, config_value FROM ndbinfo.config_values
+WHERE config_param = 687 ORDER BY node_id;
+node_id	config_value
+1	0
+rla_ldm with the switch off: 0 of 300 refused
+>>> set rate limits active
+>>> active: 1
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+rla_ldm again refused by its rate limit
+#
+# 2. Committed-read scans, forced into the query threads.
+#
+rla_qt refused:
+Level	Code	Message
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+>>> set rate limits active
+>>> active: 0
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+rla_qt with the switch off: 0 of 300 refused
+>>> set rate limits active
+>>> active: 1
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+rla_qt again refused:
+Level	Code	Message
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+DROP USER 'rla_ldm'@'%';
+DROP USER 'rla_qt'@'%';
+DROP DATABASE rladb;

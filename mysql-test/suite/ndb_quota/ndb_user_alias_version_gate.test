@@ -42,6 +42,10 @@
 --replace_regex /(userId|userVersion) = [0-9]+/\1 = <id>/
 --exec $NDB_MGM -e "USER GET rl_gate"
 --exec $NDB_MGM -e "USER ALTER rl_gate --rate-per-sec=200"
+--echo # The rate limit switch is saved, but not sent to node 2, which a
+--echo # release without it would ignore; the reply names node 2.
+--let RATE_LIMITS_ACTIVE = 1
+--source suite/ndb_quota/include/rate_limits_active.inc
 
 --echo # Node 2 reports its real version again.
 --exec $NDB_MGM -e "2 ERROR 0" >> $NDB_TOOLS_OUTPUT
