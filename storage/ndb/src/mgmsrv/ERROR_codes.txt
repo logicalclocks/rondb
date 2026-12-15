@@ -1,7 +1,7 @@
 Copyright (c) 2007, 2026, Oracle and/or its affiliates.
 
 Next Session 10
-Next Global  10001
+Next Global  10009
 
 
 #define MGM_ERROR_MAX_INJECT_SESSION_ONLY 10000
@@ -40,5 +40,7 @@ OTHERS
 
 10006   MgmtSrvr                testNodeRestart -n StartDuringNodeRestart
 10007   MgmtSrvr                testNodeRestart -n StartDuringNodeRestart
+10008   MgmtSrvr                set rate limits active waits 3 s between its
+                                save and its apply, once
 
 17000 - 17255 alloc_node_id     Simulate DNS lookup failure for node n

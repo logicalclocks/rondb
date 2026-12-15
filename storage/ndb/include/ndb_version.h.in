@@ -1467,6 +1467,18 @@ ndbd_support_user_alias_v2(Uint32 x) {
 }
 
 /**
+ * ActivateRateLimits changed at runtime (RONDB-1158): CMVMI applies a
+ * SET_CONFIG_PARAM_REQ for it in DBLQH, DBQLQH and DBTC. An older data node
+ * ignores it, or cannot receive the signal at all. It ships with the user
+ * alias series, so the threshold is the same.
+ */
+static inline
+bool
+ndbd_support_rate_limits_active(Uint32 x) {
+  return ndbd_support_user_alias_v2(x);
+}
+
+/**
  * Replica rowid forwarding + verification (TTL error 899 hardening).
  *
  * Principle: backup replicas must never receive a rowid-less operation for

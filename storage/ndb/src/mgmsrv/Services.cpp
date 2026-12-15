@@ -361,6 +361,13 @@ const ParserRow<MgmApiSession> commands[] = {
     MGM_ARG("config_value_high", Int, Mandatory, "config value high 32 bits"),
     MGM_ARG("config_value_low", Int, Mandatory, "config value low 32 bits"),
 
+    MGM_CMD("set rate limits active", &MgmApiSession::setRateLimitsActive, "",
+            &Basic),
+    MGM_ARG("active", Int, Mandatory, "ActivateRateLimits, 0 or 1"),
+
+    MGM_CMD("get rate limits active", &MgmApiSession::getRateLimitsActive, "",
+            &Basic),
+
     MGM_CMD("start", &MgmApiSession::start, "", &Basic),
     MGM_ARG("node", Int, Mandatory, "Node"),
 
@@ -2138,6 +2145,50 @@ MgmApiSession::set_config_param(Parser<MgmApiSession>::Context &,
     m_output->println("result: %s", get_error_text(result));
   else
     m_output->println("result: Ok");
+  m_output->println("%s", "");
+}
+
+/**
+ * The kill switch of every rate limit. saved: 0 means the save failed and
+ * nothing was applied; saved: 1 with applied: 0 means a connected data
+ * node did not take the value, and the result names it.
+ */
+void
+MgmApiSession::setRateLimitsActive(Parser<MgmApiSession>::Context &,
+                                   Properties const &args)
+{
+  Uint32 active = 0;
+  args.get("active", &active);
+
+  bool saved = false;
+  BaseString msg;
+  int error_code;
+  if (active > 1)
+  {
+    msg.assign("active must be 0 or 1");
+    error_code = INCORRECT_MGM_COMMAND;
+  }
+  else
+  {
+    error_code = m_mgmsrv.set_rate_limits_active(active, saved, msg);
+  }
+
+  m_output->println("set rate limits active reply");
+  m_output->println("result: %s", error_code == 0 ? "Ok" : msg.c_str());
+  m_output->println("saved: %d", saved ? 1 : 0);
+  m_output->println("applied: %d", error_code == 0 ? 1 : 0);
+  if (error_code != 0)
+    m_output->println("error_code: %d", error_code);
+  m_output->println("%s", "");
+}
+
+void
+MgmApiSession::getRateLimitsActive(Parser<MgmApiSession>::Context &,
+                                   Properties const &)
+{
+  m_output->println("get rate limits active reply");
+  m_output->println("result: Ok");
+  m_output->println("active: %u", m_mgmsrv.get_rate_limits_active());
   m_output->println("%s", "");
 }
 

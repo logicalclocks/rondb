@@ -162,6 +162,8 @@ class CommandInterpreter {
   int executeSetMaxDiskWriteSpeed(int processId, const char *value_str,
                                   bool all);
   int executeSetRdmaLogLevel(int processId, const char *value_str, bool all);
+  int executeSetActivateRateLimits(int processId, const char *value_str,
+                                   bool all);
   Uint64 parse_size_value(const char *str, bool &ok);
   int executeSetDomain(int processId, const char *parameters, bool all);
   int executeHostname(int processId, const char *parameters, bool all);
@@ -534,10 +536,16 @@ static const char* helpTextSet =
 "Supported parameters:\n"
 "  MaxDiskWriteSpeed          Max bytes/sec for LCP and backup disk writes.\n"
 "                             Value supports K, M, G suffixes (e.g., 100M).\n"
-"                             Range: 1M to 1024G.\n\n"
+"                             Range: 1M to 1024G.\n"
+"  ActivateRateLimits         1 enforces every rate limit, 0 stops. Saved\n"
+"                             in the configuration of every management\n"
+"                             server, then applied to the running data\n"
+"                             nodes. ALL only. Every configured management\n"
+"                             server must run.\n\n"
 "Examples:\n"
 "  ALL SET MaxDiskWriteSpeed 100M    Set on all data nodes to 100 MB/s\n"
 "  1 SET MaxDiskWriteSpeed 50M       Set on node 1 to 50 MB/s\n"
+"  ALL SET ActivateRateLimits 0      Stop enforcing rate limits\n"
 ;
 
 static const char* helpTextHostname =
@@ -2860,7 +2868,8 @@ CommandInterpreter::executeSet(int processId,
   if (!parameters || *parameters == '\0')
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
-    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+             "ActivateRateLimits");
     return -1;
   }
 
@@ -2871,7 +2880,8 @@ CommandInterpreter::executeSet(int processId,
   if (command_list.size() < 2)
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
-    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+             "ActivateRateLimits");
     return -1;
   }
 
@@ -2888,8 +2898,14 @@ CommandInterpreter::executeSet(int processId,
     return executeSetRdmaLogLevel(processId, value_str, all);
   }
 
+  if (native_strcasecmp(param_name, "ActivateRateLimits") == 0)
+  {
+    return executeSetActivateRateLimits(processId, value_str, all);
+  }
+
   ndbout_c("Unknown SET parameter: '%s'", param_name);
-  ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+  ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+           "ActivateRateLimits");
   return -1;
 }
 
@@ -3156,6 +3172,42 @@ CommandInterpreter::executeSetRdmaLogLevel(int processId,
     ndbout_c("RdmaLogLevel set to %u for node %d", (unsigned)level, processId);
 
   return 0;
+}
+
+int
+CommandInterpreter::executeSetActivateRateLimits(int processId,
+                                                 const char *value_str,
+                                                 bool all)
+{
+  (void)processId;
+  if (!all)
+  {
+    ndbout_c("ActivateRateLimits is set for all data nodes: "
+             "ALL SET ActivateRateLimits 0|1");
+    return -1;
+  }
+  if (strcmp(value_str, "0") != 0 && strcmp(value_str, "1") != 0)
+  {
+    ndbout_c("ActivateRateLimits must be 0 or 1");
+    return -1;
+  }
+  const int active = value_str[0] - '0';
+
+  int saved = 0;
+  int applied = 0;
+  if (ndb_mgm_set_rate_limits_active(m_mgmsrv, active, &saved, &applied) == 0)
+  {
+    ndbout_c("ActivateRateLimits set to %d on all data nodes", active);
+    return 0;
+  }
+  if (saved)
+    ndbout_c("ActivateRateLimits saved as %d, but not applied to every "
+             "running data node. A data node that did not apply it takes "
+             "it at its next restart.", active);
+  else
+    ndbout_c("ActivateRateLimits not changed");
+  printError();
+  return -1;
 }
 
 int

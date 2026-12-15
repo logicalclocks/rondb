@@ -214,7 +214,8 @@ void MgmtSrvr::logLevelThreadRun() {
         m_started_nodes.erase(0, false);
         m_started_nodes.unlock();
 
-        if (setEventReportingLevelImpl(node, req)) {
+        if (setEventReportingLevelImpl(node, req) ||
+            push_rate_limits_active(node)) {
           failed_started_nodes.push_back(node);
         }
         m_started_nodes.lock();
@@ -337,7 +338,9 @@ MgmtSrvr::MgmtSrvr(const MgmtOpts &opts)
 
   m_local_config_mutex = NdbMutex_Create();
   m_reserved_nodes_mutex = NdbMutex_Create();
-  if (!m_local_config_mutex || !m_reserved_nodes_mutex) {
+  m_rate_limits_active_mutex = NdbMutex_Create();
+  if (!m_local_config_mutex || !m_reserved_nodes_mutex ||
+      !m_rate_limits_active_mutex) {
     g_eventLogger->error("Failed to create MgmtSrvr mutexes");
     require(false);
   }
@@ -1222,6 +1225,7 @@ MgmtSrvr::~MgmtSrvr() {
 
   NdbMutex_Destroy(m_local_config_mutex);
   NdbMutex_Destroy(m_reserved_nodes_mutex);
+  NdbMutex_Destroy(m_rate_limits_active_mutex);
 }
 
 //****************************************************************************
@@ -1670,6 +1674,161 @@ MgmtSrvr::set_config_param_request(
     }
   }
   DBUG_RETURN(error_code);
+}
+
+int MgmtSrvr::set_rate_limits_active(Uint32 active, bool &saved,
+                                     BaseString &msg) {
+  Guard rate_limits_guard(m_rate_limits_active_mutex);
+  saved = false;
+  Config *new_config;
+  {
+    Guard g(m_local_config_mutex);
+    new_config = new Config(m_local_config);
+    ConfigIter iter(new_config, CFG_SECTION_NODE);
+    for (; iter.valid(); iter.next()) {
+      Uint32 type;
+      require(iter.get(CFG_TYPE_OF_SECTION, &type) == 0);
+      if (type != NODE_TYPE_DB) continue;
+      ConfigValues::Iterator i2(new_config->m_configuration->m_config_values,
+                                iter.m_config);
+      require(i2.set(CFG_DB_ACTIVATE_RATE_LIMITS, active));
+    }
+  }
+  // Not under m_local_config_mutex: change_config takes the SignalSender
+  // lock and then that mutex.
+  const bool changed = change_config(*new_config, msg);
+  delete new_config;
+  if (!changed) {
+    msg.trim();
+    return CONFIG_CHANGE_FAILED;
+  }
+  saved = true;
+  if (ERROR_INSERTED(10008)) {
+    /* Test (ndb_rate_limits_active_restart): another set arrives between
+     * this set's save and its apply. Cleared, so it delays one set. */
+    g_errorInsert = 0;
+    NdbSleep_SecSleep(3);
+  }
+  NodeBitmask not_applied;
+  const int error = apply_rate_limits_active(0, active, not_applied);
+  if (error != 0) {
+    msg.assfmt("Not applied on data node(s) %s",
+               BaseString::getPrettyText(not_applied).c_str());
+  }
+  return error;
+}
+
+int MgmtSrvr::apply_rate_limits_active(NodeId only_node, Uint32 active,
+                                       NodeBitmask &not_applied) {
+  SignalSender ss(theFacade);
+  SimpleSignal ssig;
+  ss.lock();  // released on exit
+  SetConfigParamReq *const req =
+      CAST_PTR(SetConfigParamReq, ssig.getDataPtrSend());
+  ssig.set(ss, TestOrd::TraceAPI, CMVMI, GSN_SET_CONFIG_PARAM_REQ,
+           SetConfigParamReq::SignalLength);
+  req->senderRef = ss.getOwnRef();
+  req->configParamKey = CFG_DB_ACTIVATE_RATE_LIMITS;
+  req->configParamValueHigh = 0;
+  req->configParamValueLow = active;
+
+  NodeBitmask waiting;
+  NodeId nodeId = 0;
+  while (getNextNodeId(&nodeId, NDB_MGM_NODE_TYPE_NDB)) {
+    if (only_node != 0 && nodeId != only_node) continue;
+    const trp_node node = ss.getNodeInfo(nodeId);
+    if (!node.is_connected()) continue;
+    if (!node.is_confirmed() ||
+        !ndbd_support_rate_limits_active(node.m_info.m_version) ||
+        ss.sendSignal(nodeId, &ssig) != SEND_OK) {
+      not_applied.set(nodeId);
+      continue;
+    }
+    waiting.set(nodeId);
+  }
+  while (!waiting.isclear()) {
+    SimpleSignal *signal = ss.waitFor();
+    switch (signal->readSignalNumber()) {
+      case GSN_SET_CONFIG_PARAM_CONF: {
+        const SetConfigParamConf *conf =
+            CAST_CONSTPTR(SetConfigParamConf, signal->getDataPtr());
+        waiting.clear(refToNode(conf->senderRef));
+        break;
+      }
+      case GSN_SET_CONFIG_PARAM_REF: {
+        const SetConfigParamRef *ref =
+            CAST_CONSTPTR(SetConfigParamRef, signal->getDataPtr());
+        const NodeId refusing = refToNode(ref->senderRef);
+        waiting.clear(refusing);
+        not_applied.set(refusing);
+        break;
+      }
+      case GSN_NF_COMPLETEREP: {
+        const NFCompleteRep *rep =
+            CAST_CONSTPTR(NFCompleteRep, signal->getDataPtr());
+        const NodeId failed = rep->failedNodeId;
+        if (failed < waiting.max_size() && waiting.get(failed)) {
+          waiting.clear(failed);
+          not_applied.set(failed);
+        }
+        break;
+      }
+      case GSN_NODE_FAILREP: {
+        NodeBitmask failed;
+        node_failrep_get_mask(signal, failed);
+        failed.bitAND(waiting);
+        not_applied.bitOR(failed);
+        waiting.bitANDC(failed);
+        break;
+      }
+      case GSN_API_REGCONF:
+      case GSN_TAKE_OVERTCCONF:
+      case GSN_CONNECT_REP:
+        break;
+      default:
+        report_unknown_signal(signal);
+        not_applied.bitOR(waiting);
+        return FAILED_SET_CONFIG_PARAM_REQUEST;
+    }
+  }
+  return not_applied.isclear() ? 0 : FAILED_SET_CONFIG_PARAM_REQUEST;
+}
+
+int MgmtSrvr::push_rate_limits_active(NodeId nodeId) {
+  Guard rate_limits_guard(m_rate_limits_active_mutex);
+  const trp_node node = getNodeInfo(nodeId);
+  /* A started data node reconnects when an mgmd restarts; it keeps the
+   * value it runs with until a set or its own restart. */
+  if (node.m_state.startLevel >= NodeState::SL_STARTED ||
+      !ndbd_support_rate_limits_active(node.m_info.m_version)) {
+    return 0;
+  }
+  Uint32 active = 0;
+  {
+    Guard g(m_local_config_mutex);
+    ConfigIter iter(m_local_config, CFG_SECTION_NODE);
+    if (iter.find(CFG_NODE_ID, nodeId) != 0) return 0;
+    iter.get(CFG_DB_ACTIVATE_RATE_LIMITS, &active);
+  }
+  NodeBitmask not_applied;
+  if (apply_rate_limits_active(nodeId, active, not_applied) != 0) return -1;
+  g_eventLogger->info("Sent ActivateRateLimits=%u to data node %u, which is"
+                      " starting", active, nodeId);
+  return 0;
+}
+
+Uint32 MgmtSrvr::get_rate_limits_active() {
+  Guard g(m_local_config_mutex);
+  ConfigIter iter(m_local_config, CFG_SECTION_NODE);
+  for (; iter.valid(); iter.next()) {
+    Uint32 type;
+    require(iter.get(CFG_TYPE_OF_SECTION, &type) == 0);
+    if (type != NODE_TYPE_DB) continue;
+    Uint32 active = 0;
+    iter.get(CFG_DB_ACTIVATE_RATE_LIMITS, &active);
+    if (active) return 1;
+  }
+  return 0;
 }
 
 int

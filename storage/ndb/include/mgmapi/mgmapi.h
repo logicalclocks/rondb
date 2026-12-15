@@ -2111,6 +2111,38 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
   int ndb_mgm_get_user_capacity(NdbMgmHandle handle, char **result_buf);
 
   /**
+   * Turn every rate limit on or off: save ActivateRateLimits for every
+   * data node in the configuration of every management server, then
+   * apply it to the connected data nodes. The save fails unless every
+   * configured management server runs; nothing is applied then.
+   *
+   * @param   handle        Management handle.
+   * @param   active        1 to enforce rate limits, 0 to stop
+   * @param   saved         Set to 1 when the value was saved
+   * @param   applied       Set to 1 when every connected data node took
+   *                        it. When 0, the error message names the data
+   *                        nodes that did not: not yet confirmed, on an
+   *                        older release, a failed send, a refusal, or a
+   *                        failure during the request. A data node that is
+   *                        not connected reads the saved value when it
+   *                        starts.
+   * @return                0 when saved and applied, else -1 with the
+   *                        error set on the handle.
+   */
+  int ndb_mgm_set_rate_limits_active(NdbMgmHandle handle,
+                                     int active,
+                                     int *saved,
+                                     int *applied);
+
+  /**
+   * Get the saved ActivateRateLimits: 1 when any data node's is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        Set to the saved value
+   */
+  int ndb_mgm_get_rate_limits_active(NdbMgmHandle handle, int *active);
+
+  /**
    * Error printer
    */
   void ndb_mgm_print_error(NdbMgmHandle handle);

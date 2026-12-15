@@ -5050,6 +5050,74 @@ int ndb_mgm_get_user_capacity(NdbMgmHandle handle, char **result_buf) {
   DBUG_RETURN(read_user_command_rows(handle, num_rows, result_buf));
 }
 
+int ndb_mgm_set_rate_limits_active(NdbMgmHandle handle,
+                                   int active,
+                                   int *saved,
+                                   int *applied) {
+  DBUG_ENTER("ndb_mgm_set_rate_limits_active");
+  DBUG_PRINT("enter", ("active: %d", active));
+  *saved = 0;
+  *applied = 0;
+  CHECK_HANDLE(handle, -1);
+  SET_ERROR(handle, NDB_MGM_NO_ERROR,
+            "Executing: ndb_mgm_set_rate_limits_active");
+  CHECK_CONNECTED(handle, -1);
+
+  Properties args;
+  args.put("active", (Uint32)active);
+
+  const ParserRow<ParserDummy> set_rate_limits_active_reply[] = {
+    MGM_CMD("set rate limits active reply", nullptr, ""),
+    MGM_ARG("result", String, Mandatory, "Error message"),
+    MGM_ARG("saved", Int, Mandatory, "1 when the value was saved"),
+    MGM_ARG("applied", Int, Mandatory, "1 when the data nodes applied it"),
+    MGM_ARG("error_code", Int, Optional, "Error code"),
+    MGM_END()
+  };
+  const Properties *reply = ndb_mgm_call(handle,
+                                         set_rate_limits_active_reply,
+                                         "set rate limits active",
+                                         &args);
+  if (reply == nullptr) {
+    SET_ERROR(handle, EIO, "Unable to set rate limits active, internal error");
+    DBUG_RETURN(-1);
+  }
+  Uint32 value = 0;
+  reply->get("saved", &value);
+  *saved = (int)value;
+  value = 0;
+  reply->get("applied", &value);
+  *applied = (int)value;
+  DBUG_RETURN(user_command_result(handle, reply));
+}
+
+int ndb_mgm_get_rate_limits_active(NdbMgmHandle handle, int *active) {
+  DBUG_ENTER("ndb_mgm_get_rate_limits_active");
+  CHECK_HANDLE(handle, -1);
+  SET_ERROR(handle, NDB_MGM_NO_ERROR,
+            "Executing: ndb_mgm_get_rate_limits_active");
+  CHECK_CONNECTED(handle, -1);
+
+  const ParserRow<ParserDummy> get_rate_limits_active_reply[] = {
+    MGM_CMD("get rate limits active reply", nullptr, ""),
+    MGM_ARG("result", String, Mandatory, "Error message"),
+    MGM_ARG("active", Int, Mandatory, "The saved ActivateRateLimits"),
+    MGM_END()
+  };
+  const Properties *reply = ndb_mgm_call(handle,
+                                         get_rate_limits_active_reply,
+                                         "get rate limits active",
+                                         nullptr);
+  if (reply == nullptr) {
+    SET_ERROR(handle, EIO, "Unable to get rate limits active, internal error");
+    DBUG_RETURN(-1);
+  }
+  Uint32 value = 0;
+  reply->get("active", &value);
+  *active = (int)value;
+  DBUG_RETURN(user_command_result(handle, reply));
+}
+
 int ndb_mgm_get_quotas(NdbMgmHandle handle,
                        const char *database_name,
                        char **result_buf) {

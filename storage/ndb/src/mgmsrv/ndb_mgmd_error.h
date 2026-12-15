@@ -52,5 +52,6 @@
 #define FAILED_SET_CONFIG_PARAM_REQUEST 5070
 /* 5071 and 5072 are taken on newer release lines. */
 #define USER_ALIAS_NOT_SUPPORTED 5073
+#define CONFIG_CHANGE_FAILED 5074
 
 #endif

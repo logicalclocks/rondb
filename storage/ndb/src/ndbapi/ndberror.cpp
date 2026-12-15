@@ -1154,6 +1154,8 @@ ErrorBundle ErrorCodes[] = {
     "Data nodes failed Set Config Param Request"},
   { 5073 /* USER_ALIAS_NOT_SUPPORTED */, DMEC, AE,
     "User aliases need every data node on a release that supports them"},
+  { 5074 /* CONFIG_CHANGE_FAILED */, DMEC, AE,
+    "The management servers did not save the configuration change"},
   { 1120, DMEC, AE,
     "Set Location_Domain_Id Request failed, busy state"}
 };

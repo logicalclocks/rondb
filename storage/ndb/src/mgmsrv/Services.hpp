@@ -148,6 +148,10 @@ class MgmApiSession : public SocketServer::Session {
   void activate(Parser_t::Context &ctx, const class Properties &args);
   void deactivate(Parser_t::Context &ctx, const class Properties &args);
   void set_config_param(Parser_t::Context &ctx, const class Properties &args);
+  void setRateLimitsActive(Parser_t::Context &ctx,
+                           const class Properties &args);
+  void getRateLimitsActive(Parser_t::Context &ctx,
+                           const class Properties &args);
   void start(Parser_t::Context &ctx, const class Properties &args);
   void startAll(Parser_t::Context &ctx, const class Properties &args);
   void startTls(Parser_t::Context &ctx, const class Properties &args);
