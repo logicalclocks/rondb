@@ -11,7 +11,9 @@
 #                        after the request was sent.  The statement ends
 #                        at its deadline, but its close waits for the
 #                        held merge; the deadline watcher answers 504 at
-#                        the deadline all the same (B2.5).
+#                        the deadline all the same (B2.5).  Returns once
+#                        no DBTC scan record is in use, so that the
+#                        statement has closed.
 #   ST_ANSWER_WITHIN_MS  0, or N: also print whether the answer came
 #                        within N ms of sending the request.
 #   ST_HOLD_HEADER       "none", or the X-RonSQL-Timeout-Ms of a holding
@@ -159,6 +161,18 @@ if ($hold_pid != 0) {
       . ($? >> 8) . "\n" if $? != 0;
   print "holding statement:\n";
   print_answer("$tmp/st_hold_out", "$tmp/st_hold_hdrs");
+}
+# With the insert, the statement answered at its deadline may still close
+# after the clear: its held merge sees the clear at its next 100 ms round.
+# Wait until its scan record is released, so that the next case's insert
+# does not hold it again and keep the one RonSQL worker.
+if ($clear_after_ms > 0) {
+  my $idle_deadline = time() + 60;
+  while (scan_records_in_use() != 0) {
+    die "ronsql_rdrs_timeout: a DBTC scan record was still in use 60 s "
+      . "after the insert was cleared\n" if time() > $idle_deadline;
+    sleep(0.05);
+  }
 }
 unlink($body_file);
 EOF

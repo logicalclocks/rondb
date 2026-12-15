@@ -942,7 +942,8 @@ int main(int argc, char *argv[]) {
     /* RONDB-1124 (ronsql_release_plan.md B2.6): a connection that closes
      * (the client went away, or the idle close above) cancels the /ronsql
      * statements still pending on it.  The main port did not use the
-     * connection callback before. */
+     * connection callback before.  drogon 1.9.14 passed it to the listener
+     * only on Linux (extra/drogon-listener-callbacks-non-linux.patch). */
     drogon::app().setConnectionCallback(ronsql_connection_event);
 
     // Install Internal.MaxHttpReqSize as the HTTP server's client body
