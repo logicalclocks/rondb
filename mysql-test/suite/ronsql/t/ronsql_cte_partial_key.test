@@ -30,7 +30,7 @@ call mtr.add_suppression("Participant timeout");
 # such a scan only for the CTE rows of the CTE scan's last batch, which
 # returned wrong results, so RonSQL refused the shape.  Since RONDB-1124
 # (ronsql_release_plan.md A1, A2) DBSPJ reports the end of each batch of
-# a CTE scan and RonSQL runs the INNER shape on 26.10.1 data nodes;
+# a CTE scan and RonSQL runs the INNER shape on 26.10.2 data nodes;
 # Tests 11-13 compare it with MySQL.
 
 --let $strict_diff=yes

@@ -1975,7 +1975,7 @@ RonSQLPreparer::check_substring_key_columns()
   require_unsupported(
       ndbd_support_substr_pushdown(m_conf.ndb->getMinDbNodeVersion()),
       "SUBSTRING is not supported until every data node runs RonDB "
-      "26.10.1 or later.");
+      "26.10.2 or later.");
 }
 
 /*
@@ -2028,7 +2028,7 @@ RonSQLPreparer::check_extract_key_columns()
   require_unsupported(
       ndbd_support_group_key_extract(m_conf.ndb->getMinDbNodeVersion()),
       "EXTRACT in the SELECT list or in GROUP BY is not supported until "
-      "every data node runs RonDB 26.10.1 or later.");
+      "every data node runs RonDB 26.10.2 or later.");
 }
 
 void
@@ -3194,7 +3194,7 @@ RonSQLPreparer::normalize_cte_join_key_order()
  * NDB API doesn't take a key array, so RonSQL follows what the API
  * supports.  The demoted root is a lookup child of the CTE scan when it
  * is joined on its primary key or a unique key, and an index scan child
- * otherwise, which runs on 26.10.1 data nodes (INNER,
+ * otherwise, which runs on 26.10.2 data nodes (INNER,
  * validate_cte_execution_shapes, ronsql_release_plan.md A2).
  *
  * Called from two sites (non_aggregate_phase_6.md): load_join() (the
@@ -11558,7 +11558,7 @@ RonSQLPreparer::check_cte_output_layout(const CteDefinition* cte,
 // DBSPJ ran the index scan only for the CTE rows of the CTE scan's last
 // batch.  Since RONDB-1124 (ronsql_release_plan.md A1) DBSPJ reports the
 // end of each batch of a CTE scan, so an index scan below it runs when
-// every data node has that (26.10.1, ndbd_support_cte_scan_scan_child):
+// every data node has that (26.10.2, ndbd_support_cte_scan_scan_child):
 // INNER (A2), and LEFT or anti (A3), whose NULL-extended rows DBSPJ
 // makes from the match bits on the buffered rows of the CTE scan at the
 // end of each of its batches (validateAggregateFlags,
@@ -11610,7 +11610,7 @@ RonSQLPreparer::check_cte_execution_shape(const JoinPlan& plan,
     const std::string why =
         index_scan
             ? std::string("a scan below a CTE scan is not supported until"
-                          " every data node runs RonDB 26.10.1 or later")
+                          " every data node runs RonDB 26.10.2 or later")
             : std::string("a table scan below a CTE scan is not"
                           " supported");
     std::string msg;
@@ -23687,7 +23687,7 @@ RonSQLPreparer::apply_filter_substring_cmp(
     throw RonSQLPermanentError(
         RonSQLErrorClass::UNSUPPORTED,
         "SUBSTRING is not supported until every data node runs RonDB "
-        "26.10.1 or later.");
+        "26.10.2 or later.");
   }
   // The data node compares in the character set of the column.
   LexString literal = literal_in_column_charset(right->string,

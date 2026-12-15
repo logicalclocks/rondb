@@ -1,4 +1,4 @@
-# RonSQL 26.10.1: the work left before the release (RONDB-1124)
+# RonSQL 26.10.2: the work left before the release (RONDB-1124)
 
 Status: plan, scope decided by the maintainer on 2026-12-12. Nothing is
 implemented yet.
@@ -17,7 +17,7 @@ The work:
 | B3 | Do not retry an out-of-memory error ten times | RonSQL, RDRS | 1-2 days |
 | B4 | Stop the statement once its response passes `MaxRespSize` | RonSQL | 2 days |
 | A1 | A CTE scan reports the end of each batch, so that an index scan below it runs for every batch | DBSPJ | 1-2 days, tests 3-5 days |
-| A2 | RonSQL accepts an INNER index scan below a CTE scan, from data node version 26.10.1 | RonSQL | 2-3 days, tests 3-5 days |
+| A2 | RonSQL accepts an INNER index scan below a CTE scan, from data node version 26.10.2 | RonSQL | 2-3 days, tests 3-5 days |
 | A3 | The same for a LEFT index scan | DBSPJ, RonSQL | 3-5 days |
 | B2 | Statement deadline, cancellation (K1 and the close check of K3; K2 later), client disconnect | NDB API, RonSQL, RDRS, DBTC, DBLQH | about 2 weeks (§B2) |
 | D | User documentation in rondb-docs, when everything else is done | rondb-docs | 2-3 days |
@@ -129,7 +129,7 @@ format, the API or `P_ATTRINFO`. The NDB API builds the shape already
 
 **Status:** written 2026-12-12 (`Dbspj::cte_scan_finishBatch`,
 `execCTE_SCAN_CONF`, the `feedsBlocks` cap in `setLocalBatchSizes`,
-`ndbd_support_cte_scan_scan_child` at 26.10.1;
+`ndbd_support_cte_scan_scan_child` at 26.10.2;
 testCteNdbApiOuterJoin Tests 38 and 39); not yet built or tested.
 The block tests use the 3000-group CTE of Tests 30-37 in batches of
 64 rows, with the index scan below the lookup of the group's parent
@@ -279,7 +279,7 @@ Run them on 2 and 4 data nodes. LEFT and anti-join variants go with A3.
   completes, which since A1 is once per CTE batch.  The block tests and
   MTR cases below check that.
 - **RonSQL.** `check_cte_execution_shape` accepts every index scan below
-  a CTE scan on 26.10.1 data nodes (INNER, LEFT, anti).
+  a CTE scan on 26.10.2 data nodes (INNER, LEFT, anti).
 - **Tests.**
   - testCteNdbApiOuterJoin Tests 38 and 39 with LEFT shapes.
   - `ronsql_cte_dd_cte_scan_index` cx-13..17: LEFT directly below the
@@ -1018,12 +1018,12 @@ docs say 26.10.2; a rolling upgrade from 26.10.0 or 26.10.1 lacks them.
   `JoinAggStatePoolSize`. Also `IdleConnectionTimeoutS`, which must be at
   least the statement timeout for long statements over REST (B2 step 7).
 - **The `X-RonSQL-Timeout-Ms` request header** (B2): its range, the 504
-  and its headers. An RDRS older than 26.10.1 ignores the header.
+  and its headers. An RDRS older than 26.10.2 ignores the header.
 - **The upgrade order.**
   - RonSQL refuses every statement (503) until all data nodes run 26.10.0
     or later. So upgrade the data nodes before RDRS, or plan for RonSQL to
     be unavailable during the upgrade.
-  - The A2 shapes need 26.10.1 on every data node.
+  - The A2 shapes need 26.10.2 on every data node.
 - **The SQL accepted since September,** including the index scan below a
   CTE scan (A2/A3) and its cost (p, the fragments per CTE row).
 - **The refused partial-key joins,** with the rewrites that work:

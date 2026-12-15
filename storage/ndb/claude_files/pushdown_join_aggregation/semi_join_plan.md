@@ -73,7 +73,7 @@ the whole primary key) it does not, and keeps the key list.
   single-table statement; emitted as `MatchNullOnly`; DBSPJ T_ANTI_JOIN +
   the existence flag; DBLQH ends a range at its first row; DBTUP does not
   aggregate the row; API error 4577 and gate
-  `ndbd_support_existence_join_agg()` (26.10.1).
+  `ndbd_support_existence_join_agg()` (26.10.2).
 - DBSPJ sends a first-match flag for any NI_FIRST_MATCH leaf
   (`ScanFragReq::setFirstMatchFlag`, DbspjMain.cpp scanFrag_build), and
   DBLQH ends the range at the first row (`last_row |= m_first_match_flag`,
@@ -127,12 +127,12 @@ time if the API sent no prune pattern; the API does not send one either
   `m_prunedToOneFragment`, and every data node must have
   `ndbd_support_semi_join_agg()`; otherwise new error 4581 "A first-match
   (MatchFirst) aggregation leaf must be an index scan pruned to one
-  fragment and can only work with version >= 26.10.1".
+  fragment and can only work with version >= 26.10.2".
 - The semi-join is `setMatchType(MatchNonNull)` then
   `setMatchType(MatchFirst)` (the setter ORs): NI_INNER_JOIN + NI_FIRST_MATCH,
   so the leaf is T_INNER_JOIN (no OuterJoinAgg word, no NULL rows) and
   T_FIRST_MATCH. `MatchFirst` alone would make it an outer-joined leaf.
-- ndb_version.h.in: `NDBD_SEMI_JOIN_AGG_MIN_VERSION` 26.10.1 and
+- ndb_version.h.in: `NDBD_SEMI_JOIN_AGG_MIN_VERSION` 26.10.2 and
   `ndbd_support_semi_join_agg()`: older data nodes lack S1 and S2.
 
 ### S4 RonSQL: EXISTS as a semi-join
@@ -194,7 +194,7 @@ time if the API sent no prune pattern; the API does not send one either
 - `tpch_queries.go` Q4: the official text runs (drop Blockers, Missing and
   the Rewritten form; Note says it is a semi-join pushed with the
   aggregation and needs lineitem partitioned by `l_orderkey` and data nodes
-  of 26.10.1).
+  of 26.10.2).
 - `ronsql_cli_benchmarks.md` (Q4 section, the forms RonSQL runs),
   `ronsql_parser_review_plan.md` (as RONDB-1167 did), this directory's
   CLAUDE.md index, rondb-docs if the RonSQL chapter lists EXISTS.

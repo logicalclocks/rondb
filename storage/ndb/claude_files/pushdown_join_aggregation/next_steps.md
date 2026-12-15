@@ -319,7 +319,7 @@ aggregation on expressions. Introduces several new requirements.
    - **Status 2026-12-08 (RONDB-1124):** the data nodes group by the year
      of a DATE column (`NdbAggregator::GroupByExtract` and
      `GroupByLinkedExtract`, the `kOpGroupKeyExtract` word of the
-     aggregation program, version gate 26.10.1), and RonSQL takes
+     aggregation program, version gate 26.10.2), and RonSQL takes
      `EXTRACT(YEAR FROM date_column)` as an output and a GROUP BY key of
      its main query. Other units, DATETIME and TIMESTAMP are refused. The
      MySQL server's push path (`ndb_can_push_aggregation()`) does not use

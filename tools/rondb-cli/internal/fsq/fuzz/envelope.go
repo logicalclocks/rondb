@@ -548,7 +548,7 @@ func (es *envSampler) probe() {
 		// A partial-key CTE join whose demoted root is an index scan below
 		// the CTE scan.  F18: it ran and returned the wrong row count, then
 		// was rejected; since RONDB-1124 A1/A2 (DBSPJ reports each batch of
-		// a CTE scan, 26.10.1) it runs and the case compares strictly (the
+		// a CTE scan, 26.10.2) it runs and the case compares strictly (the
 		// tag is historical).
 		es.tag("probe", "cte-partial-key")
 		es.c.SQL = "WITH `x` AS (SELECT `account_id` AS `k1`, `currency` AS `k2`, COUNT(*) AS `n` FROM `balance_hist_1` GROUP BY `account_id`, `currency`) " +

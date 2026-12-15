@@ -1175,7 +1175,7 @@ Steps:
    writes the substring to cheapMemory[0] for the existing
    `BRANCH_MEM_OP_ARG_INLINE_TYPE`; `NdbInterpretedCode::branch_col_substr_*`,
    `NdbScanFilter::cmp_substr()`; `ndbd_support_substr_pushdown()`
-   (26.10.1) and error 4576, checked when a program is attached to a scan
+   (26.10.2) and error 4576, checked when a program is attached to a scan
    or a pushed join. Tests: `testsubstr()` in NdbSqlUtil-t,
    ndb_push_agg.testSubstrPushdown (block_unit_test/testSubstrPushdown.cpp,
    each filter compared with the same WHERE in mysqld).
@@ -1390,7 +1390,7 @@ Steps:
      without feeding the row.
    - NDB API: prepareAggregation() refuses MatchNullOnly on an aggregation
      leaf unless it is an ordered index scan and every data node has
-     ndbd_support_existence_join_agg() (26.10.1), error 4577.  A lookup
+     ndbd_support_existence_join_agg() (26.10.2), error 4577.  A lookup
      leaf is refused: the data nodes would aggregate the row it finds.  A
      CTE lookup keeps its own anti-join flag.
    - Test: block_unit_test/testExistenceJoinAgg.cpp (6000 parent rows, so
@@ -1434,7 +1434,7 @@ Steps:
      planner makes it an INNER JoinOp with first_match, emitted as
      MatchNonNull | MatchFirst, an index scan pruned to one fragment that
      ends each range at its first row and gives that row to the
-     aggregation (gate ndbd_support_semi_join_agg(), 26.10.1; API error
+     aggregation (gate ndbd_support_semi_join_agg(), 26.10.2; API error
      4581 and DbspjErr 20025 refuse one that is not pruned);
    - otherwise the key list, as before.  EXPLAIN prints [SEMI] and a note.
    - The existing EXISTS tests keep the key list: their inner tables are

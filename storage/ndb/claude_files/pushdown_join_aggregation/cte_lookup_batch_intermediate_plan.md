@@ -3,7 +3,7 @@
 **Status: IMPLEMENTED and tested (2026-12-03); `offline_fs_multi` 121 → 63
 ms (§5).** Design
 approved 2026-12-03 with the answers to §8: LEFT middle lookups
-(OUTER_CHAIN) are in this step; the gate stays 26.10.1; the rows travel
+(OUTER_CHAIN) are in this step; the gate stays 26.10.2; the rows travel
 in the batch's CTE_LOOKUP_CONF. §9 describes the implementation and
 where it departs from the design.
 
@@ -114,8 +114,8 @@ The rows travel inside the reply. So DBSPJ needs no count of rows to expect and 
 ### 4.5 Version gate
 
 The new flag and the rows in the reply are new protocol.
-- If 26.10.1 is still unreleased when this lands, the v1 gate (`NDBD_CTE_LOOKUP_BATCH_MIN_VERSION`, 26.10.1) covers it.
-- If 26.10.1 has been released by then, a new gate is needed for middle-of-chain batching.
+- If 26.10.2 is still unreleased when this lands, the v1 gate (`NDBD_CTE_LOOKUP_BATCH_MIN_VERSION`, 26.10.2) covers it.
+- If 26.10.2 has been released by then, a new gate is needed for middle-of-chain batching.
 
 ## 5. Expected gain
 
@@ -155,7 +155,7 @@ The new flag and the rows in the reply are new protocol.
 ## 8. Questions for the maintainer
 
 1. Should LEFT middle lookups (OUTER_CHAIN NULL rows) be in this step? Proposed yes, as the owner side is the same call with no group.
-2. Should the gate stay 26.10.1 if that version is still unreleased when this lands?
+2. Should the gate stay 26.10.2 if that version is still unreleased when this lands?
 3. Is the rows-in-the-reply design acceptable, rather than per-row TRANSID_AI with a counted CONF (§2)?
 
 ## 9. Implementation (2026-12-03; built and tested, see §9.5)
@@ -216,7 +216,7 @@ The new flag and the rows in the reply are new protocol.
   `ROWS_TO_SENDER_FLAG` 0x8, `OUTER_CHAIN_FLAG` 0x10, `KNOWN_FLAGS`,
   `keyEntryCorrWords(flags)`; the key entry and reply layout documented on
   `CteLookupBatchReq` and `CteLookupConf` (section 0 of a rows reply).
-- `include/ndb_version.h.in`: comment only, the 26.10.1 gate covers it.
+- `include/ndb_version.h.in`: comment only, the 26.10.2 gate covers it.
 - DBLQH (`Dblqh.hpp`, `DblqhMain.cpp`): `cteLookupBatchReqImpl` takes the
   new flags (no target state with ROWS_TO_SENDER), the correlation word of
   each key entry, and builds the rows; new `cteBatchRowsAttrInfoValid`

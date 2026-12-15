@@ -717,7 +717,7 @@ Optional, performance only:
   row's range goes to the fragments of its interval) is committed and
   tested (P-62d for its per-row path). F3 (the NDB API: a pushed root
   scan on the base key is pruned to its interval, and child scans send
-  the prune pattern with the interval flag, gated at 26.10.1) is
+  the prune pattern with the interval flag, gated at 26.10.2) is
   committed and tested (`ndb.ndb_partition_hash_fanout_spj`), with
   the DBSPJ fault matrix, a node failure and a rolling upgrade on
   interval scans (plan §9). F4 (pushed join aggregation over intervals)

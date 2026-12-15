@@ -2,7 +2,7 @@
 
 **Status: IMPLEMENTED and tested (2026-12-03; results recorded in
 08ae782fe59, measurements in §10).** Design
-approved 2026-12-03 with the proposals of §8 (gate 26.10.1; 64 keys per
+approved 2026-12-03 with the proposals of §8 (gate 26.10.2; 64 keys per
 signal, no slicing in v1; batched LEFT leaves keep T_BUFFER_ROW), except
 that, at the implementation's approval, CTE lookups in CTE bodies were
 moved to a later step: v1 batches main-query aggregation leaves only,
@@ -141,7 +141,7 @@ end, as for the hits, which already go to the owner's state today.
 
 ### 4.4 Version gate and signal scope
 
-- **Gate:** `NDBD_CTE_LOOKUP_BATCH_MIN_VERSION` = 26.10.1, the version being developed, like RONDB-1167's existence join gate (`ndb_version.h.in:1456`). It is checked by DBSPJ against every CTE owner node.
+- **Gate:** `NDBD_CTE_LOOKUP_BATCH_MIN_VERSION` = 26.10.2, the version being developed, like RONDB-1167's existence join gate (`ndb_version.h.in:1456`). It is checked by DBSPJ against every CTE owner node.
 - **GSN:** 987, with `MAX_GSN` raised and an entry in `SignalNames.cpp`.
 - **Scope:** CTE_LOOKUP_BATCH_REQ is `NDB_SCOPE_REMOTE_EXCEPT_DEBUG`, as CTE_LOOKUP_REQ is (`SignalScopes.hpp:165`), to be confirmed with the signal-scope audit.
 
@@ -191,7 +191,7 @@ end, as for the hits, which already go to the owner's state today.
 
 ## 8. Questions for the maintainer
 
-1. Is 26.10.1 the right gate version?
+1. Is 26.10.2 the right gate version?
 2. Is 64 keys per signal, without slicing in v1, acceptable?
 3. Should v1 include CTE lookups inside CTE bodies (feeding a CTE's aggregation)? The proposal included them, since the owner path is the same; at the implementation's approval (2026-12-03) they were moved to a later step, and `cte_lookup_plan_batching` leaves a lookup with an enclosing CTE (`m_cteId != RNIL`) per row.
 4. Should T_BUFFER_ROW stay on batched LEFT leaves in v1? The proposal keeps it and drops it later.
@@ -253,7 +253,7 @@ JOIN_AGG_NULL_ROW_REQ identity word.
   as for CTE_LOOKUP_REQ, so that a raw-signal block test can drive the
   malformed-request REFs.
 - `include/ndb_version.h.in`: `NDBD_CTE_LOOKUP_BATCH_MIN_VERSION` =
-  26.10.1, `ndbd_support_cte_lookup_batch`.
+  26.10.2, `ndbd_support_cte_lookup_batch`.
 - `src/kernel/blocks/trpman.cpp`: `distribute_signal` routes the GSN
   sent to V_QUERY as CTE_LOOKUP_REQ (without it the receiver drops the
   signal as TE_INVALID_SIGNAL).

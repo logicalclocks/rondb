@@ -8,7 +8,7 @@
 # a CTE scan reported only the end of its last batch, and the ranges the
 # index scan collected for the other batches were released unsent
 # (RONDB-1121 F18: 229 of 400 groups).  RonSQL refused the shape.  Since
-# DBSPJ reports the end of each batch of a CTE scan (26.10.1), RonSQL
+# DBSPJ reports the end of each batch of a CTE scan (26.10.2), RonSQL
 # runs an index scan below a CTE scan, INNER (A2), LEFT or anti (A3).
 #
 # The CTEs scanned have 25 to 1500 groups, so their scans take several

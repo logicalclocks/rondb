@@ -420,7 +420,7 @@ them, so each change shows in the result diff.
   (a control that must be accepted) and one with a column missing
   (20007 at the first parent row).
 - **F3 (2026-12-01, committed and tested):** the NDB API side.
-  `ndbd_support_spj_fanout_prune()` (`ndb_version.h.in`, 26.10.1) gates
+  `ndbd_support_spj_fanout_prune()` (`ndb_version.h.in`, 26.10.2) gates
   `SF_PRUNE_INTERVAL` (decision D1). Root: on a fanout table,
   `NdbQueryIndexScanOperationDefImpl::checkPrunable` takes the base-key
   prefix of an index whose first columns are the base-key columns (the
@@ -482,7 +482,7 @@ them, so each change shows in the result diff.
     the query ends, nothing is left open or leaked, and the join gives
     the reference result after the restart.
   - `ndb.ndb_partition_hash_fanout_spj_upgrade`: a rolling upgrade from
-    an `ndbmtd_v2` with fanout tables but before 26.10.1; the child scan
+    an `ndbmtd_v2` with fanout tables but before 26.10.2; the child scan
     stays unpruned while any old data node is connected and is pruned
     once both are upgraded, the pushed root is pruned in every phase,
     and the results do not change. It is skipped with another
