@@ -864,8 +864,8 @@ class Dblqh : public SimulatedBlock {
 //#define DEBUG_FRAGMENT_LOCK 1
 #define LOCK_LINE_MASK 2047
 //#define LOCK_LINE_MASK 511
-#define LOCK_READ_SPIN_TIME 60
-#define LOCK_WRITE_SPIN_TIME 60
+#define LOCK_READ_SPIN_TIME 60000
+#define LOCK_WRITE_SPIN_TIME 60000
 #ifdef DEBUG_FRAGMENT_LOCK
 #define DEB_FRAGMENT_LOCK(frag) debug_fragment_lock(frag, __LINE__)
 #else
