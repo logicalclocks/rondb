@@ -1,0 +1,117 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: the switch of every database quota across a data node
+# restart. "set quotas active" saves ActivateQuotas in the configuration of
+# every mgmd, so data node 1, restarted with the switch off, reads 0, not
+# the default 1, in DBLQH and in DBTC, and refuses no write of a database
+# over its memory quota. mgmd sends the saved value to the data node while
+# it waits not started, and a set reaches it there too, before its DBTC has
+# read its configuration. With the switch on again the writes are refused.
+#
+# The table has a replica on each data node, so every write reaches DBLQH
+# on data node 1. DUMP 101006 writes DBTC's flag to the cluster log.
+
+--exec $NDB_MGM -e "DATABASE QUOTA SET qr_db --in-memory-size=2" >> $NDB_TOOLS_OUTPUT
+CREATE DATABASE qr_db;
+CREATE TABLE qr_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+  CHARACTER SET latin1;
+--disable_query_log
+let $i = 0;
+let $refused = 0;
+while (!$refused)
+{
+  inc $i;
+  if ($i > 1000)
+  {
+    --die The memory quota of qr_db refused no insert
+  }
+  --error 0,1297
+  eval INSERT INTO qr_db.t1 VALUES ($i, REPEAT('a', 19000));
+  let $refused = $mysql_errno;
+}
+--enable_query_log
+--error 1297
+INSERT INTO qr_db.t1 VALUES (0, REPEAT('a', 19000));
+
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+
+# While a data node starts, mgmd sends it the saved value once it is
+# confirmed; the first mgmd logs what it sent.
+--perl
+use strict;
+my $log = "$ENV{MYSQLTEST_VARDIR}/mysql_cluster.1/ndb_mgmd.1/ndb_mgmd.log";
+my $offset = -s $log;
+system("$ENV{NDB_MGM} -e \"1 RESTART -n\" > /dev/null") == 0
+  or die "1 RESTART -n failed";
+system("$ENV{NDB_WAITER} --nowait-nodes=2 --not-started > /dev/null") == 0
+  or die "ndb_waiter failed";
+my $start = time();
+my $sent = 0;
+while (!$sent && time() - $start < 60) {
+  open(my $lh, '<', $log) or die "Cannot read $log: $!";
+  seek($lh, $offset, 0);
+  $sent = grep { /Sent ActivateQuotas=0 to data node 1,/ } <$lh>;
+  close($lh);
+  select(undef, undef, undef, 0.5) unless $sent;
+}
+print $sent ? "data node 1 got the saved value while not started\n"
+            : "data node 1 did NOT get the saved value while not started\n";
+EOF
+# A set reaches it there too, before its DBTC has read its configuration.
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+--exec $NDB_MGM -e "1 START" > /dev/null
+--exec $NDB_WAITER > /dev/null
+--source include/ndb_not_readonly.inc
+SELECT node_id, config_value FROM ndbinfo.config_values
+  WHERE config_param = 715 ORDER BY node_id;
+--let QUOTAS_ACTIVE = get
+--source suite/ndb_quota/include/quotas_active.inc
+--perl
+use strict;
+my $log = "$ENV{MYSQLTEST_VARDIR}/mysql_cluster.1/ndb_mgmd.1/ndb_mgmd.log";
+my $offset = -s $log;
+system("$ENV{NDB_MGM} -e \"1 DUMP 101006\" > /dev/null") == 0
+  or die "1 DUMP 101006 failed";
+my $start = time();
+my $seen_at;
+my %values;
+while (time() - $start < 30) {
+  open(my $lh, '<', $log) or die "Cannot read $log: $!";
+  seek($lh, $offset, 0);
+  %values = ();
+  for my $line (<$lh>) {
+    $values{$1} = 1
+      if $line =~ /Node 1: DBTC \d+: ActivateQuotas is (\d+)/;
+  }
+  close($lh);
+  $seen_at = time() if %values && !defined($seen_at);
+  last if defined($seen_at) && time() - $seen_at >= 2;
+  select(undef, undef, undef, 0.5);
+}
+print "DBTC on data node 1 after the restart: ActivateQuotas " .
+      (%values ? join(',', sort keys %values) : 'not reported') . "\n";
+EOF
+
+--disable_query_log
+let $j = 20;
+while ($j)
+{
+  inc $i;
+  eval INSERT INTO qr_db.t1 VALUES ($i, REPEAT('a', 19000));
+  dec $j;
+}
+--enable_query_log
+INSERT INTO qr_db.t1 VALUES (0, REPEAT('a', 19000));
+
+--let QUOTAS_ACTIVE = 1
+--source suite/ndb_quota/include/quotas_active.inc
+--error 1297
+INSERT INTO qr_db.t1 VALUES (-1, REPEAT('a', 19000));
+SELECT a FROM qr_db.t1 WHERE a IN (-1, 0) ORDER BY a;
+
+# Cleanup
+DROP DATABASE qr_db;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP qr_db" >> $NDB_TOOLS_OUTPUT
+--remove_file $NDB_TOOLS_OUTPUT

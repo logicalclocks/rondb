@@ -1,0 +1,5 @@
+!include suite/ndb_quota/my_1rpl.cnf
+
+# RONDB-1158: one data node, so that each quota is counted by one DBTC and
+# a table of one fragment takes one extent of the tablespace.
+# ActivateQuotas is left at its default, 1.
