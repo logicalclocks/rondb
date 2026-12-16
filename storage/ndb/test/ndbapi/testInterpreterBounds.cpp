@@ -127,8 +127,30 @@ static int
 buildMemRegProgram(NdbInterpretedCode *code, bool store, Uint32 width,
                    Uint64 offset)
 {
-  if (code->load_const_u16(1, 10) != 0 ||
-      code->load_const_u64(0, offset) != 0) {
+  /* The value of a store in register 1.  The stores check its type (the
+   * typed registers of 26.10): an 8 byte store takes a signed value, as
+   * load_const_u16 gives, the 1, 2 and 4 byte stores an unsigned one, as
+   * a read from memory gives.  The value is put at memory offset 0
+   * (register 2) and read from there; register 3 gets its size. */
+  static const char value[8] = { 10, 0, 0, 0, 0, 0, 0, 0 };
+  if (store && width < 8) {
+    if (code->load_const_u16(2, 0) != 0 ||
+        code->load_const_mem(2, 3, sizeof(value), value) != 0) {
+      return -1;
+    }
+    int load;
+    switch (width) {
+      case 1: load = code->read_uint8_to_reg_const(1, 0); break;
+      case 2: load = code->read_uint16_to_reg_const(1, 0); break;
+      default: load = code->read_uint32_to_reg_const(1, 0); break;
+    }
+    if (load != 0) {
+      return -1;
+    }
+  } else if (code->load_const_u16(1, 10) != 0) {
+    return -1;
+  }
+  if (code->load_const_u64(0, offset) != 0) {
     return -1;
   }
   int ret;
