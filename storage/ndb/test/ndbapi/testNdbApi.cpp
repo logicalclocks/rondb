@@ -7566,6 +7566,84 @@ int runUkCommittedReadCommitRace(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+int runSendReadsToQueryBlocks(NDBT_Context *ctx, NDBT_Step *step) {
+  // Error insert 8318 in DBTC: every key read that may use a query thread
+  // goes to the query block in the thread of the LDM that owns the row. At
+  // low load DBTC otherwise sends them all to the LDM block itself.
+  NdbRestarter restarter;
+  CHECK(restarter.insertErrorInAllNodes(8318) == 0);
+  return NDBT_OK;
+}
+
+int runLockedReadQueryThreadHashSize(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1178: a locked read that runs in a query block is in the
+  // transaction hash of the LDM that owns the fragment, where the LDM
+  // thread looks it up when ABORT arrives and takes it out at commit.
+  // Dblqh::getHashIndex took the bucket modulo the hash size of the
+  // executing block. A query block has TRANSID_HASH_SIZE (131072) buckets.
+  // An LDM has more when it has more operation records than that, and the
+  // query thread then put the read in another bucket than the one the LDM
+  // thread searches. ABORT did not find the read, answered ABORTED all the
+  // same, and the read kept its row lock for ever.
+  //
+  // This needs a cluster where an LDM's hash is larger than a query block's
+  // (the MTR wrapper ndb.ndb_query_thread_hash_size has one LDM thread and
+  // MaxNoOfLocalOperations=340000), DBTC on the node of the row (one data
+  // node) and error insert 8318. On another cluster the test passes without
+  // testing anything.
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  const int rows = (ctx->getNumRecords() < 16) ? ctx->getNumRecords() : 16;
+  HugoOperations hugoOps(*tab);
+  // The hash key is the low word of the transaction id XOR the DBTC
+  // operation record. The two hash sizes give different buckets only for a
+  // key of 131072 or more, and a new Ndb object counts its transaction ids
+  // from 0. Bits 16 and 17 give a key of at least 131072 as long as the
+  // DBTC operation record is below 65536.
+  const Uint64 highKeyBits = Uint64(3) << 16;
+
+  for (int rowNo = 0; rowNo < rows; rowNo++) {
+    // An exclusive read in a batch of its own runs in a query block, which
+    // puts it in the LDM's hash. The rollback sends ABORT to the LDM, which
+    // must find the read there and release its lock.
+    CHECK(hugoOps.startTransaction(ndb) == 0);
+    hugoOps.setTransactionId(hugoOps.getTransaction()->getTransactionId() |
+                             highKeyBits);
+    CHECK(hugoOps.pkReadRecord(ndb, rowNo, 1, NdbOperation::LM_Exclusive) ==
+          0);
+    CHECK(hugoOps.execute_NoCommit(ndb) == 0);
+    CHECK(hugoOps.execute_Rollback(ndb) == 0);
+    CHECK(hugoOps.closeTransaction(ndb) == 0);
+
+    // The update is a write and runs in the LDM thread. It gets the row
+    // lock at once if the read is gone. Otherwise it waits for the lock
+    // and fails with 266 after TransactionDeadlockDetectionTimeout.
+    CHECK(hugoOps.startTransaction(ndb) == 0);
+    CHECK(hugoOps.pkUpdateRecord(ndb, rowNo, 1, rowNo + 1) == 0);
+    const int res = hugoOps.execute_Commit(ndb);
+    if (res != 0) {
+      g_err << "Update of row " << rowNo << " failed with " << res
+            << ": the exclusive read that was rolled back kept its lock"
+            << endl;
+      hugoOps.closeTransaction(ndb);
+      return NDBT_FAILED;
+    }
+    CHECK(hugoOps.closeTransaction(ndb) == 0);
+
+    // The same read, committed. The LDM thread takes it out of the hash,
+    // from the bucket the query thread put it in.
+    CHECK(hugoOps.startTransaction(ndb) == 0);
+    hugoOps.setTransactionId(hugoOps.getTransaction()->getTransactionId() |
+                             highKeyBits);
+    CHECK(hugoOps.pkReadRecord(ndb, rowNo, 1, NdbOperation::LM_Exclusive) ==
+          0);
+    CHECK(hugoOps.execute_NoCommit(ndb) == 0);
+    CHECK(hugoOps.execute_Commit(ndb) == 0);
+    CHECK(hugoOps.closeTransaction(ndb) == 0);
+  }
+  return NDBT_OK;
+}
+
 int runSetRateQueueAbortErrorInsert(NDBT_Context *ctx, NDBT_Step *step) {
   // Error insert 8160 in DBTC: operations of a started transaction in a
   // rate-limited database are queued in the rate queue and their re-send is
@@ -8574,6 +8652,16 @@ TESTCASE("UkCommittedReadCommitRace",
   FINALIZER(runClearErrorInsert);
   FINALIZER(runClearTable);
   FINALIZER(dropUkOnPk);
+}
+TESTCASE("LockedReadQueryThreadHashSize",
+         "Check that the LDM thread finds a locked read that a query thread "
+         "put in its transaction hash when that hash is larger than the "
+         "query thread's own") {
+  INITIALIZER(runLoadTable);
+  INITIALIZER(runSendReadsToQueryBlocks);
+  STEP(runLockedReadQueryThreadHashSize);
+  FINALIZER(runClearErrorInsert);
+  FINALIZER(runClearTable);
 }
 TESTCASE("RateQueueAbortKeepsExecFlag",
          "Check that a transaction aborted as a read rate overflow while its "

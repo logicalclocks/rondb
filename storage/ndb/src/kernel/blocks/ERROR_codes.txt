@@ -200,11 +200,11 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       node-failure protocol); emits [JOIN_AGG_MERGE_HELD node=N iteration=I
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
-Next DBLQH 5155
+Next DBLQH 5174 (5155-5172 are used in 26.10)
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8319 (RonDB)
+Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -557,6 +557,16 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
       window in which a lock-free unique index lookup finds the index row
       committed but not yet the base row (error 627).
 
+5173: A query thread that aborts a locked read (626 for example) sends the
+      LQHKEYREF with JBA, which hands it to DBTC's thread at once, and
+      sleeps 50 ms before it releases the operation. DBTC and the API
+      get the time to send the next operation of the transaction to the
+      LDM thread, with the DBTC operation record of the read, while the
+      query thread is still in the signal. Used with 8324
+      (ndb.ndb_query_thread_read_miss, RONDB-1178). Set in the LDM
+      blocks, read by the query blocks through m_curr_lqh. Stays set
+      until cleared with error 0. (5155-5172 are used in 26.10.)
+
 5118: Escalate a replica-rowid-mismatch rejection (error 1245, TTL error 899
       hardening) to ndbabort on the detecting replica (autotest hard stop
       for layout-divergence tests)
@@ -751,6 +761,16 @@ DBTC query thread routing (RonDB)
       otherwise go to the LDM threads, so this is how a test runs reads in
       query blocks (ndb_ttl.ttl_query_thread_lock_queue). Stays set until
       cleared with error 0. (8310-8317 are used in 26.10.)
+
+8324: As 8318 for LQHKEYREQ, but to the query block of a third thread:
+      the first one in the round robin group of the LDM that is in
+      neither the LDM's thread nor the thread of the DBTC that sends the
+      request (the query block with the LDM instance's number if there
+      is none). A locked read is then in the transaction hash of the LDM
+      while another thread executes it, and DBTC can handle its reply
+      while that thread is still in the signal. Used with 5173
+      (ndb.ndb_query_thread_read_miss, RONDB-1178). Stays set until
+      cleared with error 0. (8319-8323 are used in 26.10.)
 
 
 TRPMAN

@@ -1,0 +1,9 @@
+# ndb_query_thread_read_miss needs one data node. Then DBTC is on the node
+# that executes each read, which is where ERROR_INSERT 8324 picks the query
+# block that runs it and where the LQHKEYREF of ERROR_INSERT 5173 reaches
+# DBTC without passing a transporter.
+!include suite/ndb/my.cnf
+
+[cluster_config.1]
+ndbd=
+NoOfReplicas=1

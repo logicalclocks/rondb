@@ -1,0 +1,12 @@
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT
+) ENGINE = NDB;
+# Send each locked read to a query block of another thread than the
+# LDM's, and hold that thread after it has sent LQHKEYREF
+# 20 transactions: an exclusive read of a row that does not exist,
+# then the insert of that row
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+20
+DROP TABLE t1;

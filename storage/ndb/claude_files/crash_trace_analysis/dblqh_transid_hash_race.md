@@ -133,6 +133,25 @@ LDM thread searches at commit and abort. `getHashIndex()` now uses
 `m_curr_lqh->ctransidHashSize`. In the crash above the sizes were equal: the
 LDM thread found the query thread's entry in the bucket it computed.
 
+## Tests
+
+The fixes are RONDB-1178. Both tests need a debug build and one data node,
+so that DBTC is on the node that runs the read.
+
+- `ndb.ndb_query_thread_read_miss` (SQL): 20 transactions that read a
+  missing row with `FOR UPDATE` and then insert it. At low load DBTC sends
+  every read to the LDM threads, so error insert 8324 sends the locked read
+  to the query block of a third thread, and error insert 5173 makes that
+  thread send the LQHKEYREF with JBA and sleep 50 ms before it releases the
+  read. Without the fix the insert stops the node.
+- `ndb.ndb_query_thread_hash_size` (the `LockedReadQueryThreadHashSize` case
+  of `testNdbApi`): one LDM with 340000 local operations, so that its hash
+  has at least 136000 buckets against the 131072 of a query block. The case sets
+  high bits in its transaction ids, because the buckets differ only for a
+  hash key of 131072 or more. An exclusive read in a query block (error
+  insert 8318) is rolled back and the row updated. Without the fix the
+  update waits for the lock of the read and fails with 266.
+
 ## What it was not
 
 The first idea was that replicas had become inconsistent during a node

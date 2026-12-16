@@ -32,6 +32,7 @@
 #include <util/rondb_hash.hpp>
 
 #include <ndb_version.h>
+#include <NdbSleep.h>
 #include <signaldata/GetCpuUsage.hpp>
 #include <signaldata/AccFrag.hpp>
 #include <signaldata/AccKeyReq.hpp>
@@ -16180,8 +16181,27 @@ void Dblqh::continueAfterLogAbortWriteLab(
       {
         signal->m_send_wakeups++;
       }
-      sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal, 
-                 LqhKeyRef::SignalLength, JBB);
+#ifdef ERROR_INSERT
+      if (m_is_query_block && m_curr_lqh->ERROR_INSERT_VALUE == 5173) {
+        /**
+         * A query thread aborts a locked read. The error insert is set in
+         * the LDM blocks only, and m_curr_lqh is the LDM that owns the
+         * fragment. Send the LQHKEYREF with JBA, which hands it to DBTC's
+         * thread at once, and hold this thread before it releases the
+         * operation. DBTC and the API get the time to send the next
+         * operation of the transaction to the LDM thread while this thread
+         * is still in the signal.
+         */
+        jam();
+        sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal,
+                   LqhKeyRef::SignalLength, JBA);
+        NdbSleep_MilliSleep(50);
+      } else
+#endif
+      {
+        sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal,
+                   LqhKeyRef::SignalLength, JBB);
+      }
     } else {
       ndbrequire(refToNode(regTcPtr->clientBlockref) == cownNodeid &&
                  refToInstance(regTcPtr->clientBlockref) == instance());
