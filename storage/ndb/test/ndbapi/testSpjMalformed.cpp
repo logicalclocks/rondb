@@ -61,7 +61,7 @@
  * ranges whose parameter blocks run past the parameter area of the
  * program, or whose header lengths wrap in 32 bits, which DBTUP refuses
  * (RONDB-1124).  DBTUP reads parameter blocks only for a scan from DBSPJ,
- * so the block cases run under error insert 4047, which has it read them
+ * so the block cases run under error insert 4048, which has it read them
  * for this scan as well (data nodes built with ERROR_INSERT only).
  * P-49 is an NDB API range scan with two ranges whose program calls a
  * subroutine, which must return the rows of both ranges: DBTUP read the
@@ -1389,7 +1389,7 @@ class SpjMalformedChecker {
   static constexpr Uint32 kTotalLenError = 882;  /* ZTOTAL_LEN_ERROR */
   /* DBTUP reads the parameter area of a scan not from DBSPJ as one
    * parameter block per range (P-46, ERROR_codes.txt). */
-  static constexpr int kParamBlocksInsert = 4047;
+  static constexpr int kParamBlocksInsert = 4048;
 
   Reply sendInterpretedRead(const std::vector<Uint32> &attrInfo) {
     return sendInterpretedRead(attrInfo, m_tableId, m_schemaVersion);
@@ -1587,7 +1587,7 @@ class SpjMalformedChecker {
    * (scanCopyAttrinfo).  DBSPJ writes one block per range,
    * [blockLen][blockLen - 1 words].  This scan comes from DBTC, so its
    * parameter area is the subroutine region of the program, used whole
-   * for every range (P-49), unless error insert 4047 has DBTUP read it as
+   * for every range (P-49), unless error insert 4048 has DBTUP read it as
    * blocks, whose lengths the API then writes. */
   static std::vector<Uint32> rangeScanProgram(
       const std::vector<Uint32> &params) {
@@ -1627,7 +1627,7 @@ class SpjMalformedChecker {
      * Only DBSPJ writes parameter blocks, and DBTUP now reads them only
      * for a scan from DBSPJ: for this scan from DBTC the parameter area
      * is the subroutine region of the program, whatever its words are
-     * (P-49).  So P-46a and P-46b run under error insert 4047, which has
+     * (P-49).  So P-46a and P-46b run under error insert 4048, which has
      * DBTUP read this scan's area as blocks, and the control runs once
      * more under it.  The insert needs data nodes built with
      * ERROR_INSERT; MTR runs this program from the same build as the
@@ -1680,7 +1680,7 @@ class SpjMalformedChecker {
     } else {
       blocksControl =
           sendInterpretedRangeScan(indexId, indexVersion, controlProgram);
-      printReply("CONTROL under error insert 4047 (the two well-formed "
+      printReply("CONTROL under error insert 4048 (the two well-formed "
                  "blocks read as blocks)",
                  blocksControl);
       for (int i = 0; i < 2; i++) {

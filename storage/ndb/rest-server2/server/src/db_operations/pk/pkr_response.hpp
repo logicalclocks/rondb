@@ -62,6 +62,9 @@ class PKRResponse {
   Uint32 m_tail_base = 0;       // virtual stream offset of m_tail byte 0
 
   RS_Status Spill();
+  /* The column table entry of slot: value length, value address, isNULL,
+   * data type. */
+  Uint32 *ColumnEntry(Uint32 slot);
   RS_Status Append_cstring(const char *str, Uint32 len);
   RS_Status SetColumnDataInt(const char *value, Uint32 type, Uint32 len);
   RS_Status Overflow(const char *what, Uint64 required);
@@ -116,18 +119,23 @@ class PKRResponse {
   RS_Status Append_iu24(Uint32 num);
   RS_Status Append_f32(float num);
   RS_Status Append_d64(double num);
-  RS_Status Append_string(std::string value, Uint32 type);
+  /* DATETIME2, TIME2 and DECIMAL values as NDB stores them in a row, as
+   * the text MySQL's SELECT returns. DECIMAL bytes that are not a valid
+   * decimal of that precision and scale are an error. */
+  RS_Status Append_datetime2(const unsigned char *bin, Uint32 precision);
+  RS_Status Append_time2(const unsigned char *bin, Uint32 precision);
+  RS_Status Append_decimal(const void *bin, int bin_len, int precision,
+                           int scale);
   RS_Status Append_bin(const char *buffer, Uint32 value_len, Uint32 type);
   /* Convert a CHAR/VARCHAR value to utf8mb4, trim it when asked, JSON-escape
    * it, and append it as one bounded value. */
   RS_Status Append_char(const char *from_buffer, Uint32 from_buffer_len,
                         CHARSET_INFO *from_cs, bool trim_spaces);
-  /* The conversion, trimming and escaping of Append_char without the
-   * capacity check: the escaped text in out. Used for TEXT values, which
-   * are then written with AppendRawWithSpill. */
+  /* The conversion and escaping of Append_char without the capacity check:
+   * the escaped text in out. Used for TEXT values, which are then written
+   * with AppendRawWithSpill. */
   RS_Status FormatChar(const char *from_buffer, Uint32 from_buffer_len,
-                       CHARSET_INFO *from_cs, bool trim_spaces,
-                       std::string &out);
+                       CHARSET_INFO *from_cs, std::string &out);
 };
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKR_RESPONSE_HPP_

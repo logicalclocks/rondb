@@ -25,6 +25,7 @@
 #include "pk_data_structs.hpp"
 #include "ronsql_data_structs.hpp"
 #include "feature_store_data_structs.hpp"
+#include "feature_store_scan_data_structs.hpp"
 
 #define SIMDJSON_VERBOSE_LOGGING 0
 #include <simdjson.h>
@@ -57,6 +58,9 @@ class JSONParser {
  public:
   JSONParser();
   std::unique_ptr<char[]> &get_buffer();
+  // Copies a request body of at most Internal.MaxHttpReqSize bytes into the
+  // buffer and NUL-terminates it.
+  void copy_request(const char *body, size_t length);
   RS_Status pk_parse(simdjson::padded_string_view, PKReadParams &);
   RS_Status batch_parse(simdjson::padded_string_view, std::vector<PKReadParams> &);
   RS_Status batch_parse_delete(simdjson::padded_string_view, std::vector<PKReadParams> &);
@@ -72,6 +76,9 @@ class JSONParser {
   RS_Status batch_feature_store_parse(
     simdjson::padded_string_view,
     feature_store_data_structs::BatchFeatureStoreRequest &);
+  RS_Status feature_store_scan_parse(
+    simdjson::padded_string_view,
+    feature_store_data_structs::FeatureStoreScanRequest &);
 };
 
 extern JSONParser* jsonParsers;

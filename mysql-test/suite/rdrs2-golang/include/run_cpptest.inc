@@ -119,12 +119,31 @@ my @cpp_tests = ('process_setup_test',        # RONDB-1144 THP opt-out,
                                               # the real encoders (cluster-free)
                  'buffer_chain_test',         # RONDB-1144 buffer chain and
                                               # spill path (cluster-free)
+                 'json_parser_test',          # RONDB-1152 bodies rejected
+                                              # before a document exists
+                                              # (cluster-free)
+                 'avro_json_test',            # RONDB-1165 native Avro
+                                              # decoder vs Go and Apache Avro,
+                                              # fallback to Go (cluster-free)
+                 'parallel_for_test',         # RONDB-1165 parallel decode
+                                              # pool (cluster-free)
+                 'read_window_test',          # RONDB-1165 read window byte
+                                              # cap estimate (cluster-free)
+                 'time_util_test',            # RONDB-1169 TIMESTAMP2 to text,
+                                              # concurrent (cluster-free)
+                 'float_format_test',         # RONDB-1170 DOUBLE/FLOAT text
+                                              # as SELECT (cluster-free)
+                 'pk_value_unescape_test',    # RONDB-1171 \u escapes in PK
+                                              # values (cluster-free)
+                 'pkr_append_test',           # RONDB-1172 column text without
+                                              # operator new (cluster-free)
                  'probe_server_http_test',    # probe-port HTTP conformance
                                               # (cluster-free, fast)
                  'error_handling_test',       # pure error-classification tests
                  'reconnect_test',            # RONDB-1104 reconnection cycle
                  'api_key_test',
                  'feature_store_test',
+                 'feature_store_scan_test',
                  'probe_server_cluster_test'  # probe-port startup contract +
                                               # /health under contention
                 );
@@ -139,6 +158,12 @@ foreach my $dir ('runtime_output_directory', 'bin') {
         push(@bin_candidates, File::Spec->catdir($bindir, $dir, $cfg));
     }
 }
+
+# avro_json_test checks every Hopsworks Avro schema shape against values
+# encoded by the Apache Avro library, from a file in the source tree.
+$ENV{'AVRO_JSON_HOPSWORKS_CASES'} =
+  File::Spec->catfile($MYSQL_BASEDIR, 'storage', 'ndb', 'rest-server2',
+                      'server', 'test', 'avro_json_hopsworks_cases.jsonl');
 
 log_line("## C++ tests\n");
 foreach my $test (@cpp_tests) {

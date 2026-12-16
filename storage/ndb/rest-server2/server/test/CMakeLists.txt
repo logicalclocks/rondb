@@ -76,6 +76,11 @@ NDB_ADD_EXECUTABLE(probe_server_cluster_test probe_server_cluster_test.cpp
 NDB_ADD_EXECUTABLE(process_setup_test process_setup_test.cpp
                    STATIC_NDBCLIENT)
 
+# RONDB-1142: feature_store_scan pure-logic tests (PK fast-path rewrite,
+# table-scan policy). Cluster-free.
+NDB_ADD_EXECUTABLE(feature_store_scan_test feature_store_scan_test.cpp
+                   STATIC_NDBCLIENT)
+
 TARGET_LINK_LIBRARIES(
   process_setup_test
   gtest_main
@@ -98,8 +103,74 @@ NDB_ADD_EXECUTABLE(limits_test limits_test.cpp
 NDB_ADD_EXECUTABLE(buffer_chain_test buffer_chain_test.cpp
                    STATIC_NDBCLIENT)
 
+# RONDB-1152: request bodies the JSON parser rejects before it has a
+# document. Cluster-free.
+NDB_ADD_EXECUTABLE(json_parser_test json_parser_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1169: TIMESTAMP2 to text, single-threaded and concurrent.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(time_util_test time_util_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1170: DOUBLE and FLOAT column text equals MySQL's SELECT text.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(float_format_test float_format_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1171: \uXXXX escapes in primary-key values decode to UTF-8;
+# malformed ones are rejected. Cluster-free.
+NDB_ADD_EXECUTABLE(pk_value_unescape_test pk_value_unescape_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1172: DATETIME, TIME, DECIMAL, integer and CHAR/VARCHAR column text
+# as MySQL's SELECT, written without operator new. Cluster-free.
+NDB_ADD_EXECUTABLE(pkr_append_test pkr_append_test.cpp
+                   STATIC_NDBCLIENT)
+
 TARGET_LINK_LIBRARIES(
   buffer_chain_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  json_parser_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  time_util_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+  pthread
+)
+
+TARGET_LINK_LIBRARIES(
+  float_format_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  pk_value_unescape_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+
+TARGET_LINK_LIBRARIES(
+  pkr_append_test
   gtest_main
   ndbgeneral
   rdrs2_lib
@@ -169,6 +240,14 @@ TARGET_LINK_LIBRARIES(
   ${GTEST_LIBRARIES}
 )
 
+TARGET_LINK_LIBRARIES(
+  feature_store_scan_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+  pthread
+)
+
 # Only tests that need no cluster are CTest tests. api_key_test,
 # feature_store_test, reconnect_test and probe_server_cluster_test need a
 # running cluster, mysqld and the databases the Go suite creates in
@@ -182,6 +261,11 @@ add_test(NAME process_setup_test COMMAND process_setup_test)
 add_test(NAME buffer_manager_test COMMAND buffer_manager_test)
 add_test(NAME limits_test COMMAND limits_test)
 add_test(NAME buffer_chain_test COMMAND buffer_chain_test)
+add_test(NAME time_util_test COMMAND time_util_test)
+add_test(NAME float_format_test COMMAND float_format_test)
+add_test(NAME pk_value_unescape_test COMMAND pk_value_unescape_test)
+add_test(NAME pkr_append_test COMMAND pkr_append_test)
+add_test(NAME feature_store_scan_test COMMAND feature_store_scan_test)
 add_test(NAME error_handling_test COMMAND error_handling_test)
 # DECIMAL ParseOnly remains cluster-free; execution cases run through MTR.
 add_test(NAME ronsql_parser_oom_test COMMAND ronsql_oom_test
@@ -196,3 +280,46 @@ add_test(NAME ronsql_parser_access_test COMMAND ronsql_oom_test
 add_test(NAME ronsql_http_code_test COMMAND ronsql_oom_test
          --gtest_filter=RonSQLHttpCode.*)
 add_test(NAME probe_server_http_test COMMAND probe_server_http_test)
+
+# Native Avro -> JSON transcoder: against the Go layer and the Apache Avro
+# library, and its fallback to the Go layer. Cluster-free.
+NDB_ADD_EXECUTABLE(avro_json_test avro_json_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  avro_json_test
+  gtest_main
+  ndbgeneral
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+# Where the checked-in Apache Avro cases (avro_json_hopsworks_cases.jsonl)
+# are, when AVRO_JSON_HOPSWORKS_CASES does not say.
+target_compile_definitions(avro_json_test PRIVATE
+  AVRO_JSON_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME avro_json_test COMMAND avro_json_test)
+
+# Helper pool that decodes the rows of a batch feature or feature store
+# scan request in parallel.
+NDB_ADD_EXECUTABLE(parallel_for_test parallel_for_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  parallel_for_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME parallel_for_test COMMAND parallel_for_test)
+
+# The estimate behind the read window's byte cap (MaxBytesPerNdbExecute).
+NDB_ADD_EXECUTABLE(read_window_test read_window_test.cpp
+                   STATIC_NDBCLIENT)
+
+TARGET_LINK_LIBRARIES(
+  read_window_test
+  gtest_main
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+)
+add_test(NAME read_window_test COMMAND read_window_test)

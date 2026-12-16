@@ -1,0 +1,17 @@
+# ndb_query_thread_hash_size needs an LDM whose transaction hash is larger
+# than that of a query block, and one data node.
+#
+# A query block has TRANSID_HASH_SIZE (131072) buckets. An LDM has as many
+# buckets as it reserves operation records when that is more, and it
+# reserves 40% of its share of MaxNoOfLocalOperations. With one LDM thread
+# and 340000 local operations that is 136000 records.
+#
+# With one data node DBTC is on the node that executes each read, which is
+# where ERROR_INSERT 8318 sends the read to a query block.
+!include suite/ndb/my.cnf
+
+[cluster_config.1]
+ndbd=
+NoOfReplicas=1
+ThreadConfig=main,rep,recv,ldm={count=1}
+MaxNoOfLocalOperations=340000

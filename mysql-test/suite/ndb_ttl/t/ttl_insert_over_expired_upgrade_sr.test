@@ -1,0 +1,97 @@
+# ==========================================================================
+# Upgrade to 26.02.17 with a system restart: an insert over an expired row
+# of a TTL table
+#
+# See ttl_insert_over_expired_upgrade for the rolling upgrade and for what
+# changed in 26.02.17: an insert over an expired row used to keep the
+# columns it does not set, and now resets them to NULL or their default
+# value. A data node writes to its REDO log which of the two the insert did
+# (ZINSERT_TTL, or ZINSERT_TTL_V2 for the new way), and a restart must
+# repeat exactly that.
+#
+# Here all data nodes stop on the old version (ndbmtd_v2) and start on the
+# new one. No node has anything to copy from, so every row comes from the
+# node's own REDO log:
+#
+#   1. Old version: 16 rows that set every column (a=7, b='old', c=8)
+#      expire, and the 16 keys are inserted again naming only the key and
+#      the TTL column. The new rows have the expired rows' values.
+#   2. All nodes stop and start on the new version, which replays the REDO
+#      log of the old version. The rows must be the same as before: the new
+#      version must not reset their columns during the replay.
+#   3. New version: the same with 16 other keys. These rows have a=5
+#      (default), b=NULL and c=9 (default).
+#   4. All nodes stop and start again. The REDO log now has the inserts of
+#      step 3 as ZINSERT_TTL_V2. Both sets of rows must be unchanged.
+#
+# The column "phase" of the result is 1 for the rows of step 1 and 2 for
+# the rows of step 3.
+#
+# How to run: copy the ndbmtd of the old version (26.02.16) to the directory
+# of the new ndbmtd under the name ndbmtd_v2, and start mtr with
+# MTR_RONDB_V2=1 in the environment. The test is skipped without that.
+# ==========================================================================
+
+--source include/have_ndb.inc
+--source include/have_ndbmtd_v2.inc
+--source suite/ndb_ttl/include/ttl_upgrade_old_data_nodes.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+
+CREATE TABLE test.t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+
+--echo #
+--echo # Both data nodes run the old version
+--echo #
+--let $ioe_table = test.t1
+--let $ioe_first_id = 101
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Stop all data nodes and start them on the new version: it replays
+--echo # the old version's REDO log
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "ALL RESTART -N" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "ALL START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--let $ttl_restart_table = test.t1
+--source suite/ndb_ttl/include/ttl_wait_after_system_restart.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Both data nodes run the new version
+--echo #
+--let $ioe_table = test.t1
+--let $ioe_first_id = 201
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Stop all data nodes and start them again: the new version replays
+--echo # its own REDO log
+--echo #
+--exec $NDB_MGM -e "ALL RESTART -N" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "ALL START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--let $ttl_restart_table = test.t1
+--source suite/ndb_ttl/include/ttl_wait_after_system_restart.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+DROP TABLE test.t1;
+
+# The data nodes run the new version now. Make mtr start a new cluster after
+# the test, also when the same test is run again.
+--source include/force_restart.inc

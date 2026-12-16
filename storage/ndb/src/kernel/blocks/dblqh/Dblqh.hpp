@@ -1064,8 +1064,8 @@ class Dblqh : public SimulatedBlock {
 //#define DEBUG_FRAGMENT_LOCK 1
 #define LOCK_LINE_MASK 2047
 //#define LOCK_LINE_MASK 511
-#define LOCK_READ_SPIN_TIME 60
-#define LOCK_WRITE_SPIN_TIME 60
+#define LOCK_READ_SPIN_TIME 60000
+#define LOCK_WRITE_SPIN_TIME 60000
 #ifdef DEBUG_FRAGMENT_LOCK
 #define DEB_FRAGMENT_LOCK(frag) debug_fragment_lock(frag, __LINE__)
 #else
@@ -2933,6 +2933,10 @@ class Dblqh : public SimulatedBlock {
     Uint32 tmp_ring_buffer_size;
     Uint32 tmp_ring_idx_col_no;
     Uint32 tmp_ring_meta_col_no;
+    /* TTL is defined on this table itself (see also Dblqh::is_ttl_table) */
+    bool isTTLEnabled() const {
+      return (m_ttl_sec != RNIL && m_ttl_col_no != RNIL);
+    }
   };  // Size 100 bytes
   typedef Ptr<Tablerec> TablerecPtr;
   bool is_ttl_table(Uint32 table_id);
@@ -3138,6 +3142,10 @@ class Dblqh : public SimulatedBlock {
     {
     }
     Uint64 fragmentptr;
+    /* The raw user id of a user-tagged operation, RNIL64 when untagged
+     * (a raw Uint32 id can never equal RNIL64). Resolved at charge time
+     * in update_rate_usage; a pool index cached at setup could outlive a
+     * concurrent USER DROP. */
     Uint64 m_user_ptr_i;
     Dbacc::Operationrec *accConnectPtrP;
     Dbtup::Operationrec *tupConnectPtrP;
@@ -3292,7 +3300,17 @@ class Dblqh : public SimulatedBlock {
        * same-owner duplicate check, so genuine recovery/replication replays stay
        * exempt while an ordinary same-transaction duplicate is still rejected.
        */
-      OP_TTL_OWNER_CHECK_BYPASS = 0x200
+      OP_TTL_OWNER_CHECK_BYPASS = 0x200,
+      /*
+       * TTL related: if this insert lands on an existing row and becomes
+       * ZINSERT_TTL, DBTUP runs it with insert semantics: every column the
+       * insert does not set becomes NULL or gets its default value, where
+       * the in-place update kept the expired row's value. Set in
+       * execLQHKEYREQ: decided there by the first DBLQH of the replica
+       * chain, taken from the LQHKEYREQ on the other replicas and when the
+       * REDO log is executed. Written to the REDO log as ZINSERT_TTL_V2.
+       */
+      OP_TTL_INSERT_AS_INSERT = 0x400
     };
     Uint32 m_flags;
     LogPartRecord *m_log_part_ptr_p;
@@ -4112,6 +4130,7 @@ private:
                        const TcConnectionrec *);
   void sendPackedSignal(Signal *signal, struct PackedWordsContainer *container);
   void cleanUp(Signal *signal, TcConnectionrecPtr);
+  void cleanUpNoDeleteTransidHash(Signal *signal, TcConnectionrecPtr);
   void sendAttrinfoLoop(Signal *signal);
   void sendAttrinfoSignal(Signal *signal);
   void sendLqhAttrinfoSignal(Signal *signal);
@@ -5322,6 +5341,36 @@ public:
     return ndbd_replica_rowid_forwarding(getNodeInfo(nodeId).m_version);
   }
 
+  /*
+   * TTL related: insert semantics for an insert over an expired row (see
+   * execLQHKEYREQ and ndbd_ttl_insert_as_insert). True when every replica
+   * after this one in the operation's chain runs a version that supports
+   * it. A node id that cannot be looked up counts as not supporting.
+   */
+  bool ttl_insert_as_insert_node_supported(Uint32 nodeId) const {
+    if (nodeId == 0 || nodeId >= MAX_NDB_NODES) {
+      return false;
+    }
+    return ndbd_ttl_insert_as_insert(getNodeInfo(nodeId).m_version);
+  }
+  bool ttl_insert_as_insert_supported(const TcConnectionrec *regTcPtr) const {
+    const Uint32 laterReplicas =
+        Uint32(regTcPtr->lastReplicaNo) - Uint32(regTcPtr->seqNoReplica);
+    if (laterReplicas >= 1 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nextReplica)) {
+      return false;
+    }
+    if (laterReplicas >= 2 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nodeAfterNext[0])) {
+      return false;
+    }
+    if (laterReplicas >= 3 &&
+        !ttl_insert_as_insert_node_supported(regTcPtr->nodeAfterNext[1])) {
+      return false;
+    }
+    return true;
+  }
+
   void evict(LogPartRecord::RedoPageCache &, Uint32 cnt,
              LogPartRecord *logPartPtrP);
   void do_evict(LogPartRecord::RedoPageCache &, Ptr<RedoCacheLogPageRecord>,
@@ -5442,6 +5491,7 @@ public:
       m_last_rep_disk_space_page32k = 0;
       m_is_memory_quota_exceeded = false;
       m_is_disk_quota_exceeded = false;
+      m_report_deferred = false;
       m_continue_delay = 0;
       m_memory_report_limit = 0;
       m_disk_space_report_limit = 0;
@@ -5469,6 +5519,8 @@ public:
 
     bool m_is_memory_quota_exceeded;
     bool m_is_disk_quota_exceeded;
+    /* A report the full buffer turned away; execSEND_PACKED retries it. */
+    bool m_report_deferred;
 
     Uint32 m_memory_report_limit;
     Uint32 m_disk_space_report_limit;
@@ -5488,7 +5540,8 @@ public:
   typedef Ptr64<DatabaseRecord> DatabaseRecordPtr;
   typedef RecordPool64<RWPool64<DatabaseRecord> > DatabaseRecord_pool;
   DatabaseRecord_pool m_databaseRecordPool;
-  DL64HashTable<DatabaseRecord_pool, DatabaseRecord> m_databaseRecordHash;
+  typedef DL64HashTable<DatabaseRecord_pool, DatabaseRecord> DatabaseRecord_hash;
+  DatabaseRecord_hash m_databaseRecordHash;
   NdbMutex m_database_hash_mutex;
   void lock_database_hash()
   {
@@ -5513,6 +5566,12 @@ public:
   SendDatabaseQuotaRep *c_send_database_quota_rec;
   Uint32 c_send_database_quota_rep_file_size;
   Uint32 m_num_send_database_quota_rep;
+  /* Records with m_report_deferred set, retried after each drain. */
+  Uint32 m_num_deferred_quota_reports;
+  /* Hash bucket where the retry walk last stopped on a full buffer: the
+   * next walk starts there, so a record turned away twice is reached
+   * before any record deferred after it. */
+  Uint64 m_deferred_walk_bucket;
   bool m_restart_completed;
 
   struct MonotonicCounters {
@@ -6294,7 +6353,7 @@ private:
                                Int32 num_32k_pages,
                                Uint32 line,
                                Uint32 pageId);
-  void update_rate_usage(Uint32 tableId, Uint64 databasePtrI, Uint32 added_rate);
+  void update_rate_usage(Uint32 tableId, Uint64 userId, Uint32 added_rate);
   void send_database_quota_rep(DatabaseRecordPtr dbPtr, NDB_TICKS);
   Uint32 get_delay(Uint32 tableId);
   void change_report_limits(DatabaseRecord *dbPtrP,

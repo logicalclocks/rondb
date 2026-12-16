@@ -82,7 +82,7 @@ DeserialiseComplexFeature(std::vector<Uint8> &value,
         std::make_shared<RestErrorCode>(json_status.message, json_status.http_code),
         std::vector<char>{});
   }
-  return std::make_tuple(nullptr, json.value());
+  return std::make_tuple(nullptr, std::move(*json));
 }
 
 template <typename T>

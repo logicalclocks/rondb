@@ -1,0 +1,148 @@
+# ==========================================================================
+# Rolling upgrade to 26.02.17: an insert over an expired row of a TTL table
+#
+# An insert on a TTL table can land on an expired row that is not purged
+# yet, and the data nodes then run it as an update of that row. Data nodes
+# before 26.02.17 keep every column that the insert does not set, so the
+# new row reads back the expired row's values. From 26.02.17 those columns
+# become NULL or get their default value, but only when every replica of
+# the row is on a data node that does the same (ndbd_ttl_insert_as_insert()
+# in ndb_version.h). The primary replica decides and passes the decision on
+# in LQHKEYREQ, so the replicas of a row never differ. A data node also
+# writes the decision to its REDO log (ZINSERT_TTL_V2), so that a restart
+# repeats what the insert did and not what the restarted version would do.
+#
+# The cluster starts with both data nodes on ndbmtd_v2, the old version.
+# In each of the three states of the upgrade the test inserts 16 rows that
+# set every column (a=7, b='old', c=8), waits until they are expired, and
+# inserts the 16 keys again naming only the key and the TTL column:
+#
+#   both nodes old      the new rows have the expired rows' values
+#   node 1 new, 2 old   the same. t2 is created in this state, so each node
+#                       is the primary replica of some of its rows: a new
+#                       primary with an old backup, and an old primary with
+#                       a new backup
+#   both nodes new      the new rows have a=5 (default), b=NULL and c=9
+#                       (default)
+#
+# The column "phase" of the result is the state a row was written in. The
+# rows of an earlier state must stay as they are in the later states.
+#
+# Each node is restarted to the new version right after a write, so that it
+# recovers the rows from the REDO log the old version wrote:
+#   node 1   the inserts of the first state, written by the old version
+#   node 2   the inserts of the second state, written by the old version as
+#            primary and as backup replica
+#   node 1   the inserts of the third state, written by the new version
+# While one node is stopped the other one serves all rows, so the reads
+# with one node stopped show each node's own replicas, the recovered ones
+# included.
+#
+# How to run: copy the ndbmtd of the old version (26.02.16) to the directory
+# of the new ndbmtd under the name ndbmtd_v2, and start mtr with
+# MTR_RONDB_V2=1 in the environment. The test is skipped without that.
+# ==========================================================================
+
+--source include/have_ndb.inc
+--source include/have_ndbmtd_v2.inc
+--source suite/ndb_ttl/include/ttl_upgrade_old_data_nodes.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+
+CREATE TABLE test.t1 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+
+--echo #
+--echo # Both data nodes run the old version
+--echo #
+--let $ioe_table = test.t1
+--let $ioe_first_id = 101
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Restart node 1 on the new version: it replays the old version's
+--echo # REDO log
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Node 1 runs the new version, node 2 the old one
+--echo #
+CREATE TABLE test.t2 (id INT PRIMARY KEY, ttl_col DATETIME, a INT DEFAULT 5, b VARCHAR(10), c INT NOT NULL DEFAULT 9) ENGINE=NDB COMMENT="NDB_TABLE=TTL=2@ttl_col";
+
+--let $ioe_table = test.t1
+--let $ioe_first_id = 201
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+--let $ioe_table = test.t2
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Stop node 2 and bring it back on the new version. While it is
+--echo # stopped the rows are node 1's replicas, phase 1 as node 1 recovered
+--echo # it from the old version's REDO log
+--echo #
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Both data nodes run the new version
+--echo #
+--let $ioe_table = test.t1
+--let $ioe_first_id = 301
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+--let $ioe_table = test.t2
+--source suite/ndb_ttl/include/ttl_insert_over_expired_rows.inc
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--echo #
+--echo # Node 1 stopped: the rows are node 2's replicas, phase 2 as node 2
+--echo # recovered it from the old version's REDO log
+--echo #
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Node 2 stopped: the rows are node 1's replicas, phase 3 as node 1
+--echo # recovered it from the REDO log of the new version
+--echo #
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t1 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+SELECT id DIV 100 AS phase, a, b, c, COUNT(*) AS n FROM test.t2 GROUP BY phase, a, b, c ORDER BY phase, a, b, c;
+
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+DROP TABLE test.t1, test.t2;
+
+# The data nodes run the new version now. Make mtr start a new cluster after
+# the test, also when the same test is run again.
+--source include/force_restart.inc

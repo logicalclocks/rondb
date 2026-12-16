@@ -136,7 +136,7 @@ New error codes and inserts added by these fixes:
   word short in `buildCteLinkedBuffer` (testCteProtocol OV-3);
 - error insert DBLQH 5163 (`8ce1fe1b401`): one aggregate group counted in
   the COMPLETE_CONF but not sent (testJoinAggNdbApi Test 25);
-- error insert DBTUP 4047 (`bb2930940bb`): read the parameter area of a
+- error insert DBTUP 4048 (`bb2930940bb`, 4047 until the merge of 26.02): read the parameter area of a
   scan that is not from DBSPJ as per-range blocks all the same (P46);
 - error insert DBTC 8320 (`81e0f764713`): send the pure EndOfData of a
   join aggregation twice, as DBTC does when a close crosses it
@@ -276,7 +276,7 @@ and what of that was fixed on 2026-11-25:
     range 2 on (so did upstream WL#14388, within the section) and failed
     with 882. DBTUP now takes per-range blocks only for a SCAN_FRAGREQ
     from DBSPJ; any other scan runs every range with the whole area.
-    Test: P49; P46 keeps its block checks under error insert 4047.
+    Test: P49; P46 keeps its block checks under error insert 4048.
   - `1b5a0262a58`: DBSPJ refuses API words for header word 4 (the
     subroutine part of a PI_ATTR_INTERPRET program, 20005; a pattern of
     an NI_ATTR_INTERPRET node without NI_ATTR_LINKED, 20004), which hit

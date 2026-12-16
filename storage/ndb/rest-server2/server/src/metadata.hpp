@@ -20,8 +20,10 @@
 #ifndef STORAGE_NDB_REST_SERVER2_SERVER_SRC_METADATA_HPP_
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_METADATA_HPP_
 
+#include "avro_json.hpp"
 #include "operations_feature_store.hpp"
 #include "constants.hpp"
+#include "read_window.hpp"
 #include "feature_store_error_code.hpp"
 #include <ndb_types.h>
 
@@ -81,6 +83,12 @@ struct FeatureGroupFeatures {
   bool spine;
   std::vector<FeatureMetadata> features;
   std::vector<ServingKey> primaryKeyMap;
+  /* The learned size of a row of this feature group's table, which the
+   * read window's byte cap charges its reads from (read_window.hpp).
+   * Kept for the life of this metadata, across requests; shared by its
+   * copies. */
+  std::shared_ptr<RS_RowSizeHint> rowSizeHint =
+    std::make_shared<RS_RowSizeHint>();
 
   bool isSpine() const {
     return spine;
@@ -111,22 +119,41 @@ struct FeatureGroupFeatures {
 class AvroDecoder {
  private:
   std::string schemaJson;
-  int64_t schemaID;
+  int64_t schemaID = -1;  // -1: not registered with the Go layer
+  /* Native transcoder for this schema (avro_json.hpp), or null when the
+   * schema is outside its subset. Immutable once built, shared by copies. */
+  std::shared_ptr<const avrojson::Node> nativeSchema;
 
  public:
   AvroDecoder();
   ~AvroDecoder();
 
   AvroDecoder(const AvroDecoder& other)
-      : schemaJson(other.schemaJson), schemaID(other.schemaID) {}
+      : schemaJson(other.schemaJson), schemaID(other.schemaID),
+        nativeSchema(other.nativeSchema) {}
 
   AvroDecoder& operator=(const AvroDecoder& other) {
     if (this != &other) {
       schemaID = other.schemaID;
       schemaJson = other.schemaJson;
+      nativeSchema = other.nativeSchema;
     }
     return *this;
   }
+
+  bool hasNativeDecoder() const { return nativeSchema != nullptr; }
+
+  /* FeatureStore.NativeAvroDecoder: when false, decoders registered after
+   * the call use only the Go layer. Set once at startup. */
+  static void setNativeDecoderEnabled(bool enabled);
+
+  /* Tests only: make the native decoder decline every value, as it would
+   * a value it cannot reproduce, to exercise the fallback in decode(). */
+  static void failNativeDecodeForTests(bool fail);
+
+  /* The Go layer alone: the reference decode, and the fallback of decode(). */
+  std::pair<RS_Status, std::optional<std::vector<char>>>
+    decodeWithGo(const std::vector<Uint8> &inData) const;
 
   RS_Status register_with_go_layer();
   void unregister_with_go_layer();
@@ -193,12 +220,16 @@ struct FeatureViewMetadata {
   // the key. Used for filling in pk value.
   std::unordered_map<std::string, std::vector<std::string>>
     requiredJoinKeyMap;
-  std::unordered_map<std::string, AvroDecoder>
-      complexFeatures;
   // key: joinIndex + fgId + fName, label are excluded. joinIndex is needed
   // because of self-join
-  bool hasSpine;
+  std::unordered_map<std::string, AvroDecoder> complexFeatures;
   // Does this FV contains spine FGs
+  bool hasSpine;
+  // Position in featureGroupFeatures of the root feature group. The vector
+  // is built from an unordered_map, so this is not necessarily 0.
+  int rootFgIndex = -1;
+  bool isStarSchema = false;
+
   std::string to_string() const {
     std::ostringstream oss;
     oss << "FeatureViewMetadata {"
@@ -283,6 +314,10 @@ std::string GetFeatureIndexKeyByFgIndexKey(const std::string &fgKey,
                                            const std::string &featureName);
 std::string getFeatureIndexKey(int joinIndex, int fgId, const std::string &f);
 std::string GetFeatureIndexKeyByFeature(const FeatureMetadata &feature);
+/* Names under which a client may pass the value of a serving key in an
+ * entries map (requiredEntry, prefix + name, name; non-empty, deduplicated).
+ * GetBatchPkReadParams resolves a serving key through these in that order. */
+std::vector<std::string> ServingKeyEntryNames(const ServingKey &key);
 
 std::tuple<FeatureViewMetadata*, RS_Status>
 newFeatureViewMetadata(const std::string &featureStoreName,

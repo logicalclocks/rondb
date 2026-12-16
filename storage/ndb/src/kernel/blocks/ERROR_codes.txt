@@ -40,11 +40,14 @@ Next DBACC 3007
       vector search (fragment scan or primary-key read) as if QueryMemory
       ran out: the scan / read fails with 1870 (persistent until cleared;
       also checked for query threads, through the LDM instance)
-4047: Read the parameter area of an interpreted range scan that DBSPJ did
+4047: Delay the disk page of a key read by 800 ms in load_diskpage
+      (4046 is taken in 26.10)
+4048: Read the parameter area of an interpreted range scan that DBSPJ did
       not send as one parameter block per range, as for a scan from DBSPJ
       (Dbtup::nextAttrInfoParam), so a raw scan reaches the block checks
       (testSpjMalformed P46; persistent until cleared; also checked for
-      query threads, through the LDM instance)
+      query threads, through the LDM instance). Was 4047 until the merge
+      of 26.02, where 4047 is the disk page delay above.
 4060: RONDB-1056 JIT must-JIT: interpreter fallback is fatal for any program /
       scan filter with a compilable region (Dbtup / AggInterpreter /
       JoinAggInterpreter; deliberate-fallback canaries are exempt)
@@ -53,7 +56,7 @@ Next DBACC 3007
       program whose compilable region did not JIT-compile aborts the node;
       per-row fallbacks never trip it (suite-wide strict arming, paired
       with DBLQH 5120)
-Next DBTUP 4048 (4060-4064 reserved for the RONDB-1056 JIT above)
+Next DBTUP 4049 (4060-4064 reserved for the RONDB-1056 JIT above)
 5121: CRASH_INSERTION in execJOIN_AGG_SETUP_REQ (DblqhProxy) — node failure testing
 5122: CRASH_INSERTION in execJOIN_AGG_COMPLETE_REQ (Dblqh) — node failure testing
 5123: CRASH_INSERTION in execJOIN_AGG_RELEASE_REQ (DblqhProxy) — node failure testing
@@ -297,11 +300,11 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       N x 100 ms.  For the close check of K3 (ronsql_release_plan.md
       B2.7): a closing query takes its ready CTEs out of CTE_READY, and the
       walk must stop at its next slice.  While set; cleared by the test.
-Next DBLQH 5173
+Next DBLQH 5174
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8324 (RonDB)
+Next DBTC 8325 (RonDB)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -654,6 +657,16 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
       window in which a lock-free unique index lookup finds the index row
       committed but not yet the base row (error 627).
 
+5173: A query thread that aborts a locked read (626 for example) sends the
+      LQHKEYREF with JBA, which hands it to DBTC's thread at once, and
+      sleeps 50 ms before it releases the operation. DBTC and the API
+      get the time to send the next operation of the transaction to the
+      LDM thread, with the DBTC operation record of the read, while the
+      query thread is still in the signal. Used with 8324
+      (ndb.ndb_query_thread_read_miss, RONDB-1178). Set in the LDM
+      blocks, read by the query blocks through m_curr_lqh. Stays set
+      until cleared with error 0. (5155-5172 are used in 26.10.)
+
 5118: Escalate a replica-rowid-mismatch rejection (error 1245, TTL error 899
       hardening) to ndbabort on the detecting replica (autotest hard stop
       for layout-divergence tests)
@@ -904,6 +917,26 @@ DBTC node failure take over testing (RonDB)
       with a second pure EndOfData, which it holds until the API's next
       SCAN_TABREQ or TCRELEASEREQ on the same ApiConnectRecord and sends
       before it handles that request (testJoinAggNdbApi --only 27).
+
+
+DBTC query thread routing (RonDB)
+---------------------------------
+8318: Send every LQHKEYREQ and SCAN_FRAGREQ to the own node that may use
+      a query thread to the query block (DBQLQH) with the LDM instance's
+      number, instead of letting the load decide. At low load all reads
+      otherwise go to the LDM threads, so this is how a test runs reads in
+      query blocks (ndb_ttl.ttl_query_thread_lock_queue). Stays set until
+      cleared with error 0. (8310-8317 are used in 26.10.)
+
+8324: As 8318 for LQHKEYREQ, but to the query block of a third thread:
+      the first one in the round robin group of the LDM that is in
+      neither the LDM's thread nor the thread of the DBTC that sends the
+      request (the query block with the LDM instance's number if there
+      is none). A locked read is then in the transaction hash of the LDM
+      while another thread executes it, and DBTC can handle its reply
+      while that thread is still in the signal. Used with 5173
+      (ndb.ndb_query_thread_read_miss, RONDB-1178). Stays set until
+      cleared with error 0. (8319-8323 are used in 26.10.)
 
 
 TRPMAN

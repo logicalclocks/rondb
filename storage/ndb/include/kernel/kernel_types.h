@@ -46,7 +46,15 @@ enum Operation_t {
   ZREAD_EX = 5,
   ZREFRESH = 6,
   ZUNLOCK = 7,
-  ZINSERT_TTL = 10 // ZINSERT | 0x08
+  ZINSERT_TTL = 10, // ZINSERT | 0x08
+  /*
+   * An insert over an expired row that ran with insert semantics: the
+   * columns it did not set got NULL or their default value. Found only in
+   * the REDO log, where it tells replay how the logged operation ran.
+   * Inside DBLQH and DBTUP the operation is ZINSERT_TTL, with the flag
+   * Dblqh::TcConnectionrec::OP_TTL_INSERT_AS_INSERT.
+   */
+  ZINSERT_TTL_V2 = 18 // ZINSERT | 0x10
 };
 
 /**

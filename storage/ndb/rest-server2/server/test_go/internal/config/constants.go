@@ -48,6 +48,7 @@ const BATCH_DELETE_OPERATION = "batchdelete"
 const BATCH_WRITE_OPERATION = "batchwrite"
 const FEATURE_STORE_OPERATION = "feature_store"
 const BATCH_FEATURE_STORE_OPERATION = "batch_feature_store"
+const FEATURE_STORE_SCAN_OPERATION = "feature_store_scan"
 const RONSQL_OPERATION = "ronsql"
 const SCAN_OPERATION = "scan"
 
