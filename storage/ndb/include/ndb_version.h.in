@@ -1479,6 +1479,17 @@ ndbd_support_rate_limits_active(Uint32 x) {
 }
 
 /**
+ * ActivateQuotas changed at runtime, as ActivateRateLimits: an older data
+ * node confirms it without applying it, or cannot receive the signal at
+ * all. It ships with the rate limit switch.
+ */
+static inline
+bool
+ndbd_support_quotas_active(Uint32 x) {
+  return ndbd_support_rate_limits_active(x);
+}
+
+/**
  * Replica rowid forwarding + verification (TTL error 899 hardening).
  *
  * Principle: backup replicas must never receive a rowid-less operation for

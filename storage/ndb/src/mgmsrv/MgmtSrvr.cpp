@@ -215,7 +215,7 @@ void MgmtSrvr::logLevelThreadRun() {
         m_started_nodes.unlock();
 
         if (setEventReportingLevelImpl(node, req) ||
-            push_rate_limits_active(node)) {
+            push_activate_switches(node)) {
           failed_started_nodes.push_back(node);
         }
         m_started_nodes.lock();
@@ -338,9 +338,9 @@ MgmtSrvr::MgmtSrvr(const MgmtOpts &opts)
 
   m_local_config_mutex = NdbMutex_Create();
   m_reserved_nodes_mutex = NdbMutex_Create();
-  m_rate_limits_active_mutex = NdbMutex_Create();
+  m_activate_switch_mutex = NdbMutex_Create();
   if (!m_local_config_mutex || !m_reserved_nodes_mutex ||
-      !m_rate_limits_active_mutex) {
+      !m_activate_switch_mutex) {
     g_eventLogger->error("Failed to create MgmtSrvr mutexes");
     require(false);
   }
@@ -1225,7 +1225,7 @@ MgmtSrvr::~MgmtSrvr() {
 
   NdbMutex_Destroy(m_local_config_mutex);
   NdbMutex_Destroy(m_reserved_nodes_mutex);
-  NdbMutex_Destroy(m_rate_limits_active_mutex);
+  NdbMutex_Destroy(m_activate_switch_mutex);
 }
 
 //****************************************************************************
@@ -1676,9 +1676,34 @@ MgmtSrvr::set_config_param_request(
   DBUG_RETURN(error_code);
 }
 
-int MgmtSrvr::set_rate_limits_active(Uint32 active, bool &saved,
-                                     BaseString &msg) {
-  Guard rate_limits_guard(m_rate_limits_active_mutex);
+/**
+ * The switches that "set rate limits active" and "set quotas active" set.
+ * missing is the value of a data node section without the key, as in a
+ * configuration saved by an mgmd older than ActivateQuotas: the default of
+ * the parameter, which the data node takes then.
+ */
+static const struct ActivateSwitch {
+  Uint32 key;
+  const char *name;
+  Uint32 missing;
+  bool (*supported)(Uint32 version);
+} activate_switches[] = {
+    {CFG_DB_ACTIVATE_RATE_LIMITS, "ActivateRateLimits", 0,
+     ndbd_support_rate_limits_active},
+    {CFG_DB_ACTIVATE_QUOTAS, "ActivateQuotas", 1, ndbd_support_quotas_active},
+};
+
+static const ActivateSwitch &find_activate_switch(Uint32 key) {
+  for (const ActivateSwitch &sw : activate_switches) {
+    if (sw.key == key) return sw;
+  }
+  require(false);
+  return activate_switches[0];
+}
+
+int MgmtSrvr::set_activate_switch(Uint32 key, Uint32 active, bool &saved,
+                                  BaseString &msg) {
+  Guard switch_guard(m_activate_switch_mutex);
   saved = false;
   Config *new_config;
   {
@@ -1691,7 +1716,8 @@ int MgmtSrvr::set_rate_limits_active(Uint32 active, bool &saved,
       if (type != NODE_TYPE_DB) continue;
       ConfigValues::Iterator i2(new_config->m_configuration->m_config_values,
                                 iter.m_config);
-      require(i2.set(CFG_DB_ACTIVATE_RATE_LIMITS, active));
+      // Adds the key to a section that lacks it.
+      require(i2.set(key, active));
     }
   }
   // Not under m_local_config_mutex: change_config takes the SignalSender
@@ -1710,7 +1736,7 @@ int MgmtSrvr::set_rate_limits_active(Uint32 active, bool &saved,
     NdbSleep_SecSleep(3);
   }
   NodeBitmask not_applied;
-  const int error = apply_rate_limits_active(0, active, not_applied);
+  const int error = apply_activate_switch(key, 0, active, not_applied);
   if (error != 0) {
     msg.assfmt("Not applied on data node(s) %s",
                BaseString::getPrettyText(not_applied).c_str());
@@ -1718,8 +1744,9 @@ int MgmtSrvr::set_rate_limits_active(Uint32 active, bool &saved,
   return error;
 }
 
-int MgmtSrvr::apply_rate_limits_active(NodeId only_node, Uint32 active,
-                                       NodeBitmask &not_applied) {
+int MgmtSrvr::apply_activate_switch(Uint32 key, NodeId only_node,
+                                    Uint32 active, NodeBitmask &not_applied) {
+  const ActivateSwitch &sw = find_activate_switch(key);
   SignalSender ss(theFacade);
   SimpleSignal ssig;
   ss.lock();  // released on exit
@@ -1728,7 +1755,7 @@ int MgmtSrvr::apply_rate_limits_active(NodeId only_node, Uint32 active,
   ssig.set(ss, TestOrd::TraceAPI, CMVMI, GSN_SET_CONFIG_PARAM_REQ,
            SetConfigParamReq::SignalLength);
   req->senderRef = ss.getOwnRef();
-  req->configParamKey = CFG_DB_ACTIVATE_RATE_LIMITS;
+  req->configParamKey = key;
   req->configParamValueHigh = 0;
   req->configParamValueLow = active;
 
@@ -1738,8 +1765,7 @@ int MgmtSrvr::apply_rate_limits_active(NodeId only_node, Uint32 active,
     if (only_node != 0 && nodeId != only_node) continue;
     const trp_node node = ss.getNodeInfo(nodeId);
     if (!node.is_connected()) continue;
-    if (!node.is_confirmed() ||
-        !ndbd_support_rate_limits_active(node.m_info.m_version) ||
+    if (!node.is_confirmed() || !sw.supported(node.m_info.m_version) ||
         ss.sendSignal(nodeId, &ssig) != SEND_OK) {
       not_applied.set(nodeId);
       continue;
@@ -1794,38 +1820,43 @@ int MgmtSrvr::apply_rate_limits_active(NodeId only_node, Uint32 active,
   return not_applied.isclear() ? 0 : FAILED_SET_CONFIG_PARAM_REQUEST;
 }
 
-int MgmtSrvr::push_rate_limits_active(NodeId nodeId) {
-  Guard rate_limits_guard(m_rate_limits_active_mutex);
+int MgmtSrvr::push_activate_switches(NodeId nodeId) {
+  Guard switch_guard(m_activate_switch_mutex);
   const trp_node node = getNodeInfo(nodeId);
   /* A started data node reconnects when an mgmd restarts; it keeps the
-   * value it runs with until a set or its own restart. */
-  if (node.m_state.startLevel >= NodeState::SL_STARTED ||
-      !ndbd_support_rate_limits_active(node.m_info.m_version)) {
+   * values it runs with until a set or its own restart. */
+  if (node.m_state.startLevel >= NodeState::SL_STARTED) {
     return 0;
   }
-  Uint32 active = 0;
-  {
-    Guard g(m_local_config_mutex);
-    ConfigIter iter(m_local_config, CFG_SECTION_NODE);
-    if (iter.find(CFG_NODE_ID, nodeId) != 0) return 0;
-    iter.get(CFG_DB_ACTIVATE_RATE_LIMITS, &active);
+  for (const ActivateSwitch &sw : activate_switches) {
+    if (!sw.supported(node.m_info.m_version)) continue;
+    Uint32 active = sw.missing;
+    {
+      Guard g(m_local_config_mutex);
+      ConfigIter iter(m_local_config, CFG_SECTION_NODE);
+      if (iter.find(CFG_NODE_ID, nodeId) != 0) return 0;
+      iter.get(sw.key, &active);
+    }
+    NodeBitmask not_applied;
+    if (apply_activate_switch(sw.key, nodeId, active, not_applied) != 0) {
+      return -1;
+    }
+    g_eventLogger->info("Sent %s=%u to data node %u, which is starting",
+                        sw.name, active, nodeId);
   }
-  NodeBitmask not_applied;
-  if (apply_rate_limits_active(nodeId, active, not_applied) != 0) return -1;
-  g_eventLogger->info("Sent ActivateRateLimits=%u to data node %u, which is"
-                      " starting", active, nodeId);
   return 0;
 }
 
-Uint32 MgmtSrvr::get_rate_limits_active() {
+Uint32 MgmtSrvr::get_activate_switch(Uint32 key) {
+  const ActivateSwitch &sw = find_activate_switch(key);
   Guard g(m_local_config_mutex);
   ConfigIter iter(m_local_config, CFG_SECTION_NODE);
   for (; iter.valid(); iter.next()) {
     Uint32 type;
     require(iter.get(CFG_TYPE_OF_SECTION, &type) == 0);
     if (type != NODE_TYPE_DB) continue;
-    Uint32 active = 0;
-    iter.get(CFG_DB_ACTIVATE_RATE_LIMITS, &active);
+    Uint32 active = sw.missing;
+    iter.get(key, &active);
     if (active) return 1;
   }
   return 0;

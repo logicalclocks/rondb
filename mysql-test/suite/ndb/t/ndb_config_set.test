@@ -157,7 +157,42 @@ select node_id, config_value
   where config_param = 687
   order by node_id;
 
-# The management protocol: the get, and a set mgmd refuses before it
+# ==========================================
+# Test: SET ActivateQuotas
+# ==========================================
+#
+# As ActivateRateLimits. Its default is 1, which it is left at.
+#
+
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 0"
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 715
+  order by node_id;
+
+# The switch is for all data nodes only
+--error 255
+--exec $NDB_MGM -e "1 SET ActivateQuotas 1"
+
+# Not 0 or 1
+--error 255
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 2"
+
+# Unchanged after the refusals
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 1"
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 715
+  order by node_id;
+
+# The management protocol: the gets, and a set mgmd refuses before it
 # saves anything
 --perl
 use strict;
@@ -179,4 +214,6 @@ sub mgm {
 }
 mgm("get rate limits active");
 mgm("set rate limits active\nactive: 2");
+mgm("get quotas active");
+mgm("set quotas active\nactive: 2");
 EOF

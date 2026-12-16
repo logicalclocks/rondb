@@ -2143,6 +2143,36 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
   int ndb_mgm_get_rate_limits_active(NdbMgmHandle handle, int *active);
 
   /**
+   * Turn every quota on or off, as ndb_mgm_set_rate_limits_active does for
+   * the rate limits: save ActivateQuotas for every data node in the
+   * configuration of every management server, then apply it to the
+   * connected data nodes. While it is 0 no write is refused for a memory or
+   * disk quota and no transaction for its size or for the number of
+   * parallel transactions; the usage is still counted, so a database over
+   * its quota is refused again as soon as it is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        1 to enforce quotas, 0 to stop
+   * @param   saved         Set to 1 when the value was saved
+   * @param   applied       Set to 1 when every connected data node took
+   *                        it, as for ndb_mgm_set_rate_limits_active.
+   * @return                0 when saved and applied, else -1 with the
+   *                        error set on the handle.
+   */
+  int ndb_mgm_set_quotas_active(NdbMgmHandle handle,
+                                int active,
+                                int *saved,
+                                int *applied);
+
+  /**
+   * Get the saved ActivateQuotas: 1 when any data node's is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        Set to the saved value
+   */
+  int ndb_mgm_get_quotas_active(NdbMgmHandle handle, int *active);
+
+  /**
    * Error printer
    */
   void ndb_mgm_print_error(NdbMgmHandle handle);

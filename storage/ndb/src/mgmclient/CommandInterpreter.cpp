@@ -162,8 +162,9 @@ class CommandInterpreter {
   int executeSetMaxDiskWriteSpeed(int processId, const char *value_str,
                                   bool all);
   int executeSetRdmaLogLevel(int processId, const char *value_str, bool all);
-  int executeSetActivateRateLimits(int processId, const char *value_str,
-                                   bool all);
+  int executeSetActivateSwitch(const char *name,
+                               int (*set)(NdbMgmHandle, int, int *, int *),
+                               const char *value_str, bool all);
   Uint64 parse_size_value(const char *str, bool &ok);
   int executeSetDomain(int processId, const char *parameters, bool all);
   int executeHostname(int processId, const char *parameters, bool all);
@@ -541,11 +542,16 @@ static const char* helpTextSet =
 "                             in the configuration of every management\n"
 "                             server, then applied to the running data\n"
 "                             nodes. ALL only. Every configured management\n"
-"                             server must run.\n\n"
+"                             server must run.\n"
+"  ActivateQuotas             1 enforces every database quota, 0 stops:\n"
+"                             memory, disk, transaction size and parallel\n"
+"                             transactions. Usage is still counted. Saved\n"
+"                             and applied as ActivateRateLimits.\n\n"
 "Examples:\n"
 "  ALL SET MaxDiskWriteSpeed 100M    Set on all data nodes to 100 MB/s\n"
 "  1 SET MaxDiskWriteSpeed 50M       Set on node 1 to 50 MB/s\n"
 "  ALL SET ActivateRateLimits 0      Stop enforcing rate limits\n"
+"  ALL SET ActivateQuotas 0          Stop enforcing quotas\n"
 ;
 
 static const char* helpTextHostname =
@@ -2869,7 +2875,7 @@ CommandInterpreter::executeSet(int processId,
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
     ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
-             "ActivateRateLimits");
+             "ActivateRateLimits, ActivateQuotas");
     return -1;
   }
 
@@ -2881,7 +2887,7 @@ CommandInterpreter::executeSet(int processId,
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
     ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
-             "ActivateRateLimits");
+             "ActivateRateLimits, ActivateQuotas");
     return -1;
   }
 
@@ -2900,12 +2906,21 @@ CommandInterpreter::executeSet(int processId,
 
   if (native_strcasecmp(param_name, "ActivateRateLimits") == 0)
   {
-    return executeSetActivateRateLimits(processId, value_str, all);
+    return executeSetActivateSwitch("ActivateRateLimits",
+                                    ndb_mgm_set_rate_limits_active,
+                                    value_str, all);
+  }
+
+  if (native_strcasecmp(param_name, "ActivateQuotas") == 0)
+  {
+    return executeSetActivateSwitch("ActivateQuotas",
+                                    ndb_mgm_set_quotas_active,
+                                    value_str, all);
   }
 
   ndbout_c("Unknown SET parameter: '%s'", param_name);
   ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
-           "ActivateRateLimits");
+           "ActivateRateLimits, ActivateQuotas");
   return -1;
 }
 
@@ -3175,37 +3190,35 @@ CommandInterpreter::executeSetRdmaLogLevel(int processId,
 }
 
 int
-CommandInterpreter::executeSetActivateRateLimits(int processId,
-                                                 const char *value_str,
-                                                 bool all)
+CommandInterpreter::executeSetActivateSwitch(
+    const char *name, int (*set)(NdbMgmHandle, int, int *, int *),
+    const char *value_str, bool all)
 {
-  (void)processId;
   if (!all)
   {
-    ndbout_c("ActivateRateLimits is set for all data nodes: "
-             "ALL SET ActivateRateLimits 0|1");
+    ndbout_c("%s is set for all data nodes: ALL SET %s 0|1", name, name);
     return -1;
   }
   if (strcmp(value_str, "0") != 0 && strcmp(value_str, "1") != 0)
   {
-    ndbout_c("ActivateRateLimits must be 0 or 1");
+    ndbout_c("%s must be 0 or 1", name);
     return -1;
   }
   const int active = value_str[0] - '0';
 
   int saved = 0;
   int applied = 0;
-  if (ndb_mgm_set_rate_limits_active(m_mgmsrv, active, &saved, &applied) == 0)
+  if (set(m_mgmsrv, active, &saved, &applied) == 0)
   {
-    ndbout_c("ActivateRateLimits set to %d on all data nodes", active);
+    ndbout_c("%s set to %d on all data nodes", name, active);
     return 0;
   }
   if (saved)
-    ndbout_c("ActivateRateLimits saved as %d, but not applied to every "
-             "running data node. A data node that did not apply it takes "
-             "it at its next restart.", active);
+    ndbout_c("%s saved as %d, but not applied to every running data node. "
+             "A data node that did not apply it takes it at its next "
+             "restart.", name, active);
   else
-    ndbout_c("ActivateRateLimits not changed");
+    ndbout_c("%s not changed", name);
   printError();
   return -1;
 }

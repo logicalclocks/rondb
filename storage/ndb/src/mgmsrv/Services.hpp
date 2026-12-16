@@ -152,6 +152,11 @@ class MgmApiSession : public SocketServer::Session {
                            const class Properties &args);
   void getRateLimitsActive(Parser_t::Context &ctx,
                            const class Properties &args);
+  void setQuotasActive(Parser_t::Context &ctx, const class Properties &args);
+  void getQuotasActive(Parser_t::Context &ctx, const class Properties &args);
+  void setActivateSwitch(Uint32 key, const char *reply,
+                         const class Properties &args);
+  void getActivateSwitch(Uint32 key, const char *reply);
   void start(Parser_t::Context &ctx, const class Properties &args);
   void startAll(Parser_t::Context &ctx, const class Properties &args);
   void startTls(Parser_t::Context &ctx, const class Properties &args);

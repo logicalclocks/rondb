@@ -368,6 +368,11 @@ const ParserRow<MgmApiSession> commands[] = {
     MGM_CMD("get rate limits active", &MgmApiSession::getRateLimitsActive, "",
             &Basic),
 
+    MGM_CMD("set quotas active", &MgmApiSession::setQuotasActive, "", &Basic),
+    MGM_ARG("active", Int, Mandatory, "ActivateQuotas, 0 or 1"),
+
+    MGM_CMD("get quotas active", &MgmApiSession::getQuotasActive, "", &Basic),
+
     MGM_CMD("start", &MgmApiSession::start, "", &Basic),
     MGM_ARG("node", Int, Mandatory, "Node"),
 
@@ -2149,13 +2154,13 @@ MgmApiSession::set_config_param(Parser<MgmApiSession>::Context &,
 }
 
 /**
- * The kill switch of every rate limit. saved: 0 means the save failed and
- * nothing was applied; saved: 1 with applied: 0 means a connected data
- * node did not take the value, and the result names it.
+ * The kill switch of every rate limit or of every quota. saved: 0 means
+ * the save failed and nothing was applied; saved: 1 with applied: 0 means
+ * a connected data node did not take the value, and the result names it.
  */
 void
-MgmApiSession::setRateLimitsActive(Parser<MgmApiSession>::Context &,
-                                   Properties const &args)
+MgmApiSession::setActivateSwitch(Uint32 key, const char *reply,
+                                 Properties const &args)
 {
   Uint32 active = 0;
   args.get("active", &active);
@@ -2170,10 +2175,10 @@ MgmApiSession::setRateLimitsActive(Parser<MgmApiSession>::Context &,
   }
   else
   {
-    error_code = m_mgmsrv.set_rate_limits_active(active, saved, msg);
+    error_code = m_mgmsrv.set_activate_switch(key, active, saved, msg);
   }
 
-  m_output->println("set rate limits active reply");
+  m_output->println("%s", reply);
   m_output->println("result: %s", error_code == 0 ? "Ok" : msg.c_str());
   m_output->println("saved: %d", saved ? 1 : 0);
   m_output->println("applied: %d", error_code == 0 ? 1 : 0);
@@ -2183,13 +2188,42 @@ MgmApiSession::setRateLimitsActive(Parser<MgmApiSession>::Context &,
 }
 
 void
+MgmApiSession::getActivateSwitch(Uint32 key, const char *reply)
+{
+  m_output->println("%s", reply);
+  m_output->println("result: Ok");
+  m_output->println("active: %u", m_mgmsrv.get_activate_switch(key));
+  m_output->println("%s", "");
+}
+
+void
+MgmApiSession::setRateLimitsActive(Parser<MgmApiSession>::Context &,
+                                   Properties const &args)
+{
+  setActivateSwitch(CFG_DB_ACTIVATE_RATE_LIMITS,
+                    "set rate limits active reply", args);
+}
+
+void
 MgmApiSession::getRateLimitsActive(Parser<MgmApiSession>::Context &,
                                    Properties const &)
 {
-  m_output->println("get rate limits active reply");
-  m_output->println("result: Ok");
-  m_output->println("active: %u", m_mgmsrv.get_rate_limits_active());
-  m_output->println("%s", "");
+  getActivateSwitch(CFG_DB_ACTIVATE_RATE_LIMITS,
+                    "get rate limits active reply");
+}
+
+void
+MgmApiSession::setQuotasActive(Parser<MgmApiSession>::Context &,
+                               Properties const &args)
+{
+  setActivateSwitch(CFG_DB_ACTIVATE_QUOTAS, "set quotas active reply", args);
+}
+
+void
+MgmApiSession::getQuotasActive(Parser<MgmApiSession>::Context &,
+                               Properties const &)
+{
+  getActivateSwitch(CFG_DB_ACTIVATE_QUOTAS, "get quotas active reply");
 }
 
 void

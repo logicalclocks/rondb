@@ -254,42 +254,46 @@ class MgmtSrvr : private ConfigSubscriber, public trp_client {
                                Uint64 configValue);
 
   /**
-   * Save ActivateRateLimits for every data node in the configuration of
-   * every mgmd, then apply it to the running data nodes.
+   * Save the switch key, ActivateRateLimits or ActivateQuotas, for every
+   * data node in the configuration of every mgmd, then apply it to the
+   * running data nodes.
    *   @return 0 if both succeeded. CONFIG_CHANGE_FAILED with saved false
    *           and the reason in msg when the save failed; nothing is
    *           applied then. FAILED_SET_CONFIG_PARAM_REQUEST with saved
    *           true and the data nodes in msg when a connected data node
-   *           did not apply it (apply_rate_limits_active).
+   *           did not apply it (apply_activate_switch).
    */
-  int set_rate_limits_active(Uint32 active, bool &saved, BaseString &msg);
+  int set_activate_switch(Uint32 key, Uint32 active, bool &saved,
+                          BaseString &msg);
 
   /**
-   * Send ActivateRateLimits to the connected data nodes, or to only_node
-   * when it is not 0. A data node that is not connected reads the saved
-   * value when it starts and is left out. not_applied gets every connected
-   * data node that did not take the value: not yet confirmed, on a release
+   * Send the switch key to the connected data nodes, or to only_node when
+   * it is not 0. A data node that is not connected reads the saved value
+   * when it starts and is left out. not_applied gets every connected data
+   * node that did not take the value: not yet confirmed, on a release
    * without the runtime switch, a failed send, a refusal, or a failure
    * while waiting.
    *   @return 0 when not_applied is empty, else
    *           FAILED_SET_CONFIG_PARAM_REQUEST
    */
-  int apply_rate_limits_active(NodeId only_node, Uint32 active,
-                               NodeBitmask &not_applied);
+  int apply_activate_switch(Uint32 key, NodeId only_node, Uint32 active,
+                            NodeBitmask &not_applied);
 
   /**
-   * Send the saved ActivateRateLimits to a data node that connected while
-   * it starts: it may have fetched its configuration before a set saved a
-   * new value and been confirmed only after that set's apply.
+   * Send the saved ActivateRateLimits and ActivateQuotas to a data node
+   * that connected while it starts: it may have fetched its configuration
+   * before a set saved a new value and been confirmed only after that
+   * set's apply.
    *   @return -1 when the node is to be tried again
    */
-  int push_rate_limits_active(NodeId nodeId);
+  int push_activate_switches(NodeId nodeId);
 
   /**
-   * The saved ActivateRateLimits: 1 when any data node's is 1, so that a
-   * configuration that differs per node never reads as switched off.
+   * The saved value of the switch key: 1 when any data node's is 1, so
+   * that a configuration that differs per node never reads as switched
+   * off.
    */
-  Uint32 get_rate_limits_active();
+  Uint32 get_activate_switch(Uint32 key);
 
   /**
    *   Restart a list of nodes
@@ -525,11 +529,12 @@ private:
   const Config *m_local_config;
 
   /**
-   * Held across the save and the apply of set_rate_limits_active, so that
-   * the value applied last is the value saved last. Taken before any other
-   * lock.
+   * Held across the save and the apply of set_activate_switch, so that the
+   * value applied last is the value saved last, and while
+   * push_activate_switches reads and sends the saved values. One set of
+   * either switch runs at a time. Taken before any other lock.
    */
-  NdbMutex *m_rate_limits_active_mutex;
+  NdbMutex *m_activate_switch_mutex;
 
   BlockReference _ownReference;
 
