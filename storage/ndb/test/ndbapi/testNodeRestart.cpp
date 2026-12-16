@@ -13815,8 +13815,8 @@ static bool cteNfClearSurvivingInsert(NdbRestarter &restarter,
 }
 
 /* Error insert 5140 holds only a redistribute request that asks for the
- * flow-control CONF. A sender asks for it when its window crosses 64 KiB,
- * from the node that receives the group crossing it, so one armed node
+ * flow-control CONF. A sender asks for it when its window crosses 128 KiB
+ * (16 KiB on a node armed with 5140), from the node that receives the group crossing it, so one armed node
  * may get no such request in a query, or (NF-9) only the coordinator's.
  * These cases therefore arm every data node but the coordinator and take
  * the holding node from the first matching event, as the RonSQL MTR
@@ -14299,7 +14299,7 @@ static int runCteNfHoldKiller(NDBT_Context *ctx, NDBT_Step *step,
  * and the query hung; a duplicate REF was the other defect.
  *
  * The fixture is loaded with distinct groups so the redistribution
- * crosses the 64 KiB flow-control threshold and needs a CONF; the hook
+ * crosses the flow-control threshold and needs a CONF; the hook
  * emits CTE_NF2_CONF_HELD only for a held remote RI_NEED_CONF request,
  * so at least one surviving owner is paused on the victim's CONF.
  * Which node a sender asks for the CONF depends on the group that

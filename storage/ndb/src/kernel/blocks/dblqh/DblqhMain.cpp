@@ -26079,6 +26079,14 @@ static Uint32 aggLoopTimeFinalize(Uint32 groups) {
  * request arrives, before it merges.  128 kB since RONDB-1124 (it was
  * 64 kB): one wait for every 16 requests of REDIST_BATCH_MAX_WORDS. */
 static const Uint32 REDIST_MAX_BATCH_BYTES = 128 * 1024;
+#ifdef ERROR_INSERT
+/* Error insert 5140 holds the requests that ask for the CONF.  The node
+ * failure tests (NF-2, NF-9) need a sender other than the coordinator to
+ * pause on such a request, but with their fixture of 32768 groups on 4
+ * nodes such senders do not fill a 128 kB window (only the coordinator
+ * did).  A node armed with 5140 therefore asks for the CONF every 16 kB. */
+static const Uint32 REDIST_MAX_BATCH_BYTES_5140 = 16 * 1024;
+#endif
 /* Upper bound in words of one RI_BATCH request (8 KB: one long signal in
  * release builds).  Neither end handles a request in one signal: the
  * sender fills it over several (the open requests are kept in the state,
@@ -26748,6 +26756,12 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         gb_map->beginAt(state->m_cte_redist_bucket);
     const Uint32 firstBucket = iter.valid() ? iter.bucket() : 0;
     AggLoopCost sliceCost(aggLoopBreakNs());
+#ifdef ERROR_INSERT
+    const Uint32 window = ERROR_INSERTED(5140) ? REDIST_MAX_BATCH_BYTES_5140
+                                               : REDIST_MAX_BATCH_BYTES;
+#else
+    const Uint32 window = REDIST_MAX_BATCH_BYTES;
+#endif
     for (; iter.valid();) {
       jam();
       if (sliceCost.reached() &&
@@ -26847,7 +26861,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         }
         appendRedistBatch(batch, interp, data, keyLen, valLen);
         batch_bytes += recWords * sizeof(Uint32);
-        needConf = (batch_bytes >= REDIST_MAX_BATCH_BYTES);
+        needConf = (batch_bytes >= window);
         if (needConf) {
           jam();
           flushRedistBatches(signal, state, aggStateKey, batches, ownerNode);
@@ -26858,7 +26872,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         const Uint32 sigBytes =
             (keyWords + valWords + JoinAggRedistributeReq::SignalLength) *
             sizeof(Uint32);
-        needConf = (batch_bytes + sigBytes >= REDIST_MAX_BATCH_BYTES);
+        needConf = (batch_bytes + sigBytes >= window);
         if (needConf) {
           jam();
           flushRedistBatches(signal, state, aggStateKey, batches, 0);

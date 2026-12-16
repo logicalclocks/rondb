@@ -106,7 +106,9 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       DBTC can finish its SETUP round (DblqhProxy, cleared after use).
 5140: Hold inbound JOIN_AGG_REDISTRIBUTE_REQ with RI_NEED_CONF, 200 ms at
       a time, until cleared. Other rows proceed normally, avoiding a timer
-      entry per group row. A held remote request emits InfoEvent
+      entry per group row. While armed, the node's own redistribution
+      asks for the CONF every 16 kB instead of every 128 kB, so that
+      every armed sender reaches a held request. A held remote request emits InfoEvent
       "[CTE_NF2_CONF_HELD node=<node> iteration=<extra> requester=<sender>]"
       on first arrival; extra is the test iteration. NF-2 waits for this
       event before killing the peer. NF-9 requires a sender other than
