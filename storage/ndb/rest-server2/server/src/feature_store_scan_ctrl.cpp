@@ -950,7 +950,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
     sendError(resp, callback, drogon::k400BadRequest, "Request too large");
     return;
   }
-  memcpy(jsonParser.get_buffer().get(), json_str, length);
+  jsonParser.copy_request(json_str, length);
 
   fsds::FeatureStoreScanRequest reqStruct;
   RS_Status status = jsonParser.feature_store_scan_parse(
