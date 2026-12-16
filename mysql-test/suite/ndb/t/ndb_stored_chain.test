@@ -54,24 +54,33 @@ disconnect writer;
 
 connection default;
 --exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT
-# Every replica has both updates: read the row with each data node as
-# transaction coordinator, and check that the scan ran in that node.
-let $node = 1;
-while ($node <= 3)
+# Every replica has both updates. A table scan starts its transaction
+# without a node hint, so the NDB API picks the transaction coordinator
+# round robin among the data nodes (ndb_data_node_neighbour has no say in
+# that), and a committed read of a Read Backup table uses the replica in
+# the node of the coordinator. Three scans in a row therefore read the
+# row from the three replicas, beginning with whichever node is next in
+# turn. ndbinfo.operations_per_fragment shows the node each scan ran in:
+# the nodes are collected, and they must be three different ones.
+CREATE TEMPORARY TABLE scanned_in (scan INT, node_id INT) ENGINE=InnoDB;
+let $scan = 1;
+while ($scan <= 3)
 {
-  eval SET GLOBAL ndb_data_node_neighbour = $node;
   CREATE TEMPORARY TABLE scans_before ENGINE=InnoDB AS
     SELECT node_id, fragment_num, tot_frag_scans
     FROM ndbinfo.operations_per_fragment WHERE fq_name = 'test/def/t1';
-  eval SELECT $node AS neighbour, a, b FROM t1;
-  SELECT DISTINCT o.node_id AS scanned_in
+  eval SELECT $scan AS scan, a, b FROM t1;
+  eval INSERT INTO scanned_in
+    SELECT DISTINCT $scan, o.node_id
     FROM ndbinfo.operations_per_fragment o JOIN scans_before s
     ON o.node_id = s.node_id AND o.fragment_num = s.fragment_num
     WHERE o.fq_name = 'test/def/t1' AND o.tot_frag_scans > s.tot_frag_scans;
   DROP TEMPORARY TABLE scans_before;
-  inc $node;
+  inc $scan;
 }
-SET GLOBAL ndb_data_node_neighbour = 0;
+SELECT COUNT(*) AS scans_seen, COUNT(DISTINCT node_id) AS replicas_read
+  FROM scanned_in;
+DROP TEMPORARY TABLE scanned_in;
 DROP VIEW surviving_chains;
 DROP TABLE t1;
 --remove_file $NDB_TOOLS_OUTPUT

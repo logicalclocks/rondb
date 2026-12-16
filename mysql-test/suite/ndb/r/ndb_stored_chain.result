@@ -1,12 +1,8 @@
-neighbour	a	b
+scan	a	b
 1	1	2
-scanned_in
-1
-neighbour	a	b
+scan	a	b
 2	1	2
-scanned_in
-2
-neighbour	a	b
+scan	a	b
 3	1	2
-scanned_in
-3
+scans_seen	replicas_read
+3	3
