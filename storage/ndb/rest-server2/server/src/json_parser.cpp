@@ -724,7 +724,7 @@ RS_Status JSONParser::batch_parse_write(simdjson::padded_string_view reqBody,
 
   simdjson::error_code error = parser.iterate(reqBody).get(doc);
   if (unlikely(error != simdjson::SUCCESS)) {
-    return handle_simdjson_error(error, doc, currentLocation);
+    return handle_iterate_error(error);
   }
 
   simdjson::ondemand::object reqObject;
