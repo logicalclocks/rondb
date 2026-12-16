@@ -620,6 +620,12 @@ What differs from 26.10:
   the NDB API fixes acdd120ef1b and b1947f9b0f2 (unrelated), and
   9db5ffca0d3 (`ndbinfo_plans.result`).
 
-To do on 26.02: build, run the tests under Tests, and record
-`ndb.ndbinfo_plans` again from a Linux run (the estimate of
-`ndb$counters` grows by two rows per DBTC instance).
+`ndb.ndbinfo_plans` on 26.02 compares two row counts that the backport
+changes, and its result file was edited by hand for both: `ndb$counters`
+has 212 estimated rows (two more per DBTC instance), and
+`ndb$config_values` has 400 estimated and actual rows, with the constant
+in `NdbinfoTables.cpp` at 200 per data node (one more parameter). The
+400 actual rows are derived from the 199 of the last Linux run.
+
+To do on 26.02: build, run the tests under Tests, and confirm
+`ndb.ndbinfo_plans` and `ndb.ndbinfo` in a Linux run.
