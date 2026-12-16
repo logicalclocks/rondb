@@ -2304,7 +2304,7 @@ RS_Status JSONParser::feature_store_scan_parse(
 
   simdjson::error_code error = parser.iterate(reqBody).get(doc);
   if (unlikely(error != simdjson::SUCCESS)) {
-    return handle_simdjson_error(error, doc, currentLocation);
+    return handle_iterate_error(error);
   }
 
   simdjson::ondemand::object reqObject;

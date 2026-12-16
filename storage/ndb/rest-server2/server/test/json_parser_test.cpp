@@ -85,6 +85,11 @@ const std::vector<std::pair<const char *, Parse>> kEntryPoints = {
      feature_store_data_structs::BatchFeatureStoreRequest req;
      return p.batch_feature_store_parse(body, req);
    }},
+  {"feature_store_scan_parse",
+   [](JSONParser &p, simdjson::padded_string_view body) {
+     feature_store_data_structs::FeatureStoreScanRequest req;
+     return p.feature_store_scan_parse(body, req);
+   }},
 };
 
 // What the controllers do: copy the body into the thread's buffer and parse
