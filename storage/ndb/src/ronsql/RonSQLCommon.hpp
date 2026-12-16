@@ -25,8 +25,11 @@
 #ifndef STORAGE_NDB_SRC_RONSQL_RONSQLCOMMON_HPP
 #define STORAGE_NDB_SRC_RONSQL_RONSQLCOMMON_HPP 1
 
+#include <atomic>
 #include <cstring>
+#include <ostream>
 #include <string>
+#include <NdbTick.h>
 #include "Ndb.hpp"
 #include "NdbOperation.hpp"
 #include "mysql_time.h"
@@ -309,6 +312,25 @@ struct RonSQLExecParams
   // without parsing the message.
   const char* error_class = NULL;
   int error_ndb_code = 0;
+  /*
+   * RONDB-1124 (ronsql_release_plan.md B2): the statement's limits.
+   *  - deadline_ms: when the statement must end, on the clock of
+   *    NdbTick_CurrentMillisecond(); 0 means none.  The caller starts the
+   *    clock (RDRS when it accepts the request, so time in the queue
+   *    counts).
+   *  - timeout_ms: the timeout the deadline came from, for messages only.
+   *  - cancel: when set by another thread, the statement is cancelled
+   *    (RDRS: the client went away; ronsql_cli: SIGINT).
+   * RonSQLPreparer::execute() installs the deadline and the flag on the
+   * Ndb object while it executes (Ndb::setStatementLimits), so a wait for
+   * scan results ends with NDB error 4043 or 4044, and RonSQL checks them
+   * between its phases, before each subquery and every 1024 rows.  The
+   * statement then fails with a TIMEOUT or CANCELLED error, which is
+   * never retried.  A subquery runs with its statement's limits.
+   */
+  Uint64 deadline_ms = 0;
+  Uint32 timeout_ms = 0;
+  const std::atomic<bool>* cancel = nullptr;
   static const Uint32 ARENA_MALLOC_PAGE_SIZE = 2048;
 };
 
@@ -701,13 +723,50 @@ class RonSQLRetryableError : public std::runtime_error {
 };
 
 /*
+ * RONDB-1124 (ronsql_release_plan.md B3): the NDB errors that say the data
+ * nodes ran out of query memory for the statement:
+ *  - 20008, "Query aborted due to out of query memory"
+ *    (DbspjErr::OutOfQueryMemory, also a refused JOIN_AGG_SETUP_REQ);
+ *  - 1870, "Failed to allocate memory", for example a group of a CTE
+ *    materialization, which cannot evict groups.
+ *
+ * NDB classes both as temporary, and a concurrent query may indeed have
+ * held the memory.  But a statement that needs more query memory than the
+ * data nodes have fails the same way every time.  Each attempt first takes
+ * the free query memory from every other query, RonSQL's and mysqld's
+ * pushed joins alike, and ten attempts did that ten times.
+ *
+ * So the retry loops (RDRS ronsql_op, ronsql_cli) give such an error
+ * RONSQL_QUERY_MEMORY_ATTEMPTS attempts in all, one retry, and then report
+ * it with ronsql_query_memory_message.  1250, out of join aggregation
+ * state records, is a pool that concurrent queries share; it keeps the
+ * normal retries.
+ */
+static constexpr int RONSQL_QUERY_MEMORY_ATTEMPTS = 2;
+
+inline bool ronsql_is_query_memory_error(int ndb_error_code) {
+  return ndb_error_code == 20008 || ndb_error_code == 1870;
+}
+
+inline std::string ronsql_query_memory_message(int ndb_error_code,
+                                               int attempts) {
+  return "The statement ran out of query memory on the data nodes (NDB "
+         "error " + std::to_string(ndb_error_code) + ") in each of its " +
+         std::to_string(attempts) + " attempts.  It needs more query "
+         "memory than the data nodes have free.  Fewer groups need less: "
+         "filter inside the CTE body, or group by fewer columns.";
+}
+
+/*
  * RONDB-1124: the class of a permanent RonSQL error decides how the caller
  * reports it - RDRS maps it to an HTTP status (400 for syntax / semantic /
  * unsupported, 413 for a result that exceeds a size limit, 503 for an
- * exhausted resource, 500 for an internal error) and prefixes the message
- * with the class name.  A site that knows its class passes it; the
- * one-argument constructor classifies by message text
- * (ronsql_classify_message), which covers the require_prm() sites.
+ * exhausted resource, 504 for a statement past its deadline, 500 for an
+ * internal error) and prefixes the message with the class name.  A site
+ * that knows its class passes it; the one-argument constructor classifies
+ * by message text (ronsql_classify_message), which covers the
+ * require_prm() sites.  TIMEOUT and CANCELLED are only ever given
+ * explicitly.
  */
 enum class RonSQLErrorClass {
   SYNTAX,       // the statement does not parse
@@ -715,7 +774,9 @@ enum class RonSQLErrorClass {
   UNSUPPORTED,  // valid SQL that RonSQL does not run
   LIMIT,        // a RonSQL or configured limit is exceeded
   RESOURCE,     // the server ran out of a resource; retry later
-  INTERNAL      // a bug: the statement should have worked
+  INTERNAL,     // a bug: the statement should have worked
+  TIMEOUT,      // B2: the statement passed its deadline
+  CANCELLED     // B2: the statement was cancelled (its client is gone)
 };
 
 inline const char* ronsql_error_class_name(RonSQLErrorClass c) {
@@ -726,6 +787,8 @@ inline const char* ronsql_error_class_name(RonSQLErrorClass c) {
   case RonSQLErrorClass::LIMIT:       return "limit";
   case RonSQLErrorClass::RESOURCE:    return "resource";
   case RonSQLErrorClass::INTERNAL:    return "internal";
+  case RonSQLErrorClass::TIMEOUT:     return "timeout";
+  case RonSQLErrorClass::CANCELLED:   return "cancelled";
   }
   return "internal";
 }
@@ -790,6 +853,95 @@ class RonSQLPermanentError : public std::runtime_error {
   RonSQLErrorClass m_class;
   int m_ndb_error_code = 0;
 };
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): the statement limits of
+ * RonSQLExecParams (deadline_ms, timeout_ms, cancel).
+ *
+ * The NDB errors of a wait that a limit ended: 4043 "Statement deadline
+ * expired" and 4044 "Statement cancelled" (Ndb::setStatementLimits).  The
+ * NDB API classes them as permanent application errors; RonSQL reports
+ * them as TIMEOUT and CANCELLED, and never retries them.
+ */
+static constexpr int RONSQL_NDB_STATEMENT_DEADLINE = 4043;
+static constexpr int RONSQL_NDB_STATEMENT_CANCELLED = 4044;
+
+inline bool ronsql_statement_limit_error_class(int ndb_error_code,
+                                               RonSQLErrorClass* cls) {
+  if (ndb_error_code == RONSQL_NDB_STATEMENT_DEADLINE) {
+    *cls = RonSQLErrorClass::TIMEOUT;
+    return true;
+  }
+  if (ndb_error_code == RONSQL_NDB_STATEMENT_CANCELLED) {
+    *cls = RonSQLErrorClass::CANCELLED;
+    return true;
+  }
+  return false;
+}
+
+inline std::string ronsql_statement_limit_message(RonSQLErrorClass cls,
+                                                  Uint32 timeout_ms) {
+  if (cls == RonSQLErrorClass::CANCELLED) {
+    return "The statement was cancelled.";
+  }
+  if (timeout_ms == 0) {
+    return "The statement passed its deadline.";
+  }
+  return "The statement exceeded its timeout of " +
+         std::to_string(timeout_ms) + " ms.";
+}
+
+/*
+ * Whether a limit has passed, or will have passed after_ms more
+ * milliseconds (a retry that would start after its deadline is a
+ * timeout already).  A set cancel flag wins over the deadline.
+ */
+inline bool ronsql_statement_limit_passed(const RonSQLExecParams& params,
+                                          Uint64 after_ms,
+                                          RonSQLErrorClass* cls) {
+  if (params.cancel != nullptr &&
+      params.cancel->load(std::memory_order_acquire)) {
+    *cls = RonSQLErrorClass::CANCELLED;
+    return true;
+  }
+  if (params.deadline_ms != 0 &&
+      NdbTick_CurrentMillisecond() + after_ms >= params.deadline_ms) {
+    *cls = RonSQLErrorClass::TIMEOUT;
+    return true;
+  }
+  return false;
+}
+
+// Fail the statement if a limit has passed.
+inline void ronsql_check_statement_limits(const RonSQLExecParams& params) {
+  RonSQLErrorClass cls;
+  if (likely(!ronsql_statement_limit_passed(params, 0, &cls))) return;
+  throw RonSQLPermanentError(
+      cls, ronsql_statement_limit_message(cls, params.timeout_ms));
+}
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B4): stop the statement when its
+ * output refuses more rows.  RDRS writes the response into a CappedOStream
+ * (Internal.MaxRespSize), which sets badbit at the cap and drops every
+ * later write.  The printers did not look, so a statement over the cap
+ * scanned and formatted its whole result into nothing, holding a worker,
+ * and RDRS answered 413 only at the end.  The row printers
+ * (ResultPrinter::print_passthrough_row, print_record, print_registers)
+ * call this before each row; the error closes the transaction, and with
+ * it the scans (handle_ronsql_exception).  "Response too large" makes it
+ * a 413 (ronsql_http_code_for).  A subquery's output stream throws on
+ * badbit by itself (SubqueryOutputBuf).
+ */
+inline void ronsql_check_output(const std::ostream& out) {
+  if (out.bad()) {
+    throw RonSQLPermanentError(
+        RonSQLErrorClass::LIMIT,
+        "Response too large: the output refused more rows (in RDRS the "
+        "response reached Internal.MaxRespSize), so the statement was "
+        "stopped.");
+  }
+}
 /*
  * Carries the Ndb error code because the transaction is closed before the
  * exception escapes the executor, so the caller can no longer read it off the

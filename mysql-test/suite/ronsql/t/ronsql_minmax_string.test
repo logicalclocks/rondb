@@ -42,6 +42,16 @@ INSERT INTO str_minmax VALUES
 
 INSERT INTO str_groups VALUES (10), (20), (30);
 
+# Test 4b: the rows of str_minmax again, read by an index on grp
+CREATE TABLE str_detail (
+  id INT NOT NULL,
+  grp INT NOT NULL,
+  v VARCHAR(20),
+  PRIMARY KEY USING HASH (id),
+  INDEX idx_sd_grp (grp)
+) ENGINE=NDB;
+INSERT INTO str_detail SELECT id, grp, v FROM str_minmax;
+
 --enable_warnings
 --enable_query_log
 
@@ -137,6 +147,35 @@ JOIN str_groups AS g ON g.grp = s.grp|
 
 --echo
 --echo
+--echo === Test 4b: re-aggregate string CTE output through an index scan below the CTE scan ===
+
+# The shape of Test 4 that motivated Phase N.1: a table joined below the
+# CTE scan on a non-unique index, so its index scan carries the CTE's
+# strings as linked values.  It gave NULL, NULL until DBSPJ reported the
+# end of each batch of a CTE scan (RONDB-1124, ronsql_release_plan.md
+# A1, A2); Test 4 joins str_groups, read by key, instead.
+let $QUERY=
+WITH s AS (
+SELECT grp, MIN(v) AS min_v, MAX(v) AS max_v
+FROM str_minmax
+GROUP BY grp)
+SELECT MIN(s.min_v) AS min_v, MAX(s.max_v) AS max_v
+FROM s
+JOIN str_detail AS t ON t.grp = s.grp;|
+--source suite/ronsql/include/ronsql_compare.inc
+
+--echo == Expected result ==
+--sorted_result
+WITH s AS (
+SELECT grp, MIN(v) AS min_v, MAX(v) AS max_v
+FROM str_minmax
+GROUP BY grp)
+SELECT MIN(s.min_v) AS min_v, MAX(s.max_v) AS max_v
+FROM s
+JOIN str_detail AS t ON t.grp = s.grp|
+
+--echo
+--echo
 --echo === Test 5: filter on string CTE output ===
 
 --let QUERY_FILE=$MYSQL_TMP_DIR/ronsql-minmax-string-test5.sql
@@ -168,3 +207,4 @@ DELIMITER ;|
 
 DROP TABLE str_minmax;
 DROP TABLE str_groups;
+DROP TABLE str_detail;

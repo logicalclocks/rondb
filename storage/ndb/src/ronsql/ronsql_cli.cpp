@@ -25,6 +25,10 @@
 #include <RonSQLPreparer.hpp>
 #include <my_sys.h> // Only needed for MY_GIVE_INFO
 #include <getopt.h>
+#include <signal.h>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <NdbTick.h>
 #include "storage/ndb/plugin/ndb_sleep.h"
 
@@ -32,6 +36,43 @@ using std::cerr;
 using std::cout;
 using std::endl;
 typedef int ExitCode;
+
+/*
+ * Exit codes: 0 success, 1 the statement (or the command line) failed,
+ * 3 a temporary error remained after the retries (2 is avoided, bash uses
+ * it), 4 the statement timed out (--timeout-ms) or was cancelled (SIGINT),
+ * RONDB-1124 B2.
+ */
+static const ExitCode EXIT_STATEMENT_LIMIT = 4;
+
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2): SIGINT cancels the statement.
+ * The handler only sets this flag, which is RonSQLExecParams::cancel: a
+ * wait for scan results ends with NDB error 4044 within about 200 ms, and
+ * RonSQL checks it between its phases.  SA_RESETHAND restores the default
+ * action, so a second SIGINT ends ronsql_cli at once, while the close of
+ * the cancelled statement still waits for the data nodes, say.
+ */
+static std::atomic<bool> g_cancel(false);
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "The SIGINT handler stores to g_cancel.");
+
+extern "C" void
+ronsql_cli_sigint(int)
+{
+  g_cancel.store(true, std::memory_order_release);
+}
+
+static void
+install_sigint_handler()
+{
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = ronsql_cli_sigint;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESETHAND | SA_RESTART;
+  sigaction(SIGINT, &sa, nullptr);
+}
 
 struct Config
 {
@@ -145,6 +186,15 @@ main(int argc, char** argv)
     }
     params.ndb = &myNdb;
     t_ndb_init = NdbTick_getCurrentTicks();
+    // B2: from here on SIGINT cancels the statement; while connecting it
+    // still ends ronsql_cli at once.  The timeout counts from here too, so
+    // it bounds the statement and its retries, not the connection.
+    params.cancel = &g_cancel;
+    install_sigint_handler();
+    if (params.timeout_ms != 0)
+    {
+      params.deadline_ms = NdbTick_CurrentMillisecond() + params.timeout_ms;
+    }
     // Execute, perhaps timing it
     if (config.time_info)    {
       NDB_TICKS start = NdbTick_getCurrentTicks();
@@ -219,7 +269,37 @@ print_help(const char* argv0)
     "                                - TEXT, default if stdin or stdout is not a tty.\n"
     "                                  This mimics mysql behavior.\n"
     "                                - TEXT_NOHEADER\n"
+    "  --timeout-ms <N>              Fail the statement if it has not ended N ms\n"
+    "                                after the connection to the cluster is ready\n"
+    "                                (retries included), with exit code 4. 0, the\n"
+    "                                default, means no limit. Needs\n"
+    "                                --connect-string.\n"
+    "\n"
+    "Once connected, SIGINT (Ctrl-C) cancels the statement with exit code 4: it\n"
+    "stops waiting for the data nodes within about 200 ms, but its close can wait\n"
+    "until the data nodes end their current step. A second SIGINT ends ronsql_cli\n"
+    "at once.\n"
+    "\n"
+    "Exit codes: 0 success, 1 the statement or the command line failed, 3 a\n"
+    "temporary error remained after the retries, 4 the statement timed out or was\n"
+    "cancelled.\n"
     ;
+}
+
+// B2: a decimal number of milliseconds, no sign, at most 2^32 - 1.
+static bool
+parse_timeout_ms(const char* arg, Uint32* timeout_ms)
+{
+  if (arg == NULL || arg[0] == '\0') return false;
+  Uint64 value = 0;
+  for (const char* p = arg; *p != '\0'; p++)
+  {
+    if (*p < '0' || *p > '9') return false;
+    value = value * 10 + Uint64(*p - '0');
+    if (value > Uint64(0xFFFFFFFF)) return false;
+  }
+  *timeout_ms = Uint32(value);
+  return true;
 }
 
 #define ARG_FAIL(EXPLANATION) do \
@@ -241,6 +321,7 @@ parse_cmdline_arguments(int argc, char** argv, Config& config)
     OPT_CONNECT_STRING,
     OPT_EXPLAIN_MODE,
     OPT_OUTPUT_FORMAT,
+    OPT_TIMEOUT_MS,
   };
 
   static struct option long_options[] = {
@@ -253,6 +334,7 @@ parse_cmdline_arguments(int argc, char** argv, Config& config)
     {"connect-string", required_argument, 0, OPT_CONNECT_STRING},
     {"explain-mode", required_argument, 0, OPT_EXPLAIN_MODE},
     {"output-format", required_argument, 0, OPT_OUTPUT_FORMAT},
+    {"timeout-ms", required_argument, 0, OPT_TIMEOUT_MS},
     {0, 0, 0, 0}
   };
 
@@ -353,6 +435,11 @@ parse_cmdline_arguments(int argc, char** argv, Config& config)
       else
         ARG_FAIL("Invalid query output format.");
       break;
+    case OPT_TIMEOUT_MS:
+      if (!parse_timeout_ms(optarg, &params.timeout_ms))
+        ARG_FAIL("--timeout-ms takes a number of milliseconds from 0 to "
+                 "4294967295.");
+      break;
     default:
       ARG_FAIL("Invalid option.");
     }
@@ -366,6 +453,10 @@ parse_cmdline_arguments(int argc, char** argv, Config& config)
   if (config.connectstring != NULL && config.database == NULL)
   {
     ARG_FAIL("Database name is required if connect string is given.");
+  }
+  if (params.timeout_ms != 0 && config.connectstring == NULL)
+  {
+    ARG_FAIL("--timeout-ms needs --connect-string.");
   }
   return 0;
 }
@@ -412,14 +503,44 @@ read_stdin(ArenaMalloc* amalloc, char** buffer, size_t* buffer_len)
 static ExitCode
 run_ronsql(RonSQLExecParams& params) {
   static int max_attempts = 3;
+  int memory_attempts = 0;
   for (int attempt = 0; attempt < max_attempts; attempt++) {
     bool is_last_attempt = attempt == max_attempts - 1;
     try {
+      // B2: no attempt starts after the timeout or a SIGINT.
+      ronsql_check_statement_limits(params);
       RonSQLPreparer executor(params);
       executor.execute();
       return 0;
     }
     catch (RonSQLRetryableError& e) {
+      // RONDB-1124 B3: out of query memory has a budget of its own.
+      if (ronsql_is_query_memory_error(e.ndb_error_code()) &&
+          ++memory_attempts >= RONSQL_QUERY_MEMORY_ATTEMPTS) {
+        cerr << "ronsql_cli: "
+             << ronsql_query_memory_message(e.ndb_error_code(),
+                                            memory_attempts)
+             << endl;
+        // Exit with code 3 (temporary error), as when the retries run out
+        return 3;
+      }
+      /*
+       * B2: the sleep before the retry, ndb_retry_sleep(50)'s.  A
+       * temporary error past the timeout, or one whose retry would start
+       * past it, is a timeout, and after a SIGINT there is no retry.
+       */
+      const unsigned sleep_ms = 50 + 5 * (rand() % 10);
+      RonSQLErrorClass limit_class;
+      if (ronsql_statement_limit_passed(params,
+                                        is_last_attempt ? 0 : sleep_ms,
+                                        &limit_class)) {
+        cerr << "ronsql_cli caught exception: "
+             << ronsql_statement_limit_message(limit_class, params.timeout_ms)
+             << " The last of its " << (attempt + 1)
+             << " attempts failed with a temporary error: " << e.what()
+             << endl;
+        return EXIT_STATEMENT_LIMIT;
+      }
       if (is_last_attempt) {
         // Avoid exit code 2 as it is used by e.g. bash.
         cerr << "ronsql_cli caught retryable error after " << max_attempts
@@ -427,11 +548,16 @@ run_ronsql(RonSQLExecParams& params) {
       // Exit with code 3 (temporary error)
         return 3;
       } else {
-        ndb_retry_sleep(50);
+        ndb_milli_sleep(sleep_ms);
       }
     }
     catch (RonSQLPermanentError& e) {
       cerr << "ronsql_cli caught exception: " << e.what() << endl;
+      // B2: exit with code 4 when a limit ended the statement.
+      if (e.error_class() == RonSQLErrorClass::TIMEOUT ||
+          e.error_class() == RonSQLErrorClass::CANCELLED) {
+        return EXIT_STATEMENT_LIMIT;
+      }
       // Exit with code 1 (permanent error)
       return 1;
     }

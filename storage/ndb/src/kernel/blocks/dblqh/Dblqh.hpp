@@ -4273,6 +4273,10 @@ public:
   bool sendEvictedAggGroup(Signal*,
                            JoinAggInterpreter*,
                            JoinAggregationState*);
+  /* The routeRef argument of sendTransIdAIRow for a row of a main join
+   * aggregation: the DBTC that set the state up while this node has no
+   * connection to the API node, else 0. */
+  Uint32 joinAggResultRoute(const JoinAggregationState*);
   JoinAggInterpreter* getJoinAggInterpreter(JoinAggregationState*);
   JoinAggInterpreter* getJoinAggResultInterpreter(JoinAggregationState*);
 

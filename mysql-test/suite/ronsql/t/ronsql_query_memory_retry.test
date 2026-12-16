@@ -1,0 +1,75 @@
+--source include/have_ndb.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+--source include/have_util_curl.inc
+
+# RONDB-1124 (ronsql_release_plan.md B3): out of query memory is retried
+# once, not up to ten times.
+#
+# NDB classes 20008 (query aborted due to out of query memory) and 1870
+# (failed to allocate memory) as temporary.  But a statement that needs
+# more query memory than the data nodes have fails the same way on every
+# attempt, and each attempt first takes the free query memory from every
+# other query.  RDRS made 10 attempts and then answered 503 "try again
+# later"; ronsql_cli made 3.  Now both stop after the second attempt that
+# runs out of query memory, with a message that says so (RonSQLCommon.hpp,
+# ronsql_is_query_memory_error).
+#
+# Error insert 5149 with extra 0 refuses every JOIN_AGG_SETUP_REQ with
+# 20008 (DbspjErr::OutOfQueryMemory).
+
+--let $qm_mgm = $MYSQLTEST_VARDIR/tmp/ronsql_query_memory_retry_mgm.log
+--let $qm_query = SELECT c.c_grp, COUNT(*), SUM(o.o_amt) FROM qm_c AS c JOIN qm_o AS o ON o.o_c = c.c_id GROUP BY c.c_grp;
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+CREATE TABLE qm_c (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_grp INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE qm_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_amt INT NOT NULL,
+  INDEX ix_o_c (o_c)
+) ENGINE=NDB;
+INSERT INTO qm_c
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50)
+  SELECT n, n % 5 FROM seq;
+INSERT INTO qm_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+  SELECT n, (n - 1) % 50 + 1, n % 13 FROM seq;
+--enable_warnings
+--enable_query_log
+
+--echo
+--echo === Every JOIN_AGG_SETUP_REQ refused with out of query memory (5149 0) ===
+--exec $NDB_MGM -e "all error 5149 0" >> $qm_mgm
+--echo == ronsql_cli: 20008 on 2 attempts, then exit code 3 ==
+--error 3
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e '$qm_query' > $MYSQL_TMP_DIR/qm-cli.out 2>&1
+--exec grep -c -e '->RRE' $MYSQL_TMP_DIR/qm-cli.out
+--exec grep -c -e 'error 20008,' $MYSQL_TMP_DIR/qm-cli.out
+--exec grep -oF 'ronsql_cli: The statement ran out of query memory on the data nodes (NDB error 20008) in each of its 2 attempts.' $MYSQL_TMP_DIR/qm-cli.out
+--echo == RDRS: 20008 on 2 attempts, then 503 resource ==
+--exec printf '{"query":"%s","database":"test","outputFormat":"TEXT"}' '$qm_query' > $MYSQL_TMP_DIR/qm-body
+--exec curl -s -w 'HTTP %{http_code}\n' -D $MYSQL_TMP_DIR/qm-hdrs -o $MYSQL_TMP_DIR/qm-rdrs.out -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$MYSQL_TMP_DIR/qm-body
+--exec grep -i '^x-ronsql-' $MYSQL_TMP_DIR/qm-hdrs | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort
+--exec grep -oF '[resource] The statement ran out of query memory on the data nodes (NDB error 20008) in each of its 2 attempts.' $MYSQL_TMP_DIR/qm-rdrs.out
+--exec $NDB_MGM -e "all error 0" >> $qm_mgm
+
+--echo
+--echo === Without the insert the statement runs ===
+--let QUERY = $qm_query
+--source suite/ronsql/include/ronsql_compare.inc
+
+--remove_file $MYSQL_TMP_DIR/qm-cli.out
+--remove_file $MYSQL_TMP_DIR/qm-body
+--remove_file $MYSQL_TMP_DIR/qm-hdrs
+--remove_file $MYSQL_TMP_DIR/qm-rdrs.out
+--remove_file $qm_mgm
+
+--disable_query_log
+DROP TABLE qm_c, qm_o;
+--enable_query_log

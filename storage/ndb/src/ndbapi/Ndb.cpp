@@ -2547,6 +2547,22 @@ Uint64 Ndb::getCustomData64() const { return theImpl->customData; }
 
 Uint64 Ndb::getNextTransactionId() const { return theFirstTransId; }
 
+/* RONDB-1124 (ronsql_release_plan.md B2): NdbImpl::wait_scan_limited()
+ * applies them. */
+void Ndb::setStatementLimits(Uint64 deadlineMs,
+                             const std::atomic<bool> *cancel) {
+  theImpl->m_stmt_deadline_ms = deadlineMs;
+  theImpl->m_stmt_cancel = cancel;
+}
+
+void Ndb::clearStatementLimits() { setStatementLimits(0, nullptr); }
+
+void Ndb::getStatementLimits(Uint64 *deadlineMs,
+                             const std::atomic<bool> **cancel) const {
+  *deadlineMs = theImpl->m_stmt_deadline_ms;
+  *cancel = theImpl->m_stmt_cancel;
+}
+
 Uint32 Ndb::getMinDbNodeVersion() const { return theCachedMinDbNodeVersion; }
 
 const char *ClientStatNames[] = {"WaitExecCompleteCount",

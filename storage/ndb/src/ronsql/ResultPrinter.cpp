@@ -860,6 +860,7 @@ ResultPrinter::print_stored_record(StoredRow& row, std::ostream& out)
 void
 ResultPrinter::print_registers(std::ostream& out)
 {
+  ronsql_check_output(out);  // RONDB-1124 B4
   // Run print phase of the program
   for (Uint32 cmd_index = m_print_start_idx;
        cmd_index < m_program.size(); cmd_index++)
@@ -2007,6 +2008,7 @@ ResultPrinter::print_passthrough_row(const Attr* const* attrs,
 {
   assert(out_stream != NULL);
   std::ostream& out = *out_stream;
+  ronsql_check_output(out);  // RONDB-1124 B4
   if (m_json_output) {
     if (!is_first_row) out << ',';
     out << '{';
@@ -2251,6 +2253,7 @@ ResultPrinter::print_result(NdbAggregator* aggregator,
 inline void
 ResultPrinter::print_record(NdbAggregator::ResultRecord& record, std::ostream& out)
 {
+  ronsql_check_output(out);  // RONDB-1124 B4
   for (Uint32 cmd_index = 0; cmd_index < m_program.size(); cmd_index++)
   {
     Cmd& cmd = m_program[cmd_index];

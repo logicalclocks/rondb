@@ -1117,7 +1117,7 @@ dropped, `.bench_ronsql @<file> 1 100`):
     - **DBSPJ chooses the batch**, by the rule of a table: 990 rows, at
       most 4096 divided by the scanned tables of the join. A scan of a
       CTE whose rows go to the API keeps the API's batch, at most 256.
-      A data node older than 26.10.1 has no break and is asked for at
+      A data node older than 26.10.2 has no break and is asked for at
       most 256 (`ndbd_support_cte_scan_rt_break`).
   - **The other loops over the groups of an aggregation break by the
     same estimate (2026-12-05, implemented and first tested that
@@ -1557,7 +1557,7 @@ run:
   CTE; the subquery is one side of a top-level AND comparison, alone or
   with one numeric constant by `+ - * /`; it reads one CTE and has one
   aggregate and no GROUP BY; one such subquery per statement. Every data
-  node must run 26.10.1 or later. MTR family
+  node must run 26.10.2 or later. MTR family
   `ronsql_cte_dd_subquery_cte`, block test `testCteNdbApiFilter` Test 40.
 
 The comparison is made in doubles, MySQL's in DECIMAL, so a part exactly
@@ -1960,7 +1960,7 @@ unsigned integer, when it builds the group key of a row
 (`NdbAggregator::GroupByExtract`, and `GroupByLinkedExtract` for a
 column of a table above the last one of the join, which is the case in
 Q7, Q8 and Q9). It follows the SUBSTRING key of RONDB-1167 and has a
-version gate of its own (26.10.1, error 4580).
+version gate of its own (26.10.2, error 4580).
 
 Q7 and Q9 had a column for each year, each a `SUM(CASE ...)` over a
 range of the date: two in Q7, seven in Q9. They now have the columns

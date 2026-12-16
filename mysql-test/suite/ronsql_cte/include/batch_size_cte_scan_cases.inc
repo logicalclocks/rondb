@@ -9,10 +9,12 @@
 # part of it is more than 256 groups on the topologies of up to four data
 # nodes.
 #
-# The table below the scanned CTE is read by key in every case: RonSQL
-# refuses a scanned table there ("A scan below a CTE scan is not
-# supported"), so the groups of a CTE scan are never the key ranges of a
-# scan.
+# The table below the scanned CTE is read by key in bs-10 to bs-21.  In
+# bs-22 to bs-25 the groups of the CTE scan are the key ranges of an
+# index scan, INNER or LEFT (RONDB-1124, ronsql_release_plan.md A1, A2): DBSPJ sent
+# those ranges only for the groups of the CTE scan's last batch until it
+# reported the end of each batch of a CTE scan, and RonSQL refused the
+# shape.
 #
 # Sourced by batch_size_cases.inc (with the batch the NDB API sent and
 # with the batch DBSPJ chooses) and by body_batch_size_break.inc (a
@@ -339,6 +341,88 @@ WITH a AS (
   LEFT JOIN nation AS nt ON nt.n_nationkey = c.c_nationkey
   GROUP BY o2.o_orderstatus)
 SELECT b.st, b.cnt, b.an, b.mc, b.mn, b.sr FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+# bs-22 and bs-23 (RONDB-1124 A2): each group of the CTE, one per order,
+# is the key range of an index scan of orders on idx_o_custkey, which
+# finds the 5 orders of its customer.
+
+--echo
+--echo === bs-22: scan of a CTE, a table read by an index scan below it ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[INNER] INDEX_SCAN orders AS o2  <- a|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey, o.o_custkey)
+SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+       SUM(a.k) AS ak
+FROM a JOIN orders AS o2 ON o2.o_custkey = a.ck
+GROUP BY o2.o_orderstatus;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === bs-23: CTE body that scans a CTE, a table read by an index scan below it ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[INNER] INDEX_SCAN orders AS o2  <- a|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey, o.o_custkey),
+     b AS (
+  SELECT o2.o_orderstatus AS st, COUNT(*) AS cnt, SUM(a.n) AS an,
+         SUM(a.k) AS ak
+  FROM a JOIN orders AS o2 ON o2.o_custkey = a.ck
+  GROUP BY o2.o_orderstatus)
+SELECT b.st, b.cnt, b.an, b.ak FROM b;|
+--source suite/ronsql/include/ronsql_check.inc
+
+# bs-24 and bs-25 (RONDB-1124 A3): each group of the CTE is the key range
+# of a LEFT index scan of orders on idx_o_clerk.  Only the customers
+# 1..40 are clerks, so the groups of the orders of the other customers
+# get a NULL-extended row, which DBSPJ makes at the end of each batch of
+# the CTE scan.
+
+--echo
+--echo === bs-24: scan of a CTE, a LEFT index scan below it ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[LEFT JOIN] INDEX_SCAN orders AS o2  <- a|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey, o.o_custkey)
+SELECT COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS mo, SUM(a.k) AS ak
+FROM a LEFT JOIN orders AS o2 ON o2.o_clerk = a.ck;|
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === bs-25: CTE body that scans a CTE, a LEFT index scan below it ===
+
+--let $RONSQL_PREFIX=PARALLEL_SCANS = 1
+let $explain_greps=
+[ROOT] CTE_SCAN CTE:a AS a
+[LEFT JOIN] INDEX_SCAN orders AS o2  <- a|
+let $QUERY=
+WITH a AS (
+  SELECT o.o_orderkey AS k, o.o_custkey AS ck, COUNT(*) AS n
+  FROM orders AS o
+  GROUP BY o.o_orderkey, o.o_custkey),
+     b AS (
+  SELECT COUNT(*) AS cnt, COUNT(o2.o_orderkey) AS mo, SUM(a.k) AS ak
+  FROM a LEFT JOIN orders AS o2 ON o2.o_clerk = a.ck)
+SELECT b.cnt, b.mo, b.ak FROM b;|
 --source suite/ronsql/include/ronsql_check.inc
 
 DELIMITER ;|

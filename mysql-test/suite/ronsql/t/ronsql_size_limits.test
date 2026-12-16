@@ -18,8 +18,14 @@
 #   1  request body > MaxHttpReqSize -> HTTP 413 (refused before assembly)
 #   2  small valid request on the same capped instance -> 200 + rows
 #   3  response > MaxRespSize -> HTTP 413, error class "limit" +
-#      ERROR_RESPONSE_TOO_LARGE message naming the cap
+#      ERROR_RESPONSE_TOO_LARGE message naming the cap; since
+#      RONDB-1124 B4 the statement is stopped at the first row after
+#      the cap (ronsql_check_output), and the message says so
 #   4  same query + LIMIT -> 200 (body under the cap)
+#   5-7  B4: the other row printers stop at the cap too: a grouped
+#      aggregate (print_record), the same with ORDER BY
+#      (print_registers), a sorted pass-through in JSON
+#      (print_passthrough_row of the buffered rows)
 
 --source include/have_ndb.inc
 --source include/have_util_curl.inc
@@ -86,7 +92,8 @@ EOF
 --exec grep -qF "[limit] Response exceeds the configured MaxRespSize" $MYSQL_TMP_DIR/rl3_out
 --exec grep -qF "Response exceeds the configured MaxRespSize" $MYSQL_TMP_DIR/rl3_out
 --exec grep -qF "Internal.MaxRespSize = 65536" $MYSQL_TMP_DIR/rl3_out
---echo response refused with 413 + MaxRespSize message
+--exec grep -qF "The statement was stopped when the response reached the limit." $MYSQL_TMP_DIR/rl3_out
+--echo response refused with 413 + MaxRespSize message, statement stopped at the cap
 --remove_file $BODY_FILE
 --remove_file $MYSQL_TMP_DIR/rl3_out
 --remove_file $MYSQL_TMP_DIR/rl3_hdrs
@@ -105,6 +112,54 @@ EOF
 --remove_file $BODY_FILE
 --remove_file $MYSQL_TMP_DIR/rl4_out
 --remove_file $MYSQL_TMP_DIR/rl4_hdrs
+
+--echo
+--echo === rl-5: grouped aggregate over MaxRespSize -> statement stopped, 413 ===
+--let BODY_FILE=$MYSQL_TMP_DIR/rl5_body.json
+--write_file $BODY_FILE
+{"query":"SELECT s_id, MAX(s_pad) FROM szt GROUP BY s_id;","database":"test","outputFormat":"TEXT"}
+EOF
+--exec curl -s -o $MYSQL_TMP_DIR/rl5_out -D $MYSQL_TMP_DIR/rl5_hdrs -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$BODY_FILE
+--exec grep -qE "^HTTP/[0-9.]+ 413" $MYSQL_TMP_DIR/rl5_hdrs
+--exec grep -qiE "^X-RonSQL-Error-Class: limit" $MYSQL_TMP_DIR/rl5_hdrs
+--exec grep -qF "Internal.MaxRespSize = 65536" $MYSQL_TMP_DIR/rl5_out
+--exec grep -qF "The statement was stopped when the response reached the limit." $MYSQL_TMP_DIR/rl5_out
+--echo statement stopped at the cap, 413 + MaxRespSize message
+--remove_file $BODY_FILE
+--remove_file $MYSQL_TMP_DIR/rl5_out
+--remove_file $MYSQL_TMP_DIR/rl5_hdrs
+
+--echo
+--echo === rl-6: grouped aggregate with ORDER BY over MaxRespSize -> statement stopped, 413 ===
+--let BODY_FILE=$MYSQL_TMP_DIR/rl6_body.json
+--write_file $BODY_FILE
+{"query":"SELECT s_id, MAX(s_pad) FROM szt GROUP BY s_id ORDER BY s_id;","database":"test","outputFormat":"TEXT"}
+EOF
+--exec curl -s -o $MYSQL_TMP_DIR/rl6_out -D $MYSQL_TMP_DIR/rl6_hdrs -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$BODY_FILE
+--exec grep -qE "^HTTP/[0-9.]+ 413" $MYSQL_TMP_DIR/rl6_hdrs
+--exec grep -qiE "^X-RonSQL-Error-Class: limit" $MYSQL_TMP_DIR/rl6_hdrs
+--exec grep -qF "Internal.MaxRespSize = 65536" $MYSQL_TMP_DIR/rl6_out
+--exec grep -qF "The statement was stopped when the response reached the limit." $MYSQL_TMP_DIR/rl6_out
+--echo statement stopped at the cap, 413 + MaxRespSize message
+--remove_file $BODY_FILE
+--remove_file $MYSQL_TMP_DIR/rl6_out
+--remove_file $MYSQL_TMP_DIR/rl6_hdrs
+
+--echo
+--echo === rl-7: sorted pass-through, JSON over MaxRespSize -> statement stopped, 413 ===
+--let BODY_FILE=$MYSQL_TMP_DIR/rl7_body.json
+--write_file $BODY_FILE
+{"query":"SELECT s_id, s_pad FROM szt ORDER BY s_id;","database":"test","outputFormat":"JSON"}
+EOF
+--exec curl -s -o $MYSQL_TMP_DIR/rl7_out -D $MYSQL_TMP_DIR/rl7_hdrs -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$BODY_FILE
+--exec grep -qE "^HTTP/[0-9.]+ 413" $MYSQL_TMP_DIR/rl7_hdrs
+--exec grep -qiE "^X-RonSQL-Error-Class: limit" $MYSQL_TMP_DIR/rl7_hdrs
+--exec grep -qF "Internal.MaxRespSize = 65536" $MYSQL_TMP_DIR/rl7_out
+--exec grep -qF "The statement was stopped when the response reached the limit." $MYSQL_TMP_DIR/rl7_out
+--echo statement stopped at the cap, 413 + MaxRespSize message
+--remove_file $BODY_FILE
+--remove_file $MYSQL_TMP_DIR/rl7_out
+--remove_file $MYSQL_TMP_DIR/rl7_hdrs
 
 --disable_query_log
 --disable_warnings

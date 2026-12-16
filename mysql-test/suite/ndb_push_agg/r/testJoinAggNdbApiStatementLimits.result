@@ -1,0 +1,17 @@
+Running testJoinAggNdbApi --only 29
+Test 29: statement deadline on a held main merge (ERROR_INSERT 5171) ... OK (nextResult failed with 4043 after 2000-2500 ms, close returned, next query correct)
+All tests PASSED
+structural leak checks acknowledged by all 1 data nodes
+Running testJoinAggNdbApi --only 30
+Test 30: statement cancelled by another thread on a held main merge (ERROR_INSERT 5171) ... OK (nextResult failed with 4044 after 1000-1300 ms, close returned, next query correct)
+All tests PASSED
+structural leak checks acknowledged by all 1 data nodes
+Running testJoinAggNdbApi --only 31
+Test 31: TC_HBREP keeps a limited wait going (ERROR_INSERT 5171, 8317) ... OK (nextResult failed with 4043 after 10000-10500 ms, close returned, next query correct)
+All tests PASSED
+structural leak checks acknowledged by all 1 data nodes
+Running testJoinAggNdbApi --only 32
+Test 32: a limited wait without TC_HBREP fails with 4008 (ERROR_INSERT 5171) ... OK (nextResult failed with 4008 after 6000-7000 ms, close returned, next query correct)
+All tests PASSED
+structural leak checks acknowledged by all 1 data nodes
+DROP DATABASE IF EXISTS test_db;

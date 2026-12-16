@@ -168,6 +168,20 @@ void ListenerManager::createListeners(
                 listeningThread_->getLoop(),
                 InetAddress(ip, listener.port_, isIpv6),
                 "drogon");
+            if (beforeListenSetSockOptCallback_)
+            {
+                serverPtr->setBeforeListenSockOptCallback(
+                    beforeListenSetSockOptCallback_);
+            }
+            if (afterAcceptSetSockOptCallback_)
+            {
+                serverPtr->setAfterAcceptSockOptCallback(
+                    afterAcceptSetSockOptCallback_);
+            }
+            if (connectionCallback_)
+            {
+                serverPtr->setConnectionCallback(connectionCallback_);
+            }
             if (listener.useSSL_ && utils::supportsTls())
             {
                 auto cert = listener.certFile_;

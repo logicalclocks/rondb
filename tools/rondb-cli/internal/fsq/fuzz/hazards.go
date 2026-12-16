@@ -59,7 +59,7 @@ type FormerHazard struct {
 
 // FormerHazards are the translations of the fixed hazard rows (their TPC-H
 // shapes run green in ronsql_cte: agg-03, filter-12 / -13, J14 / J15 / J18,
-// agg-06 / -19 / -20, agg-11..15, MM17; J16 / J17 pin D5's rejection).
+// agg-06 / -19 / -20, agg-11..15, MM17, J16 / J17).
 var FormerHazards = []FormerHazard{
 	{"D3", "projection-only main SELECT over a CTE_LOOKUP child (no main aggregation)",
 		"WITH `ord` AS (SELECT `customer_id` AS `k`, COUNT(*) AS `n`, MIN(`amount`) AS `mn` FROM `transactions_1` WHERE `customer_id` IN (1, 2, 3, 4, 5) GROUP BY `customer_id`) " +
@@ -73,11 +73,14 @@ var FormerHazards = []FormerHazard{
 		"WITH `liq` AS (SELECT `merchant_id` AS `k`, COUNT(*) AS `n`, SUM(`amount`) AS `q` FROM `transactions_1` WHERE `fee` < `merchant_id` GROUP BY `merchant_id`) " +
 			"SELECT `m`.`mcc` AS `mcc`, SUM(`liq`.`n`) AS `n`, SUM(`liq`.`q`) AS `q` FROM `merchants_1` AS `m` JOIN `liq` ON `liq`.`k` = `m`.`merchant_id` GROUP BY `m`.`mcc`;", ""},
 	// It crashed RDRS; since ea50c8a56e3 a fan-out aggregation across a
-	// non-ancestor sibling is rejected at prepare time.
+	// non-ancestor sibling is rejected at prepare time (fanout-sibling).
+	// Since star_schema_chain_plan.md Phase 3 (RONDB-1124) regions_1, keyed
+	// from customers_1, moves below the INNER CTE lookup
+	// (QueryPlanner::chainForAggregation), so the case runs and compares.
 	{"D5", "3-table INNER chain: real parent JOIN CTE_LOOKUP child JOIN real-table child",
 		"WITH `cust` AS (SELECT `customer_id` AS `k`, COUNT(*) AS `n` FROM `transactions_1` GROUP BY `customer_id`) " +
 			"SELECT `r`.`region_name` AS `region_name`, SUM(`cust`.`n`) AS `n` FROM `customers_1` AS `c` JOIN `cust` ON `cust`.`k` = `c`.`customer_id` " +
-			"JOIN `regions_1` AS `r` ON `r`.`region_id` = `c`.`region_id` GROUP BY `r`.`region_name`;", "fanout-sibling"},
+			"JOIN `regions_1` AS `r` ON `r`.`region_id` = `c`.`region_id` GROUP BY `r`.`region_name`;", ""},
 	{"D6", "scalar aggregate over a high-cardinality-key CTE looked up under a large root scan",
 		"WITH `t` AS (SELECT `event_time` AS `k`, COUNT(*) AS `n` FROM `transactions_1` GROUP BY `event_time`) " +
 			"SELECT MAX(`t`.`n`) AS `mx`, COUNT(*) AS `c` FROM `transactions_1` AS `x` JOIN `t` ON `t`.`k` = `x`.`event_time`;", ""},

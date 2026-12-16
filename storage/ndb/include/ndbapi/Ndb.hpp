@@ -986,6 +986,7 @@ parameter)
 #define Ndb_H
 
 #include <ndb_types.h>
+#include <atomic>
 #include "NdbDictionary.hpp"
 #include "NdbError.hpp"
 #include "ndb_cluster_connection.hpp"
@@ -2033,6 +2034,35 @@ class Ndb {
    * transid next startTransaction() on this ndb-object will get
    */
   Uint64 getNextTransactionId() const;
+
+  /**
+   * Limits on the waits of this Ndb object for the results of a scan
+   * (NdbScanOperation, NdbIndexScanOperation and NdbQuery::nextResult()),
+   * for a statement that must end in time (RONDB-1124).
+   *
+   * @param deadlineMs  A time on the monotonic clock of
+   *                    NdbTick_CurrentMillisecond().  A wait still waiting
+   *                    then fails with error 4043 "Statement deadline
+   *                    expired".  0: no deadline.
+   * @param cancel      A flag that any thread may set.  A wait fails with
+   *                    error 4044 "Statement cancelled" within about
+   *                    200 ms after it is set.  nullptr: no flag.  It must
+   *                    stay valid until the limits are changed.
+   *
+   * After 4043 or 4044, close the scan and the transaction as after the
+   * receive timeout 4008.  The close itself is not limited, so that the
+   * data nodes release the scan, and neither are the waits of lookups,
+   * of NdbTransaction::execute() and of the dictionary.  A wait still
+   * fails with 4008 after 3 times the API's wait timeout without word
+   * from the data nodes.
+   *
+   * The limits stay until they are changed; clearStatementLimits()
+   * removes them.
+   */
+  void setStatementLimits(Uint64 deadlineMs, const std::atomic<bool> *cancel);
+  void clearStatementLimits();
+  void getStatementLimits(Uint64 *deadlineMs,
+                          const std::atomic<bool> **cancel) const;
 
   /* Some client behaviour counters to assist
    * optimisation

@@ -117,6 +117,35 @@ min_v	max_v
 	echo
 
 
+=== Test 4b: re-aggregate string CTE output through an index scan below the CTE scan ===
+== Query ==
+WITH s AS (
+SELECT grp, MIN(v) AS min_v, MAX(v) AS max_v
+FROM str_minmax
+GROUP BY grp)
+SELECT MIN(s.min_v) AS min_v, MAX(s.max_v) AS max_v
+FROM s
+JOIN str_detail AS t ON t.grp = s.grp;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+WITH s AS (
+SELECT grp, MIN(v) AS min_v, MAX(v) AS max_v
+FROM str_minmax
+GROUP BY grp)
+SELECT MIN(s.min_v) AS min_v, MAX(s.max_v) AS max_v
+FROM s
+JOIN str_detail AS t ON t.grp = s.grp|
+min_v	max_v
+	echo
+
+
 === Test 5: filter on string CTE output ===
 == Query ==
 WITH s AS (
@@ -149,3 +178,4 @@ grp	min_v	max_v
 === Cleanup ===
 DROP TABLE str_minmax;
 DROP TABLE str_groups;
+DROP TABLE str_detail;

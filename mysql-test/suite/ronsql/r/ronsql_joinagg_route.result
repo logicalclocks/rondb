@@ -1,0 +1,90 @@
+
+=== ERROR_INSERT 5169: rows of join aggregations through DBTC ===
+# The row of a scalar aggregation
+== Query ==
+SELECT COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+# A few groups
+== Query ==
+SELECT o.o_g, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_g;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+# 3000 groups, several send batches
+== Query ==
+SELECT o.o_id, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_id;
+
+Number of output lines, including header: 3001
+
+== Diff ==
+==========
+
+
+
+# The rows of a CTE scan to the API (CTE final read)
+== Query ==
+WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT k, cnt, amt FROM s;
+
+Number of output lines, including header: 301
+
+== Diff ==
+==========
+
+
+
+# A scalar aggregation over a CTE scan
+== Query ==
+WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT COUNT(*), SUM(s.amt) FROM s;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+# A grouped aggregation over CTE lookups
+== Query ==
+WITH s AS (SELECT o_c AS k, COUNT(*) AS cnt, SUM(o_amt) AS amt FROM r_o GROUP BY o_c) SELECT c.c_grp, SUM(s.cnt), SUM(s.amt) FROM r_c AS c JOIN s ON s.k = c.c_id GROUP BY c.c_grp;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+
+=== ERROR_INSERT 5170: evicted groups through DBTC too ===
+== Query ==
+SELECT o.o_g, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_g;
+
+Number of output lines, including header: 8
+
+== Diff ==
+==========
+
+
+
+== Query ==
+SELECT o.o_id, COUNT(*), SUM(o.o_amt) FROM r_c AS c JOIN r_o AS o ON o.o_c = c.c_id GROUP BY o.o_id;
+
+Number of output lines, including header: 3001
+
+== Diff ==
+==========
+
+
+

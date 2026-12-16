@@ -1,0 +1,23 @@
+
+=== Every JOIN_AGG_SETUP_REQ refused with out of query memory (5149 0) ===
+== ronsql_cli: 20008 on 2 attempts, then exit code 3 ==
+2
+2
+ronsql_cli: The statement ran out of query memory on the data nodes (NDB error 20008) in each of its 2 attempts.
+== RDRS: 20008 on 2 attempts, then 503 resource ==
+HTTP 503
+x-ronsql-error-class: resource
+x-ronsql-ndb-error: 20008
+[resource] The statement ran out of query memory on the data nodes (NDB error 20008) in each of its 2 attempts.
+
+=== Without the insert the statement runs ===
+== Query ==
+SELECT c.c_grp, COUNT(*), SUM(o.o_amt) FROM qm_c AS c JOIN qm_o AS o ON o.o_c = c.c_id GROUP BY c.c_grp;
+
+Number of output lines, including header: 6
+
+== Diff ==
+==========
+
+
+

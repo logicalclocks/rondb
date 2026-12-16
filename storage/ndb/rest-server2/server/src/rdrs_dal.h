@@ -35,8 +35,13 @@ typedef enum HTTP_CODE {
   CONFLICT          = 409,
   PAYLOAD_TOO_LARGE = 413,
   TOO_MANY_REQUESTS = 429,
+  // RONDB-1124 B2: a statement cancelled because its client went away.
+  // Never sent (the client is gone); the code nginx logs for it.
+  CLIENT_CLOSED_REQUEST = 499,
   SERVER_ERROR      = 500,
-  SERVICE_UNAVAILABLE = 503
+  SERVICE_UNAVAILABLE = 503,
+  // RONDB-1124 B2: a RonSQL statement passed its deadline.
+  GATEWAY_TIMEOUT   = 504
 } HTTP_CODE;
 
 // Status

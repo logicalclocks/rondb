@@ -60,6 +60,7 @@ constexpr const char* const usageHelp =
 #include "metrics.hpp"
 #include "rdrs_dal.hpp"
 #include "ronsql_worker_pool.hpp"
+#include "ronsql_ctrl.hpp"
 #include "storage/ndb/src/ronsql/RonSQLCommon.hpp"
 #include "probe_server.hpp"
 #include "process_setup.hpp"
@@ -246,8 +247,13 @@ static bool mysql_router_ronsql_handler(
     std::string& result_out,
     std::string& error_out) {
 
+  // RONDB-1124 B2: the MySQL protocol has no way to ask for a timeout, so
+  // its statements get RonSQL.DefaultStatementTimeoutMs, from now.
+  const Uint64 accepted_ms = NdbTick_CurrentMillisecond();
   ArenaMalloc amalloc(RonSQLExecParams::ARENA_MALLOC_PAGE_SIZE);
   RonSQLExecParams params;
+  params.timeout_ms = globalConfigs.ronsql.defaultStatementTimeoutMs;
+  params.deadline_ms = accepted_ms + params.timeout_ms;
 
   params.sql_len = query_len;
   params.sql_buffer = amalloc.alloc<char>(query_len + 2);
@@ -285,15 +291,12 @@ static bool mysql_router_ronsql_handler(
   RS_Status status = ronsql_dal(database, &params,
                                 (unsigned int)thread_index);
 
-  if (status.http_code != SUCCESS) {
-    error_out = err_stream.str();
-    if (error_out.empty()) {
-      error_out = status.message;
-    }
-    return false;
-  }
-
-  if (out_stream.exceeded()) {
+  // RONDB-1124 B4: RonSQL stops a statement whose output reaches the
+  // cap with a 413 of its own (ronsql_check_output); report the cap
+  // as for a statement that ended over it.
+  if (out_stream.exceeded() &&
+      (status.http_code == SUCCESS ||
+       status.http_code == PAYLOAD_TOO_LARGE)) {
     std::ostringstream msg;
     msg << rdrsErrorMessage(ERROR_RESPONSE_TOO_LARGE)
         << " (Internal.MaxRespSize = "
@@ -301,6 +304,14 @@ static bool mysql_router_ronsql_handler(
         << " bytes). Narrow the query or add LIMIT, or raise"
            " Internal.MaxRespSize in the RDRS configuration.";
     error_out = msg.str();
+    return false;
+  }
+
+  if (status.http_code != SUCCESS) {
+    error_out = err_stream.str();
+    if (error_out.empty()) {
+      error_out = status.message;
+    }
     return false;
   }
 
@@ -928,6 +939,12 @@ int main(int argc, char *argv[]) {
       drogon::app().setIdleConnectionTimeout(
         globalConfigs.rest.idleConnectionTimeoutS);
     }
+    /* RONDB-1124 (ronsql_release_plan.md B2.6): a connection that closes
+     * (the client went away, or the idle close above) cancels the /ronsql
+     * statements still pending on it.  The main port did not use the
+     * connection callback before.  drogon 1.9.14 passed it to the listener
+     * only on Linux (extra/drogon-listener-callbacks-non-linux.patch). */
+    drogon::app().setConnectionCallback(ronsql_connection_event);
 
     // Install Internal.MaxHttpReqSize as the HTTP server's client body
     // limit.  Without this, drogon's built-in 1 MB default silently

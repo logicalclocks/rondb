@@ -160,6 +160,7 @@
 #include <ndb_opts.h>
 #include <NdbApi.hpp>
 #include <NdbSleep.h>
+#include <NdbTick.h>
 #include <NdbAggregator.hpp>
 #include <ndbapi/NdbAggregationCommon.hpp>
 #include "NdbQueryBuilder.hpp"
@@ -174,7 +175,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 /* Verbose output control */
@@ -6774,6 +6777,294 @@ testCloseWaitNodeFailure(Ndb *ndb, MYSQL *conn)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tests 29-32: the statement limits of Ndb::setStatementLimits()      */
+/*          (RONDB-1124, ronsql_release_plan.md B2), on a join         */
+/*          aggregation whose main merge DBLQH holds (ERROR_INSERT     */
+/*          5171: one CONTINUEB round every 100 ms, with the COMPLETE  */
+/*          heartbeat each round, so DBTC keeps the scan alive and the */
+/*          API waits in NdbQuery::nextResult() for the groups).  Not  */
+/*          part of the default run: --only 29..32, from the           */
+/*          debug-only MTR wrapper testJoinAggNdbApiStatementLimits.   */
+/*                                                                     */
+/* 29: a deadline 2 s after execute(): nextResult() fails with 4043    */
+/*     2.0-2.5 s after execute().                                      */
+/* 30: a cancel flag that another thread sets 1 s after execute():     */
+/*     nextResult() fails with 4044 1.0-1.3 s after execute() (a wait  */
+/*     sleeps at most 200 ms while a flag is set).                     */
+/* 31: the limited wait keeps the rule that it fails with 4008 after   */
+/*     3 x the receive timeout without a TC_HBREP, and that a TC_HBREP */
+/*     restarts that time.  ndb_reduced_api_protocol_timeout cuts the  */
+/*     timeout to 3 x 2 s and 8317 makes DBTC send a TC_HBREP every    */
+/*     second; with a deadline at 10 s and a cancel flag that is never */
+/*     set (waits of 200 ms), nextResult() fails with 4043 at 10 s,    */
+/*     not with 4008 at 6 s.                                           */
+/* 32: as 31 without 8317, so no TC_HBREP comes (DBTC sends one every  */
+/*     30 s): nextResult() fails with 4008 6-7 s after execute(),      */
+/*     although each wait of 200 ms ends without a signal.             */
+/*                                                                     */
+/* In each, the test then clears 5171 and closes the query: close()    */
+/* waits for the merge, which the close does not stop until DBTC       */
+/* cancels a main merge (K2, later), and must return.  The next query  */
+/* must give the right result; the MTR wrapper checks for leaked       */
+/* records with DUMPs.                                                 */
+/* ------------------------------------------------------------------ */
+
+#ifndef NDEBUG
+/* One run of the held query: what it sets and what it got. */
+struct HeldMergeRun {
+  Uint64 timeoutMs;      // the deadline, this long after execute(); 0: none
+  bool useCancelFlag;    // set a cancel flag in the limits
+  Uint32 cancelAfterMs;  // another thread sets it this long after
+                         // execute(); 0: never
+  int error;             // out: the error of nextResult(), 0: none
+  Uint64 failMs;         // out: from execute() to that error
+  Uint64 closeMs;        // out: how long close() took
+};
+
+static void
+setFlagAfter(std::atomic<bool> *flag, Uint32 delayMs)
+{
+  NdbSleep_MilliSleep(delayMs);
+  flag->store(true, std::memory_order_release);
+}
+
+/* Runs the t14 SUM/COUNT query (prepareT14SumCountDef) with 5171 set
+ * (and 8317 if heartbeats), within the limits of run, until
+ * nextResult() fails or ends; then clears the error inserts and closes
+ * the query.  On failure prints a FAILED line and returns -1. */
+static int
+runHeldMergeQuery(Ndb *testNdb, const NdbQueryDef *queryDef,
+                  NdbRestarter &restarter, bool heartbeats,
+                  HeldMergeRun *run)
+{
+  run->error = 0;
+  run->failMs = 0;
+  run->closeMs = 0;
+  if (restarter.insertErrorInAllNodes(5171) != 0 ||
+      (heartbeats && restarter.insertErrorInAllNodes(8317) != 0)) {
+    printf("FAILED (insertErrorInAllNodes(5171/8317))\n");
+    restarter.insertErrorInAllNodes(0);
+    return -1;
+  }
+  NdbTransaction *trans = testNdb->startTransaction();
+  if (trans == nullptr) {
+    printf("FAILED (startTransaction: %s)\n",
+           testNdb->getNdbError().message);
+    restarter.insertErrorInAllNodes(0);
+    return -1;
+  }
+  NdbQuery *query = trans->createQuery(queryDef);
+  if (query == nullptr) {
+    printf("FAILED (createQuery: %s)\n", trans->getNdbError().message);
+    trans->close();
+    restarter.insertErrorInAllNodes(0);
+    return -1;
+  }
+
+  std::atomic<bool> cancel(false);
+  const Uint64 startMs = NdbTick_CurrentMillisecond();
+  testNdb->setStatementLimits(
+      run->timeoutMs != 0 ? startMs + run->timeoutMs : 0,
+      run->useCancelFlag ? &cancel : nullptr);
+  std::thread canceller;
+  if (run->useCancelFlag && run->cancelAfterMs != 0) {
+    canceller = std::thread(setFlagAfter, &cancel, run->cancelAfterMs);
+  }
+
+  int result = 0;
+  if (trans->execute(NdbTransaction::NoCommit) != 0) {
+    printf("FAILED (execute: %s)\n", trans->getNdbError().message);
+    result = -1;
+  } else {
+    NdbQuery::NextResultOutcome outcome;
+    while ((outcome = query->nextResult(true)) ==
+           NdbQuery::NextResult_gotRow) {
+    }
+    run->failMs = NdbTick_CurrentMillisecond() - startMs;
+    run->error = (outcome == NdbQuery::NextResult_error)
+                     ? query->getNdbError().code
+                     : 0;
+    V("  nextResult() outcome %d error %d after %llu ms\n",
+      static_cast<int>(outcome), run->error,
+      static_cast<unsigned long long>(run->failMs));
+  }
+  if (canceller.joinable()) {
+    canceller.join();
+  }
+  /* The flag dies with this frame. */
+  testNdb->clearStatementLimits();
+
+  /* The merge goes on; the close waits for it (until K2). */
+  restarter.insertErrorInAllNodes(0);
+  V("  ERROR_INSERT cleared\n");
+  const Uint64 closeStartMs = NdbTick_CurrentMillisecond();
+  query->close();
+  run->closeMs = NdbTick_CurrentMillisecond() - closeStartMs;
+  V("  close() took %llu ms\n", static_cast<unsigned long long>(run->closeMs));
+  trans->close();
+  return result;
+}
+#endif
+
+/* Tests 29-32.  test is the test number. */
+static int
+testStatementLimits(Ndb *ndb, MYSQL *conn, NdbRestarter &restarter,
+                    int test)
+{
+  const char *head = nullptr;
+  switch (test) {
+    case 29:
+      head = "Test 29: statement deadline on a held main merge "
+             "(ERROR_INSERT 5171) ... ";
+      break;
+    case 30:
+      head = "Test 30: statement cancelled by another thread on a held "
+             "main merge (ERROR_INSERT 5171) ... ";
+      break;
+    case 31:
+      head = "Test 31: TC_HBREP keeps a limited wait going (ERROR_INSERT "
+             "5171, 8317) ... ";
+      break;
+    default:
+      head = "Test 32: a limited wait without TC_HBREP fails with 4008 "
+             "(ERROR_INSERT 5171) ... ";
+      break;
+  }
+
+#ifdef NDEBUG
+  /* The waits of 31 and 32 need the DBUG keyword
+   * ndb_reduced_api_protocol_timeout; all four need data nodes with
+   * error inserts, which the debug-only wrapper gives. */
+  (void)ndb;
+  (void)conn;
+  (void)restarter;
+  printf("%sSKIPPED (needs a debug NDB API)\n", head);
+  return 0;
+#else
+  HeldMergeRun run;
+  run.timeoutMs = 0;
+  run.useCancelFlag = false;
+  run.cancelAfterMs = 0;
+  bool heartbeats = false;
+  int expectedError = 0;
+  Uint64 minMs = 0;
+  Uint64 maxMs = 0;
+  switch (test) {
+    case 29:
+      run.timeoutMs = 2000;
+      expectedError = 4043;
+      minMs = 2000;
+      maxMs = 2500;
+      break;
+    case 30:
+      run.useCancelFlag = true;
+      run.cancelAfterMs = 1000;
+      expectedError = 4044;
+      minMs = 1000;
+      maxMs = 1300;
+      break;
+    case 31:
+      run.timeoutMs = 10000;
+      run.useCancelFlag = true;
+      heartbeats = true;
+      expectedError = 4043;
+      minMs = 10000;
+      maxMs = 10500;
+      break;
+    default:
+      run.timeoutMs = 10000;
+      run.useCancelFlag = true;
+      expectedError = 4008;
+      minMs = 6000;
+      maxMs = 7000;
+      break;
+  }
+
+  int result = 0;
+  {
+    /* Destroyed, with its connections, before the check below. */
+    Ndb testNdb(&ndb->get_ndb_cluster_connection(), TEST_DB);
+    if (testNdb.init() != 0) {
+      printf("%sFAILED (Ndb::init: %s)\n", head,
+             testNdb.getNdbError().message);
+      return -1;
+    }
+    NdbDictionary::Dictionary *dict = testNdb.getDictionary();
+    dict->invalidateTable(T14_PARENT);
+    dict->invalidateTable(T14_CHILD);
+    const NdbDictionary::Table *parentTab = dict->getTable(T14_PARENT);
+    const NdbDictionary::Table *childTab = dict->getTable(T14_CHILD);
+    if (parentTab == nullptr || childTab == nullptr) {
+      printf("%sFAILED (table lookup: %s)\n", head,
+             dict->getNdbError().message);
+      return -1;
+    }
+    const NdbQueryDef *queryDef =
+        prepareT14SumCountDef(&testNdb, parentTab, childTab, head);
+    if (queryDef == nullptr) {
+      return -1;
+    }
+
+    /* 31 and 32: the receive timeout is 3 x 2 s. */
+    const bool shortTimeout = (test == 31 || test == 32);
+    if (shortTimeout) {
+      DBUG_PUSH("d,ndb_reduced_api_protocol_timeout");
+    }
+    result = runHeldMergeQuery(&testNdb, queryDef, restarter, heartbeats,
+                               &run);
+    if (shortTimeout) {
+      DBUG_POP();
+    }
+    queryDef->destroy();
+  }
+
+  if (result == 0 && run.error != expectedError) {
+    printf("FAILED (expected nextResult() to fail with %d, got error %d "
+           "after %llu ms)\n",
+           expectedError, run.error,
+           static_cast<unsigned long long>(run.failMs));
+    result = -1;
+  }
+  if (result == 0 && (run.failMs < minMs || run.failMs > maxMs)) {
+    printf("FAILED (nextResult() failed with %d after %llu ms, expected "
+           "%llu-%llu ms)\n",
+           run.error, static_cast<unsigned long long>(run.failMs),
+           static_cast<unsigned long long>(minMs),
+           static_cast<unsigned long long>(maxMs));
+    result = -1;
+  }
+  if (result == 0 && run.closeMs > 10000) {
+    printf("FAILED (close() took %llu ms after the merge was let go)\n",
+           static_cast<unsigned long long>(run.closeMs));
+    result = -1;
+  }
+  if (result != 0) {
+    printf("%sFAILED (see the FAILED line above)\n", head);
+    return -1;
+  }
+
+  if (restarter.waitClusterStarted(30) != 0) {
+    printf("%sFAILED (a data node is not started after the query)\n",
+           head);
+    return -1;
+  }
+
+  V("  Re-running query to verify cluster health...\n");
+  if (runAndVerifyT14Query(ndb, conn, "post-statement-limit") != 0) {
+    printf("%sFAILED (the next query failed, see the FAILED line above)\n",
+           head);
+    return -1;
+  }
+
+  printf("%sOK (nextResult failed with %d after %llu-%llu ms, close "
+         "returned, next query correct)\n",
+         head, expectedError, static_cast<unsigned long long>(minMs),
+         static_cast<unsigned long long>(maxMs));
+  return 0;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -6918,7 +7209,7 @@ usage(const char *prog)
           "Options:\n"
           "  -c  NDB management server connect string (default: localhost:1186)\n"
           "  -m  MySQL server port (default: 3306)\n"
-          "  --only <N>     Run only test N (Tests 25-28 run only this way)\n"
+          "  --only <N>     Run only test N (Tests 25-32 run only this way)\n"
           "  --skip <N>     Skip test N\n"
           "  -v, --verbose  Show detailed progress output\n"
           "  -h, --help     Show this help\n",
@@ -7320,6 +7611,20 @@ int main(int argc, char **argv)
         if (onlyTest == 28) {
           if (createTest14Tables(conn) == 0 && insertTest14Data(conn) == 0) {
             if (testCloseWaitNodeFailure(&ndb, conn) != 0) exitCode = 1;
+          } else {
+            exitCode = 1;
+          }
+          dropTest14Tables(conn);
+        }
+
+        /* Tests 29-32: the statement limits of Ndb::setStatementLimits()
+         * on a held main merge.  Only on request: they need a debug NDB
+         * API and data nodes with error inserts, and wait up to 10 s. */
+        if (onlyTest >= 29 && onlyTest <= 32) {
+          NdbRestarter restarter(connectString);
+          if (createTest14Tables(conn) == 0 && insertTest14Data(conn) == 0) {
+            if (testStatementLimits(&ndb, conn, restarter, onlyTest) != 0)
+              exitCode = 1;
           } else {
             exitCode = 1;
           }

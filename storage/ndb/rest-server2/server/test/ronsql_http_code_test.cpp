@@ -52,6 +52,12 @@ TEST(RonSQLHttpCode, EveryClass) {
                            "Out of memory while processing the query."));
   EXPECT_EQ(500, http_code(RonSQLErrorClass::INTERNAL,
                            "Something broke. Please report a bug."));
+  // RONDB-1124 B2: a statement past its deadline is 504; a cancelled one
+  // 499, which is never sent (its client is gone).
+  EXPECT_EQ(504, http_code(RonSQLErrorClass::TIMEOUT,
+                           "The statement exceeded its timeout of 1000 ms."));
+  EXPECT_EQ(499, http_code(RonSQLErrorClass::CANCELLED,
+                           "The statement was cancelled."));
   // A class the mapping does not know is a server error.
   EXPECT_EQ(500, http_code(static_cast<RonSQLErrorClass>(99), "x"));
 }

@@ -3176,7 +3176,16 @@ void TransporterFacade::do_poll(trp_client *clnt, Uint32 wait_time,
      */
     start_poll();
     dbg("%p->external_poll", clnt);
-    external_poll(wait_time);
+    /* RONDB-1124: poll for what is left of wait_time.  A poll that ended
+     * early with data for other clients started a full wait_time again,
+     * so do_poll() could take up to twice wait_time: a 2 s slice of a
+     * statement-limited scan wait (NdbImpl::wait_scan_limited) ended up
+     * to 2 s after its deadline. */
+    {
+      const Uint64 used_ms =
+          NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec();
+      external_poll(used_ms < wait_time ? Uint32(wait_time - used_ms) : 0);
+    }
 
     /**
      * As m_locked_clients[] are protected by owning the poll right,

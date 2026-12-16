@@ -264,8 +264,8 @@ func TestRealJoinOutcomes(t *testing.T) {
 	}
 }
 
-// The former-hazard production runs every fixed hazard; only D5's fix is a
-// rejection.
+// The former-hazard production runs every fixed hazard; none expects a
+// rejection since D5 runs (star-schema chain, Phase 3).
 func TestFormerHazardProduction(t *testing.T) {
 	g := envGen()
 	only := map[string]bool{"former-hazard": true}
@@ -280,7 +280,7 @@ func TestFormerHazardProduction(t *testing.T) {
 		}
 		ids[id] = true
 		e, reject := c.ExpectReject()
-		if (id == "D5") != reject || (reject && e.Construct != "fanout-sibling") {
+		if reject {
 			t.Errorf("%s (%s): expectation %+v", c.ID, id, e)
 		}
 	}

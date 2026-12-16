@@ -106,7 +106,9 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       DBTC can finish its SETUP round (DblqhProxy, cleared after use).
 5140: Hold inbound JOIN_AGG_REDISTRIBUTE_REQ with RI_NEED_CONF, 200 ms at
       a time, until cleared. Other rows proceed normally, avoiding a timer
-      entry per group row. A held remote request emits InfoEvent
+      entry per group row. While armed, the node's own redistribution
+      asks for the CONF every 16 kB instead of every 128 kB, so that
+      every armed sender reaches a held request. A held remote request emits InfoEvent
       "[CTE_NF2_CONF_HELD node=<node> iteration=<extra> requester=<sender>]"
       on first arrival; extra is the test iteration. NF-2 waits for this
       event before killing the peer. NF-9 requires a sender other than
@@ -275,7 +277,27 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       antijoin leaf) sends the rows found so far at every row its
       filter rejects while the batch has rows (scanTupkeyRefLab), as
       after 100 ms without a row.  While set; cleared by the test.
-Next DBLQH 5169
+5169: The rows of a main join aggregation (evicted groups, the row of a
+      scalar aggregation, the groups of continueJoinAggSend) and of a
+      CTE final read go through DBTC (TRANSID_AI_R) as when the API node
+      is not connected to this node (Dblqh::joinAggResultRoute,
+      ronsql_release_plan.md B1).  While set; cleared by the test.
+5170: As 5169, and each join aggregation interpreter is limited to 3
+      groups as with 5126 (DblqhProxy), so the evicted groups take the
+      route too.  While set; cleared by the test.
+5171: Hold the merge of a main join aggregation (continueJoinAggMerge,
+      not a CTE), one CONTINUEB round every 100 ms, with the COMPLETE
+      heartbeat sent each round, so the scan stays alive while the API
+      waits.  For the statement limits of Ndb::setStatementLimits()
+      (4043, 4044; ronsql_release_plan.md B2).  While set; cleared by
+      the test.
+5172: A slow CTE scan that sends rows (Dblqh cteScanEmitResults): a
+      real-time break after every group, as 5165, and each next slice
+      100 ms later (continueCteScanEmit), so that a walk of N groups takes
+      N x 100 ms.  For the close check of K3 (ronsql_release_plan.md
+      B2.7): a closing query takes its ready CTEs out of CTE_READY, and the
+      walk must stop at its next slice.  While set; cleared by the test.
+Next DBLQH 5173
 Next DBDICT 6229
 Next DBDIH 7251
 Next DBTC 8135

@@ -323,7 +323,7 @@ LIMIT 10;`,
 			"aggregation: orders through idx_orders_orderdate, then lineitem through the ordered index of its " +
 			"primary key, which ends the range of each order at its first late line and gives that row to the " +
 			"aggregation. It needs lineitem partitioned by l_orderkey, as .load_tpch makes it, so that the range of " +
-			"an order goes to one partition, and data nodes of 26.10.1 or later; otherwise the EXISTS is a key list " +
+			"an order goes to one partition, and data nodes of 26.10.2 or later; otherwise the EXISTS is a key list " +
 			"of the orders with a late line, over 1000 keys, and the statement fails.",
 		Official: `SELECT o_orderpriority, COUNT(*) AS order_count
 FROM orders
@@ -1133,7 +1133,7 @@ LIMIT 100;`,
 		Note: "The official text runs as written. Its derived table only selects a SUBSTRING and a column and " +
 			"filters rows, so it is merged into the query; the AVG subquery runs first, as its own statement; and " +
 			"the NOT EXISTS runs as an anti-join against orders through idx_orders_custkey, pushed with the " +
-			"aggregation, which needs data nodes of 26.10.1 or later (older ones get the key list, over 1000 " +
+			"aggregation, which needs data nodes of 26.10.2 or later (older ones get the key list, over 1000 " +
 			"keys).",
 		Official: `SELECT custsale.cntrycode, COUNT(*) AS numcust, SUM(custsale.c_acctbal) AS totacctbal
 FROM (SELECT SUBSTRING(c.c_phone, 1, 2) AS cntrycode, c.c_acctbal

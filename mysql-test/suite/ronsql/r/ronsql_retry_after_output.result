@@ -33,7 +33,7 @@ rows: 800, distinct ids: 800, sum of v: 961200
 
 === rr-4: RDRS, a result over MaxRespSize, the scan's second batch is dropped ===
 HTTP 413
-[limit] Response exceeds the configured MaxRespSize (Internal.MaxRespSize = 65536 bytes). Narrow the query or add LIMIT, or raise Internal.MaxRespSize in the RDRS configuration.
+[limit] Response exceeds the configured MaxRespSize (Internal.MaxRespSize = 65536 bytes). Narrow the query or add LIMIT, or raise Internal.MaxRespSize in the RDRS configuration. The statement was stopped when the response reached the limit.
 == Error class limit (must be 1) ==
 1
 

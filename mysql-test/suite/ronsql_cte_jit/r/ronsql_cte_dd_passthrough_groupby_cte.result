@@ -709,12 +709,12 @@ total
 11
 
 === gc-P1a (rejection): LEFT JOIN on the partial-key CTE join ===
-Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it (an INNER join from the root parent is rewritten that way automatically).
+Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it (an INNER join from the root parent is rewritten that way automatically), or group the CTE by the join columns only.
 Error handling: RPE
 ronsql_cli caught exception: Partial CTE lookup key not supported.
 
 === gc-P1b (rejection): partial-key CTE keyed off a non-root alias ===
-Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it (an INNER join from the root parent is rewritten that way automatically).
+Partial CTE lookup key not supported.  The virtual CTE primary key matches the CTE body's GROUP BY column list and the join must bind every key column.  Workaround: place the multi-key CTE on the joined root and join the smaller table to it (an INNER join from the root parent is rewritten that way automatically), or group the CTE by the join columns only.
 Error handling: RPE
 ronsql_cli caught exception: Partial CTE lookup key not supported.
 

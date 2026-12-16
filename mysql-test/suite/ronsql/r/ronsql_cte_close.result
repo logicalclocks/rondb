@@ -1,0 +1,24 @@
+
+=== cc-1: a held CTE feed in the CTE stage (5144) ===
+ronsql_cli ended within 10 s, the insert still set
+exit code 4
+no rows were printed
+Join query failed: Statement deadline expired (code 4043)
+ronsql_cli caught exception: The statement exceeded its timeout of 1000 ms. Join query execution failed.
+
+=== cc-2: a slow CTE walk that keeps no group (5172) ===
+ronsql_cli ended within 10 s, the insert still set
+exit code 4
+no rows were printed
+Pass-through query failed: Statement deadline expired (code 4043)
+ronsql_cli caught exception: The statement exceeded its timeout of 1000 ms. Pass-through drain failed.
+
+=== cc-3: the statements without an insert ===
+n	amt
+600	143775
+# the walk keeps no group: no output
+# the walk with a filter that keeps one group
+k	s
+1	185
+
+structural leak checks acknowledged by all 2 data nodes

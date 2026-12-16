@@ -2366,7 +2366,9 @@ class Dbspj : public SimulatedBlock {
                         const QueryNodeParameters *);
   void cte_scan_start(Signal *, Ptr<Request>, Ptr<TreeNode>);
   void cte_scan_countSignal(Signal *, Ptr<Request>, Ptr<TreeNode>, Uint32 cnt);
-  void cte_scan_finishBatch(Signal *, Ptr<Request>, Ptr<TreeNode>,
+  /* true when this ends a batch of the scan: its completed bit is then
+   * set (RONDB-1124, a scan below a CTE scan). */
+  bool cte_scan_finishBatch(Signal *, Ptr<Request>, Ptr<TreeNode>,
                             CteScanData::NodeSlot &);
   bool cte_scan_checkComplete(Ptr<Request>, Ptr<TreeNode>);
   Uint32 cte_scan_execNODE_FAILREP(Signal *, Ptr<Request>, Ptr<TreeNode>,

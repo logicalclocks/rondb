@@ -612,16 +612,26 @@ BatchFsReadEndPointMetricsUpdater::~BatchFsReadEndPointMetricsUpdater() {
   batch_fs_histogram[hist].fetch_add(1, std::memory_order_relaxed);
 }
 
-RonSQLEndPointMetricsUpdater::RonSQLEndPointMetricsUpdater(
-  drogon::HttpResponsePtr response) {
+RonSQLEndPointMetricsUpdater::RonSQLEndPointMetricsUpdater() {
   m_start_time = NdbTick_getCurrentTicks();
+  m_end_time = m_start_time;
+}
+
+void RonSQLEndPointMetricsUpdater::responded(
+  const drogon::HttpResponsePtr &response) {
+  m_end_time = NdbTick_getCurrentTicks();
   m_response = response;
 }
 
 RonSQLEndPointMetricsUpdater::~RonSQLEndPointMetricsUpdater() {
-  NDB_TICKS now = NdbTick_getCurrentTicks();
-  Uint64 elapsed_us = NdbTick_Elapsed(m_start_time, now).microSec();
-  int code = static_cast<int>(m_response->getStatusCode());
+  if (m_response == nullptr) {
+    // Never answered: the client went away first (499).
+    m_end_time = NdbTick_getCurrentTicks();
+  }
+  Uint64 elapsed_us = NdbTick_Elapsed(m_start_time, m_end_time).microSec();
+  int code = m_response != nullptr
+                 ? static_cast<int>(m_response->getStatusCode())
+                 : 499;
   Uint32 hist;
   if (code >= 200 && code < 300) {
     hist = calculate_ronsql_index(elapsed_us);

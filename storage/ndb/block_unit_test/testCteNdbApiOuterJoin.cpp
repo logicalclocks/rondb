@@ -112,6 +112,11 @@
  *   Tests 34 and 35: the same where the CTE scan reads CTE 1, a copy of
  *   pcte; Tests 36 and 37: where the lookup of oj_bt_parent, INNER, has
  *   a filter that drops rows, reading CTE 0 and CTE 1.
+ *   Tests 38 and 39 (RONDB-1124, ronsql_release_plan.md A1, A3): an
+ *   index scan below the CTE scan, of oj_bt_src on grp = m.grp below the
+ *   lookup of oj_bt_parent, INNER and LEFT, in the main query and in the
+ *   body of a CTE.  The CTE scan takes several batches; DBSPJ ran the
+ *   index scan only for the CTE rows of the last one.
  *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
@@ -3990,6 +3995,15 @@ testCteBodyCteBelowLookup(Ndb *ndb, MYSQL * /*conn*/)
 /* root got no T_AGGREGATE_ANCESTOR marks: Test 33 failed, fixed in    */
 /* ac5180ca7ed.                                                        */
 /*                                                                     */
+/* Tests 38-39 (RONDB-1124, A1): CTEROOT_SCAN, an index scan below the */
+/* CTE scan:                                                           */
+/*     m -> x(id = m.grp) -> e(scan of oj_bt_src on grp = m.grp)       */
+/*                                              v: x.ref e.val m.total */
+/* e finds the two rows pk = m.grp and pk = m.grp + 500 for the ids    */
+/* 0..499; a LEFT e gives a NULL-extended row for the others.  Before  */
+/* the fix DBSPJ sent e's ranges only for the CTE rows of the CTE      */
+/* scan's last batch.                                                  */
+/*                                                                     */
 /* Tests 34-37: the same trees where the CTE scan reads CTE 1, a copy  */
 /* of pcte made by a scan of CTE 0 (Tests 34 and 35), and where x has  */
 /* a filter that drops the parent rows with a ref of 500 or more, so   */
@@ -4000,7 +4014,7 @@ testCteBodyCteBelowLookup(Ndb *ndb, MYSQL * /*conn*/)
 /* Expected results are computed from the data.                        */
 /* ------------------------------------------------------------------ */
 
-enum BtCteRootKind { CTEROOT_LOOKUPS, CTEROOT_LEFT_MIDDLE };
+enum BtCteRootKind { CTEROOT_LOOKUPS, CTEROOT_LEFT_MIDDLE, CTEROOT_SCAN };
 
 struct BtCteRootShape {
   BtCteRootKind kind;
@@ -4030,6 +4044,14 @@ btCteRootExpected(const BtCteRootShape &shape, BtMoveResult exp[BT_CLASSES])
     if (shape.kind == CTEROOT_LOOKUPS) {
       if (idHit || shape.left) {
         btBodyAddRow(r, true, ref, idHit, pid, true, ref);  // m.total = ref
+      }
+    } else if (shape.kind == CTEROOT_SCAN) {
+      /* e: grp = m.grp = id, the rows pk = id and pk = id + 500 */
+      if (id < BT_GROUPS) {
+        btBodyAddRow(r, true, ref, true, pid, true, ref);
+        btBodyAddRow(r, true, ref, true, pid + Int64(BT_GROUPS), true, ref);
+      } else if (shape.left) {
+        btBodyAddRow(r, true, ref, false, 0, true, ref);
       }
     } else {
       /* f.pk = e.grp = id % 500: f finds a row when e does */
@@ -4094,6 +4116,7 @@ btDefineCopyCte(NdbQueryBuilder *qb, const NdbDictionary::Table *virtTab,
  * buffer holds its linked projections in the order of
  * addLinkedProjection:
  *   CTEROOT_LOOKUPS      x.cls, x.ref, m.total; e.val is LoadColumn
+ *   CTEROOT_SCAN         the same
  *   CTEROOT_LEFT_MIDDLE  x.cls, x.ref, e.val; f.val is LoadColumn */
 static bool
 btCteRootBuildAgg(const BtCteRootShape &shape, NdbAggregator &agg,
@@ -4107,7 +4130,7 @@ btCteRootBuildAgg(const BtCteRootShape &shape, NdbAggregator &agg,
     return false;
   }
   const bool ok =
-      shape.kind == CTEROOT_LOOKUPS
+      shape.kind != CTEROOT_LEFT_MIDDLE
           ? agg.LoadColumn("val", 2) && agg.LoadLinkedColumn(2, 3, totalCol)
           : agg.LoadLinkedColumn(2, 2, valCol) && agg.LoadColumn("val", 3);
   if (!ok || !agg.Count(0, 0)) return false;
@@ -4125,6 +4148,7 @@ static bool
 btCteRootChain(NdbQueryBuilder *qb, const BtCteRootShape &shape,
                const NdbDictionary::Table *srcTab,
                const NdbDictionary::Table *parentTab,
+               const NdbDictionary::Index *grpIdx,
                const NdbQueryOperationDef *m, const NdbAggregator &agg,
                const NdbInterpretedCode *xCode)
 {
@@ -4142,6 +4166,11 @@ btCteRootChain(NdbQueryBuilder *qb, const BtCteRootShape &shape,
     return btBodyProjections(qb, x, x, "ref", m, "total", proj) &&
            btBodyLookup(qb, srcTab, m, "grp", x, shape.left, proj, &agg) !=
                nullptr;
+  }
+  if (shape.kind == CTEROOT_SCAN) {
+    return btBodyProjections(qb, x, x, "ref", m, "total", proj) &&
+           btBodyScan(qb, srcTab, grpIdx, m, "grp", x, shape.left, proj,
+                      &agg) != nullptr;
   }
   const NdbQueryOperationDef *e =
       btBodyLookup(qb, srcTab, m, "grp", x, true, nullptr, nullptr);
@@ -4161,13 +4190,17 @@ runCteRootQuery(Ndb *ndb, const BtCteRootShape &shape,
   dict->invalidateTable(BT_VIRT_TABLE);
   dict->invalidateTable(BT_PARENT_TABLE);
   dict->invalidateTable(BT_BODY_VIRT_TABLE);
+  dict->invalidateIndex(BT_SRC_GRP_INDEX, BT_SRC_TABLE);
   const NdbDictionary::Table *srcTab    = dict->getTable(BT_SRC_TABLE);
   const NdbDictionary::Table *virtTab   = dict->getTable(BT_VIRT_TABLE);
   const NdbDictionary::Table *parentTab = dict->getTable(BT_PARENT_TABLE);
   const NdbDictionary::Table *bodyTab   = dict->getTable(BT_BODY_VIRT_TABLE);
+  const NdbDictionary::Index *grpIdx =
+      dict->getIndex(BT_SRC_GRP_INDEX, BT_SRC_TABLE);
   if (srcTab == nullptr || virtTab == nullptr || parentTab == nullptr ||
-      bodyTab == nullptr) {
-    printf("FAILED (table lookup: %s)\n", dict->getNdbError().message);
+      bodyTab == nullptr || grpIdx == nullptr) {
+    printf("FAILED (table or index lookup: %s)\n",
+           dict->getNdbError().message);
     return -1;
   }
 
@@ -4232,7 +4265,7 @@ runCteRootQuery(Ndb *ndb, const BtCteRootShape &shape,
   const NdbQueryCteScanOperationDef *m =
       qb->scanCte(shape.cteRead, 2, virtTab, nullptr);
   if (m == nullptr ||
-      !btCteRootChain(qb, shape, srcTab, parentTab, m, leafAgg,
+      !btCteRootChain(qb, shape, srcTab, parentTab, grpIdx, m, leafAgg,
                       shape.xFilter ? &xCode : nullptr)) {
     printf("FAILED (build: %s)\n", qb->getNdbError().message);
     qb->destroy();
@@ -4283,11 +4316,13 @@ runCteRootTest(Ndb *ndb, int number, const char *title,
     char what[160];
     snprintf(what, sizeof(what), "Test %d %s%s, %s e, m scans CTE %u%s",
              number, shape.inBody ? "CTE body " : "",
-             shape.kind == CTEROOT_LOOKUPS ? "m -> x -> e" : "m -> x -> e -> f",
+             shape.kind == CTEROOT_LOOKUPS ? "m -> x -> e"
+             : shape.kind == CTEROOT_SCAN  ? "m -> x -> scan e"
+                                           : "m -> x -> e -> f",
              shape.left ? "LEFT" : "INNER", shape.cteRead,
              shape.xFilter ? ", x filtered" : "");
     if (btValuesCompare(what,
-                        shape.kind == CTEROOT_LOOKUPS ? lookupNames
+                        shape.kind != CTEROOT_LEFT_MIDDLE ? lookupNames
                                                       : middleNames,
                         exp, act) != 0) {
       return -1;
@@ -4335,6 +4370,26 @@ static const BtCteRootShape g_cteRootBodyXFilter[] = {
     { CTEROOT_LEFT_MIDDLE, true,  true, 0, true },
     { CTEROOT_LOOKUPS,     true,  true, 1, true },
     { CTEROOT_LEFT_MIDDLE, true,  true, 1, true },
+};
+
+/* e INNER (A1) and LEFT (A3): a LEFT e gives a NULL-extended row for
+ * the ids 500..2999, which DBSPJ makes at the end of each batch of the
+ * CTE scan from the match bits on x's buffered rows. */
+static const BtCteRootShape g_cteRootScan[] = {
+    { CTEROOT_SCAN, false, false, 0, false },
+    { CTEROOT_SCAN, false, false, 1, false },
+    { CTEROOT_SCAN, false, false, 0, true },
+    { CTEROOT_SCAN, true,  false, 0, false },
+    { CTEROOT_SCAN, true,  false, 1, false },
+    { CTEROOT_SCAN, true,  false, 0, true },
+};
+static const BtCteRootShape g_cteRootBodyScan[] = {
+    { CTEROOT_SCAN, false, true, 0, false },
+    { CTEROOT_SCAN, false, true, 1, false },
+    { CTEROOT_SCAN, false, true, 0, true },
+    { CTEROOT_SCAN, true,  true, 0, false },
+    { CTEROOT_SCAN, true,  true, 1, false },
+    { CTEROOT_SCAN, true,  true, 0, true },
 };
 
 static int
@@ -4404,6 +4459,23 @@ testCteScanRootBodyXFilter(Ndb *ndb, MYSQL * /*conn*/)
                         g_cteRootBodyXFilter, 5);
 }
 
+static int
+testCteScanRootScan(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runCteRootTest(ndb, 38,
+                        "CTE scan root, an index scan below a lookup",
+                        g_cteRootScan, 6);
+}
+
+static int
+testCteScanRootBodyScan(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runCteRootTest(ndb, 39,
+                        "CTE body with a CTE scan root, an index scan "
+                        "below a lookup",
+                        g_cteRootBodyScan, 6);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
@@ -4451,6 +4523,8 @@ static const TestEntry g_tests[] = {
     { 35, testCteScanRootBodyCte1 },
     { 36, testCteScanRootXFilter },
     { 37, testCteScanRootBodyXFilter },
+    { 38, testCteScanRootScan },
+    { 39, testCteScanRootBodyScan },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 

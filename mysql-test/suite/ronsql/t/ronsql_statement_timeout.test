@@ -1,0 +1,157 @@
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--source suite/ndb_push_agg/t/have_ndb_error_insert.inc
+
+# RONDB-1124 (ronsql_release_plan.md B2.4, B2.5, B2.6): the statement
+# timeout of a /ronsql request, and the cancel when its client goes away.  ronsql_statement_timeout.cnf gives the first rdrs
+# instance ($RDRS_NOKEY_*) RonSQL.DefaultStatementTimeoutMs = 3000,
+# RonSQL.MaxStatementTimeoutMs = 10000, one RonSQL worker and a queue of
+# 4.  A request asks for a timeout with the X-RonSQL-Timeout-Ms header;
+# absent or 0 means the default.  The clock starts when RDRS accepts the
+# request.  A statement past its deadline is answered with 504, class
+# "timeout" and, when a wait for the data nodes ended, NDB error 4043.
+#
+# ERROR_INSERT 5171 holds the merge of a main join aggregation in DBLQH,
+# so the statement waits for its result until a limit ends the wait.  Its
+# close then still waits for the merge (cancelling the main merge is K2, a
+# later step), so the worker is busy until the insert is cleared.  The
+# deadline watcher of the RonSQL worker pool answers 504 at the deadline
+# all the same, and cancels the statement (B2.5); the worker's own answer
+# after the close is not sent.  include/ronsql_rdrs_timeout.inc sends the
+# request in the background and clears the insert later.
+#
+#   st-1  X-RonSQL-Timeout-Ms: 1000 with the merge held: 504 within 2 s.
+#   st-2  no header, so the default 3000 ms, with the merge held: 504
+#         within 4 s.
+#   st-3  a header above the maximum: 400, class "limit", not clamped.
+#   st-4  a header that is not a number: 400, class "semantic".
+#   st-5  X-RonSQL-Timeout-Ms: 0 without the insert: the result.
+#   st-6  the maximum, 10000, without the insert: the result.
+#   st-7  a statement held with header 10000 takes the one worker; a
+#         second with header 500 waits in the queue and is answered 504
+#         within 1.5 s, "so it did not run".  Then the insert is cleared
+#         and the first answers with its result.
+#   st-8  the next statement gets the worker at once: the second was
+#         dropped from the queue, not run.
+#   st-9  the client gives up after 1 s while its statement runs: the
+#         statement is cancelled, nothing is answered, and the metrics
+#         count a 4xx (499), not the 2xx it would have ended with.
+#   st-10 the same while the statement waits in the queue behind a held
+#         one: it is dropped.
+#   st-11 RDRS closes the idle connection (REST.IdleConnectionTimeoutS =
+#         6) of a statement held longer: that cancels it too.
+#   (include/ronsql_rdrs_disconnect.inc; the next statement then runs.)
+# Then the leak checks.
+
+--disable_query_log
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+# 300 customers, 3000 orders, 10 for each customer.
+CREATE TABLE st_c (
+  c_id INT NOT NULL PRIMARY KEY,
+  c_grp INT NOT NULL
+) ENGINE=NDB;
+CREATE TABLE st_o (
+  o_id INT NOT NULL PRIMARY KEY,
+  o_c INT NOT NULL,
+  o_amt INT NOT NULL
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO st_c
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT n, n % 7 FROM seq;
+INSERT INTO st_o
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+  SELECT n, (n - 1) % 300 + 1, n % 97 FROM seq;
+--enable_warnings
+--enable_query_log
+
+# A scalar join aggregation: st_o scanned, st_c looked up by its key.
+--let ST_QUERY = SELECT COUNT(*) AS n, SUM(o.o_amt) AS amt FROM st_o AS o JOIN st_c AS c ON c.c_id = o.o_c;
+--let $st_mgm = $MYSQLTEST_VARDIR/tmp/ronsql_statement_timeout_mgm.log
+
+--echo
+--echo === st-1: X-RonSQL-Timeout-Ms 1000 with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_TIMEOUT_HEADER = 1000
+--let ST_CLEAR_AFTER_MS = 3000
+--let ST_ANSWER_WITHIN_MS = 2000
+--let ST_HOLD_HEADER = none
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-2: no header, the default 3000 ms, with the merge held ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_TIMEOUT_HEADER = none
+--let ST_CLEAR_AFTER_MS = 5000
+--let ST_ANSWER_WITHIN_MS = 4000
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-3: a header above RonSQL.MaxStatementTimeoutMs ===
+--let ST_TIMEOUT_HEADER = 20000
+--let ST_CLEAR_AFTER_MS = 0
+--let ST_ANSWER_WITHIN_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-4: a header that is not a number ===
+--let ST_TIMEOUT_HEADER = 1s
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-5: X-RonSQL-Timeout-Ms 0, the default, without the insert ===
+--let ST_TIMEOUT_HEADER = 0
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-6: the maximum, 10000 ms, without the insert ===
+--let ST_TIMEOUT_HEADER = 10000
+--let ST_CLEAR_AFTER_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-7: a statement that times out in the queue ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let ST_HOLD_HEADER = 10000
+--let ST_TIMEOUT_HEADER = 500
+--let ST_CLEAR_AFTER_MS = 2000
+--let ST_ANSWER_WITHIN_MS = 1500
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-8: the next statement gets the worker ===
+--let ST_HOLD_HEADER = none
+--let ST_TIMEOUT_HEADER = 2000
+--let ST_CLEAR_AFTER_MS = 0
+--let ST_ANSWER_WITHIN_MS = 0
+--source suite/ronsql/include/ronsql_rdrs_timeout.inc
+
+--echo
+--echo === st-9: the client gives up while its statement runs ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = running
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
+
+--echo
+--echo === st-10: the client gives up while its statement waits in the queue ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = queued
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
+
+--echo
+--echo === st-11: RDRS closes the idle connection of a running statement ===
+--exec $NDB_MGM -e "all error 5171" >> $st_mgm
+--let DC_MODE = idle
+--source suite/ronsql/include/ronsql_rdrs_disconnect.inc
+
+--echo
+--source suite/ronsql_large/include/mem_leak_dumps.inc
+
+--remove_file $st_mgm
+--disable_query_log
+DROP TABLE st_c, st_o;
+--enable_query_log

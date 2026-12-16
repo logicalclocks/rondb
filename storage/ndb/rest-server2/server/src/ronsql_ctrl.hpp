@@ -39,6 +39,13 @@ class RonSQLCtrl : public drogon::HttpController<RonSQLCtrl> {
 
 RS_Status ronsql_validate_database_name(std::string& database);
 
+/*
+ * RONDB-1124 (ronsql_release_plan.md B2.6): drogon's connection callback
+ * (app().setConnectionCallback).  When a connection closes, the /ronsql
+ * statements still pending on it are cancelled.
+ */
+void ronsql_connection_event(const trantor::TcpConnectionPtr &conn);
+
 RS_Status ronsql_validate_and_init_params(RonSQLParams& input,
                                           RonSQLExecParams& ep,
                                           std::ostream* out_stream,

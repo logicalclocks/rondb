@@ -504,6 +504,10 @@ ErrorBundle ErrorCodes[] = {
   { 4358, DMEC, AE, "deleteOldest is not supported on a ring buffer table with TTL" },
   { 4359, DMEC, AE, "Inserts on a ring buffer table with TTL must set every column" },
   { 4360, DMEC, AE, "TTL ignore and TTL only-expired options cannot be combined" },
+  /* RONDB-1124: a limit of Ndb::setStatementLimits() ended a wait for the
+   * results of a scan.  Permanent: the application set the limit. */
+  { 4043, DMEC, AE, "Statement deadline expired" },
+  { 4044, DMEC, AE, "Statement cancelled" },
   { 281,  HA_ERR_NO_CONNECTION, AE, "Operation not allowed due to cluster shutdown in progress" },
   { 299,  DMEC, AE, "Operation not allowed or aborted due to single user mode" },
   { 261,  DMEC, AE,
@@ -977,12 +981,12 @@ ErrorBundle ErrorCodes[] = {
   { 4573, DMEC, AE, "Interpreted Insert can only work with version >= 24.10.0 and Write requests" },
   { 4574, DMEC, AE, "OO_AGGREGATION needs a committed primary-key read (LM_CommittedRead) with no other values read (no read mask columns, blobs or extra get values) and a long TCKEYREQ" },
   { 4575, DMEC, AE, "Aggregation on primary-key reads can only work with version >= 26.10.0" },
-  { 4576, DMEC, AE, "SUBSTRING in an interpreted program or as a GROUP BY key can only work with version >= 26.10.1" },
-  { 4577, DMEC, AE, "An anti-join (MatchNullOnly) as aggregation leaf must be an index scan and can only work with version >= 26.10.1" },
-  { 4578, DMEC, AE, "A CTE scan filter that reads the result of another CTE (setCteScanLinkedCte) can only work with version >= 26.10.1" },
+  { 4576, DMEC, AE, "SUBSTRING in an interpreted program or as a GROUP BY key can only work with version >= 26.10.2" },
+  { 4577, DMEC, AE, "An anti-join (MatchNullOnly) as aggregation leaf must be an index scan and can only work with version >= 26.10.2" },
+  { 4578, DMEC, AE, "A CTE scan filter that reads the result of another CTE (setCteScanLinkedCte) can only work with version >= 26.10.2" },
   { 4579, DMEC, AE, "The CTE that a CTE scan filter reads (setCteScanLinkedCte) must be another CTE of the query, without GROUP BY and defined with CTE_EXPORT_SCALAR" },
-  { 4580, DMEC, AE, "A part of a date (EXTRACT) as a GROUP BY key can only work with version >= 26.10.1" },
-  { 4581, DMEC, AE, "A first-match (MatchFirst) aggregation leaf scan must be an index scan pruned to one fragment and can only work with version >= 26.10.1" },
+  { 4580, DMEC, AE, "A part of a date (EXTRACT) as a GROUP BY key can only work with version >= 26.10.2" },
+  { 4581, DMEC, AE, "A first-match (MatchFirst) aggregation leaf scan must be an index scan pruned to one fragment and can only work with version >= 26.10.2" },
 
   { 4200, DMEC, AE, "Status Error when defining an operation" },
   { 4201, DMEC, AE, "Variable Arrays not yet supported" },

@@ -3494,18 +3494,22 @@ NdbQueryImpl::FetchResult NdbQueryImpl::awaitMoreResults(bool forceSend) {
         const Uint32 nodeId = m_transaction.getConnectedNodeId();
         const Uint32 seq = m_transaction.theNodeSequence;
 
-        /* More results are on the way, so we wait for them.*/
-        const FetchResult waitResult = static_cast<FetchResult>
-          (poll_guard.wait_scan(3*timeout, 
-                                nodeId, 
-                                forceSend,
-                                &ndb->m_start_time));
+        /* More results are on the way, so we wait for them, within the
+         * limits of Ndb::setStatementLimits() (RONDB-1124).*/
+        const int waitResult = ndb->wait_scan_limited(poll_guard,
+                                                      3 * timeout,
+                                                      nodeId,
+                                                      forceSend);
 
         const bool nodeFailed = (ndb->getNodeSequence(nodeId) != seq);
         if (!nodeFailed && likely(waitResult == FetchResult_ok)) continue;
 
         const bool timedOut =
             !nodeFailed && waitResult == FetchResult_timeOut;
+        /* A statement limit ends the wait as a timeout does: the scan is
+         * still open at DBTC, and close() closes it (closeTcCursor()). */
+        const bool limitPassed =
+            !nodeFailed && NdbImpl::is_wait_scan_limit(waitResult);
 #ifdef DEBUG_QUERY_RECEIVE
         if (timedOut) {
           const Uint64 transId = m_scanTransaction->getTransactionId();
@@ -3522,9 +3526,12 @@ NdbQueryImpl::FetchResult NdbQueryImpl::awaitMoreResults(bool forceSend) {
           }
         }
 #endif
-        const int waitError =
-            timedOut ? Err_ReceiveTimedOut : Err_NodeFailCausedAbort;
-        setWaitFailed(waitError, timedOut);
+        int waitError = Err_NodeFailCausedAbort;
+        if (limitPassed)
+          waitError = NdbImpl::wait_scan_limit_error(waitResult);
+        else if (timedOut)
+          waitError = Err_ReceiveTimedOut;
+        setWaitFailed(waitError, timedOut || limitPassed);
 
         assert(m_state != Failed);
       }  // while(!hasReceivedError())
@@ -5451,7 +5458,14 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
   const Uint32 timeout = ndb->get_waitfor_timeout();
   const Uint32 nodeId = m_transaction.getConnectedNodeId();
   const Uint32 seq = m_transaction.theNodeSequence;
-  bool timeoutCase = (m_error.code == Err_ReceiveTimedOut);
+  /* A statement limit (4043, 4044) left the scan open as a receive
+   * timeout does, with DBTC possibly ending it on its own.  Only a
+   * receive timeout is logged at the end: a statement limit is the
+   * caller's, and an API program's log can be its stdout (ronsql_cli). */
+  bool receiveTimeout = (m_error.code == Err_ReceiveTimedOut);
+  bool timeoutCase = (receiveTimeout ||
+                      m_error.code == NdbImpl::Err_StatementDeadline ||
+                      m_error.code == NdbImpl::Err_StatementCancelled);
 
   /* This part needs to be done under mutex due to synchronization with
    * receiver thread.
@@ -5486,6 +5500,7 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
       if (result == FetchResult_timeOut) {
         setWaitFailed(Err_ReceiveTimedOut, true);
         timeoutCase = true;
+        receiveTimeout = true;
       } else
         setWaitFailed(Err_NodeFailCausedAbort, false);
     }
@@ -5570,7 +5585,7 @@ int NdbQueryImpl::closeTcCursor(bool forceSend) {
     }  // while
   }    // if
 
-  if (unlikely(timeoutCase && (m_error.code == 0))) {
+  if (unlikely(receiveTimeout && (m_error.code == 0))) {
     g_eventLogger->info(
         "NdbQueryOperation :: closeTcCursor() Successfully closed scan after "
         "timeout");

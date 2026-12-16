@@ -8,15 +8,15 @@
 #
 # The NDB API sends a prune pattern with SF_PRUNE_INTERVAL for a child
 # scan of a fanout table only when every data node supports it
-# (ndbd_support_spj_fanout_prune(), 26.10.1).  An older DBSPJ drops a
+# (ndbd_support_spj_fanout_prune(), 26.10.2).  An older DBSPJ drops a
 # prune key on a fanout table and scans every fragment, which is
 # correct.  The interval of a pushed root scan is mapped by DBTC and
 # needs only ndbd_support_partition_hash_fanout().
 #
 # The cluster starts with all data nodes running ndbmtd_v2 (the old
 # binary).  Requires an ndbmtd_v2 that supports partition hash fanout
-# (25.10.15+, 26.02.6+) but predates 26.10.1, for example 26.10.0 or
-# 26.02.6+; with another version the test is skipped.  Run with
+# (25.10.15+, 26.02.6+) but predates 26.10.2, for example 26.10.0,
+# 26.10.1 or 26.02.6+; with another version the test is skipped.  Run with
 # MTR_RONDB_V2=1 and an ndbmtd_v2 binary in the bin directory.
 #
 # Verifies, with the same results in every phase:
@@ -38,10 +38,10 @@ call mtr.add_suppression("cluster disconnect An incident event has been written"
 connection default;
 
 --let $old_version = `SELECT SUBSTRING_INDEX(node_version, '-', -1) FROM ndbinfo.processes WHERE node_type = 'NDB' ORDER BY node_id LIMIT 1`
---let $old_fit = `SELECT IF(((maj = 25 AND (mnr > 10 OR (mnr = 10 AND bld >= 15))) OR (maj = 26 AND (mnr > 2 OR (mnr = 2 AND bld >= 6))) OR maj > 26) AND NOT (maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 1)))), 1, 0) FROM (SELECT SUBSTRING_INDEX('$old_version', '.', 1) + 0 AS maj, SUBSTRING_INDEX(SUBSTRING_INDEX('$old_version', '.', 2), '.', -1) + 0 AS mnr, SUBSTRING_INDEX('$old_version', '.', -1) + 0 AS bld) AS v`
+--let $old_fit = `SELECT IF(((maj = 25 AND (mnr > 10 OR (mnr = 10 AND bld >= 15))) OR (maj = 26 AND (mnr > 2 OR (mnr = 2 AND bld >= 6))) OR maj > 26) AND NOT (maj > 26 OR (maj = 26 AND (mnr > 10 OR (mnr = 10 AND bld >= 2)))), 1, 0) FROM (SELECT SUBSTRING_INDEX('$old_version', '.', 1) + 0 AS maj, SUBSTRING_INDEX(SUBSTRING_INDEX('$old_version', '.', 2), '.', -1) + 0 AS mnr, SUBSTRING_INDEX('$old_version', '.', -1) + 0 AS bld) AS v`
 if (!$old_fit)
 {
-  --skip Needs an ndbmtd_v2 with partition hash fanout and without fanout pruning in DBSPJ (25.10.15+ or 26.02.6+, before 26.10.1), found $old_version
+  --skip Needs an ndbmtd_v2 with partition hash fanout and without fanout pruning in DBSPJ (25.10.15+ or 26.02.6+, before 26.10.2), found $old_version
 }
 
 set @save_ndb_join_pushdown = @@session.ndb_join_pushdown;

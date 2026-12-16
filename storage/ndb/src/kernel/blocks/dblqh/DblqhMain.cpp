@@ -17073,8 +17073,58 @@ bool Dblqh::sendEvictedAggGroup(Signal *signal,
           c_tup->getAggXfrmBuf(), c_tup->getAggXfrmBufLen()));  // D26
   sendTransIdAIRow(signal, state->m_resultRef, receiverData,
                    state->m_transid, cevictBuffer, words_written,
-                   /*corrAtEnd=*/false);
+                   /*corrAtEnd=*/false, joinAggResultRoute(state));
   return true;
+}
+
+/**
+ * RONDB-1124 (ronsql_release_plan.md B1): the route of a row of a main
+ * join aggregation.  These rows are the evicted groups
+ * (sendEvictedAggGroup), the row of a scalar aggregation and the groups
+ * of continueJoinAggSend.  They went straight to the API, without a route.
+ *
+ * Why that lost rows: an API node connects to a restarting data node
+ * only at the end of the restart, but the node owns aggregation groups
+ * from its copy phase on.  In that window the rows of its groups were
+ * lost, and the API waited for the rows the COMPLETE_CONF had promised.
+ *
+ * So, as a table scan (set_scan_api_route) and the CTE final read
+ * (emitCteGroupOutput) do, these rows now go through DBTC (TRANSID_AI_R)
+ * while the API node is not connected.  The DBTC is the one that set the
+ * state up (JoinAggSetupReq::routeRef).
+ *
+ * The route is decided for each row.  An aggregation row has no KEYINFO20
+ * to pair with, and the API counts the rows against the COMPLETE_CONF, so
+ * rows that take different ways need no order.
+ *
+ * Error inserts 5169 and 5170 route every row, as if the API node were
+ * not connected.
+ */
+Uint32 Dblqh::joinAggResultRoute(const JoinAggregationState *state) {
+  const NodeInfo &info = getNodeInfo(refToNode(state->m_resultRef));
+  if (unlikely(info.m_type < NodeInfo::API || info.m_type > NodeInfo::MGM)) {
+    /* Not an API node: sendTransIdAIRow sends a long row to a data node
+     * block only without a route. */
+    jam();
+    return 0;
+  }
+  bool route = !info.m_connected;
+#ifdef ERROR_INSERT
+  if (ERROR_INSERTED(5169) || ERROR_INSERTED(5170)) {
+    route = true;
+  }
+#endif
+  if (likely(!route)) {
+    return 0;
+  }
+  if (unlikely(refToMain(state->m_routeRef) != DBTC)) {
+    /* A JOIN_AGG_SETUP_REQ that did not come from DBTC: a block test
+     * that sends it to DBLQH itself.  Send straight, as before. */
+    jam();
+    return 0;
+  }
+  jam();
+  return state->m_routeRef;
 }
 
 /*
@@ -21054,6 +21104,19 @@ void Dblqh::execJOIN_AGG_CANCEL_REQ(Signal *signal) {
   }
 
   const JoinAggregationState::State current = state->m_state.load();
+  if (current == JoinAggregationState::CTE_READY) {
+    jam();
+    /* RONDB-1124 (ronsql_release_plan.md B2.7, the close check of K3):
+     * the query is closing (Dbtc::closeReadyCteStates).  Take the state
+     * out of CTE_READY, so that a CTE scan, an aggregation feed or a
+     * batch of CTE lookups in flight on it answers with a REF at its next
+     * slice instead of walking on; their consumers close too.  Its
+     * completion was answered when it became ready: no reply.  The state
+     * is released as before. */
+    state->m_error_code = req->errorCode;
+    state->m_state.store(JoinAggregationState::ERROR);
+    return;
+  }
   if (current != JoinAggregationState::FINALIZING &&
       current != JoinAggregationState::SENDING_RESULTS &&
       current != JoinAggregationState::CTE_REDISTRIBUTING) {
@@ -21773,6 +21836,22 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
     sendSignal(reference(), GSN_CONTINUEB, signal, 6, JBB);
     return;
   }
+  if (ERROR_INSERTED(5171) && !state->m_cte_mode) {
+    jam();
+    /* Test hook (RONDB-1124 B2, statement limits): hold the merge of a
+     * main aggregation while set, one round every 100 ms.  Each round
+     * sends the COMPLETE heartbeat above, so DBTC keeps the scan alive
+     * (and sends TC_HBREP, every second with 8317) while the API waits
+     * for the result: only a statement limit ends that wait early. */
+    signal->theData[0] = ZCONTINUE_JOIN_AGG_MERGE;
+    signal->theData[1] = aggStateKey;
+    signal->theData[2] = merge_idx;
+    signal->theData[3] = senderRef;
+    signal->theData[4] = senderData;
+    signal->theData[5] = requestId;
+    sendSignalWithDelay(reference(), GSN_CONTINUEB, signal, 100, 6);
+    return;
+  }
 #endif
 
   /*
@@ -22051,7 +22130,8 @@ void Dblqh::continueJoinAggMerge(Signal* signal, Uint32 aggStateKey,
       pos));
 
     sendTransIdAIRow(signal, state->m_resultRef, state->m_receiverIds[0],
-                     state->m_transid, buf, pos, /*corrAtEnd=*/false);
+                     state->m_transid, buf, pos, /*corrAtEnd=*/false,
+                     joinAggResultRoute(state));
 
     state->m_state.store(JoinAggregationState::COMPLETED);
 
@@ -22235,7 +22315,8 @@ void Dblqh::continueJoinAggSend(Signal* signal, Uint32 aggStateKey,
 #endif
       if (likely(sendGroup)) {
         sendTransIdAIRow(signal, state->m_resultRef, receiverData,
-                         state->m_transid, buf, pos, /*corrAtEnd=*/false);
+                         state->m_transid, buf, pos, /*corrAtEnd=*/false,
+                         joinAggResultRoute(state));
       }
 
       num_result_rows++;
@@ -23032,7 +23113,14 @@ Int32 Dblqh::emitCteGroupOutput(Signal *signal,
         }
         /* A pushed-join scan's API row ends with its CORR_FACTOR64. */
         const bool corrAtEnd = (corr64End == outPos);
-        if (likely(getNodeInfo(refToNode(fRef)).m_connected)) {
+        bool routeRow = !getNodeInfo(refToNode(fRef)).m_connected;
+#ifdef ERROR_INSERT
+        /* As if the API node were not connected (joinAggResultRoute). */
+        if (ERROR_INSERTED(5169) || ERROR_INSERTED(5170)) {
+          routeRow = true;
+        }
+#endif
+        if (likely(!routeRow)) {
           jam();
           sendTransIdAIRow(signal, fRef, fData, params.transId, outBuf,
                            outPos, corrAtEnd);
@@ -23112,13 +23200,21 @@ Int32 Dblqh::emitCteGroupOutput(Signal *signal,
         colIdx++;
       }
       if (kp < keyWords) {
-        Uint32 dataSize = AttributeHeader::getDataSize(keyData[kp]);
-        Uint32 words = 1 + dataSize;
+        const Uint32 keyHeader = keyData[kp];
+        const Uint32 dataSize = AttributeHeader::getDataSize(keyHeader);
+        /* RONDB-1124: the value's size as the group key holds it, 1 for
+         * a TINYINT, 3 for a DATE, the length byte and the bytes of a
+         * VARCHAR, as buildCteLinkedBuffer and a table row send it.
+         * Whole words (dataSize * 4) made the bound of an index scan
+         * linked from this column fail DBTUX's size check, error 744
+         * (ronsql_cte_dd_cte_scan_index cx-3). */
+        const Uint32 byteSize = AttributeHeader::getByteSize(keyHeader);
+        const Uint32 words = 1 + dataSize;
         if (unlikely(outPos + words > ZATTR_BUFFER_SIZE)) {
           jam();
           return -1;
         }
-        AttributeHeader::init(&outBuf[outPos], attrId, dataSize * 4);
+        AttributeHeader::init(&outBuf[outPos], attrId, byteSize);
         memcpy(&outBuf[outPos + 1], &keyData[kp + 1],
                dataSize * sizeof(Uint32));
         outPos += words;
@@ -24793,6 +24889,25 @@ void Dblqh::cteScanAggFeed(Signal *signal, Uint32 aggStateKey,
     }
   }
 
+  {
+    const JoinAggregationState *source = getJoinAggState(aggStateKey);
+    if (unlikely(source == nullptr ||
+                 source->m_state.load() !=
+                     JoinAggregationState::CTE_READY)) {
+      jam();
+      /* RONDB-1124 B2.7 (the close check of K3): the query is closing
+       * (execJOIN_AGG_CANCEL_REQ took the source out of CTE_READY).  Stop
+       * at this slice, as continueCteScanEmit and cteLookupBatchExec do;
+       * the CTE_SCAN_REQ found the source ready.  Before the 5144 hold,
+       * so that a held feed sees the close too. */
+      releaseCteScanIterState(aggFeedStateI);
+      sendCteScanRef(signal, senderRef, senderData,
+                     source == nullptr ? ZJOIN_AGG_STATE_NOT_FOUND
+                                       : ZCTE_LOOKUP_STATE_NOT_READY);
+      return;
+    }
+  }
+
   if (ERROR_INSERTED(5144)) {
     jam();
     /* Test hook (NF-6, NF-7): hold every aggregation feed between rounds,
@@ -25187,7 +25302,8 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
       }
       /* Executed long enough — go on from a CONTINUEB */
       if (sliceCost.reached() ||
-          (ERROR_INSERTED(5165) && sliceCost.any())) {
+          ((ERROR_INSERTED(5165) || ERROR_INSERTED(5172)) &&
+           sliceCost.any())) {
         jam();
         endOfData = false;
         realTimeBreak = true;
@@ -25484,6 +25600,13 @@ void Dblqh::cteScanEmitResults(Signal *signal, const CteScanReq &req,
     pausePtr.p->emitBreak = true;
     signal->theData[0] = ZCONTINUE_CTE_SCAN_EMIT;
     signal->theData[1] = pausePtr.i;
+    if (ERROR_INSERTED(5172)) {
+      jam();
+      /* Test hook (RONDB-1124 B2.7): a slow walk, one group every 100 ms,
+       * so that a close lands in it (the close check of K3). */
+      sendSignalWithDelay(reference(), GSN_CONTINUEB, signal, 100, 2);
+      return;
+    }
     sendSignal(reference(), GSN_CONTINUEB, signal, 2, JBB);
     return;
   }
@@ -25956,6 +26079,14 @@ static Uint32 aggLoopTimeFinalize(Uint32 groups) {
  * request arrives, before it merges.  128 kB since RONDB-1124 (it was
  * 64 kB): one wait for every 16 requests of REDIST_BATCH_MAX_WORDS. */
 static const Uint32 REDIST_MAX_BATCH_BYTES = 128 * 1024;
+#ifdef ERROR_INSERT
+/* Error insert 5140 holds the requests that ask for the CONF.  The node
+ * failure tests (NF-2, NF-9) need a sender other than the coordinator to
+ * pause on such a request, but with their fixture of 32768 groups on 4
+ * nodes such senders do not fill a 128 kB window (only the coordinator
+ * did).  A node armed with 5140 therefore asks for the CONF every 16 kB. */
+static const Uint32 REDIST_MAX_BATCH_BYTES_5140 = 16 * 1024;
+#endif
 /* Upper bound in words of one RI_BATCH request (8 KB: one long signal in
  * release builds).  Neither end handles a request in one signal: the
  * sender fills it over several (the open requests are kept in the state,
@@ -26625,6 +26756,12 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         gb_map->beginAt(state->m_cte_redist_bucket);
     const Uint32 firstBucket = iter.valid() ? iter.bucket() : 0;
     AggLoopCost sliceCost(aggLoopBreakNs());
+#ifdef ERROR_INSERT
+    const Uint32 window = ERROR_INSERTED(5140) ? REDIST_MAX_BATCH_BYTES_5140
+                                               : REDIST_MAX_BATCH_BYTES;
+#else
+    const Uint32 window = REDIST_MAX_BATCH_BYTES;
+#endif
     for (; iter.valid();) {
       jam();
       if (sliceCost.reached() &&
@@ -26724,7 +26861,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         }
         appendRedistBatch(batch, interp, data, keyLen, valLen);
         batch_bytes += recWords * sizeof(Uint32);
-        needConf = (batch_bytes >= REDIST_MAX_BATCH_BYTES);
+        needConf = (batch_bytes >= window);
         if (needConf) {
           jam();
           flushRedistBatches(signal, state, aggStateKey, batches, ownerNode);
@@ -26735,7 +26872,7 @@ void Dblqh::continueJoinAggRedistribute(Signal *signal, Uint32 aggStateKey) {
         const Uint32 sigBytes =
             (keyWords + valWords + JoinAggRedistributeReq::SignalLength) *
             sizeof(Uint32);
-        needConf = (batch_bytes + sigBytes >= REDIST_MAX_BATCH_BYTES);
+        needConf = (batch_bytes + sigBytes >= window);
         if (needConf) {
           jam();
           flushRedistBatches(signal, state, aggStateKey, batches, 0);

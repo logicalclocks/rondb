@@ -1,0 +1,51 @@
+# This file is part of the RonDB REST API Server
+# Copyright (c) 2026 Hopsworks AB
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+Pass the listener callbacks to the HttpServer on non-Linux platforms too
+
+ListenerManager::createListeners passes the connection callback
+(app().setConnectionCallback) and the before-listen and after-accept
+socket option callbacks to each HttpServer only in its Linux branch; the
+other branch (macOS, one listening loop) dropped them, so they were
+never called there. rdrs2 uses the connection callback to cancel the
+RonSQL statements of a connection that closes (RONDB-1124,
+server/src/main.cc). This patch sets the three callbacks in that branch
+as the Linux branch does.
+
+diff --git a/storage/ndb/rest-server2/extra/drogon/drogon-1.9.14/lib/src/ListenerManager.cc b/storage/ndb/rest-server2/extra/drogon/drogon-1.9.14/lib/src/ListenerManager.cc
+index 5b7483280b4..123775efd74 100644
+--- a/storage/ndb/rest-server2/extra/drogon/drogon-1.9.14/lib/src/ListenerManager.cc
++++ b/storage/ndb/rest-server2/extra/drogon/drogon-1.9.14/lib/src/ListenerManager.cc
+@@ -168,6 +168,20 @@ void ListenerManager::createListeners(
+                 listeningThread_->getLoop(),
+                 InetAddress(ip, listener.port_, isIpv6),
+                 "drogon");
++            if (beforeListenSetSockOptCallback_)
++            {
++                serverPtr->setBeforeListenSockOptCallback(
++                    beforeListenSetSockOptCallback_);
++            }
++            if (afterAcceptSetSockOptCallback_)
++            {
++                serverPtr->setAfterAcceptSockOptCallback(
++                    afterAcceptSetSockOptCallback_);
++            }
++            if (connectionCallback_)
++            {
++                serverPtr->setConnectionCallback(connectionCallback_);
++            }
+             if (listener.useSSL_ && utils::supportsTls())
+             {
+                 auto cert = listener.certFile_;
