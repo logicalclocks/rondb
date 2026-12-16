@@ -3522,6 +3522,7 @@ private:
                        const TcConnectionrec *);
   void sendPackedSignal(Signal *signal, struct PackedWordsContainer *container);
   void cleanUp(Signal *signal, TcConnectionrecPtr);
+  void cleanUpNoDeleteTransidHash(Signal *signal, TcConnectionrecPtr);
   void sendAttrinfoLoop(Signal *signal);
   void sendAttrinfoSignal(Signal *signal);
   void sendLqhAttrinfoSignal(Signal *signal);

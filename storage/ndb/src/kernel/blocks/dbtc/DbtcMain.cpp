@@ -6011,6 +6011,30 @@ void Dbtc::sendlqhkeyreq(Signal *signal, BlockReference TBRef,
           jam();
           TBRef = numberToRef(DBQLQH, instance_no, getOwnNodeId());
         }
+        if (ERROR_INSERTED(8324)) {
+          /**
+           * As 8318, but the query block of a third thread: the first one
+           * in the round robin group of the LDM that is neither in the
+           * LDM's thread nor in the thread of this DBTC. The query block
+           * of a DBTC thread has the number of LDM instances plus the DBTC
+           * instance as its number. The read is then in the transaction
+           * hash of the LDM while another thread than the LDM's executes
+           * it, and this DBTC can handle the reply while that thread is
+           * still in the signal. Without such a query block this is 8318.
+           */
+          jam();
+          const Uint32 own_query_instance =
+              globalData.ndbMtLqhWorkers + instance();
+          Uint32 query_instance = instance_no;
+          for (Uint32 i = 1; i <= globalData.ndbMtQueryWorkers; i++) {
+            if (i != instance_no && i != own_query_instance &&
+                m_rr_group[i - 1] == m_rr_group[instance_no - 1]) {
+              query_instance = i;
+              break;
+            }
+          }
+          TBRef = numberToRef(DBQLQH, query_instance, getOwnNodeId());
+        }
 #endif
       }
       else

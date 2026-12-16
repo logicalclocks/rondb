@@ -32,6 +32,7 @@
 #include <util/rondb_hash.hpp>
 
 #include <ndb_version.h>
+#include <NdbSleep.h>
 #include <signaldata/GetCpuUsage.hpp>
 #include <signaldata/AccFrag.hpp>
 #include <signaldata/AccKeyReq.hpp>
@@ -5633,7 +5634,12 @@ int Dblqh::check_tabstate(Signal *signal, const Tablerec *tablePtrP, Uint32 op,
     jam();
     if (op == ZREAD || op == ZREAD_EX || op == ZUNLOCK) {
       jam();
-      reset_curr_ldm();
+      /**
+       * execLQHKEYREQ goes on with the operation, so the pointers to the
+       * LDM must stay as they are: a query thread that runs a locked read
+       * has the operation record and the transaction hash of the LDM that
+       * owns the fragment. execLQHKEYREQ resets them when it is done.
+       */
       return 0;
     }
     errorCode = ZTABLE_READ_ONLY;
@@ -5642,6 +5648,12 @@ int Dblqh::check_tabstate(Signal *signal, const Tablerec *tablePtrP, Uint32 op,
     errorCode = get_table_state_error(tabptr);
   }
   abortErrorLab(signal, tcConnectptr, errorCode);
+  /**
+   * execLQHKEYREQ returns after this, as after LQHKEY_abort. Without the
+   * reset a query thread kept pointing at the LDM, and the next signal it
+   * executed used the LDM's operation records and transaction hash.
+   */
+  reset_curr_ldm();
   return 1;
 }
 
@@ -6929,7 +6941,17 @@ Uint32 Dblqh::getHashKey(UintR Transid1,
 inline Uint32 Dblqh::getHashIndex(UintR Transid1,
                                   UintR Transid2 [[maybe_unused]],
                                   UintR TcOprec) {
-  return getHashKey(Transid1, Transid2, TcOprec) % ctransidHashSize;
+  /**
+   * The index is used in the transaction hash of m_curr_lqh, so the size
+   * must be the size of that hash. A query thread that runs a locked read
+   * uses the hash of the LDM that owns the fragment. The LDM's hash is
+   * larger than the query thread's own when the LDM has more than
+   * TRANSID_HASH_SIZE operation records, and with its own size the query
+   * thread put the operation in another bucket than the one the LDM
+   * thread searches at commit and abort.
+   */
+  return getHashKey(Transid1, Transid2, TcOprec) %
+         m_curr_lqh->ctransidHashSize;
 }
 
 inline Uint32 Dblqh::getHashIndex(TcConnectionrec *regTcPtr) {
@@ -13441,6 +13463,20 @@ void Dblqh::cleanUp(Signal *signal, TcConnectionrecPtr tcConnectptr) {
   releaseTcrec(signal, tcConnectptr);
 }  // Dblqh::cleanUp()
 
+/**
+ * cleanUp() for an operation that the caller has already taken out of the
+ * transaction hash with deleteTransidHash(), because it had to leave the
+ * hash before the reply was sent. deleteTransidHash() must not run a second
+ * time: for an operation that is not in the hash it checks that no other
+ * operation has the same key, and once the reply is sent DBTC may have
+ * given that key to the next operation of the transaction.
+ */
+void Dblqh::cleanUpNoDeleteTransidHash(Signal *signal,
+                                       TcConnectionrecPtr tcConnectptr) {
+  releaseOprec(signal, tcConnectptr);
+  releaseTcrec(signal, tcConnectptr);
+}  // Dblqh::cleanUpNoDeleteTransidHash()
+
 void Dblqh::releaseOprec(Signal *signal, TcConnectionrecPtr regTcPtr) {
   if (regTcPtr.p->m_dealloc_state != TcConnectionrec::DA_IDLE) {
     handleDeallocOp(signal, regTcPtr);
@@ -16098,6 +16134,21 @@ void Dblqh::continueAfterLogAbortWriteLab(
     cleanUp(signal, tcConnectptr);
     return;
   }  // if
+  /**
+   * The operation leaves the transaction hash before the reply is sent,
+   * not after it as in cleanUp(). DBTC releases its operation record when
+   * LQHKEYREF arrives and gives the same record to the next operation of
+   * the transaction. A locked read that a query thread aborts here is in
+   * the hash of the LDM that owns the fragment, and the next operation can
+   * run in that LDM thread while this thread is still in this signal:
+   * sendSignal() makes the LQHKEYREF visible to DBTC as soon as it flushes
+   * the signals to DBTC's thread. The LDM thread then found two operations
+   * with the same transaction id and DBTC operation record when it
+   * inserted the new one, and failed the ndbrequire on checkTransaction()
+   * in execLQHKEYREQ.
+   */
+  TcConnectionrecPtr hashPtr = tcConnectptr;
+  deleteTransidHash(signal, hashPtr);
   if ((regTcPtr->abortState == TcConnectionrec::ABORT_FROM_LQH) ||
       (regTcPtr->abortState == TcConnectionrec::ABORT_FROM_LQH_REPLICA)) {
     LqhKeyRef *const lqhKeyRef = (LqhKeyRef *)signal->getDataPtrSend();
@@ -16130,8 +16181,27 @@ void Dblqh::continueAfterLogAbortWriteLab(
       {
         signal->m_send_wakeups++;
       }
-      sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal, 
-                 LqhKeyRef::SignalLength, JBB);
+#ifdef ERROR_INSERT
+      if (m_is_query_block && m_curr_lqh->ERROR_INSERT_VALUE == 5173) {
+        /**
+         * A query thread aborts a locked read. The error insert is set in
+         * the LDM blocks only, and m_curr_lqh is the LDM that owns the
+         * fragment. Send the LQHKEYREF with JBA, which hands it to DBTC's
+         * thread at once, and hold this thread before it releases the
+         * operation. DBTC and the API get the time to send the next
+         * operation of the transaction to the LDM thread while this thread
+         * is still in the signal.
+         */
+        jam();
+        sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal,
+                   LqhKeyRef::SignalLength, JBA);
+        NdbSleep_MilliSleep(50);
+      } else
+#endif
+      {
+        sendSignal(regTcPtr->clientBlockref, GSN_LQHKEYREF, signal,
+                   LqhKeyRef::SignalLength, JBB);
+      }
     } else {
       ndbrequire(refToNode(regTcPtr->clientBlockref) == cownNodeid &&
                  refToInstance(regTcPtr->clientBlockref) == instance());
@@ -16170,7 +16240,7 @@ void Dblqh::continueAfterLogAbortWriteLab(
     signal->theData[4] = regTcPtr->transid[1];
     sendSignal(regTcPtr->reqBlockref, GSN_ABORTCONF, signal, 5, JBB);
   }  // if
-  cleanUp(signal, tcConnectptr);
+  cleanUpNoDeleteTransidHash(signal, tcConnectptr);
 }  // Dblqh::continueAfterLogAbortWriteLab()
 
 void Dblqh::sendTCKEYREF(Signal *signal, Uint32 ref, Uint32 routeRef,
