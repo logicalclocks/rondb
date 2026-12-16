@@ -346,6 +346,7 @@ the document: each row says where the part is described and whether it is implem
     <tr><td>The installer and reconciler that turn rows into <code>USER</code> and <code>USER ALIAS</code> objects on the right cluster</td><td><em>New</em></td><td>Hopsworks</td><td><a href="#install">10</a></td></tr>
     <tr><td>Turning the switches on (<code>ndb_user_rate_limits</code>, <code>ActivateRateLimits</code>)</td><td><em>New</em> configuration</td><td>rondb-helm</td><td><a href="#build">15</a></td></tr>
     <tr><td>The kill switch: <code>ActivateRateLimits</code> saved and applied at runtime, taking effect at once, kept on the wanted state by the installer pass</td><td><em>New</em></td><td>Cmvmi, Dblqh, Dbtc, mgm server, Hopsworks</td><td><a href="#kernel">13.6</a></td></tr>
+    <tr><td>The quotas switch: <code>ActivateQuotas</code>, saved and applied as the kill switch, stops every memory, disk and transaction quota refusal while their usage is still counted</td><td><em>New</em></td><td>Cmvmi, Dblqh, Dbtc, mgm server, Hopsworks</td><td><a href="#kernel">13.6</a></td></tr>
   </tbody>
 </table></div>
 </section>
@@ -1462,7 +1463,7 @@ then the Hopsworks installer.</p>
   <thead><tr><th scope="col">Component</th><th scope="col">Change</th></tr></thead>
   <tbody>
     <tr><td>MySQL server</td><td>None. <code>ndb_user_rate_limits</code> must be on; it is read-only at runtime, so it is set in the server configuration by rondb-helm.</td></tr>
-    <tr><td>Data nodes</td><td><code>ActivateRateLimits=true</code> in the cluster configuration; the kill switch changes it at runtime (13.6).</td></tr>
+    <tr><td>Data nodes</td><td><code>ActivateRateLimits=true</code> in the cluster configuration; the kill switch changes it at runtime (13.6). <code>ActivateQuotas</code>, true by default, is changed the same way (13.6).</td></tr>
     <tr><td>RDRS</td><td>Tag REST transactions with the project-user string (username mode). No group code of any kind (section 8).</td></tr>
     <tr><td>ClusterJ</td><td>Phase 1. <code>Session.setRateLimitUser(String name)</code>, with its getter <code>getRateLimitUser()</code>, sets the name every transaction the session begins afterwards carries, explicit or autocommit. The name is 1 to 126 bytes of UTF-8, anything else throws <code>ClusterJUserException</code>, and <code>null</code> clears it. The name is captured when a transaction begins, so a change applies from the next transaction and one process can tag each transaction differently (OnlineFS writes for many projects). clusterj-tie applies the name right after the native transaction is created (<code>ClusterTransactionImpl.enlist</code>, <code>ClusterTransactionImpl.java:163-173</code>) through a new <code>ndbjtie</code> binding, <code>NdbTransaction.setUserId(ByteBuffer, int)</code>. Two details. <code>setUserId</code> keeps the caller&rsquo;s pointer, and <code>rateOverflowError()</code> reads it after the call returns (<code>NdbTransaction.cpp:525</code>, <code>:516</code>), so the binding passes a direct <code>ByteBuffer</code> the session owns, never a JNI-converted <code>String</code>, which is freed when the call returns; there is no copy, and the transaction keeps the buffer until it closes. A <code>setUserId</code> failure closes the native transaction before the exception is thrown, so nothing runs uncharged. And with the session cache on, a session handed back to it (<code>closeCache</code>) rolls back a transaction still open, with a logged warning, and clears its name (decided 2026-11-19): <code>SessionCache.storeCachedSession</code> checks nothing (<code>SessionCache.java:102-122</code>), so without this the next borrower would silently join the previous owner&rsquo;s transaction and charge the previous owner&rsquo;s name. The invariant is that a session coming out of the cache is clean: no transaction, no name. A name RonDB does not know runs unmetered. A throttled operation fails with NDB error 243 (write) or 2203 (read) (<code>ndberror.cpp:360</code>) as a <code>ClusterJDatastoreException</code>. Tested by <code>RateLimitTest</code>, run by the MTR test <code>ndb_quota.ndb_clusterj_rate_limit</code> (section 15).</td></tr>
     <tr><td>OnlineFS (<a href="https://github.com/logicalclocks/clusterj-onlinefs">clusterj-onlinefs</a>)</td><td>Phase 2. Until then ingestion runs unmetered, as today. Tag each write transaction with the project-user account of the user who produced the data, through the ClusterJ setting above. That account is a group member&rsquo;s, which the installer already aliases, so ingestion charges the producing user&rsquo;s group with no installer change, and a user in no group writes unmetered. How OnlineFS learns the user is open (section 16).</td></tr>
@@ -1731,6 +1732,45 @@ cluster&rsquo;s saved value until all match. One gap remains: a data node that r
 after an mgmd restart and before the next pass (every 300 seconds,
 <code>RateLimitPassTrigger.java:73</code>) enforces rate limits for up to that long while
 the wanted state is off.</p>
+<p><strong>The quotas switch.</strong> <code>ActivateQuotas</code>, true by default, does
+the same for every database quota, so that the one switch on the Hopsworks page stops rate
+limits and quotas together while RonDB keeps two keys. With it off no request is refused
+for a quota:</p>
+<ul>
+  <li>memory: error 239 from Dbtc (<code>startNewOperation</code>) and from Dblqh
+  (<code>LQHKEYREQ</code>);</li>
+  <li>disk: 239 from Dbtc for a write to a disk table, and 929 from Dbtup when it
+  allocates an extent (<code>Dblqh::is_disk_quota_exceeded</code>);</li>
+  <li>max transaction size, 247, and max parallel transactions, 248, from Dbtc.</li>
+</ul>
+<p>Everything that is counted keeps being counted: the memory and disk usage of each
+database, the reports Dblqh sends to Dbtc, the exceeded flags with their hysteresis, and
+the parallel transactions, which are counted past the limit while the switch is off so
+that their commits leave the count right. The admission of a database quota in Dbdict
+(errors 1235 to 1242) is unchanged, and max parallel complex queries stays unenforced
+either way.</p>
+<p><code>set quotas active</code> and <code>get quotas active</code> have the replies
+above and take the same path: the same mutex, so one set of either switch runs at a time,
+the same save and apply and error codes, the same release check
+(<code>ndbd_support_quotas_active</code>, the threshold of
+<code>ndbd_support_rate_limits_active</code>), and a data node confirmed while it starts
+is sent both saved values. CMVMI sends DUMP 102002 to Dblqh and to the query block and
+DUMP 101005 to Dbtc; DUMP 101006 writes Dbtc&rsquo;s flag to the cluster log. mgmapi has
+<code>ndb_mgm_set_quotas_active</code> and <code>ndb_mgm_get_quotas_active</code>, with
+the arguments of the rate functions; <code>ndb_mgm</code> has <code>ALL SET
+ActivateQuotas 0|1</code>. A configuration saved by an mgmd older than the parameter
+lacks it: mgmd and the data nodes read it as 1, a set adds it to every data node section,
+and CMVMI writes it as the 32-bit value that a data node which has not yet read its
+configuration reads. rondb-helm sets no <code>ActivateQuotas</code>, so an mgmd pod
+restart brings back 1, which the installer pass corrects as it does the rate value.</p>
+<p><strong>Switching quotas on refuses at once.</strong> The usage was counted while the
+switch was off, so a database that grew past its quota is refused as soon as the switch is
+on again. A database whose memory reached 115% of its quota has its inserts, updates and
+writes refused with 239 until it is at or under 105%; the same holds for its disk, where
+only dropping a table returns its extents. A database with more parallel transactions than
+its limit, started while the switch was off, has each new transaction refused with 248
+until enough of them have ended. The Hopsworks page says so before the switch is turned
+on.</p>
 <p>Tests: <code>ndb.ndb_config_set</code> (the CLI, the saved value read back by
 <code>ndb_config</code>, <code>ndbinfo.config_values</code>, the refusals), and in
 <code>suite/ndb_quota</code> <code>ndb_rate_limits_active</code> (an account refused
@@ -1743,7 +1783,14 @@ restarting data node, and a set reaching it before it started; Dbtc&rsquo;s own 
 after the restart, through DUMP 101004; <code>saved: 0</code> with one of two mgmds
 stopped; a set sent while another waits between its save and its apply), and
 <code>ndb_user_alias_version_gate</code> (<code>applied: 0</code> naming a data node
-that reports an older release).</p>
+that reports an older release). For the quotas switch, <code>ndb.ndb_config_set</code>
+covers <code>ALL SET ActivateQuotas</code>, and <code>suite/ndb_quota</code> has
+<code>ndb_quotas_active</code> (247, 248, memory 239 and disk 239 refused, the same work
+passing with the switch off, an extent allocated meanwhile, and the next request refused
+again as soon as it is on; the get reading the saved value) and
+<code>ndb_quotas_active_restart</code> (a data node restarted with the switch off reads
+the saved 0, in Dbtc through DUMP 101006, and refuses no write of a database over its
+memory quota; mgmd sending it the saved value while it starts).</p>
 </section>
 
 <section id="reference">
@@ -1868,6 +1915,7 @@ targeted RonDB.</p>
     <tr><td>MySQL server</td><td>exists</td><td>Nothing to code. Enable <code>ndb_user_rate_limits</code> through rondb-helm.</td></tr>
     <tr><td>Data nodes</td><td>exists</td><td><code>ActivateRateLimits=true</code> in the cluster configuration.</td></tr>
     <tr><td>Kill switch</td><td>new</td><td>Section 13.6: <code>set rate limits active</code> and <code>get rate limits active</code> in the mgm server (<code>Services.cpp</code>), mgmapi and <code>ndb_mgm</code> (<code>ALL SET ActivateRateLimits</code>), error 5074 for a save that failed, one set at a time, <code>applied: 0</code> naming the data nodes that missed the value, the saved value sent to a data node confirmed while it starts; the <code>ActivateRateLimits</code> case in CMVMI&rsquo;s <code>SET_CONFIG_PARAM_REQ</code>, DUMP 102001 in Dblqh and the query block, and DUMP 101003 in Dbtc, which clears every account&rsquo;s debt and queueing state at the switch to off and ignores rate reports while off; in Hopsworks, the wanted state in the settings row and the step that puts each cluster on it at the start of its pass. Tests: <code>ndb_config_set</code>, <code>ndb_rate_limits_active</code>, <code>ndb_rate_limits_active_restart</code>.</td></tr>
+    <tr><td>Quotas switch</td><td>new</td><td>Section 13.6: <code>ActivateQuotas</code> (default true), <code>set quotas active</code> and <code>get quotas active</code> on the kill switch&rsquo;s path in the mgm server, mgmapi and <code>ndb_mgm</code> (<code>ALL SET ActivateQuotas</code>); the <code>ActivateQuotas</code> case in CMVMI, DUMP 102002 in Dblqh and the query block, DUMP 101005 and 101006 in Dbtc, and the four refusal points (239, 929, 247, 248) gated on the flag while the usage is still counted; in Hopsworks, the one wanted state sent as both sets. Tests: <code>ndb_config_set</code>, <code>ndb_quotas_active</code>, <code>ndb_quotas_active_restart</code>.</td></tr>
     <tr><td>Testing without a Hopsworks deployment</td><td>new tests</td><td>RonDB&rsquo;s rigs replicate the installer&rsquo;s mechanics: MTR and the rdrs2 C++ tests issue the same <code>USER</code> / <code>USER ALIAS</code> sequences the installer would, against a live cluster, and assert enforcement, restart survival and the cap refusal order. Hopsworks unit tests mock the management client; the end-to-end check on a deployed cluster drives the admin page and reads the state table.</td></tr>
     <tr><td>Unmetered paths</td><td>open</td><td>Rondis traffic (never tagged) and RDRS&rsquo;s own metadata reads run unmetered; the service users stay excluded by design (7.2). OnlineFS ingestion stays unmetered until phase 2, when each write is tagged with the producing user&rsquo;s account (13.4). Decide whether the remaining paths should ever be metered.</td></tr>
     <tr><td>Several clusters</td><td>new, small</td><td>Section 12: the cluster column, the picker, per-cluster endpoints. No override table, no location data.</td></tr>
