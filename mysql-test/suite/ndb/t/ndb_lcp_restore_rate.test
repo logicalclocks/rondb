@@ -127,26 +127,11 @@ EOF
 --exec $NDB_WAITER --timeout=600 > /dev/null 2>&1
 
 --source include/ndb_wait_connected.inc
---disable_query_log
---disable_result_log
-let $mysql_errno= 1;
-let $counter= 600;
-while ($mysql_errno)
-{
-  --error 0,1296,4009
-  SELECT COUNT(*) FROM test.t1;
-  if ($mysql_errno)
-  {
-    if (!$counter)
-    {
-      die Timed out waiting for test.t1 to become queryable after restart;
-    }
-    dec $counter;
-    --sleep 0.1
-  }
-}
---enable_result_log
---enable_query_log
+# A successful read only shows that one cluster connection is back; DDL
+# (the DROP at the end) also needs the binlog thread to have finished its
+# setup after the cluster failure, otherwise schema distribution is not
+# ready. ndb_not_readonly.inc retries CREATE/INSERT/DROP until DDL works.
+--source include/ndb_not_readonly.inc
 SELECT COUNT(*) FROM test.t1;
 
 --echo # --- restore rate of test.t1 from the restart's log lines
