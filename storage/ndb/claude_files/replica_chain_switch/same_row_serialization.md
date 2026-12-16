@@ -619,13 +619,30 @@ What differs from 26.10:
 - Not taken: the DBDIH commits of the first approach and their reverts,
   the NDB API fixes acdd120ef1b and b1947f9b0f2 (unrelated), and
   9db5ffca0d3 (`ndbinfo_plans.result`).
+- MTR `ndb_stored_chain` ends differently. On 26.10 it sets
+  `ndb_data_node_neighbour` to each data node in turn and expects the
+  next scan of the table to run in that node. A table scan starts its
+  transaction without a hint, and the NDB API then takes the data nodes
+  round robin (`get_next_node()`); the neighbour only counts for a
+  hinted transaction. The expected order held only when node 1 was next,
+  and the first run on 26.02 read nodes 3, 1, 2. On 26.02 the test runs
+  three scans, records the node of each and checks that three nodes were
+  read. The test on 26.10 depends on the turn in the same way.
 
 `ndb.ndbinfo_plans` on 26.02 compares two row counts that the backport
-changes, and its result file was edited by hand for both: `ndb$counters`
-has 212 estimated rows (two more per DBTC instance), and
-`ndb$config_values` has 400 estimated and actual rows, with the constant
-in `NdbinfoTables.cpp` at 200 per data node (one more parameter). The
-400 actual rows are derived from the 199 of the last Linux run.
+changes:
 
-To do on 26.02: build, run the tests under Tests, and confirm
-`ndb.ndbinfo_plans` and `ndb.ndbinfo` in a Linux run.
+- `ndb$counters` has 212 estimated rows (two more per DBTC instance).
+  The result file was edited by hand, and a Mac run on 2026-12-16
+  printed the same lines.
+- `ndb$config_values` has one more row per data node. The constant in
+  `NdbinfoTables.cpp` is 200 per data node, derived from the 199 of the
+  last Linux run. The Mac build counts one less per data node (398 rows
+  against the estimate of 400, as 198 against 199 before), and the test
+  on 26.02 required equal counts. 26.02 therefore also has 066bdd414a3
+  of 26.10, which accepts an actual count within 10 of the estimate and
+  takes the table out of the list of exact matches.
+
+To do on 26.02: a Linux build, the tests under Tests, and a run of
+`ndb.ndb_stored_chain` and `ndb.ndbinfo_plans`, whose result files were
+last changed by hand.
