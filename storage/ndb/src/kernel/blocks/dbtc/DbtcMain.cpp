@@ -27852,7 +27852,7 @@ Dbtc::send_queued_query(Signal *signal, QueueRecord *queue_record) {
                           signal_length, &handle);
       return;
     }
-    if (unlikely(ERROR_INSERTED(8324))) {
+    if (unlikely(ERROR_INSERTED(8328))) {
       /* RONDB-1158 test: keep the re-sent operation in flight for 10 s,
        * time for the test to drop the alias the transaction carries. */
       jam();
@@ -29700,7 +29700,7 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
       releaseSections(handle);
       return false;
     }
-    if (unlikely(ERROR_INSERTED(8324)) && TstartFlag == 0) {
+    if (unlikely(ERROR_INSERTED(8328)) && TstartFlag == 0) {
       /**
        * RONDB-1158 test (ndb_user_alias_lifetime_queued): every operation
        * of a started transaction is queued, so the first read of a batch
