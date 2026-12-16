@@ -3522,7 +3522,17 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
   {
     jam();
     ConfigSection::ValueType type = ConfigSection::Int64TypeId;
-    iter.getTypeOf(configKey, &type);
+    if (!iter.getTypeOf(configKey, &type) &&
+        configKey == CFG_DB_ACTIVATE_QUOTAS)
+    {
+      /**
+       * A configuration saved by an mgmd older than ActivateQuotas lacks
+       * it. READ_CONFIG reads it as Uint32, so a node that has not run
+       * READ_CONFIG yet starts with the value set here.
+       */
+      jam();
+      type = ConfigSection::IntTypeId;
+    }
     if (type == ConfigSection::IntTypeId)
     {
       jam();
@@ -3572,6 +3582,21 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
     signal->theData[1] = Uint32(configValue);
     sendSignal(DBTC_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
     g_eventLogger->info("ActivateRateLimits set to %u", Uint32(configValue));
+    break;
+  }
+  case CFG_DB_ACTIVATE_QUOTAS:
+  {
+    jam();
+    signal->theData[0] = DumpStateOrd::LqhSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::LqhSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBQLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::TcSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBTC_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    g_eventLogger->info("ActivateQuotas set to %u", Uint32(configValue));
     break;
   }
   default:

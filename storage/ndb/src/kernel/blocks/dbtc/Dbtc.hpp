@@ -3330,7 +3330,8 @@ class Dbtc : public SimulatedBlock {
       require(ok);
     }
 
-    bool startNewTransactionAllowed(Uint32 &transactions, bool &count)
+    bool startNewTransactionAllowed(Uint32 &transactions, bool &count,
+                                    bool quotas_active)
     {
       /* Runs on global database instance */
       if (m_max_parallel_transactions == 0)
@@ -3339,7 +3340,13 @@ class Dbtc : public SimulatedBlock {
       }
       NdbMutex_Lock(theDatabaseConcurrentTransactionMutex);
       transactions = m_current_parallel_transactions;
-      if (m_current_parallel_transactions < m_max_parallel_transactions)
+      /**
+       * With quotas off the transaction is still counted, so the count is
+       * right when they are switched on again, and its release, which
+       * always decrements, finds it counted.
+       */
+      if (m_current_parallel_transactions < m_max_parallel_transactions ||
+          !quotas_active)
       {
         m_current_parallel_transactions++;
         NdbMutex_Unlock(theDatabaseConcurrentTransactionMutex);
@@ -3407,7 +3414,17 @@ class Dbtc : public SimulatedBlock {
    * requests for that database still pass through it, with no wait.
    */
   Uint32 m_rate_limits_active;
-  /* READ_CONFIG has set m_rate_limits_active and the database hash. */
+  /**
+   * ActivateQuotas, from the configuration at start and from CMVMI's DUMP
+   * TcSetQuotasActive since. While it is 0 no request is refused for a
+   * memory, disk, transaction size or parallel transactions quota; memory
+   * and disk usage and the parallel transactions are still counted.
+   */
+  Uint32 m_quotas_active;
+  /**
+   * READ_CONFIG has set m_rate_limits_active, m_quotas_active and the
+   * database hash.
+   */
   bool m_rate_limits_configured;
   void stop_rate_limiting(Signal*);
   void send_queued_query(Signal*, QueueRecord*);

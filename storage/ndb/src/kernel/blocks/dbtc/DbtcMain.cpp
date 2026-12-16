@@ -1473,6 +1473,9 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
   ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_RATE_LIMITS,
                             &m_rate_limits_active);
 
+  m_quotas_active = 1;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_QUOTAS, &m_quotas_active);
+
   if (instance() == 1)
   {
     if (m_low_latency_trans)
@@ -4637,7 +4640,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     jam();
     // TODO : Consider adding counter for unlock operations
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
+    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
         (abort_code = databaseRecordPtr.p->startNewOperation(regApiPtr,
                                                    localTabptr.p->m_disk_based,
                                                    TOperationType,
@@ -4649,7 +4652,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
   } else if (TOperationType == ZREAD || TOperationType == ZREAD_EX) {
     jamDebug();
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
+    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
         (abort_code = (databaseRecordPtr.p->startNewOperation(regApiPtr,
                        localTabptr.p->m_disk_based,
                        TOperationType,
@@ -4688,7 +4691,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     bool replica_applier = regApiPtr->m_flags &
       ApiConnectRecord::TF_REPLICA_APPLIER;
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
+    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
         !replica_applier &&
         (abort_code = databaseRecordPtr.p->startNewOperation(
           regApiPtr,
@@ -20965,6 +20968,18 @@ void Dbtc::execDUMP_STATE_ORD(Signal *signal) {
     m_rate_limits_active = active;
     return;
   }
+  if (arg == DumpStateOrd::TcDumpQuotasActive) {
+    infoEvent("DBTC %u: ActivateQuotas is %u", instance(), m_quotas_active);
+    return;
+  }
+  if (arg == DumpStateOrd::TcSetQuotasActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    /* As TcSetRateLimitsActive, READ_CONFIG reads it if it has not run. */
+    if (!m_rate_limits_configured) return;
+    m_quotas_active = dumpState->args[1];
+    return;
+  }
 
   // Dump set of ScanFragRecs
   if (dumpState->args[0] == DumpStateOrd::TCSetSchedNumLqhKeyReqCount) {
@@ -28973,7 +28988,8 @@ bool Dbtc::getAllowStartTransaction(
       bool count = false;
       Uint32 transactions = 0;
       DatabaseRecord *ptr = databaseRecordPtr.p->globalDatabaseInstance;
-      bool ret = ptr->startNewTransactionAllowed(transactions, count);
+      bool ret = ptr->startNewTransactionAllowed(transactions, count,
+                                                 m_quotas_active);
       regApiPtr->m_count_parallel_transactions = count;
       if (count) regApiPtr->m_parallel_transactions_db = databaseRecordPtr.i;
       return ret;

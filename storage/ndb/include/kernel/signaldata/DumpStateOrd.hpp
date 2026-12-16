@@ -87,6 +87,10 @@ class DumpStateOrd {
     TcSetRateLimitsActive = 101003,
     /* Each DBTC worker writes its ActivateRateLimits to the cluster log. */
     TcDumpRateLimitsActive = 101004,
+    /* ActivateQuotas: 0 or 1 in args[1], sent by CMVMI to DBTC. */
+    TcSetQuotasActive = 101005,
+    /* Each DBTC worker writes its ActivateQuotas to the cluster log. */
+    TcDumpQuotasActive = 101006,
     _TCMax       = 101999,
 
     _LQHMin = 102000,
@@ -94,6 +98,8 @@ class DumpStateOrd {
     /* ActivateRateLimits: 0 or 1 in args[1]. CMVMI sends it to DBLQH and
      * to DBQLQH, since every worker of each holds its own copy. */
     LqhSetRateLimitsActive = 102001,
+    /* ActivateQuotas: 0 or 1 in args[1], to DBLQH and to DBQLQH. */
+    LqhSetQuotasActive = 102002,
     _LQHMax = 102999,
 
     _CMVMIMin = 103000,

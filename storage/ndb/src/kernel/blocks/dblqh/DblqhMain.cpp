@@ -2463,6 +2463,9 @@ void Dblqh::execREAD_CONFIG_REQ(Signal *signal) {
   ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_RATE_LIMITS, 
                             &m_rate_limits_active);
 
+  m_quotas_active = 1;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_QUOTAS, &m_quotas_active);
+
   Uint64 log_page_size = globalData.theRedoBuffer;
 
   c_max_scan_direct_count = ZMAX_SCAN_DIRECT_COUNT;
@@ -5667,7 +5670,7 @@ bool Dblqh::is_disk_quota_exceeded(Uint32 tableId, EmulatedJamBuffer *jamBuf) {
     DatabaseRecordPtr dbPtr;
     dbPtr.i = tabPtr.p->databaseRecord;
     ndbrequire(m_databaseRecordPool.getPtr(dbPtr));
-    if (unlikely(dbPtr.p->m_is_disk_quota_exceeded)) {
+    if (unlikely(dbPtr.p->m_is_disk_quota_exceeded && m_quotas_active)) {
       thrjam(jamBuf);
       return true;
     }
@@ -10133,7 +10136,7 @@ void Dblqh::execLQHKEYREQ(Signal *signal) {
       DatabaseRecordPtr dbPtr;
       dbPtr.i = tabptr.p->databaseRecord;
       ndbrequire(m_databaseRecordPool.getPtr(dbPtr));
-      if (unlikely(dbPtr.p->m_is_memory_quota_exceeded))
+      if (unlikely(dbPtr.p->m_is_memory_quota_exceeded && m_quotas_active))
       {
         DEB_QUOTAS(("(%u) Transaction aborted due to quota exceeded",
           instance()));
@@ -36967,6 +36970,13 @@ void Dblqh::execDUMP_STATE_ORD(Signal *signal) {
     jam();
     if (signal->getLength() < 2) return;
     m_rate_limits_active = dumpState->args[1];
+    return;
+  }
+
+  if (dumpState->args[0] == DumpStateOrd::LqhSetQuotasActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    m_quotas_active = dumpState->args[1];
     return;
   }
 

@@ -498,6 +498,7 @@ Dbtc::Dbtc(Block_context& ctx, Uint32 instanceNo):
 
   m_rate_limit_supported = true;  
   m_rate_limits_active = 0;
+  m_quotas_active = 1;
   m_rate_limits_configured = false;
   cfreeTcConnectFail.init();
 

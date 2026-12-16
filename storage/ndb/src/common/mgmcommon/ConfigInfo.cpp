@@ -659,6 +659,18 @@ const ConfigInfo::ParamInfo ConfigInfo::m_ParamInfo[] = {
     "true" },
 
   {
+    CFG_DB_ACTIVATE_QUOTAS,
+    "ActivateQuotas",
+    DB_TOKEN,
+    "Activate Quotas on Databases",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_BOOL,
+    "true",
+    "false",
+    "true" },
+
+  {
     CFG_DB_USE_TC_THREADS,
     "UseTcThreads",
     DB_TOKEN,

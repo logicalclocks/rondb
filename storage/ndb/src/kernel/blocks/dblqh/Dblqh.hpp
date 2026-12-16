@@ -577,6 +577,11 @@ class Dblqh : public SimulatedBlock {
   Dblqh *m_ldm_instance_used;
 
   Uint32 m_rate_limits_active;
+  /**
+   * ActivateQuotas. While it is 0 no write is refused for a memory or disk
+   * quota; the usage of every database is still counted and reported.
+   */
+  Uint32 m_quotas_active;
   Uint32 m_full_restart_logs;
   bool m_is_query_block;
   bool m_is_recover_block;
