@@ -5456,6 +5456,7 @@ void Suma::doFIRE_TRIG_ORD(Signal *signal, LinearSectionPtr lsptr[3]) {
     dst[3] = any_value;
     dst[4] = transId1;
     dst[5] = transId2;
+    dst[6] = subPtr.p->m_subAutoIncrement;
     dst += buffer_header_sz;
     memcpy(dst, lsptr[0].p, lsptr[0].sz << 2);
 
