@@ -1294,6 +1294,18 @@ user costs one more hash lookup, for the check. There is no per-table state in D
 this feature, no attach or detach on DDL, and no precedence: whatever two-group
 arithmetic exists (a named-cluster group overriding an every-cluster group, 7.4) was
 already resolved by the installer before the alias was written.</p>
+<p>The rate is charged to the <code>USER</code>, the quotas of a database are not: a
+transaction charged to a <code>USER</code> is held both to the <code>USER</code>&rsquo;s own
+limits, on its record, and to the quotas of the table&rsquo;s database (max transaction
+size, max parallel transactions, memory and disk), on the database&rsquo;s record
+(<code>Dbtc::check_operation_quotas</code>, and <code>getAllowStartTransaction</code> for
+the parallel transactions, a database quota only), as a transaction charged to its
+database is. A transaction counted on a database&rsquo;s max parallel transactions holds
+a reference on that database&rsquo;s record until the count is given back, as its rate
+record does, so a <code>DATABASE QUOTA DROP</code> waits for it. Before, Dbtc checked them
+on the <code>USER</code>&rsquo;s record, so a group member could exceed its database&rsquo;s
+max transaction size, max parallel transactions and disk quota; the memory quota held
+only through Dblqh&rsquo;s own check (MTR <code>ndb_quota.ndb_user_database_quotas</code>).</p>
 <p>One adjacent gap: query threads hold no user records in 26.02, because
 <code>CREATE_DB_REQ</code> is routed only to the LDM workers
 (<code>DblqhProxy.cpp:2080</code>), so user-tagged reads executed by query threads

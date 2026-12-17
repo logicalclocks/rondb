@@ -1194,6 +1194,14 @@ class Dbtc : public SimulatedBlock {
     Uint8 singleUserMode;
     Uint8 m_pre_commit_pass;
     Uint8 m_count_parallel_transactions;
+    /**
+     * Set when the transaction holds its own m_api_ref_count on
+     * m_parallel_transactions_db, which keeps a DATABASE QUOTA DROP from
+     * releasing that record before the count is given back. A transaction
+     * charged to a USER counts on its table's database, a record that
+     * m_queuedDatabasePtrI does not hold.
+     */
+    Uint8 m_parallel_transactions_ref;
 
     // number of on-going cascading scans (FK child scans) at a transaction.
     Uint8 cascading_scans_count;
@@ -3443,7 +3451,12 @@ class Dbtc : public SimulatedBlock {
                          Uint32,
                          Uint32,
                          int);
-  void release_count_parallel_transactions(ApiConnectRecord*);
+  void release_count_parallel_transactions(Signal*, ApiConnectRecord*);
+  Uint32 check_operation_quotas(ApiConnectRecord*,
+                                DatabaseRecord *chargedDb,
+                                DatabaseRecord *tableDb,
+                                bool is_disk_based,
+                                Uint32 op_type);
   bool getAllowStartTransaction(NodeId nodeId,
                                 Uint32 table_single_user_mode,
                                 bool is_committed_read,

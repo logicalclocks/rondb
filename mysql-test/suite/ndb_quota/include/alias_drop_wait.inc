@@ -5,11 +5,13 @@
 # to finish, and sets $drop_done to 1 if it did, 0 if it is still running.
 # A drop that waits for the transactions tagged with the alias is still
 # running while one is open; one that does not wait has finished.
+# DROP_WAIT_COMMAND names another drop command, e.g. "DATABASE QUOTA DROP".
 
 --perl
 use strict;
 my $dir = "$ENV{MYSQLTEST_VARDIR}/tmp";
 my $deadline = time() + $ENV{ALIAS_DROP_WAIT};
+my $command = $ENV{DROP_WAIT_COMMAND} || "USER ALIAS DROP";
 my $done = 0;
 while (1) {
   if (open(my $f, '<', "$dir/alias_drop.txt")) {
@@ -17,7 +19,7 @@ while (1) {
     my $out = <$f>;
     close($f);
     if (defined($out) &&
-        $out =~ /USER ALIAS DROP (successfully executed|command failed)/) {
+        $out =~ /\Q$command\E (successfully executed|command failed)/) {
       $done = 1;
       last;
     }

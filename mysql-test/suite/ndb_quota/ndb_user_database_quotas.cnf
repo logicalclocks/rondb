@@ -1,0 +1,8 @@
+!include suite/ndb_quota/my_1rpl.cnf
+
+# RONDB-1158: one data node, so that each quota is counted by one DBTC and a
+# table of one fragment takes one extent of the tablespace. SQL traffic is
+# tagged with the account name, so an aliased account runs on its USER; the
+# sysvar is read at startup only.
+[mysqld.1.1]
+ndb-user-rate-limits=ON

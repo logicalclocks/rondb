@@ -3868,6 +3868,23 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
      * Those actions are not queued.
      */
   }
+  /**
+   * A transaction charged to a USER is held to the USER's own limits, on
+   * databaseRecordPtr, and to the quotas of the table's database, on
+   * tableDbPtr. Max parallel transactions is a database quota only.
+   */
+  const bool charged_to_user =
+      databaseRecordPtr.p != nullptr && databaseRecordPtr.p->m_is_user;
+  DatabaseRecordPtr tableDbPtr;
+  tableDbPtr.i = RNIL64;
+  tableDbPtr.p = nullptr;
+  if (charged_to_user && localTabptr.p->databaseRecord != RNIL64) {
+    jam();
+    tableDbPtr.i = localTabptr.p->databaseRecord;
+    ndbrequire(m_databaseRecordPool.getPtr(tableDbPtr));
+  }
+  const DatabaseRecordPtr parallelDbPtr =
+      charged_to_user ? tableDbPtr : databaseRecordPtr;
   Uint32 TexecFlag =
       TcKeyReq::getExecuteFlag(Treqinfo) ? ApiConnectRecord::TF_EXEC_FLAG : 0;
   Uint32 transId1 = tcKeyReq->transId1;
@@ -3988,7 +4005,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
                                      tabSingleUserMode,
                                      is_committed_read,
                                      regApiPtr,
-                                     databaseRecordPtr) == false) {
+                                     parallelDbPtr) == false) {
           releaseSections(handle);
           TCKEY_abort(signal, TexecFlag ? 60 : 57, apiConnectptr);
 	  return;
@@ -4113,7 +4130,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
                        tabSingleUserMode,
                        is_committed_read,
                        regApiPtr,
-                       databaseRecordPtr) == false)) {
+                       parallelDbPtr) == false)) {
             releaseSections(handle);
             TCKEY_abort(signal, TexecFlag ? 60 : 57, apiConnectptr);
             return;
@@ -4640,11 +4657,12 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     jam();
     // TODO : Consider adding counter for unlock operations
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
-        (abort_code = databaseRecordPtr.p->startNewOperation(regApiPtr,
-                                                   localTabptr.p->m_disk_based,
-                                                   TOperationType,
-                                                   instance())) != 0) {
+    if (m_quotas_active &&
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -4652,11 +4670,12 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
   } else if (TOperationType == ZREAD || TOperationType == ZREAD_EX) {
     jamDebug();
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
-        (abort_code = (databaseRecordPtr.p->startNewOperation(regApiPtr,
-                       localTabptr.p->m_disk_based,
-                       TOperationType,
-                       instance()))) != 0) {
+    if (m_quotas_active &&
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -4691,13 +4710,13 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     bool replica_applier = regApiPtr->m_flags &
       ApiConnectRecord::TF_REPLICA_APPLIER;
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr && m_quotas_active &&
+    if (m_quotas_active &&
         !replica_applier &&
-        (abort_code = databaseRecordPtr.p->startNewOperation(
-          regApiPtr,
-          localTabptr.p->m_disk_based,
-          TOperationType,
-          instance())) != 0) {
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -6852,7 +6871,7 @@ void Dbtc::releaseDirtyRead(Signal *signal,
     setApiConTimer(apiConnectptr, 0, __LINE__);
     if (apiConnectptr.p->m_count_parallel_transactions) {
       jam();
-      release_count_parallel_transactions(apiConnectptr.p);
+      release_count_parallel_transactions(signal, apiConnectptr.p);
     }
     jam();
     release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
@@ -8070,7 +8089,7 @@ void Dbtc::diverify010Lab(Signal *signal,
     setApiConTimer(apiConnectptr, 0, __LINE__);
     if (apiConnectptr.p->m_count_parallel_transactions) {
       jam();
-      release_count_parallel_transactions(apiConnectptr.p);
+      release_count_parallel_transactions(signal, apiConnectptr.p);
     }
   }
 }  // Dbtc::diverify010Lab()
@@ -8093,6 +8112,7 @@ Dbtc::ApiConnectRecord::ApiConnectRecord()
   singleUserMode(0),
   m_pre_commit_pass(0),
   m_count_parallel_transactions(0),
+  m_parallel_transactions_ref(0),
   cascading_scans_count(0),
   lqhkeyconfrec(0),
   cachePtr(RNIL),
@@ -8885,6 +8905,8 @@ void Dbtc::copyApi(Signal *signal,
     regApiPtr.p->m_count_parallel_transactions;
   copyPtr.p->m_parallel_transactions_db =
     regApiPtr.p->m_parallel_transactions_db;
+  copyPtr.p->m_parallel_transactions_ref =
+    regApiPtr.p->m_parallel_transactions_ref;
   ndbrequire(copyPtr.p->m_queuedDatabasePtrI == RNIL64);
   copyPtr.p->m_concurrent_overtakeable_operations =
     regApiPtr.p->m_concurrent_overtakeable_operations;
@@ -8905,6 +8927,7 @@ void Dbtc::copyApi(Signal *signal,
   regApiPtr.p->num_commit_ack_markers = 0;
   regApiPtr.p->m_count_parallel_transactions = 0;
   regApiPtr.p->m_parallel_transactions_db = RNIL64;
+  regApiPtr.p->m_parallel_transactions_ref = 0;
   release_api_ref(signal, regApiPtr, __LINE__);
   regApiPtr.p->m_concurrent_overtakeable_operations = 0;
   Uint32 loop_count = 0;
@@ -9844,7 +9867,7 @@ void Dbtc::releaseTransResources(Signal* signal,
   }
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -10005,7 +10028,7 @@ void Dbtc::releaseDirtyWrite(Signal *signal,
       release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
       if (apiConnectptr.p->m_count_parallel_transactions) {
         jam();
-        release_count_parallel_transactions(apiConnectptr.p);
+        release_count_parallel_transactions(signal, apiConnectptr.p);
       }
     }  // if
   }    // if
@@ -18246,7 +18269,7 @@ void Dbtc::releaseScanResources(Signal *signal, ScanRecordPtr scanPtr,
 
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -20791,7 +20814,7 @@ void Dbtc::releaseAbortResources(Signal* signal,
   time_track_complete_transaction_error(apiConnectptr.p);
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -20818,7 +20841,7 @@ void Dbtc::releaseApiCon(Signal *signal, UintR TapiConnectPtr) {
   if (TlocalApiConnectptr.p->m_count_parallel_transactions) {
     jam();
     // Should never happen
-    release_count_parallel_transactions(TlocalApiConnectptr.p);
+    release_count_parallel_transactions(signal, TlocalApiConnectptr.p);
   }
   jam();
   release_api_ref(signal, TlocalApiConnectptr, __LINE__);
@@ -27427,6 +27450,31 @@ Dbtc::DatabaseRecord::startNewOperation(ApiConnectRecord *regApiPtr,
   return 0;
 }
 
+/**
+ * The abort code of the first limit an operation exceeds, 0 when none: the
+ * limits of chargedDb, the record the transaction is charged to, then the
+ * quotas of tableDb, the table's database of a transaction charged to a
+ * USER. Either may be nullptr.
+ */
+Uint32
+Dbtc::check_operation_quotas(ApiConnectRecord *regApiPtr,
+                             DatabaseRecord *chargedDb,
+                             DatabaseRecord *tableDb,
+                             bool is_disk_based,
+                             Uint32 op_type) {
+  Uint32 abort_code = 0;
+  if (chargedDb != nullptr) {
+    abort_code = chargedDb->startNewOperation(regApiPtr, is_disk_based,
+                                              op_type, instance());
+  }
+  if (abort_code == 0 && tableDb != nullptr) {
+    jam();
+    abort_code = tableDb->startNewOperation(regApiPtr, is_disk_based,
+                                            op_type, instance());
+  }
+  return abort_code;
+}
+
 void
 Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   /**
@@ -28992,6 +29040,17 @@ bool Dbtc::getAllowStartTransaction(
                                                  m_quotas_active);
       regApiPtr->m_count_parallel_transactions = count;
       if (count) regApiPtr->m_parallel_transactions_db = databaseRecordPtr.i;
+      if (count && databaseRecordPtr.i != regApiPtr->m_queuedDatabasePtrI) {
+        /* The table's database of a transaction charged to a USER */
+        jam();
+        databaseRecordPtr.p->m_api_ref_count++;
+        regApiPtr->m_parallel_transactions_ref = 1;
+        DEB_RATE_QUEUE_DROP(("(%u):%u INC api_ref_count: %u, LINE: %u",
+                             instance(),
+                             databaseRecordPtr.p->m_database_id,
+                             databaseRecordPtr.p->m_api_ref_count,
+                             __LINE__));
+      }
       return ret;
     }
     jam();
@@ -29002,16 +29061,35 @@ bool Dbtc::getAllowStartTransaction(
   return true;
 }
 
-void Dbtc::release_count_parallel_transactions(ApiConnectRecord *regApiPtr) {
+void Dbtc::release_count_parallel_transactions(Signal *signal,
+                                               ApiConnectRecord *regApiPtr) {
   regApiPtr->m_count_parallel_transactions = 0;
+  const bool own_ref = regApiPtr->m_parallel_transactions_ref;
+  regApiPtr->m_parallel_transactions_ref = 0;
   DatabaseRecordPtr databaseRecordPtr;
   databaseRecordPtr.i = regApiPtr->m_parallel_transactions_db;
   regApiPtr->m_parallel_transactions_db = RNIL64;
   if (unlikely(!m_databaseRecordPool.getPtr(databaseRecordPtr))) {
+    ndbrequire(!own_ref);
     return;
   }
   DatabaseRecord *ptr = databaseRecordPtr.p->globalDatabaseInstance;
   ptr->closeAllowedTransaction();
+  if (own_ref) {
+    jam();
+    Uint32 api_ref_count = databaseRecordPtr.p->m_api_ref_count;
+    ndbrequire(api_ref_count > 0);
+    api_ref_count--;
+    databaseRecordPtr.p->m_api_ref_count = api_ref_count;
+    DEB_RATE_QUEUE_DROP(("(%u):%u DEC: api_ref_count: %u, LINE: %u",
+                         instance(),
+                         databaseRecordPtr.p->m_database_id,
+                         api_ref_count,
+                         __LINE__));
+    if (api_ref_count == 0) {
+      check_drop_db_conf(signal, databaseRecordPtr);
+    }
+  }
 }
 
 void Dbtc::db_abort_handling(Signal *signal,
