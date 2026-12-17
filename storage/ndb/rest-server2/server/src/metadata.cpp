@@ -24,8 +24,12 @@
 #include "rdrs_dal.hpp"
 #include "fs_cache.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <tuple>
+#include <atomic>
+#include <cstdint>
+#include <unordered_set>
 #include <util/require.h>
 #include <EventLogger.hpp>
 
@@ -58,6 +62,49 @@ bool FeatureMetadata::isComplex() const {
   return complexFeature.count(baseType) > 0 && complexFeature.at(baseType);
 }
 
+namespace {
+std::atomic<bool> g_nativeDecoderEnabled{true};
+std::atomic<bool> g_failNativeDecodeForTests{false};
+
+/* Decode failures and fallbacks are logged, but per kind at the 1st, 2nd,
+ * 4th, 8th, ... occurrence only, with the running count: a feature with
+ * corrupt data is read on every request, and logging each one would flood
+ * the log and slow the request path. */
+std::atomic<std::uint64_t> g_nativeDeclines{0};    // fell back to Go
+std::atomic<std::uint64_t> g_decodeFailures{0};    // no JSON at all
+
+/* The schema of one feature: the record wrapper names the feature group
+ * and the feature (FeatureGroupAvroSchema::getAvroSchema). */
+std::string schemaForLog(const std::string &schemaJson) {
+  constexpr std::size_t kMax = 300;
+  if (schemaJson.size() <= kMax) return schemaJson;
+  return schemaJson.substr(0, kMax) + "...";
+}
+
+void logAvro(bool error, const std::string &msg) {
+  if (g_eventLogger == nullptr) return;  // unit tests without ndb_init()
+  if (error) {
+    g_eventLogger->error("%s", msg.c_str());
+  } else {
+    g_eventLogger->warning("%s", msg.c_str());
+  }
+}
+
+/* True at the 1st, 2nd, 4th, 8th, ... call for this counter. */
+bool logThisOne(std::atomic<std::uint64_t> &counter, std::uint64_t &count) {
+  count = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  return (count & (count - 1)) == 0;
+}
+}  // namespace
+
+void AvroDecoder::setNativeDecoderEnabled(bool enabled) {
+  g_nativeDecoderEnabled.store(enabled);
+}
+
+void AvroDecoder::failNativeDecodeForTests(bool fail) {
+  g_failNativeDecodeForTests.store(fail);
+}
+
 AvroDecoder::AvroDecoder() = default;
 
 AvroDecoder::~AvroDecoder() {
@@ -74,12 +121,28 @@ void AvroDecoder::unregister_with_go_layer() {
 }
 
 RS_Status AvroDecoder::register_with_go_layer() {
+  nativeSchema = g_nativeDecoderEnabled.load()
+                     ? avrojson::compile(schemaJson)
+                     : nullptr;
+  if (g_nativeDecoderEnabled.load() && nativeSchema == nullptr) {
+    logAvro(false, "Native Avro decoder: schema not supported, the Go layer "
+                   "decodes this feature (slower): " +
+                   schemaForLog(schemaJson));
+  }
   GoString goString;
   goString.p = schemaJson.c_str();
   goString.n = schemaJson.length();
   ErrorCode err = register_schema(goString, &this->schemaID);
   if (err != NO_ERROR) {
-   return CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status;
+    this->schemaID = -1;
+    /* The Go layer rejects some schemas Hopsworks generates (map<string,_>);
+     * the native transcoder alone serves those. */
+    if (nativeSchema != nullptr) return CRS_Status::SUCCESS.status;
+    logAvro(true, "Avro schema supported by neither the native decoder nor "
+                  "the Go layer (" + std::string(rdrsErrorMessage(err)) +
+                  "); this feature cannot be read: " +
+                  schemaForLog(schemaJson));
+    return CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status;
   }
 
   return CRS_Status::SUCCESS.status;
@@ -88,8 +151,57 @@ RS_Status AvroDecoder::register_with_go_layer() {
 //typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 std::pair<RS_Status, std::optional<std::vector<char>>>
   AvroDecoder::decode(std::vector<Uint8> &inData) const {
+  if (nativeSchema != nullptr) {
+    std::vector<char> json;
+    json.reserve(inData.size() * 3 + 16);
+    bool tooLarge = false;
+    if (likely(!g_failNativeDecodeForTests.load(std::memory_order_relaxed)) &&
+        likely(avrojson::transcode(*nativeSchema, inData.data(),
+                                   inData.size(), json, &tooLarge))) {
+      return {CRS_Status::SUCCESS.status, std::move(json)};
+    }
+    /* Malformed data, or a value no JSON represents. The Go layer is a valid
+     * second opinion only where its output is defined to be the same, and
+     * never for a value whose JSON would exceed the output limit: that
+     * would only move the memory blow-up into Go. */
+    std::uint64_t count = 0;
+    if (tooLarge || schemaID < 0 || !avrojson::sameAsGo(*nativeSchema)) {
+      if (logThisOne(g_decodeFailures, count)) {
+        logAvro(true, std::string("Native Avro decoder failed on a value of ") +
+                      std::to_string(inData.size()) + " bytes (" +
+                      (tooLarge ? "its JSON would exceed the output limit"
+                                : "malformed, or not representable") +
+                      ") and the Go layer cannot decode this schema; the "
+                      "request fails (" + std::to_string(count) +
+                      " such failures so far). Schema: " +
+                      schemaForLog(schemaJson));
+      }
+      return {CRS_Status(HTTP_CODE::SERVER_ERROR,
+                         "Failed to decode the Avro value of a complex feature")
+                  .status,
+              std::nullopt};
+    }
+    if (logThisOne(g_nativeDeclines, count)) {
+      logAvro(false, "Native Avro decoder declined a value of " +
+                     std::to_string(inData.size()) + " bytes (malformed, or "
+                     "not representable); the Go layer decodes it (" +
+                     std::to_string(count) + " such values so far). Schema: " +
+                     schemaForLog(schemaJson));
+    }
+  }
+  return decodeWithGo(inData);
+}
 
-  GoSlice goSlice ; 
+std::pair<RS_Status, std::optional<std::vector<char>>>
+  AvroDecoder::decodeWithGo(const std::vector<Uint8> &inData) const {
+  if (schemaID < 0) {
+    return {CRS_Status(HTTP_CODE::SERVER_ERROR,
+                       "The Go layer does not support this Avro schema")
+                .status,
+            std::nullopt};
+  }
+
+  GoSlice goSlice ;
   goSlice.data = (void*)inData.data();
   goSlice.len = inData.size();
   goSlice.cap = inData.size(); 
@@ -99,6 +211,14 @@ std::pair<RS_Status, std::optional<std::vector<char>>>
 
   ErrorCode err = unmarshal_avro(schemaID, goSlice, &out, &outLen);
   if ( err != NO_ERROR ){
+    std::uint64_t count = 0;
+    if (logThisOne(g_decodeFailures, count)) {
+      logAvro(true, "Go layer failed to decode an Avro value of " +
+                    std::to_string(inData.size()) + " bytes (" +
+                    std::string(rdrsErrorMessage(err)) + "); the request "
+                    "fails (" + std::to_string(count) + " such failures so "
+                    "far). Schema: " + schemaForLog(schemaJson));
+    }
     return {CRS_Status(HTTP_CODE::SERVER_ERROR, std::string(rdrsErrorMessage(err))).status, std::nullopt};
   }
 
@@ -129,22 +249,28 @@ RS_Status AvroDecoder::decode(const Uint8 *data,
   return CRS_Status::SUCCESS.status;
 }
 
+/* The key helpers below run per row and per feature on the request path:
+ * build them by concatenation, not std::ostringstream, whose construction
+ * (locale and facet lookups) cost about a fifth of rdrs2's CPU there. */
 std::string getFeatureGroupServingKey(int joinIndex, int featureGroupId) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << featureGroupId;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += std::to_string(featureGroupId);
+  return key;
 }
 
 std::string GetServingKey(int joinIndex, const std::string &featureName) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << featureName;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += featureName;
+  return key;
 }
 
 std::string getFeatureGroupIndexKey(int joinIndex, int fgId) {
-  std::ostringstream ss;
-  ss << joinIndex << "|" << fgId;
-  return ss.str();
+  std::string key = std::to_string(joinIndex);
+  key += '|';
+  key += std::to_string(fgId);
+  return key;
 }
 
 std::string GetFeatureGroupKeyByFeature(const FeatureMetadata &feature) {
@@ -157,9 +283,12 @@ std::string GetFeatureGroupKeyByTDFeature(const FeatureGroupFeatures &feature) {
 
 std::string GetFeatureIndexKeyByFgIndexKey(const std::string &fgKey,
                                            const std::string &featureName) {
-  std::ostringstream ss;
-  ss << fgKey << "|" << featureName;
-  return ss.str();
+  std::string key;
+  key.reserve(fgKey.size() + 1 + featureName.size());
+  key += fgKey;
+  key += '|';
+  key += featureName;
+  return key;
 }
 
 std::string getFeatureIndexKey(int joinIndex, int fgId, const std::string &f) {
@@ -168,6 +297,74 @@ std::string getFeatureIndexKey(int joinIndex, int fgId, const std::string &f) {
 
 std::string GetFeatureIndexKeyByFeature(const FeatureMetadata &feature) {
   return getFeatureIndexKey(feature.joinIndex, feature.featureGroupId, feature.name);
+}
+
+/*
+ * Populate the feature_store_scan fields of a FeatureViewMetadata: locate
+ * the root feature group and decide whether the view is a star schema.
+ * Computed once per cache entry.
+ */
+static void computeRootFgInfo(FeatureViewMetadata *md) {
+  md->rootFgIndex = -1;
+  md->isStarSchema = false;
+
+  for (size_t i = 0; i < md->featureGroupFeatures.size(); i++) {
+    if (md->featureGroupFeatures[i].joinIndex == 0) {
+      md->rootFgIndex = static_cast<int>(i);
+      break;
+    }
+  }
+  if (md->rootFgIndex < 0) {
+    return;
+  }
+  const FeatureGroupFeatures &root = md->featureGroupFeatures[md->rootFgIndex];
+  if (root.primaryKeyMap.empty()) {
+    return;
+  }
+
+  /* Every joined serving key must be derivable from the root row: not
+   * required, and joined on (requiredEntry) a root serving key. */
+  std::unordered_set<std::string> rootEntryNames;
+  for (const ServingKey &sk : root.primaryKeyMap) {
+    for (const std::string &name : ServingKeyEntryNames(sk)) {
+      rootEntryNames.insert(name);
+    }
+  }
+
+  for (size_t i = 0; i < md->featureGroupFeatures.size(); i++) {
+    if (static_cast<int>(i) == md->rootFgIndex) {
+      continue;
+    }
+    const FeatureGroupFeatures &fg = md->featureGroupFeatures[i];
+    if (fg.isSpine()) {
+      /* Spine feature groups are never read; they do not constrain the join */
+      continue;
+    }
+    if (fg.primaryKeyMap.empty()) {
+      return;
+    }
+    for (const ServingKey &sk : fg.primaryKeyMap) {
+      const std::string &joinColumn =
+        sk.requiredEntry.empty() ? sk.featureName : sk.requiredEntry;
+      if (sk.required || rootEntryNames.count(joinColumn) == 0) {
+        return;
+      }
+    }
+  }
+  md->isStarSchema = true;
+}
+
+std::vector<std::string> ServingKeyEntryNames(const ServingKey &key) {
+  std::vector<std::string> names;
+  for (const std::string &n : {key.requiredEntry,
+                               key.prefix + key.featureName,
+                               key.featureName}) {
+    if (!n.empty() &&
+        std::find(names.begin(), names.end(), n) == names.end()) {
+      names.push_back(n);
+    }
+  }
+  return names;
 }
 
 std::tuple<FeatureViewMetadata*, RS_Status>
@@ -371,16 +568,21 @@ newFeatureViewMetadata(const std::string &featureStoreName,
   metadata->joinKeyMap = joinKeyMap;
   metadata->complexFeatures = complexFeatures;
   metadata->hasSpine = hasSpine;
+  computeRootFgInfo(metadata);
   return {metadata, CRS_Status::SUCCESS.status};
 }
 
 std::string getFeatureViewCacheKey(const std::string &featureStoreName,
                                    const std::string &featureViewName,
                                    int featureViewVersion) {
-  std::ostringstream ss;
-  ss << featureStoreName << "|"
-     << featureViewName << "|" << featureViewVersion;
-  return ss.str();
+  std::string key;
+  key.reserve(featureStoreName.size() + featureViewName.size() + 16);
+  key += featureStoreName;
+  key += '|';
+  key += featureViewName;
+  key += '|';
+  key += std::to_string(featureViewVersion);
+  return key;
 }
 
 std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>

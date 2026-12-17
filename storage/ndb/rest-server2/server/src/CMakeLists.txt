@@ -23,6 +23,8 @@
 
 file(GLOB_RECURSE SRC
         api_key.cpp
+        avro_json.cpp
+        parallel_for.cpp
         batch_feature_store_ctrl.cpp
         batch_pk_delete_ctrl.cpp
         batch_pk_read_ctrl.cpp
@@ -35,6 +37,7 @@ file(GLOB_RECURSE SRC
         encoding_helper.cpp
         feature_store_ctrl.cpp
         feature_store_data_structs.cpp
+        feature_store_scan_ctrl.cpp
         feature_util.cpp
         feature_store/feature_store.cpp
         fs_cache.cpp
@@ -64,6 +67,7 @@ file(GLOB_RECURSE SRC
         ronsql_avro.cpp
         ronsql_ctrl.cpp
         ronsql_worker_pool.cpp
+        time_util.cpp
         tls_util.cpp
         db_operations/pk/common.cpp
         db_operations/pk/pk_base_operation.cpp

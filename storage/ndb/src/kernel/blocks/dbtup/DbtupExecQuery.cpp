@@ -997,7 +997,7 @@ bool Dbtup::pushdownInitErrorInserted() const {
 }
 
 /*
- * Error insert 4047: nextAttrInfoParam reads the parameter area of an
+ * Error insert 4048: nextAttrInfoParam reads the parameter area of an
  * interpreted range scan that DBSPJ did not send as one parameter block
  * per range, as it reads a DBSPJ scan's.  Only DBSPJ writes the blocks,
  * so this lets a raw scan from the API reach the block checks with
@@ -1009,7 +1009,7 @@ bool Dbtup::scanParamBlocksErrorInserted() const {
   const Dbtup* ldm = (m_ldm_instance_used != nullptr)
                          ? m_ldm_instance_used
                          : this;
-  return ldm->jit_error_inserted(4047);
+  return ldm->jit_error_inserted(4048);
 #else
   return false;
 #endif
@@ -1927,7 +1927,10 @@ Dbtup::load_diskpage(Signal* signal,
      */
     return -(TUP_NO_TUPLE_FOUND);
   }
-  if (ptr->m_operation_ptr_i != RNIL)
+  const Uint32 op_type = flags & 7;
+  if (ptr->m_operation_ptr_i != RNIL &&
+      op_type != ZREAD &&
+      op_type != ZREAD_EX)
   {
     /**
      * There is a previous operation, we need to get the flag
@@ -1936,6 +1939,9 @@ Dbtup::load_diskpage(Signal* signal,
      *
      * This is handled in prepareActiveOpList, but this flag
      * is required to know whether to call load_extra_diskpage.
+     *
+     * A write can only come here from the transaction that owns the
+     * previous operation, since that transaction holds the row lock.
      */
     jam();
     OperationrecPtr prevOpPtr;
@@ -1948,9 +1954,23 @@ Dbtup::load_diskpage(Signal* signal,
   else
   {
     /**
-     * No operation on the row, so there is no new disk row to load. The
-     * flag can be left set from an earlier use of this operation record
-     * (see the read path in execTUPKEYREQ).
+     * No operation on the row, or this is a read. In both cases there is
+     * no new disk row to load.
+     *
+     * A read never uses the new disk page of a prepared update that moved
+     * the disk row (DISK_REORG). A read of the committed row uses the
+     * original disk page, and a read in the updating transaction finds
+     * the disk part in the copy row (DISK_INLINE).
+     *
+     * A read must not point to the previous operation either. A committed
+     * read from another transaction holds no lock, so the update can be
+     * aborted and its operation record released while the read waits for
+     * the disk page. disk_page_load_callback would then follow
+     * prevActiveOp to a released or reused operation record in
+     * load_extra_diskpage.
+     *
+     * The flag can also be left set from an earlier use of this operation
+     * record (see the read path in execTUPKEYREQ).
      */
     jamDebug();
     regOperPtr->op_struct.bit_field.m_load_extra_diskpage_on_commit = 0;
@@ -1992,6 +2012,15 @@ Dbtup::load_diskpage(Signal* signal,
       flags |= Page_cache_client::DELAY_REQ;
       const NDB_TICKS now = NdbTick_getCurrentTicks();
       req.m_delay_until_time = NdbTick_AddMilliseconds(now, (Uint64)3000);
+    }
+    if (ERROR_INSERTED(4047) && op_type == ZREAD) {
+      /**
+       * A read has to wait 800 ms for its disk page. This is below the
+       * default TransactionDeadlockDetectionTimeout.
+       */
+      flags |= Page_cache_client::DELAY_REQ;
+      const NDB_TICKS now = NdbTick_getCurrentTicks();
+      req.m_delay_until_time = NdbTick_AddMilliseconds(now, (Uint64)800);
     }
     if (ERROR_INSERTED(4035) && (rand() % 13) == 0) {
       // Disk access have to randomly wait max 16ms for a diskpage
@@ -2570,6 +2599,7 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
     req_struct.m_nr_copy_or_redo = 0;
     /* Scans never reach the ZINSERT_TTL unique-index owner check; default safe. */
     req_struct.m_ttl_owner_check_bypass = false;
+    req_struct.m_ttl_insert_as_insert = false;
     req_struct.m_use_rowid = 0;
 #ifdef ERROR_INSERT
     /* Insert garbage into rowid, should not be used */
@@ -2655,6 +2685,8 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
      */
     req_struct.m_ttl_owner_check_bypass =
         ((flags & Dblqh::TcConnectionrec::OP_TTL_OWNER_CHECK_BYPASS) != 0);
+    req_struct.m_ttl_insert_as_insert =
+        ((flags & Dblqh::TcConnectionrec::OP_TTL_INSERT_AS_INSERT) != 0);
     disable_fk_checks = ((flags & Dblqh::TcConnectionrec::OP_DISABLE_FK) != 0);
     deferred_constraints =
         ((flags & Dblqh::TcConnectionrec::OP_DEFERRED_CONSTRAINTS) != 0);
@@ -3988,6 +4020,8 @@ int Dbtup::handleUpdateReq(Signal* signal,
     instance(), operPtrP->m_copy_tuple_location, __LINE__));
 
   Uint32 tup_version;
+  /* No initializer: the goto above jumps over these declarations */
+  bool ttl_insert_as_insert;
   change_mask_ptr = get_change_mask_ptr(regTabPtr, dst);
   if (likely(operPtrP->is_first_operation())) {
     jamDebug();
@@ -4201,6 +4235,68 @@ int Dbtup::handleUpdateReq(Signal* signal,
 
   req_struct->optimize_options = 0;
 
+  /*
+   * TTL related: insert semantics for an insert over an expired row
+   * (OP_TTL_INSERT_AS_INSERT, see Dblqh::execLQHKEYREQ).
+   *
+   * The copy tuple now holds the expired row. Before the insert's values
+   * are applied, make it the row a new insert starts from: every column
+   * NULL, then the table's default values. handleInsertReq does the same
+   * for an insert after a delete in the same transaction. Without it the
+   * columns the insert does not set keep the expired row's values.
+   *
+   * Only for the TTL table itself, not for its unique index tables. And
+   * not when the table has disk columns and the operation has no disk
+   * page, since those columns could not be reset: DBLQH loads the disk
+   * page for every insert, so this is a safeguard only.
+   */
+  ttl_insert_as_insert =
+      (operPtrP->op_type == ZINSERT_TTL &&
+       req_struct->m_ttl_insert_as_insert &&
+       is_ttl_table(regTabPtr) &&
+       (disk || regTabPtr->m_no_of_disk_attributes == 0));
+  if (ttl_insert_as_insert) {
+    jam();
+    if (regTabPtr->need_expand(disk)) {
+      jamDebug();
+      if (disk && regTabPtr->m_no_of_disk_attributes > 0) {
+        jamDebug();
+        std::memset(req_struct->m_disk_ptr->m_null_bits +
+                        regTabPtr->m_offsets[DD].m_null_offset,
+                    0xFF, 4 * regTabPtr->m_offsets[DD].m_null_words);
+      }
+      const Uint32 bm_size_in_bytes =
+          4 * (regTabPtr->m_offsets[MM].m_dyn_null_words);
+      if (bm_size_in_bytes) {
+        jamDebug();
+        Uint32 *bm_ptr = (Uint32 *)req_struct->m_var_data[MM].m_dyn_data_ptr;
+        std::memset(bm_ptr, 0, bm_size_in_bytes);
+        *bm_ptr = bm_size_in_bytes >> 2;
+      }
+    }
+    std::memset(dst->m_null_bits + regTabPtr->m_offsets[MM].m_null_offset,
+                0xFF, 4 * regTabPtr->m_offsets[MM].m_null_words);
+
+    if (!regTabPtr->m_default_value_location.isNull()) {
+      jamDebug();
+      Uint32 default_values_len;
+      Uint32 *default_values = get_default_ptr(regTabPtr, default_values_len);
+      ndbrequire(default_values_len != 0 && default_values != nullptr);
+      /* The defaults are not logged: every replica applies its own */
+      const bool save_write_log_memory =
+          req_struct->m_write_log_memory_in_update;
+      req_struct->m_write_log_memory_in_update = false;
+      const int defaultRes =
+          updateAttributes(req_struct, default_values, default_values_len);
+      req_struct->m_write_log_memory_in_update = save_write_log_memory;
+      if (unlikely(defaultRes < 0)) {
+        jam();
+        terrorCode = Uint32(-defaultRes);
+        goto error;
+      }
+    }
+  }
+
   if (!req_struct->interpreted_exec)
   {
     jamDebug();
@@ -4236,9 +4332,29 @@ int Dbtup::handleUpdateReq(Signal* signal,
     if (unlikely(interpreterStartLab(signal, req_struct) == -1)) return -1;
   }
 
-  update_change_mask_info(regTabPtr,
-      change_mask_ptr,
-      req_struct->changeMask.rep.data);
+  if (ttl_insert_as_insert) {
+    jam();
+    /*
+     * As for any insert: by now every NOT NULL column must have a value,
+     * from the defaults or from the insert.
+     */
+    if (unlikely(checkNullAttributes(req_struct, regTabPtr, false) == false)) {
+      jam();
+      terrorCode = ZNO_ILLEGAL_NULL_ATTR;
+      goto error;
+    }
+    /*
+     * Every column was written, by the reset if by nothing else. The
+     * triggers must see them all as changed: the entry of a unique index
+     * column that the insert left out, and that is NULL now, has to go.
+     */
+    req_struct->changeMask.set();
+    set_change_mask_info(regTabPtr, change_mask_ptr);
+  } else {
+    update_change_mask_info(regTabPtr,
+        change_mask_ptr,
+        req_struct->changeMask.rep.data);
+  }
 
   switch (req_struct->optimize_options) {
     case AttributeHeader::OPTIMIZE_MOVE_VARPART:
@@ -8522,7 +8638,8 @@ struct Dbtup::InterpreterContext {
     if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 0))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 0) ||
+                 memoryOffset < 0)) {
       thrjam(ctx.tup->jamBuffer());
       return -ZMEMORY_OFFSET_ERROR;
     }
@@ -8542,7 +8659,8 @@ struct Dbtup::InterpreterContext {
     if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 1))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 1) ||
+                 memoryOffset < 0)) {
       thrjam(ctx.tup->jamBuffer());
       return -ZMEMORY_OFFSET_ERROR;
     }
@@ -8562,7 +8680,8 @@ struct Dbtup::InterpreterContext {
     if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 3))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 3) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&value, &ctx.TheapMemoryChar[memoryOffset], 4);
@@ -8581,7 +8700,8 @@ struct Dbtup::InterpreterContext {
     if (unlikely(memoryOffsetType == NULL_INDICATOR)) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&value, &ctx.TheapMemoryChar[memoryOffset], 8);
@@ -8705,7 +8825,8 @@ struct Dbtup::InterpreterContext {
                  reg_is_float(memoryOffsetType))) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&ctx.TheapMemoryChar[memoryOffset], &val, 1);
@@ -8725,7 +8846,8 @@ struct Dbtup::InterpreterContext {
                  reg_is_float(memoryOffsetType))) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&ctx.TheapMemoryChar[memoryOffset], &val, 2);
@@ -8745,7 +8867,8 @@ struct Dbtup::InterpreterContext {
                  reg_is_float(memoryOffsetType))) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&ctx.TheapMemoryChar[memoryOffset], &val, 4);
@@ -8768,7 +8891,8 @@ struct Dbtup::InterpreterContext {
                  reg_is_float(memoryOffsetType))) {
       return -ZREGISTER_INIT_ERROR;
     }
-    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7))) {
+    if (unlikely(memoryOffset > (MAX_HEAP_OFFSET - 7) ||
+                 memoryOffset < 0)) {
       return -ZMEMORY_OFFSET_ERROR;
     }
     memcpy(&ctx.TheapMemoryChar[memoryOffset], &Tvalue, 8);

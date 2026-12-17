@@ -81,7 +81,7 @@ void BatchPKDeleteCtrl::batchPKDelete(
     return;
   }
 
-  memcpy(jsonParser.get_buffer().get(), json_str, length);
+  jsonParser.copy_request(json_str, length);
 
   std::vector<PKReadParams> reqStructs;
 

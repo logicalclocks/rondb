@@ -6,7 +6,10 @@
 # sends a batch at 2 keys.  Tests 11-13 cover a batched CTE lookup in
 # the middle of an aggregation chain, whose rows come back in the
 # batch's CTE_LOOKUP_CONF (cte_lookup_batch_intermediate_plan.md);
-# Test 13 arms 17543 again.
+# Test 13 arms 17543 again.  Test 41 arms DBSPJ error insert 17549,
+# which lowers the congestion limits from 256 and 128 outstanding
+# signals to 8 and 2, so that the NULL-row sweep of a LEFT lookup in
+# the middle meets rows held back by congestion control.
 --source include/have_debug.inc
 --source include/have_ndb_debug.inc
 

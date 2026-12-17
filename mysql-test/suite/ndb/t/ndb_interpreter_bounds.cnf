@@ -1,0 +1,7 @@
+!include suite/ndb/my.cnf
+
+# ndb_interpreter_bounds.test: the test program connects as this API node,
+# which uses continous scans (four receivers per fragment scan, the data
+# node scans the next batch ahead).
+[cluster_config.ndbapi.12.1]
+ContinousScan=1

@@ -1,0 +1,20 @@
+--source include/have_ndb.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys.
+--source include/have_case_sensitive_file_system.inc
+
+# Runs testBlobTTL -n RecordInsertNoBlobColumn against the MTR cluster: an
+# NdbRecord insert whose record has no blob column, over an expired
+# 5-part row of a TTL table, must leave the blob NULL with no part rows. The
+# kernel runs such an insert as an update, and the new row used to read back
+# the expired value.
+#
+# The test program creates and drops its own table T_BLOB_TTL in TEST_DB.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n RecordInsertNoBlobColumn;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

@@ -2412,6 +2412,10 @@ class Dbspj : public SimulatedBlock {
    * first for cache friendliness. */
   void maybeResumeCongestedNodes(Signal *signal, Ptr<Request> requestPtr,
                                  Ptr<TreeNode> treeNodePtr);
+  /* The congestion limits in use: HighlyCongestedLimit and
+   * MildlyCongestedLimit, or a few signals under error insert 17549. */
+  Uint32 highlyCongestedLimit() const;
+  Uint32 mildlyCongestedLimit() const;
 
   CteScanData::NodeSlot *cte_scan_findNodeSlot(
       CteScanData &data, Uint32 sourceNodeId);

@@ -205,6 +205,12 @@ RS_Status shutdown_connection();
  * buffer_chain.hpp). Declared as an opaque struct so this header stays
  * valid C. */
 struct RS_BufferChain;
+/* Optional: told as the responses are written (batch_progress.hpp). */
+struct RS_BatchProgress;
+/* Optional: one per request, the learned row size of its feature group
+ * that the read window's byte cap charges it from and learns into
+ * (read_window.hpp); nullptr entries allowed. */
+struct RS_RowSizeHint;
 RS_Status pk_batch_read(void *amalloc,
                         unsigned int no_req,
                         bool is_batch,
@@ -212,7 +218,11 @@ RS_Status pk_batch_read(void *amalloc,
                         struct RS_BufferChain *resp_chain,
                         unsigned int threadIndex,
                         const char *rate_limit_identity,
-                        unsigned int rate_limit_identity_len);
+                        unsigned int rate_limit_identity_len,
+                        const void *op_filters = nullptr,
+                        struct RS_BatchProgress *progress = nullptr,
+                        struct RS_RowSizeHint *const *row_size_hints =
+                          nullptr);
 
 /**
  * Batched primary key delete operation
@@ -279,12 +289,24 @@ void return_rdrs_ndb_object(void *ndb_object, int thread_index);
 
 class ScanReadParams;
 struct ScanPhaseTiming;
+class ScanRowSink;
 RS_Status scan_read(ScanReadParams& scan_params, unsigned int threadIndex,
                     void* json_string_buf,
                     const char *rate_limit_identity,
                     unsigned int rate_limit_identity_len,
                     uint64_t* rows_fetched_out = nullptr,
                     ScanPhaseTiming* timing = nullptr);
+
+/*
+ * Same scan as scan_read(), but every fetched row is handed to `sink`
+ * instead of being serialized to JSON.
+ */
+RS_Status scan_read_rows(ScanReadParams& scan_params, unsigned int threadIndex,
+                         ScanRowSink* sink,
+                         const char *rate_limit_identity,
+                         unsigned int rate_limit_identity_len,
+                         uint64_t* rows_fetched_out = nullptr,
+                         ScanPhaseTiming* timing = nullptr);
 
 #endif
 

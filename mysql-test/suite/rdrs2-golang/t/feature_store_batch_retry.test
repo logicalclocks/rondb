@@ -1,0 +1,85 @@
+#
+# A batch feature read retried after a transient error while the entries it
+# already read are still being decoded on the decode helpers must answer as
+# if it had not been retried.
+#
+# The servers run with the fault injection
+# RDRS_TEST_FAIL_BATCH_WHILE_DECODING (see the .cnf): the first attempt of each batch read fails with a
+# transient error (266) as soon as entries it handed to the decode helpers
+# are still decoding. The retry first waits for that decoding (restart() of
+# EntryDecoder), then rewrites the responses and decodes again. The Go test
+# TestBatchFeatureStoreRetryWhileDecoding
+# (batchfeaturestore/retry_while_decoding_test.go) reads every key of
+# fsdb002.sample_complex_type_512 (a 512-element Avro array feature) alone,
+# which never fails, and then in batches of 512, and compares.
+#
+# The injection logs each failure it injects; the test fails unless the server
+# log has at least one, so it cannot pass without retrying.
+#
+
+--source include/have_ndb.inc
+
+perl END_OF_PERL;
+
+use strict;
+use warnings;
+use File::Spec;
+
+my $TEST_GO_DIR = File::Spec->catdir($ENV{'MYSQL_BASEDIR'}, 'storage', 'ndb',
+                                     'rest-server2', 'server', 'test_go');
+chdir $TEST_GO_DIR or die "Cannot change directory to $TEST_GO_DIR: $!";
+my $pkg = 'hopsworks.ai/rdrs2/internal/integrationtests/batchfeaturestore';
+my $test = 'TestBatchFeatureStoreRetryWhileDecoding';
+my $marker = 'RDRS_TEST_FAIL_BATCH_WHILE_DECODING: failing the read';
+my $waits = 'RDRS_TEST_FAIL_BATCH_WHILE_DECODING: the retry waits for';
+
+my $log_dir = $ENV{'MYSQLTEST_VARDIR'} ? "$ENV{'MYSQLTEST_VARDIR'}/log"
+                                       : $ENV{'MYSQL_TMP_DIR'};
+my $log = "$log_dir/rdrs2-golang_feature_store_batch_retry.output.log";
+my $server_log = $ENV{'RDRS_2_1_LOG'} or die "RDRS_2_1_LOG is not set";
+
+sub count_lines {
+    my ($text) = @_;
+    my $n = 0;
+    if (open(my $fh, '<', $server_log)) {
+        while (<$fh>) { $n++ if index($_, $text) >= 0; }
+        close($fh);
+    }
+    return $n;
+}
+my $before = count_lines($marker);
+my $before_waits = count_lines($waits);
+
+$ENV{'RDRS_CONFIG_FILE'} = $ENV{'RDRS_CONFIG_FILE_TLS'};
+system("go test -v -count 1 -timeout 15m -run '^${test}\$' $pkg " .
+       "> \"$log\" 2>&1");
+my $exit_code = $? >> 8;
+my $out = '';
+if (open(my $fh, '<', $log)) { local $/; $out = <$fh>; close($fh); }
+# `go test -run` matching no test passes too: require its PASS line.
+if ($exit_code != 0 || $out !~ /^--- PASS: \Q$test\E /m) {
+    print "FAIL: $test (exit code $exit_code)\n";
+    print "Full log: $log\n";
+    print $out;
+    exit 1;
+}
+my $injected = count_lines($marker) - $before;
+my $waited = count_lines($waits) - $before_waits;
+# How many retries found decoding still running when they started; logged,
+# not checked: it depends on the machine's speed.
+if (open(my $fh, '>>', $log)) {
+    print $fh "### reads failed while decoding: $injected, " .
+              "retries that waited for decoding: $waited\n";
+    close($fh);
+}
+if ($injected < 1) {
+    print "FAIL: no batch read was failed while decoding " .
+          "(no \"$marker\" in $server_log)\n";
+    exit 1;
+}
+
+print "PASS\n";
+exit 0;
+END_OF_PERL
+
+--source suite/rdrs2-golang/include/cleanup_testdbs.inc

@@ -13,13 +13,13 @@
 # area, or the scan fails with ZTOTAL_LEN_ERROR (882).
 # DBTUP now reads parameter blocks only for a scan from DBSPJ; the
 # parameter area of a scan from DBTC is the program's subroutine region,
-# used whole for every range (P-49). Error insert 4047 has DBTUP read
+# used whole for every range (P-49). Error insert 4048 has DBTUP read
 # this scan's area as blocks all the same, so the block cases run under
 # it, on data nodes built with ERROR_INSERT only.
 # The case scans the ordered index PRIMARY that MySQL created on T1's
 # KOL1 (spj_malformed_case.inc), KOL1 = 1 and KOL1 = 2, with two
 # well-formed blocks first, which must get SCAN_TABCONF, then with header lengths that wrap in 32 bits, which
-# must get SCAN_TABREF 882. Under error insert 4047 the well-formed
+# must get SCAN_TABREF 882. Under error insert 4048 the well-formed
 # blocks must get SCAN_TABCONF again, and a first block and a second
 # block that run past the area must each get SCAN_TABREF 882. Every
 # data node must still be started.

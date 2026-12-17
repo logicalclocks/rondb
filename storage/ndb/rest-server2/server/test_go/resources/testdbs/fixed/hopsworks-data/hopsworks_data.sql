@@ -275,6 +275,18 @@ INSERT INTO `data_source` SET
   `metrics` = NULL,
   `dimensions` = NULL,
   `spreadsheet_id` = NULL;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `data_source` SET
+  `id` = 21,
+  `query` = NULL,
+  `database_name` = NULL,
+  `group_name` = NULL,
+  `table_name` = NULL,
+  `path` = NULL,
+  `connector_id` = NULL,
+  `metrics` = NULL,
+  `dimensions` = NULL,
+  `spreadsheet_id` = NULL;
 
 
 
@@ -708,6 +720,29 @@ INSERT INTO `feature_group` SET
   `ttl` = NULL,
   `ttl_enabled` = 0,
   `sink_enabled` = 0;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `feature_group` SET
+  `id` = 3093,
+  `name` = 'sample_map_decimal',
+  `feature_store_id` = 1091,
+  `created` = '2026-12-01 00:00:00',
+  `creator` = 10000,
+  `version` = 1,
+  `description` = NULL,
+  `feature_group_type` = 2,
+  `on_demand_feature_group_id` = NULL,
+  `cached_feature_group_id` = NULL,
+  `stream_feature_group_id` = 2070,
+  `event_time` = NULL,
+  `online_enabled` = 1,
+  `topic_name` = NULL,
+  `notification_topic_name` = NULL,
+  `deprecated` = 0,
+  `for_log` = 0,
+  `data_source_id` = 21,
+  `ttl` = NULL,
+  `ttl_enabled` = 0,
+  `sink_enabled` = 0;
 
 
 
@@ -1040,6 +1075,15 @@ INSERT INTO `feature_view` SET
   `creator` = 10000,
   `version` = 1,
   `description` = '';
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `feature_view` SET
+  `id` = 4124,
+  `name` = 'sample_map_decimal',
+  `feature_store_id` = 1091,
+  `created` = '2026-12-01 00:00:00',
+  `creator` = 10000,
+  `version` = 1,
+  `description` = '';
 
 
 
@@ -1337,6 +1381,11 @@ INSERT INTO `schemas` SET
 INSERT INTO `schemas` SET
   `id` = 33,
   `schema` = '{\"type\":\"record\",\"name\":\"avro_strings_1\",\"namespace\":\"test_ken_featurestore.db\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"long\"]},{\"name\":\"tags\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"string\"]}]}]}',
+  `project_id` = 1001;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `schemas` SET
+  `id` = 34,
+  `schema` = '{\"type\":\"record\",\"name\":\"sample_map_decimal_1\",\"namespace\":\"fsdb002_featurestore\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"long\"]},{\"name\":\"counts\",\"type\":[\"null\",{\"type\":\"map\",\"values\":[\"null\",\"long\"]}]},{\"name\":\"prices\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":10,\"scale\":2}]}]},{\"name\":\"rates\",\"type\":[\"null\",{\"type\":\"map\",\"values\":[\"null\",{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":12,\"scale\":4}]}]},{\"name\":\"purchase\",\"type\":[\"null\",{\"type\":\"record\",\"name\":\"S_purchase\",\"namespace\":\"fsdb002_featurestore\",\"fields\":[{\"name\":\"total\",\"type\":[\"null\",{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":18,\"scale\":3}]},{\"name\":\"attrs\",\"type\":[\"null\",{\"type\":\"map\",\"values\":[\"null\",\"string\"]}]},{\"name\":\"lines\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",{\"type\":\"record\",\"name\":\"S_lines\",\"namespace\":\"fsdb002_featurestore.purchase\",\"fields\":[{\"name\":\"sku\",\"type\":[\"null\",\"string\"]},{\"name\":\"qty\",\"type\":[\"null\",\"int\"]}]}]}]}]}]},{\"name\":\"tags\",\"type\":[\"null\",{\"type\":\"map\",\"values\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"string\"]}]}]},{\"name\":\"big\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":38,\"scale\":10}]}]}]}',
   `project_id` = 1001;
 
 
@@ -1923,6 +1972,17 @@ INSERT INTO `serving_key` SET
   `required` = 1,
   `feature_view_id` = 4122,
   `type` = NULL;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `serving_key` SET
+  `id` = 1531,
+  `prefix` = NULL,
+  `feature_name` = 'id',
+  `join_on` = NULL,
+  `join_index` = 0,
+  `feature_group_id` = 3093,
+  `required` = 1,
+  `feature_view_id` = 4124,
+  `type` = NULL;
 
 
 
@@ -1967,6 +2027,10 @@ INSERT INTO `stream_feature_group` SET
   `timetravel_format` = 1;
 INSERT INTO `stream_feature_group` SET
   `id` = 2068,
+  `timetravel_format` = 1;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `stream_feature_group` SET
+  `id` = 2070,
   `timetravel_format` = 1;
 
 INSERT INTO `subjects` SET
@@ -2060,6 +2124,14 @@ INSERT INTO `subjects` SET
   `schema_id` = 33,
   `project_id` = 1001,
   `created_on` = '2026-09-29 10:00:00';
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `subjects` SET
+  `id` = 34,
+  `subject` = 'sample_map_decimal_1',
+  `version` = 1,
+  `schema_id` = 34,
+  `project_id` = 1001,
+  `created_on` = '2026-12-01 00:00:00';
 
 
 
@@ -4303,6 +4375,98 @@ INSERT INTO `training_dataset_feature` SET
   `training_helper_column` = 0,
   `feature_view_id` = 4122,
   `on_demand_transformation` = NULL;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5189,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'id',
+  `type` = 'bigint',
+  `td_join` = 5145,
+  `idx` = 0,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5190,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'counts',
+  `type` = 'map<string,bigint>',
+  `td_join` = 5145,
+  `idx` = 1,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5191,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'prices',
+  `type` = 'array<decimal(10,2)>',
+  `td_join` = 5145,
+  `idx` = 2,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5192,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'rates',
+  `type` = 'map<string,decimal(12,4)>',
+  `td_join` = 5145,
+  `idx` = 3,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5193,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'purchase',
+  `type` = 'struct<total:decimal(18,3),attrs:map<string,string>,lines:array<struct<sku:string,qty:int>>>',
+  `td_join` = 5145,
+  `idx` = 4,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5194,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'tags',
+  `type` = 'map<string,array<string>>',
+  `td_join` = 5145,
+  `idx` = 5,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5195,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `name` = 'big',
+  `type` = 'array<decimal(38,10)>',
+  `td_join` = 5145,
+  `idx` = 6,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
 
 
 
@@ -5003,6 +5167,21 @@ INSERT INTO `training_dataset_join` SET
   `parent_idx` = 0,
   `prefix` = NULL,
   `feature_view_id` = 4122,
+  `lookback_key` = NULL,
+  `lookback_start_window` = NULL,
+  `lookback_end_window` = NULL;
+-- RONDB-1165: feature view sample_map_decimal v1 over fsdb002.sample_map_decimal_1, map and decimal features (native Avro decoder).
+INSERT INTO `training_dataset_join` SET
+  `id` = 5145,
+  `training_dataset` = NULL,
+  `feature_group` = 3093,
+  `left_feature_group` = NULL,
+  `feature_group_commit_id` = NULL,
+  `type` = 0,
+  `idx` = 0,
+  `parent_idx` = 0,
+  `prefix` = NULL,
+  `feature_view_id` = 4124,
   `lookback_key` = NULL,
   `lookback_start_window` = NULL,
   `lookback_end_window` = NULL;

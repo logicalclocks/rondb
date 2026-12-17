@@ -248,6 +248,13 @@ class LqhKeyReq {
   static UintR getTTLIgnoreFlag(const UintR &requestInfo);
   static void setTTLOnlyExpiredFlag(UintR &requestInfo, UintR val);
   static UintR getTTLOnlyExpiredFlag(const UintR &requestInfo);
+  /*
+   * TTL related: run an insert over an expired row with insert semantics.
+   * Only DBLQH sets it, towards the next replica and when it executes the
+   * REDO log. It lives in the ScanInfo/attrLen word: requestInfo is full.
+   */
+  static void setTTLInsertAsInsertFlag(UintR &scanData, UintR val);
+  static UintR getTTLInsertAsInsertFlag(const UintR &scanData);
   /**
    * Ring Buffer related
    */
@@ -303,11 +310,15 @@ class LqhKeyReq {
   };
 
   enum ScanInfo {
-    /* Attrinfo length of a short LQHKEYREQ (no longer sent: DBTC writes
-     * 0, DBLQH reads the AttrInfo section length).  Bit 15 is taken by
-     * the aggregation-read flag, so the legacy field keeps bits 0-14. */
+    /*
+     * Attrinfo length of a short LQHKEYREQ. No longer sent: DBTC writes 0
+     * and DBLQH reads the length of the AttrInfo section. Bit 14 is taken
+     * by the TTL insert-as-insert flag and bit 15 by the aggregation-read
+     * flag, so the legacy field keeps bits 0-13.
+     */
     SI_ATTR_LEN_SHIFT = 0,
-    SI_ATTR_LEN_MASK = 32767,
+    SI_ATTR_LEN_MASK = 16383,
+    SI_TTL_INSERT_AS_INSERT_SHIFT = 14,
     SI_AGG_READ_SHIFT = 15,
     SI_STORED_PROC_SHIFT = 16,
     SI_DISTR_KEY_SHIFT = 17,
@@ -378,7 +389,8 @@ class LqhKeyReq {
  * Scan Info
  *
  * a = Attr Len                 - (Short LQHKEYREQ only)
- *                                 16 Bits -> max 65535 (0-15)
+ *                                 14 Bits -> max 16383 (0-13)
+ * I = TTL insert as insert     -  1 Bit (14), DBLQH -> DBLQH only
  * p = Stored Procedure Ind     -  1 Bit (16)
  * d = Distribution key         -  8 Bit  -> max 255 (17-24)
  * t = Scan take over indicator -  1 Bit (25)
@@ -390,7 +402,7 @@ class LqhKeyReq {
  *           1111111111222222222233
  * 01234567890123456789012345678901
  * aaaaaaaaaaaaaaaapddddddddtmmJ       (Short LQHKEYREQ)
- *                 pddddddddtmmJO G    (Long LQHKEYREQ)
+ *               I pddddddddtmmJO G    (Long LQHKEYREQ)
  */
 
 inline UintR LqhKeyReq::getAttrLen(const UintR &scanData) {
@@ -536,6 +548,15 @@ inline void LqhKeyReq::setJoinAggIdentityFlag(UintR &scanData, UintR val) {
 inline void LqhKeyReq::setOuterJoinAggFlag(UintR &scanData, UintR val) {
   ASSERT_BOOL(val, "LqhKeyReq::setOuterJoinAggFlag");
   scanData |= (val << SI_OUTER_JOIN_AGG_SHIFT);
+}
+
+inline Uint32 LqhKeyReq::getTTLInsertAsInsertFlag(const UintR &scanData) {
+  return (scanData >> SI_TTL_INSERT_AS_INSERT_SHIFT) & 1;
+}
+
+inline void LqhKeyReq::setTTLInsertAsInsertFlag(UintR &scanData, UintR val) {
+  ASSERT_BOOL(val, "LqhKeyReq::setTTLInsertAsInsertFlag");
+  scanData |= (val << SI_TTL_INSERT_AS_INSERT_SHIFT);
 }
 
 #if 0

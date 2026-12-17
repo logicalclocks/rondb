@@ -36,6 +36,14 @@ cmd: testNdbApi
 args: -n NdbRecordCICharPKUpdate T1
 max-time: 180
 
+cmd: testNdbApi
+args: -n ExecuteAfterCommit T1
+max-time: 180
+
+cmd: testNdbApi
+args: -n ExecuteNeedAbort T1
+max-time: 180
+
 cmd: test_event
 args: -n Bug18703871 T1
 max-time: 180
@@ -52,6 +60,22 @@ cmd: testBlobs
 args: -bug 62321 -skip p
 max-time: 180
 
+cmd: testBlobTTL
+args: -n RecAttrInsertOverExpired
+max-time: 180
+
+cmd: testBlobTTL
+args: -n RollbackUnsentInsert
+max-time: 180
+
+cmd: testBlobTTL
+args: -n RecordInsertNoBlobColumn
+max-time: 180
+
+cmd: testBlobTTL
+args: -n RecordInsertBlobMaskedOut
+max-time: 180
+
 cmd: testBasic
 args: -n NoCommit630 T1 T6 D1 D2
 max-time: 180
@@ -66,6 +90,10 @@ max-time: 180
 
 cmd: testBasic
 args: -n UpdateGrowDiskReorgError D2
+max-time: 300
+
+cmd: testBasic
+args: -n ReadWaitDiskPageUpdateAbort D2
 max-time: 300
 
 cmd: testBackup

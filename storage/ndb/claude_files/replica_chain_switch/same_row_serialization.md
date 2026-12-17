@@ -11,6 +11,10 @@ phase 120), which is reverted.
 The Problem section of `design.md` (630 in `InplaceCharPkChange*`, the
 evidence, the chain changes at STORED and COMMIT_STORED) stays valid.
 
+Backported to 26.02-main on 2026-12-16, not yet built or tested there.
+This note is the 26.10 text; what was taken and what differs on 26.02 is
+in the last section, On 26.02-main.
+
 ## Idea
 
 A replica chain change is only harmful when one transaction has two
@@ -574,3 +578,74 @@ or waiting (see Where); such an operation is linked into the key table
 only when another one is checked while it is in flight, instead of
 skipping a batch of one operation by `TF_SINGLE_EXEC_FLAG`, which index
 and trigger operations of the batch share (see Where).
+
+## On 26.02-main
+
+Backported on 2026-12-16 from 26.10-main. The first approach (`design.md`)
+was never on 26.02, so nothing is reverted there, and the commit ids in
+Commits on RONDB-1124-autotest-fixes above are those of that branch.
+The ids below are the commits on 26.10-main.
+
+Cherry-picked, in this order:
+
+| 26.10 commit | What | On 26.02 |
+|---|---|---|
+| 38cb875b634 | DBLQH debug output (DUMP 2368), `NrKeyDebug` and `RestartErrorInsert` in `runRestarter`, `InplaceCharPkChangeCISlowCopy` | conflicts with 26.10-only DUMP codes only |
+| dbb805d448c | DBTUP Hugo row check (DUMP 2384), `HugoRowCheck` in `runRestarter` | conflicts with 26.10-only DUMP codes only |
+| fcbf8867cb2 | 630 and 626 on primary replicas in the debug output | clean |
+| 0ce2f0b35a5, 2f9bc9c73c3 | MTR `ndb_stored_chain` | clean |
+| e1be8529636 | the serialization and the limit | six conflicts with 26.10-only neighbours, see below |
+| 78adf8c761d | an operation sent alone is linked only when needed | kernel part clean |
+| 277970b5226 | a read and a write are ordered only for a higher read savepoint | kernel part clean |
+
+Taken as one patch, since the first four also add and remove the DBDIH
+code of the first approach: the changes of d3490cb9aaf, 8ee34ef7444,
+1575adc9eea, e533a295ee9, 3135f02a259, f73a42d4ca8 and 6498b4bee19 to
+`testNodeRestart.cpp` and the two autotest lists (`ChainSwitchDoubleUpdate`,
+`SameRowWriteWait`, `ParallelOperationLimit`, `WaitingOperationAbort`).
+
+What differs from 26.10:
+
+- The key length check at the start of `tckeyreq050Lab()`
+  (`reportMaliciousSignal`, `VT_KEY_LENGTH_EXCEEDED`) is not on 26.02 and
+  is left out. From `getNodesForOperation()` to `packLqhkeyreq()` the code
+  is otherwise line for line that of 26.10.
+- `DisallowDirtyWrites` (11eac2ccafb, 4ba0e3cb6b6, id 711, error 2208) is
+  not backported. Dirty writes of different transactions (see Not
+  covered) therefore have no protection parameter on 26.02.
+- The numbers are those of 26.10: `MaxParallelOperationsPerTransaction`
+  has id 712, and 708 to 711 stay unused on 26.02. Error inserts 8321 and
+  8322, counters 32 and 33, CONTINUEB 44, DUMP 2368 and 2384.
+- Not taken: the DBDIH commits of the first approach and their reverts,
+  the NDB API fixes acdd120ef1b and b1947f9b0f2 (unrelated), and
+  9db5ffca0d3 (`ndbinfo_plans.result`).
+- MTR `ndb_stored_chain` ends differently. The two commits picked set
+  `ndb_data_node_neighbour` to each data node in turn and expect the
+  next scan of the table to run in that node. A table scan starts its
+  transaction without a hint, and the NDB API then takes the data nodes
+  round robin (`get_next_node()`); the neighbour only counts for a
+  hinted transaction. The expected order held only when node 1 was next,
+  and the first run on 26.02 read nodes 3, 1, 2. 26.10 has had a read
+  by primary key in place of the scan since e0649be55f9 (2026-12-10):
+  its transaction start is hinted and follows the neighbour. That commit
+  was not picked. On 26.02 the test runs three scans, records the node
+  of each and checks that three nodes were read (c1f567a1dba). The merge
+  of 26.02 into 26.10 on 2026-12-16 kept the test of 26.10.
+
+`ndb.ndbinfo_plans` on 26.02 compares two row counts that the backport
+changes:
+
+- `ndb$counters` has 212 estimated rows (two more per DBTC instance).
+  The result file was edited by hand, and a Mac run on 2026-12-16
+  printed the same lines.
+- `ndb$config_values` has one more row per data node. The constant in
+  `NdbinfoTables.cpp` is 200 per data node, derived from the 199 of the
+  last Linux run. The Mac build counts one less per data node (398 rows
+  against the estimate of 400, as 198 against 199 before), and the test
+  on 26.02 required equal counts. 26.02 therefore also has 066bdd414a3
+  of 26.10, which accepts an actual count within 10 of the estimate and
+  takes the table out of the list of exact matches.
+
+To do on 26.02: a Linux build, the tests under Tests, and a run of
+`ndb.ndb_stored_chain` and `ndb.ndbinfo_plans`, whose result files were
+last changed by hand.

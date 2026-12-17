@@ -570,17 +570,26 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     }
   }
   found = true;
-  NdbError::Classification op_error = op->getNdbError().classification;
-  // For multi-transaction mode, the error may be at transaction level rather
-  // than operation level. Check transaction error if operation shows no error.
-  // (In single transaction mode with AO_IgnoreError, operation errors are set
-  // correctly for each operation.)
-  if (unlikely(!m_single_transaction && op_error == NdbError::NoError)) {
+  /*
+   * With one transaction per operation (UseSingleTransaction false, the
+   * default) a write or delete is executed with the default abort option,
+   * AbortOnError. When it fails, DBTC aborts its transaction and reports
+   * the error with TCROLLBACKREP, which sets the error of the transaction
+   * only: the operation shows no error. The transaction holds only this
+   * operation, so its error is the operation's: a duplicate insert (630,
+   * 409), a row not found (626, 404), or a deadlock or timeout that rolled
+   * the write back. In single transaction mode with AO_IgnoreError the
+   * error of each operation is set.
+   */
+  const NdbError *ndb_error = &op->getNdbError();
+  if (unlikely(!m_single_transaction &&
+               ndb_error->classification == NdbError::NoError)) {
     NdbTransaction *trans = key_op->m_ndbTransaction;
-    if (trans->getNdbError().classification == NdbError::NoDataFound) {
-      op_error = NdbError::NoDataFound;
+    if (trans->getNdbError().code != 0) {
+      ndb_error = &trans->getNdbError();
     }
   }
+  const NdbError::Classification op_error = ndb_error->classification;
   if (likely(op_error == NdbError::NoError)) {
     /* A BLOB or TEXT value above MaxBlobTextValueBytes fails this
      * operation alone, before any of its columns is written. */
@@ -599,20 +608,20 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     status = resp->SetStatus(NOT_FOUND, "NOT Found");
   } else if (op_error == NdbError::ConstraintViolation) {
     // Constraint violation (e.g., duplicate key on insert)
-    resp->SetStatus(CONFLICT, op->getNdbError().message);
+    resp->SetStatus(CONFLICT, ndb_error->message);
     resp->Close(response_length);
     return RS_RONDB_CONFLICT_ERROR(
-      op->getNdbError(), std::string("SubOperation ") +
+      *ndb_error, std::string("SubOperation ") +
       std::string(req->OperationId()
                   ? req->OperationId()
                   : "(Unidentified Operation)") +
       std::string(" failed"));
   } else {
     //  immediately fail the entire batch
-    resp->SetStatus(SERVER_ERROR, op->getNdbError().message);
+    resp->SetStatus(SERVER_ERROR, ndb_error->message);
     resp->Close(response_length);
     return RS_RONDB_SERVER_ERROR(
-      op->getNdbError(), std::string("SubOperation ") +
+      *ndb_error, std::string("SubOperation ") +
       std::string(req->OperationId()
                   ? req->OperationId()
                   : "(Unidentified Operation)") +

@@ -1,0 +1,44 @@
+# ndb_query_thread_hash_size.test
+#
+# RONDB-1178: a locked read run by a query thread, in a cluster where the
+# transaction hash of the LDM is larger than that of the query block.
+#
+# A locked read that runs in a query block (DBQLQH) is put in the
+# transaction hash of the LDM that owns the fragment. The LDM thread looks
+# it up there when ABORT arrives and takes it out at commit.
+# Dblqh::getHashIndex took the bucket modulo the hash size of the executing
+# block, not of the LDM. The two sizes are the same (131072) unless the LDM
+# has more operation records than that. When they differed, the query
+# thread put the read in another bucket than the one the LDM thread
+# searches. ABORT did not find the read and answered ABORTED all the same,
+# and the read kept its row lock until the node restarted.
+#
+# Runs the LockedReadQueryThreadHashSize case of the testNdbApi NDBT
+# program against a cluster with such a configuration
+# (ndb_query_thread_hash_size.cnf). For each row the case
+#  - reads the row with an exclusive lock in a query block (error insert
+#    8318) and rolls back, then updates the row, which fails with 266
+#    after 3 seconds if the read kept its lock,
+#  - reads it the same way and commits.
+# The buckets differ only for a hash key of 131072 or more, and the key is
+# the transaction id XOR the DBTC operation record, so the case sets high
+# bits in the transaction ids of the reads. That is why this is an NDB API
+# test: an SQL connection would need 131072 transactions first.
+#
+# Needs a debug (ERROR_INSERT) build and the NDBT test programs
+# (WITH_NDB_TEST).
+
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys and replay can
+# recreate the database during a later mysqld restart.
+--source include/have_case_sensitive_file_system.inc
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n LockedReadQueryThreadHashSize T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

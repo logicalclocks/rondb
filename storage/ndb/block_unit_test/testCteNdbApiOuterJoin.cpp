@@ -118,6 +118,15 @@
  *   body of a CTE.  The CTE scan takes several batches; DBSPJ ran the
  *   index scan only for the CTE rows of the last one.
  *
+ * The sweep and congestion control (Tests 40-41, RONDB-1124): Test 40
+ *   the tree of ronsql_cte_dd_joins J23 as the body of a CTE, a LEFT
+ *   lookup keyed on the body's scan with a LEFT leaf below it.  Test 41
+ *   runs it and the trees of Tests 16, 27, 31 and 33, each with a LEFT
+ *   lookup in the middle, under DBSPJ error insert 17549, which holds
+ *   back the rows of a scan with lookup children at 8 outstanding
+ *   signals instead of 256.  The sweep gave a held-back row a NULL row
+ *   before its lookup was sent (08ea7126831).
+ *
  * Schema (created via MySQL):
  *   oj_cte_src(pk INT PK, grp INT, val BIGINT)         -- CTE source
  *   oj_cte_virtual(grp INT PK, total BIGINT)           -- virtual table
@@ -3309,12 +3318,14 @@ enum BtBodyKind {
   BODY_SCAN_BELOW_SCAN,
   BODY_LEFT_MIDDLE,
   BODY_LOOKUP_BELOW_CTE,
-  BODY_CTE_BELOW_LOOKUP
+  BODY_CTE_BELOW_LOOKUP,
+  BODY_LEFT_BELOW_ROOT
 };
 
 struct BtBodyShape {
   BtBodyKind kind;
-  bool left;  // the leaf LEFT (BODY_LEFT_MIDDLE: e and f, always)
+  bool left;  // the leaf LEFT (BODY_LEFT_MIDDLE, BODY_LEFT_BELOW_ROOT:
+              // e and f, always)
 };
 
 /* cls and the seven aggregates of the body's CTE (oj_bt_body_virtual) */
@@ -3331,6 +3342,7 @@ btBodyTree(BtBodyKind kind)
     case BODY_LEFT_MIDDLE:       return "p -> s -> e -> f";
     case BODY_LOOKUP_BELOW_CTE:  return "p -> m -> e";
     case BODY_CTE_BELOW_LOOKUP:  return "p -> d -> m";
+    case BODY_LEFT_BELOW_ROOT:   return "p -> e -> f";
   }
   return "?";
 }
@@ -3346,6 +3358,7 @@ btBodyValueName(BtBodyKind kind, Uint32 v)
       { "s.val", "e.val", "f.val" },    // BODY_LEFT_MIDDLE
       { "m.total", "e.val", "p.id" },   // BODY_LOOKUP_BELOW_CTE
       { "d.val", "m.total", "p.id" },   // BODY_CTE_BELOW_LOOKUP
+      { "e.val", "f.val", "p.id" },     // BODY_LEFT_BELOW_ROOT
   };
   return names[kind][v];
 }
@@ -3439,6 +3452,10 @@ btBodyExpected(const BtBodyShape &shape, BtMoveResult exp[BT_CLASSES])
           btBodyAddRow(r, true, pid, cteHit, cteHit ? btTotal(ref) : 0,
                        true, pid);
         }
+        break;
+      case BODY_LEFT_BELOW_ROOT:
+        /* f.pk = e.grp = p.id % 500: f finds a row when e does */
+        btBodyAddRow(r, idHit, pid, idHit, Int64(id % BT_GROUPS), true, pid);
         break;
     }
   }
@@ -3675,6 +3692,14 @@ btBodyChain(NdbQueryBuilder *qb, const BtBodyShape &shape,
       return d != nullptr &&
              btBodyProjections(qb, p, d, "val", p, "id", proj) &&
              btBodyCteLookup(qb, virtTab, p, "ref", d, left, proj, &agg) !=
+                 nullptr;
+    }
+    case BODY_LEFT_BELOW_ROOT: {
+      const NdbQueryOperationDef *e =
+          btBodyLookup(qb, srcTab, p, "id", p, true, nullptr, nullptr);
+      return e != nullptr &&
+             btBodyProjections(qb, p, e, "val", p, "id", proj) &&
+             btBodyLookup(qb, srcTab, e, "grp", e, true, proj, &agg) !=
                  nullptr;
     }
   }
@@ -4296,11 +4321,9 @@ runCteRootQuery(Ndb *ndb, const BtCteRootShape &shape,
 }
 
 static int
-runCteRootTest(Ndb *ndb, int number, const char *title,
-               const BtCteRootShape *shapes, Uint32 count)
+runCteRootShapes(Ndb *ndb, const char *tag, const BtCteRootShape *shapes,
+                 Uint32 count)
 {
-  printf("Test %d: %s ... ", number, title);
-  fflush(stdout);
   for (Uint32 s = 0; s < count; s++) {
     const BtCteRootShape &shape = shapes[s];
     BtMoveResult exp[BT_CLASSES];
@@ -4314,8 +4337,8 @@ runCteRootTest(Ndb *ndb, int number, const char *title,
     static const char *const middleNames[BT_MOVE_VALUES] = {
         "x.ref", "e.val", "f.val" };
     char what[160];
-    snprintf(what, sizeof(what), "Test %d %s%s, %s e, m scans CTE %u%s",
-             number, shape.inBody ? "CTE body " : "",
+    snprintf(what, sizeof(what), "%s %s%s, %s e, m scans CTE %u%s",
+             tag, shape.inBody ? "CTE body " : "",
              shape.kind == CTEROOT_LOOKUPS ? "m -> x -> e"
              : shape.kind == CTEROOT_SCAN  ? "m -> x -> scan e"
                                            : "m -> x -> e -> f",
@@ -4327,6 +4350,20 @@ runCteRootTest(Ndb *ndb, int number, const char *title,
                         exp, act) != 0) {
       return -1;
     }
+  }
+  return 0;
+}
+
+static int
+runCteRootTest(Ndb *ndb, int number, const char *title,
+               const BtCteRootShape *shapes, Uint32 count)
+{
+  printf("Test %d: %s ... ", number, title);
+  fflush(stdout);
+  char tag[16];
+  snprintf(tag, sizeof(tag), "Test %d", number);
+  if (runCteRootShapes(ndb, tag, shapes, count) != 0) {
+    return -1;
   }
   printf("OK\n");
   return 0;
@@ -4477,6 +4514,91 @@ testCteScanRootBodyScan(Ndb *ndb, MYSQL * /*conn*/)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tests 40-41 (RONDB-1124): the sweep of a LEFT lookup in the middle  */
+/* and congestion control.  Test 40 is a CTE body as in Tests 23-29,   */
+/* with the tree of ronsql_cte_dd_joins J23 (orders LEFT JOIN customer */
+/* LEFT JOIN nation in the body of a CTE):                             */
+/*                                                                     */
+/*   BODY_LEFT_BELOW_ROOT:                                             */
+/*     p -> e(pk = p.id, LEFT) -> f(pk = e.grp, LEFT)                  */
+/*                                              v: e.val f.val p.id    */
+/*                                                                     */
+/* e, keyed on the body's scan, finds a row for the ids 0..999; the    */
+/* NULL-extended rows of the others come from DBSPJ's sweep of p's     */
+/* rows (handleAggAncestorComplete).                                   */
+/*                                                                     */
+/* Test 41 runs Test 40 and the other trees with a LEFT lookup in the  */
+/* middle, below a CTE lookup (Test 16), below an index scan (Test     */
+/* 27) and below a CTE scan in the main query and in a CTE body        */
+/* (Tests 31 and 33), under DBSPJ error insert 17549: congestion       */
+/* control holds back the rows of a scan with lookup children at 8     */
+/* outstanding signals instead of 256 and resumes them at 2 instead of */
+/* 128.  A held-back row has no match bits and its lookups are not     */
+/* sent until it is resumed.  Once the scan had completed its          */
+/* fragments, the sweep did not wait for the held-back rows: each got  */
+/* a NULL-extended row and, when resumed, its own rows, so COUNT(*)    */
+/* was too high (ronsql_cte_jit.ronsql_cte_dd_joins J23, 08ea7126831). */
+/* How many rows are held back when the scan completes depends on      */
+/* timing, so each tree runs BT_CONGESTION_ROUNDS times.               */
+/* ------------------------------------------------------------------ */
+
+static const BtBodyShape g_bodyLeftBelowRoot[] = {
+    { BODY_LEFT_BELOW_ROOT, /*left=*/true },
+};
+
+/* DBSPJ: congestion control at 8 and 2 outstanding signals instead of
+ * 256 and 128 (ERROR_codes.txt) */
+static const int ERR_SPJ_CONGESTION_8 = 17549;
+static const Uint32 BT_CONGESTION_ROUNDS = 3;
+
+static int
+testCteBodyLeftBelowRoot(Ndb *ndb, MYSQL * /*conn*/)
+{
+  return runBodyTest(ndb, 40,
+                     "CTE body, a LEFT lookup between the body's scan and "
+                     "a LEFT leaf",
+                     g_bodyLeftBelowRoot, 1);
+}
+
+static int
+testLeftMiddleCongested(Ndb *ndb, MYSQL * /*conn*/)
+{
+  printf("Test 41: Tests 16, 27, 31, 33 and 40, congestion at 8 signals "
+         "(%d) ... ", ERR_SPJ_CONGESTION_8);
+  fflush(stdout);
+  NdbRestarter restarter(g_connectString);
+  if (restarter.insertErrorInAllNodes(ERR_SPJ_CONGESTION_8) != 0) {
+    printf("FAILED (insertErrorInAllNodes %d)\n", ERR_SPJ_CONGESTION_8);
+    return -1;
+  }
+  int rc = 0;
+  for (Uint32 round = 1; rc == 0 && round <= BT_CONGESTION_ROUNDS; round++) {
+    char tag[32];
+    snprintf(tag, sizeof(tag), "Test 41 round %u", round);
+    rc = runBodyShapes(ndb, tag, g_bodyLeftBelowRoot, 1);
+    if (rc == 0) {
+      rc = runBodyShapes(ndb, tag, g_bodyLeftMiddle, 1);
+    }
+    if (rc == 0) {
+      rc = runCteRealShapes(ndb, tag, g_cteRealLeftMiddle, 1);
+    }
+    if (rc == 0) {
+      rc = runCteRootShapes(ndb, tag, g_cteRootLeftMiddle, 1);
+    }
+    if (rc == 0) {
+      rc = runCteRootShapes(ndb, tag, g_cteRootBodyLeftMiddle, 1);
+    }
+  }
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    printf("FAILED (clearing the error insert)\n");
+    return -1;
+  }
+  if (rc != 0) return -1;
+  printf("OK\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -4525,6 +4647,8 @@ static const TestEntry g_tests[] = {
     { 37, testCteScanRootBodyXFilter },
     { 38, testCteScanRootScan },
     { 39, testCteScanRootBodyScan },
+    { 40, testCteBodyLeftBelowRoot },
+    { 41, testLeftMiddleCongested },
 };
 static const size_t g_test_count = sizeof(g_tests) / sizeof(g_tests[0]);
 

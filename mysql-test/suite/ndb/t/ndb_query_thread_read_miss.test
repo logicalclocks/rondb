@@ -1,0 +1,76 @@
+# ndb_query_thread_read_miss.test
+#
+# RONDB-1178: a locked read that a query thread aborts, followed by the next
+# operation of the same transaction in the LDM thread.
+#
+# A locked read with the Execute flag may run in a query block (DBQLQH,
+# UseQueryThreadLockedReads). Its operation record is from the pool of the
+# LDM that owns the fragment and is in that LDM's transaction hash, where
+# the key is the transaction id, the DBTC operation record and the DBTC
+# block reference. When the row does not exist the query thread aborts the
+# read and sends LQHKEYREF. DBTC then releases its operation record and
+# gives the same record to the next operation of the transaction.
+#
+# Dblqh::continueAfterLogAbortWriteLab sent the LQHKEYREF first and took the
+# read out of the hash afterwards. A write that followed the read went to
+# the LDM thread, and if it got there before the query thread had removed
+# the read, the LDM thread found two operations with the same key and the
+# data node stopped with error 2341:
+#   DBLQH (Line: 9571) Check !checkTransaction(localNextTcConnectptr,
+#   regTcPtr->tcHashKeyHi, regTcPtr, true) failed
+#
+# Two error inserts make this happen every time without the fix:
+#   8324 (DBTC): at low load DBTC sends every read to the LDM threads. With
+#        8324 a locked read goes to the query block of a thread that is
+#        neither the LDM's nor DBTC's own.
+#   5173 (DBLQH): the query thread sends the LQHKEYREF with JBA and sleeps
+#        50 ms before it releases the read.
+# Each transaction below reads a row that does not exist with an exclusive
+# lock (626 in a query block) and then inserts that row. The insert reaches
+# the LDM thread while the query thread sleeps.
+#
+# Needs a debug (ERROR_INSERT) build, ndbmtd (query blocks) and one data
+# node (ndb_query_thread_read_miss.cnf).
+
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# Without query blocks (ndbd) the reads never leave the LDM block and the
+# test would pass without testing anything.
+let $query_blocks = `SELECT COUNT(*) FROM ndbinfo.threadblocks WHERE block_name = 'DBQLQH'`;
+if (!$query_blocks)
+{
+  --skip Test requires query blocks (ndbmtd)
+}
+
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  b INT
+) ENGINE = NDB;
+
+--echo # Send each locked read to a query block of another thread than the
+--echo # LDM's, and hold that thread after it has sent LQHKEYREF
+--exec $NDB_MGM -e "ALL ERROR 8324" > /dev/null
+--exec $NDB_MGM -e "ALL ERROR 5173" > /dev/null
+
+--echo # 20 transactions: an exclusive read of a row that does not exist,
+--echo # then the insert of that row
+--disable_query_log
+--disable_result_log
+let $i = 1;
+while ($i <= 20)
+{
+  BEGIN;
+  --eval SELECT a, b FROM t1 WHERE a = $i FOR UPDATE
+  --eval INSERT INTO t1 VALUES ($i, $i)
+  COMMIT;
+  --inc $i
+}
+--enable_result_log
+--enable_query_log
+
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+
+SELECT COUNT(*) FROM t1;
+
+DROP TABLE t1;

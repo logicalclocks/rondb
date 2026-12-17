@@ -1,0 +1,80 @@
+--source include/have_ndb.inc
+
+# Runs testInterpreterBounds (RONDB-1168) against the MTR cluster: bounds
+# that the data node must check for an interpreted program.
+#  - Test 1: a load or store with a negative memory offset in a register
+#    fails with 877.
+#  - Test 2: an append (APPEND_ATTR_FROM_MEM) that makes the value longer
+#    than its column fails with 829. One or two bytes too many were
+#    accepted, and the next read of the row failed the data node.
+#  - Test 3: interpret_exit_last_row in a scan filter returns the same
+#    rows in a standard scan and in a continous scan. The continous scan
+#    failed the data node.
+#
+# The testInterpreterBounds binary is only present in WITH_NDB_TEST builds.
+
+# Locate the binary next to ndb_mgm, skip if this build does not include
+# the NDB API test programs.
+--perl
+use strict;
+use File::Basename;
+my $mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+my ($mgm_bin) = split(/\s+/, $mgm);
+my $tb = dirname($mgm_bin) . "/testInterpreterBounds";
+my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+open(my $f, '>', "$vardir/tmp/tib_location.inc") or die "$!";
+if (-x $tb) {
+  print $f "let \$TEST_INTERPRETER_BOUNDS= $tb;\n";
+} else {
+  print $f "--skip Needs testInterpreterBounds binary (WITH_NDB_TEST build)\n";
+}
+close($f);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/tib_location.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/tib_location.inc
+
+--echo # Test 2: one row, each column 10 bytes short of full
+CREATE TABLE interp_append (
+  pk INT NOT NULL,
+  s VARBINARY(20) NOT NULL,
+  m VARBINARY(255) NOT NULL,
+  l VARBINARY(300) NOT NULL,
+  ln VARBINARY(300) NULL,
+  PRIMARY KEY USING HASH (pk)
+) ENGINE=NDB;
+INSERT INTO interp_append VALUES
+  (1, REPEAT('a', 10), REPEAT('b', 245), REPEAT('c', 290), REPEAT('d', 290));
+
+--echo # Test 1 and 3: rows with pk 1 to 200 in one fragment, and with pk 1
+--echo # to 2000 in the default number of fragments
+CREATE TABLE scan_last_row_1 (
+  pk INT NOT NULL PRIMARY KEY,
+  val INT NOT NULL
+) ENGINE=NDB PARTITION BY KEY (pk) PARTITIONS 1;
+CREATE TABLE scan_last_row_n (
+  pk INT NOT NULL PRIMARY KEY,
+  val INT NOT NULL
+) ENGINE=NDB;
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO scan_last_row_1
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+  SELECT n, n FROM seq;
+INSERT INTO scan_last_row_n
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 2000)
+  SELECT n, n FROM seq;
+SET SESSION cte_max_recursion_depth = DEFAULT;
+
+--echo # The test program connects as node 255, which has ContinousScan set
+--echo # (ndb_interpreter_bounds.cnf); without it Test 3 would compare two
+--echo # standard scans.
+--echo # Node id and ContinousScan of that node (ndb_config names API nodes mysqld):
+--exec $NDB_CONFIG --query=nodeid,ContinousScan --type=mysqld --nodeid=255 2> /dev/null
+--echo
+
+--echo Running testInterpreterBounds
+--exec $TEST_INTERPRETER_BOUNDS -c "nodeid=255,$NDB_CONNECTSTRING"
+
+--echo # The appends that were refused left the full values
+SELECT pk, LENGTH(s), LENGTH(m), LENGTH(l), LENGTH(ln) FROM interp_append;
+
+DROP TABLE interp_append, scan_last_row_1, scan_last_row_n;

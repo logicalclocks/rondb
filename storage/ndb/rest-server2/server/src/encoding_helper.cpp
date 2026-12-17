@@ -75,9 +75,10 @@ Uint32 copy_ndb_str_to_buffer(std::vector<char> &src,
     if (rs_status.http_code != SUCCESS) {
       std::string msg =
         "Failed to unquote string. Error message: " +
-        std::string(status.message);
+        std::string(rs_status.message);
       status = EN_Status(static_cast<HTTP_CODE>(
         drogon::HttpStatusCode::k400BadRequest), 0, msg.c_str());
+      return 0;
     }
   }
   Uint32 src_length = static_cast<Uint32>(src.size());
@@ -307,43 +308,6 @@ std::tuple<int, int> decode_rune_in_string(const std::string &s) {
   return std::make_tuple(rune, size);
 }
 
-const int RuneError = 0xFFFD;
-const int rune1Max = 0x7F;
-const int rune2Max = 0x7FF;
-const int rune3Max = 0xFFFF;
-const int MaxRune = 0x10FFFF;
-const int surrogateMin = 0xD800;
-const int surrogateMax = 0xDFFF;
-
-// Utility constants for UTF-8 encoding
-const Uint8 t2 = 0xC0, t3 = 0xE0, t4 = 0xF0, tx = 0x80, maskx = 0x3F;
-
-int encode_rune(std::vector<char> &p, Uint32 r) {
-  if (r <= rune1Max) {
-    p.push_back(static_cast<char>(r));
-    return 1;
-  } else if (r <= rune2Max) {
-    p.push_back(t2 | static_cast<char>(r >> 6));
-    p.push_back(tx | (static_cast<char>(r) & maskx));
-    return 2;
-  } else if (r > MaxRune || (surrogateMin <= r && r <= surrogateMax)) {
-    r = RuneError;
-  }
-
-  if (r <= rune3Max) {
-    p.push_back(t3 | static_cast<char>(r >> 12));
-    p.push_back(tx | (static_cast<char>(r >> 6) & maskx));
-    p.push_back(tx | (static_cast<char>(r) & maskx));
-    return 3;
-  } else {
-    p.push_back(t4 | static_cast<char>(r >> 18));
-    p.push_back(tx | (static_cast<char>(r >> 12) & maskx));
-    p.push_back(tx | (static_cast<char>(r >> 6) & maskx));
-    p.push_back(tx | (static_cast<char>(r) & maskx));
-    return 4;
-  }
-}
-
 RS_Status unquote(std::vector<char> &str, bool unescape) {
   // if string to be unquoted is too short
   if (str.size() < 2) {
@@ -417,8 +381,17 @@ RS_Status unquote(std::vector<char> &str, bool unescape) {
       // Handle quoted strings with escape sequences
       if (unescape) {
         // Skip starting and ending quotes
-        std::string unescaped =
-            unescape_string(in.substr(1, in.size() - 2));
+        std::string unescaped;
+        if (!unescape_string(in.substr(1, in.size() - 2), unescaped)) {
+          return CRS_Status(static_cast<HTTP_CODE>(
+            drogon::HttpStatusCode::k400BadRequest),
+            "invalid syntax: invalid \\u escape").status;
+        }
+        if (!is_valid_utf8(unescaped)) {
+          return CRS_Status(static_cast<HTTP_CODE>(
+            drogon::HttpStatusCode::k400BadRequest),
+            "invalid syntax: invalid UTF-8").status;
+        }
         str.assign(unescaped.begin(), unescaped.end());
       }
     }
