@@ -26,17 +26,41 @@ while (!$full)
     --die The table object ids never ran out
   }
 }
+# A table takes two ids, itself and its primary key index, so one can be left.
+# A table with a hash only key takes one.
+let $h = 0;
+let $full = 0;
+while (!$full)
+{
+  inc $h;
+  --error 0,ER_CANT_CREATE_TABLE
+  eval CREATE TABLE h$h (a INT, PRIMARY KEY (a) USING HASH) ENGINE=NDB;
+  if ($mysql_errno)
+  {
+    let $full = 1;
+  }
+  if ($h > 3)
+  {
+    --die The last table object ids never ran out
+  }
+}
 --enable_warnings
 --enable_query_log
 
 let $nodes = `SELECT COUNT(*) FROM ndbinfo.nodes`;
 
+--echo # One id left: the index takes it, and none is left to alter the table
+DROP TABLE f1;
+CREATE TABLE one (a INT, PRIMARY KEY (a) USING HASH) ENGINE=NDB;
 --error ER_GET_ERRMSG
 ALTER TABLE t0 ADD INDEX ib(b);
 SHOW WARNINGS;
 --echo # A second time, for the data node that became master if the first one died
 --error ER_GET_ERRMSG
 ALTER TABLE t0 ADD INDEX ib(b);
+
+--echo # No id left
+CREATE TABLE zero (a INT, PRIMARY KEY (a) USING HASH) ENGINE=NDB;
 --error ER_GET_ERRMSG
 ALTER TABLE t0 ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC, ALGORITHM=INPLACE;
 
@@ -47,15 +71,21 @@ if ($nodes != `SELECT COUNT(*) FROM ndbinfo.nodes`)
 SELECT * FROM t0 ORDER BY a;
 
 --echo # With room again the same statement works
-DROP TABLE f1, f2;
+DROP TABLE one, zero;
 ALTER TABLE t0 ADD INDEX ib(b);
 SHOW CREATE TABLE t0;
 
 --disable_query_log
-let $j = 3;
+let $j = 2;
 while ($j < $i)
 {
   eval DROP TABLE f$j;
+  inc $j;
+}
+let $j = 1;
+while ($j < $h)
+{
+  eval DROP TABLE h$j;
   inc $j;
 }
 --enable_query_log
