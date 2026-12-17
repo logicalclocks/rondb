@@ -66,10 +66,19 @@ class FSCacheEntry {
   };
   Uint8 m_state;
   std::atomic<int> m_ref_count;
+  /*
+   * Set when the entry left m_fs_cache, its queue and the complex feature
+   * index while requests held references to it (an eviction, or the reload
+   * of an invalid entry).  No request finds it any more, and the release of
+   * its last reference deletes it.  Set with m_rwLock and m_waitLock held,
+   * read with either.
+   */
+  bool m_unlinked;
 
   FSCacheEntry() {
     m_data = nullptr;
     m_errorCode = nullptr;
+    m_unlinked = false;
     m_state = IS_FILLING;
     m_waitLock = NdbMutex_Create();
     m_waitCond = NdbCondition_Create();
@@ -171,6 +180,15 @@ class FSMetadataCache {
   // m_complex_features.  Called with m_rwLock[key_cache_id] held.
   void index_complex_features(FSCacheEntry*, Uint32);
   void unindex_complex_features(FSCacheEntry*, Uint32);
+  /*
+   * Take an entry out of m_fs_cache, its queue and m_complex_features, so
+   * that no request finds it.  Called with m_rwLock[key_cache_id] and the
+   * entry's m_waitLock held.  Returns true when no reference to the entry
+   * is held; the caller then deletes it with fs_cache_delete_entry() after
+   * releasing m_waitLock.  Otherwise the entry is marked m_unlinked and the
+   * release of its last reference deletes it.
+   */
+  bool unlink_entry(FSCacheEntry*, Uint32 key_cache_id);
 
   void load_single_feature_view(const std::string &fsName,
                                 const std::string &fvName,

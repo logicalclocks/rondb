@@ -157,10 +157,33 @@ void stop_fs_cache() {
   delete cache;
 }
 
+/*
+ * Delete an entry that no request can find or holds: unregister the Avro
+ * schemas of its complex features and free it.
+ */
+static void fs_cache_delete_entry(FSCacheEntry *entry) {
+  if (entry->m_data != nullptr) {
+    for (std::pair<const std::string, metadata::AvroDecoder> &feature :
+         entry->m_data->complexFeatures) {
+      feature.second.unregister_with_go_layer();
+    }
+  }
+  delete entry;
+}
+
 void fs_cache_dec_ref_count(char *cache_entry) {
   if (cache_entry) {
     FSCacheEntry *cacheEntry = (FSCacheEntry*)cache_entry;
-    cacheEntry->m_ref_count--;
+    /* The release of the last reference to an entry that left the cache
+     * while it was in use deletes it (FSCacheEntry::m_unlinked).  The
+     * decrement is made under m_waitLock, where the cache checks for
+     * references before it unlinks an entry. */
+    NdbMutex_Lock(cacheEntry->m_waitLock);
+    bool last = (--cacheEntry->m_ref_count == 0) && cacheEntry->m_unlinked;
+    NdbMutex_Unlock(cacheEntry->m_waitLock);
+    if (last) {
+      fs_cache_delete_entry(cacheEntry);
+    }
   }
 }
 
@@ -344,8 +367,9 @@ FSMetadataCache::get_complex_feature_decoder(const std::string &fsName,
     auto range = m_complex_features[i].equal_range(key);
     for (auto it = range.first; it != range.second; ++it) {
       FSCacheEntry *cacheEntry = it->second.entry;
-      // Same reference taking as get_fs_metadata.  An entry evicted while
-      // in use stays indexed but IS_INVALID until it is deleted.
+      // Same reference taking as get_fs_metadata.  An evicted entry has
+      // left the index; an indexed entry is IS_VALID unless a reload
+      // failed.
       NdbMutex_Lock(cacheEntry->m_waitLock);
       if (cacheEntry->m_state == FSCacheEntry::IS_VALID) {
         cacheEntry->m_ref_count++;
@@ -492,9 +516,12 @@ void FSMetadataCache::update_cache(
   if (data != nullptr) {
     /* m_rwLock is taken before m_waitLock everywhere, so index after
      * releasing the latter.  The caller holds a reference on the entry,
-     * so it cannot leave m_fs_cache in between. */
+     * so it is not deleted in between.  An entry evicted while it was
+     * loaded has left m_fs_cache and is not indexed. */
     NdbMutex_Lock(m_rwLock[entry->m_key_cache_id]);
-    index_complex_features(entry, entry->m_key_cache_id);
+    if (!entry->m_unlinked) {
+      index_complex_features(entry, entry->m_key_cache_id);
+    }
     NdbMutex_Unlock(m_rwLock[entry->m_key_cache_id]);
   }
   return;
@@ -612,27 +639,16 @@ void FSMetadataCache::load_single_feature_view(const std::string &fsName,
       DEB_FS("Feature view %s already cached, skipping", cacheKey.c_str());
       return;
     }
-    // IS_INVALID entry (e.g., left over from a DELETE event) — remove it
-    // so we can reload fresh metadata.
-    if (existing->m_ref_count > 0) {
-      // Still in use — can't remove yet, skip
-      NdbMutex_Unlock(existing->m_waitLock);
-      NdbMutex_Unlock(m_rwLock[key_cache_id]);
-      return;
-    }
-    m_fs_cache[key_cache_id].erase(existing_it);
-    unindex_complex_features(existing, key_cache_id);
+    // IS_INVALID entry (a load that failed, e.g. a request for the view
+    // before it was inserted) — remove it so we can reload fresh metadata.
+    // Requests that hold it keep it until they release it; skipping the
+    // reload then left the view answered with the old error until its next
+    // INSERT event.
+    bool unused = unlink_entry(existing, key_cache_id);
     NdbMutex_Unlock(existing->m_waitLock);
-    NdbMutex_Lock(m_queueLock[key_cache_id]);
-    remove_entry(existing, key_cache_id);
-    NdbMutex_Unlock(m_queueLock[key_cache_id]);
-    if (existing->m_data != nullptr &&
-        existing->m_data->complexFeatures.size() != 0) {
-      for (auto& [key, val] : existing->m_data->complexFeatures) {
-        val.unregister_with_go_layer();
-      }
+    if (unused) {
+      fs_cache_delete_entry(existing);
     }
-    delete existing;
   }
 
   // Release the lock before doing the slow metadata fetch. We intentionally
@@ -786,42 +802,39 @@ void FSMetadataCache::evict_entry(const std::string &cacheKey) {
     NdbMutex_Unlock(m_rwLock[key_cache_id]);
     return;
   }
-  auto *entry = it->second;
+  FSCacheEntry *entry = it->second;
+  /*
+   * An entry in use or being loaded leaves the cache as well.  The requests
+   * that hold it finish with what they have, a request that waits for its
+   * load gets the result of that load, and the next request loads the view
+   * again.  Such an entry used to stay in the cache, marked invalid with
+   * "Feature view was deleted": a view deleted and inserted again (a DELETE
+   * and an INSERT event, an epoch or more apart) was answered as deleted
+   * until the INSERT event was handled, and for good when a request held
+   * the entry as it was.
+   */
   NdbMutex_Lock(entry->m_waitLock);
-
-  if (entry->m_ref_count > 0 ||
-      entry->m_state == FSCacheEntry::IS_FILLING) {
-    // In use or being loaded — mark invalid so it won't be served again.
-    entry->m_state = FSCacheEntry::IS_INVALID;
-    if (entry->m_errorCode == nullptr) {
-      entry->m_errorCode = FV_NOT_EXIST->NewMessage(
-        "Feature view was deleted");
-    }
-    NdbCondition_Broadcast(entry->m_waitCond);
-    NdbMutex_Unlock(entry->m_waitLock);
-    NdbMutex_Unlock(m_rwLock[key_cache_id]);
-    return;
+  bool unused = unlink_entry(entry, key_cache_id);
+  NdbMutex_Unlock(entry->m_waitLock);
+  NdbMutex_Unlock(m_rwLock[key_cache_id]);
+  if (unused) {
+    fs_cache_delete_entry(entry);
   }
+}
 
-  // ref_count == 0 and not IS_FILLING: safe to delete immediately
-  m_fs_cache[key_cache_id].erase(it);
+bool FSMetadataCache::unlink_entry(FSCacheEntry *entry, Uint32 key_cache_id) {
+  m_fs_cache[key_cache_id].erase(entry->m_key);
   unindex_complex_features(entry, key_cache_id);
-
-  // Remove from linked list while still holding m_rwLock to prevent
-  // cache_entry_updater from finding this entry via m_first_cache_entry.
+  // Remove from the linked list while m_rwLock is held, so that
+  // cache_entry_updater does not find the entry via m_first_cache_entry.
   NdbMutex_Lock(m_queueLock[key_cache_id]);
   remove_entry(entry, key_cache_id);
   NdbMutex_Unlock(m_queueLock[key_cache_id]);
-  NdbMutex_Unlock(m_rwLock[key_cache_id]);
-
-  if (entry->m_data != nullptr &&
-      entry->m_data->complexFeatures.size() != 0) {
-    for (auto& [key, val] : entry->m_data->complexFeatures) {
-      val.unregister_with_go_layer();
-    }
+  if (entry->m_ref_count > 0) {
+    entry->m_unlinked = true;
+    return false;
   }
-  NdbMutex_Unlock(entry->m_waitLock);
-  delete entry;
+  return true;
 }
 
 void FSMetadataCache::event_watcher_job() {
