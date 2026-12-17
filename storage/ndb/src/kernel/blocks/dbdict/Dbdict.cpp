@@ -4825,6 +4825,45 @@ void Dbdict::checkSchemaStatus(Signal *signal) {
   }
 }  // checkSchemaStatus()
 
+/**
+ * The state the entry of tableId takes once checkPendingSchemaTrans settles
+ * the schema transaction left pending in xsf, by the same rules: the
+ * transaction's own entry becomes unused, a create stays only if the
+ * transaction reached commit, a drop removes the object only then, and an
+ * alter keeps the object either way. An entry of no pending transaction
+ * keeps its state.
+ */
+Uint32 Dbdict::settledTableState(XSchemaFile *xsf, Uint32 tableId) {
+  const SchemaFile::TableEntry *te = getTableEntry(xsf, tableId);
+  if (te->m_transId == 0) {
+    return te->m_tableState;
+  }
+  if (te->m_tableType == DictTabInfo::SchemaTransaction) {
+    return SchemaFile::SF_UNUSED;
+  }
+  for (Uint32 i = 0; i < xsf->noOfPages * NDB_SF_PAGE_ENTRIES; i++) {
+    const SchemaFile::TableEntry *transEntry = getTableEntry(xsf, i);
+    if (transEntry->m_tableType != DictTabInfo::SchemaTransaction ||
+        transEntry->m_transId != te->m_transId) {
+      continue;
+    }
+    const bool commit =
+        transEntry->m_tableState == SchemaFile::SF_COMMIT ||
+        transEntry->m_tableState == SchemaFile::SF_COMPLETE;
+    switch (te->m_tableState) {
+      case SchemaFile::SF_CREATE:
+        return commit ? SchemaFile::SF_IN_USE : SchemaFile::SF_UNUSED;
+      case SchemaFile::SF_DROP:
+        return commit ? SchemaFile::SF_UNUSED : SchemaFile::SF_IN_USE;
+      case SchemaFile::SF_ALTER:
+        return SchemaFile::SF_IN_USE;
+      default:
+        return te->m_tableState;
+    }
+  }
+  return te->m_tableState;
+}
+
 void Dbdict::checkPendingSchemaTrans(XSchemaFile* xsf) {
   for (Uint32 i = 0; i < xsf->noOfPages * NDB_SF_PAGE_ENTRIES; i++) {
     // Only called during restarts
@@ -22809,15 +22848,18 @@ void Dbdict::resizeSchemaFile(XSchemaFile * xsf, Uint32 noOfPages) {
     jam();
     Uint32 tableId = c_noOfSchemaIds;
     while (tableId < xsf->noOfPages * NDB_SF_PAGE_ENTRIES) {
-      SchemaFile::TableEntry * te = getTableEntry(xsf, tableId);
-      if (te->m_tableState != SchemaFile::SF_UNUSED)
+      // Judged by the state the entry settles to: the schema transaction
+      // left pending at the stop is settled only after this check, and its
+      // committed drops above the new limit hold nothing.
+      if (settledTableState(xsf, tableId) != SchemaFile::SF_UNUSED)
       {
         char reason_msg[256];
         BaseString::snprintf(reason_msg, sizeof(reason_msg),
           "Trying to start with less table objects than exists"
-          " in schema file, started with %u table objects and %u"
-          " user objects, increase MaxNoOfTables or MaxNoOfUserObjects",
-          c_noOfMetaTables, c_maxNoOfUserObjects);
+          " in schema file (object id %u), started with %u table objects"
+          " and %u user objects, increase MaxNoOfTables or"
+          " MaxNoOfUserObjects",
+          tableId, c_noOfMetaTables, c_maxNoOfUserObjects);
         progError(__LINE__, NDBD_EXIT_SR_SCHEMAFILE, reason_msg);
       }
       tableId++;

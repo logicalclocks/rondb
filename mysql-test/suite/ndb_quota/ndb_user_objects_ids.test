@@ -83,10 +83,8 @@ sub table_ids {
   print "Dropping lo_x and lo_c frees the two highest ids.\n";
   mgm_cmd($cs, "USER ALIAS DROP lo_x");
   mgm_cmd($cs, "USER DROP lo_c");
-  # The schema file keeps the last schema transaction pending until the
-  # next one, or a restart, settles it, and a restart checks the ids
-  # before it settles it. A further change settles the drop first.
-  mgm_cmd($cs, "USER ALTER lo_a --rate-per-sec=2");
+  # The drop is the last schema transaction, still pending in the schema
+  # file at the stop; the restart's id check counts it as settled.
   checkpoint($dir, $cs);
   stop_all($cs, $mgmd_pid, $node_pid);
   ($mgmd_pid, $node_pid) =

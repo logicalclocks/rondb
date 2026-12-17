@@ -1741,6 +1741,7 @@ class Dbdict : public SimulatedBlock {
   void initSchemaFile(XSchemaFile *, Uint32 firstPage, Uint32 lastPage,
                       bool initEntries);
   void resizeSchemaFile(XSchemaFile *xsf, Uint32 noOfPages);
+  Uint32 settledTableState(XSchemaFile *xsf, Uint32 tableId);
   void modifySchemaFileAtRestart(XSchemaFile *xsf);
   void computeChecksum(XSchemaFile *, Uint32 pageNo);
   bool validateChecksum(const XSchemaFile *);

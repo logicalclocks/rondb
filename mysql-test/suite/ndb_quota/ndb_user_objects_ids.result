@@ -1,8 +1,8 @@
 # A private one-node cluster per case.
 # Lowering MaxNoOfUserObjects under live objects.
 MaxNoOfUserObjects=4: lo_a 320, lo_b 321, lo_c 322, alias lo_x 323 -> lo_a
-Restarted with MaxNoOfUserObjects=3: Trying to start with less table objects than exists in schema file, started with 320 table objects and 3 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
-Restarted with MaxNoOfUserObjects=2: Trying to start with less table objects than exists in schema file, started with 320 table objects and 2 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
+Restarted with MaxNoOfUserObjects=3: Trying to start with less table objects than exists in schema file (object id 323), started with 320 table objects and 3 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
+Restarted with MaxNoOfUserObjects=2: Trying to start with less table objects than exists in schema file (object id 322), started with 320 table objects and 2 user objects, increase MaxNoOfTables or MaxNoOfUserObjects
 Restarted with MaxNoOfUserObjects=4 again: started
 Unchanged: lo_a 320, lo_b 321, lo_c 322, alias lo_x 323 -> lo_a
 Dropping lo_x and lo_c frees the two highest ids.
