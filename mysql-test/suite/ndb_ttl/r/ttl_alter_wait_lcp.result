@@ -1,47 +1,28 @@
-CREATE TABLE test.t_on (
-a INT PRIMARY KEY,
-ts TIMESTAMP NULL,
-v INT
-) ENGINE=NDB;
-CREATE TABLE test.t_off (
-a INT PRIMARY KEY,
-ts TIMESTAMP NULL,
-v INT
-) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
-# 40 rows in each table: a day old in t_on, new in t_off
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 0;
-COUNT(a)	MIN(a)	MAX(a)
-40	1	40
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
-COUNT(a)	MIN(a)	MAX(a)
-40	1	40
-# --- TTL turned on together with ADD COLUMN, with the LCP at the table
+# Two tables of 40 rows: T_TTL_LCP_ON without TTL, T_TTL_LCP_OFF with
+Running command
+Result of command: 0
+Test program success!
+# --- TTL turned on together with a new column, with the LCP at the table
 all data nodes: the LCP is held at the table
-ALTER TABLE test.t_on ALGORITHM=INPLACE,
-ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
-COMMENT="NDB_TABLE=TTL=3600@ts";
+Running command
+Result of command: 0
+Test program success!
 all data nodes: the ALTER TABLE commit waited for the LCP
-# With a TTL of one hour every row of t_on is expired
-SELECT a FROM test.t_on ORDER BY a;
-a
-# An INSERT of each key is an insert over an expired row and works
-duplicate key errors: 0
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 1;
-COUNT(a)	MIN(a)	MAX(a)
-40	1	40
-# --- TTL turned off together with ADD COLUMN, with the LCP at the table
+# Every row has expired, and an insert of each key works
+Running command
+Result of command: 0
+Test program success!
+# --- TTL turned off together with a new column, with the LCP at the table
 all data nodes: the LCP is held at the table
-ALTER TABLE test.t_off ALGORITHM=INPLACE,
-ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
-COMMENT="NDB_TABLE=TTL=OFF";
+Running command
+Result of command: 0
+Test program success!
 all data nodes: the ALTER TABLE commit waited for the LCP
-# Without TTL an INSERT of an existing key is a duplicate, and the row
-# stays as it is
-duplicate key errors: 40
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
-COUNT(a)	MIN(a)	MAX(a)
-40	1	40
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 1;
-COUNT(a)	MIN(a)	MAX(a)
-0	NULL	NULL
-DROP TABLE test.t_on, test.t_off;
+# An insert of an existing key is a duplicate and leaves the row as it is
+Running command
+Result of command: 0
+Test program success!
+# Drop the tables
+Running command
+Result of command: 0
+Test program success!

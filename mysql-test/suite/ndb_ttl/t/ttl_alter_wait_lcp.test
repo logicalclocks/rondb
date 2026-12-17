@@ -5,71 +5,38 @@
 # An ALTER TABLE commit that waits for an LCP must change the TTL of the
 # table in DBLQH too.
 #
-# DBLQH holds back the commit of an ALTER TABLE that adds a column while an
+# DBLQH holds back the commit of an alter table that adds a column while an
 # LCP scans a fragment of the same table, and finishes it when the LCP has
-# surfaced (Dblqh::handleLCPSurfacing). An ALTER TABLE that adds a column
-# and changes the TTL in one statement stages the new TTL in DBLQH at
+# surfaced (Dblqh::handleLCPSurfacing). An alter table that adds a column
+# and changes the TTL in one request stages the new TTL in DBLQH at
 # prepare. The delayed commit forgot to apply it: DBTUP had the new TTL,
 # while DBLQH, and DBACC and DBTUX which ask DBLQH, kept the old answer to
-# "does this table have TTL" until the next ALTER TABLE or node restart.
+# "does this table have TTL" until the next alter table or node restart.
 #
 #   TTL turned on:  DBTUP hides the expired rows, but DBACC does not turn
-#                   an INSERT over an expired row into a write. The INSERT
+#                   an insert over an expired row into a write. The insert
 #                   fails with a duplicate key.
-#   TTL turned off: DBACC still turns an INSERT of an existing key into a
+#   TTL turned off: DBACC still turns an insert of an existing key into a
 #                   write, and DBTUP, without TTL, does not check the row.
-#                   The INSERT replaces a live row and reports no error.
+#                   The insert replaces a live row and reports no error.
+#
+# mysqld cannot send such a request: an ALTER TABLE that adds a column is
+# done in place only when it changes nothing else ("Only add column
+# exclusively can be performed online"), and with a new COMMENT it becomes
+# a copying ALTER. So the alter table is done through the NDB API, by the
+# AlterTtlWaitLcp cases of testBlobTTL, in the database "test".
 #
 # Error insert 5115 holds the LCP at the table, so that the commit has to
 # wait in every data node. The test checks in the node logs that it did.
 #
 
-CREATE TABLE test.t_on (
-  a INT PRIMARY KEY,
-  ts TIMESTAMP NULL,
-  v INT
-) ENGINE=NDB;
+--echo # Two tables of 40 rows: T_TTL_LCP_ON without TTL, T_TTL_LCP_OFF with
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpSetup;
+--source suite/ndb/include/run_ndbapitest.inc
 
-CREATE TABLE test.t_off (
-  a INT PRIMARY KEY,
-  ts TIMESTAMP NULL,
-  v INT
-) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
-
---echo # 40 rows in each table: a day old in t_on, new in t_off
---disable_query_log
---let $dups = 0
---let $i = 1
-while ($i <= 40)
-{
-  --error 0,ER_DUP_ENTRY
-  eval INSERT INTO test.t_on VALUES ($i, NOW() - INTERVAL 1 DAY, 0);
-  if ($mysql_errno)
-  {
-    --inc $dups
-  }
-  --inc $i
-}
---enable_query_log
---disable_query_log
---let $dups = 0
---let $i = 1
-while ($i <= 40)
-{
-  --error 0,ER_DUP_ENTRY
-  eval INSERT INTO test.t_off VALUES ($i, NOW(), 0);
-  if ($mysql_errno)
-  {
-    --inc $dups
-  }
-  --inc $i
-}
---enable_query_log
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 0;
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
-
---echo # --- TTL turned on together with ADD COLUMN, with the LCP at the table
---let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t_on', id, 1)
+--echo # --- TTL turned on together with a new column, with the LCP at the table
+--let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/T_TTL_LCP_ON', id, 1)
 let TTL_LCP_STEP= mark;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 --exec $NDB_MGM -e "all error 5115 $tid" > /dev/null 2>&1
@@ -78,35 +45,20 @@ let TTL_LCP_STEP= wait_delay;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 # Give every LDM instance that has a fragment of the table time to get there
 --sleep 2
-ALTER TABLE test.t_on ALGORITHM=INPLACE,
-  ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
-  COMMENT="NDB_TABLE=TTL=3600@ts";
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOn;
+--source suite/ndb/include/run_ndbapitest.inc
 let TTL_LCP_STEP= wait_resume;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 --exec $NDB_MGM -e "all error 0" > /dev/null 2>&1
 
---echo # With a TTL of one hour every row of t_on is expired
-SELECT a FROM test.t_on ORDER BY a;
---echo # An INSERT of each key is an insert over an expired row and works
---disable_query_log
---let $dups = 0
---let $i = 1
-while ($i <= 40)
-{
-  --error 0,ER_DUP_ENTRY
-  eval INSERT INTO test.t_on VALUES ($i, NOW(), 1, NULL);
-  if ($mysql_errno)
-  {
-    --inc $dups
-  }
-  --inc $i
-}
---enable_query_log
---echo duplicate key errors: $dups
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 1;
+--echo # Every row has expired, and an insert of each key works
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpCheckOn;
+--source suite/ndb/include/run_ndbapitest.inc
 
---echo # --- TTL turned off together with ADD COLUMN, with the LCP at the table
---let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t_off', id, 1)
+--echo # --- TTL turned off together with a new column, with the LCP at the table
+--let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/T_TTL_LCP_OFF', id, 1)
 let TTL_LCP_STEP= mark;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 --exec $NDB_MGM -e "all error 5115 $tid" > /dev/null 2>&1
@@ -115,32 +67,20 @@ let TTL_LCP_STEP= wait_delay;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 # Give every LDM instance that has a fragment of the table time to get there
 --sleep 2
-ALTER TABLE test.t_off ALGORITHM=INPLACE,
-  ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
-  COMMENT="NDB_TABLE=TTL=OFF";
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOff;
+--source suite/ndb/include/run_ndbapitest.inc
 let TTL_LCP_STEP= wait_resume;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
 --exec $NDB_MGM -e "all error 0" > /dev/null 2>&1
 
---echo # Without TTL an INSERT of an existing key is a duplicate, and the row
---echo # stays as it is
---disable_query_log
---let $dups = 0
---let $i = 1
-while ($i <= 40)
-{
-  --error 0,ER_DUP_ENTRY
-  eval INSERT INTO test.t_off VALUES ($i, NOW(), 1, NULL);
-  if ($mysql_errno)
-  {
-    --inc $dups
-  }
-  --inc $i
-}
---enable_query_log
---echo duplicate key errors: $dups
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
-SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 1;
+--echo # An insert of an existing key is a duplicate and leaves the row as it is
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpCheckOff;
+--source suite/ndb/include/run_ndbapitest.inc
 
-DROP TABLE test.t_on, test.t_off;
+--echo # Drop the tables
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpDrop;
+--source suite/ndb/include/run_ndbapitest.inc
 --remove_file $MYSQLTEST_VARDIR/tmp/ttl_lcp_log.marks
