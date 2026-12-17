@@ -13546,10 +13546,26 @@ Uint32 Dbspj::handleAggAncestorComplete(Signal *signal,
       waitFor.bitANDC(scanAncestorPtr.p->m_predecessors);
       waitFor.clear(scanAncestorPtr.p->m_node_no);
     }
+    /**
+     * A done scan ancestor leaves the wait for completed bits only, not
+     * the wait for suspended nodes.  Congestion control (handleReceivedRow)
+     * holds back the rows of a scan with lookup children while 256 signals
+     * are outstanding: they are buffered without match bits and their
+     * lookups are not sent (m_deferred).  The sweep at the scan's last
+     * fragment (scanFrag_aggScanComplete), or at this node's completion
+     * before the rows were resumed, gave each held-back row a NULL row,
+     * and resumeCongestedNode then sent its lookups, so a row the lookup
+     * matched was counted twice: COUNT(*) too high, from run to run
+     * (ronsql_cte_jit.ronsql_cte_dd_joins J23, +45 of 1500).  Once all
+     * rows are resumed, resumeCongestedNode reports the scan complete and
+     * reportAncestorsComplete runs the sweep, or this node's last reply
+     * does.
+     */
     if (!(requestPtr.p->m_completed_tree_nodes.get(
               treeNodePtr.p->m_node_no) &&
           requestPtr.p->m_completed_tree_nodes.contains(waitFor) &&
-          !requestPtr.p->m_suspended_tree_nodes.overlaps(waitFor))) {
+          !requestPtr.p->m_suspended_tree_nodes.overlaps(
+              treeNodePtr.p->m_predecessors))) {
       jam();
       DEB_MATCH(("(%u)DBSPJ handleAggAncestorComplete: node=%u deferred, "
                  "scan ancestor node=%u done=%u",
