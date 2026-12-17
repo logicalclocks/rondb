@@ -5020,18 +5020,10 @@ bool Dblqh::handleLCPSurfacing(Signal *signal) {
 
   AlterTabReq *req = (AlterTabReq *)signal->getDataPtr();
   *req = c_keep_alter_tab_req;
-  const Uint32 newTableVersion = req->newTableVersion;
   const Uint32 senderRef = req->senderRef;
   const Uint32 senderData = req->senderData;
 
-  tablePtr.p->schemaVersion = newTableVersion;
-  DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u", instance(),
-                      tablePtr.p->schemaVersion, tablePtr.i,
-                      tablePtr.p->tableStatus));
-  if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
-    jam();
-    commit_reorg(tablePtr);
-  }
+  commitAlterTable(tablePtr, req);
   Uint32 len = c_keep_alter_tab_req_len;
   EXECUTE_DIRECT(getDBTUP(), GSN_ALTER_TAB_REQ, signal, len);
   jamEntry();
@@ -5050,6 +5042,39 @@ bool Dblqh::handleLCPSurfacing(Signal *signal) {
   return true;
 }
 
+/**
+ * The part of an ALTER TABLE commit that DBLQH does in its own table
+ * record, before it passes the commit on to DBTUP: the new schema version,
+ * the commit of a reorg and the TTL that the prepare staged.
+ *
+ * It has two callers, the commit in execALTER_TAB_REQ and
+ * handleLCPSurfacing, which finishes a commit that had to wait for an LCP.
+ * Keep every such step here: a step done in only one of them is lost for
+ * the other (the staged TTL was, see ndb_ttl.ttl_alter_wait_lcp).
+ */
+void Dblqh::commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req) {
+  tablePtr.p->schemaVersion = req->newTableVersion;
+  DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u (3)", instance(),
+                      tablePtr.p->schemaVersion, tablePtr.i,
+                      tablePtr.p->tableStatus));
+  if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
+    jam();
+    commit_reorg(tablePtr);
+  }
+  if (AlterTableReq::getTTLChanged(req->changeMask)) {
+    jam();
+    tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
+    tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
+    tablePtr.p->tmp_ttl_sec = RNIL;
+    tablePtr.p->tmp_ttl_col_no = RNIL;
+    g_eventLogger->info("[DBLQH], execALTER_TAB_REQ, update TTL on table "
+                         "%u, [%u, %u]",
+                         tablePtr.i,
+                         tablePtr.p->m_ttl_sec,
+                         tablePtr.p->m_ttl_col_no);
+  }
+}
+
 void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   jamEntry();
 
@@ -5062,7 +5087,6 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   const Uint32 senderData = req->senderData;
   const Uint32 tableId = req->tableId;
   const Uint32 tableVersion = req->tableVersion;
-  const Uint32 newTableVersion = req->newTableVersion;
   const Uint32 ttlSec = req->ttlSec;
   const Uint32 ttlColumnNo = req->ttlColumnNo;
   AlterTabReq::RequestType requestType =
@@ -5121,25 +5145,7 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
           return;
         }
       }
-      tablePtr.p->schemaVersion = newTableVersion;
-      DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u (3)", instance(),
-                          tablePtr.p->schemaVersion, tablePtr.i,
-                          tablePtr.p->tableStatus));
-      if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
-        jam();
-        commit_reorg(tablePtr);
-      }
-      if (AlterTableReq::getTTLChanged(req->changeMask)) {
-        tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
-        tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
-        tablePtr.p->tmp_ttl_sec = RNIL;
-        tablePtr.p->tmp_ttl_col_no = RNIL;
-        g_eventLogger->info("[DBLQH], execALTER_TAB_REQ, update TTL on table "
-                             "%u, [%u, %u]",
-                             tableId,
-                             tablePtr.p->m_ttl_sec,
-                             tablePtr.p->m_ttl_col_no);
-      }
+      commitAlterTable(tablePtr, req);
       break;
     case AlterTabReq::AlterTableComplete:
       jam();
