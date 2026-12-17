@@ -315,7 +315,7 @@ Next DBTUX 12011
 Next SUMA 13063
 Next LGMAN 15002
 Next TSMAN 16002
-Next DBSPJ 17549 (17530-17548 RonDB)
+Next DBSPJ 17550 (17530-17549 RonDB)
 Next TRIX 18004
 Next DBUTIL 19002
 
@@ -1464,3 +1464,10 @@ DBSPJ (RonDB robustness tests, ndb_spj_robust_*.test)
 17548: appendJoinAggNullRow: at most 3 NULL rows per JOIN_AGG_NULL_ROW_REQ
        batch instead of 32, so that small tables cross the batch boundary
        (while set)
+17549: congestion control (handleReceivedRow, resumeCongestedNode,
+       maybeResumeCongestedNodes, cte_lookup_append): the rows of a scan
+       with lookup children are held back at 8 outstanding signals
+       instead of 256 and resumed at 2 instead of 128, so that a query
+       of a few thousand rows is held back over and over (while set).
+       Only for trees with at most two scans: the rows are resumed only
+       by the reply of a lookup.

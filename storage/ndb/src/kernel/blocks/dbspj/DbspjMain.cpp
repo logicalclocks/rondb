@@ -366,6 +366,23 @@ static constexpr Uint32 HighlyCongestedLimit = 256;
 static constexpr Uint32 MildlyCongestedLimit = (HighlyCongestedLimit / 2);
 static constexpr Uint32 ResumeCongestedQuota = 32;
 
+/**
+ * Error insert 17549 (ERROR_codes.txt) lowers the limits to 8 and 2
+ * signals, so that a query of a few thousand rows is held back by
+ * congestion control over and over.  Only the reply of a lookup resumes
+ * held-back rows (maybeResumeCongestedNodes), and after the last one
+ * each scan with a batch outstanding still counts one signal: the mild
+ * limit stays at 2 so that a tree with two scans, an index scan below
+ * the root scan, does not keep its rows held back for good.
+ */
+Uint32 Dbspj::highlyCongestedLimit() const {
+  return ERROR_INSERTED(17549) ? Uint32(8) : HighlyCongestedLimit;
+}
+
+Uint32 Dbspj::mildlyCongestedLimit() const {
+  return ERROR_INSERTED(17549) ? Uint32(2) : MildlyCongestedLimit;
+}
+
 #ifdef VM_TRACE
 /**
  * DEBUG options for different parts of SPJ block.
@@ -6423,7 +6440,7 @@ void Dbspj::handleReceivedRow(Signal *signal, Ptr<Request> requestPtr,
 
     const bool isCongested =
         treeNodePtr.p->m_bits & TreeNode::T_CHK_CONGESTION &&
-        requestPtr.p->m_outstanding >= HighlyCongestedLimit;
+        requestPtr.p->m_outstanding >= highlyCongestedLimit();
 
     /**
      * Buffer the row if either decided by execution plan, or needed by
@@ -7123,7 +7140,7 @@ void Dbspj::resumeCongestedNode(Signal *signal, Ptr<Request> requestPtr,
     jam();
 
     // Break out if congested again
-    if (requestPtr.p->m_outstanding >= HighlyCongestedLimit) {
+    if (requestPtr.p->m_outstanding >= highlyCongestedLimit()) {
       jam();
       DEBUG("resumeCongestedNode, congested again -> break"
             << ", node: " << scanAncestorPtr.p->m_node_no << ", resumed: "
@@ -8968,7 +8985,7 @@ Uint32 Dbspj::cte_lookup_append(Signal *signal, Ptr<Request> requestPtr,
    * congestion, send them all: otherwise the buffers of many owner
    * nodes could hold the request above MildlyCongestedLimit while the
    * parent scan is suspended, and nothing would resume it. */
-  if (requestPtr.p->m_outstanding >= MildlyCongestedLimit) {
+  if (requestPtr.p->m_outstanding >= mildlyCongestedLimit()) {
     jam();
     return cte_lookup_flush_all(signal, requestPtr, treeNodePtr);
   }
@@ -12245,7 +12262,7 @@ void Dbspj::maybeResumeCongestedNodes(Signal *signal,
                                        Ptr<Request> requestPtr,
                                        Ptr<TreeNode> treeNodePtr) {
   if (likely(requestPtr.p->m_suspended_tree_nodes.isclear() ||
-             requestPtr.p->m_outstanding > MildlyCongestedLimit)) {
+             requestPtr.p->m_outstanding > mildlyCongestedLimit())) {
     return;
   }
   Ptr<TreeNode> scanAncestorPtr;
