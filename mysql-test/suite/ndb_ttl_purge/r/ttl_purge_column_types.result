@@ -49,4 +49,118 @@ INSERT INTO ttl_coltypes.null_ttl (id, ttl_col, data) VALUES (5, DATE_SUB(NOW(),
 INSERT INTO ttl_coltypes.null_ttl (id, ttl_col, data) VALUES (6, DATE_SUB(NOW(), INTERVAL 5 MINUTE), 'expired_3');
 include/assert.inc [Surviving rows should have NULL ttl_col]
 DROP DATABASE ttl_coltypes;
+#
+# Test: test_bigint_idx
+# BIGINT TTL column in milliseconds, purged through ttl_index
+#
+CREATE DATABASE IF NOT EXISTS ttl_coltypes;
+DROP TABLE IF EXISTS ttl_coltypes.bigint_idx;
+CREATE TABLE ttl_coltypes.bigint_idx (id INT PRIMARY KEY, ttl_col BIGINT, data VARCHAR(100)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ttl_col@1000";
+CREATE INDEX ttl_index ON ttl_coltypes.bigint_idx(ttl_col);
+ALTER TABLE ttl_coltypes.bigint_idx COMMENT="NDB_TABLE=TTL=5@ttl_col@1000";
+include/assert.inc [ttl_units_per_sec of bigint_idx in the purge API should be 1000]
+SET @now = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (1, @now - 300000, 'expired_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (2, @now - 300000, 'expired_2');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (3, @now - 300000, 'expired_3');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (4, -1, 'before_1970');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (7, @now + 86400000, 'live_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (8, @now + 86400000, 'live_2');
+# The 4 expired rows are purged. The NULL rows and the rows that are
+# not expired are still there
+SELECT id, data FROM ttl_coltypes.bigint_idx ORDER BY id;
+id	data
+5	null_ttl_1
+6	null_ttl_2
+7	live_1
+8	live_2
+DROP DATABASE ttl_coltypes;
+#
+# Test: test_bigint_scan
+# BIGINT TTL column in milliseconds, no ttl_index: purged by a table scan
+#
+CREATE DATABASE IF NOT EXISTS ttl_coltypes;
+DROP TABLE IF EXISTS ttl_coltypes.bigint_scan;
+CREATE TABLE ttl_coltypes.bigint_scan (id INT PRIMARY KEY, ttl_col BIGINT, data VARCHAR(100)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ttl_col@1000";
+ALTER TABLE ttl_coltypes.bigint_scan COMMENT="NDB_TABLE=TTL=5@ttl_col@1000";
+include/assert.inc [ttl_units_per_sec of bigint_scan in the purge API should be 1000]
+SET @now = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (1, @now - 300000, 'expired_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (2, @now - 300000, 'expired_2');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (3, @now - 300000, 'expired_3');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (4, -1, 'before_1970');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (7, @now + 86400000, 'live_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (8, @now + 86400000, 'live_2');
+# The 4 expired rows are purged. The NULL rows and the rows that are
+# not expired are still there
+SELECT id, data FROM ttl_coltypes.bigint_scan ORDER BY id;
+id	data
+5	null_ttl_1
+6	null_ttl_2
+7	live_1
+8	live_2
+DROP DATABASE ttl_coltypes;
+#
+# Test: test_ubigint_idx
+# BIGINT UNSIGNED TTL column in seconds, purged through ttl_index
+#
+CREATE DATABASE IF NOT EXISTS ttl_coltypes;
+DROP TABLE IF EXISTS ttl_coltypes.ubigint_idx;
+CREATE TABLE ttl_coltypes.ubigint_idx (id INT PRIMARY KEY, ttl_col BIGINT UNSIGNED, data VARCHAR(100)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ttl_col@1";
+CREATE INDEX ttl_index ON ttl_coltypes.ubigint_idx(ttl_col);
+ALTER TABLE ttl_coltypes.ubigint_idx COMMENT="NDB_TABLE=TTL=5@ttl_col@1";
+include/assert.inc [ttl_units_per_sec of ubigint_idx in the purge API should be 1]
+SET @now = UNIX_TIMESTAMP();
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (1, @now - 300, 'expired_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (2, @now - 300, 'expired_2');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (3, @now - 300, 'expired_3');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (4, 0, 'at_1970');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (7, @now + 86400, 'live_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (8, @now + 86400, 'live_2');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (9, 18446744073709551615, 'largest');
+# The 4 expired rows are purged. The NULL rows and the rows that are
+# not expired are still there
+SELECT id, data FROM ttl_coltypes.ubigint_idx ORDER BY id;
+id	data
+5	null_ttl_1
+6	null_ttl_2
+7	live_1
+8	live_2
+9	largest
+DROP DATABASE ttl_coltypes;
+#
+# Test: test_ubigint_scan
+# BIGINT UNSIGNED TTL column in seconds, no ttl_index: table scan
+#
+CREATE DATABASE IF NOT EXISTS ttl_coltypes;
+DROP TABLE IF EXISTS ttl_coltypes.ubigint_scan;
+CREATE TABLE ttl_coltypes.ubigint_scan (id INT PRIMARY KEY, ttl_col BIGINT UNSIGNED, data VARCHAR(100)) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ttl_col@1";
+ALTER TABLE ttl_coltypes.ubigint_scan COMMENT="NDB_TABLE=TTL=5@ttl_col@1";
+include/assert.inc [ttl_units_per_sec of ubigint_scan in the purge API should be 1]
+SET @now = UNIX_TIMESTAMP();
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (1, @now - 300, 'expired_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (2, @now - 300, 'expired_2');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (3, @now - 300, 'expired_3');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (4, 0, 'at_1970');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (7, @now + 86400, 'live_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (8, @now + 86400, 'live_2');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (9, 18446744073709551615, 'largest');
+# The 4 expired rows are purged. The NULL rows and the rows that are
+# not expired are still there
+SELECT id, data FROM ttl_coltypes.ubigint_scan ORDER BY id;
+id	data
+5	null_ttl_1
+6	null_ttl_2
+7	live_1
+8	live_2
+9	largest
+DROP DATABASE ttl_coltypes;
 # All column type tests passed
