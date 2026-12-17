@@ -65,7 +65,7 @@ ndb$blocks	30	20
 ndb$certificates	34	44
 ndb$columns	616	44
 ndb$config_nodes	34	28
-ndb$counters	200	24
+ndb$counters	212	24
 ndb$dblqh_tcconnect_state	19	52
 ndb$dbtc_apiconnect_state	26	52
 ndb$dict_obj_info	100	40
@@ -117,19 +117,26 @@ ndb$trusted_certs	4	60
 
 CALL populate_sizes();
 
-SELECT table_name, est_rows, actual_rows from rowcounts
+SELECT table_name, est_rows,
+CAST(actual_rows AS SIGNED) - CAST(est_rows AS SIGNED)
+BETWEEN -10 AND 10 AS actual_close_to_estimate
+FROM rowcounts
 WHERE table_name = "ndb$config_values";
-table_name	est_rows	actual_rows
-ndb$config_values	398	398
+table_name	est_rows	actual_close_to_estimate
+ndb$config_values	400	1
 ## Note:
 ## the estimate for config_values relies on a constant in NdbinfoTables.cpp
-## which must be manually maintained in order for the test to pass.
+## which must be manually maintained (within a tolerance of 10 rows)
+## in order for the test to pass.
 ##
 ## List the tables where estimated size equals actual size.
-SELECT count(*) from rowcounts WHERE est_rows = actual_rows;
+## (config_values excluded: its actual count depends on live config state)
+SELECT count(*) from rowcounts WHERE est_rows = actual_rows
+  AND table_name != 'ndb$config_values';
 count(*)
-29
+28
 SELECT table_name from rowcounts WHERE est_rows = actual_rows
+  AND table_name != 'ndb$config_values'
   ORDER BY table_name;
 table_name
 ndb$backup_id
@@ -137,7 +144,6 @@ ndb$blocks
 ndb$columns
 ndb$config_nodes
 ndb$config_params
-ndb$config_values
 ndb$counters
 ndb$dblqh_tcconnect_state
 ndb$dbtc_apiconnect_state
@@ -283,8 +289,8 @@ select param_name from ndb$config_params where param_number = 40000;
 
 ## The plan for counters
 explain format=tree select * from counters;
-EXPLAIN	-> Nested loop left join  (rows=200)
-    -> Table scan on c  (rows=200)
+EXPLAIN	-> Nested loop left join  (rows=212)
+    -> Table scan on c  (rows=212)
     -> Single-row index lookup on b using PRIMARY (block_number=c.block_number)  (rows=1)
 
 

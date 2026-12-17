@@ -186,8 +186,16 @@ class DumpStateOrd {
     LqhSetTransientPoolMaxSize = 2356,
     LqhResetTransientPoolMaxSize = 2357,
     LqhDumpOpRecLookup = 2358,
+    // 1 / 0: log node restart copy decisions on tables with character
+    // keys and key errors 626/630 on any replica (debug and error insert
+    // builds only, used by testNodeRestart -n InplaceCharPkChange*)
+    LqhNrKeyDebug = 2368,
 
     TupDumpOneScanRec = 2380,
+    // <tableId>: crash when an insert or update leaves a row of this table
+    // that is not what Hugo writes for its id and update count. No table
+    // id: off. Debug and error insert builds only.
+    TupHugoRowCheck = 2384,
 
     AccDumpOneScanRec = 2400,
     AccDumpAllScanRec = 2401,

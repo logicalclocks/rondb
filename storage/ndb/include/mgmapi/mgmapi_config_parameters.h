@@ -307,6 +307,8 @@
 #define CFG_DB_GRACEFUL_SHUTDOWN_TIMEOUT 705
 #define CFG_DB_CRASH_ON_LEAKED_LCP_BIT 706
 #define CFG_DB_NODE_START_LOG_REPORT_FREQUENCY 707
+/* 708-711 are used in 26.10, 712 is the same parameter there */
+#define CFG_DB_MAX_PARALLEL_OPS_PER_TRANSACTION 712
 
 /* End RonDB only configuration parameters */
 

@@ -115,9 +115,15 @@ public:
       std::span<const Uint32, TRP_ACTIVITY_HIST_BIN_COUNT> bin_limits);
   static constexpr void static_invariants();
 
-  NodeId m_dbHbSender;
-  TrpId m_dbHbSenderTrp;
-  Uint32 m_dbHbInterval;
+  /**
+   * Initialized here and not only in READ_CONFIG_REQ: a node started
+   * with --nostart gets READ_CONFIG_REQ only at START_ORD, but
+   * CLOSE_COMREQ for its management server connection already calls
+   * set_db_hb_sender(), which reads m_dbHbSenderTrp.
+   */
+  NodeId m_dbHbSender{0};
+  TrpId m_dbHbSenderTrp{0};
+  Uint32 m_dbHbInterval{0};
   bool m_init_continueb;
 
   static constexpr Uint32 m_activity_bin_bounds[TRP_ACTIVITY_HIST_BIN_COUNT] = {
@@ -135,7 +141,7 @@ public:
   };
   /**
    * Per-transporter receive activity, indexed by TrpId. Allocated in
-   * execREAD_CONFIG_REQ() with mt_get_num_trp_ids() entries (runtime
+   * the constructor with mt_get_num_trp_ids() entries (runtime
    * sized from the configured max node id) instead of being embedded
    * with the compile-time MAX_NTRANSPORTERS ceiling, which costs
    * ~730 KB per TRPMAN instance (one per receive thread) at the 8192

@@ -1,0 +1,8 @@
+scan	a	b
+1	1	2
+scan	a	b
+2	1	2
+scan	a	b
+3	1	2
+scans_seen	replicas_read
+3	3

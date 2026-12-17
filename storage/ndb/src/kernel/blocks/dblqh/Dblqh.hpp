@@ -119,6 +119,16 @@ class FsReadWriteReq;
 
 #endif // DEBUG_PA
 
+/**
+ * Debug output of node restart copy decisions on character keys and of
+ * key errors (626, 630) on any replica, see Dblqh::nr_key_debug(). Compiled
+ * only into debug and error insert builds, and off until DUMP 2368 1
+ * (LqhNrKeyDebug) turns it on.
+ */
+#if defined(VM_TRACE) || defined(ERROR_INSERT)
+#define DBLQH_NR_KEY_DEBUG
+#endif
+
 #ifdef DBLQH_C
 // Constants
 /* ------------------------------------------------------------------------- */
@@ -854,8 +864,8 @@ class Dblqh : public SimulatedBlock {
 //#define DEBUG_FRAGMENT_LOCK 1
 #define LOCK_LINE_MASK 2047
 //#define LOCK_LINE_MASK 511
-#define LOCK_READ_SPIN_TIME 60
-#define LOCK_WRITE_SPIN_TIME 60
+#define LOCK_READ_SPIN_TIME 60000
+#define LOCK_WRITE_SPIN_TIME 60000
 #ifdef DEBUG_FRAGMENT_LOCK
 #define DEB_FRAGMENT_LOCK(frag) debug_fragment_lock(frag, __LINE__)
 #else
@@ -4172,8 +4182,16 @@ private:
   void exec_acckeyreq(Signal*, Ptr<TcConnectionrec>);
   int compare_key(const TcConnectionrec*, const Uint32 * ptr, Uint32 len);
   void nr_copy_delete_row(Signal*, Ptr<TcConnectionrec>, Local_key*, Uint32);
-  Uint32 getKeyInfoWordOrZero(const TcConnectionrec* regTcPtr, 
+  Uint32 getKeyInfoWordOrZero(const TcConnectionrec* regTcPtr,
                               Uint32 offset);
+#ifdef DBLQH_NR_KEY_DEBUG
+  bool nr_key_debug_wanted(Uint32 tableId);
+  void nr_key_debug(const char *what, const TcConnectionrec *regTcPtr,
+                    const Uint32 *storedKey, int storedLen, int match,
+                    bool uncommitted, const Local_key *rowid = nullptr);
+  void keyref_debug(const TcConnectionrec *regTcPtr, Uint32 errorCode,
+                    const char *source, bool accFound);
+#endif
 
   NdbMutex m_read_redo_log_data_mutex;
   Uint64 m_tot_written_bytes;
