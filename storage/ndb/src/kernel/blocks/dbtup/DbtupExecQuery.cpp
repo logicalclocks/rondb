@@ -49,7 +49,7 @@
 #include "AggInterpreter.hpp"
 #include "my_time.h"
 #include "my_systime.h"
-#include "ttl_expiry.hpp"
+#include "util/ttl_expiry.hpp"
 #include <signaldata/AccLock.hpp>
 #include "rondb_hash.hpp"
 #include "../dbtux/Dbtux.hpp"
@@ -3104,7 +3104,7 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
    * time path (ttl_utc_sec_to_TIME / TIME_from_longlong_datetime_packed ->
    * date_add_interval(INTERVAL_SECOND) -> my_time_compare vs UTC "now"),
    * whose calendar arithmetic dominated checkTTL's per-row cost. The
-   * decision arithmetic lives in ttl_expiry.hpp (see the equivalence note
+   * decision arithmetic lives in util/ttl_expiry.hpp (see the equivalence note
    * there); the differential unit test ttl_expiry-t.cpp asserts it keeps
    * the exact pre-optimization verdict across a boundary-biased sweep.
    */
