@@ -26,6 +26,7 @@
 #include "api_key.hpp"
 #include "src/constants.hpp"
 #include "rate_limit.hpp"
+#include "name_groups.hpp"
 #include "metrics.hpp"
 #include "error_strings.h"
 
@@ -234,31 +235,29 @@ void BatchPKReadCtrl::batchPKRead(
     const Uint32 noOps = (Uint32)reqStructs.size();
     RateLimitIdentity *dbs = amalloc.alloc<RateLimitIdentity>(noOps);
     Uint32 *op_db = amalloc.alloc<Uint32>(noOps);
+    std::string_view *keys = amalloc.alloc<std::string_view>(noOps);
+    Uint32 *slots = amalloc.alloc<Uint32>(name_group_slots(noOps));
     const char **names = amalloc.alloc<const char *>(noOps);
     unsigned int *lens = amalloc.alloc<unsigned int>(noOps);
     unsigned int *db_identity = amalloc.alloc<unsigned int>(noOps);
     unsigned int *op_identity = amalloc.alloc<unsigned int>(noOps);
-    if (unlikely(dbs == nullptr || op_db == nullptr || names == nullptr ||
-                 lens == nullptr || db_identity == nullptr ||
-                 op_identity == nullptr)) {
+    if (unlikely(dbs == nullptr || op_db == nullptr || keys == nullptr ||
+                 slots == nullptr || names == nullptr || lens == nullptr ||
+                 db_identity == nullptr || op_identity == nullptr)) {
       resp->setBody(
         std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
       resp->setStatusCode(drogon::HttpStatusCode::k500InternalServerError);
       callback(resp);
       return;
     }
-    Uint32 num_dbs = 0;
     for (Uint32 i = 0; i < noOps; i++) {
-      std::string_view db = reqStructs[i].path.db;
-      Uint32 d = 0;
-      while (d < num_dbs && dbs[d].db != db) {
-        d++;
+      keys[i] = reqStructs[i].path.db;
+    }
+    const Uint32 num_dbs = group_names(keys, noOps, op_db, slots);
+    for (Uint32 i = 0, next = 0; i < noOps; i++) {
+      if (op_db[i] == next) {
+        dbs[next++] = RateLimitIdentity{keys[i]};
       }
-      if (d == num_dbs) {
-        dbs[d] = RateLimitIdentity{db};
-        num_dbs++;
-      }
-      op_db[i] = d;
     }
     RateLimitIdentities rlIdentities{dbs, num_dbs};
     status = authenticate(api_key, accessReqs, &rlIdentities);
@@ -269,20 +268,19 @@ void BatchPKReadCtrl::batchPKRead(
       callback(resp);
       return;
     }
-    unsigned int num_identities = 0;
+    // keys now holds each distinct database's identity, which
+    // authenticate set in dbs.
     for (Uint32 d = 0; d < num_dbs; d++) {
-      std::string_view identity = get_rate_limit_identity(api_key, dbs[d]);
-      unsigned int k = 0;
-      while (k < num_identities &&
-             std::string_view(names[k], lens[k]) != identity) {
-        k++;
+      keys[d] = get_rate_limit_identity(api_key, dbs[d]);
+    }
+    const unsigned int num_identities =
+      group_names(keys, num_dbs, db_identity, slots);
+    for (Uint32 d = 0, next = 0; d < num_dbs; d++) {
+      if (db_identity[d] == next) {
+        names[next] = keys[d].data();
+        lens[next] = (unsigned int)keys[d].size();
+        next++;
       }
-      if (k == num_identities) {
-        names[k] = identity.data();
-        lens[k] = (unsigned int)identity.size();
-        num_identities++;
-      }
-      db_identity[d] = k;
     }
     if (num_identities > 1 || (num_identities == 1 && lens[0] != 0)) {
       rl_identities.names = names;
