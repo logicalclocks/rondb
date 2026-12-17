@@ -28,6 +28,9 @@
 #
 # Error insert 5115 holds the LCP at the table, so that the commit has to
 # wait in every data node. The test checks in the node logs that it did.
+# The Alter cases clear the error insert themselves before they end: NDBT
+# checks at the end of every test case that none is left, and a data node
+# that still has one stops.
 #
 
 --echo # Two tables of 40 rows: T_TTL_LCP_ON without TTL, T_TTL_LCP_OFF with
@@ -50,7 +53,6 @@ let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOn;
 --source suite/ndb/include/run_ndbapitest.inc
 let TTL_LCP_STEP= wait_resume;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
---exec $NDB_MGM -e "all error 0" > /dev/null 2>&1
 
 --echo # Every row has expired, and an insert of each key works
 let NDBAPITEST_NAME=testBlobTTL;
@@ -72,7 +74,6 @@ let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOff;
 --source suite/ndb/include/run_ndbapitest.inc
 let TTL_LCP_STEP= wait_resume;
 --source suite/ndb_ttl/include/ttl_lcp_log.inc
---exec $NDB_MGM -e "all error 0" > /dev/null 2>&1
 
 --echo # An insert of an existing key is a duplicate and leaves the row as it is
 let NDBAPITEST_NAME=testBlobTTL;

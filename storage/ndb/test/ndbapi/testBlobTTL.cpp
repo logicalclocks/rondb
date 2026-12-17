@@ -53,6 +53,7 @@
 
 #include <NDBT.hpp>
 #include <NDBT_Test.hpp>
+#include <NdbRestarter.hpp>
 #include <NdbSleep.h>
 #include <ndb_limits.h>
 #include <time.h>
@@ -608,7 +609,18 @@ static int alterAddColumnAndTtl(NdbDictionary::Dictionary *dict,
   }
   newTab.setTTLSec(ttlSec);
   newTab.setTTLColumnNo(ttlColNo);
-  CHK_NDB(dict->alterTable(*oldTab, newTab) == 0, dict);
+  const int alterRes = dict->alterTable(*oldTab, newTab);
+  /*
+   * The MTR test set error insert 5115 to hold the LCP at the table. When
+   * a test case ends, NDBT checks that no error insert is left in any block
+   * of any data node (NDB_TAMPER 1) and a node that has one stops. The LQH
+   * instances that resumed a waiting commit have cleared theirs, the other
+   * blocks have not: clear it everywhere, also when the alter failed.
+   */
+  NdbRestarter restarter;
+  const int clearRes = restarter.insertErrorInAllNodes(0);
+  CHK_NDB(alterRes == 0, dict);
+  CHK(clearRes == 0);
   dict->invalidateTable(name);
   return NDBT_OK;
 }
