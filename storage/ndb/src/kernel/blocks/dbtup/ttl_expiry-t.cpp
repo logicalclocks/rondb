@@ -114,10 +114,12 @@ static int old_check_dt2(const MYSQL_TIME &dt, Uint64 ttl_sec,
 
 static long long n_checked = 0, n_mismatch = 0;
 
-/* "now" domain: [0, 2^32).  The kernel caches "now" as Uint32 (max = year
-   2106) and the per-op fallback is the real machine clock; a clock past year
-   9999 (2.5e11) makes the OLD path itself decode "now" as a zero date
-   (get_date_from_daynr wrong-daynr fallback) and is physically unreachable. */
+/* "now" domain: [0, 2^32) seconds, up to year 2106.  The kernel has "now"
+   from the real machine clock, in microseconds: sampled once per scan batch
+   or read per operation, and divided down to seconds for these two types.
+   A clock past year 9999 (2.5e11) makes the OLD path itself decode "now" as
+   a zero date (get_date_from_daynr wrong-daynr fallback) and is physically
+   unreachable. */
 static void check_dt2(const MYSQL_TIME &dt, Uint64 ttl, Int64 now) {
   if (now < 0 || now > 4294967295ll) return;
   bool add_failed = false;

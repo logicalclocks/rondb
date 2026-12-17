@@ -2021,7 +2021,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_disable_fk_checks = false;
       m_tuple_ptr = NULL;
       ttl_purge_window_size = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
     }
 
     KeyReqStruct(EmulatedJamBuffer *_jamBuffer) : changeMask(false) {
@@ -2033,7 +2033,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_deferred_constraints = true;
       m_disable_fk_checks = false;
       ttl_purge_window_size = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
     }
 
     KeyReqStruct(Dbtup *tup) : changeMask(false) {
@@ -2046,7 +2046,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_disable_fk_checks = false;
       m_dbtup_ptr = tup;
       ttl_purge_window_size = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
     }
 
     KeyReqStruct(Dbtup *tup, When when) : changeMask() {
@@ -2060,7 +2060,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_tuple_ptr = NULL;
       m_dbtup_ptr = tup;
       ttl_purge_window_size = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
     }
 
     /**
@@ -2230,8 +2230,9 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
     Uint32 agg_curr_batch_size_bytes;
     Uint32 agg_n_res_recs;
     Uint32 ttl_purge_window_size;
-    Uint32 ttl_now_sec;  // per-scan-batch UTC "now" from DBLQH; 0 = read the
-                         // clock in checkTTL (PK ops, unsampled scans)
+    Uint64 ttl_now_us;  // per-scan-batch UTC "now" from DBLQH, microseconds
+                        // since 1970; 0 = read the clock in checkTTL (PK
+                        // ops, unsampled scans)
   };
 
   friend struct Undo_buffer;

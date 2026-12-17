@@ -4774,12 +4774,20 @@ bool Dblqh::is_ttl_table(Uint32 table_id) {
  * (m_ttl_ignore == 0), i.e. normal user scans and the background purge scan.
  * Otherwise leave it 0 so checkTTL keeps its per-row clock read (it isn't
  * called for non-TTL/ignored scans anyway) and non-TTL scans pay no TTL cost.
+ *
+ * The sample is kept in microseconds, the unit of the clock, and not in
+ * the units of the TTL column (seconds for DATETIME2 and TIMESTAMP2, the
+ * TTL units per second of the table for BIGINT). checkTTL converts it for
+ * each row with the units the table has at that moment: an ALTER TABLE
+ * that changes the TTL column or its units can commit between two
+ * real-time breaks of a batch, and a sample already converted to the old
+ * units would then be compared with values in the new ones.
  */
-void Dblqh::set_scan_ttl_now_sec(ScanRecord *scanPtr, Uint32 table_id) {
+void Dblqh::set_scan_ttl_now(ScanRecord *scanPtr, Uint32 table_id) {
   if (scanPtr->m_ttl_ignore == 0 && is_ttl_table(table_id)) {
-    scanPtr->m_ttl_now_sec = (Uint32)(my_micro_time() / 1000000);
+    scanPtr->m_ttl_now_us = Uint64(my_micro_time());
   } else {
-    scanPtr->m_ttl_now_sec = 0;
+    scanPtr->m_ttl_now_us = 0;
   }
 }
 bool Dblqh::is_unique_hash_index_table(Uint32 table_id) {
@@ -17942,7 +17950,7 @@ void Dblqh::execSCAN_NEXTREQ(Signal *signal) {
   // scans): its timestamp was sampled when the prefetch started, and the
   // batch after it resamples at its own start in sendScanFragConf.
   if (scanPtr->m_continous_scan_state == ScanRecord::CONTINOUS_SCAN_IDLE) {
-    set_scan_ttl_now_sec(scanPtr, tcConnectptr.p->tableref);
+    set_scan_ttl_now(scanPtr, tcConnectptr.p->tableref);
   }
 
   /* --------------------------------------------------------------------
@@ -20685,7 +20693,7 @@ void Dblqh::restart_queued_scan(Signal *signal, Uint32 scanPtrI) {
   // TTL: this scan may have waited in the scan queue arbitrarily long;
   // resample the per-batch "now" so its first batch doesn't evaluate TTL
   // expiry with the clock read back at SCAN_FRAGREQ time (initScanrec).
-  set_scan_ttl_now_sec(loc_scanptr.p, m_tc_connect_ptr.p->tableref);
+  set_scan_ttl_now(loc_scanptr.p, m_tc_connect_ptr.p->tableref);
   // Hiding read only version in outer scope
   continueAfterReceivingAllAiLab(signal, m_tc_connect_ptr);
   jamDebug();
@@ -20758,7 +20766,7 @@ Uint32 Dblqh::initScanrec(const ScanFragReq *scanFragReq,
   scanPtr->m_ttl_only_expired = ttl_only_expired;
   // Sample "now" for the first batch; resampled at every later batch start
   // (execSCAN_NEXTREQ, queued-scan restart, prefetched-batch start).
-  set_scan_ttl_now_sec(scanPtr, tcConnectptr.p->tableref);
+  set_scan_ttl_now(scanPtr, tcConnectptr.p->tableref);
 
   const Uint32 descending = ScanFragReq::getDescendingFlag(reqinfo);
   Uint32 tupScan = ScanFragReq::getTupScanFlag(reqinfo);
@@ -21302,7 +21310,7 @@ void Dblqh::init_release_scanrec(ScanRecord *scanPtr) {
   // TTL: keep the per-batch "now" cache defined for every (re)used scan record,
   // including the NR copy-fragment scan, which is set up directly and bypasses
   // initScanrec (it runs with m_ttl_ignore=1, so checkTTL never reads this).
-  scanPtr->m_ttl_now_sec = 0;
+  scanPtr->m_ttl_now_us = 0;
   /*
    * PA related
    * reset aggregation variables
@@ -21962,7 +21970,7 @@ void Dblqh::sendScanFragConf(Signal *signal,
     // TTL: the prefetched next batch starts scanning now; resample the
     // per-batch "now" so its rows don't reuse the timestamp sampled when
     // the batch just sent to the API began.
-    set_scan_ttl_now_sec(scanPtr, regTcPtr->tableref);
+    set_scan_ttl_now(scanPtr, regTcPtr->tableref);
 
     DEB_CONT_SCAN(("(%u) LQH SCAN_FRAGCONF sent scanPtrI: %u, "
                    "CONT_SCAN_IDLE -> CONT_SCAN_ACTIVE"

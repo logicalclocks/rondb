@@ -2125,7 +2125,7 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
   req_struct.agg_n_res_recs = 0;
 
   req_struct.ttl_purge_window_size = 0;
-  req_struct.ttl_now_sec = 0;
+  req_struct.ttl_now_us = 0;
 
   if (unlikely(trans_state != TRANS_IDLE)) {
     TUPKEY_abort(&req_struct, 39);
@@ -2205,9 +2205,9 @@ bool Dbtup::execTUPKEYREQ(Signal* signal,
      * TTL related
      * Reuse the wall-clock "now" sampled once per scan batch in DBLQH instead
      * of calling my_micro_time() per row in checkTTL. PK/UPDATE/DELETE keep
-     * ttl_now_sec == 0 and read the clock per op.
+     * ttl_now_us == 0 and read the clock per op.
      */
-    req_struct.ttl_now_sec = lqhScanPtrP->m_ttl_now_sec;
+    req_struct.ttl_now_us = lqhScanPtrP->m_ttl_now_us;
     req_struct.m_lock_free_read = false;
   } else {
     Uint32 attrBufLen = lqhOpPtrP->totReclenAi;
@@ -3016,7 +3016,8 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
                                 AttributeDescriptor::getSizeInBytes(TattrDesc1);
   [[maybe_unused]] const Uint32 size_in_words =
                                 AttributeDescriptor::getSizeInWords(TattrDesc1);
-  ndbrequire(type_id == NDB_TYPE_DATETIME2 || type_id == NDB_TYPE_TIMESTAMP2);
+  /* DATETIME2, TIMESTAMP2, BIGINT or BIGINT UNSIGNED: DBDICT checked it */
+  ndbrequire(ttl_column_type_supported(type_id));
   TTL_RONDB_TRACE(req_struct->fragPtrP->fragTableId,
                   "handleXXXReq TTL check, table_id: %u, "
                   "type_id: %u, size: %u, size_in_bytes: %u, "
@@ -3036,7 +3037,9 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
    */
   const Uint32 TattrDesc2 = attrDescriptor[1];
   ndbrequire(!AttributeDescriptor::getDiskBased(TattrDesc1));
-  Uint32 out_buf[3];  // backing store for ttl_data on the readAttributes path
+  // Backing store for ttl_data on the readAttributes path: the attribute
+  // header and at most 8 bytes of data (BIGINT).
+  Uint32 out_buf[3];
   const unsigned char* ttl_data;
   bool is_null = false;
   *has_error = false;
@@ -3107,6 +3110,8 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
    * decision arithmetic lives in util/ttl_expiry.hpp (see the equivalence note
    * there); the differential unit test ttl_expiry-t.cpp asserts it keeps
    * the exact pre-optimization verdict across a boundary-biased sweep.
+   * A BIGINT TTL column is compared in its own units since 1970, with the
+   * TTL units per second of the table (same header and unit test).
    */
   // Sum in 64-bit: m_ttl_sec can be as large as RNIL-1 and the purge window
   // is added on top, so a Uint32 add could wrap and defeat the expiry
@@ -3116,21 +3121,25 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
       Int64(regTabPtr->m_ttl_sec) + Int64(req_struct->ttl_purge_window_size);
   /*
    * TTL related
-   * Current UTC time: reuse the wall-clock sampled once per scan batch in
-   * DBLQH when available (scans, incl. the purge scan); PK ops keep the
-   * per-op clock read (ttl_now_sec == 0).
+   * Current UTC time in microseconds: reuse the wall-clock sampled once
+   * per scan batch in DBLQH when available (scans, incl. the purge scan);
+   * PK ops keep the per-op clock read (ttl_now_us == 0). It is converted
+   * here, for each row, to the units of the TTL column as the table has
+   * them now (see Dblqh::set_scan_ttl_now).
    */
-  const Int64 now_sec = (req_struct->ttl_now_sec != 0)
-                            ? Int64(req_struct->ttl_now_sec)
-                            : Int64(my_micro_time() / 1000000); /* second */
+  const Uint64 now_us = (req_struct->ttl_now_us != 0)
+                            ? req_struct->ttl_now_us
+                            : Uint64(my_micro_time());
   int cmp_ret;
   if (type_id == NDB_TYPE_TIMESTAMP2) {
     /* TIMESTAMP2(0) stores UTC epoch seconds (4 bytes, big-endian). */
+    const Int64 now_sec = Int64(now_us / Uint64(1000000));
     my_timeval tv;
     my_timestamp_from_binary(&tv, ttl_data, 0);
     cmp_ret = ttl_expiry_cmp_timestamp2(Int64(tv.m_tv_sec), ttl_sec, now_sec);
-  } else {
+  } else if (type_id == NDB_TYPE_DATETIME2) {
     /* DATETIME2(0) holds a UTC wall-clock datetime. */
+    const Int64 now_sec = Int64(now_us / Uint64(1000000));
     MYSQL_TIME dt;
     TIME_from_longlong_datetime_packed(
         &dt, my_datetime_packed_from_binary(ttl_data, 0));
@@ -3140,6 +3149,21 @@ int Dbtup::checkTTL(Tablerec* regTabPtr,
       g_eventLogger->warning("TTL column adds "
           "interval overflowing");
     }
+  } else {
+    /*
+     * BIGINT or BIGINT UNSIGNED: 8 bytes in host byte order that hold
+     * units since 1970-01-01 00:00 UTC. DBDICT accepts such a TTL column
+     * only together with its number of units per second.
+     */
+    const Uint32 units_per_sec = regTabPtr->m_ttl_units_per_sec;
+    ndbrequire(units_per_sec != 0);
+    /* A value too large to ever expire needs no report: no warning here */
+    bool overflow = false;
+    cmp_ret = ttl_expiry_cmp_bigint(ttl_read_bigint(ttl_data),
+                                    type_id == NDB_TYPE_BIGUNSIGNED,
+                                    Uint64(ttl_sec), units_per_sec,
+                                    ttl_now_units(now_us, units_per_sec),
+                                    &overflow);
   }
   return cmp_ret;
 }
