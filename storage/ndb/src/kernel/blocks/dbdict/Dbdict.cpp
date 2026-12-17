@@ -7404,10 +7404,6 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     bool checkExist = true;
     handleTabInfoInit(signal, trans_ptr, r, &parseRecord, checkExist);
 
-    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
-                                     parseRecord.tablePtr.p->fragmentCount);
-    Uint32 replicaLenWords = replicaLenBytes / 4;
-    propSize += replicaLenWords;
     if (parseRecord.errorCode != 0)
     {
       jam();
@@ -7416,6 +7412,11 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
                            "%s", c_tableDesc.TableName);
       return;
     }
+    // tablePtr is only set when the parse succeeded.
+    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
+                                     parseRecord.tablePtr.p->fragmentCount);
+    Uint32 replicaLenWords = replicaLenBytes / 4;
+    propSize += replicaLenWords;
     if (propSize >= MAX_WORDS_META_FILE)
     {
       jam();
@@ -9850,16 +9851,16 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     handleTabInfoInit(signal,
                       trans_ptr, r, &parseRecord, false); // Will not save info
 
-    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
-                                     parseRecord.tablePtr.p->fragmentCount);
-    Uint32 replicaLenWords = replicaLenBytes / 4;
-    propSize += replicaLenWords;
-
     if (parseRecord.errorCode != 0) {
       jam();
       setError(error, parseRecord);
       return;
     }
+    // tablePtr is only set when the parse succeeded.
+    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
+                                     parseRecord.tablePtr.p->fragmentCount);
+    Uint32 replicaLenWords = replicaLenBytes / 4;
+    propSize += replicaLenWords;
     if (propSize >= MAX_WORDS_META_FILE)
     {
       jam();
