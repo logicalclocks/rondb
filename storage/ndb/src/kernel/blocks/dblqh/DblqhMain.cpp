@@ -25759,6 +25759,35 @@ void Dblqh::execBACKUP_FRAGMENT_CONF(Signal *signal) {
     return;
   }
 
+  if (ERROR_INSERTED(5115)) {
+    /*
+     * As 5109, but only while the LCP is at a fragment of one table, whose
+     * id is the extra value. The LCP stays at that table until an ALTER
+     * TABLE commit has waited for it (see handleLCPSurfacing), which a
+     * test can then count on. The two lines in the node log tell the test
+     * that the LCP is held and that a waiting commit was resumed.
+     */
+    lcpPtr.i = 0;
+    ptrCheckGuard(lcpPtr, clcpFileSize, lcpRecord);
+    const Uint32 lcpTableId = lcpPtr.p->currentRunFragment.lcpFragOrd.tableId;
+    if (lcpTableId == ERROR_INSERT_EXTRA) {
+      jam();
+      g_eventLogger->info("(%u)Delaying BACKUP_FRAGMENT_CONF for table %u"
+                          " (error insert 5115)",
+                          instance(), lcpTableId);
+      sendSignalWithDelay(reference(), GSN_BACKUP_FRAGMENT_CONF, signal, 500,
+                          signal->getLength());
+      if (handleLCPSurfacing(signal)) {
+        jam();
+        g_eventLogger->info("(%u)Resumed the ALTER TABLE commit that waited"
+                            " for the LCP of table %u (error insert 5115)",
+                            instance(), lcpTableId);
+        CLEAR_ERROR_INSERT_VALUE;
+      }
+      return;
+    }
+  }
+
   BackupFragmentConf *conf = (BackupFragmentConf *)signal->getDataPtr();
   Uint64 noOfRecordsLow = conf->noOfRecordsLow;
   Uint64 noOfRecordsHigh = conf->noOfRecordsHigh;

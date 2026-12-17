@@ -1,0 +1,47 @@
+CREATE TABLE test.t_on (
+a INT PRIMARY KEY,
+ts TIMESTAMP NULL,
+v INT
+) ENGINE=NDB;
+CREATE TABLE test.t_off (
+a INT PRIMARY KEY,
+ts TIMESTAMP NULL,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
+# 40 rows in each table: a day old in t_on, new in t_off
+SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 0;
+COUNT(a)	MIN(a)	MAX(a)
+40	1	40
+SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
+COUNT(a)	MIN(a)	MAX(a)
+40	1	40
+# --- TTL turned on together with ADD COLUMN, with the LCP at the table
+all data nodes: the LCP is held at the table
+ALTER TABLE test.t_on ALGORITHM=INPLACE,
+ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
+COMMENT="NDB_TABLE=TTL=3600@ts";
+all data nodes: the ALTER TABLE commit waited for the LCP
+# With a TTL of one hour every row of t_on is expired
+SELECT a FROM test.t_on ORDER BY a;
+a
+# An INSERT of each key is an insert over an expired row and works
+duplicate key errors: 0
+SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_on WHERE v = 1;
+COUNT(a)	MIN(a)	MAX(a)
+40	1	40
+# --- TTL turned off together with ADD COLUMN, with the LCP at the table
+all data nodes: the LCP is held at the table
+ALTER TABLE test.t_off ALGORITHM=INPLACE,
+ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC,
+COMMENT="NDB_TABLE=TTL=OFF";
+all data nodes: the ALTER TABLE commit waited for the LCP
+# Without TTL an INSERT of an existing key is a duplicate, and the row
+# stays as it is
+duplicate key errors: 40
+SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 0;
+COUNT(a)	MIN(a)	MAX(a)
+40	1	40
+SELECT COUNT(a), MIN(a), MAX(a) FROM test.t_off WHERE v = 1;
+COUNT(a)	MIN(a)	MAX(a)
+0	NULL	NULL
+DROP TABLE test.t_on, test.t_off;

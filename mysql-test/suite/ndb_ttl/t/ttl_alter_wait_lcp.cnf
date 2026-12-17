@@ -1,0 +1,3 @@
+# Every data node must hold its LCP at the table and resume the waiting
+# commit: use the canonical configuration with 2 data nodes and 2 replicas.
+!include suite/ndb/my_2rpl.cnf
