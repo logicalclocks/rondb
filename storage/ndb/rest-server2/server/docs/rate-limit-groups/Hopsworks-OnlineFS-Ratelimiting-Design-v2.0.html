@@ -1619,7 +1619,8 @@ defect:</p>
   separate create (50%) and alter (70%) caps, hardcoded per node in 26.02
   (<code>Dbdict.cpp:2706-2709</code>) with no comment explaining the split, are replaced
   by a single cap, the data-node parameter <code>RateLimitBudgetPercent</code> (default
-  50, 1 to 100) in <code>config.ini</code> (section 15). The single cap removes the history-dependent
+  50, 1 to 1000; above 100 the rates may sum to more than the pool, oversubscribing it,
+  decided 2026-12-15) in <code>config.ini</code> (section 15). The single cap removes the history-dependent
   50&ndash;70% stretch zone (a total above the create cap was reachable only by raising
   existing entries and could not be rebuilt after a drop) and lets large deployments
   tune the ceiling. The rework also closes the oversubscription assert with parse-time
@@ -1852,14 +1853,18 @@ alter (<code>Dbdict::initCommonData</code>, <code>Dbdict.cpp:2702-2709</code>); 
 never refuses. A rate of 0 means unlimited and consumes nothing. <strong>Decided
 2026-11-19, built on this branch:</strong> a single cap replaces the two limits, the
 data-node parameter <code>RateLimitBudgetPercent</code> in <code>config.ini</code>
-(default 50, 1 to 100; cap = pool / 100 &times; percent), for creates and alters alike
+(default 50, 1 to 1000; cap = pool / 100 &times; percent, so above 100 the configured
+rates may sum to more than the pool, an oversubscription decided 2026-12-15), for creates
+and alters alike
 (section 15). One rule applies at parse and at commit: an operation is refused when the
 total it leaves exceeds both the cap and the total before it, with error 1235 for a
 create and 1236 for an alter. Under the cap that is the plain cap; on a node already
 over it (a restart onto fewer threads, a lowered cap) nothing may grow the total while a
 lowering, a drop or a zero-rate alias is still allowed, so the node drains step by step.
 The restart exemption stays, so a node restarting onto fewer threads still restores its
-entries.</p>
+entries. One object's rate stays 32 bits, so DBDICT keeps only the total and the cap in
+64 bits; Hopsworks gives one USER or database at most 2,147,483,647 a second, more than
+the pool of any data node (722 threads at 100% is 722,000,000).</p>
 <p>The reason the cap exists is the cost model above: <strong>the meter only charges row
 operations</strong>. Redo logging, local and global checkpoints, send and receive
 threads, schema operations, backups, and every unmetered identity (the admin account,
@@ -1913,7 +1918,8 @@ targeted RonDB.</p>
     13.5). One addition from the cap decision (section 14):
     the separate create (50%) and alter (70%) limits
     (<code>Dbdict.cpp:2706-2709</code>) replaced by a single cap,
-    <code>RateLimitBudgetPercent</code> per data node (default 50, 1 to 100; a binary
+    <code>RateLimitBudgetPercent</code> per data node (default 50, 1 to 1000, above 100
+    oversubscribing the pool; a binary
     configuration from an older mgmd has no value and gets the default); creates, raises
     and the commit-time checks all use
     the one limit, the restart exemption stays, parse-time refusals replace the

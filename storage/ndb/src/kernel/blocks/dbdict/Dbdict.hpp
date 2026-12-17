@@ -750,14 +750,18 @@ class Dbdict : public SimulatedBlock {
   /* Head of the committed aliases whose target USER does not exist. */
   Uint32 c_first_dangling_alias;
 
-  Uint32 m_current_allocated_rate;
+  /* 64 bits: with RateLimitBudgetPercent up to 1000 the cap, and so the
+   * total under it, reaches 10 x 1,000,000 units for each of up to
+   * MAX_BLOCK_THREADS (722) threads, past 32 bits. One object's rate
+   * stays 32 bits; only the sum of many passes it. */
+  Uint64 m_current_allocated_rate;
   /**
    * One cap on the rate USER and DATABASE QUOTA objects may allocate
    * together: RateLimitBudgetPercent of this node's rate, see
    * rateAllocationRefused.
    */
   Uint32 m_rate_limit_budget_percent;
-  Uint32 m_allocated_rate_limit;
+  Uint64 m_allocated_rate_limit;
   Uint32 rateLimitThreadCount();
   void setRateLimitBudget(Uint32 percent);
   bool rateAllocationRefused(Uint64 total_before, Uint64 total_after) const;

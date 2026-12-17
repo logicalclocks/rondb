@@ -144,13 +144,16 @@ struct GetRateCapacityReq {
 };
 
 struct GetRateCapacityConf {
-  static constexpr Uint32 SignalLength = 5;
+  static constexpr Uint32 SignalLength = 6;
 
   Uint32 senderRef;
   Uint32 senderData;
   Uint32 numThreads;
   Uint32 rateLimitBudgetPercent;
+  /* The low and high words of a 64-bit total: above a 100% cap it can
+   * pass 32 bits. */
   Uint32 allocatedRate;
+  Uint32 allocatedRateHigh;
 };
 
 #undef JAM_FILE_ID

@@ -7675,7 +7675,10 @@ void MgmtSrvr::get_user_capacity(NdbOut& out) {
     out << "  NumThreads = " << replies[nodeId].numThreads << endl;
     out << "  RateLimitBudgetPercent = "
         << replies[nodeId].rateLimitBudgetPercent << endl;
-    out << "  AllocatedRatePerSec = " << replies[nodeId].allocatedRate << endl;
+    out << "  AllocatedRatePerSec = "
+        << ((Uint64(replies[nodeId].allocatedRateHigh) << 32) |
+            replies[nodeId].allocatedRate)
+        << endl;
     out << endl;
   }
 }

@@ -791,13 +791,13 @@ const ConfigInfo::ParamInfo ConfigInfo::m_ParamInfo[] = {
     "RateLimitBudgetPercent",
     DB_TOKEN,
     "Percent of a data node's rate that USER and DATABASE QUOTA rate limits"
-    " may allocate in total",
+    " may allocate in total; above 100 oversubscribes the node's rate",
     ConfigInfo::CI_USED,
     false,
     ConfigInfo::CI_INT,
     "50",
     "1",
-    "100" },
+    "1000" },
 
   {
     CFG_DB_MAX_USER_OBJECTS,

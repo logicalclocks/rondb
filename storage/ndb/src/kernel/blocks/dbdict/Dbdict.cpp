@@ -303,11 +303,11 @@ void Dbdict::execDUMP_STATE_ORD(Signal *signal) {
    */
   if (signal->theData[0] == DumpStateOrd::DictSetRateLimitBudgetPercent &&
       signal->getLength() == 2 &&
-      signal->theData[1] >= 1 && signal->theData[1] <= 100) {
+      signal->theData[1] >= 1 && signal->theData[1] <= 1000) {
     jam();
     setRateLimitBudget(signal->theData[1]);
-    g_eventLogger->info("DBDICT: rate cap set to %u%%, %u of rate allocated,"
-                        " cap %u",
+    g_eventLogger->info("DBDICT: rate cap set to %u%%, %llu of rate allocated,"
+                        " cap %llu",
                         m_rate_limit_budget_percent,
                         m_current_allocated_rate,
                         m_allocated_rate_limit);
@@ -2722,12 +2722,13 @@ Uint32 Dbdict::rateLimitThreadCount() {
 
 /**
  * The pool is one million rate units per block thread of this node; USER
- * and DATABASE QUOTA objects may allocate percent of it.
+ * and DATABASE QUOTA objects may allocate percent of it, more than the
+ * pool when percent is above 100.
  */
 void Dbdict::setRateLimitBudget(Uint32 percent) {
-  Uint32 tot_rates = rateLimitThreadCount() * 1000000;
+  const Uint64 tot_rates = Uint64(rateLimitThreadCount()) * 1000000;
   m_rate_limit_budget_percent = percent;
-  m_allocated_rate_limit = (tot_rates / 100) * percent;
+  m_allocated_rate_limit = tot_rates * percent / 100;
 }
 
 /**
@@ -34398,7 +34399,7 @@ void Dbdict::execCOMMIT_DB_CONF(Signal *signal) {
 
   /* The parse refused this create unless it is a restart, see
      rateAllocationRefused; a transaction holds one rate change. */
-  const Uint32 rate_before_create = m_current_allocated_rate;
+  const Uint64 rate_before_create = m_current_allocated_rate;
   m_current_allocated_rate += db_ptr.p->m_rate_per_sec;
   ndbrequire(!rateAllocationRefused(rate_before_create,
                                     m_current_allocated_rate) ||
@@ -35752,7 +35753,7 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
   }
 
   /* The parse refused this alter otherwise, see rateAllocationRefused. */
-  const Uint32 rate_before_alter = m_current_allocated_rate;
+  const Uint64 rate_before_alter = m_current_allocated_rate;
   ndbrequire(m_current_allocated_rate >= db_ptr.p->m_rate_per_sec);
   m_current_allocated_rate -= db_ptr.p->m_rate_per_sec;
   m_current_allocated_rate += alter_db_ptr.p->m_rate_per_sec;
@@ -36044,7 +36045,8 @@ void Dbdict::execGET_RATE_CAPACITY_REQ(Signal *signal) {
   conf->senderData = req.senderData;
   conf->numThreads = rateLimitThreadCount();
   conf->rateLimitBudgetPercent = m_rate_limit_budget_percent;
-  conf->allocatedRate = m_current_allocated_rate;
+  conf->allocatedRate = Uint32(m_current_allocated_rate);
+  conf->allocatedRateHigh = Uint32(m_current_allocated_rate >> 32);
   sendSignal(req.senderRef, GSN_GET_RATE_CAPACITY_CONF, signal,
              GetRateCapacityConf::SignalLength, JBB);
 }

@@ -1,0 +1,23 @@
+# The whole pool, then the other 100% of the cap.
+USER SET successfully executed
+DATABASE QUOTA SET successfully executed
+USER SET successfully executed
+# One unit past the cap: a create and an alter are refused.
+USER SET command failed: Error:
+*  1235: Error
+*        Create User failed
+USER ALTER command failed: Error:
+*  1236: Error
+*        Alter User failed
+# The node holds twice its pool.
+Data node 1
+  NumThreads = <threads>
+  RateLimitBudgetPercent = 200
+  AllocatedRatePerSec = <cap-filled>
+
+Data node 2
+  NumThreads = <threads>
+  RateLimitBudgetPercent = 200
+  AllocatedRatePerSec = <cap-filled>
+
+# Cleanup
