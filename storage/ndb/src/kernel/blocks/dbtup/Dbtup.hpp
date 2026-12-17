@@ -438,6 +438,7 @@ struct Fragoperrec {
     Uint32 *dynTableDescriptor[2];
     Uint32 ttlSec;
     Uint32 ttlColumnNo;
+    Uint32 ttlUnitsPerSec;
   };
   typedef Ptr<AlterTabOperation> AlterTabOperationPtr;
 
@@ -1358,7 +1359,8 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
           deferredDeleteTriggers(triggerPool),
           tuxCustomTriggers(triggerPool),
           m_ttl_sec(RNIL),
-          m_ttl_col_no(RNIL) {}
+          m_ttl_col_no(RNIL),
+          m_ttl_units_per_sec(0) {}
 
     AttributeMask notNullAttributeMask;
     AttributeMask blobAttributeMask;
@@ -1550,6 +1552,8 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
      */
     Uint32 m_ttl_sec;
     Uint32 m_ttl_col_no;
+    /* Units per second of a BIGINT TTL column, 0 for any other table */
+    Uint32 m_ttl_units_per_sec;
   };
   Uint32 m_read_ctl_file_data[BackupFormat::LCP_CTL_FILE_BUFFER_SIZE_IN_WORDS];
   /*

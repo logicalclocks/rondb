@@ -2817,7 +2817,8 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
    * CreateTabReq is a local signal, no need to consider
    * the length compatibility.
    */
-  ndbassert(signal->length() == CreateTabReq::NewSignalLengthLDMWithTTL);
+  ndbassert(signal->length() ==
+            CreateTabReq::NewSignalLengthLDMWithTTLUnits);
 
   DEB_HASH(("(%u) lqh_tab(%u) hashFunctionFlag: %u",
             instance(),
@@ -2825,7 +2826,8 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
             req->hashFunctionFlag));
   seizeAddfragrec(signal);
   addfragptr.p->m_createTabReq = *req;
-  addfragptr.p->m_createTabReq_len = CreateTabReq::NewSignalLengthLDMWithTTL;
+  addfragptr.p->m_createTabReq_len =
+      CreateTabReq::NewSignalLengthLDMWithTTLUnits;
 
   req = &addfragptr.p->m_createTabReq;
 
@@ -2854,8 +2856,9 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
   tabptr.p->m_ttl_col_no = req->ttlColumnNo;
 
   TTL_RONDB_TRACE(tabptr.i, "[LQH]Gen Tablerec, table_id: %u, TTL sec: %u, "
-                  "TTL column no: %u", tabptr.i,
-                  tabptr.p->m_ttl_sec, tabptr.p->m_ttl_col_no);
+                  "TTL column no: %u, TTL units per sec: %u", tabptr.i,
+                  tabptr.p->m_ttl_sec, tabptr.p->m_ttl_col_no,
+                  req->ttlUnitsPerSec);
 
   if (req->primaryTableId != RNIL)
   {
@@ -5068,8 +5071,12 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   switch (requestType) {
     case AlterTabReq::AlterTablePrepare:
       jam();
-      if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-          AlterTableReq::getTTLColFlag(req->changeMask)) {
+      if (AlterTableReq::getTTLChanged(req->changeMask)) {
+        /*
+         * This signal has one more word, the TTL units per second. DBTUP
+         * reads it below. DBLQH keeps only whether the table has TTL.
+         */
+        ndbrequire(len == AlterTabReq::SignalLengthWithTTLUnits);
         tablePtr.p->tmp_ttl_sec = ttlSec;
         tablePtr.p->tmp_ttl_col_no = ttlColumnNo;
       }
@@ -5114,8 +5121,7 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
         jam();
         commit_reorg(tablePtr);
       }
-      if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-          AlterTableReq::getTTLColFlag(req->changeMask)) {
+      if (AlterTableReq::getTTLChanged(req->changeMask)) {
         tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
         tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
         tablePtr.p->tmp_ttl_sec = RNIL;

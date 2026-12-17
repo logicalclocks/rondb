@@ -2717,7 +2717,11 @@ class Dblqh : public SimulatedBlock {
     Uint32 m_ttl_col_no;
     Uint32 tmp_ttl_sec;
     Uint32 tmp_ttl_col_no;
-    /* TTL is defined on this table itself (see also Dblqh::is_ttl_table) */
+    /*
+     * TTL is defined on this table itself (see also Dblqh::is_ttl_table).
+     * DBLQH only needs to know that. The TTL units per second of a BIGINT
+     * TTL column are kept in DBTUP, where the expiry check is.
+     */
     bool isTTLEnabled() const {
       return (m_ttl_sec != RNIL && m_ttl_col_no != RNIL);
     }

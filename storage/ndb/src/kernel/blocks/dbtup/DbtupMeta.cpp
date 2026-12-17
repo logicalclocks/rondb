@@ -195,11 +195,13 @@ void Dbtup::execCREATE_TAB_REQ(Signal *signal) {
   // TTL related
   regTabPtr.p->m_ttl_sec = req->ttlSec;
   regTabPtr.p->m_ttl_col_no = req->ttlColumnNo;
+  regTabPtr.p->m_ttl_units_per_sec = req->ttlUnitsPerSec;
   TTL_RONDB_TRACE(regTabPtr.i, /* == req->tableId */
                   "[TUP]Gen Tablerec, table_id: %u, TTL sec: %u, "
-                  "TTL column no: %u", regTabPtr.i,
+                  "TTL column no: %u, TTL units per sec: %u", regTabPtr.i,
                   regTabPtr.p->m_ttl_sec,
-                  regTabPtr.p->m_ttl_col_no);
+                  regTabPtr.p->m_ttl_col_no,
+                  regTabPtr.p->m_ttl_units_per_sec);
 
   regTabPtr.p->m_offsets[MM].m_disk_ref_offset = 0;
   regTabPtr.p->m_offsets[MM].m_null_words = 0;
@@ -1127,8 +1129,7 @@ void Dbtup::execALTER_TAB_REQ(Signal *signal) {
       ndbrequire(handle.m_cnt == 1);
       ::copy(signal->theData + 25, handle.m_ptr[0]);
       releaseSections(handle);
-    } else if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-               AlterTableReq::getTTLColFlag(req->changeMask)) {
+    } else if (AlterTableReq::getTTLChanged(req->changeMask)) {
       signal->header.m_noOfSections = 0;
     }
     handleAlterTablePrepare(signal, req, regTabPtr);
@@ -1467,13 +1468,19 @@ Dbtup::handleAlterTablePrepare(Signal *signal,
     }
     regAlterTabOpPtr.p->ttlSec = req->ttlSec;
     regAlterTabOpPtr.p->ttlColumnNo = req->ttlColumnNo;
+    regAlterTabOpPtr.p->ttlUnitsPerSec = 0;
+    if (AlterTableReq::getTTLChanged(req->changeMask)) {
+      jam();
+      /* Only then has DBDICT sent the word with the TTL units per second */
+      regAlterTabOpPtr.p->ttlUnitsPerSec = req->ttlUnitsPerSec;
+    }
     connectPtr = regAlterTabOpPtr.i;
-  } else if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-             AlterTableReq::getTTLColFlag(req->changeMask)) {
+  } else if (AlterTableReq::getTTLChanged(req->changeMask)) {
     AlterTabOperationPtr regAlterTabOpPtr;
     seizeAlterTabOperation(regAlterTabOpPtr);
     regAlterTabOpPtr.p->ttlSec = req->ttlSec;
     regAlterTabOpPtr.p->ttlColumnNo = req->ttlColumnNo;
+    regAlterTabOpPtr.p->ttlUnitsPerSec = req->ttlUnitsPerSec;
     connectPtr = regAlterTabOpPtr.i;
   }
 
@@ -1544,16 +1551,17 @@ void Dbtup::handleAlterTableCommit(Signal *signal, const AlterTabReq *req,
                                  DD);
 
     /* Apply TTL changes before releasing, for combined AddAttr+TTL ALTER. */
-    if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-        AlterTableReq::getTTLColFlag(req->changeMask)) {
+    if (AlterTableReq::getTTLChanged(req->changeMask)) {
       jam();
       regTabPtr->m_ttl_sec = regAlterTabOpPtr.p->ttlSec;
       regTabPtr->m_ttl_col_no = regAlterTabOpPtr.p->ttlColumnNo;
+      regTabPtr->m_ttl_units_per_sec = regAlterTabOpPtr.p->ttlUnitsPerSec;
       g_eventLogger->info("[DBTUP], execALTER_TAB_REQ, update TTL on table "
-                           "%u, [%u, %u]",
+                           "%u, [%u, %u, %u]",
                            req->tableId,
                            regTabPtr->m_ttl_sec,
-                           regTabPtr->m_ttl_col_no);
+                           regTabPtr->m_ttl_col_no,
+                           regTabPtr->m_ttl_units_per_sec);
     }
 
     releaseAlterTabOpRec(regAlterTabOpPtr);
@@ -1607,19 +1615,20 @@ void Dbtup::handleAlterTableCommit(Signal *signal, const AlterTabReq *req,
 
   /* TTL-only ALTER (no AddAttr). Combined AddAttr+TTL is handled above. */
   if (!AlterTableReq::getAddAttrFlag(req->changeMask) &&
-      (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-       AlterTableReq::getTTLColFlag(req->changeMask))) {
+      AlterTableReq::getTTLChanged(req->changeMask)) {
     jam();
     AlterTabOperationPtr regAlterTabOpPtr;
     regAlterTabOpPtr.i = req->connectPtr;
     ptrCheckGuard(regAlterTabOpPtr, cnoOfAlterTabOps, alterTabOperRec);
     regTabPtr->m_ttl_sec = regAlterTabOpPtr.p->ttlSec;
     regTabPtr->m_ttl_col_no = regAlterTabOpPtr.p->ttlColumnNo;
+    regTabPtr->m_ttl_units_per_sec = regAlterTabOpPtr.p->ttlUnitsPerSec;
     g_eventLogger->info("[DBTUP], execALTER_TAB_REQ, update TTL on table "
-                         "%u, [%u, %u]",
+                         "%u, [%u, %u, %u]",
                          req->tableId,
                          regTabPtr->m_ttl_sec,
-                         regTabPtr->m_ttl_col_no);
+                         regTabPtr->m_ttl_col_no,
+                         regTabPtr->m_ttl_units_per_sec);
     releaseAlterTabOpRec(regAlterTabOpPtr);
   }
 
@@ -1690,8 +1699,7 @@ void Dbtup::handleAlterTableAbort(Signal *signal, const AlterTabReq *req,
       releaseTabDescr(regAlterTabOpPtr.p->dynTableDescriptor[DD]);
       releaseAlterTabOpRec(regAlterTabOpPtr);
     }
-  } else if ((AlterTableReq::getTTLSecFlag(req->changeMask) ||
-              AlterTableReq::getTTLColFlag(req->changeMask)) &&
+  } else if (AlterTableReq::getTTLChanged(req->changeMask) &&
              req->connectPtr != RNIL) {
     jam();
     AlterTabOperationPtr regAlterTabOpPtr;
