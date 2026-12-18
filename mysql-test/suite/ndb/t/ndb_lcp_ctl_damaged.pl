@@ -58,7 +58,12 @@ if ($op eq 'waitlog') {
       while (<$fh>) { $n++ if /$pat/; }
       close $fh;
     }
-    if ($n >= $want) { print "seen $want: $pat\n"; exit 0; }
+    if ($n >= $want) {
+      # The table id depends on id allocation: keep it out of the result.
+      (my $shown = $pat) =~ s/tab\.\d+,/tab.<id>,/;
+      print "seen $want: $shown\n";
+      exit 0;
+    }
     select(undef, undef, undef, 0.5);
   }
   print "timeout: fewer than $want lines of $pat\n";
