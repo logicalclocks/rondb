@@ -46,15 +46,18 @@ sub free_port {
 }
 
 # Writes the configuration and starts its management server, which reads
-# it afresh (--initial). Returns the server's pid. The redo log is the
-# smallest allowed, since MTR copies the data directories of a failed
+# it afresh (--initial). Returns the server's pid. The data node gets
+# $cpus CPUs, 2 when not given, which sets its threads. The redo log is
+# the smallest allowed, since MTR copies the data directories of a failed
 # test.
 sub start_mgmd {
-  my ($dir, $port, $extra) = @_;
+  my ($dir, $port, $extra, $cpus) = @_;
+  $cpus = 2 unless defined($cpus);
   open(my $ini, '>', "$dir/config.ini") or die;
   print $ini "[ndbd default]\nNoOfReplicas=1\nDataMemory=32M\n",
              "NoOfFragmentLogFiles=3\nFragmentLogFileSize=4M\n",
-             "AutomaticMemoryConfig=0\nAutomaticThreadConfig=1\nNumCPUs=2\n",
+             "AutomaticMemoryConfig=0\nAutomaticThreadConfig=1\n",
+             "NumCPUs=$cpus\n",
              "StopOnError=1\n$extra",
              "DataDir=$dir\n\n",
              "[ndb_mgmd]\nNodeId=1\nHostName=127.0.0.1\nPortNumber=$port\n",
