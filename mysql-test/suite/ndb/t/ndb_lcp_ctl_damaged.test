@@ -1,0 +1,233 @@
+# A damaged LCP control file at a data node's start (HABLE design
+# lcp-ctl r4). A control file is damaged when its length is neither SMALL
+# nor BIG, its checksum or magic fails (a file of zeros), or its header names
+# another table or fragment.
+#
+# - A damaged file beside a usable copy: the node starts with every row and
+#   removes the damaged file, so no checkpoint writer or DROP TABLE reads it.
+# - A damaged file with no usable copy, when DIH knows a checkpoint: the
+#   node stops at every start with the files kept, instead of starting the
+#   fragment empty.
+# - A damaged file when DIH knows no checkpoint: removed, the rows come from
+#   the REDO log.
+# - Restore writes a new control file 0 over the old one in place, so a
+#   crash between its open and its write (error insert 10062) leaves the
+#   old file, and the next start goes on.
+
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+--let $FS= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndb_1_fs
+--let $NDBD_LOG= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndbd.log
+--let $CTL= perl $MYSQL_TEST_DIR/suite/ndb/t/ndb_lcp_ctl_damaged.pl
+--let $no_lcp= 0
+
+--echo #
+--echo # Test 1: zeros in the free slot beside the usable copy, both layouts
+--echo #
+--let $t= t1a
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 1
+--exec $CTL zeros $FS $tid 0 0
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tid 0
+--let $old= $lcp_id
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL wait_lcp $FS $tid 0 $old
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+
+--let $t= t1b
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL zeros $FS $tid 0 1
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tid 0
+--let $old= $lcp_id
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL wait_lcp $FS $tid 0 $old
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 2: DIH knows no checkpoint, a zero file in slot 0, then in slot 1
+--echo #
+--let $no_lcp= 1
+--let $t= t2a
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL zeros $FS $tid 0 0
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+
+--let $t= t2b
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL zeros $FS $tid 0 1
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+--let $no_lcp= 0
+
+--echo #
+--echo # Test 3: both copies damaged under a DIH checkpoint
+--echo #
+--let $t= t3
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL save $FS $tid 0
+--exec $CTL zeros $FS $tid 0 $free
+--exec $CTL zeros $FS $tid 0 $usable
+--exec $CTL state $FS $tid 0
+--let $want= 4
+--source ndb_lcp_ctl_damaged_stops.inc
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 4: the only copy overwritten with zeros, in slot 0, then in slot 1
+--echo #
+--let $want= 2
+--let $t= t4a
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL save $FS $tid 0
+--exec $CTL zeros $FS $tid 0 0
+--exec $CTL state $FS $tid 0
+--source ndb_lcp_ctl_damaged_stops.inc
+--eval DROP TABLE $t
+
+--let $t= t4b
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 1
+--exec $CTL save $FS $tid 0
+--exec $CTL zeros $FS $tid 0 1
+--exec $CTL state $FS $tid 0
+--source ndb_lcp_ctl_damaged_stops.inc
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 5: the only copy in slot 0 truncated to 0 bytes, then with a wrong
+--echo # table id and a right checksum
+--echo #
+--let $t= t5a
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL save $FS $tid 0
+--exec $CTL empty $FS $tid 0 0
+--exec $CTL state $FS $tid 0
+--source ndb_lcp_ctl_damaged_stops.inc
+--eval DROP TABLE $t
+
+--let $t= t5b
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL save $FS $tid 0
+--exec $CTL wrongid $FS $tid 0 0 0
+--exec $CTL state $FS $tid 0
+--source ndb_lcp_ctl_damaged_stops.inc
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 6: a well-formed only copy with ValidFlag 0 in slot 0, under a DIH
+--echo # checkpoint. Its result is the baseline of the code before the change.
+--echo #
+--let $t= t6
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL invalid $FS $tid 0 0
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source include/ndb_not_readonly.inc
+--eval SELECT COUNT(*) AS rows_after_start FROM $t
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 7: a damaged file of each kind in the free slot beside the usable
+--echo # copy, both layouts; then a checkpoint of the fragment and DROP TABLE
+--echo #
+--let $k= 0
+while ($k < 6)
+{
+  --let $layout= `SELECT $k % 2`
+  --let $kind= `SELECT ELT(FLOOR($k / 2) + 1, 'empty', 'odd', 'wrongid')`
+  --let $t= t7_$k
+  --echo # kind $kind, usable copy in slot $layout
+  --source ndb_lcp_ctl_damaged_setup.inc
+  --source ndb_lcp_ctl_damaged_stop.inc
+  --exec $CTL move $FS $tid 0 $usable $layout
+  --let $bad= `SELECT 1 - $layout`
+  if ($kind == wrongid)
+  {
+    --exec $CTL wrongid $FS $tid 0 $bad $layout
+  }
+  if ($kind != wrongid)
+  {
+    --exec $CTL $kind $FS $tid 0 $bad
+  }
+  --exec $CTL state $FS $tid 0
+  --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+  --source ndb_lcp_ctl_damaged_up.inc
+  --exec $CTL damaged $FS $tid 0
+  --let $old= $lcp_id
+  --exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+  --exec $CTL wait_lcp $FS $tid 0 $old
+  --eval DROP TABLE $t
+  --inc $k
+}
+
+--echo #
+--echo # Test 8: a crash between the open and the write of control file 0 that
+--echo # Restore creates over test 6's fixture; the next start goes on
+--echo #
+--let $t= t8
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL move $FS $tid 0 $usable 0
+--exec $CTL invalid $FS $tid 0 0
+--exec $NDB_MGM -e "1 error 10062" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--exec $CTL waitlog $NDBD_LOG "Error insert 10062: crash between the open and the write of the LCP control file 0 of tab.$tid,0." 1
+--exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source include/ndb_not_readonly.inc
+--eval SELECT COUNT(*) AS rows_after_start FROM $t
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 9: DIH knows no checkpoint and slot 1 holds a copy that is too new;
+--echo # slot 1 is removed and control file 0 is created
+--echo #
+--let $t= t9src
+--source ndb_lcp_ctl_damaged_setup.inc
+--let $src_tid= $tid
+--let $src_slot= $usable
+--let $no_lcp= 1
+--let $t= t9
+--source ndb_lcp_ctl_damaged_setup.inc
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL toonew $FS $tid 0 1 $src_tid $src_slot
+--exec $CTL state $FS $tid 0
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tid 0
+--eval DROP TABLE $t
+--let $no_lcp= 0
+DROP TABLE t9src;

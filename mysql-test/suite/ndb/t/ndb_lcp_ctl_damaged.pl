@@ -1,0 +1,164 @@
+#!/usr/bin/perl
+# Reads and changes the LCP control files of one fragment for
+# ndb_lcp_ctl_damaged.test, with the data node stopped.
+#
+#   ndb_lcp_ctl_damaged.pl <op> <fs dir> <table id> <fragment id> [args]
+#
+# state                  prints "slot0=<state> slot1=<state>" and the count
+#                        of damaged files
+# lcpid                  prints the highest LcpId of a usable copy, else 0
+# wait_lcp <lcpid>       waits up to 120 s for a usable copy with a higher
+#                        LcpId (exit 1 on timeout)
+# usable_slot            prints the slot of the usable copy with the
+#                        highest LcpId
+# save | restore         copies both slots to and from <file>.save
+# rm <slot>              removes a slot
+# zeros <slot>           writes zeros at the length of the other slot's file
+# empty <slot>           writes a 0-byte file
+# odd <slot>             writes the other slot's first 5000 bytes
+# wrongid <slot> <from>  copies <from> into <slot> with TableId + 1000 and the
+#                        checksum fixed
+# invalid <slot>         sets ValidFlag 0 in place, the checksum fixed
+# toonew <slot> <tid> <s> writes the usable control file of table <tid>,
+#                        fragment 0, slot <s> into <slot> as this fragment's, with
+#                        MaxGciWritten 0xFFFFFF00, the checksum fixed
+use strict;
+use warnings;
+
+my ($op, $fs, $tid, $fid, @args) = @ARGV;
+if ($op eq 'waitlog') {
+  # waitlog <file> <pattern> <count>: waits up to 300 s for <count> lines
+  my ($file, $pat, $want) = ($fs, $tid, $fid);
+  for (1 .. 600) {
+    my $n = 0;
+    if (open(my $fh, '<', $file)) { while (<$fh>) { $n++ if /$pat/; } close $fh; }
+    if ($n >= $want) { print "seen $want: $pat\n"; exit 0; }
+    select(undef, undef, undef, 0.5);
+  }
+  print "timeout: fewer than $want lines of $pat\n";
+  exit 1;
+}
+die "usage" unless defined $fid;
+my $HDR = 180;  # sizeof(LCPCtlFile) - sizeof(PartPair)
+
+sub path { my ($s) = @_; return "$fs/LCP/$s/T${tid}F${fid}.ctl"; }
+sub slurp {
+  my ($p) = @_;
+  open(my $fh, '<:raw', $p) or return undef;
+  local $/; my $b = <$fh>; close $fh; return $b // '';
+}
+sub spit {
+  my ($p, $b) = @_;
+  open(my $fh, '>:raw', "$p.tmp") or die "$p: $!";
+  print $fh $b; close $fh or die; rename("$p.tmp", $p) or die "$p: $!";
+}
+sub word { my ($b, $off) = @_; return unpack('N', substr($b, $off, 4)); }
+sub setword { my ($b, $off, $v) = @_; substr($$b, $off, 4) = pack('N', $v); }
+sub fix_checksum {
+  my ($b) = @_;
+  my $npp = word($$b, 48 + 14 * 4);
+  my $words = int(($HDR + 3 * $npp + 3) / 4);
+  setword($b, 48, 0);
+  my $x = 0;
+  $x ^= $_ for unpack("N$words", $$b);
+  setword($b, 48, $x);
+}
+sub state_of {
+  my ($s) = @_;
+  my $b = slurp(path($s));
+  return ('absent') unless defined $b;
+  my $len = length $b;
+  return ('EMPTY') if $len == 0;
+  return ('SHORT') if $len != 4096 && $len != 8192;
+  return ('ZEROS') if $b !~ /[^\0]/;
+  my $npp = word($b, 48 + 14 * 4);
+  return ('BADSUM') if $npp > 2048;
+  my $words = int(($HDR + 3 * $npp + 3) / 4);
+  my $x = 0;
+  $x ^= $_ for unpack("N$words", $b);
+  return ('BADSUM') if $x;
+  return ('BADMAGIC') if substr($b, 0, 8) ne 'NDBBCKUP';
+  return ('WRONGID')
+    if word($b, 56) != $tid || word($b, 60) != $fid;
+  my $valid = word($b, 52);
+  return ($valid ? 'ok' : 'ok-invalid', word($b, 48 + 8 * 4));
+}
+sub other { return $_[0] == 0 ? 1 : 0; }
+
+if ($op eq 'state' || $op eq 'damaged') {
+  my @st = map { (state_of($_))[0] } (0, 1);
+  my $damaged = grep { !/^(absent|ok|ok-invalid)$/ } @st;
+  print "slot0=$st[0] slot1=$st[1] " if $op eq 'state';
+  print "damaged=$damaged\n";
+} elsif ($op eq 'lcpid' || $op eq 'usable_slot') {
+  my ($best, $slot) = (0, -1);
+  for my $s (0, 1) {
+    my ($st, $lcp) = state_of($s);
+    next unless $st eq 'ok';
+    ($best, $slot) = ($lcp, $s) if $lcp > $best;
+  }
+  print $op eq 'lcpid' ? "$best\n" : "$slot\n";
+} elsif ($op eq 'wait_lcp') {
+  my ($old) = @args;
+  for (1 .. 240) {
+    for my $s (0, 1) {
+      my ($st, $lcp) = state_of($s);
+      exit 0 if $st eq 'ok' && $lcp > $old;
+    }
+    select(undef, undef, undef, 0.5);
+  }
+  print "timeout waiting for an LCP above $old\n";
+  exit 1;
+} elsif ($op eq 'save' || $op eq 'restore') {
+  for my $s (0, 1) {
+    my ($from, $to) = $op eq 'save' ? (path($s), path($s) . '.save')
+                                    : (path($s) . '.save', path($s));
+    if (-e $from) { spit($to, slurp($from)); }
+    else { unlink $to; }
+  }
+} elsif ($op eq 'lcpid_inc') {
+  # mysqltest lines for the caller: the highest usable LcpId and its slot
+  my ($best, $slot) = (0, -1);
+  for my $s (0, 1) {
+    my ($st, $lcp) = state_of($s);
+    ($best, $slot) = ($lcp, $s) if $st eq 'ok' && $lcp > $best;
+  }
+  print "let \$lcp_id= $best;\nlet \$usable= $slot;\nlet \$free= " .
+        ($slot == 1 ? 0 : 1) . ";\n";
+} elsif ($op eq 'move') {
+  my ($from, $to) = @args;
+  exit 0 if $from == $to;
+  rename(path($from), path($to)) or die "move: $!";
+} elsif ($op eq 'rm') {
+  unlink path($args[0]);
+} elsif ($op eq 'zeros') {
+  my $len = length(slurp(path(other($args[0]))) // ("\0" x 4096));
+  spit(path($args[0]), "\0" x $len);
+} elsif ($op eq 'empty') {
+  spit(path($args[0]), '');
+} elsif ($op eq 'odd') {
+  my $b = slurp(path(other($args[0]))) or die "no other copy";
+  spit(path($args[0]), substr($b . ("\1" x 5000), 0, 5000));
+} elsif ($op eq 'wrongid') {
+  my ($slot, $from) = @args;
+  my $b = slurp(path($from)) or die "no copy in $from";
+  setword(\$b, 56, $tid + 1000);
+  fix_checksum(\$b);
+  spit(path($slot), $b);
+} elsif ($op eq 'invalid') {
+  my $b = slurp(path($args[0])) or die "no copy";
+  setword(\$b, 52, 0);
+  fix_checksum(\$b);
+  spit(path($args[0]), $b);
+} elsif ($op eq 'toonew') {
+  my ($slot, $src_tid, $src_slot) = @args;
+  my $src = "$fs/LCP/$src_slot/T${src_tid}F0.ctl";
+  my $b = slurp($src) or die "no $src";
+  setword(\$b, 56, $tid);
+  setword(\$b, 60, $fid);
+  setword(\$b, 48 + 7 * 4, 0xFFFFFF00);
+  fix_checksum(\$b);
+  spit(path($slot), $b);
+} else {
+  die "unknown op $op";
+}
