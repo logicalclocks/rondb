@@ -430,8 +430,8 @@ TAPTEST(ndb_version) {
 
   /**
    * User alias support starts per release line, so it does not follow
-   * version order: 26.04.2 sorts above 26.02.18 and lacks it. 26.02.15,
-   * 26.02.16 and 26.02.17 were released without it.
+   * version order: 26.04.2 sorts above 26.02.19 and lacks it. 26.02.15
+   * to 26.02.18 and 26.10.0 to 26.10.2 are without it.
    */
   printf("Testing ndbd_support_user_alias_v2\n");
   OK(ndbd_support_user_alias_v2(NDB_VERSION));
@@ -439,13 +439,16 @@ TAPTEST(ndb_version) {
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 15)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 16)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 17)));
-  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 18)));
+  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 18)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 19)));
   OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 2, 99)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(25, 10, 99)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 4, 2)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 5, 0)));
-  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 1)));
-  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(27, 0, 0)));
+  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 2)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 3)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 99)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(27, 0, 0)));
   OK(!ndbd_support_user_alias_v2(0));
 
   /* Check that this node is compatible with 8.0.13 API and data nodes */
