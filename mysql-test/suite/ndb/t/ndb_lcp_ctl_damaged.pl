@@ -27,8 +27,9 @@
 # wrongid <slot> <from>  copies <from> into <slot> with TableId + 1000 and the
 #                        checksum fixed
 # invalid <slot>         sets ValidFlag 0 in place, the checksum fixed
-# toonew <slot> <tid>    writes the usable control file of table <tid>,
-#                        fragment 0, into <slot> as this fragment's, with
+# toonew <slot> <tid>:<version>  writes the usable control file of table
+#                        <tid>, fragment 0, into <slot> as this fragment's
+#                        (TableId, FragmentId and CreateTableVersion), with
 #                        MaxGciWritten 0xFFFFFF00, the checksum fixed
 use strict;
 use warnings;
@@ -186,15 +187,17 @@ if ($op eq 'none') {
   fix_checksum(\$b);
   spit(path($args[0]), $b);
 } elsif ($op eq 'toonew') {
-  my ($slot, $src_tid) = @args;
-  my $dst_tid = $tid;
-  $tid = $src_tid;
+  my ($slot, $src) = @args;
+  my ($dst_tid, $dst_ver) = ($tid, $ver);
+  ($tid, $ver) = split(/:/, $src);
   my (undef, $src_slot) = usable();
-  die "no usable copy of table $src_tid" if $src_slot < 0;
+  die "no usable copy of table $src" if $src_slot < 0;
   my $b = slurp(path($src_slot));
-  $tid = $dst_tid;
+  ($tid, $ver) = ($dst_tid, $dst_ver);
+  die "toonew needs <id>:<version>" unless defined $ver;
   setword(\$b, 56, $tid);
   setword(\$b, 60, $fid);
+  setword(\$b, 64, $ver);
   setword(\$b, 48 + 7 * 4, 0xFFFFFF00);
   fix_checksum(\$b);
   spit(path($slot), $b);
