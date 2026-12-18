@@ -13475,6 +13475,7 @@ void Backup::lcp_read_ctl_file(Page32Ptr pagePtr, Uint32 bytesRead,
   if (!convert_ctl_page_to_host(lcpCtlFilePtr)) {
     jam();
     lcp_init_ctl_file(pagePtr);
+    return;
   }
   {
     TablePtr tabPtr;
@@ -13530,6 +13531,11 @@ bool Backup::convert_ctl_page_to_host(
     return false;
   }
   /* Magic is written/read as is */
+  if (memcmp(BACKUP_MAGIC, lcpCtlFilePtr->fileHeader.Magic, 8) != 0) {
+    /* A file of zeros passes the checksum; it is not a control file. */
+    jam();
+    return false;
+  }
   lcpCtlFilePtr->fileHeader.BackupVersion =
       ntohl(lcpCtlFilePtr->fileHeader.BackupVersion);
   lcpCtlFilePtr->fileHeader.SectionType =
@@ -13565,7 +13571,6 @@ bool Backup::convert_ctl_page_to_host(
 
   ndbrequire(BackupFormat::NDB_LCP_CTL_FILE_SIZE_BIG >= real_bytes_read);
   ndbrequire(lcpCtlFilePtr->fileHeader.FileType == BackupFormat::LCP_CTL_FILE);
-  ndbrequire(memcmp(BACKUP_MAGIC, lcpCtlFilePtr->fileHeader.Magic, 8) == 0);
   ndbrequire(lcpCtlFilePtr->NumPartPairs <= lcpCtlFilePtr->MaxPartPairs);
   ndbrequire(lcpCtlFilePtr->NumPartPairs > 0);
   Uint32 total_parts;
