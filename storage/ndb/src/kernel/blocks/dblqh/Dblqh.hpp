@@ -5858,8 +5858,15 @@ inline bool Dblqh::is_refresh_frag_access(TcConnectionrec *regTcPtr) {
 }
 
 inline bool Dblqh::is_write_key_frag_access(TcConnectionrec *regTcPtr) {
+  /**
+   * ZINSERT_TTL is a ZINSERT that DBACC found an expired row for. The lock is
+   * acquired again with this operation after a real-time break that loads
+   * the row's disk page (setup_key_pointers), and DBTUP then upgrades it to
+   * write key access to change the ordered indexes.
+   */
   if (regTcPtr->operation == ZWRITE || regTcPtr->operation == ZUNLOCK ||
-      regTcPtr->operation == ZUPDATE || regTcPtr->operation == ZINSERT) {
+      regTcPtr->operation == ZUPDATE || regTcPtr->operation == ZINSERT ||
+      regTcPtr->operation == ZINSERT_TTL) {
     return true;
   }
   return false;

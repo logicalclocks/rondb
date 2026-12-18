@@ -1,0 +1,40 @@
+SET time_zone = '+00:00';
+CREATE LOGFILE GROUP lg_redo
+ADD UNDOFILE 'lg_redo_undofile.dat'
+  INITIAL_SIZE 16M
+UNDO_BUFFER_SIZE 1M
+ENGINE NDB;
+CREATE TABLESPACE ts_redo
+ADD DATAFILE 'ts_redo_datafile.dat'
+  USE LOGFILE GROUP lg_redo
+INITIAL_SIZE 64M
+ENGINE NDB;
+CREATE TABLE t1 (
+id      INT PRIMARY KEY,
+ttl_col DATETIME,
+data    VARCHAR(20),
+d       VARCHAR(200) STORAGE DISK
+) TABLESPACE ts_redo, ENGINE=NDB, COMMENT="NDB_TABLE=TTL=5@ttl_col";
+# --- row A (id=7), expires 5 s from now
+INSERT INTO t1 VALUES (7, NOW(), 'A', 'disk A');
+# --- let A's global checkpoint complete, so that the REDO log the restart
+#     executes starts after A's insert
+# --- force an LCP that holds A, and wait past A's TTL
+# --- INSERT id=7 again: A is expired, so B replaces it, logged in REDO
+INSERT INTO t1 VALUES (7, NOW() + INTERVAL 1 HOUR, 'B', 'disk B');
+SELECT id, data, d FROM t1 WHERE id = 7;
+id	data	d
+7	B	disk B
+# --- system restart: LCP (A), then REDO (B over A)
+# --- B is the row after the restart
+SELECT id, data, d FROM t1 WHERE id = 7;
+id	data	d
+7	B	disk B
+SELECT COUNT(*) = 2 AS all_data_nodes_started
+FROM ndbinfo.nodes WHERE status = 'STARTED';
+all_data_nodes_started
+1
+DROP TABLE t1;
+ALTER TABLESPACE ts_redo DROP DATAFILE 'ts_redo_datafile.dat';
+DROP TABLESPACE ts_redo;
+DROP LOGFILE GROUP lg_redo ENGINE NDB;
