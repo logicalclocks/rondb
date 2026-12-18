@@ -93,8 +93,9 @@ struct ConnectTableDbReq {
     RENAME_TABLE = 3,
     /**
      * DBTC only: the alias databaseId now charges the USER whose object id
-     * travels in tableId. Sent when a USER commits that aliases a restart
-     * rebuilt before it were waiting for.
+     * travels in tableId. A restart can rebuild an alias before its target
+     * USER; when that USER commits, DBDICT sends this once for each alias
+     * that was waiting for it.
      */
     BIND_ALIAS = 4
   };
