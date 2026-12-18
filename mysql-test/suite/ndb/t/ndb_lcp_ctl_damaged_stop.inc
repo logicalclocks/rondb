@@ -9,7 +9,7 @@
 # and the other one).
 if (!$no_lcp)
 {
-  --exec $CTL lcpid_inc $FS $tid 0 > $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
+  --exec $CTL lcpid_inc $FS $tv 0 > $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
   --source $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
   --remove_file $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
 }

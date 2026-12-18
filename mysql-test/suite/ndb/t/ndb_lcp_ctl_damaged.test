@@ -28,31 +28,31 @@
 --let $t= t1a
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 1
---exec $CTL zeros $FS $tid 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 1
+--exec $CTL zeros $FS $tv 0 0
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --let $old= $lcp_id
 --exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
---exec $CTL wait_lcp $FS $tid 0 $old
---exec $CTL damaged $FS $tid 0
+--exec $CTL wait_lcp $FS $tv 0 $old
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 
 --let $t= t1b
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL zeros $FS $tid 0 1
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL zeros $FS $tv 0 1
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --let $old= $lcp_id
 --exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
---exec $CTL wait_lcp $FS $tid 0 $old
---exec $CTL damaged $FS $tid 0
+--exec $CTL wait_lcp $FS $tv 0 $old
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 
 --echo #
@@ -62,23 +62,23 @@
 --let $t= t2a
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL none $FS $tid 0
---exec $CTL zeros $FS $tid 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL none $FS $tv 0
+--exec $CTL zeros $FS $tv 0 0
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 
 --let $t= t2b
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL none $FS $tid 0
---exec $CTL zeros $FS $tid 0 1
---exec $CTL state $FS $tid 0
+--exec $CTL none $FS $tv 0
+--exec $CTL zeros $FS $tv 0 1
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 --let $no_lcp= 0
 
@@ -88,10 +88,10 @@
 --let $t= t3
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL save $FS $tid 0
---exec $CTL zeros $FS $tid 0 $free
---exec $CTL zeros $FS $tid 0 $usable
---exec $CTL state $FS $tid 0
+--exec $CTL save $FS $tv 0
+--exec $CTL zeros $FS $tv 0 $free
+--exec $CTL zeros $FS $tv 0 $usable
+--exec $CTL state $FS $tv 0
 --let $want= 4
 --source ndb_lcp_ctl_damaged_stops.inc
 --eval DROP TABLE $t
@@ -103,20 +103,20 @@
 --let $t= t4a
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL save $FS $tid 0
---exec $CTL zeros $FS $tid 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL save $FS $tv 0
+--exec $CTL zeros $FS $tv 0 0
+--exec $CTL state $FS $tv 0
 --source ndb_lcp_ctl_damaged_stops.inc
 --eval DROP TABLE $t
 
 --let $t= t4b
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 1
---exec $CTL save $FS $tid 0
---exec $CTL zeros $FS $tid 0 1
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 1
+--exec $CTL save $FS $tv 0
+--exec $CTL zeros $FS $tv 0 1
+--exec $CTL state $FS $tv 0
 --source ndb_lcp_ctl_damaged_stops.inc
 --eval DROP TABLE $t
 
@@ -127,20 +127,20 @@
 --let $t= t5a
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL save $FS $tid 0
---exec $CTL empty $FS $tid 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL save $FS $tv 0
+--exec $CTL empty $FS $tv 0 0
+--exec $CTL state $FS $tv 0
 --source ndb_lcp_ctl_damaged_stops.inc
 --eval DROP TABLE $t
 
 --let $t= t5b
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL save $FS $tid 0
---exec $CTL wrongid $FS $tid 0 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL save $FS $tv 0
+--exec $CTL wrongid $FS $tv 0 0 0
+--exec $CTL state $FS $tv 0
 --source ndb_lcp_ctl_damaged_stops.inc
 --eval DROP TABLE $t
 
@@ -151,14 +151,14 @@
 --let $t= t6
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL invalid $FS $tid 0 0
---exec $CTL state $FS $tid 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL invalid $FS $tv 0 0
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
 --source include/ndb_not_readonly.inc
 --eval SELECT COUNT(*) AS rows_after_start FROM $t
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 
 --echo #
@@ -174,23 +174,23 @@ while ($k < 6)
   --echo # kind $kind, usable copy in slot $layout
   --source ndb_lcp_ctl_damaged_setup.inc
   --source ndb_lcp_ctl_damaged_stop.inc
-  --exec $CTL move $FS $tid 0 $usable $layout
+  --exec $CTL move $FS $tv 0 $usable $layout
   --let $bad= `SELECT 1 - $layout`
   if ($kind == wrongid)
   {
-    --exec $CTL wrongid $FS $tid 0 $bad $layout
+    --exec $CTL wrongid $FS $tv 0 $bad $layout
   }
   if ($kind != wrongid)
   {
-    --exec $CTL $kind $FS $tid 0 $bad
+    --exec $CTL $kind $FS $tv 0 $bad
   }
-  --exec $CTL state $FS $tid 0
+  --exec $CTL state $FS $tv 0
   --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
   --source ndb_lcp_ctl_damaged_up.inc
-  --exec $CTL damaged $FS $tid 0
+  --exec $CTL damaged $FS $tv 0
   --let $old= $lcp_id
   --exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
-  --exec $CTL wait_lcp $FS $tid 0 $old
+  --exec $CTL wait_lcp $FS $tv 0 $old
   --eval DROP TABLE $t
   --inc $k
 }
@@ -202,15 +202,15 @@ while ($k < 6)
 --let $t= t8
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL move $FS $tid 0 $usable 0
---exec $CTL invalid $FS $tid 0 0
+--exec $CTL move $FS $tv 0 $usable 0
+--exec $CTL invalid $FS $tv 0 0
 --exec $NDB_MGM -e "1 error 10062" >> $NDB_TOOLS_OUTPUT
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --exec $CTL waitlog $NDBD_LOG "Error insert 10062: crash between the open and the write of the LCP control file 0 of tab.$tid,0." 1
 --exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
 --source include/ndb_not_readonly.inc
 --eval SELECT COUNT(*) AS rows_after_start FROM $t
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 
 --echo #
@@ -219,16 +219,16 @@ while ($k < 6)
 --echo #
 --let $t= t9src
 --source ndb_lcp_ctl_damaged_setup.inc
---let $src_tid= $tid
+--let $src_tv= $tv
 --let $no_lcp= 1
 --let $t= t9
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL toonew $FS $tid 0 1 $src_tid
---exec $CTL state $FS $tid 0
+--exec $CTL toonew $FS $tv 0 1 $src_tv
+--exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tid 0
+--exec $CTL damaged $FS $tv 0
 --eval DROP TABLE $t
 --let $no_lcp= 0
 DROP TABLE t9src;

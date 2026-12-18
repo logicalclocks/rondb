@@ -5,6 +5,6 @@
 # Then the saved files go back, and the next start comes up with every row.
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --exec $CTL waitlog $NDBD_LOG "Damaged LCP control file, tab.$tid,0." $want
---exec $CTL state $FS $tid 0
---exec $CTL restore $FS $tid 0
+--exec $CTL state $FS $tv 0
+--exec $CTL restore $FS $tv 0
 --source ndb_lcp_ctl_damaged_up.inc

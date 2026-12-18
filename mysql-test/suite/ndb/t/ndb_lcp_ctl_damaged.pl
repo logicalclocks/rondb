@@ -2,12 +2,14 @@
 # Reads and changes the LCP control files of one fragment for
 # ndb_lcp_ctl_damaged.test, with the data node stopped.
 #
-#   ndb_lcp_ctl_damaged.pl <op> <fs dir> <table id> <fragment id> [args]
+#   ndb_lcp_ctl_damaged.pl <op> <fs dir> <table id>[:<version>] <fragment id> [args]
+#
+# With a version, a well-formed file of another CreateTableVersion reads as
+# absent: it belongs to a dropped table that had the same id, and Restore
+# removes it as such (restore.cpp, "Found LCP control file from old table").
 #
 # none                   exits 1 unless both slots are absent: the
 #                        fragment has no checkpoint of its own
-# wait_none              waits up to 120 s until both slots are absent
-#                        (exit 1 on timeout)
 # state                  prints "slot0=<state> slot1=<state>" and the count
 #                        of damaged files
 # lcpid                  prints the highest LcpId of a usable copy, else 0
@@ -43,6 +45,8 @@ if ($op eq 'waitlog') {
   exit 1;
 }
 die "usage" unless defined $fid;
+my $ver;
+($tid, $ver) = split(/:/, $tid);
 my $HDR = 180;  # sizeof(LCPCtlFile) - sizeof(PartPair)
 
 sub path { my ($s) = @_; return "$fs/LCP/$s/T${tid}F${fid}.ctl"; }
@@ -84,6 +88,7 @@ sub state_of {
   return ('BADMAGIC') if substr($b, 0, 8) ne 'NDBBCKUP';
   return ('WRONGID')
     if word($b, 56) != $tid || word($b, 60) != $fid;
+  return ('absent') if defined $ver && word($b, 64) != $ver;
   my $valid = word($b, 52);
   return ($valid ? 'ok' : 'ok-invalid', word($b, 48 + 8 * 4));
 }
@@ -98,13 +103,9 @@ sub usable {
 }
 sub other { return $_[0] == 0 ? 1 : 0; }
 
-if ($op eq 'none' || $op eq 'wait_none') {
-  my @st;
-  for (1 .. ($op eq 'none' ? 1 : 240)) {
-    @st = map { join(':', state_of($_)) } (0, 1);
-    exit 0 if $st[0] eq 'absent' && $st[1] eq 'absent';
-    select(undef, undef, undef, 0.5) if $op eq 'wait_none';
-  }
+if ($op eq 'none') {
+  my @st = map { join(':', state_of($_)) } (0, 1);
+  exit 0 if $st[0] eq 'absent' && $st[1] eq 'absent';
   print "has a checkpoint: slot0=$st[0] slot1=$st[1]\n";
   exit 1;
 } elsif ($op eq 'state' || $op eq 'damaged') {
