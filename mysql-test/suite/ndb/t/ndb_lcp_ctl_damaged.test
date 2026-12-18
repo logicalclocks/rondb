@@ -244,4 +244,11 @@ while ($k < 6)
 --eval DROP TABLE $t
 --let $no_lcp= 0
 DROP TABLE t9src;
+# The second MySQL Server connects to the cluster again after the last start
+# at its own pace; MTR's check after the test reads ndbinfo through it.
+--connect(mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1,)
+--connection mysqld2
+--source include/ndb_not_readonly.inc
+--connection default
+--disconnect mysqld2
 --remove_file $NDB_TOOLS_OUTPUT
