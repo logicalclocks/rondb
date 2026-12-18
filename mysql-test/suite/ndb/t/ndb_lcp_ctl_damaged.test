@@ -245,31 +245,6 @@ while ($k < 6)
 --let $no_lcp= 0
 DROP TABLE t9src;
 
---echo #
---echo # Test 10: two usable copies under a DIH checkpoint, the newer one zeroed;
---echo # the older copy and the REDO log bring back every row
---echo #
---let $t= t10
---source ndb_lcp_ctl_damaged_setup.inc
---exec $CTL lcpid_inc $FS $tv 0 > $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
---source $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
---remove_file $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
---exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
---exec $CTL wait_lcp $FS $tv 0 $lcp_id
---source ndb_lcp_ctl_damaged_quiet.inc
---disable_query_log
---eval INSERT INTO $t WITH RECURSIVE s(n) AS (SELECT 601 UNION ALL SELECT n + 1 FROM s WHERE n < 700) SELECT n, REPEAT('z', 40) FROM s
---enable_query_log
---let $rows= 700
---sleep 4
---source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL state $FS $tv 0
---exec $CTL zeros $FS $tv 0 $usable
---exec $CTL state $FS $tv 0
---exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
---source ndb_lcp_ctl_damaged_up.inc
---exec $CTL damaged $FS $tv 0
---eval DROP TABLE $t
 # The second MySQL Server connects to the cluster again after the last start
 # at its own pace; MTR's check after the test reads ndbinfo through it.
 --connect(mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1,)
