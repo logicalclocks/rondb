@@ -218,12 +218,11 @@ while ($k < 6)
 --let $t= t9src
 --source ndb_lcp_ctl_damaged_setup.inc
 --let $src_tid= $tid
---let $src_slot= $usable
 --let $no_lcp= 1
 --let $t= t9
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
---exec $CTL toonew $FS $tid 0 1 $src_tid $src_slot
+--exec $CTL toonew $FS $tid 0 1 $src_tid
 --exec $CTL state $FS $tid 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc

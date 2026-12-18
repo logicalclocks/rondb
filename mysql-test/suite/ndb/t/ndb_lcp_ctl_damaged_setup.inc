@@ -1,7 +1,6 @@
 # Creates table $t with 600 rows: 500 in a completed local checkpoint, then
 # 100 in the REDO log only. With $no_lcp set, no checkpoint is taken, so
-# DIH knows none for the fragment. Sets $tid, $rows and, after a checkpoint,
-# $lcp_id, $usable and $free (the slot of the usable copy and the other one).
+# DIH knows none for the fragment. Sets $tid and $rows.
 --disable_query_log
 --eval CREATE TABLE $t (a INT PRIMARY KEY, b VARCHAR(64)) ENGINE=ndbcluster
 --eval INSERT INTO $t WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 500) SELECT n, REPEAT('x', 40) FROM s
@@ -16,9 +15,3 @@ if (!$no_lcp)
 --enable_query_log
 # The REDO rows are in a completed global checkpoint before the stop.
 --sleep 4
-if (!$no_lcp)
-{
-  --exec $CTL lcpid_inc $FS $tid 0 > $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
-  --source $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
-  --remove_file $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
-}

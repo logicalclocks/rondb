@@ -19,8 +19,8 @@
 # wrongid <slot> <from>  copies <from> into <slot> with TableId + 1000 and the
 #                        checksum fixed
 # invalid <slot>         sets ValidFlag 0 in place, the checksum fixed
-# toonew <slot> <tid> <s> writes the usable control file of table <tid>,
-#                        fragment 0, slot <s> into <slot> as this fragment's, with
+# toonew <slot> <tid>    writes the usable control file of table <tid>,
+#                        fragment 0, into <slot> as this fragment's, with
 #                        MaxGciWritten 0xFFFFFF00, the checksum fixed
 use strict;
 use warnings;
@@ -83,6 +83,15 @@ sub state_of {
   my $valid = word($b, 52);
   return ($valid ? 'ok' : 'ok-invalid', word($b, 48 + 8 * 4));
 }
+# The highest LcpId of a usable copy and its slot, else (0, -1).
+sub usable {
+  my ($best, $slot) = (0, -1);
+  for my $s (0, 1) {
+    my ($st, $lcp) = state_of($s);
+    ($best, $slot) = ($lcp, $s) if $st eq 'ok' && $lcp > $best;
+  }
+  return ($best, $slot);
+}
 sub other { return $_[0] == 0 ? 1 : 0; }
 
 if ($op eq 'state' || $op eq 'damaged') {
@@ -91,12 +100,7 @@ if ($op eq 'state' || $op eq 'damaged') {
   print "slot0=$st[0] slot1=$st[1] " if $op eq 'state';
   print "damaged=$damaged\n";
 } elsif ($op eq 'lcpid' || $op eq 'usable_slot') {
-  my ($best, $slot) = (0, -1);
-  for my $s (0, 1) {
-    my ($st, $lcp) = state_of($s);
-    next unless $st eq 'ok';
-    ($best, $slot) = ($lcp, $s) if $lcp > $best;
-  }
+  my ($best, $slot) = usable();
   print $op eq 'lcpid' ? "$best\n" : "$slot\n";
 } elsif ($op eq 'wait_lcp') {
   my ($old) = @args;
@@ -118,11 +122,7 @@ if ($op eq 'state' || $op eq 'damaged') {
   }
 } elsif ($op eq 'lcpid_inc') {
   # mysqltest lines for the caller: the highest usable LcpId and its slot
-  my ($best, $slot) = (0, -1);
-  for my $s (0, 1) {
-    my ($st, $lcp) = state_of($s);
-    ($best, $slot) = ($lcp, $s) if $st eq 'ok' && $lcp > $best;
-  }
+  my ($best, $slot) = usable();
   print "let \$lcp_id= $best;\nlet \$usable= $slot;\nlet \$free= " .
         ($slot == 1 ? 0 : 1) . ";\n";
 } elsif ($op eq 'move') {
@@ -151,9 +151,13 @@ if ($op eq 'state' || $op eq 'damaged') {
   fix_checksum(\$b);
   spit(path($args[0]), $b);
 } elsif ($op eq 'toonew') {
-  my ($slot, $src_tid, $src_slot) = @args;
-  my $src = "$fs/LCP/$src_slot/T${src_tid}F0.ctl";
-  my $b = slurp($src) or die "no $src";
+  my ($slot, $src_tid) = @args;
+  my $dst_tid = $tid;
+  $tid = $src_tid;
+  my (undef, $src_slot) = usable();
+  die "no usable copy of table $src_tid" if $src_slot < 0;
+  my $b = slurp(path($src_slot));
+  $tid = $dst_tid;
   setword(\$b, 56, $tid);
   setword(\$b, 60, $fid);
   setword(\$b, 48 + 7 * 4, 0xFFFFFF00);
