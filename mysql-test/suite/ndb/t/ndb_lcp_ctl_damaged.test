@@ -149,6 +149,11 @@
 --echo # Test 6: a well-formed only copy with ValidFlag 0 in slot 0, under a DIH
 --echo # checkpoint. Its result is the baseline of the code before the change.
 --echo #
+# Restore uses no checkpoint here and runs the REDO log from the GCI DIH
+# keeps for the fragment, so the 500 rows of the checkpoint come back only
+# when they were committed at or after it: 3 runs in 10 on the code before
+# the change and on the fix alike lost them. The 100 REDO-only rows always
+# come back, and control file 0 is well-formed after the start.
 --let $t= t6
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
@@ -158,8 +163,8 @@
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
 --source include/ndb_not_readonly.inc
---eval SELECT COUNT(*) AS rows_after_start FROM $t
---exec $CTL damaged $FS $tv 0
+--eval SELECT COUNT(*) BETWEEN 100 AND 600 AS redo_rows_back FROM $t
+--exec $CTL state $FS $tv 0
 --eval DROP TABLE $t
 
 --echo #
@@ -200,6 +205,7 @@ while ($k < 6)
 --echo # Test 8: a crash between the open and the write of control file 0 that
 --echo # Restore creates over test 6's fixture; the next start goes on
 --echo #
+# The rows come back as in test 6.
 --let $t= t8
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
@@ -210,8 +216,8 @@ while ($k < 6)
 --exec $CTL waitlog $NDBD_LOG "Error insert 10062: crash between the open and the write of the LCP control file 0 of tab.$tid,0." 1
 --exec $NDB_WAITER --wait-nodes=1 --timeout=300 >> $NDB_TOOLS_OUTPUT
 --source include/ndb_not_readonly.inc
---eval SELECT COUNT(*) AS rows_after_start FROM $t
---exec $CTL damaged $FS $tv 0
+--eval SELECT COUNT(*) BETWEEN 100 AND 600 AS redo_rows_back FROM $t
+--exec $CTL state $FS $tv 0
 --eval DROP TABLE $t
 
 --echo #
