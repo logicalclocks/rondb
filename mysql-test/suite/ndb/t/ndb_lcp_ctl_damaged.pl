@@ -4,6 +4,8 @@
 #
 #   ndb_lcp_ctl_damaged.pl <op> <fs dir> <table id> <fragment id> [args]
 #
+# none                   exits 1 unless both slots are absent: the
+#                        fragment has no checkpoint of its own
 # state                  prints "slot0=<state> slot1=<state>" and the count
 #                        of damaged files
 # lcpid                  prints the highest LcpId of a usable copy, else 0
@@ -94,7 +96,12 @@ sub usable {
 }
 sub other { return $_[0] == 0 ? 1 : 0; }
 
-if ($op eq 'state' || $op eq 'damaged') {
+if ($op eq 'none') {
+  my @st = map { (state_of($_))[0] } (0, 1);
+  exit 0 if $st[0] eq 'absent' && $st[1] eq 'absent';
+  print "has a checkpoint: slot0=$st[0] slot1=$st[1]\n";
+  exit 1;
+} elsif ($op eq 'state' || $op eq 'damaged') {
   my @st = map { (state_of($_))[0] } (0, 1);
   my $damaged = grep { !/^(absent|ok|ok-invalid)$/ } @st;
   print "slot0=$st[0] slot1=$st[1] " if $op eq 'state';

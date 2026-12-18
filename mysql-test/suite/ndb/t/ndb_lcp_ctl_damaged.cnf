@@ -15,3 +15,6 @@ ndbd=
 PartitionsPerNode=1
 ThreadConfig=main,rep,recv,ldm={count=1}
 StopOnError=0
+# Checkpoints start only by dump 7099: a background checkpoint after a
+# table's create would give a table meant to have none its own control file.
+TimeBetweenLocalCheckpoints=31

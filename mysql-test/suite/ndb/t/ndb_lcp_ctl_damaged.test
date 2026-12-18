@@ -62,6 +62,7 @@
 --let $t= t2a
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL none $FS $tid 0
 --exec $CTL zeros $FS $tid 0 0
 --exec $CTL state $FS $tid 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
@@ -72,6 +73,7 @@
 --let $t= t2b
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
+--exec $CTL none $FS $tid 0
 --exec $CTL zeros $FS $tid 0 1
 --exec $CTL state $FS $tid 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
