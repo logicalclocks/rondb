@@ -19,6 +19,7 @@
 
 --let $FS= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndb_1_fs
 --let $NDBD_LOG= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndbd.log
+--let $CLUSTER_LOG= $MYSQLTEST_VARDIR/mysql_cluster.1/ndb_mgmd.1/ndb_2_cluster.log
 --let $CTL= perl $MYSQL_TEST_DIR/suite/ndb/t/ndb_lcp_ctl_damaged.pl
 --let $no_lcp= 0
 

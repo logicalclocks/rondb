@@ -10,6 +10,8 @@
 #
 # none                   exits 1 unless both slots are absent: the
 #                        fragment has no checkpoint of its own
+# lcp_idle <cluster log> waits up to 120 s until the last local checkpoint
+#                        started has completed (no fs, table or fragment)
 # state                  prints "slot0=<state> slot1=<state>" and the count
 #                        of damaged files
 # lcpid                  prints the highest LcpId of a usable copy, else 0
@@ -42,6 +44,25 @@ if ($op eq 'waitlog') {
     select(undef, undef, undef, 0.5);
   }
   print "timeout: fewer than $want lines of $pat\n";
+  exit 1;
+}
+if ($op eq 'lcp_idle') {
+  # lcp_idle <cluster log>: waits up to 120 s until the last local checkpoint
+  # started has completed
+  my $file = $fs;
+  for (1 .. 240) {
+    my ($started, $completed) = (0, 0);
+    if (open(my $fh, '<', $file)) {
+      while (<$fh>) {
+        $started = $1 if /Local checkpoint (\d+) started/ && $1 > $started;
+        $completed = $1 if /Local checkpoint (\d+) completed/ && $1 > $completed;
+      }
+      close $fh;
+    }
+    exit 0 if $completed >= $started;
+    select(undef, undef, undef, 0.5);
+  }
+  print "timeout: a local checkpoint still runs\n";
   exit 1;
 }
 die "usage" unless defined $fid;

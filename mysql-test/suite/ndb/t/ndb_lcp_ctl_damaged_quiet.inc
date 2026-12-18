@@ -1,9 +1,8 @@
-# Waits until DIH runs no local checkpoint: every table's LCP status is
-# TLS_COMPLETED (3, Dbdih.hpp). A table created while a checkpoint runs can
-# be covered by it, and an earlier test's checkpoint can still run after its
-# own table's control file is written.
-let $wait_condition=
-  SELECT COUNT(*) = 0 FROM ndbinfo.table_distribution_status
-  WHERE tab_status = 1 AND tab_lcp_status <> 3;
---let $explicit_default_wait_timeout= 120
---source include/wait_condition.inc
+# Waits until no local checkpoint runs: the last "Local checkpoint <n>
+# started" line of the cluster log has its "completed" line. A table created
+# while a checkpoint runs is covered by it. ndbinfo's tab_lcp_status missed a
+# checkpoint that had started 60 ms earlier, while the start is in the cluster
+# log within milliseconds, so one second first lets a start that came just
+# before show there.
+--sleep 1
+--exec $CTL lcp_idle $CLUSTER_LOG
