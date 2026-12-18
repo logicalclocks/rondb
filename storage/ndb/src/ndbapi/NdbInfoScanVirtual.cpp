@@ -435,15 +435,24 @@ class VirtualScanContext {
     return m_ndbtab;
   }
 
+  /* Fetch the source table of a blob table list element, after getTable() has
+     returned null for it. It is held in m_ndbtab like a table from getTable(),
+     so that the next fetch or the destructor releases it.
+  */
+  const NdbDictionary::Table *getBlobSourceTable(
+      const DictionaryList::Element *el, BlobSource &blob) {
+    assert(m_ndbtab == nullptr);
+    m_ndbtab = getSourceTable(el->name, blob);
+    return m_ndbtab;
+  }
+
   /* If table is a blob table, Dictionary::getTableGlobal() has returned null.
      Try to follow path from table name back through source to blob table.
      For proper cache management, leave m_ndbtab pointing to source table.
   */
   const NdbDictionary::Table *getBlobTable(const DictionaryList::Element *el) {
     BlobSource blob;
-    assert(m_ndbtab == nullptr);
-    m_ndbtab = getSourceTable(el->name, blob);
-    if (m_ndbtab) {
+    if (getBlobSourceTable(el, blob)) {
       const NdbDictionary::Column *col = m_ndbtab->getColumn(blob.col_id);
       if (col) return col->getBlobTable();
     }
@@ -1551,7 +1560,7 @@ class BlobsTable : public VirtualTable {
     do {
       elem = ctx->nextInList();
       if (elem == nullptr) return 0;  // end of list
-      t = ctx->getTable(elem) ? nullptr : ctx->getSourceTable(elem->name, blob);
+      t = ctx->getTable(elem) ? nullptr : ctx->getBlobSourceTable(elem, blob);
     } while (t == nullptr);
 
     const NdbDictionary::Column *col = t->getColumn(blob.col_id);
