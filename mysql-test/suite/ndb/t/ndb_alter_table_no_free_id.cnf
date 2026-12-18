@@ -1,0 +1,8 @@
+!include ../my.cnf
+
+# The pool of table object ids is the sum of these three. It must exceed 127,
+# the entries of one schema file page.
+[cluster_config.1]
+MaxNoOfTables=180
+MaxNoOfOrderedIndexes=8
+MaxNoOfUniqueHashIndexes=8
