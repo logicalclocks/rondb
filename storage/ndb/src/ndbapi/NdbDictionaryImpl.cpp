@@ -7333,6 +7333,7 @@ int NdbDictInterface::unpackListTables(NdbDictionary::Dictionary::List &list,
       }
       memcpy(otherName, tableNames, size);
       if (!(objectName = BaseString(otherName))) {
+        delete[] otherName;
         m_error.code = 4000;
         return -1;
       }

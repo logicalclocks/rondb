@@ -11293,6 +11293,7 @@ int rename_table_impl(THD *thd, Ndb *ndb,
                             index->getName()));
         // Drop old index
         dict->dropIndexGlobal(*index);
+        dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
       }
     }
   }
