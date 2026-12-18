@@ -15,3 +15,6 @@ ndbd=
 PartitionsPerNode=1
 ThreadConfig=main,rep,recv,ldm={count=1}
 StopOnError=0
+# The angel waits this long before it starts the node again after a failed
+# start, so the test puts the files back before the third start reads them.
+StartFailRetryDelay=10

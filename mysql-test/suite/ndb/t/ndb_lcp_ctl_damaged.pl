@@ -35,12 +35,29 @@ use strict;
 use warnings;
 
 my ($op, $fs, $tid, $fid, @args) = @ARGV;
+if ($op eq 'mark') {
+  # mark <file> <mark file>: writes the file's current size to <mark file>
+  open(my $fh, '>', $tid) or die "$tid: $!";
+  print $fh (-s $fs // 0), "\n";
+  close $fh;
+  exit 0;
+}
 if ($op eq 'waitlog') {
-  # waitlog <file> <pattern> <count>: waits up to 300 s for <count> lines
+  # waitlog <file> <pattern> <count> [<mark file>]: waits up to 300 s for
+  # <count> lines, counting only past the size <mark file> holds
   my ($file, $pat, $want) = ($fs, $tid, $fid);
+  my $from = 0;
+  if (@args) {
+    open(my $mh, '<', $args[0]) or die "$args[0]: $!";
+    $from = <$mh>; close $mh; chomp $from;
+  }
   for (1 .. 600) {
     my $n = 0;
-    if (open(my $fh, '<', $file)) { while (<$fh>) { $n++ if /$pat/; } close $fh; }
+    if (open(my $fh, '<', $file)) {
+      seek($fh, $from, 0);
+      while (<$fh>) { $n++ if /$pat/; }
+      close $fh;
+    }
     if ($n >= $want) { print "seen $want: $pat\n"; exit 0; }
     select(undef, undef, undef, 0.5);
   }
