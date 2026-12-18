@@ -1,0 +1,22 @@
+CREATE DATABASE lifetime;
+CREATE TABLE lifetime.t (a INT PRIMARY KEY, c INT NOT NULL) ENGINE ndb;
+INSERT INTO lifetime.t VALUES (1,1),(2,2),(3,3);
+CREATE USER 'lena'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON lifetime.* TO 'lena'@'%';
+# A transaction tagged with the alias lena reads by primary key.
+BEGIN;
+SELECT c FROM lifetime.t WHERE a = 1;
+c
+1
+# The alias and its USER are dropped, and two new USERs take the
+# freed ids.
+lena_x1 takes lena_rl's id
+lena_x2 takes the alias lena's id
+# The open transaction reads again and commits.
+SELECT c FROM lifetime.t WHERE a = 2;
+c
+2
+COMMIT;
+# Cleanup
+DROP USER 'lena'@'%';
+DROP DATABASE lifetime;

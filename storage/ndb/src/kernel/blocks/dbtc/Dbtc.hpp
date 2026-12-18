@@ -1194,6 +1194,14 @@ class Dbtc : public SimulatedBlock {
     Uint8 singleUserMode;
     Uint8 m_pre_commit_pass;
     Uint8 m_count_parallel_transactions;
+    /**
+     * Set when the transaction holds its own m_api_ref_count on
+     * m_parallel_transactions_db, which keeps a DATABASE QUOTA DROP from
+     * releasing that record before the count is given back. A transaction
+     * charged to a USER counts on its table's database, a record that
+     * m_queuedDatabasePtrI does not hold.
+     */
+    Uint8 m_parallel_transactions_ref;
 
     // number of on-going cascading scans (FK child scans) at a transaction.
     Uint8 cascading_scans_count;
@@ -1382,15 +1390,17 @@ class Dbtc : public SimulatedBlock {
     QueueRecord *m_last_queued_req;
 
     /**
-     * The rate limit user of the transaction: the user id and version that
-     * the request starting the transaction named, m_user_id RNIL when it
-     * named none.  See set_trans_user.  Every request of the transaction
-     * is accounted to this user, also one that names none, and one that
-     * names another user aborts the transaction.
+     * The rate limit user of the transaction: the id and version of the
+     * USER that the id the request starting the transaction named
+     * resolves to, the target when it names a USER ALIAS, m_user_id RNIL
+     * when it named none or an id that does not resolve.  See
+     * set_trans_user.  Every request of the transaction is accounted to
+     * this USER, also one that names none, and one that names another
+     * USER aborts the transaction.
      * m_queuedDatabasePtrI cannot stand in for it: releaseDirtyRead
-     * releases it when a dirty read completes with nothing else
-     * outstanding, while later operations of the transaction may still
-     * wait in the rate queue.
+     * releases it when a dirty read is sent with nothing else of the
+     * transaction outstanding or queued, so it can be unset between two
+     * batches of the transaction.
      */
     Uint32 m_user_id;
     Uint32 m_user_id_version;
@@ -3093,6 +3103,8 @@ class Dbtc : public SimulatedBlock {
       m_is_memory_quota_exceeded(false),
       m_is_disk_quota_exceeded(false),
       m_is_user(false),
+      m_is_alias(false),
+      m_alias_target_id(RNIL),
       m_current_in_memory_size8k(0),
       m_current_disk_space_size32k(0),
       m_current_used_rate_us(0),
@@ -3132,6 +3144,13 @@ class Dbtc : public SimulatedBlock {
     bool m_is_memory_quota_exceeded;
     bool m_is_disk_quota_exceeded;
     bool m_is_user;
+    /**
+     * A USER ALIAS is a user record with no budget: transactions tagged
+     * with it are charged to the USER with object id m_alias_target_id,
+     * RNIL while DBDICT has no USER of the target's name.
+     */
+    bool m_is_alias;
+    Uint32 m_alias_target_id;
 
     NDB_TICKS m_last_rate_decrement;
 
@@ -3319,7 +3338,8 @@ class Dbtc : public SimulatedBlock {
       require(ok);
     }
 
-    bool startNewTransactionAllowed(Uint32 &transactions, bool &count)
+    bool startNewTransactionAllowed(Uint32 &transactions, bool &count,
+                                    bool quotas_active)
     {
       /* Runs on global database instance */
       if (m_max_parallel_transactions == 0)
@@ -3328,7 +3348,13 @@ class Dbtc : public SimulatedBlock {
       }
       NdbMutex_Lock(theDatabaseConcurrentTransactionMutex);
       transactions = m_current_parallel_transactions;
-      if (m_current_parallel_transactions < m_max_parallel_transactions)
+      /**
+       * With quotas off the transaction is still counted, so the count is
+       * right when they are switched on again, and its release, which
+       * always decrements, finds it counted.
+       */
+      if (m_current_parallel_transactions < m_max_parallel_transactions ||
+          !quotas_active)
       {
         m_current_parallel_transactions++;
         NdbMutex_Unlock(theDatabaseConcurrentTransactionMutex);
@@ -3376,11 +3402,39 @@ class Dbtc : public SimulatedBlock {
   typedef DatabaseRecord_hash::Iterator DatabaseRecordIterator;
   DatabaseRecord_pool m_databaseRecordPool;
   DatabaseRecord_hash m_databaseRecordHash;
+  bool resolve_user(Uint32 user_id,
+                    Uint32 user_id_version,
+                    DatabaseRecordPtr &userPtr);
+  void user_record(Uint32 user_id,
+                   Uint32 user_id_version,
+                   Uint64 tableDatabaseRecord,
+                   DatabaseRecordPtr &dbPtr);
   RSS_AP_SNAPSHOT(m_databaseRecordPool);
   NDB_TICKS m_last_database_check_time;
   Uint32 m_max_database_id;
   bool m_rate_limit_supported;
   void set_rate_limit_supported();
+  /**
+   * ActivateRateLimits, from the configuration at start and from CMVMI's
+   * DUMP TcSetRateLimitsActive since. While it is 0 no rate usage reaches
+   * the database records, so no request is refused or delayed for a rate;
+   * while a rate queue that was filled before the switch drains, new
+   * requests for that database still pass through it, with no wait.
+   */
+  Uint32 m_rate_limits_active;
+  /**
+   * ActivateQuotas, from the configuration at start and from CMVMI's DUMP
+   * TcSetQuotasActive since. While it is 0 no request is refused for a
+   * memory, disk, transaction size or parallel transactions quota; memory
+   * and disk usage and the parallel transactions are still counted.
+   */
+  Uint32 m_quotas_active;
+  /**
+   * READ_CONFIG has set m_rate_limits_active, m_quotas_active and the
+   * database hash.
+   */
+  bool m_rate_limits_configured;
+  void stop_rate_limiting(Signal*);
   void send_queued_query(Signal*, QueueRecord*);
   void handleBackgroundRateQueues(Signal*, Uint32 databaseId);
   void handleBackgroundRateLimits(Signal*, Uint32 nextDatabaseId);
@@ -3397,7 +3451,12 @@ class Dbtc : public SimulatedBlock {
                          Uint32,
                          Uint32,
                          int);
-  void release_count_parallel_transactions(ApiConnectRecord*);
+  void release_count_parallel_transactions(Signal*, ApiConnectRecord*);
+  Uint32 check_operation_quotas(ApiConnectRecord*,
+                                DatabaseRecord *chargedDb,
+                                DatabaseRecord *tableDb,
+                                bool is_disk_based,
+                                Uint32 op_type);
   bool getAllowStartTransaction(NodeId nodeId,
                                 Uint32 table_single_user_mode,
                                 bool is_committed_read,
@@ -3405,6 +3464,7 @@ class Dbtc : public SimulatedBlock {
                                 DatabaseRecordPtr) const;
   void release_api_ref(Signal*, ApiConnectRecordPtr, Uint32);
   void release_api_ref(Signal*, ApiConnectRecordPtr, DatabaseRecordPtr, Uint32);
+  void release_api_ref_if_unqueued(Signal*, ApiConnectRecordPtr, Uint32);
   void check_drop_db_conf(Signal*, DatabaseRecordPtr);
   void release_database_record(Signal*, DatabaseRecordPtr);
   void send_drop_db_conf(Signal*, DatabaseRecordPtr, Uint32);
@@ -3767,6 +3827,10 @@ public:
   {
     return sizeof(struct TableRecord) + sizeof(struct TcIndexData);
   }
+  static size_t getDatabaseRecordSize()
+  {
+    return sizeof(struct DatabaseRecord);
+  }
   static size_t getTriggerRecordSize()
   {
     return sizeof(struct TcDefinedTriggerData);
@@ -3784,6 +3848,26 @@ inline void Dbtc::checkPoolShrinkNeed(const Uint32 pool_index,
 #endif
   if (pool.may_shrink()) {
     sendPoolShrink(pool_index);
+  }
+}
+
+/**
+ * The record a request is charged to: the USER that user_id resolves to
+ * (resolve_user), or the table's database record when it names none or
+ * one that does not resolve, as an unknown name runs. An id that does not
+ * resolve is no error: an API whose user id cache has not yet seen a drop
+ * sends one, and a transaction runs on its USER across a USER DROP
+ * between its statements, whose completed dirty reads release the
+ * reference that holds a drop back (releaseDirtyRead), also when the id
+ * is then reused.
+ */
+inline void Dbtc::user_record(Uint32 user_id,
+                              Uint32 user_id_version,
+                              Uint64 tableDatabaseRecord,
+                              DatabaseRecordPtr &dbPtr) {
+  if (!resolve_user(user_id, user_id_version, dbPtr)) {
+    dbPtr.i = tableDatabaseRecord;
+    dbPtr.p = nullptr;
   }
 }
 

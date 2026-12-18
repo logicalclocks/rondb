@@ -1,0 +1,183 @@
+>>> get quotas active
+<<< get quotas active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+#
+# 1. Max transaction size.
+#
+CREATE DATABASE qa_size;
+CREATE TABLE qa_size.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO qa_size.t1 VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+ERROR HY000: Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_size.t1 VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+>>> get quotas active
+<<< get quotas active reply
+<<< result: Ok
+<<< active: 0
+<<< 
+>>> set quotas active
+>>> active: 1
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_size.t1 VALUES (6,0),(7,0),(8,0),(9,0),(10,0);
+ERROR HY000: Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+SELECT COUNT(*) FROM qa_size.t1;
+COUNT(*)
+5
+#
+# 2. Max parallel transactions.
+#
+CREATE DATABASE qa_par;
+CREATE TABLE qa_par.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+BEGIN;
+INSERT INTO t1 VALUES (1,0);
+BEGIN;
+INSERT INTO t1 VALUES (2,0);
+BEGIN;
+INSERT INTO t1 VALUES (3,0);
+BEGIN;
+INSERT INTO t1 VALUES (4,0);
+ERROR HY000: Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+ROLLBACK;
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+BEGIN;
+INSERT INTO t1 VALUES (4,0);
+BEGIN;
+INSERT INTO t1 VALUES (5,0);
+>>> set quotas active
+>>> active: 1
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+BEGIN;
+INSERT INTO t1 VALUES (6,0);
+ERROR HY000: Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+ROLLBACK;
+COMMIT;
+COMMIT;
+COMMIT;
+COMMIT;
+COMMIT;
+INSERT INTO t1 VALUES (6,0);
+SELECT a FROM qa_par.t1 ORDER BY a;
+a
+1
+2
+3
+4
+5
+6
+#
+# 3. Memory: rows of 19000 bytes until the database is over 115% of
+#    its 2 MB.
+#
+CREATE DATABASE qa_mem;
+CREATE TABLE qa_mem.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+CHARACTER SET latin1;
+INSERT INTO qa_mem.t1 VALUES (0, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_mem.t1 VALUES (0, REPEAT('a', 19000));
+UPDATE qa_mem.t1 SET b = REPEAT('b', 19000) WHERE a = 1;
+>>> set quotas active
+>>> active: 1
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_mem.t1 VALUES (-1, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+UPDATE qa_mem.t1 SET b = REPEAT('c', 19000) WHERE a = 1;
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+SELECT a, LEFT(b, 1) FROM qa_mem.t1 WHERE a IN (-1, 0, 1) ORDER BY a;
+a	LEFT(b, 1)
+0	a
+1	b
+#
+# 4. Disk: one extent of 400 MB for each table, of one fragment. The
+#    datafile's first pages are its header, so 2000 MB holds four.
+#
+CREATE LOGFILE GROUP qa_lg ADD UNDOFILE 'qa_undo.dat'
+  INITIAL_SIZE 16M UNDO_BUFFER_SIZE 1M ENGINE ndb;
+CREATE TABLESPACE qa_ts ADD DATAFILE 'qa_data.dat' USE LOGFILE GROUP qa_lg
+EXTENT_SIZE 400M INITIAL_SIZE 2000M ENGINE ndb;
+CREATE DATABASE qa_disk;
+CREATE TABLE qa_disk.t1 (a INT PRIMARY KEY, b INT STORAGE DISK)
+TABLESPACE qa_ts ENGINE ndb
+COMMENT="NDB_TABLE=PARTITION_BALANCE=FOR_RA_BY_NODE";
+CREATE TABLE qa_disk.t2 LIKE qa_disk.t1;
+CREATE TABLE qa_disk.t3 LIKE qa_disk.t1;
+CREATE TABLE qa_disk.t4 LIKE qa_disk.t1;
+INSERT INTO qa_disk.t1 VALUES (1,0);
+INSERT INTO qa_disk.t2 VALUES (1,0);
+INSERT INTO qa_disk.t3 VALUES (1,0);
+SELECT TOTAL_EXTENTS, TOTAL_EXTENTS - FREE_EXTENTS AS used_extents
+FROM INFORMATION_SCHEMA.FILES
+WHERE FILE_TYPE = 'DATAFILE' AND FILE_NAME LIKE '%qa_data.dat';
+TOTAL_EXTENTS	used_extents
+5	3
+INSERT INTO qa_disk.t1 VALUES (2,0);
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_disk.t1 VALUES (2,0);
+INSERT INTO qa_disk.t4 VALUES (1,0);
+SELECT TOTAL_EXTENTS, TOTAL_EXTENTS - FREE_EXTENTS AS used_extents
+FROM INFORMATION_SCHEMA.FILES
+WHERE FILE_TYPE = 'DATAFILE' AND FILE_NAME LIKE '%qa_data.dat';
+TOTAL_EXTENTS	used_extents
+5	4
+>>> set quotas active
+>>> active: 1
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qa_disk.t1 VALUES (3,0);
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+INSERT INTO qa_disk.t4 VALUES (2,0);
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+>>> get quotas active
+<<< get quotas active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+DROP DATABASE qa_disk;
+ALTER TABLESPACE qa_ts DROP DATAFILE 'qa_data.dat';
+DROP TABLESPACE qa_ts;
+DROP LOGFILE GROUP qa_lg ENGINE ndb;
+DROP DATABASE qa_mem;
+DROP DATABASE qa_par;
+DROP DATABASE qa_size;

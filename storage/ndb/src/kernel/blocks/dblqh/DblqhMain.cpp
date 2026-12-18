@@ -2463,6 +2463,9 @@ void Dblqh::execREAD_CONFIG_REQ(Signal *signal) {
   ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_RATE_LIMITS, 
                             &m_rate_limits_active);
 
+  m_quotas_active = 1;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_QUOTAS, &m_quotas_active);
+
   Uint64 log_page_size = globalData.theRedoBuffer;
 
   c_max_scan_direct_count = ZMAX_SCAN_DIRECT_COUNT;
@@ -5687,7 +5690,7 @@ bool Dblqh::is_disk_quota_exceeded(Uint32 tableId, EmulatedJamBuffer *jamBuf) {
     DatabaseRecordPtr dbPtr;
     dbPtr.i = tabPtr.p->databaseRecord;
     ndbrequire(m_databaseRecordPool.getPtr(dbPtr));
-    if (unlikely(dbPtr.p->m_is_disk_quota_exceeded)) {
+    if (unlikely(dbPtr.p->m_is_disk_quota_exceeded && m_quotas_active)) {
       thrjam(jamBuf);
       return true;
     }
@@ -6086,10 +6089,18 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
    * execCONNECT_TABLE_DB_REQ) appends to this buffer from any thread under
    * the database hash mutex, so the drain holds it too: an append landing
    * between the count read and the reset below would otherwise be wiped
-   * unsent. */
+   * unsent. This runs at every execSEND_PACKED, so the mutex is taken only
+   * when a report is buffered or a record deferred; one appended after this
+   * check is sent at the next execSEND_PACKED, like one appended after the
+   * drain. */
+  if (m_num_send_database_quota_rep.load(std::memory_order_relaxed) == 0 &&
+      m_num_deferred_quota_reports.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
-  Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
+  Uint32 num_send_database_quota_rep =
+      m_num_send_database_quota_rep.load(std::memory_order_relaxed);
 #ifdef DEBUG_RATE_SEND
   if (num_send_database_quota_rep > 0) {
     DEB_RATE_SEND(("(%u) Send %u DATABASE_QUOTA_REP signals",
@@ -6114,7 +6125,7 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
     sendSignal(ref, GSN_DATABASE_QUOTA_REP, signal,
                DatabaseQuotaRep::SignalLength, JBB);
   }
-  m_num_send_database_quota_rep = 0;
+  m_num_send_database_quota_rep.store(0, std::memory_order_relaxed);
   if (unlikely(m_num_deferred_quota_reports > 0)) {
     /* Reports the full buffer turned away: appended now, into the emptied
      * buffer, and sent at the next drain. The walk resumes at the bucket
@@ -10145,7 +10156,7 @@ void Dblqh::execLQHKEYREQ(Signal *signal) {
       DatabaseRecordPtr dbPtr;
       dbPtr.i = tabptr.p->databaseRecord;
       ndbrequire(m_databaseRecordPool.getPtr(dbPtr));
-      if (unlikely(dbPtr.p->m_is_memory_quota_exceeded))
+      if (unlikely(dbPtr.p->m_is_memory_quota_exceeded && m_quotas_active))
       {
         DEB_QUOTAS(("(%u) Transaction aborted due to quota exceeded",
           instance()));
@@ -37004,6 +37015,20 @@ void Dblqh::execDUMP_STATE_ORD(Signal *signal) {
   }
 #endif
 
+  if (dumpState->args[0] == DumpStateOrd::LqhSetRateLimitsActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    m_rate_limits_active = dumpState->args[1];
+    return;
+  }
+
+  if (dumpState->args[0] == DumpStateOrd::LqhSetQuotasActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    m_quotas_active = dumpState->args[1];
+    return;
+  }
+
   if (dumpState->args[0] == DumpStateOrd::CommitAckMarkersSize) {
     infoEvent("LQH: m_commitAckMarkerPool: %d free size: %d",
               m_commitAckMarkerPool.getNoOfFree(),
@@ -40917,7 +40942,8 @@ Dblqh::update_memory_usage(Uint32 tableId,
    * reach it through m_ldm_instance_used), so m_is_query_block is never set
    * here. The owning thread and the query threads update these records and
    * append quota reports concurrently, so the hash mutex is taken under the
-   * rule update_rate_usage and the execSEND_PACKED drain follow. */
+   * rule update_rate_usage and the execSEND_PACKED drain follow. No jam is
+   * recorded: this block's jam buffer belongs to the owning thread. */
   lock_database_hash();
   Uint32 tab_in_memory_page8k =
     tabPtr.p->m_in_memory_page8k += change_num_page8k;
@@ -40957,7 +40983,6 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -41018,7 +41043,6 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -41036,7 +41060,9 @@ Dblqh::update_rate_usage(Uint32 tableId,
    * instance's records concurrently with each other, with the owning LDM
    * thread's charges and with its CREATE/DROP mutations of the hash and
    * pool. Every charge therefore takes the instance's database hash mutex,
-   * the convention the transaction hash follows. The user is resolved by
+   * the convention the transaction hash follows, and records its jam in
+   * the executing thread's buffer, never in this block's, which belongs to
+   * the owning thread. The user is resolved by
    * its raw id here, under the same mutex, instead of trusting a pool
    * index cached at operation setup: a cached index could outlive a
    * concurrent USER DROP and charge a released or reused record (the
@@ -41178,11 +41204,13 @@ Dblqh::send_database_quota_rep(DatabaseRecordPtr dbPtr,
      * is sometimes not safe to use the signal object.
      */
     SendDatabaseQuotaRepPtr sendPtr;
-    sendPtr.i = m_num_send_database_quota_rep;
+    sendPtr.i = m_num_send_database_quota_rep.load(std::memory_order_relaxed);
     ptrCheckGuard(sendPtr,
                   c_send_database_quota_rep_file_size,
                   c_send_database_quota_rec);
-    m_num_send_database_quota_rep++;
+    /* Under the mutex, so no read-modify-write is needed. */
+    m_num_send_database_quota_rep.store(sendPtr.i + 1,
+                                        std::memory_order_relaxed);
     sendPtr.p->m_database_id = dbPtr.p->m_database_id;
     sendPtr.p->m_requestInfo = requestInfo;
     sendPtr.p->m_diff_memory_usage = abs_diff_memory_space;

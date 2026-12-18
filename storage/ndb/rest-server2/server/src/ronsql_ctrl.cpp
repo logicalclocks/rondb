@@ -128,9 +128,9 @@ void RonSQLCtrl::ronsql(
     return;
   }
 
-  std::string rl_identity;
+  RateLimitIdentity rlIdentity;
   if (globalConfigs.security.apiKey.useHopsworksAPIKeys) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
     /*
      * Parse the query (no NDB access) to learn the referenced table and
      * columns, then authorize against the caller's grants using the same
@@ -138,6 +138,8 @@ void RonSQLCtrl::ronsql(
      * subset. A parse failure is reported like an execution-time parse
      * failure; the schema is never touched before authorization succeeds.
      */
+    rlIdentity.db = database;
+    RateLimitIdentities rlIdentities{&rlIdentity, 1};
     try {
       RonSQLPreparer parser(params, RonSQLPreparer::ParseOnly{});
       LexCString table = parser.get_table_name();
@@ -154,7 +156,8 @@ void RonSQLCtrl::ronsql(
       accessReq.table = std::string_view(table.str, table.len);
       accessReq.columns = &columns;
       status = authenticate(api_key,
-                            std::vector<TableAccessRequest>{accessReq});
+                            std::vector<TableAccessRequest>{accessReq},
+                            &rlIdentities);
     }
     catch (std::exception& e) {
       err_stream << "Caught exception: " << e.what() << "\n";
@@ -175,10 +178,12 @@ void RonSQLCtrl::ronsql(
       return;
     }
     // Tag the executor's transactions with the rate limit identity
-    // (RONDB-978). rl_identity outlives ronsql_dal below.
-    rl_identity = get_rate_limit_identity(api_key);
+    // (RONDB-978). It points into rlIdentity or the request's api key
+    // header, which both outlive ronsql_dal below.
+    std::string_view rl_identity = get_rate_limit_identity(api_key,
+                                                           rlIdentity);
     if (!rl_identity.empty()) {
-      params.rate_limit_identity = rl_identity.c_str();
+      params.rate_limit_identity = rl_identity.data();
       params.rate_limit_identity_len = (Uint32)rl_identity.size();
     }
   }

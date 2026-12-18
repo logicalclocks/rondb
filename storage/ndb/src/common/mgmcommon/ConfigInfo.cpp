@@ -659,6 +659,18 @@ const ConfigInfo::ParamInfo ConfigInfo::m_ParamInfo[] = {
     "true" },
 
   {
+    CFG_DB_ACTIVATE_QUOTAS,
+    "ActivateQuotas",
+    DB_TOKEN,
+    "Activate Quotas on Databases",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_BOOL,
+    "true",
+    "false",
+    "true" },
+
+  {
     CFG_DB_USE_TC_THREADS,
     "UseTcThreads",
     DB_TOKEN,
@@ -773,6 +785,32 @@ const ConfigInfo::ParamInfo ConfigInfo::m_ParamInfo[] = {
     "27000",
     "0",
     STR_VALUE(MAX_INT_RNIL) },
+
+  {
+    CFG_DB_RATE_LIMIT_BUDGET_PERCENT,
+    "RateLimitBudgetPercent",
+    DB_TOKEN,
+    "Percent of a data node's rate that USER and DATABASE QUOTA rate limits"
+    " may allocate in total; above 100 oversubscribes the node's rate",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_INT,
+    "50",
+    "1",
+    "1000" },
+
+  {
+    CFG_DB_MAX_USER_OBJECTS,
+    "MaxNoOfUserObjects",
+    DB_TOKEN,
+    "Schema object ids added for USER and USER ALIAS objects, beyond those of"
+    " tables and indexes; MaxNoOfSchemaObjects must cover both",
+    ConfigInfo::CI_USED,
+    false,
+    ConfigInfo::CI_INT,
+    "0",
+    "0",
+    "1000000" },
 
   {
     CFG_DB_MAX_NUM_SCHEMA_OBJECTS,

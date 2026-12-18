@@ -101,6 +101,13 @@ class MgmApiSession : public SocketServer::Session {
   void getUser(Parser_t::Context &ctx, const class Properties &args);
   void listUsers(Parser_t::Context &ctx, const class Properties &args);
   void backupUsers(Parser_t::Context &ctx, const class Properties &args);
+  void setUserAlias(Parser_t::Context &ctx, const class Properties &args);
+  void dropUserAlias(Parser_t::Context &ctx, const class Properties &args);
+  void getUserAlias(Parser_t::Context &ctx, const class Properties &args);
+  void listUserAliases(Parser_t::Context &ctx, const class Properties &args);
+  void backupUserAliases(Parser_t::Context &ctx, const class Properties &args);
+  void getUserCapacity(Parser_t::Context &ctx, const class Properties &args);
+  void userAliasReply(const char *reply, int error_code);
 
   void getConfig(Parser_t::Context &ctx, const class Properties &args, bool v2);
   void getConfig_v1(Parser_t::Context &ctx, const class Properties &args);
@@ -141,6 +148,15 @@ class MgmApiSession : public SocketServer::Session {
   void activate(Parser_t::Context &ctx, const class Properties &args);
   void deactivate(Parser_t::Context &ctx, const class Properties &args);
   void set_config_param(Parser_t::Context &ctx, const class Properties &args);
+  void setRateLimitsActive(Parser_t::Context &ctx,
+                           const class Properties &args);
+  void getRateLimitsActive(Parser_t::Context &ctx,
+                           const class Properties &args);
+  void setQuotasActive(Parser_t::Context &ctx, const class Properties &args);
+  void getQuotasActive(Parser_t::Context &ctx, const class Properties &args);
+  void setActivateSwitch(Uint32 key, const char *reply,
+                         const class Properties &args);
+  void getActivateSwitch(Uint32 key, const char *reply);
   void start(Parser_t::Context &ctx, const class Properties &args);
   void startAll(Parser_t::Context &ctx, const class Properties &args);
   void startTls(Parser_t::Context &ctx, const class Properties &args);

@@ -3511,14 +3511,38 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
 
   /**
    * Update the node's own ConfigValues so that ndbinfo config_values
-   * reports the new value.
+   * reports the new value. An existing entry keeps its stored type
+   * (ConfigSection::set rejects a type change), so a 32-bit parameter
+   * (CI_INT/CI_BOOL/CI_ENUM, e.g. ActivateRateLimits) is written back as
+   * Uint32 and a 64-bit one (CI_INT64, e.g. MaxDiskWriteSpeed) as Uint64.
    */
   ConfigValues *own_config_values = m_ctx.m_config.get_own_config_values_mutable();
   ConfigValues::Iterator iter(*own_config_values);
   if (iter.openSection(CFG_SECTION_NODE, 0))
   {
     jam();
-    iter.set(configKey, configValue);
+    ConfigSection::ValueType type = ConfigSection::Int64TypeId;
+    if (!iter.getTypeOf(configKey, &type) &&
+        configKey == CFG_DB_ACTIVATE_QUOTAS)
+    {
+      /**
+       * A configuration saved by an mgmd older than ActivateQuotas lacks
+       * it. READ_CONFIG reads it as Uint32, so a node that has not run
+       * READ_CONFIG yet starts with the value set here.
+       */
+      jam();
+      type = ConfigSection::IntTypeId;
+    }
+    if (type == ConfigSection::IntTypeId)
+    {
+      jam();
+      iter.set(configKey, Uint32(configValue));
+    }
+    else
+    {
+      jam();
+      iter.set(configKey, configValue);
+    }
     iter.closeSection();
   }
 
@@ -3538,6 +3562,41 @@ void Cmvmi::execSET_CONFIG_PARAM_REQ(Signal *signal)
     signal->theData[1] = Uint32(configValue >> 32);  // MSB
     signal->theData[2] = Uint32(configValue & 0xFFFFFFFF);  // LSB
     sendSignal(BACKUP_REF, GSN_DUMP_STATE_ORD, signal, 3, JBB);
+    break;
+  }
+  case CFG_DB_ACTIVATE_RATE_LIMITS:
+  {
+    jam();
+    /**
+     * Every DBLQH, DBQLQH and DBTC worker holds its own copy of the flag,
+     * and a DUMP to DBLQH reaches neither DBQLQH nor DBTC, so each proxy
+     * gets one.
+     */
+    signal->theData[0] = DumpStateOrd::LqhSetRateLimitsActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::LqhSetRateLimitsActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBQLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::TcSetRateLimitsActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBTC_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    g_eventLogger->info("ActivateRateLimits set to %u", Uint32(configValue));
+    break;
+  }
+  case CFG_DB_ACTIVATE_QUOTAS:
+  {
+    jam();
+    signal->theData[0] = DumpStateOrd::LqhSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::LqhSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBQLQH_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    signal->theData[0] = DumpStateOrd::TcSetQuotasActive;
+    signal->theData[1] = Uint32(configValue);
+    sendSignal(DBTC_REF, GSN_DUMP_STATE_ORD, signal, 2, JBB);
+    g_eventLogger->info("ActivateQuotas set to %u", Uint32(configValue));
     break;
   }
   default:

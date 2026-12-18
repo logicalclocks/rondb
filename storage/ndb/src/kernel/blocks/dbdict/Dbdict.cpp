@@ -297,6 +297,23 @@ void Dbdict::execDUMP_STATE_ORD(Signal *signal) {
                             iter.curr.p->m_op_ref_count);
     }
   }
+#ifdef ERROR_INSERT
+  /**
+   * Moves the rate cap the way a restart onto fewer threads or a lowered
+   * RateLimitBudgetPercent would, so tests can put a node over its cap.
+   */
+  if (signal->theData[0] == DumpStateOrd::DictSetRateLimitBudgetPercent &&
+      signal->getLength() == 2 &&
+      signal->theData[1] >= 1 && signal->theData[1] <= 1000) {
+    jam();
+    setRateLimitBudget(signal->theData[1]);
+    g_eventLogger->info("DBDICT: rate cap set to %u%%, %llu of rate allocated,"
+                        " cap %llu",
+                        m_rate_limit_budget_percent,
+                        m_current_allocated_rate,
+                        m_allocated_rate_limit);
+  }
+#endif
   if (signal->theData[0] == DumpStateOrd::DictDumpLockQueue) {
     jam();
     m_dict_lock.dump_queue(m_dict_lock_pool, this);
@@ -2285,7 +2302,7 @@ void Dbdict::closeReadSchemaConf(Signal *signal, FsConnectRecordPtr fsPtr) {
         ndbrequire(c_writeSchemaRecord.inUse == false);
         XSchemaFile *xsf = &c_schemaFile[c_schemaRecord.oldSchemaPage != 0];
         Uint32 noOfPages =
-            (c_noOfMetaTables + NDB_SF_PAGE_ENTRIES - 1) / NDB_SF_PAGE_ENTRIES;
+            (c_noOfSchemaIds + NDB_SF_PAGE_ENTRIES - 1) / NDB_SF_PAGE_ENTRIES;
         resizeSchemaFile(xsf, noOfPages);
 
         if (c_at_restart_skip_indexes || c_at_restart_skip_fks) {
@@ -2612,6 +2629,8 @@ Dbdict::Dbdict(Block_context &ctx)
 
   addRecSignal(GSN_GET_DATABASE_REQ, &Dbdict::execGET_DATABASE_REQ);
   addRecSignal(GSN_LIST_DATABASE_REQ, &Dbdict::execLIST_DATABASE_REQ);
+  addRecSignal(GSN_GET_RATE_CAPACITY_REQ,
+               &Dbdict::execGET_RATE_CAPACITY_REQ);
 
   c_transient_pools[DBDICT_OBJECT_RECORD_TRANSIENT_POOL_INDEX] =
     &c_obj_pool;
@@ -2670,11 +2689,9 @@ void Dbdict::initCommonData() {
   m_current_allocated_rate = 0;
   m_current_allocated_memory_quota_mb = 0;
   m_current_allocated_disk_quota_mb = 0;
+  c_first_dangling_alias = RNIL;
 
-  Uint32 num_threads = getNumThreads() + getNumSendThreads();
-  Uint32 tot_rates = num_threads * 1000000;
-  m_allocated_create_rate_limit = (tot_rates / 10) * 5;
-  m_allocated_alter_rate_limit = (tot_rates / 10) * 7;
+  setRateLimitBudget(m_rate_limit_budget_percent);
 
   Uint64 tot_dm_mb = globalData.theDataMemory / (1024 * 1024);
   Uint32 max_dm_mb = (Uint32(tot_dm_mb) / 10) * 8;
@@ -2702,6 +2719,41 @@ void Dbdict::initCommonData() {
 #endif
 
 }  // Dbdict::initCommonData()
+
+/**
+ * The block threads of this node (LDM, TC, receive, main and rep), one
+ * ndbinfo.threads row each: each hosts a query block that charges rate,
+ * and with no LDM threads the receive threads host DBLQH too. Send
+ * threads host no block and charge nothing, so they are not counted.
+ */
+Uint32 Dbdict::rateLimitThreadCount() {
+  return getNumThreads();
+}
+
+/**
+ * The pool is one million rate units per block thread of this node; USER
+ * and DATABASE QUOTA objects may allocate percent of it, more than the
+ * pool when percent is above 100.
+ */
+void Dbdict::setRateLimitBudget(Uint32 percent) {
+  const Uint64 tot_rates = Uint64(rateLimitThreadCount()) * 1000000;
+  m_rate_limit_budget_percent = percent;
+  m_allocated_rate_limit = tot_rates * percent / 100;
+}
+
+/**
+ * One rule for every check of the rate cap, at parse and at commit: an
+ * operation is refused when the allocated total it leaves would exceed
+ * both the cap and the total before it. So nothing may grow a total past
+ * the cap, while an operation that does not grow it (a zero-rate create,
+ * a lowered rate, a drop) stays allowed on a node that is already over
+ * its cap, after a restart onto fewer threads or a lowered cap, and the
+ * node drains step by step. Under the cap this is the plain cap check.
+ */
+bool Dbdict::rateAllocationRefused(Uint64 total_before,
+                                   Uint64 total_after) const {
+  return total_after > m_allocated_rate_limit && total_after > total_before;
+}
 
 void Dbdict::initRecords() {
   initNodeRecords();
@@ -2887,7 +2939,13 @@ Uint32 Dbdict::getFsConnRecord() {
 Uint32 Dbdict::getFreeObjId(bool both) {
   const XSchemaFile *newxsf = &c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE];
   const XSchemaFile *oldxsf = &c_schemaFile[SchemaRecord::OLD_SCHEMA_FILE];
-  const Uint32 noOfEntries = newxsf->noOfPages * NDB_SF_PAGE_ENTRIES;
+  /**
+   * The schema file rounds up to whole pages, but ids at or above
+   * c_noOfMetaTables index past the table arrays of other blocks, and
+   * the restart scan refuses them, so the search stops there.
+   */
+  const Uint32 noOfEntries =
+      MIN(newxsf->noOfPages * NDB_SF_PAGE_ENTRIES, c_noOfMetaTables);
   for (Uint32 i = 0; i < noOfEntries; i++) {
     const SchemaFile::TableEntry *oldentry = getTableEntry(oldxsf, i);
     const SchemaFile::TableEntry *newentry = getTableEntry(newxsf, i);
@@ -2901,6 +2959,26 @@ Uint32 Dbdict::getFreeObjId(bool both) {
     }
   }
   return RNIL;
+}
+
+/**
+ * A USER or USER ALIAS takes an id from the MaxNoOfUserObjects ids above
+ * the tables' first, so it leaves the tables theirs, and then shares the
+ * tables' ids as it did before MaxNoOfUserObjects existed. Only DBDICT
+ * indexes by these ids: DBTC and DBLQH hash their database records.
+ */
+Uint32 Dbdict::getFreeUserObjId() {
+  const XSchemaFile *newxsf = &c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE];
+  const Uint32 noOfEntries =
+      MIN(newxsf->noOfPages * NDB_SF_PAGE_ENTRIES, c_noOfSchemaIds);
+  for (Uint32 i = c_noOfMetaTables; i < noOfEntries; i++) {
+    if (getTableEntry(newxsf, i)->m_tableState ==
+        (Uint32)SchemaFile::SF_UNUSED) {
+      jam();
+      return i;
+    }
+  }
+  return getFreeObjId();
 }
 
 bool Dbdict::seizeTableRecord(TableRecordPtr &tablePtr, Uint32 &schemaFileId) {
@@ -3175,10 +3253,20 @@ void Dbdict::execREAD_CONFIG_REQ(Signal *signal) {
                             &max_schema_objects);
   m_max_schema_objects = max_schema_objects;
 
+  /* A configuration from an older management server has no value. */
+  m_rate_limit_budget_percent = 50;
+  ndb_mgm_get_int_parameter(p, CFG_DB_RATE_LIMIT_BUDGET_PERCENT,
+                            &m_rate_limit_budget_percent);
+
   c_maxNoOfTriggers = globalData.theMaxNoOfTriggers;
   Uint32 attributesize;
   ndbrequire(!ndb_mgm_get_int_parameter(p, CFG_DICT_ATTRIBUTE,&attributesize));
   ndbrequire(!ndb_mgm_get_int_parameter(p, CFG_DICT_TABLE, &c_noOfMetaTables));
+  /* A configuration from an older management server has no value. */
+  c_maxNoOfUserObjects = 0;
+  ndb_mgm_get_int_parameter(p, CFG_DB_MAX_USER_OBJECTS,
+                            &c_maxNoOfUserObjects);
+  c_noOfSchemaIds = c_noOfMetaTables + c_maxNoOfUserObjects;
   c_indexStatAutoCreate = 0;
   ndb_mgm_get_int_parameter(p, CFG_DB_INDEX_STAT_AUTO_CREATE,
                             &c_indexStatAutoCreate);
@@ -3271,7 +3359,7 @@ void Dbdict::execREAD_CONFIG_REQ(Signal *signal) {
   c_obj_pool.init(
     DictObject::TYPE_ID,
     pc,
-    c_noOfMetaTables+c_maxNoOfTriggers,
+    c_noOfSchemaIds+c_maxNoOfTriggers,
     UINT32_MAX);
 
   while (c_obj_pool.startup())
@@ -3279,8 +3367,8 @@ void Dbdict::execREAD_CONFIG_REQ(Signal *signal) {
     refresh_watch_dog();
   }
 
-  c_obj_name_hash.setSize(c_noOfMetaTables+c_maxNoOfTriggers);
-  c_obj_id_hash.setSize(c_noOfMetaTables+c_maxNoOfTriggers);
+  c_obj_name_hash.setSize(c_noOfSchemaIds+c_maxNoOfTriggers);
+  c_obj_id_hash.setSize(c_noOfSchemaIds+c_maxNoOfTriggers);
   m_dict_lock_pool.setSize(MAX_NDB_NODES);
 
   c_file_pool.init(RT_DBDICT_FILE, pc);
@@ -3551,7 +3639,7 @@ void Dbdict::execREAD_NODESCONF(Signal *signal) {
 void Dbdict::initSchemaFile(Signal *signal) {
   XSchemaFile *xsf = &c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE];
   xsf->noOfPages =
-      (c_noOfMetaTables + NDB_SF_PAGE_ENTRIES - 1) / NDB_SF_PAGE_ENTRIES;
+      (c_noOfSchemaIds + NDB_SF_PAGE_ENTRIES - 1) / NDB_SF_PAGE_ENTRIES;
   initSchemaFile(xsf, 0, xsf->noOfPages, true);
   // init alt copy too for INR
   XSchemaFile *oldxsf = &c_schemaFile[SchemaRecord::OLD_SCHEMA_FILE];
@@ -4614,7 +4702,13 @@ void Dbdict::checkSchemaStatus(Signal *signal) {
     SchemaFile::EntryState ownState =
         (SchemaFile::EntryState)ownEntry->m_tableState;
 
-    if (c_restartRecord.activeTable >= c_noOfMetaTables) {
+    /* Above the tables' ids only USER and USER ALIAS objects may live. */
+    const bool user_id = tableId < c_noOfSchemaIds &&
+        (masterState == SchemaFile::SF_UNUSED ||
+         masterEntry->m_tableType == DictTabInfo::Database) &&
+        (ownState == SchemaFile::SF_UNUSED ||
+         ownEntry->m_tableType == DictTabInfo::Database);
+    if (c_restartRecord.activeTable >= c_noOfMetaTables && !user_id) {
       jam();
       if (masterState != SchemaFile::SF_UNUSED ||
           ownState != SchemaFile::SF_UNUSED) {
@@ -4623,7 +4717,7 @@ void Dbdict::checkSchemaStatus(Signal *signal) {
                   "Too many tables or too high id number for some table. "
                   "Please check configuration. Have sum of MaxNoOfTables, "
                   "MaxNoOfOrderedIndexes, and, MaxNoOfUniqueHashIndexes "
-                  "decreased?");
+                  "decreased, or MaxNoOfUserObjects?");
       }
       continue;
     }  // if
@@ -4741,6 +4835,45 @@ void Dbdict::checkSchemaStatus(Signal *signal) {
     return;
   }
 }  // checkSchemaStatus()
+
+/**
+ * The state the entry of tableId takes once checkPendingSchemaTrans settles
+ * the schema transaction left pending in xsf, by the same rules: the
+ * transaction's own entry becomes unused, a create stays only if the
+ * transaction reached commit, a drop removes the object only then, and an
+ * alter keeps the object either way. An entry of no pending transaction
+ * keeps its state.
+ */
+Uint32 Dbdict::settledTableState(XSchemaFile *xsf, Uint32 tableId) {
+  const SchemaFile::TableEntry *te = getTableEntry(xsf, tableId);
+  if (te->m_transId == 0) {
+    return te->m_tableState;
+  }
+  if (te->m_tableType == DictTabInfo::SchemaTransaction) {
+    return SchemaFile::SF_UNUSED;
+  }
+  for (Uint32 i = 0; i < xsf->noOfPages * NDB_SF_PAGE_ENTRIES; i++) {
+    const SchemaFile::TableEntry *transEntry = getTableEntry(xsf, i);
+    if (transEntry->m_tableType != DictTabInfo::SchemaTransaction ||
+        transEntry->m_transId != te->m_transId) {
+      continue;
+    }
+    const bool commit =
+        transEntry->m_tableState == SchemaFile::SF_COMMIT ||
+        transEntry->m_tableState == SchemaFile::SF_COMPLETE;
+    switch (te->m_tableState) {
+      case SchemaFile::SF_CREATE:
+        return commit ? SchemaFile::SF_IN_USE : SchemaFile::SF_UNUSED;
+      case SchemaFile::SF_DROP:
+        return commit ? SchemaFile::SF_UNUSED : SchemaFile::SF_IN_USE;
+      case SchemaFile::SF_ALTER:
+        return SchemaFile::SF_IN_USE;
+      default:
+        return te->m_tableState;
+    }
+  }
+  return te->m_tableState;
+}
 
 void Dbdict::checkPendingSchemaTrans(XSchemaFile* xsf) {
   for (Uint32 i = 0; i < xsf->noOfPages * NDB_SF_PAGE_ENTRIES; i++) {
@@ -22788,17 +22921,20 @@ void Dbdict::resizeSchemaFile(XSchemaFile * xsf, Uint32 noOfPages) {
   else
   {
     jam();
-    Uint32 tableId = c_noOfMetaTables;
+    Uint32 tableId = c_noOfSchemaIds;
     while (tableId < xsf->noOfPages * NDB_SF_PAGE_ENTRIES) {
-      SchemaFile::TableEntry * te = getTableEntry(xsf, tableId);
-      if (te->m_tableState != SchemaFile::SF_UNUSED)
+      // Judged by the state the entry settles to: the schema transaction
+      // left pending at the stop is settled only after this check, and its
+      // committed drops above the new limit hold nothing.
+      if (settledTableState(xsf, tableId) != SchemaFile::SF_UNUSED)
       {
         char reason_msg[256];
         BaseString::snprintf(reason_msg, sizeof(reason_msg),
           "Trying to start with less table objects than exists"
-          " in schema file, started with %u table objects"
-          ", increase MaxNoOfTables",
-          c_noOfMetaTables);
+          " in schema file (object id %u), started with %u table objects"
+          " and %u user objects, increase MaxNoOfTables or"
+          " MaxNoOfUserObjects",
+          tableId, c_noOfMetaTables, c_maxNoOfUserObjects);
         progError(__LINE__, NDBD_EXIT_SR_SCHEMAFILE, reason_msg);
       }
       tableId++;
@@ -33118,6 +33254,317 @@ void Dbdict::execCREATE_DATABASE_REQ(Signal* signal) {
 	     CreateDatabaseRef::SignalLength, JBB);
 }
 
+/**
+ * Resolves an alias target by name for the create parse. A USER of that
+ * name gives its object id, no object gives RNIL, which the parse refuses
+ * outside a restart. Anything else is refused, as is a USER whose drop is
+ * pending in this schema transaction: the alias would be counted on a
+ * target that commits its drop in the same transaction.
+ *
+ * The restart replays committed state in id order, so an alias can come
+ * back before its target or after its target name was taken by another
+ * kind of object; it then waits as RNIL for the USER instead of failing the
+ * restart, see bindDanglingAliases.
+ */
+/**
+ * An older data node does not know the alias properties, so an alias is
+ * created only while every live data node supports user aliases; the
+ * first release that does differs per release line.
+ */
+bool Dbdict::aliasSupportedByAliveNodes() {
+  for (Uint32 nodeId = 1; nodeId < MAX_NDB_NODES; nodeId++) {
+    if (!c_aliveNodes.get(nodeId)) {
+      continue;
+    }
+    Uint32 version = getNodeInfo(nodeId).m_version;
+#ifdef ERROR_INSERT
+    if (ERROR_INSERTED(6230) && nodeId != getOwnNodeId()) {
+      version = NDB_MAKE_VERSION(26, 4, 2);
+    }
+#endif
+    if (!ndbd_support_user_alias_v2(version)) {
+      jam();
+      return false;
+    }
+  }
+  return true;
+}
+
+Uint32
+Dbdict::resolveAliasTarget(SchemaOpPtr op_ptr,
+                           const char *alias_name,
+                           const char *target,
+                           Uint32 &target_id) {
+  target_id = RNIL;
+  const bool restart = (op_ptr.p->m_restart != 0);
+  const Uint32 target_len = Uint32(strnlen(target, MAX_DB_NAME_SIZE));
+  /* A user name leaves room for its '$' and the NUL. */
+  if (target_len == 0 || target_len > MAX_DB_NAME_SIZE - 2) {
+    jam();
+    return CreateTableRef::InvalidFormat;
+  }
+  if (target[0] == '$') {
+    jam();
+    return CreateTableRef::AliasTargetNotUser;
+  }
+  char user_name[MAX_DB_NAME_SIZE];
+  user_name[0] = '$';
+  memcpy(&user_name[1], target, target_len + 1);
+  if (strcmp(user_name, alias_name) == 0) {
+    jam();
+    return restart ? 0 : Uint32(CreateTableRef::AliasTargetNotUser);
+  }
+  DictObject *obj = get_object(user_name);
+  if (obj == nullptr) {
+    jam();
+    return 0;
+  }
+  DatabasePtr target_ptr;
+  if (obj->m_type != DictTabInfo::Database ||
+      !find_object(target_ptr, obj->m_id) ||
+      !target_ptr.p->m_is_user ||
+      target_ptr.p->m_is_alias) {
+    jam();
+    return restart ? 0 : Uint32(CreateTableRef::AliasTargetNotUser);
+  }
+  if (!restart) {
+    const SchemaFile::TableEntry *te =
+      getTableEntry(&c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE], obj->m_id);
+    if (te->m_tableState == SchemaFile::SF_DROP) {
+      jam();
+      return CreateTableRef::AliasTargetDropPending;
+    }
+  }
+  target_id = obj->m_id;
+  return 0;
+}
+
+/**
+ * A USER committed: every waiting alias that names it is bound to it and
+ * counted, whether the USER is new, recreated, or rebuilt by a restart.
+ * Without this an alias a restart rebuilt before its target would never
+ * count, and the target could be dropped while the alias resolves to it.
+ * The bound
+ * aliases are returned linked in bound_aliases for DBTC, see
+ * sendBindAlias.
+ */
+void
+Dbdict::bindDanglingAliases(DatabasePtr user_ptr, Uint32 &bound_aliases) {
+  char user_name[MAX_DB_NAME_SIZE + 1];
+  {
+    LcConstRope name(user_ptr.p->m_name);
+    name.copy(user_name, sizeof(user_name));
+  }
+  /* Users are stored as "$name", alias targets as "name". */
+  const char *target_name = &user_name[1];
+  Uint32 *link = &c_first_dangling_alias;
+  Uint32 alias_i = c_first_dangling_alias;
+  while (alias_i != RNIL) {
+    jam();
+    DatabasePtr alias_ptr;
+    alias_ptr.i = alias_i;
+    c_database_pool.getPtr(alias_ptr);
+    alias_i = alias_ptr.p->m_next_dangling_alias;
+    LcConstRope target(alias_ptr.p->m_alias_target);
+    if (target.compare(target_name) == 0) {
+      jam();
+      *link = alias_i;
+      alias_ptr.p->m_next_dangling_alias = bound_aliases;
+      bound_aliases = alias_ptr.i;
+      alias_ptr.p->m_alias_target_id = user_ptr.p->key;
+      increase_ref_count(user_ptr.p->m_obj_ptr_i);
+    } else {
+      link = &alias_ptr.p->m_next_dangling_alias;
+    }
+  }
+}
+
+/**
+ * Tells DBTC, one alias per round trip, that each alias bound at this
+ * USER's commit now charges the USER, then finishes the commit step.
+ */
+void
+Dbdict::sendBindAlias(Signal *signal, SchemaOpPtr op_ptr) {
+  CreateDatabaseRecPtr createDbPtr;
+  getOpRec(op_ptr, createDbPtr);
+  if (createDbPtr.p->m_bind_aliases == RNIL) {
+    jam();
+    execute(signal, createDbPtr.p->m_callback,
+            createDbPtr.p->m_request.databaseId);
+    return;
+  }
+  jam();
+  DatabasePtr alias_ptr;
+  alias_ptr.i = createDbPtr.p->m_bind_aliases;
+  c_database_pool.getPtr(alias_ptr);
+  createDbPtr.p->m_bind_aliases = alias_ptr.p->m_next_dangling_alias;
+  alias_ptr.p->m_next_dangling_alias = RNIL;
+
+  ConnectTableDbReq* req = (ConnectTableDbReq*)signal->getDataPtrSend();
+  req->senderRef = reference();
+  req->senderData = op_ptr.p->op_key;
+  req->requestType = ConnectTableDbReq::BIND_ALIAS;
+  req->databaseId = alias_ptr.p->key;
+  req->tableId = alias_ptr.p->m_alias_target_id;
+  sendSignal(DBTC_REF, GSN_CONNECT_TABLE_DB_REQ, signal,
+             ConnectTableDbReq::SignalLength, JBB);
+}
+
+/**
+ * A restart drops a USER that aliases resolve to when the USER changed or
+ * went away while the node was down: it rebuilds the node's old objects
+ * in id order and drops the stale ones before creating the cluster's
+ * current ones. The aliases go back to waiting for the USER by name, so
+ * a recreated USER binds and counts them again. The walk over every
+ * object id runs only on that restart path.
+ */
+void
+Dbdict::unbindAliasesOf(DatabasePtr user_ptr) {
+  DictObjectPtr user_obj_ptr;
+  user_obj_ptr.i = user_ptr.p->m_obj_ptr_i;
+  ndbrequire(c_obj_pool.getValidPtr(user_obj_ptr));
+  for (Uint32 id = 0;
+       id < c_noOfSchemaIds && user_obj_ptr.p->m_ref_count != 0;
+       id++) {
+    DatabasePtr alias_ptr;
+    if (find_object(alias_ptr, id) &&
+        alias_ptr.p->m_is_alias &&
+        alias_ptr.p->m_alias_target_id == user_ptr.p->key) {
+      jam();
+      alias_ptr.p->m_alias_target_id = RNIL;
+      alias_ptr.p->m_next_dangling_alias = c_first_dangling_alias;
+      c_first_dangling_alias = alias_ptr.i;
+      decrease_ref_count(user_obj_ptr.i);
+    }
+  }
+  ndbrequire(user_obj_ptr.p->m_ref_count == 0);
+}
+
+void
+Dbdict::unlinkDanglingAlias(DatabasePtr alias_ptr) {
+  Uint32 *link = &c_first_dangling_alias;
+  while (*link != RNIL) {
+    jam();
+    if (*link == alias_ptr.i) {
+      jam();
+      *link = alias_ptr.p->m_next_dangling_alias;
+      alias_ptr.p->m_next_dangling_alias = RNIL;
+      return;
+    }
+    DatabasePtr next_ptr;
+    next_ptr.i = *link;
+    c_database_pool.getPtr(next_ptr);
+    link = &next_ptr.p->m_next_dangling_alias;
+  }
+  ndbabort();
+}
+
+/**
+ * True when this schema transaction holds a parsed, uncommitted alias
+ * create that names the USER. The alias counts on its target only at
+ * commit, so a drop of the target in the same transaction would otherwise
+ * see no alias and commit under one.
+ */
+bool
+Dbdict::aliasCreatePendingFor(SchemaTransPtr trans_ptr,
+                              const char *user_name) {
+  /* Users are stored as "$name", alias targets as "name". */
+  const char *target_name = &user_name[1];
+  LocalSchemaOp_list list(c_schemaOpPool, trans_ptr.p->m_op_list);
+  SchemaOpPtr loop_op_ptr;
+  for (bool found = list.first(loop_op_ptr);
+       found;
+       found = list.next(loop_op_ptr)) {
+    jam();
+    if (memcmp(loop_op_ptr.p->m_oprec_ptr.p->m_opType,
+               CreateDatabaseRec::g_opInfo.m_opType,
+               sizeof(loop_op_ptr.p->m_oprec_ptr.p->m_opType)) != 0) {
+      continue;
+    }
+    CreateDatabaseRecPtr createDbPtr;
+    getOpRec(loop_op_ptr, createDbPtr);
+    DatabasePtr alias_ptr;
+    if (!createDbPtr.p->m_parsed ||
+        !find_object(alias_ptr, createDbPtr.p->m_request.databaseId) ||
+        !alias_ptr.p->m_is_alias) {
+      continue;
+    }
+    LcConstRope target(alias_ptr.p->m_alias_target);
+    if (target.compare(target_name) == 0) {
+      jam();
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when this schema transaction already holds a parsed database
+ * operation that changes the allocated rate. The cap is checked at parse
+ * against the committed total, and the total moves only at commit, so a
+ * second change in the same transaction would be checked against a total
+ * the first change is about to move. One change per transaction keeps the
+ * parse check exact and the commit-time check from ever firing; every
+ * management client sends one operation per transaction anyway.
+ */
+bool
+Dbdict::rateChangePendingInTrans(SchemaTransPtr trans_ptr) {
+  LocalSchemaOp_list list(c_schemaOpPool, trans_ptr.p->m_op_list);
+  SchemaOpPtr loop_op_ptr;
+  for (bool found = list.first(loop_op_ptr);
+       found;
+       found = list.next(loop_op_ptr)) {
+    const char *op_type = loop_op_ptr.p->m_oprec_ptr.p->m_opType;
+    const size_t op_type_size =
+      sizeof(loop_op_ptr.p->m_oprec_ptr.p->m_opType);
+    if (memcmp(op_type, CreateDatabaseRec::g_opInfo.m_opType,
+               op_type_size) == 0) {
+      CreateDatabaseRecPtr rec_ptr;
+      getOpRec(loop_op_ptr, rec_ptr);
+      if (rec_ptr.p->m_rate_change) return true;
+    } else if (memcmp(op_type, AlterDatabaseRec::g_opInfo.m_opType,
+                      op_type_size) == 0) {
+      AlterDatabaseRecPtr rec_ptr;
+      getOpRec(loop_op_ptr, rec_ptr);
+      if (rec_ptr.p->m_rate_change) return true;
+    } else if (memcmp(op_type, DropDatabaseRec::g_opInfo.m_opType,
+                      op_type_size) == 0) {
+      DropDatabaseRecPtr rec_ptr;
+      getOpRec(loop_op_ptr, rec_ptr);
+      if (rec_ptr.p->m_rate_change) return true;
+    }
+  }
+  return false;
+}
+
+/* The objects a GET or LIST with this QueryDatabaseFilter returns. */
+bool
+Dbdict::matchesDatabaseFilter(DatabasePtr db_ptr, Uint32 filter) {
+  const bool is_user = (filter & QueryDatabaseFilter::UserKind) != 0;
+  if (db_ptr.p->m_is_user != is_user) {
+    return false;
+  }
+  if ((filter & QueryDatabaseFilter::AliasOnly) && !db_ptr.p->m_is_alias) {
+    return false;
+  }
+  if ((filter & QueryDatabaseFilter::ExcludeAlias) && db_ptr.p->m_is_alias) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Copies an alias's stored target name into buf, NUL-terminated and
+ * zero-padded to whole words for a section, and returns its length.
+ */
+Uint32
+Dbdict::copyAliasTarget(DatabasePtr db_ptr, Uint32 *buf, Uint32 buf_bytes) {
+  memset(buf, 0, buf_bytes);
+  LcConstRope target(db_ptr.p->m_alias_target);
+  target.copy((char *)buf, buf_bytes);
+  return Uint32(strnlen((const char *)buf, buf_bytes));
+}
+
 void
 Dbdict::packDatabaseIntoPages(SimpleProperties::Writer & w,
                               DatabasePtr db_ptr) {
@@ -33138,6 +33585,12 @@ Dbdict::packDatabaseIntoPages(SimpleProperties::Writer & w,
     db.DiskSpaceSize = db_ptr.p->m_disk_space_size;
   }
   db.IsUser = db_ptr.p->m_is_user;
+  db.IsAlias = db_ptr.p->m_is_alias;
+  if (db_ptr.p->m_is_alias) {
+    jam();
+    LcConstRope r(db_ptr.p->m_alias_target);
+    r.copy(db.AliasTarget, sizeof(db.AliasTarget));
+  }
   db.RatePerSec = db_ptr.p->m_rate_per_sec;
   db.MaxTransactionSize = db_ptr.p->m_max_transaction_size;
   db.MaxParallelTransactions = db_ptr.p->m_max_parallel_transactions;
@@ -33151,6 +33604,77 @@ Dbdict::packDatabaseIntoPages(SimpleProperties::Writer & w,
   ndbrequire(s == SimpleProperties::Eof);
 }
 
+/**
+ * An alias has no budget, so every request that creates or confirms one
+ * carries 0 in each budget field.
+ */
+static bool aliasRequestHasBudget(const DictDatabaseInfo::Database &db) {
+  return db.RatePerSec != 0 ||
+         db.InMemorySize != 0 ||
+         db.DiskSpaceSize != 0 ||
+         db.MaxTransactionSize != 0 ||
+         db.MaxParallelTransactions != 0 ||
+         db.MaxParallelComplexQueries != 0;
+}
+
+/**
+ * Unpacks the DictDatabaseInfo a database, USER or alias operation carries
+ * in section 0, which objInfoPtr is set to. Returns false with
+ * InvalidFormat set when it does not unpack.
+ */
+bool Dbdict::unpackDatabaseInfo(SectionHandle &handle,
+                                SegmentedSectionPtr &objInfoPtr,
+                                DictDatabaseInfo::Database &db,
+                                ErrorInfo &error) {
+  if (!handle.getSection(objInfoPtr, 0)) {
+    jam();
+    setError(error, CreateTableRef::InvalidFormat, __LINE__);
+    return false;
+  }
+  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
+  db.init();
+  if (SimpleProperties::unpack(it, &db,
+                               DictDatabaseInfo::Mapping,
+                               DictDatabaseInfo::MappingSize) !=
+      SimpleProperties::Eof) {
+    jam();
+    setError(error, CreateTableRef::InvalidFormat, __LINE__);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * USER and alias names are stored as "$name". The master parses the
+ * client's name, which must then fit MAX_DB_NAME_SIZE with the '$' and
+ * the NUL; one that already begins with '$' would be taken for the stored
+ * form, so it is refused, as the management server refuses it. CREATE and
+ * ALTER participants and restarts parse the name the master packed again,
+ * which has its '$', while DROP participants parse the client's name, so
+ * the '$' is added only when missing. Returns false with InvalidFormat set
+ * when the master refuses the name.
+ */
+bool Dbdict::toStoredUserName(bool master,
+                              DictDatabaseInfo::Database &db,
+                              ErrorInfo &error) {
+  if (master) {
+    const Uint32 name_len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE));
+    if (name_len == 0 ||
+        name_len > MAX_DB_NAME_SIZE - 2 ||
+        db.DatabaseName[0] == '$') {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return false;
+    }
+  }
+  if (db.DatabaseName[0] != '$') {
+    jam();
+    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
+    db.DatabaseName[0] = '$';
+  }
+  return true;
+}
+
 void
 Dbdict::createDatabase_parse(Signal* signal, bool master,
                              SchemaOpPtr op_ptr,
@@ -33162,32 +33686,15 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
   getOpRec(op_ptr, createDbPtr);
   CreateDatabaseReq* impl_req = &createDbPtr.p->m_request;
 
-  SegmentedSectionPtr objInfoPtr;
-  {
-    bool ok = handle.getSection(objInfoPtr, 0);
-    if (!ok) {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
-  }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
-
   DictObjectPtr obj_ptr;
   obj_ptr.setNull();
   DatabasePtr db_ptr;
   db_ptr.setNull();
 
+  SegmentedSectionPtr objInfoPtr;
   DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it, &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-
-  if (status != SimpleProperties::Eof) {
+  if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
     jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
     return;
   }
   /**
@@ -33197,12 +33704,14 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
    * recreates databases from packed pages where IsUser is stored.
    */
   bool is_user = db.IsUser;
+  if (is_user && !toStoredUserName(master, db, error)) {
+    jam();
+    return;
+  }
 
-  Uint32 available_rate_limit =
-    m_allocated_create_rate_limit - m_current_allocated_rate;
-  if (db.RatePerSec > 0 &&
-      (m_allocated_create_rate_limit < m_current_allocated_rate ||
-      db.RatePerSec > available_rate_limit)) {
+  if (rateAllocationRefused(m_current_allocated_rate,
+                            Uint64(m_current_allocated_rate) +
+                              db.RatePerSec)) {
     if (op_ptr.p->m_restart) {
       jam();
       g_eventLogger->info("Database Rate limits oversubscribed, "
@@ -33212,6 +33721,13 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
       setError(error, CreateTableRef::CreateDbNoAvailableRates, __LINE__);
       return;
     }
+  }
+  if (db.RatePerSec > 0 &&
+      op_ptr.p->m_restart == 0 &&
+      rateChangePendingInTrans(trans_ptr)) {
+    jam();
+    setError(error, CreateTableRef::RateChangedInSchemaTrans, __LINE__);
+    return;
   }
   if (!is_user) {
     Uint32 available_mem_quota_limit =
@@ -33254,18 +33770,36 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
         return;
       }
     }
-  } else if (db.DatabaseName[0] != '$') {
-    /*
-     * Users are stored as $username. This conversion must be idempotent:
-     * the master converts the user-facing name from the fresh client request
-     * and then re-packs the converted name (packDatabaseIntoPages reads the
-     * stored rope, which already holds "$username") into the op section. The
-     * participants and the restart path therefore re-parse a name that is
-     * already prefixed, so only convert when it is not, otherwise a second
-     * "$" would be prepended ("$$username") on those nodes.
-     */
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
+  }
+
+  /**
+   * An alias is validated and its target resolved before anything is
+   * seized: a refusal after the seizes below goes through the error
+   * label, which releases objects the hashes have not received yet.
+   */
+  const bool is_alias = (db.IsAlias != 0);
+  Uint32 alias_target_id = RNIL;
+  if (is_alias) {
+    jam();
+    if (!is_user || aliasRequestHasBudget(db)) {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return;
+    }
+    if (op_ptr.p->m_restart == 0 && !aliasSupportedByAliveNodes()) {
+      jam();
+      setError(error, CreateTableRef::FeatureRequiresUpgrade, __LINE__);
+      return;
+    }
+    Uint32 err = resolveAliasTarget(op_ptr,
+                                    db.DatabaseName,
+                                    db.AliasTarget,
+                                    alias_target_id);
+    if (err) {
+      jam();
+      setError(error, err, __LINE__);
+      return;
+    }
   }
   DEB_QUOTAS(("Create Database %s with quotas", db.DatabaseName));
 
@@ -33277,9 +33811,54 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     setError(error, CreateTableRef::TableAlreadyExist, __LINE__);
     return;
   }
+  /**
+   * An alias is created only for a USER that exists. Checked after the name,
+   * so a SET of an existing name keeps the management server's fall back to
+   * ALTER and its replies. A restart is exempt, see resolveAliasTarget.
+   */
+  if (is_alias && alias_target_id == RNIL && op_ptr.p->m_restart == 0) {
+    jam();
+    setError(error, CreateTableRef::AliasTargetMissing, __LINE__);
+    return;
+  }
+
+  /* The id, like the alias target, is found before anything is seized. */
+  if (master) {
+    jam();
+    Uint32 objId = is_user ? getFreeUserObjId() : getFreeObjId();
+    if (objId == RNIL) {
+      jam();
+      setError(error,
+               is_user ? Uint32(CreateTableRef::NoMoreUserObjectIds)
+                       : Uint32(CreateFilegroupRef::NoMoreObjectRecords),
+               __LINE__);
+      return;
+    }
+    Uint32 version = getTableEntry(objId)->m_tableVersion;
+    impl_req->databaseId = objId;
+    impl_req->databaseVersion = create_obj_inc_schema_version(version);
+  } else if (op_ptr.p->m_restart) {
+    jam();
+    impl_req->databaseId = c_restartRecord.activeTable;
+    impl_req->databaseVersion = c_restartRecord.m_entry.m_tableVersion;
+  }
+
+  /* Owned here until the database record takes it below. */
+  LcRopeHandle alias_target;
+  if (is_alias) {
+    jam();
+    LcLocalRope target(alias_target);
+    if (!target.assign(db.AliasTarget)) {
+      jam();
+      setError(error, CreateTableRef::OutOfStringBuffer, __LINE__);
+      return;
+    }
+  }
 
   if(!c_obj_pool.seize(obj_ptr)) {
     jam();
+    LcLocalRope target(alias_target);
+    target.erase();
     setError(error, CreateTableRef::NoMoreTableRecords, __LINE__);
     return;
   }
@@ -33301,6 +33880,9 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     }
   }
   db_ptr.p->m_is_user = is_user;
+  db_ptr.p->m_is_alias = is_alias;
+  db_ptr.p->m_alias_target = alias_target;
+  db_ptr.p->m_alias_target_id = alias_target_id;
   if (!is_user) {
     jam();
     db_ptr.p->m_in_memory_size = db.InMemorySize;
@@ -33320,22 +33902,6 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
               db_ptr.p->m_max_parallel_transactions,
               db_ptr.p->m_max_parallel_complex_queries));
 
-  if (master) {
-    jam();
-    Uint32 objId = getFreeObjId();
-    if (objId == RNIL) {
-      jam();
-      setError(error, CreateFilegroupRef::NoMoreObjectRecords, __LINE__);
-      goto error;
-    }
-    Uint32 version = getTableEntry(objId)->m_tableVersion;
-    impl_req->databaseId = objId;
-    impl_req->databaseVersion = create_obj_inc_schema_version(version);
-  } else if (op_ptr.p->m_restart) {
-    jam();
-    impl_req->databaseId = c_restartRecord.activeTable;
-    impl_req->databaseVersion = c_restartRecord.m_entry.m_tableVersion;
-  }
   ndbassert(db.DatabaseType == DictTabInfo::Database);
   db_ptr.p->key = impl_req->databaseId;
   db_ptr.p->m_type = db.DatabaseType;
@@ -33381,6 +33947,7 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
   saveOpSection(op_ptr, handle, 0);
 
   createDbPtr.p->m_parsed = true;
+  createDbPtr.p->m_rate_change = (db_ptr.p->m_rate_per_sec > 0);
 
 #if defined VM_TRACE || defined ERROR_INSERT
   g_eventLogger->info("Dbdict: %u: create database name=%s,id=%u,obj_ptr_i=%d",
@@ -33393,6 +33960,10 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
 
 error:
   jam();
+  {
+    LcLocalRope target(alias_target);
+    target.erase();
+  }
   if (!db_ptr.isNull()) {
     jam();
     c_database_pool.release(db_ptr);
@@ -33579,6 +34150,8 @@ Dbdict::execCREATE_DB_CONF(Signal *signal) {
       db_ptr.p->m_max_parallel_transactions;
     req->maxParallelComplexQueries =
       db_ptr.p->m_max_parallel_complex_queries;
+    req->isAlias = db_ptr.p->m_is_alias;
+    req->aliasTargetId = db_ptr.p->m_alias_target_id;
     sendSignal(DBTC_REF, GSN_CREATE_DB_REQ, signal,
                CreateDbReq::SignalLengthTC, JBB);
     return;
@@ -33822,6 +34395,11 @@ void Dbdict::execCONNECT_TABLE_DB_CONF(Signal *signal) {
     AlterTableRecPtr alterTabPtr;
     ndbrequire(findSchemaOp(op_ptr, alterTabPtr, conf.senderData));
     alterTable_contComplete(signal, op_ptr);
+  } else if (conf.requestType == ConnectTableDbReq::BIND_ALIAS) {
+    jam();
+    CreateDatabaseRecPtr createDbPtr;
+    ndbrequire(findSchemaOp(op_ptr, createDbPtr, conf.senderData));
+    sendBindAlias(signal, op_ptr);
   } else {
     ndbabort();
   }
@@ -33936,8 +34514,12 @@ void Dbdict::execCOMMIT_DB_CONF(Signal *signal) {
   bool ok = find_object(db_ptr, impl_req->databaseId);
   ndbrequire(ok);
 
+  /* The parse refused this create unless it is a restart, see
+     rateAllocationRefused; a transaction holds one rate change. */
+  const Uint64 rate_before_create = m_current_allocated_rate;
   m_current_allocated_rate += db_ptr.p->m_rate_per_sec;
-  ndbrequire(m_current_allocated_rate <= m_allocated_alter_rate_limit ||
+  ndbrequire(!rateAllocationRefused(rate_before_create,
+                                    m_current_allocated_rate) ||
              op_ptr.p->m_restart);
 
   if (!db_ptr.p->m_is_user) {
@@ -33957,8 +34539,29 @@ void Dbdict::execCOMMIT_DB_CONF(Signal *signal) {
       m_current_allocated_memory_quota_mb,
       m_current_allocated_disk_quota_mb));
   }
-  /* Finished commit phase of create database */
-  execute(signal, createDbPtr.p->m_callback, db_ptr.p->key);
+  /**
+   * An alias counts on its target from its commit, never from its parse,
+   * so an aborted create leaves the count alone. The parse refusals keep
+   * a resolved target alive until here.
+   */
+  if (db_ptr.p->m_is_alias) {
+    jam();
+    if (db_ptr.p->m_alias_target_id != RNIL) {
+      jam();
+      DatabasePtr target_ptr;
+      ndbrequire(find_object(target_ptr, db_ptr.p->m_alias_target_id));
+      increase_ref_count(target_ptr.p->m_obj_ptr_i);
+    } else {
+      jam();
+      db_ptr.p->m_next_dangling_alias = c_first_dangling_alias;
+      c_first_dangling_alias = db_ptr.i;
+    }
+  } else if (db_ptr.p->m_is_user) {
+    jam();
+    bindDanglingAliases(db_ptr, createDbPtr.p->m_bind_aliases);
+  }
+  /* The commit phase of create database ends once DBTC knows the binds. */
+  sendBindAlias(signal, op_ptr);
 }
 
 void Dbdict::execCOMMIT_DB_REF(Signal *signal) {
@@ -34047,17 +34650,29 @@ Dbdict::createDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr) {
       break;
     }
 
-    DatabasePtr db_ptr;
-    bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
+    if (!createDbPtr.p->m_parsed) {
       jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
+      D("parse failed on this node, its error path released the object");
+      break;
     }
+
+    /**
+     * A successful parse added the new object to the name and id hashes
+     * (it never links the object to the op), so an aborted create must
+     * remove it again. Left in place, the name stays taken without a
+     * schema file entry: a later create of the same name fails with 721,
+     * and GET and LIST report an object that was never committed. The
+     * schema file entry itself is restored by the transaction log abort.
+     */
+    DatabasePtr db_ptr;
+    ndbrequire(find_object(db_ptr, databaseId));
+    {
+      /* An alias is counted and listed only from its commit. */
+      LcLocalRope target(db_ptr.p->m_alias_target);
+      target.erase();
+    }
+    release_object(db_ptr.p->m_obj_ptr_i);
+    c_database_pool.release(db_ptr);
   } while (0);
   sendTransConf(signal, op_ptr);
 }
@@ -34180,46 +34795,48 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
   getOpRec(op_ptr, dropDbPtr);
   DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
 
-  SegmentedSectionPtr objInfoPtr;
-  {
-    bool ok = handle.getSection(objInfoPtr, 0);
-    if (!ok) {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
-  }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
   DictDatabaseInfo::Database db;
   db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it,
-                             &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-  if (status != SimpleProperties::Eof) {
+  DictObject *obj_ptr = nullptr;
+  if (op_ptr.p->m_restart) {
     jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
-    return;
+    /**
+     * A node restart drops an object that changed or went away while the
+     * node was down (restartDropObj). It names the object by id and sends
+     * no section, so the kind comes from the object the restart rebuilt.
+     */
+    DatabasePtr restart_db_ptr;
+    ndbrequire(find_object(restart_db_ptr, impl_req->databaseId));
+    DictObjectPtr restart_obj_ptr;
+    restart_obj_ptr.i = restart_db_ptr.p->m_obj_ptr_i;
+    ndbrequire(c_obj_pool.getValidPtr(restart_obj_ptr));
+    obj_ptr = restart_obj_ptr.p;
+    db.IsUser = restart_db_ptr.p->m_is_user;
+    db.IsAlias = restart_db_ptr.p->m_is_alias;
+  } else {
+    SegmentedSectionPtr objInfoPtr;
+    if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
+      jam();
+      return;
+    }
+    /* is_user travels in the packed properties, see createDatabase_parse */
+    if (db.IsUser && !toStoredUserName(master, db, error)) {
+      jam();
+      return;
+    }
+    obj_ptr = get_object(db.DatabaseName,
+                         Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1));
+    if (obj_ptr == nullptr) {
+      jam();
+      setError(error, DropTableRef::NoSuchTable, __LINE__);
+      return;
+    }
+    impl_req->databaseId = obj_ptr->m_id;
   }
-  /* is_user travels in the packed properties, see createDatabase_parse */
   bool is_user = db.IsUser;
-  if (is_user) {
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
-  }
-  Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-  Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-  DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
-  if (obj_ptr == nullptr) {
-    jam();
-    setError(error, DropTableRef::NoSuchTable, __LINE__);
-    return;
-  }
-  Uint32 databaseId = obj_ptr->m_id;
-  impl_req->databaseId = databaseId;
+  Uint32 databaseId = impl_req->databaseId;
   getOpRec(op_ptr, dropDbPtr);
-  ndbrequire(databaseId < c_noOfMetaTables);
+  ndbrequire(databaseId < c_noOfSchemaIds);
 
   SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
   Uint32 err = check_read_obj(impl_req->databaseId, trans_ptr.p->m_transId);
@@ -34235,9 +34852,33 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  if (db_ptr.p->m_is_user != is_user) {
+  if (db_ptr.p->m_is_user != is_user ||
+      db_ptr.p->m_is_alias != (db.IsAlias != 0)) {
     jam();
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
+    return;
+  }
+  /**
+   * A USER that aliases resolve to cannot be dropped: object ids are
+   * reused, so an alias holding the id of a dropped USER would charge
+   * whatever object gets the id next. The count covers committed aliases;
+   * an alias create pending in this transaction counts only at its commit
+   * and is checked here by name. Restarts rebuild objects in id order and
+   * are exempt.
+   */
+  if (is_user && !db_ptr.p->m_is_alias && op_ptr.p->m_restart == 0 &&
+      (obj_ptr->m_ref_count != 0 ||
+       aliasCreatePendingFor(trans_ptr, db.DatabaseName))) {
+    jam();
+    setError(error, CreateTableRef::UserHasAliases, __LINE__);
+    return;
+  }
+  const bool rate_change = db_ptr.p->m_rate_per_sec > 0;
+  if (rate_change &&
+      op_ptr.p->m_restart == 0 &&
+      rateChangePendingInTrans(trans_ptr)) {
+    jam();
+    setError(error, CreateTableRef::RateChangedInSchemaTrans, __LINE__);
     return;
   }
   impl_req->databaseVersion = db_ptr.p->m_version;
@@ -34263,6 +34904,7 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
     setError(error, err, __LINE__);
     return;
   }
+  dropDbPtr.p->m_rate_change = rate_change;
 }
 
 bool
@@ -34619,6 +35261,23 @@ void Dbdict::dropDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
                  DropDatabaseRep::SignalLength, JBB, lsPtr, 1);
     }
   }
+  if (db_ptr.p->m_is_alias) {
+    jam();
+    if (db_ptr.p->m_alias_target_id != RNIL) {
+      jam();
+      DatabasePtr target_ptr;
+      ndbrequire(find_object(target_ptr, db_ptr.p->m_alias_target_id));
+      decrease_ref_count(target_ptr.p->m_obj_ptr_i);
+    } else {
+      jam();
+      unlinkDanglingAlias(db_ptr);
+    }
+    LcLocalRope target(db_ptr.p->m_alias_target);
+    target.erase();
+  } else if (db_ptr.p->m_is_user && op_ptr.p->m_restart) {
+    jam();
+    unbindAliasesOf(db_ptr);
+  }
   unlinkDictObject(op_ptr);
   release_object(db_ptr.p->m_obj_ptr_i);
   db_ptr.p->m_obj_ptr_i = RNIL;
@@ -34796,43 +35455,20 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
   AlterDatabaseReq* impl_req = &alterDbPtr.p->m_request;
 
   SegmentedSectionPtr objInfoPtr;
-  {
-    bool ok = handle.getSection(objInfoPtr, 0);
-    if (!ok) {
-      jam();
-      setError(error, CreateTableRef::InvalidFormat, __LINE__);
-      return;
-    }
-  }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
   DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it, &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-  if (status != SimpleProperties::Eof) {
+  if (!unpackDatabaseInfo(handle, objInfoPtr, db, error)) {
     jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
     return;
   }
   /* is_user travels in the packed properties, see createDatabase_parse */
   bool is_user = db.IsUser;
-
-  /*
-   * Idempotent $-prefix conversion, see createDatabase_parse: the master
-   * re-packs the already-converted "$username" into the op section, so the
-   * participants and the restart path re-parse a name that is already
-   * prefixed. Only convert when it is not, otherwise the lookup below would
-   * search for "$$username" and fail with NoSuchTable on those nodes.
-   */
-  if (is_user && db.DatabaseName[0] != '$') {
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
+  if (is_user && !toStoredUserName(master, db, error)) {
+    jam();
+    return;
   }
-  Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-  Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-  DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
+  DictObject *obj_ptr =
+      get_object(db.DatabaseName,
+                 Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1));
   if (obj_ptr == nullptr) {
     jam();
     setError(error, DropTableRef::NoSuchTable, __LINE__);
@@ -34841,7 +35477,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
   Uint32 databaseId = obj_ptr->m_id;
   impl_req->databaseId = databaseId;
   getOpRec(op_ptr, alterDbPtr);
-  ndbrequire(databaseId < c_noOfMetaTables);
+  ndbrequire(databaseId < c_noOfSchemaIds);
 
   SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
   Uint32 err = check_read_obj(impl_req->databaseId, trans_ptr.p->m_transId);
@@ -34857,12 +35493,35 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  if (db_ptr.p->m_is_user != is_user) {
+  if (db_ptr.p->m_is_user != is_user ||
+      db_ptr.p->m_is_alias != (db.IsAlias != 0)) {
     jam();
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
+  if (db_ptr.p->m_is_alias) {
+    jam();
+    /**
+     * An alias has no budget and never changes target: the ALTER that
+     * the management server falls back to when an alias SET finds the
+     * alias existing confirms the target, and a different target is
+     * refused, so moving an account to another USER is a DROP and a SET.
+     */
+    if (aliasRequestHasBudget(db)) {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return;
+    }
+    LcConstRope target(db_ptr.p->m_alias_target);
+    if (target.compare(db.AliasTarget) != 0) {
+      jam();
+      setError(error, CreateTableRef::AliasTargetConflict, __LINE__);
+      return;
+    }
+  }
   impl_req->databaseVersion = db_ptr.p->m_version;
+  const bool rate_change = db.RatePerSec != RNIL &&
+                           db.RatePerSec != db_ptr.p->m_rate_per_sec;
   if (check_write_obj(impl_req->databaseId,
                       trans_ptr.p->m_transId,
                       SchemaFile::SF_ALTER, error)) {
@@ -34877,17 +35536,18 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
   }
   {
     if (db.RatePerSec != RNIL &&
-        db_ptr.p->m_rate_per_sec < db.RatePerSec) {
-      Uint32 increase_rate =
-        db.RatePerSec - db_ptr.p->m_rate_per_sec;
-      Uint32 available_rate_limit =
-        m_allocated_alter_rate_limit - m_current_allocated_rate;
-      if (increase_rate > available_rate_limit ||
-          m_current_allocated_rate > m_allocated_alter_rate_limit) {
-        jam();
-        setError(error, CreateTableRef::AlterDbNoAvailableRates, __LINE__);
-        return;
-      }
+        rateAllocationRefused(m_current_allocated_rate,
+                              Uint64(m_current_allocated_rate) -
+                                db_ptr.p->m_rate_per_sec +
+                                db.RatePerSec)) {
+      jam();
+      setError(error, CreateTableRef::AlterDbNoAvailableRates, __LINE__);
+      return;
+    }
+    if (rate_change && rateChangePendingInTrans(trans_ptr)) {
+      jam();
+      setError(error, CreateTableRef::RateChangedInSchemaTrans, __LINE__);
+      return;
     }
     if (!is_user) {
       if (db.InMemorySize != RNIL &&
@@ -34977,6 +35637,10 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
         db_ptr.p->m_max_parallel_complex_queries;
     }
     alter_db_ptr.p->m_is_user = db_ptr.p->m_is_user;
+    /* Shares the live record's rope; the shadow is released, never erased. */
+    alter_db_ptr.p->m_is_alias = db_ptr.p->m_is_alias;
+    alter_db_ptr.p->m_alias_target = db_ptr.p->m_alias_target;
+    alter_db_ptr.p->m_alias_target_id = db_ptr.p->m_alias_target_id;
     alter_db_ptr.p->m_type = db_ptr.p->m_type;
     alter_db_ptr.p->m_obj_ptr_i = db_ptr.p->m_obj_ptr_i;
     alter_db_ptr.p->m_table_id_check = db_ptr.p->m_table_id_check;
@@ -35011,6 +35675,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
   }
   // save sections to DICT memory
   saveOpSection(op_ptr, handle, AlterDatabaseReq::DICT_TAB_INFO);
+  alterDbPtr.p->m_rate_change = rate_change;
 #if defined VM_TRACE || defined ERROR_INSERT
   g_eventLogger->info("Dbdict: %u: alter database name=%s,id=%u,obj_ptr_i=%d",
                       __LINE__,
@@ -35204,10 +35869,13 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
     return;
   }
 
+  /* The parse refused this alter otherwise, see rateAllocationRefused. */
+  const Uint64 rate_before_alter = m_current_allocated_rate;
   ndbrequire(m_current_allocated_rate >= db_ptr.p->m_rate_per_sec);
   m_current_allocated_rate -= db_ptr.p->m_rate_per_sec;
   m_current_allocated_rate += alter_db_ptr.p->m_rate_per_sec;
-  ndbrequire(m_current_allocated_rate <= m_allocated_alter_rate_limit);
+  ndbrequire(!rateAllocationRefused(rate_before_alter,
+                                    m_current_allocated_rate));
 
   if (!db_ptr.p->m_is_user) {
     ndbrequire(m_current_allocated_memory_quota_mb >=
@@ -35362,7 +36030,8 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
   const GetDatabaseReq req_copy =
     *(const GetDatabaseReq*)signal->getDataPtr();
   const GetDatabaseReq* req = &req_copy;
-  bool is_user = req->requestInfo & 1;
+  const Uint32 filter = req->requestInfo;
+  bool is_user = filter & QueryDatabaseFilter::UserKind;
 
   Uint32 error = 0;
   Uint32 errorLine = 0;
@@ -35426,7 +36095,7 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
       errorLine = __LINE__;
       break;
     }
-    if (db_ptr.p->m_is_user != is_user) {
+    if (!matchesDatabaseFilter(db_ptr, filter)) {
       jam();
       error = GetTabInfoRef::TableNotDefined;
       errorLine = __LINE__;
@@ -35462,8 +36131,41 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
     db_ptr.p->m_max_parallel_transactions;
   conf->MaxParallelComplexQueries =
     db_ptr.p->m_max_parallel_complex_queries;
+  if (filter & QueryDatabaseFilter::AliasOnly) {
+    jam();
+    /* The stored name, also while no USER of that name exists. */
+    Uint32 target[MAX_DB_NAME_SIZE / 4 + 1];
+    Uint32 target_len = copyAliasTarget(db_ptr, target, sizeof(target));
+    LinearSectionPtr lsPtr[3];
+    lsPtr[GetDatabaseConf::ALIAS_TARGET].p = &target[0];
+    lsPtr[GetDatabaseConf::ALIAS_TARGET].sz = (target_len + 4) / 4;
+    sendSignal(req->senderRef, GSN_GET_DATABASE_CONF, signal,
+               GetDatabaseConf::SignalLength, JBB, lsPtr, 1);
+    return;
+  }
   sendSignal(req->senderRef, GSN_GET_DATABASE_CONF, signal,
              GetDatabaseConf::SignalLength, JBB);
+}
+
+/**
+ * USER CAPACITY: this node's pool, cap and allocated total, as
+ * setRateLimitBudget sized them and the create, alter and drop commits
+ * moved the total.
+ */
+void Dbdict::execGET_RATE_CAPACITY_REQ(Signal *signal) {
+  jamEntry();
+  CRASH_INSERTION(6229);
+  const GetRateCapacityReq req =
+    *(const GetRateCapacityReq*)signal->getDataPtr();
+  GetRateCapacityConf* conf = (GetRateCapacityConf*)signal->getDataPtrSend();
+  conf->senderRef = reference();
+  conf->senderData = req.senderData;
+  conf->numThreads = rateLimitThreadCount();
+  conf->rateLimitBudgetPercent = m_rate_limit_budget_percent;
+  conf->allocatedRate = Uint32(m_current_allocated_rate);
+  conf->allocatedRateHigh = Uint32(m_current_allocated_rate >> 32);
+  sendSignal(req.senderRef, GSN_GET_RATE_CAPACITY_CONF, signal,
+             GetRateCapacityConf::SignalLength, JBB);
 }
 
 // MODULE: List Database Quotas
@@ -35473,15 +36175,16 @@ void Dbdict::execLIST_DATABASE_REQ(Signal *signal) {
     *(const ListDatabaseReq*)signal->getDataPtr();
   const ListDatabaseReq* req = &req_copy;
 
-  bool is_user = req->requestInfo & 1;
+  const Uint32 filter = req->requestInfo;
+  bool is_user = filter & QueryDatabaseFilter::UserKind;
 
   DatabasePtr db_ptr;
   bool found = false;
   Uint32 dbId = req->nextDatabaseId;
   Uint32 loop_count = 0;
-  for (; dbId < c_noOfMetaTables; dbId++) {
+  for (; dbId < c_noOfSchemaIds; dbId++) {
     bool ok = find_object(db_ptr, dbId);
-    if (ok && db_ptr.p->m_is_user == is_user) {
+    if (ok && matchesDatabaseFilter(db_ptr, filter)) {
       found = true;
       break;
     }
@@ -35531,6 +36234,17 @@ void Dbdict::execLIST_DATABASE_REQ(Signal *signal) {
     db_ptr.p->m_max_parallel_transactions;
   conf->MaxParallelComplexQueries =
     db_ptr.p->m_max_parallel_complex_queries;
+  if (filter & QueryDatabaseFilter::AliasOnly) {
+    jam();
+    /* The stored name, also while no USER of that name exists. */
+    Uint32 target[MAX_DB_NAME_SIZE / 4 + 1];
+    Uint32 target_len = copyAliasTarget(db_ptr, target, sizeof(target));
+    lsPtr[ListDatabaseConf::ALIAS_TARGET].p = &target[0];
+    lsPtr[ListDatabaseConf::ALIAS_TARGET].sz = (target_len + 4) / 4;
+    sendSignal(req->senderRef, GSN_LIST_DATABASE_CONF, signal,
+               ListDatabaseConf::SignalLength, JBB, lsPtr, 2);
+    return;
+  }
   sendSignal(req->senderRef, GSN_LIST_DATABASE_CONF, signal,
              ListDatabaseConf::SignalLength, JBB, lsPtr, 1);
 }

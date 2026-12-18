@@ -1877,7 +1877,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    *
    * @param   handle        Management handle.
    * @param   database_name Database name
-   * @param   result_buf    The result of the Get Database Quota
+   * @param   result_buf    The result of the Get Database Quota, free with
+   *                        delete[]
    */
   int ndb_mgm_get_quotas(NdbMgmHandle handle,
                          const char *database_name,
@@ -1889,7 +1890,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextDatabaseId Next database id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the List Database Quota
+   * @param   result_buf    The result of the List Database Quota, free with
+   *                        delete[]
    */
   int ndb_mgm_list_quotas(NdbMgmHandle handle,
                           Uint32 *nextDatabaseId,
@@ -1901,7 +1903,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextDatabaseId Next database id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the Backup Database Quota
+   * @param   result_buf    The result of the Backup Database Quota, free
+   *                        with delete[]
    */
   int ndb_mgm_backup_quotas(NdbMgmHandle handle,
                             Uint32 *nextDatabaseId,
@@ -1963,7 +1966,7 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    *
    * @param   handle        Management handle.
    * @param   user_name     Username
-   * @param   result_buf    The result of the Get User
+   * @param   result_buf    The result of the Get User, free with delete[]
    */
   int ndb_mgm_get_user(NdbMgmHandle handle,
                        const char *user_name,
@@ -1975,7 +1978,7 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextUserId    Next user id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the List User
+   * @param   result_buf    The result of the List User, free with delete[]
    */
   int ndb_mgm_list_users(NdbMgmHandle handle,
                          Uint32 *nextUserId,
@@ -1987,7 +1990,8 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    * @param   handle        Management handle.
    * @param   nextUserId    Next user id to start searching from
    *                         Both input parameter and output
-   * @param   result_buf    The result of the Backup User
+   * @param   result_buf    The result of the Backup User, free with
+   *                        delete[]
    */
   int ndb_mgm_backup_users(NdbMgmHandle handle,
                            Uint32 *nextUserId,
@@ -2035,6 +2039,138 @@ int ndb_mgm_get_tls_stats(NdbMgmHandle handle,
    */
   int ndb_mgm_drop_user(NdbMgmHandle handle,
                         const char *user_name);
+
+  /**
+   * Set a user alias: traffic tagged with alias_name is charged to the
+   * user target_name. Setting an existing alias to the same target
+   * succeeds, setting it to another target fails.
+   *
+   * @param   handle        Management handle.
+   * @param   alias_name    User alias name
+   * @param   target_name   Name of the user the alias charges
+   */
+  int ndb_mgm_set_user_alias(NdbMgmHandle handle,
+                             const char *alias_name,
+                             const char *target_name);
+
+  /**
+   * Drop a user alias.
+   *
+   * @param   handle        Management handle.
+   * @param   alias_name    User alias name
+   */
+  int ndb_mgm_drop_user_alias(NdbMgmHandle handle,
+                              const char *alias_name);
+
+  /**
+   * Get a user alias and the name of its target.
+   *
+   * @param   handle        Management handle.
+   * @param   alias_name    User alias name
+   * @param   result_buf    The result rows, free with delete[]
+   */
+  int ndb_mgm_get_user_alias(NdbMgmHandle handle,
+                             const char *alias_name,
+                             char **result_buf);
+
+  /**
+   * List user aliases, one per call.
+   *
+   * @param   handle        Management handle.
+   * @param   nextAliasId   Next alias id to start searching from
+   *                         Both input parameter and output, RNIL when
+   *                         the list is complete
+   * @param   result_buf    The result rows, free with delete[]
+   */
+  int ndb_mgm_list_user_aliases(NdbMgmHandle handle,
+                                Uint32 *nextAliasId,
+                                char **result_buf);
+
+  /**
+   * Backup user aliases, one per call, as the USER ALIAS SET command line
+   * that recreates each.
+   *
+   * @param   handle        Management handle.
+   * @param   nextAliasId   Next alias id to start searching from
+   *                         Both input parameter and output, RNIL when
+   *                         the backup is complete
+   * @param   result_buf    The command line, free with delete[]
+   */
+  int ndb_mgm_backup_user_aliases(NdbMgmHandle handle,
+                                  Uint32 *nextAliasId,
+                                  char **result_buf);
+
+  /**
+   * Get the rate pool of every data node: its thread count, its
+   * RateLimitBudgetPercent and the rate its users and database quotas
+   * hold. Fails when a data node is not started or does not answer.
+   *
+   * @param   handle        Management handle.
+   * @param   result_buf    The result rows, free with delete[]
+   */
+  int ndb_mgm_get_user_capacity(NdbMgmHandle handle, char **result_buf);
+
+  /**
+   * Turn every rate limit on or off: save ActivateRateLimits for every
+   * data node in the configuration of every management server, then
+   * apply it to the connected data nodes. The save fails unless every
+   * configured management server runs; nothing is applied then.
+   *
+   * @param   handle        Management handle.
+   * @param   active        1 to enforce rate limits, 0 to stop
+   * @param   saved         Set to 1 when the value was saved
+   * @param   applied       Set to 1 when every connected data node took
+   *                        it. When 0, the error message names the data
+   *                        nodes that did not: not yet confirmed, on an
+   *                        older release, a failed send, a refusal, or a
+   *                        failure during the request. A data node that is
+   *                        not connected reads the saved value when it
+   *                        starts.
+   * @return                0 when saved and applied, else -1 with the
+   *                        error set on the handle.
+   */
+  int ndb_mgm_set_rate_limits_active(NdbMgmHandle handle,
+                                     int active,
+                                     int *saved,
+                                     int *applied);
+
+  /**
+   * Get the saved ActivateRateLimits: 1 when any data node's is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        Set to the saved value
+   */
+  int ndb_mgm_get_rate_limits_active(NdbMgmHandle handle, int *active);
+
+  /**
+   * Turn every quota on or off, as ndb_mgm_set_rate_limits_active does for
+   * the rate limits: save ActivateQuotas for every data node in the
+   * configuration of every management server, then apply it to the
+   * connected data nodes. While it is 0 no write is refused for a memory or
+   * disk quota and no transaction for its size or for the number of
+   * parallel transactions; the usage is still counted, so a database over
+   * its quota is refused again as soon as it is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        1 to enforce quotas, 0 to stop
+   * @param   saved         Set to 1 when the value was saved
+   * @param   applied       Set to 1 when every connected data node took
+   *                        it, as for ndb_mgm_set_rate_limits_active.
+   * @return                0 when saved and applied, else -1 with the
+   *                        error set on the handle.
+   */
+  int ndb_mgm_set_quotas_active(NdbMgmHandle handle,
+                                int active,
+                                int *saved,
+                                int *applied);
+
+  /**
+   * Get the saved ActivateQuotas: 1 when any data node's is 1.
+   *
+   * @param   handle        Management handle.
+   * @param   active        Set to the saved value
+   */
+  int ndb_mgm_get_quotas_active(NdbMgmHandle handle, int *active);
 
   /**
    * Error printer

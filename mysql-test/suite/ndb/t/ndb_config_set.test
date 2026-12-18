@@ -114,3 +114,106 @@ select node_id, config_value
 # Missing value: usage error
 --error 255
 --exec $NDB_MGM -e "ALL SET RdmaLogLevel"
+
+# ==========================================
+# Test: SET ActivateRateLimits
+# ==========================================
+#
+# ALL SET ActivateRateLimits saves the value in the configuration of every
+# mgmd, which ndb_config reads back, then applies it on every data node,
+# which ndbinfo.config_values reports. The parameter is a bool, stored as
+# a 32-bit value. The get command reads the saved value.
+#
+
+--exec $NDB_MGM -e "ALL SET ActivateRateLimits 1"
+--exec $NDB_CONFIG --query=nodeid,ActivateRateLimits --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 687
+  order by node_id;
+
+--exec $NDB_MGM -e "ALL SET ActivateRateLimits 0"
+--exec $NDB_CONFIG --query=nodeid,ActivateRateLimits --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 687
+  order by node_id;
+
+# The switch is for all data nodes only
+--error 255
+--exec $NDB_MGM -e "1 SET ActivateRateLimits 1"
+
+# Not 0 or 1
+--error 255
+--exec $NDB_MGM -e "ALL SET ActivateRateLimits 2"
+
+# Unchanged after the refusals
+--exec $NDB_CONFIG --query=nodeid,ActivateRateLimits --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 687
+  order by node_id;
+
+# ==========================================
+# Test: SET ActivateQuotas
+# ==========================================
+#
+# As ActivateRateLimits. Its default is 1, which it is left at.
+#
+
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 0"
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 715
+  order by node_id;
+
+# The switch is for all data nodes only
+--error 255
+--exec $NDB_MGM -e "1 SET ActivateQuotas 1"
+
+# Not 0 or 1
+--error 255
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 2"
+
+# Unchanged after the refusals
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+
+--exec $NDB_MGM -e "ALL SET ActivateQuotas 1"
+--exec $NDB_CONFIG --query=nodeid,ActivateQuotas --type=ndbd 2> /dev/null
+--sorted_result
+select node_id, config_value
+  from ndbinfo.config_values
+  where config_param = 715
+  order by node_id;
+
+# The management protocol: the gets, and a set mgmd refuses before it
+# saves anything
+--perl
+use strict;
+use IO::Socket::INET;
+my $cs = $ENV{'NDB_CONNECTSTRING'} or die "NDB_CONNECTSTRING not set";
+my ($host, $port) = split(/:/, (split(/[;,]/, $cs))[0]);
+my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port,
+                                 Proto => 'tcp')
+  or die "Cannot connect to $host:$port: $!";
+sub mgm {
+  my ($request) = @_;
+  print ">>> $_\n" for split(/\n/, $request);
+  print $sock "$request\n\n";
+  while (defined(my $line = <$sock>)) {
+    chomp $line;
+    print "<<< $line\n";
+    last if $line eq '';
+  }
+}
+mgm("get rate limits active");
+mgm("set rate limits active\nactive: 2");
+mgm("get quotas active");
+mgm("set quotas active\nactive: 2");
+EOF

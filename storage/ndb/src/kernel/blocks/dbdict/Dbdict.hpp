@@ -701,6 +701,9 @@ class Dbdict : public SimulatedBlock {
     Database()
     {
       m_alter_db_ref = RNIL;
+      m_is_alias = false;
+      m_alias_target_id = RNIL;
+      m_next_dangling_alias = RNIL;
     }
 
     static bool isCompatible(Uint32 type) { return DictTabInfo::isDatabase(type); }
@@ -728,15 +731,43 @@ class Dbdict : public SimulatedBlock {
     Uint32 m_max_parallel_transactions;
     Uint32 m_max_parallel_complex_queries;
     bool m_is_user;
+    /**
+     * A USER ALIAS is a user object (m_is_user) with no budget. Its target
+     * is kept by name (no '$') and resolved to the target USER's object id.
+     * An alias is created only for an existing USER, but a restart can
+     * rebuild one before its target, or drop and recreate its target; such
+     * an alias has RNIL and sits on c_first_dangling_alias until a USER with
+     * the name commits. A resolved target counts the alias in its DictObject
+     * m_ref_count, which refuses dropping the USER while aliases use it.
+     */
+    bool m_is_alias;
+    LcRopeHandle m_alias_target;
+    Uint32 m_alias_target_id;
+    Uint32 m_next_dangling_alias;
   };
   typedef Ptr<Database> DatabasePtr;
   typedef RecordPool<RWPool<Database> > Database_pool;
   Database_pool c_database_pool;
   Database_pool& get_pool(DatabasePtr) { return c_database_pool; }
 
-  Uint32 m_current_allocated_rate;
-  Uint32 m_allocated_create_rate_limit;
-  Uint32 m_allocated_alter_rate_limit;
+  /* Head of the committed aliases whose target USER does not exist. */
+  Uint32 c_first_dangling_alias;
+
+  /* 64 bits: with RateLimitBudgetPercent up to 1000 the cap, and so the
+   * total under it, reaches 10 x 1,000,000 units for each of up to
+   * MAX_BLOCK_THREADS (722) threads, past 32 bits. One object's rate
+   * stays 32 bits; only the sum of many passes it. */
+  Uint64 m_current_allocated_rate;
+  /**
+   * One cap on the rate USER and DATABASE QUOTA objects may allocate
+   * together: RateLimitBudgetPercent of this node's rate, see
+   * rateAllocationRefused.
+   */
+  Uint32 m_rate_limit_budget_percent;
+  Uint64 m_allocated_rate_limit;
+  Uint32 rateLimitThreadCount();
+  void setRateLimitBudget(Uint32 percent);
+  bool rateAllocationRefused(Uint64 total_before, Uint64 total_after) const;
 
   Uint32 m_current_allocated_memory_quota_mb;
   Uint32 m_allocated_memory_quota_limit;
@@ -1713,6 +1744,7 @@ class Dbdict : public SimulatedBlock {
   void initSchemaFile(XSchemaFile *, Uint32 firstPage, Uint32 lastPage,
                       bool initEntries);
   void resizeSchemaFile(XSchemaFile *xsf, Uint32 noOfPages);
+  Uint32 settledTableState(XSchemaFile *xsf, Uint32 tableId);
   void modifySchemaFileAtRestart(XSchemaFile *xsf);
   void computeChecksum(XSchemaFile *, Uint32 pageNo);
   bool validateChecksum(const XSchemaFile *);
@@ -2846,12 +2878,24 @@ class Dbdict : public SimulatedBlock {
     // Table has been modified by subOps
     bool m_modified_by_subOps;
 
+    /**
+     * A USER's commit binds the aliases that waited for it; they are kept
+     * here, linked by m_next_dangling_alias, until DBTC has bound each.
+     */
+    Uint32 m_bind_aliases;
+
+    // Parsed, and changes the allocated rate, see rateChangePendingInTrans
+    bool m_rate_change;
+
     CreateDatabaseRec() :
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_parsed = false;
       m_prepared = false;
+      m_abortPrepareDone = false;
       m_modified_by_subOps = false;
+      m_bind_aliases = RNIL;
+      m_rate_change = false;
     }
 
 #if defined(VM_TRACE)
@@ -2897,12 +2941,15 @@ class Dbdict : public SimulatedBlock {
 
     bool m_prepared;
     bool m_abortPrepareDone;
+    // Parsed, and changes the allocated rate, see rateChangePendingInTrans
+    bool m_rate_change;
 
     DropDatabaseRec() :
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
       m_abortPrepareDone = false;
+      m_rate_change = false;
     }
 
 #if defined(VM_TRACE)
@@ -2958,6 +3005,8 @@ class Dbdict : public SimulatedBlock {
 
     bool m_prepared;
     bool m_abortPrepareDone;
+    // Parsed, and changes the allocated rate, see rateChangePendingInTrans
+    bool m_rate_change;
 
     AlterDatabaseReq m_request;
 
@@ -2968,6 +3017,7 @@ class Dbdict : public SimulatedBlock {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
       m_abortPrepareDone = false;
+      m_rate_change = false;
     }
 #if defined(VM_TRACE)
     void print(NdbOut&) const;
@@ -4606,6 +4656,7 @@ class Dbdict : public SimulatedBlock {
   // General Stuff
   /* ------------------------------------------------------------ */
   Uint32 getFreeObjId(bool both = false);
+  Uint32 getFreeUserObjId();
   Uint32 getFreeTableRecord();
   bool seizeTableRecord(TableRecordPtr &tableRecord, Uint32 &schemaFileId);
   Uint32 getFreeTriggerRecord();
@@ -4794,6 +4845,26 @@ class Dbdict : public SimulatedBlock {
 
   void packDatabaseIntoPages(SimpleProperties::Writer & w,
                              DatabasePtr db_ptr);
+  bool unpackDatabaseInfo(SectionHandle &handle,
+                          SegmentedSectionPtr &objInfoPtr,
+                          DictDatabaseInfo::Database &db,
+                          ErrorInfo &error);
+  bool toStoredUserName(bool master,
+                        DictDatabaseInfo::Database &db,
+                        ErrorInfo &error);
+  Uint32 resolveAliasTarget(SchemaOpPtr op_ptr,
+                            const char *alias_name,
+                            const char *target,
+                            Uint32 &target_id);
+  void bindDanglingAliases(DatabasePtr user_ptr, Uint32 &bound_aliases);
+  void sendBindAlias(Signal *signal, SchemaOpPtr op_ptr);
+  void unlinkDanglingAlias(DatabasePtr alias_ptr);
+  void unbindAliasesOf(DatabasePtr user_ptr);
+  bool aliasCreatePendingFor(SchemaTransPtr trans_ptr, const char *user_name);
+  bool aliasSupportedByAliveNodes();
+  bool rateChangePendingInTrans(SchemaTransPtr trans_ptr);
+  bool matchesDatabaseFilter(DatabasePtr db_ptr, Uint32 filter);
+  Uint32 copyAliasTarget(DatabasePtr db_ptr, Uint32 *buf, Uint32 buf_bytes);
 
   void createDb_writeTableConf(Signal* signal,
                                Uint32 op_key,
@@ -4845,6 +4916,7 @@ class Dbdict : public SimulatedBlock {
 
 
   void execGET_DATABASE_REQ(Signal*);
+  void execGET_RATE_CAPACITY_REQ(Signal*);
   void execLIST_DATABASE_REQ(Signal*);
 
   // support
@@ -5006,7 +5078,11 @@ class Dbdict : public SimulatedBlock {
 
  private:
   ArenaAllocator c_arenaAllocator;
+  /* Ids below c_noOfMetaTables index the table arrays of every block. */
   Uint32 c_noOfMetaTables;
+  /* MaxNoOfUserObjects: ids added above them for USER and USER ALIAS. */
+  Uint32 c_maxNoOfUserObjects;
+  Uint32 c_noOfSchemaIds;
   Uint32 c_default_hashmap_size;
   Uint32 m_use_checksum;
   Uint32 m_full_restart_logs;
@@ -5038,6 +5114,10 @@ public:
   static size_t getDictObjectRecordSize()
   {
     return sizeof(struct DictObject);
+  }
+  static size_t getDatabaseRecordSize()
+  {
+    return sizeof(struct Database);
   }
 
 private:

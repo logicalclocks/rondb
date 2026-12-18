@@ -1,0 +1,131 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: a data node restarted onto a smaller rate cap, on a private
+# one-node cluster (include/private_cluster.pl). The node first runs on 4
+# CPUs, 4 block threads, so its cap at the default RateLimitBudgetPercent
+# of 50 is 2000000, which its USERs and a database quota fill. It is then
+# restarted, not initial, onto 2 CPUs, which halves the cap, and once more
+# onto RateLimitBudgetPercent=25, which halves it again.
+#
+# Each time the node starts although its objects sum past the new cap: a
+# restart rebuilds every object it had, and the lists show them all. The
+# restart batches its creates in one schema transaction, so Dbdict's
+# create parse lets past rateAllocationRefused only an object over the cap
+# by itself, and the commit, where the total grows, lets the rest. On
+# the node over its cap a create (1235) and a raise (1236) are refused,
+# while a lower rate, a repeated alias SET and a drop succeed; once the
+# total is under the cap, growth works again up to it. ndb_rate_cap.test
+# covers the same rule with the cap moved by DUMP 1231.
+
+--echo # A private one-node cluster.
+--perl
+use strict;
+require "$ENV{MYSQL_TEST_DIR}/suite/ndb_quota/include/private_cluster.pl";
+my $base = "$ENV{MYSQLTEST_VARDIR}/tmp/rate_cap_restart";
+my $dir = fresh_dir($base, "node");
+my $port = free_port();
+my $cs = "127.0.0.1:$port";
+
+# Runs an ndb_mgm command and prints it with its outcome: ok, or the
+# error code it was refused with.
+sub run {
+  my ($cmd) = @_;
+  my $out = mgm_cmd($cs, $cmd);
+  my ($code) = $out =~ /^\*\s+(\d+): Error/m;
+  my $outcome = $out =~ /successfully executed/ ? "ok"
+              : defined($code) ? "refused, $code"
+              : "failed: $out";
+  print "$cmd: $outcome\n";
+}
+
+sub capacity {
+  my $out = mgm_cmd($cs, "USER CAPACITY");
+  my ($threads) = $out =~ /NumThreads = (\d+)/;
+  my ($percent) = $out =~ /RateLimitBudgetPercent = (\d+)/;
+  my ($allocated) = $out =~ /AllocatedRatePerSec = (\d+)/;
+  die "No capacity: $out" unless defined($allocated);
+  print "Capacity: $threads threads, cap $percent%, allocated $allocated\n";
+}
+
+# The USERs and database quotas with their rates, and the aliases with
+# their targets.
+sub lists {
+  my @users;
+  my $name;
+  for (split(/\n/, mgm_cmd($cs, "USER LIST"))) {
+    $name = $1 if /^User rate limits for (\S+)/;
+    push(@users, "$name $1") if /RatePerSec = (\d+)/;
+  }
+  my @quotas;
+  for (split(/\n/, mgm_cmd($cs, "DATABASE QUOTA LIST"))) {
+    $name = $1 if /^Database Quotas for (\S+)/;
+    push(@quotas, "$name $1") if /RatePerSec = (\d+)/;
+  }
+  my @aliases;
+  for (split(/\n/, mgm_cmd($cs, "USER ALIAS LIST"))) {
+    $name = $1 if /^User alias (\S+)/;
+    push(@aliases, "$name -> $1") if /target = (\S+)/;
+  }
+  print "USERs: ", join(', ', @users), "; quotas: ", join(', ', @quotas),
+        "; aliases: ", join(', ', @aliases), "\n";
+}
+
+# Restarts the node, not initial, under a new configuration.
+sub restart_with {
+  my ($mgmd_pid, $node_pid, $extra, $cpus, $what) = @_;
+  checkpoint($dir, $cs);
+  stop_node($cs, $node_pid);
+  stop_mgmd($mgmd_pid);
+  $mgmd_pid = start_mgmd($dir, $port, $extra, $cpus);
+  my $state;
+  ($state, $node_pid) = start_node($dir, $cs);
+  print "$what: ", $state eq 'started' ? "started" : refusal($dir), "\n";
+  die "The node did not come back" unless $state eq 'started';
+  return ($mgmd_pid, $node_pid);
+}
+
+my $mgmd_pid = start_mgmd($dir, $port, "", 4);
+my ($state, $node_pid) = start_node($dir, $cs, "--initial");
+die "The node did not start: $state" unless $state eq 'started';
+print "# 4 CPUs: the objects fill the cap exactly.\n";
+run("USER SET rc_a --rate-per-sec=1000000");
+run("USER SET rc_b --rate-per-sec=600000");
+run("DATABASE QUOTA SET rc_db --rate-per-sec=400000");
+run("USER ALIAS SET rc_x --target=rc_a");
+capacity();
+
+print "# 2 CPUs: the cap halves under the objects.\n";
+($mgmd_pid, $node_pid) =
+  restart_with($mgmd_pid, $node_pid, "", 2, "Restarted onto 2 CPUs");
+capacity();
+lists();
+run("USER SET rc_c --rate-per-sec=1");
+run("USER ALTER rc_b --rate-per-sec=600001");
+print "# A lower rate that stays over the cap, a repeated alias SET.\n";
+run("USER ALTER rc_b --rate-per-sec=500000");
+run("USER ALIAS SET rc_x --target=rc_a");
+
+print "# RateLimitBudgetPercent=25: the cap halves again.\n";
+($mgmd_pid, $node_pid) =
+  restart_with($mgmd_pid, $node_pid, "RateLimitBudgetPercent=25\n", 2,
+               "Restarted with RateLimitBudgetPercent=25");
+capacity();
+lists();
+run("USER SET rc_c --rate-per-sec=1");
+run("USER ALTER rc_a --rate-per-sec=1000001");
+print "# What does not grow the total brings it under the cap.\n";
+run("USER ALTER rc_a --rate-per-sec=300000");
+run("USER ALIAS SET rc_x --target=rc_a");
+run("USER DROP rc_b");
+run("DATABASE QUOTA DROP rc_db");
+capacity();
+print "# Under the cap, growth works again up to it.\n";
+run("USER SET rc_c --rate-per-sec=200000");
+run("USER SET rc_d --rate-per-sec=1");
+capacity();
+lists();
+
+stop_node($cs, $node_pid);
+stop_mgmd($mgmd_pid);
+remove_tree($base);
+EOF

@@ -25,10 +25,10 @@ MaxDiskWriteSpeed must be between 1M and 1024G
 Invalid value: '100X'. Use a number with optional K, M, or G suffix (e.g., 100M)
 
 Usage: <id> SET <parameter> <value>
-Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel
+Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, ActivateRateLimits, ActivateQuotas
 
 Unknown SET parameter: 'FooBar'
-Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel
+Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, ActivateRateLimits, ActivateQuotas
 
 select node_id, config_value
 from ndbinfo.config_values
@@ -56,5 +56,89 @@ RdmaLogLevel must be an integer between 0 and 3 (0=errors, 1=warnings, 2=info, 3
 RdmaLogLevel must be an integer between 0 and 3 (0=errors, 1=warnings, 2=info, 3=debug)
 
 Usage: <id> SET <parameter> <value>
-Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel
+Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, ActivateRateLimits, ActivateQuotas
 
+ActivateRateLimits set to 1 on all data nodes
+
+1,1 2,1
+select node_id, config_value
+from ndbinfo.config_values
+where config_param = 687
+order by node_id;
+node_id	config_value
+1	1
+2	1
+ActivateRateLimits set to 0 on all data nodes
+
+1,0 2,0
+select node_id, config_value
+from ndbinfo.config_values
+where config_param = 687
+order by node_id;
+node_id	config_value
+1	0
+2	0
+ActivateRateLimits is set for all data nodes: ALL SET ActivateRateLimits 0|1
+
+ActivateRateLimits must be 0 or 1
+
+1,0 2,0
+select node_id, config_value
+from ndbinfo.config_values
+where config_param = 687
+order by node_id;
+node_id	config_value
+1	0
+2	0
+1,1 2,1
+ActivateQuotas set to 0 on all data nodes
+
+1,0 2,0
+select node_id, config_value
+from ndbinfo.config_values
+where config_param = 715
+order by node_id;
+node_id	config_value
+1	0
+2	0
+ActivateQuotas is set for all data nodes: ALL SET ActivateQuotas 0|1
+
+ActivateQuotas must be 0 or 1
+
+1,0 2,0
+ActivateQuotas set to 1 on all data nodes
+
+1,1 2,1
+select node_id, config_value
+from ndbinfo.config_values
+where config_param = 715
+order by node_id;
+node_id	config_value
+1	1
+2	1
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 0
+<<< 
+>>> set rate limits active
+>>> active: 2
+<<< set rate limits active reply
+<<< result: active must be 0 or 1
+<<< saved: 0
+<<< applied: 0
+<<< error_code: 5066
+<<< 
+>>> get quotas active
+<<< get quotas active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+>>> set quotas active
+>>> active: 2
+<<< set quotas active reply
+<<< result: active must be 0 or 1
+<<< saved: 0
+<<< applied: 0
+<<< error_code: 5066
+<<< 

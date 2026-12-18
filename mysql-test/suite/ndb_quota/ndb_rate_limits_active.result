@@ -1,0 +1,119 @@
+CREATE DATABASE rladb;
+CREATE TABLE rladb.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+INSERT INTO rladb.t1 VALUES
+(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0);
+CREATE USER 'rla_ldm'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'rla_qt'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'rla_q'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_ldm'@'%';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_qt'@'%';
+GRANT ALL PRIVILEGES ON rladb.* TO 'rla_q'@'%';
+#
+# 1. Locking scans, in the LDM threads.
+#
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+rla_ldm writes refused:
+Level	Code	Message
+Warning	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+rla_ldm reads refused by DBTC (2203)
+>>> set rate limits active
+>>> active: 0
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+rla_ldm, LDM threads, switch off: first read not refused within 1000 ms
+rla_ldm with the switch off: 0 of 300 refused
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 0
+<<< 
+SELECT node_id, config_value FROM ndbinfo.config_values
+WHERE config_param = 687 ORDER BY node_id;
+node_id	config_value
+1	0
+>>> set rate limits active
+>>> active: 1
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+>>> get rate limits active
+<<< get rate limits active reply
+<<< result: Ok
+<<< active: 1
+<<< 
+rla_ldm writes again refused:
+Level	Code	Message
+Warning	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+#
+# 2. Committed-read scans, forced into the query threads.
+#
+rla_qt writes refused:
+Level	Code	Message
+Warning	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+rla_qt reads refused by DBTC (2203)
+>>> set rate limits active
+>>> active: 0
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+rla_qt, query threads, switch off: first read not refused within 1000 ms
+rla_qt with the switch off: 0 of 300 refused
+>>> set rate limits active
+>>> active: 1
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+rla_qt again refused:
+Level	Code	Message
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Warning	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 2203 'Read Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+#
+# 3. A read waiting in the rate queue when the switch goes off.
+#
+rla_q writes refused:
+Level	Code	Message
+Warning	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDB
+Error	1297	Got temporary error 243 'Write Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+SELECT b FROM rladb.t1 WHERE a = 3;
+SELECT COUNT(*) AS rla_q_read_waiting FROM performance_schema.processlist
+WHERE user = 'rla_q' AND info LIKE 'SELECT b FROM rladb.t1%';
+rla_q_read_waiting
+1
+>>> set rate limits active
+>>> active: 0
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+b
+1
+rla_q: the queued read completed within 1000 ms of the switch
+>>> set rate limits active
+>>> active: 1
+<<< set rate limits active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+DROP USER 'rla_ldm'@'%';
+DROP USER 'rla_qt'@'%';
+DROP USER 'rla_q'@'%';
+DROP DATABASE rladb;

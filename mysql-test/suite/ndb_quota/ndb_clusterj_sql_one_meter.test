@@ -1,0 +1,83 @@
+--source include/have_ndb.inc
+--source include/not_asan.inc
+--source include/not_parallel.inc
+
+# RONDB-1158: the meter is the USER object. DBTC charges an alias's
+# traffic to its target USER whatever the client, so an account's SQL and
+# ClusterJ transactions draw on one meter. SQL as rl_one_acct, an alias of
+# rl_one_user, drains that USER; a ClusterJ session tagged with
+# rl_one_acct (Session.setRateLimitUser) is then refused on its first
+# read, while one tagged with rl_fresh_acct, an alias of a USER nothing
+# has charged, is not. The ClusterJ side is the JUnit test
+# RateLimitOneMeterTest.
+#
+# One full scan of the 1000 rows charges rl_one_user, of rate 1, enough
+# to keep it refused for about 50 seconds, so the first ClusterJ read is
+# refused even when the JVM is slow to start. Without the scan that read
+# is not refused and the test fails.
+
+--let JAVA_MIN_REQUIRED_VERSION=1.8
+--source suite/ndb/include/have_java.inc
+--source suite/ndb/include/have_clusterj.inc
+
+CREATE TABLE rl_cj (id INT PRIMARY KEY, val INT) ENGINE ndb;
+INSERT INTO rl_cj WITH RECURSIVE seq (n) AS
+  (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 999)
+  SELECT n, n FROM seq;
+CREATE USER 'rl_one_acct'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON test.* TO 'rl_one_acct'@'%';
+--disable_result_log
+--exec $NDB_MGM -e "USER SET rl_one_user --rate-per-sec=1"
+--exec $NDB_MGM -e "USER ALIAS SET rl_one_acct --target=rl_one_user"
+--exec $NDB_MGM -e "USER SET rl_fresh_user --rate-per-sec=1"
+--exec $NDB_MGM -e "USER ALIAS SET rl_fresh_acct --target=rl_fresh_user"
+--enable_result_log
+
+--echo # SQL as rl_one_acct drains rl_one_user.
+connect (one, 127.0.0.1, rl_one_acct, pw, test, $MASTER_MYPORT);
+let $throttle_stmt = SELECT id, val FROM rl_cj;
+let $throttle_count = 300;
+let $throttle_show_warnings = 0;
+let $throttle_label = rl_one_acct;
+--source suite/ndb_quota/include/user_first_refusal.inc
+connection default;
+disconnect one;
+
+--echo # ClusterJ as rl_one_acct is refused at once, as rl_fresh_acct not.
+--let SEP=:
+exec
+  $MTR_JAVA -ea -Xcheck:jni
+  -Dclusterj.properties=$MYSQLTEST_VARDIR/tmp/clusterj.properties
+  -Djava.library.path=$NDBCLIENT_LIB_DIR
+  -Djava.io.tmpdir=$MYSQLTEST_VARDIR/tmp
+  -XX:ErrorFile=$MYSQLTEST_VARDIR/tmp/clusterj_jvm_error.file
+  -classpath $CLUSTERJ_TEST_JAR$SEP$CLUSTERJ_JAR$SEP$MTR_CLASSPATH
+  testsuite.clusterj.AllTests
+  $CLUSTERJ_TEST_JAR -n RateLimitOneMeterTest
+  > $MYSQLTEST_VARDIR/tmp/clusterj_sql_one_meter.log;
+
+--echo # The tests that ran and the verdict, so that a run of none cannot pass.
+--perl
+use strict;
+open(my $f, '<', "$ENV{MYSQLTEST_VARDIR}/tmp/clusterj_sql_one_meter.log") or die;
+while (my $line = <$f>) {
+  if ($line =~ /^\d+: (testsuite\.clusterj\.\S+) running/) {
+    print "$1\n";
+  } elsif ($line =~ /^(All tests succeeded|Some tests failed|All tests failed|No tests run)/) {
+    print $line;
+  }
+}
+close($f);
+EOF
+
+--echo # Cleanup
+--remove_file $MYSQLTEST_VARDIR/tmp/clusterj.properties
+--remove_file $MYSQLTEST_VARDIR/tmp/clusterj_sql_one_meter.log
+DROP USER 'rl_one_acct'@'%';
+DROP TABLE rl_cj;
+--disable_result_log
+--exec $NDB_MGM -e "USER ALIAS DROP rl_one_acct"
+--exec $NDB_MGM -e "USER ALIAS DROP rl_fresh_acct"
+--exec $NDB_MGM -e "USER DROP rl_one_user"
+--exec $NDB_MGM -e "USER DROP rl_fresh_user"
+--enable_result_log

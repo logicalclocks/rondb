@@ -162,6 +162,9 @@ class CommandInterpreter {
   int executeSetMaxDiskWriteSpeed(int processId, const char *value_str,
                                   bool all);
   int executeSetRdmaLogLevel(int processId, const char *value_str, bool all);
+  int executeSetActivateSwitch(const char *name,
+                               int (*set)(NdbMgmHandle, int, int *, int *),
+                               const char *value_str, bool all);
   Uint64 parse_size_value(const char *str, bool &ok);
   int executeSetDomain(int processId, const char *parameters, bool all);
   int executeHostname(int processId, const char *parameters, bool all);
@@ -201,6 +204,8 @@ class CommandInterpreter {
   int executeUserList(char* parameters);
   int executeUserBackup(char* parameters);
   int executeUserRestore(char* parameters);
+  int executeUserAlias(char* parameters);
+  int executeUserCapacity(char* parameters);
   int executeUser(char* parameters, int);
   int executeDatabaseQuotaSet(char* parameters);
   int executeDatabaseQuotaAlter(char* parameters);
@@ -532,10 +537,21 @@ static const char* helpTextSet =
 "Supported parameters:\n"
 "  MaxDiskWriteSpeed          Max bytes/sec for LCP and backup disk writes.\n"
 "                             Value supports K, M, G suffixes (e.g., 100M).\n"
-"                             Range: 1M to 1024G.\n\n"
+"                             Range: 1M to 1024G.\n"
+"  ActivateRateLimits         1 enforces every rate limit, 0 stops. Saved\n"
+"                             in the configuration of every management\n"
+"                             server, then applied to the running data\n"
+"                             nodes. ALL only. Every configured management\n"
+"                             server must run.\n"
+"  ActivateQuotas             1 enforces every database quota, 0 stops:\n"
+"                             memory, disk, transaction size and parallel\n"
+"                             transactions. Usage is still counted. Saved\n"
+"                             and applied as ActivateRateLimits.\n\n"
 "Examples:\n"
 "  ALL SET MaxDiskWriteSpeed 100M    Set on all data nodes to 100 MB/s\n"
 "  1 SET MaxDiskWriteSpeed 50M       Set on node 1 to 50 MB/s\n"
+"  ALL SET ActivateRateLimits 0      Stop enforcing rate limits\n"
+"  ALL SET ActivateQuotas 0          Stop enforcing quotas\n"
 ;
 
 static const char* helpTextHostname =
@@ -848,6 +864,18 @@ static const char* helpUser =
 "USER GET Retrieve rate information for specific user\n\n"
 "USER LIST Retrieve quota information for all users\n\n"
 "USER BACKUP Backup quota information for all users\n\n"
+"USER CAPACITY Show the rate pool of every data node: its threads (the\n"
+"  pool is 1,000,000 per thread), its RateLimitBudgetPercent and the rate\n"
+"  its users and database quotas hold\n\n"
+"USER ALIAS SET <alias> --target=<user> Charge what is tagged with the\n"
+"  name <alias> to the user <user>. The alias has no rate limit of its own.\n"
+"  Setting an alias again with the same target succeeds, with another\n"
+"  target it fails: drop the alias and set it again to move it.\n\n"
+"USER ALIAS DROP <alias> Drop a user alias\n\n"
+"USER ALIAS GET <alias> Show a user alias and the name of its target\n\n"
+"USER ALIAS LIST Show every user alias and the name of its target\n\n"
+"  A user that aliases point at cannot be dropped until the aliases are,\n"
+"  and an alias can only be set for a user that exists.\n\n"
 "  The following properties can be set (altered):\n"
 "    --rate-per-sec = VALUE\n"
 "      The maximum rate per second a user is allowed to perform\n\n"
@@ -1672,6 +1700,18 @@ bool CommandInterpreter::execute_impl(const char *_line, bool interactive) {
 	    native_strncasecmp(allAfterFirstToken, "QUOTA RESTORE",
                       sizeof("QUOTA RESTORE") - 1) == 0) {
     m_error = executeDatabaseQuotaRestore(allAfterFirstToken);
+    DBUG_RETURN(true);
+  } else if(native_strcasecmp(firstToken, "USER") == 0 &&
+	    allAfterFirstToken != NULL &&
+	    native_strncasecmp(allAfterFirstToken, "ALIAS",
+                      sizeof("ALIAS") - 1) == 0) {
+    m_error = executeUserAlias(allAfterFirstToken);
+    DBUG_RETURN(true);
+  } else if(native_strcasecmp(firstToken, "USER") == 0 &&
+	    allAfterFirstToken != NULL &&
+	    native_strncasecmp(allAfterFirstToken, "CAPACITY",
+                      sizeof("CAPACITY") - 1) == 0) {
+    m_error = executeUserCapacity(allAfterFirstToken);
     DBUG_RETURN(true);
   } else if(native_strcasecmp(firstToken, "USER") == 0 &&
 	    allAfterFirstToken != NULL &&
@@ -2834,7 +2874,8 @@ CommandInterpreter::executeSet(int processId,
   if (!parameters || *parameters == '\0')
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
-    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+             "ActivateRateLimits, ActivateQuotas");
     return -1;
   }
 
@@ -2845,7 +2886,8 @@ CommandInterpreter::executeSet(int processId,
   if (command_list.size() < 2)
   {
     ndbout_c("Usage: <id> SET <parameter> <value>");
-    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+    ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+             "ActivateRateLimits, ActivateQuotas");
     return -1;
   }
 
@@ -2862,8 +2904,23 @@ CommandInterpreter::executeSet(int processId,
     return executeSetRdmaLogLevel(processId, value_str, all);
   }
 
+  if (native_strcasecmp(param_name, "ActivateRateLimits") == 0)
+  {
+    return executeSetActivateSwitch("ActivateRateLimits",
+                                    ndb_mgm_set_rate_limits_active,
+                                    value_str, all);
+  }
+
+  if (native_strcasecmp(param_name, "ActivateQuotas") == 0)
+  {
+    return executeSetActivateSwitch("ActivateQuotas",
+                                    ndb_mgm_set_quotas_active,
+                                    value_str, all);
+  }
+
   ndbout_c("Unknown SET parameter: '%s'", param_name);
-  ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel");
+  ndbout_c("Supported parameters: MaxDiskWriteSpeed, RdmaLogLevel, "
+           "ActivateRateLimits, ActivateQuotas");
   return -1;
 }
 
@@ -3130,6 +3187,40 @@ CommandInterpreter::executeSetRdmaLogLevel(int processId,
     ndbout_c("RdmaLogLevel set to %u for node %d", (unsigned)level, processId);
 
   return 0;
+}
+
+int
+CommandInterpreter::executeSetActivateSwitch(
+    const char *name, int (*set)(NdbMgmHandle, int, int *, int *),
+    const char *value_str, bool all)
+{
+  if (!all)
+  {
+    ndbout_c("%s is set for all data nodes: ALL SET %s 0|1", name, name);
+    return -1;
+  }
+  if (strcmp(value_str, "0") != 0 && strcmp(value_str, "1") != 0)
+  {
+    ndbout_c("%s must be 0 or 1", name);
+    return -1;
+  }
+  const int active = value_str[0] - '0';
+
+  int saved = 0;
+  int applied = 0;
+  if (set(m_mgmsrv, active, &saved, &applied) == 0)
+  {
+    ndbout_c("%s set to %d on all data nodes", name, active);
+    return 0;
+  }
+  if (saved)
+    ndbout_c("%s saved as %d, but not applied to every running data node. "
+             "A data node that did not apply it takes it at its next "
+             "restart.", name, active);
+  else
+    ndbout_c("%s not changed", name);
+  printError();
+  return -1;
 }
 
 int
@@ -4850,7 +4941,7 @@ int CommandInterpreter::executeUserGet(char* parameters) {
   result = ndb_mgm_get_user(m_mgmsrv, user_name, &result_buf);
   if (result == 0) {
     fprintf(stdout, "%s", result_buf);
-    free(result_buf);
+    delete[] result_buf;
   } else {
     ndbout << "USER GET" << " command failed: Error:" << endl;
     printError();
@@ -4886,6 +4977,7 @@ int CommandInterpreter::executeUserRestore(char* parameters) {
     ndbout << " with errno: " << error_code << endl;
     return -1;
   }
+  Uint32 alias_failures = 0;
   while (std::getline(input, str, '\n')) {
     if (input.fail()) {
       ndbout << "Malformed restore file" << endl;
@@ -4900,6 +4992,20 @@ int CommandInterpreter::executeUserRestore(char* parameters) {
       char* firstToken = strtok(line, " ");
       char* allAfterFirstToken = strtok(NULL, "");
       if (native_strcasecmp(firstToken, "USER") == 0 &&
+          allAfterFirstToken != NULL &&
+          native_strncasecmp(allAfterFirstToken, "ALIAS",
+                             sizeof("ALIAS") - 1) == 0) {
+        /* An alias that already exists with the same target replays as a
+           success, so unlike a USER SET over an existing user, a failure
+           here is real (another target) and fails the restore. */
+        if (executeUserAlias(allAfterFirstToken) != 0) {
+          alias_failures++;
+          ndbout << "USER ALIAS SET command failed" << endl;
+          ndbout << "Will continue with next command" << endl;
+        } else {
+          ndbout << "USER ALIAS SET command succeeded for RESTORE" << endl;
+        }
+      } else if (native_strcasecmp(firstToken, "USER") == 0 &&
           allAfterFirstToken != NULL) {
         int error_code = executeUserSet(allAfterFirstToken);
         if (error_code != 0) {
@@ -4913,6 +5019,10 @@ int CommandInterpreter::executeUserRestore(char* parameters) {
         return -1;
       }
     }
+  }
+  if (alias_failures > 0) {
+    ndbout << alias_failures << " USER ALIAS SET commands failed" << endl;
+    return -1;
   }
   return 0;
 }
@@ -4957,8 +5067,7 @@ int CommandInterpreter::executeUserBackup(char* parameters) {
     result = ndb_mgm_backup_users(m_mgmsrv, &nextUserId, &result_buf);
     if (result == 0) {
       if (nextUserId == RNIL) {
-        free(result_buf);
-        fprintf(stdout, "User Backup command completed\n");
+        delete[] result_buf;
         break;
       }
       int res = fprintf(fd, "%s", result_buf);
@@ -4968,13 +5077,38 @@ int CommandInterpreter::executeUserBackup(char* parameters) {
         ndbout << endl;
         return -1;
       }
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "USER BACKUP" << " command failed: Error:" << endl;
       printError();
       break;
     }
   } while (true);
+  /* The aliases follow the users, so a restore creates each target before
+     the aliases that name it. */
+  Uint32 nextAliasId = 0;
+  while (result == 0) {
+    char *result_buf = nullptr;
+    result = ndb_mgm_backup_user_aliases(m_mgmsrv, &nextAliasId, &result_buf);
+    if (result != 0) {
+      ndbout << "USER BACKUP" << " command failed: Error:" << endl;
+      printError();
+      break;
+    }
+    if (nextAliasId == RNIL) {
+      fprintf(stdout, "User Backup command completed\n");
+      break;
+    }
+    const int res = fprintf(fd, "%s", result_buf);
+    delete[] result_buf;
+    if (res == -1) {
+      int error_code = errno;
+      ndbout << "Failed to write backup file with errno: " << error_code;
+      ndbout << endl;
+      fclose(fd);
+      return -1;
+    }
+  }
   fclose(fd);
   return result;
 }
@@ -4996,12 +5130,12 @@ int CommandInterpreter::executeUserList(char* parameters) {
     result = ndb_mgm_list_users(m_mgmsrv, &nextUserId, &result_buf);
     if (result == 0) {
       if (nextUserId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "User List command completed\n");
         break;
       }
       fprintf(stdout, "%s", result_buf);
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "USER LIST" << " command failed: Error:" << endl;
       printError();
@@ -5009,6 +5143,106 @@ int CommandInterpreter::executeUserList(char* parameters) {
     }
   } while (true);
   return result;
+}
+
+/**
+ * USER ALIAS SET <alias> --target=<user>, USER ALIAS DROP <alias>,
+ * USER ALIAS GET <alias> and USER ALIAS LIST. "parameters" starts with
+ * "ALIAS", then the sub-command.
+ */
+int CommandInterpreter::executeUserAlias(char* parameters) {
+  Vector<BaseString> args;
+  split_args_with_equal(parameters, args);
+  const Uint32 num_args = args.size();
+  if (num_args < 2) {
+    ndbout << "Expected USER ALIAS SET, DROP, GET or LIST" << endl;
+    return -1;
+  }
+  const char *sub = args[1].c_str();
+  if (native_strcasecmp(sub, "LIST") == 0) {
+    if (num_args != 2) {
+      ndbout << "USER ALIAS LIST takes no parameters" << endl;
+      return -1;
+    }
+    Uint32 nextAliasId = 0;
+    while (true) {
+      char *result_buf = nullptr;
+      if (ndb_mgm_list_user_aliases(m_mgmsrv, &nextAliasId,
+                                    &result_buf) != 0) {
+        ndbout << "USER ALIAS LIST command failed: Error:" << endl;
+        printError();
+        return -1;
+      }
+      if (nextAliasId == RNIL) {
+        fprintf(stdout, "User Alias List command completed\n");
+        return 0;
+      }
+      fprintf(stdout, "%s", result_buf);
+      delete[] result_buf;
+    }
+  }
+  if (num_args < 3) {
+    ndbout << "USER ALIAS " << sub << " expects an alias name" << endl;
+    return -1;
+  }
+  const char *alias_name = args[2].c_str();
+  int result;
+  if (native_strcasecmp(sub, "SET") == 0) {
+    if (num_args != 6 ||
+        native_strcasecmp(args[3].c_str(), "--target") != 0 ||
+        strcmp(args[4].c_str(), "=") != 0) {
+      ndbout << "Expected USER ALIAS SET <alias> --target=<user>" << endl;
+      return -1;
+    }
+    result = ndb_mgm_set_user_alias(m_mgmsrv, alias_name, args[5].c_str());
+  } else if (native_strcasecmp(sub, "DROP") == 0) {
+    if (num_args != 3) {
+      ndbout << "USER ALIAS DROP takes only an alias name" << endl;
+      return -1;
+    }
+    result = ndb_mgm_drop_user_alias(m_mgmsrv, alias_name);
+  } else if (native_strcasecmp(sub, "GET") == 0) {
+    if (num_args != 3) {
+      ndbout << "USER ALIAS GET takes only an alias name" << endl;
+      return -1;
+    }
+    char *result_buf = nullptr;
+    result = ndb_mgm_get_user_alias(m_mgmsrv, alias_name, &result_buf);
+    if (result == 0) {
+      fprintf(stdout, "%s", result_buf);
+      delete[] result_buf;
+      return 0;
+    }
+  } else {
+    ndbout << "Expected USER ALIAS SET, DROP, GET or LIST" << endl;
+    return -1;
+  }
+  if (result != 0) {
+    ndbout << "USER ALIAS " << sub << " command failed: Error:" << endl;
+    printError();
+    return -1;
+  }
+  ndbout << "USER ALIAS " << sub << " successfully executed" << endl;
+  return 0;
+}
+
+/* USER CAPACITY. "parameters" is just "CAPACITY". */
+int CommandInterpreter::executeUserCapacity(char* parameters) {
+  Vector<BaseString> args;
+  split_args_with_equal(parameters, args);
+  if (args.size() != 1) {
+    ndbout << "USER CAPACITY takes no parameters" << endl;
+    return -1;
+  }
+  char *result_buf = nullptr;
+  if (ndb_mgm_get_user_capacity(m_mgmsrv, &result_buf) != 0) {
+    ndbout << "USER CAPACITY command failed: Error:" << endl;
+    printError();
+    return -1;
+  }
+  fprintf(stdout, "%s", result_buf);
+  delete[] result_buf;
+  return 0;
 }
 
 #define SET_USER 0
@@ -5249,7 +5483,7 @@ int CommandInterpreter::executeDatabaseQuotaGet(char* parameters) {
   result = ndb_mgm_get_quotas(m_mgmsrv, database_name, &result_buf);
   if (result == 0) {
     fprintf(stdout, "%s", result_buf);
-    free(result_buf);
+    delete[] result_buf;
   } else {
     ndbout << "DATABASE QUOTA GET"
            << " command failed: Error:" << endl;
@@ -5359,7 +5593,7 @@ int CommandInterpreter::executeDatabaseQuotaBackup(char* parameters) {
     result = ndb_mgm_backup_quotas(m_mgmsrv, &nextDatabaseId, &result_buf);
     if (result == 0) {
       if (nextDatabaseId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "Database Quota Backup command completed\n");
         break;
       }
@@ -5370,7 +5604,7 @@ int CommandInterpreter::executeDatabaseQuotaBackup(char* parameters) {
         ndbout << endl;
         return -1;
       }
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "DATABASE QUOTA BACKUP"
              << " command failed: Error:" << endl;
@@ -5403,12 +5637,12 @@ int CommandInterpreter::executeDatabaseQuotaList(char* parameters) {
     result = ndb_mgm_list_quotas(m_mgmsrv, &nextDatabaseId, &result_buf);
     if (result == 0) {
       if (nextDatabaseId == RNIL) {
-        free(result_buf);
+        delete[] result_buf;
         fprintf(stdout, "Database Quota List command completed\n");
         break;
       }
       fprintf(stdout, "%s", result_buf);
-      free(result_buf);
+      delete[] result_buf;
     } else {
       ndbout << "DATABASE QUOTA LIST"
              << " command failed: Error:" << endl;

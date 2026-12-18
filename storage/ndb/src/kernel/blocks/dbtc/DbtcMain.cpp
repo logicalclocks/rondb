@@ -1469,6 +1469,13 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
   m_low_latency_trans = 0;
   ndb_mgm_get_int_parameter(p, CFG_DB_LOW_LATENCY, &m_low_latency_trans);
 
+  m_rate_limits_active = 0;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_RATE_LIMITS,
+                            &m_rate_limits_active);
+
+  m_quotas_active = 1;
+  ndb_mgm_get_int_parameter(p, CFG_DB_ACTIVATE_QUOTAS, &m_quotas_active);
+
   if (instance() == 1)
   {
     if (m_low_latency_trans)
@@ -1541,6 +1548,7 @@ void Dbtc::execREAD_CONFIG_REQ(Signal *signal) {
   }
   m_databaseRecordPool.init(RT_DBTC_DATABASE_RECORD, pc);
   m_databaseRecordHash.setSize(16384);
+  m_rate_limits_configured = true;
 }
 
 void Dbtc::execSTTOR(Signal *signal) {
@@ -3764,7 +3772,9 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
      * Requests that DBTC sends itself (is_immediate) name no user and are
      * not queued.  A request that the queue handler re-sends (passQueue)
      * was checked when it arrived and was queued, so it takes the
-     * transaction's user as it is.
+     * transaction's user as it is: the USER it runs on, never an alias,
+     * so a dropped alias cannot send it to another record than the one
+     * it was queued on.
      */
     if (likely(!(passQueueingFlag && handle.m_cnt != 0)) &&
         unlikely(!set_trans_user(regApiPtr,
@@ -3785,24 +3795,8 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     user_id = regApiPtr->m_user_id;
     user_id_version = regApiPtr->m_user_id_version;
   }
-  if (user_id != RNIL) {
-    DatabaseRecord key(*this, user_id);
-    if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                        databaseRecordPtr.p->m_database_version !=
-                          user_id_version)) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-      g_eventLogger->info("(%u) Sending incorrect user id: %u",
-        instance(), user_id);
-      ndbassert(false);
-    }
-  } else {
-    databaseRecordPtr.i = localTabptr.p->databaseRecord;
-    databaseRecordPtr.p = nullptr;
-  }
+  user_record(user_id, user_id_version, localTabptr.p->databaseRecord,
+              databaseRecordPtr);
 
   passQueueingFlag = passQueueingFlag &&
                      handle.m_cnt > 0;
@@ -3874,6 +3868,23 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
      * Those actions are not queued.
      */
   }
+  /**
+   * A transaction charged to a USER is held to the USER's own limits, on
+   * databaseRecordPtr, and to the quotas of the table's database, on
+   * tableDbPtr. Max parallel transactions is a database quota only.
+   */
+  const bool charged_to_user =
+      databaseRecordPtr.p != nullptr && databaseRecordPtr.p->m_is_user;
+  DatabaseRecordPtr tableDbPtr;
+  tableDbPtr.i = RNIL64;
+  tableDbPtr.p = nullptr;
+  if (charged_to_user && localTabptr.p->databaseRecord != RNIL64) {
+    jam();
+    tableDbPtr.i = localTabptr.p->databaseRecord;
+    ndbrequire(m_databaseRecordPool.getPtr(tableDbPtr));
+  }
+  const DatabaseRecordPtr parallelDbPtr =
+      charged_to_user ? tableDbPtr : databaseRecordPtr;
   Uint32 TexecFlag =
       TcKeyReq::getExecuteFlag(Treqinfo) ? ApiConnectRecord::TF_EXEC_FLAG : 0;
   Uint32 transId1 = tcKeyReq->transId1;
@@ -3994,7 +4005,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
                                      tabSingleUserMode,
                                      is_committed_read,
                                      regApiPtr,
-                                     databaseRecordPtr) == false) {
+                                     parallelDbPtr) == false) {
           releaseSections(handle);
           TCKEY_abort(signal, TexecFlag ? 60 : 57, apiConnectptr);
 	  return;
@@ -4119,7 +4130,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
                        tabSingleUserMode,
                        is_committed_read,
                        regApiPtr,
-                       databaseRecordPtr) == false)) {
+                       parallelDbPtr) == false)) {
             releaseSections(handle);
             TCKEY_abort(signal, TexecFlag ? 60 : 57, apiConnectptr);
             return;
@@ -4646,11 +4657,12 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     jam();
     // TODO : Consider adding counter for unlock operations
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
-        (abort_code = databaseRecordPtr.p->startNewOperation(regApiPtr,
-                                                   localTabptr.p->m_disk_based,
-                                                   TOperationType,
-                                                   instance())) != 0) {
+    if (m_quotas_active &&
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -4658,11 +4670,12 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
   } else if (TOperationType == ZREAD || TOperationType == ZREAD_EX) {
     jamDebug();
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
-        (abort_code = (databaseRecordPtr.p->startNewOperation(regApiPtr,
-                       localTabptr.p->m_disk_based,
-                       TOperationType,
-                       instance()))) != 0) {
+    if (m_quotas_active &&
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -4697,13 +4710,13 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     bool replica_applier = regApiPtr->m_flags &
       ApiConnectRecord::TF_REPLICA_APPLIER;
     Uint32 abort_code;
-    if (databaseRecordPtr.p != nullptr &&
+    if (m_quotas_active &&
         !replica_applier &&
-        (abort_code = databaseRecordPtr.p->startNewOperation(
-          regApiPtr,
-          localTabptr.p->m_disk_based,
-          TOperationType,
-          instance())) != 0) {
+        (abort_code = check_operation_quotas(regApiPtr,
+                                             databaseRecordPtr.p,
+                                             tableDbPtr.p,
+                                             localTabptr.p->m_disk_based,
+                                             TOperationType)) != 0) {
       terrorCode = abort_code;
       releaseAtErrorLab(signal, apiConnectptr);
       return;
@@ -6858,10 +6871,10 @@ void Dbtc::releaseDirtyRead(Signal *signal,
     setApiConTimer(apiConnectptr, 0, __LINE__);
     if (apiConnectptr.p->m_count_parallel_transactions) {
       jam();
-      release_count_parallel_transactions(apiConnectptr.p);
+      release_count_parallel_transactions(signal, apiConnectptr.p);
     }
     jam();
-    release_api_ref(signal, apiConnectptr, __LINE__);
+    release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
     return;
   }
 
@@ -8072,11 +8085,11 @@ void Dbtc::diverify010Lab(Signal *signal,
     sendtckeyconf(signal, 1, apiConnectptr);
     regApiPtr->apiConnectstate = CS_CONNECTED;
     regApiPtr->m_transaction_nodes.clear();
-    release_api_ref(signal, apiConnectptr, __LINE__);
+    release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
     setApiConTimer(apiConnectptr, 0, __LINE__);
     if (apiConnectptr.p->m_count_parallel_transactions) {
       jam();
-      release_count_parallel_transactions(apiConnectptr.p);
+      release_count_parallel_transactions(signal, apiConnectptr.p);
     }
   }
 }  // Dbtc::diverify010Lab()
@@ -8099,6 +8112,7 @@ Dbtc::ApiConnectRecord::ApiConnectRecord()
   singleUserMode(0),
   m_pre_commit_pass(0),
   m_count_parallel_transactions(0),
+  m_parallel_transactions_ref(0),
   cascading_scans_count(0),
   lqhkeyconfrec(0),
   cachePtr(RNIL),
@@ -8891,6 +8905,8 @@ void Dbtc::copyApi(Signal *signal,
     regApiPtr.p->m_count_parallel_transactions;
   copyPtr.p->m_parallel_transactions_db =
     regApiPtr.p->m_parallel_transactions_db;
+  copyPtr.p->m_parallel_transactions_ref =
+    regApiPtr.p->m_parallel_transactions_ref;
   ndbrequire(copyPtr.p->m_queuedDatabasePtrI == RNIL64);
   copyPtr.p->m_concurrent_overtakeable_operations =
     regApiPtr.p->m_concurrent_overtakeable_operations;
@@ -8911,6 +8927,7 @@ void Dbtc::copyApi(Signal *signal,
   regApiPtr.p->num_commit_ack_markers = 0;
   regApiPtr.p->m_count_parallel_transactions = 0;
   regApiPtr.p->m_parallel_transactions_db = RNIL64;
+  regApiPtr.p->m_parallel_transactions_ref = 0;
   release_api_ref(signal, regApiPtr, __LINE__);
   regApiPtr.p->m_concurrent_overtakeable_operations = 0;
   Uint32 loop_count = 0;
@@ -9850,7 +9867,7 @@ void Dbtc::releaseTransResources(Signal* signal,
   }
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -10008,10 +10025,10 @@ void Dbtc::releaseDirtyWrite(Signal *signal,
       regApiPtr->apiConnectstate = CS_CONNECTED;
       setApiConTimer(apiConnectptr, 0, __LINE__);
       sendtckeyconf(signal, 1, apiConnectptr);
-      release_api_ref(signal, apiConnectptr, __LINE__);
+      release_api_ref_if_unqueued(signal, apiConnectptr, __LINE__);
       if (apiConnectptr.p->m_count_parallel_transactions) {
         jam();
-        release_count_parallel_transactions(apiConnectptr.p);
+        release_count_parallel_transactions(signal, apiConnectptr.p);
       }
     }  // if
   }    // if
@@ -17038,24 +17055,8 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
       user_id = transOwnerPtr.p->m_user_id;
       user_id_version = transOwnerPtr.p->m_user_id_version;
     }
-    if (user_id != RNIL) {
-      DatabaseRecord key(*this, user_id);
-      if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-        databaseRecordPtr.i = tabptr.p->databaseRecord;
-        databaseRecordPtr.p = nullptr;
-      } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                          databaseRecordPtr.p->m_database_version !=
-                            user_id_version)) {
-        databaseRecordPtr.i = tabptr.p->databaseRecord;
-        databaseRecordPtr.p = nullptr;
-        g_eventLogger->info("(%u) Sending incorrect user id for scan: %u",
-          instance(), user_id);
-        ndbassert(false);
-      }
-    } else {
-      databaseRecordPtr.i = tabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    }
+    user_record(user_id, user_id_version, tabptr.p->databaseRecord,
+                databaseRecordPtr);
 
     if (unlikely(passQueueingFlag ||
                  databaseRecordPtr.i != RNIL64 ||
@@ -18268,7 +18269,7 @@ void Dbtc::releaseScanResources(Signal *signal, ScanRecordPtr scanPtr,
 
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -20813,7 +20814,7 @@ void Dbtc::releaseAbortResources(Signal* signal,
   time_track_complete_transaction_error(apiConnectptr.p);
   if (apiConnectptr.p->m_count_parallel_transactions) {
     jam();
-    release_count_parallel_transactions(apiConnectptr.p);
+    release_count_parallel_transactions(signal, apiConnectptr.p);
   }
   jam();
   release_api_ref(signal, apiConnectptr, __LINE__);
@@ -20840,7 +20841,7 @@ void Dbtc::releaseApiCon(Signal *signal, UintR TapiConnectPtr) {
   if (TlocalApiConnectptr.p->m_count_parallel_transactions) {
     jam();
     // Should never happen
-    release_count_parallel_transactions(TlocalApiConnectptr.p);
+    release_count_parallel_transactions(signal, TlocalApiConnectptr.p);
   }
   jam();
   release_api_ref(signal, TlocalApiConnectptr, __LINE__);
@@ -20964,6 +20965,44 @@ void Dbtc::execDUMP_STATE_ORD(Signal *signal) {
   jamEntry();
   DumpStateOrd *const dumpState = (DumpStateOrd *)&signal->theData[0];
   Uint32 arg = signal->theData[0];
+
+  if (arg == DumpStateOrd::TcDumpRateLimitsActive) {
+    infoEvent("DBTC %u: ActivateRateLimits is %u", instance(),
+              m_rate_limits_active);
+    return;
+  }
+  if (arg == DumpStateOrd::TcSetRateLimitsActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    if (!m_rate_limits_configured) {
+      /**
+       * A data node that has fetched its configuration but not yet started
+       * takes the request; READ_CONFIG reads the value CMVMI has written
+       * into that configuration, and no database record exists yet.
+       */
+      jam();
+      return;
+    }
+    const Uint32 active = dumpState->args[1];
+    if (m_rate_limits_active && !active) {
+      jam();
+      stop_rate_limiting(signal);
+    }
+    m_rate_limits_active = active;
+    return;
+  }
+  if (arg == DumpStateOrd::TcDumpQuotasActive) {
+    infoEvent("DBTC %u: ActivateQuotas is %u", instance(), m_quotas_active);
+    return;
+  }
+  if (arg == DumpStateOrd::TcSetQuotasActive) {
+    jam();
+    if (signal->getLength() < 2) return;
+    /* As TcSetRateLimitsActive, READ_CONFIG reads it if it has not run. */
+    if (!m_rate_limits_configured) return;
+    m_quotas_active = dumpState->args[1];
+    return;
+  }
 
   // Dump set of ScanFragRecs
   if (dumpState->args[0] == DumpStateOrd::TCSetSchedNumLqhKeyReqCount) {
@@ -23291,26 +23330,8 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
                       ZRATE_LIMIT_USER_MISMATCH);
     return;
   }
-  user_id = regApiPtr->m_user_id;
-  user_id_version = regApiPtr->m_user_id_version;
-  if (user_id != RNIL) {
-    DatabaseRecord key(*this, user_id);
-    if (unlikely(!m_databaseRecordHash.find(databaseRecordPtr, key))) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-    } else if (unlikely(databaseRecordPtr.p->m_is_user == false ||
-                        databaseRecordPtr.p->m_database_version !=
-                          user_id_version)) {
-      databaseRecordPtr.i = localTabptr.p->databaseRecord;
-      databaseRecordPtr.p = nullptr;
-      g_eventLogger->info("(%u) Sending incorrect user id: %u",
-        instance(), user_id);
-      ndbassert(false);
-    }
-  } else {
-    databaseRecordPtr.i = localTabptr.p->databaseRecord;
-    databaseRecordPtr.p = nullptr;
-  }
+  user_record(regApiPtr->m_user_id, regApiPtr->m_user_id_version,
+              localTabptr.p->databaseRecord, databaseRecordPtr);
 
   passQueueingFlag = passQueueingFlag &&
                      handle.m_cnt > 0;
@@ -27429,6 +27450,31 @@ Dbtc::DatabaseRecord::startNewOperation(ApiConnectRecord *regApiPtr,
   return 0;
 }
 
+/**
+ * The abort code of the first limit an operation exceeds, 0 when none: the
+ * limits of chargedDb, the record the transaction is charged to, then the
+ * quotas of tableDb, the table's database of a transaction charged to a
+ * USER. Either may be nullptr.
+ */
+Uint32
+Dbtc::check_operation_quotas(ApiConnectRecord *regApiPtr,
+                             DatabaseRecord *chargedDb,
+                             DatabaseRecord *tableDb,
+                             bool is_disk_based,
+                             Uint32 op_type) {
+  Uint32 abort_code = 0;
+  if (chargedDb != nullptr) {
+    abort_code = chargedDb->startNewOperation(regApiPtr, is_disk_based,
+                                              op_type, instance());
+  }
+  if (abort_code == 0 && tableDb != nullptr) {
+    jam();
+    abort_code = tableDb->startNewOperation(regApiPtr, is_disk_based,
+                                            op_type, instance());
+  }
+  return abort_code;
+}
+
 void
 Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   /**
@@ -27464,7 +27510,14 @@ Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   }
   dbPtr.p->m_current_in_memory_size8k += memory_change;
   dbPtr.p->m_current_disk_space_size32k += disk_change;
-  dbPtr.p->m_current_used_rate_us += Uint64(added_rate_us);
+  /**
+   * With rate limits off a DBLQH charges nothing, but a report it sent
+   * before it learnt the switch, or rate it charged below its report
+   * limit, can still arrive; that usage is dropped.
+   */
+  if (likely(m_rate_limits_active)) {
+    dbPtr.p->m_current_used_rate_us += Uint64(added_rate_us);
+  }
 
   DEB_QUOTAS_REP(("(%u)DATABASE_QUOTA_REP, dbId: %u, mem_change: %d,"
                   " new_mem: %llu, disk_change: %d, new_disk: %llu"
@@ -27575,6 +27628,14 @@ Dbtc::execDATABASE_RATE_ORD(Signal *signal) {
   Uint32 databaseId = ord->databaseId;
   Uint32 delay_us = ord->delay_us;
 
+  if (unlikely(!m_rate_limits_active)) {
+    /**
+     * Sent by a global instance that had not yet learnt that rate limits
+     * are off; stop_rate_limiting already cleared this instance.
+     */
+    jam();
+    return;
+  }
   DatabaseRecordPtr dbPtr;
   DatabaseRecord key(*this, databaseId);
   if (!m_databaseRecordHash.find(dbPtr, key)) {
@@ -27667,6 +27728,11 @@ Dbtc::execRATE_OVERLOAD_REP(Signal *signal)
    * This signal is only executed by the global DBTC instance.
    */
   ndbrequire(instance_tc == instance());
+  if (unlikely(!m_rate_limits_active)) {
+    /* Debt of a node that had not yet learnt that rate limits are off. */
+    jam();
+    return;
+  }
   DatabaseRecordPtr dbPtr;
   DatabaseRecord key(*this, databaseId);
   if (!m_databaseRecordHash.find(dbPtr, key)) {
@@ -27703,6 +27769,40 @@ Dbtc::set_rate_limit_supported() {
       jam();
       m_rate_limit_supported = false;
     }
+  }
+}
+
+/**
+ * Rate limits were switched off. Every record of this instance forgets its
+ * rate usage and queueing state, so no request is refused or delayed for a
+ * rate from now on and the switch back on starts every account with no
+ * debt. Requests in a rate queue now wait 0 us, so the queue handler, still
+ * running for that queue, re-sends them at its next round and ends the
+ * queueing once the queue is empty, as after a DATABASE_RATE_ORD with no
+ * delay. A record whose scans DBLQH slows down (m_continue_delay_reported,
+ * set only on the global instance) tells DBLQH to stop.
+ */
+void Dbtc::stop_rate_limiting(Signal *signal) {
+  DatabaseRecordIterator iter;
+  bool more = m_databaseRecordHash.first(iter);
+  while (more) {
+    DatabaseRecord *dbPtrP = iter.curr.p;
+    dbPtrP->m_current_used_rate_us = 0;
+    dbPtrP->m_last_time_used_rate_us = 0;
+    dbPtrP->m_derivative_delay_us = 0;
+    dbPtrP->m_queueing_time_us = 0;
+    dbPtrP->m_is_queueing_abort = false;
+    dbPtrP->m_is_queueing_abort_read = false;
+    if (!dbPtrP->m_is_delayed_signal_sent) {
+      dbPtrP->m_is_queueing_start = false;
+      dbPtrP->m_is_queueing_all = false;
+    }
+    if (dbPtrP->m_continue_delay_reported > 0) {
+      jam();
+      dbPtrP->m_continue_delay_reported = 0;
+      sendQUOTA_OVERLOAD_REP(signal, dbPtrP, false);
+    }
+    more = m_databaseRecordHash.next(iter);
   }
 }
 
@@ -27797,6 +27897,16 @@ Dbtc::send_queued_query(Signal *signal, QueueRecord *queue_record) {
       SectionHandle handle(this);
       ndbrequire(import(&handle, ptr, num_sections));
       sendSignalWithDelay(reference(), queue_record->m_gsn, signal, 5000,
+                          signal_length, &handle);
+      return;
+    }
+    if (unlikely(ERROR_INSERTED(8328))) {
+      /* RONDB-1158 test: keep the re-sent operation in flight for 10 s,
+       * time for the test to drop the alias the transaction carries. */
+      jam();
+      SectionHandle handle(this);
+      ndbrequire(import(&handle, ptr, num_sections));
+      sendSignalWithDelay(reference(), queue_record->m_gsn, signal, 10000,
                           signal_length, &handle);
       return;
     }
@@ -27996,9 +28106,10 @@ Dbtc::release_database_record(Signal *signal, DatabaseRecordPtr dbPtr) {
     lc_ndbd_pool_free(dbPtr.p->theDatabaseConcurrentTransactionMutex);
   }
   jam();
+  /* The reply is read from the record, so it goes before the release. */
+  send_drop_db_conf(signal, dbPtr, DropDbReq::COMMIT_DROP);
   m_databaseRecordHash.remove(dbPtr);
   m_databaseRecordPool.release(dbPtr);
-  send_drop_db_conf(signal, dbPtr, DropDbReq::COMMIT_DROP);
 }
 
 void
@@ -28376,6 +28487,46 @@ Dbtc::handleBackgroundRateLimits(Signal *signal, Uint32 nextDatabaseId) {
   sendSignalWithDelay(reference(), GSN_CONTINUEB, signal, delay, 2);
 }
 
+/**
+ * The USER that user_id and user_id_version name, directly or through a
+ * USER ALIAS: a transaction tagged with an alias runs on the alias's
+ * target, which the transaction pins and forwards to DBLQH and DBSPJ, and
+ * keeps nothing of the alias (set_trans_user). DBDICT refuses to drop a
+ * USER that aliases resolve to, so a live alias's target is the USER it
+ * names. Returns false when the id does not resolve: no record has it,
+ * the record is another incarnation of the id, or it is not a user, or an
+ * alias whose target is not known here.
+ */
+bool Dbtc::resolve_user(Uint32 user_id,
+                        Uint32 user_id_version,
+                        DatabaseRecordPtr &userPtr) {
+  if (user_id == RNIL) {
+    return false;
+  }
+  DatabaseRecord key(*this, user_id);
+  if (unlikely(!m_databaseRecordHash.find(userPtr, key) ||
+               !userPtr.p->m_is_user ||
+               userPtr.p->m_database_version != user_id_version)) {
+    jam();
+    return false;
+  }
+  if (likely(!userPtr.p->m_is_alias)) {
+    return true;
+  }
+  jam();
+  DatabaseRecordPtr targetPtr;
+  DatabaseRecord targetKey(*this, userPtr.p->m_alias_target_id);
+  if (userPtr.p->m_alias_target_id == RNIL ||
+      !m_databaseRecordHash.find(targetPtr, targetKey) ||
+      !targetPtr.p->m_is_user ||
+      targetPtr.p->m_is_alias) {
+    jam();
+    return false;
+  }
+  userPtr = targetPtr;
+  return true;
+}
+
 Dbtc::DatabaseRecord*
 Dbtc::getDatabaseRecord(Uint32 databaseId) {
   DatabaseRecordPtr dbPtr;
@@ -28469,6 +28620,8 @@ void Dbtc::execCREATE_DB_REQ(Signal* signal) {
     Uint64(req.diskSpaceSizeGB) * Uint64(1024 * 32);
   dbPtr.p->m_rate_per_sec = req.ratePerSec;
   dbPtr.p->m_is_user = req.isUser;
+  dbPtr.p->m_is_alias = req.isAlias;
+  dbPtr.p->m_alias_target_id = req.aliasTargetId;
   dbPtr.p->m_max_transaction_size = req.maxTransactionSize;
   dbPtr.p->m_max_parallel_transactions = req.maxParallelTransactions;
   dbPtr.p->m_max_parallel_complex_queries = req.maxParallelComplexQueries;
@@ -28589,6 +28742,20 @@ void Dbtc::execCONNECT_TABLE_DB_REQ(Signal *signal) {
     ref->errorStatus = 0;
     sendSignal(req.senderRef, GSN_CONNECT_TABLE_DB_REF, signal,
                ConnectTableDbRef::SignalLength, JBB);
+    return;
+  }
+  if (req.requestType == ConnectTableDbReq::BIND_ALIAS) {
+    jam();
+    ndbrequire(dbPtr.p->m_is_alias);
+    dbPtr.p->m_alias_target_id = req.tableId;
+    ConnectTableDbConf* conf = (ConnectTableDbConf*)signal->getDataPtrSend();
+    conf->senderRef = reference();
+    conf->senderData = req.senderData;
+    conf->requestType = req.requestType;
+    conf->databaseId = req.databaseId;
+    conf->tableId = req.tableId;
+    sendSignal(req.senderRef, GSN_CONNECT_TABLE_DB_CONF, signal,
+               ConnectTableDbConf::SignalLength, JBB);
     return;
   }
   ndbrequire(dbPtr.p->m_is_user == false);
@@ -28869,9 +29036,21 @@ bool Dbtc::getAllowStartTransaction(
       bool count = false;
       Uint32 transactions = 0;
       DatabaseRecord *ptr = databaseRecordPtr.p->globalDatabaseInstance;
-      bool ret = ptr->startNewTransactionAllowed(transactions, count);
+      bool ret = ptr->startNewTransactionAllowed(transactions, count,
+                                                 m_quotas_active);
       regApiPtr->m_count_parallel_transactions = count;
       if (count) regApiPtr->m_parallel_transactions_db = databaseRecordPtr.i;
+      if (count && databaseRecordPtr.i != regApiPtr->m_queuedDatabasePtrI) {
+        /* The table's database of a transaction charged to a USER */
+        jam();
+        databaseRecordPtr.p->m_api_ref_count++;
+        regApiPtr->m_parallel_transactions_ref = 1;
+        DEB_RATE_QUEUE_DROP(("(%u):%u INC api_ref_count: %u, LINE: %u",
+                             instance(),
+                             databaseRecordPtr.p->m_database_id,
+                             databaseRecordPtr.p->m_api_ref_count,
+                             __LINE__));
+      }
       return ret;
     }
     jam();
@@ -28882,16 +29061,35 @@ bool Dbtc::getAllowStartTransaction(
   return true;
 }
 
-void Dbtc::release_count_parallel_transactions(ApiConnectRecord *regApiPtr) {
+void Dbtc::release_count_parallel_transactions(Signal *signal,
+                                               ApiConnectRecord *regApiPtr) {
   regApiPtr->m_count_parallel_transactions = 0;
+  const bool own_ref = regApiPtr->m_parallel_transactions_ref;
+  regApiPtr->m_parallel_transactions_ref = 0;
   DatabaseRecordPtr databaseRecordPtr;
   databaseRecordPtr.i = regApiPtr->m_parallel_transactions_db;
   regApiPtr->m_parallel_transactions_db = RNIL64;
   if (unlikely(!m_databaseRecordPool.getPtr(databaseRecordPtr))) {
+    ndbrequire(!own_ref);
     return;
   }
   DatabaseRecord *ptr = databaseRecordPtr.p->globalDatabaseInstance;
   ptr->closeAllowedTransaction();
+  if (own_ref) {
+    jam();
+    Uint32 api_ref_count = databaseRecordPtr.p->m_api_ref_count;
+    ndbrequire(api_ref_count > 0);
+    api_ref_count--;
+    databaseRecordPtr.p->m_api_ref_count = api_ref_count;
+    DEB_RATE_QUEUE_DROP(("(%u):%u DEC: api_ref_count: %u, LINE: %u",
+                         instance(),
+                         databaseRecordPtr.p->m_database_id,
+                         api_ref_count,
+                         __LINE__));
+    if (api_ref_count == 0) {
+      check_drop_db_conf(signal, databaseRecordPtr);
+    }
+  }
 }
 
 void Dbtc::db_abort_handling(Signal *signal,
@@ -28945,13 +29143,23 @@ bool Dbtc::is_transaction_to_start(ApiConnectRecord *transPtrP,
  * user_id and user_id_version are what the request names, user_id RNIL
  * when it names no user.
  *
- * Every request of a transaction is accounted to one user, or none: the
- * one that the request starting the transaction names (to_start).  It is
- * kept in the transaction record, since the database record the rate
- * queue uses (m_queuedDatabasePtrI) can be released between operations of
- * the transaction.  A later request that names no user is accounted to
- * the transaction's; one that names another user, also in a transaction
- * started without one, is refused: the caller aborts the transaction.
+ * Every request of a transaction is accounted to one USER, or none: the
+ * USER that the id the request starting the transaction names resolves to
+ * (to_start), directly or through a USER ALIAS (resolve_user).  The
+ * transaction keeps that USER, never the alias, so dropping the alias
+ * while the transaction runs changes nothing for it.  The USER is kept in
+ * the transaction record, since the database record the rate queue uses
+ * (m_queuedDatabasePtrI) can be released between operations of the
+ * transaction.  A starting request whose id does not resolve starts the
+ * transaction without one.
+ *
+ * A later request is accounted to the transaction's USER.  The id it
+ * names is checked: no user, an id that no longer resolves (an alias or
+ * USER dropped meanwhile, or an API whose cache has not seen a drop yet)
+ * or an id that resolves to the transaction's USER, also through another
+ * alias, is accepted.  An id that resolves to another USER, also in a
+ * transaction started without one, is refused: the caller aborts the
+ * transaction.
  *
  * This is called when a request arrives, before it can be queued, so the
  * request that starts a transaction sets the user before any other
@@ -28967,18 +29175,22 @@ bool Dbtc::set_trans_user(ApiConnectRecord *regApiPtr,
                           bool to_start,
                           Uint32 user_id,
                           Uint32 user_id_version) {
+  DatabaseRecordPtr userPtr;
+  const bool resolved = resolve_user(user_id, user_id_version, userPtr);
   if (to_start) {
     jamDebug();
-    regApiPtr->m_user_id = user_id;
-    regApiPtr->m_user_id_version = (user_id == RNIL) ? 0 : user_id_version;
+    regApiPtr->m_user_id = resolved ? userPtr.p->m_database_id : RNIL;
+    regApiPtr->m_user_id_version =
+      resolved ? userPtr.p->m_database_version : 0;
     return true;
   }
-  if (likely(user_id == RNIL)) {
+  if (!resolved) {
     jamDebug();
     return true;
   }
-  if (likely(user_id == regApiPtr->m_user_id &&
-             user_id_version == regApiPtr->m_user_id_version)) {
+  if (likely(userPtr.p->m_database_id == regApiPtr->m_user_id &&
+             userPtr.p->m_database_version ==
+               regApiPtr->m_user_id_version)) {
     jamDebug();
     return true;
   }
@@ -29009,6 +29221,13 @@ bool Dbtc::get_next_queue_record(DatabaseRecordPtr dbPtr,
     jam();
     return true;
   }
+#ifdef ERROR_INSERT
+  if (unlikely(ERROR_INSERTED(8327)) && dbPtr.p->m_queueing_time_us > 0) {
+    /* RONDB-1158 test: keep the request queued while the database queues. */
+    jam();
+    return true;
+  }
+#endif
   DEB_RATE_QUEUE(("(%u) Send Queued %s: apiPtrI: %u, %p after %llu us wait",
                   instance(),
                   queue_record->m_gsn == GSN_TCKEYREQ ? "TCKEYREQ" :
@@ -29559,6 +29778,31 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
       releaseSections(handle);
       return false;
     }
+    if (unlikely(ERROR_INSERTED(8328)) && TstartFlag == 0) {
+      /**
+       * RONDB-1158 test (ndb_user_alias_lifetime_queued): every operation
+       * of a started transaction is queued, so the first read of a batch
+       * completes while the rest wait in the queue.
+       */
+      jam();
+      ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
+                                apiConnectptr));
+      releaseSections(handle);
+      return false;
+    }
+    if (unlikely(ERROR_INSERTED(8327)) &&
+        databaseRecordPtr.p->m_queueing_time_us > 0) {
+      /**
+       * RONDB-1158 test (ndb_rate_limits_active): while the database has
+       * a queueing time, queue the request instead of refusing it, and
+       * get_next_queue_record keeps it queued until that time is 0.
+       */
+      jam();
+      ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
+                                apiConnectptr));
+      releaseSections(handle);
+      return false;
+    }
 #endif
     if (unlikely(databaseRecordPtr.p->m_is_queueing_abort)) {
       jam();
@@ -29740,6 +29984,43 @@ void Dbtc::release_api_ref(Signal *signal,
   if (api_ref_count == 0) {
     check_drop_db_conf(signal, dbPtr);
   }
+}
+
+/**
+ * release_api_ref for an operation that completes the transaction's
+ * outstanding LQH operations: a dirty read (releaseDirtyRead), a dirty
+ * write or a commit without LQH operations. lqhkeyreqrec does not count a
+ * request that waits in the rate queue or that the queue handler has
+ * re-sent (m_num_queued_outstanding), so such a request can still be
+ * pending. It was queued under m_queuedDatabasePtrI, and the queue handler
+ * counted its re-send in that database's m_outstanding_queries. The
+ * re-sent request finds that database again only through
+ * m_queuedDatabasePtrI (check_tckey_queueing), and an abort releases the
+ * queued requests through it (release_queue_record_tc). So the reference
+ * is kept while such a request is pending. Before, a re-sent request of a
+ * transaction whose dirty read had released it was taken to its own
+ * table's database: a null database record when that database has no
+ * rate limit (a data node crash in execTCKEYREQ), and another database's
+ * m_outstanding_queries when it has one. The reference is released later
+ * by the operation that completes the transaction's work then, by the
+ * commit or the abort, or with the record.
+ */
+void Dbtc::release_api_ref_if_unqueued(Signal *signal,
+                                       ApiConnectRecordPtr apiPtr,
+                                       Uint32 line) {
+  if (unlikely(apiPtr.p->m_first_queued_req != nullptr ||
+               apiPtr.p->m_num_queued_outstanding > 0)) {
+    jam();
+    DEB_RATE_QUEUE_DROP(("(%u) Keep api_ref, queued: %p, outstanding: %u"
+                         ", LINE: %u, ApiPtr: %u",
+                         instance(),
+                         apiPtr.p->m_first_queued_req,
+                         apiPtr.p->m_num_queued_outstanding,
+                         line,
+                         apiPtr.i));
+    return;
+  }
+  release_api_ref(signal, apiPtr, line);
 }
 
 void Dbtc::debug_db_no_queue(DatabaseRecordPtr databaseRecordPtr,

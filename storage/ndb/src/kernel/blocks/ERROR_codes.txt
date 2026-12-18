@@ -22,7 +22,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
-Next QMGR 965
+Next QMGR 988
 Next NDBCNTR 1030
 Next NDBFS 2002
 Next DBACC 3007
@@ -201,10 +201,10 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
 Next DBLQH 5174 (5155-5172 are used in 26.10)
-Next DBDICT 6229
+Next DBDICT 6231
 Next DBDIH 7251
 Next DBTC 8135
-Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
+Next DBTC 8329 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
@@ -457,6 +457,9 @@ QMGR
 964:  Starting node does not send CM_NODEINFOREQ, so the president aborts
       its inclusion with CM_ADD(Abort) after 10 seconds, as for a node
       without connections to the cluster nodes
+987:  Report version 26.04.2 in API_REGCONF to management servers, a
+      release that sorts above this one and lacks user aliases.
+      (970-986 are used here and on newer release lines.)
 
 ERROR CODES FOR TESTING NODE FAILURE, FAILURE IN COPY FRAGMENT PROCESS:
 -----------------------------------------------------------------------
@@ -792,6 +795,22 @@ DBTC query thread routing (RonDB)
       MaxParallelOperationsPerTransaction (stays set until cleared). The
       PARALLEL_OP_WAITS counter of ndbinfo.counters counts the waits.
 
+DBTC rate queue (RonDB)
+-----------------------
+8327: While a rate limit database record has a queueing time, put every
+      TCKEYREQ for it into the rate queue instead of refusing it, and
+      keep it there until the queueing time is 0
+      (ndb_quota.ndb_rate_limits_active). Stays set until cleared with
+      error 0. (8325 and 8326 are skipped.)
+8328: Put every TCKEYREQ of a started transaction that has a rate limit
+      database record into the rate queue, as under m_is_queueing_all,
+      and keep each one the queue handler re-sends in flight for 10 s.
+      The first read of a batch then completes and releases the
+      transaction's database reference while the rest wait
+      (ndb_quota.ndb_user_alias_lifetime_queued). Stays set until
+      cleared with error 0. (8319-8323 are used in 26.10, 8324 by
+      RONDB-1178.)
+
 
 TRPMAN
 -----
@@ -1108,6 +1127,8 @@ Dbdict:
 6222 Delay CREATE_HASH_MAP_REQ indefinitely
 6223 Only send SCHEMA_TRANS_IMPL_REQ to self preparatory to crashing
 6228 Exercise SUB_START_REQ signal handler version compatibility
+6229 Crash when GET_RATE_CAPACITY_REQ (USER CAPACITY) arrives
+6230 Treat the other data nodes as lacking user alias support
 
 Dbtup:
 4014 - handleInsert - Out of undo buffer

@@ -497,6 +497,9 @@ Dbtc::Dbtc(Block_context& ctx, Uint32 instanceNo):
   BLOCK_CONSTRUCTOR(Dbtc);
 
   m_rate_limit_supported = true;  
+  m_rate_limits_active = 0;
+  m_quotas_active = 1;
+  m_rate_limits_configured = false;
   cfreeTcConnectFail.init();
 
   const ndb_mgm_configuration_iterator *p = ctx.m_config.getOwnConfigIterator();
