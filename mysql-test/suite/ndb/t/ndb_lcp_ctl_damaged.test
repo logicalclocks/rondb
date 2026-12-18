@@ -232,3 +232,4 @@ while ($k < 6)
 --eval DROP TABLE $t
 --let $no_lcp= 0
 DROP TABLE t9src;
+--remove_file $NDB_TOOLS_OUTPUT

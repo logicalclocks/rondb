@@ -6,6 +6,8 @@
 #
 # none                   exits 1 unless both slots are absent: the
 #                        fragment has no checkpoint of its own
+# wait_none              waits up to 120 s until both slots are absent
+#                        (exit 1 on timeout)
 # state                  prints "slot0=<state> slot1=<state>" and the count
 #                        of damaged files
 # lcpid                  prints the highest LcpId of a usable copy, else 0
@@ -96,9 +98,13 @@ sub usable {
 }
 sub other { return $_[0] == 0 ? 1 : 0; }
 
-if ($op eq 'none') {
-  my @st = map { (state_of($_))[0] } (0, 1);
-  exit 0 if $st[0] eq 'absent' && $st[1] eq 'absent';
+if ($op eq 'none' || $op eq 'wait_none') {
+  my @st;
+  for (1 .. ($op eq 'none' ? 1 : 240)) {
+    @st = map { join(':', state_of($_)) } (0, 1);
+    exit 0 if $st[0] eq 'absent' && $st[1] eq 'absent';
+    select(undef, undef, undef, 0.5) if $op eq 'wait_none';
+  }
   print "has a checkpoint: slot0=$st[0] slot1=$st[1]\n";
   exit 1;
 } elsif ($op eq 'state' || $op eq 'damaged') {
