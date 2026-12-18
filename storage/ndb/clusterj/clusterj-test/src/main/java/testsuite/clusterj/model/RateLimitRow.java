@@ -28,8 +28,8 @@ package testsuite.clusterj.model;
 import com.mysql.clusterj.annotation.PersistenceCapable;
 import com.mysql.clusterj.annotation.PrimaryKey;
 
-/** A row of rl_cj, which the ndb_quota MTR test that runs RateLimitTest
- * creates. */
+/** A row of rl_cj, which the ndb_quota MTR tests that run RateLimitTest
+ * and RateLimitOneMeterTest create. */
 @PersistenceCapable(table="rl_cj")
 public interface RateLimitRow {
 

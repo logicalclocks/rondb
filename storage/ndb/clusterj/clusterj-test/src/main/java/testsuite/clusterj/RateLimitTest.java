@@ -67,8 +67,8 @@ public class RateLimitTest extends AbstractClusterJTest {
         }
     }
 
-    /** Whether a failure is a throttling refusal; any other fails the test. */
-    private boolean throttled(Exception ex) {
+    /** Whether ex, or one of its causes, is a throttling refusal. */
+    static boolean isThrottled(Throwable ex) {
         for (Throwable t = ex; t != null; t = t.getCause()) {
             if (t instanceof ClusterJDatastoreException) {
                 int code = ((ClusterJDatastoreException)t).getCode();
@@ -76,6 +76,14 @@ public class RateLimitTest extends AbstractClusterJTest {
                     return true;
                 }
             }
+        }
+        return false;
+    }
+
+    /** Whether a failure is a throttling refusal; any other fails the test. */
+    private boolean throttled(Exception ex) {
+        if (isThrottled(ex)) {
+            return true;
         }
         error("Not a throttling refusal: " + ex);
         return false;

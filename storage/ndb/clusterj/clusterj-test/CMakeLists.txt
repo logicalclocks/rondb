@@ -139,6 +139,7 @@ SET(JAVA_SOURCES
   ${CLUSTERJ_TESTSUITE_PREFIX}/QueryTimestampAsUtilDateTypesTest.java
   ${CLUSTERJ_TESTSUITE_PREFIX}/QueryUniqueKeyTest.java
   ${CLUSTERJ_TESTSUITE_PREFIX}/QueryYearTypesTest.java
+  ${CLUSTERJ_TESTSUITE_PREFIX}/RateLimitOneMeterTest.java
   ${CLUSTERJ_TESTSUITE_PREFIX}/RateLimitTest.java
   ${CLUSTERJ_TESTSUITE_PREFIX}/Reconnect2Test.java
   ${CLUSTERJ_TESTSUITE_PREFIX}/ReconnectTest.java
