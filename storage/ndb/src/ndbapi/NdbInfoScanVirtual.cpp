@@ -1555,17 +1555,19 @@ class BlobsTable : public VirtualTable {
                Uint32) const override {
     const DictionaryList::Element *elem;
     const NdbDictionary::Table *t;
+    const NdbDictionary::Column *col;
     BlobSource blob;
 
     do {
       elem = ctx->nextInList();
       if (elem == nullptr) return 0;  // end of list
       t = ctx->getTable(elem) ? nullptr : ctx->getBlobSourceTable(elem, blob);
-    } while (t == nullptr);
-
-    const NdbDictionary::Column *col = t->getColumn(blob.col_id);
-    assert(col);
-    assert(col->getBlobTable());
+      // The source is looked up by name, so it can be a table that replaced
+      // the listed one since the list was read: skip it then.
+      col = (t != nullptr && t->getTableId() == (int)blob.table_id)
+                ? t->getColumn(blob.col_id)
+                : nullptr;
+    } while (col == nullptr || col->getBlobTable() == nullptr);
 
     w.write_number(t->getTableId());                 // table_id
     w.write_string(elem->database);                  // database_name
