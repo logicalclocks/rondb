@@ -1,0 +1,46 @@
+DROP DATABASE IF EXISTS ttl_backup;
+CREATE DATABASE ttl_backup;
+CREATE TABLE ttl_backup.b1 (
+a INT PRIMARY KEY,
+ts BIGINT,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts@1000";
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_backup.b1 VALUES
+(1, @now_ms - 86400000, 10),
+(2, @now_ms + 86400000, 20),
+(3, NULL, 30);
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+a	v
+2	20
+3	30
+# The TTL line of ndb_desc before the backup
+TTL: 3600 seconds, column ts, 1000 units per second
+DROP DATABASE ttl_backup;
+CREATE DATABASE IF NOT EXISTS ttl_backup;
+# ... and after the restore: the units per second are back
+TTL: 3600 seconds, column ts, 1000 units per second
+SHOW CREATE TABLE ttl_backup.b1;
+Table	Create Table
+b1	CREATE TABLE `b1` (
+  `a` int NOT NULL,
+  `ts` bigint DEFAULT NULL,
+  `v` int DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='NDB_TABLE=TTL=3600@ts@1000'
+# The backup holds the expired row too. It is still expired
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+a	v
+2	20
+3	30
+# New rows expire by the same rule
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_backup.b1 VALUES
+(4, @now_ms - 86400000, 40),
+(5, @now_ms + 86400000, 50);
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+a	v
+2	20
+3	30
+5	50
+DROP DATABASE ttl_backup;

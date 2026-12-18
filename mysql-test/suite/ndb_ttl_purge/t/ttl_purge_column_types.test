@@ -2,10 +2,19 @@
 
 # suite/ndb_ttl_purge/t/ttl_purge_column_types.test
 #
-# TTL column type tests (3 cases):
+# TTL column type tests (7 cases):
 #   - test_datetime_column
 #   - test_timestamp_column
 #   - test_null_ttl_column
+#   - test_bigint_idx, test_bigint_scan: BIGINT in milliseconds
+#   - test_ubigint_idx, test_ubigint_scan: BIGINT UNSIGNED in seconds
+#
+# A BIGINT TTL column holds units since 1970-01-01 00:00 UTC and the table
+# comment gives the units per second (TTL=<seconds>@<column>@<units>). The
+# purge deletes its expired rows through the ordered index ttl_index when
+# the table has one (the _idx cases) and by a table scan otherwise (the
+# _scan cases). The rows of these cases are 5 minutes old or a day ahead,
+# so only the wait for the purge depends on time.
 
 --source suite/ndb_ttl_purge/include/ttl_purge_setup.inc
 --source suite/ndb_ttl_purge/include/ttl_purge_reset_config.inc
@@ -116,6 +125,242 @@ if (!$success)
 --let $assert_text = Surviving rows should have NULL ttl_col
 --let $assert_cond = [SELECT COUNT(*) FROM ttl_coltypes.null_ttl WHERE ttl_col IS NULL] = 3
 --source include/assert.inc
+
+DROP DATABASE ttl_coltypes;
+--sleep 3
+
+--echo #
+--echo # Test: test_bigint_idx
+--echo # BIGINT TTL column in milliseconds, purged through ttl_index
+--echo #
+
+--let $ttl_db = ttl_coltypes
+--let $ttl_table = bigint_idx
+--let $ttl_seconds = 5
+--let $ttl_col_type = BIGINT
+--let $ttl_units = 1000
+--source suite/ndb_ttl_purge/include/ttl_purge_create_table.inc
+
+--let $wait_db = ttl_coltypes
+--let $wait_table = bigint_idx
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_table_detected.inc
+
+# The purge has the units per second of the table
+--exec curl -s $ttl_purge_base/tables/ttl_coltypes/bigint_idx > $MYSQL_TMP_DIR/coltypes_t.json 2>/dev/null
+--let $json_file = $MYSQL_TMP_DIR/coltypes_t.json
+--let $json_field = ttl_units_per_sec
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $assert_text = ttl_units_per_sec of bigint_idx in the purge API should be 1000
+--let $assert_cond = $json_value = 1000
+--source include/assert.inc
+
+# Baseline of the cumulative purge counter (the suite shares one RDRS)
+--exec curl -s $ttl_purge_base/metrics > $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_file = $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_field = rows_purged_total
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $purged_base = $json_value
+
+SET @now = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+# Rows 1-3 expired 5 minutes ago
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (1, @now - 300000, 'expired_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (2, @now - 300000, 'expired_2');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (3, @now - 300000, 'expired_3');
+# Row 4 is an instant before 1970: expired, and below 0 in the index
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (4, -1, 'before_1970');
+# Rows 5-6 have no TTL value and never expire. Rows 7-8 are a day ahead
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (7, @now + 86400000, 'live_1');
+INSERT INTO ttl_coltypes.bigint_idx (id, ttl_col, data) VALUES (8, @now + 86400000, 'live_2');
+
+# Purge activity is asserted with the rows_purged_total metric: SQL does
+# not see expired rows whether they are purged or not
+--let $expected_purge_total = `SELECT $purged_base + 4`
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_rows_purged.inc
+
+--echo # The 4 expired rows are purged. The NULL rows and the rows that are
+--echo # not expired are still there
+SELECT id, data FROM ttl_coltypes.bigint_idx ORDER BY id;
+
+DROP DATABASE ttl_coltypes;
+--sleep 3
+
+--echo #
+--echo # Test: test_bigint_scan
+--echo # BIGINT TTL column in milliseconds, no ttl_index: purged by a table scan
+--echo #
+
+--let $ttl_db = ttl_coltypes
+--let $ttl_table = bigint_scan
+--let $ttl_seconds = 5
+--let $ttl_col_type = BIGINT
+--let $ttl_units = 1000
+--let $ttl_skip_index = 1
+--source suite/ndb_ttl_purge/include/ttl_purge_create_table.inc
+
+--let $wait_db = ttl_coltypes
+--let $wait_table = bigint_scan
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_table_detected.inc
+
+# The purge has the units per second of the table
+--exec curl -s $ttl_purge_base/tables/ttl_coltypes/bigint_scan > $MYSQL_TMP_DIR/coltypes_t.json 2>/dev/null
+--let $json_file = $MYSQL_TMP_DIR/coltypes_t.json
+--let $json_field = ttl_units_per_sec
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $assert_text = ttl_units_per_sec of bigint_scan in the purge API should be 1000
+--let $assert_cond = $json_value = 1000
+--source include/assert.inc
+
+# Baseline of the cumulative purge counter (the suite shares one RDRS)
+--exec curl -s $ttl_purge_base/metrics > $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_file = $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_field = rows_purged_total
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $purged_base = $json_value
+
+SET @now = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+# Rows 1-3 expired 5 minutes ago
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (1, @now - 300000, 'expired_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (2, @now - 300000, 'expired_2');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (3, @now - 300000, 'expired_3');
+# Row 4 is an instant before 1970: expired, and below 0 in the index
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (4, -1, 'before_1970');
+# Rows 5-6 have no TTL value and never expire. Rows 7-8 are a day ahead
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (7, @now + 86400000, 'live_1');
+INSERT INTO ttl_coltypes.bigint_scan (id, ttl_col, data) VALUES (8, @now + 86400000, 'live_2');
+
+# Purge activity is asserted with the rows_purged_total metric: SQL does
+# not see expired rows whether they are purged or not
+--let $expected_purge_total = `SELECT $purged_base + 4`
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_rows_purged.inc
+
+--echo # The 4 expired rows are purged. The NULL rows and the rows that are
+--echo # not expired are still there
+SELECT id, data FROM ttl_coltypes.bigint_scan ORDER BY id;
+
+DROP DATABASE ttl_coltypes;
+--sleep 3
+
+--echo #
+--echo # Test: test_ubigint_idx
+--echo # BIGINT UNSIGNED TTL column in seconds, purged through ttl_index
+--echo #
+
+--let $ttl_db = ttl_coltypes
+--let $ttl_table = ubigint_idx
+--let $ttl_seconds = 5
+--let $ttl_col_type = BIGINT UNSIGNED
+--let $ttl_units = 1
+--source suite/ndb_ttl_purge/include/ttl_purge_create_table.inc
+
+--let $wait_db = ttl_coltypes
+--let $wait_table = ubigint_idx
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_table_detected.inc
+
+# The purge has the units per second of the table
+--exec curl -s $ttl_purge_base/tables/ttl_coltypes/ubigint_idx > $MYSQL_TMP_DIR/coltypes_t.json 2>/dev/null
+--let $json_file = $MYSQL_TMP_DIR/coltypes_t.json
+--let $json_field = ttl_units_per_sec
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $assert_text = ttl_units_per_sec of ubigint_idx in the purge API should be 1
+--let $assert_cond = $json_value = 1
+--source include/assert.inc
+
+# Baseline of the cumulative purge counter (the suite shares one RDRS)
+--exec curl -s $ttl_purge_base/metrics > $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_file = $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_field = rows_purged_total
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $purged_base = $json_value
+
+SET @now = UNIX_TIMESTAMP();
+# Rows 1-3 expired 5 minutes ago
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (1, @now - 300, 'expired_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (2, @now - 300, 'expired_2');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (3, @now - 300, 'expired_3');
+# Row 4 is 1970-01-01 00:00:00: expired, and the smallest value there is
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (4, 0, 'at_1970');
+# Rows 5-6 have no TTL value and never expire. Rows 7-8 are a day ahead
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (7, @now + 86400, 'live_1');
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (8, @now + 86400, 'live_2');
+# Row 9 is the largest value: adding the TTL passes the top of the
+# range, so it never expires
+INSERT INTO ttl_coltypes.ubigint_idx (id, ttl_col, data) VALUES (9, 18446744073709551615, 'largest');
+
+# Purge activity is asserted with the rows_purged_total metric: SQL does
+# not see expired rows whether they are purged or not
+--let $expected_purge_total = `SELECT $purged_base + 4`
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_rows_purged.inc
+
+--echo # The 4 expired rows are purged. The NULL rows and the rows that are
+--echo # not expired are still there
+SELECT id, data FROM ttl_coltypes.ubigint_idx ORDER BY id;
+
+DROP DATABASE ttl_coltypes;
+--sleep 3
+
+--echo #
+--echo # Test: test_ubigint_scan
+--echo # BIGINT UNSIGNED TTL column in seconds, no ttl_index: table scan
+--echo #
+
+--let $ttl_db = ttl_coltypes
+--let $ttl_table = ubigint_scan
+--let $ttl_seconds = 5
+--let $ttl_col_type = BIGINT UNSIGNED
+--let $ttl_units = 1
+--let $ttl_skip_index = 1
+--source suite/ndb_ttl_purge/include/ttl_purge_create_table.inc
+
+--let $wait_db = ttl_coltypes
+--let $wait_table = ubigint_scan
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_table_detected.inc
+
+# The purge has the units per second of the table
+--exec curl -s $ttl_purge_base/tables/ttl_coltypes/ubigint_scan > $MYSQL_TMP_DIR/coltypes_t.json 2>/dev/null
+--let $json_file = $MYSQL_TMP_DIR/coltypes_t.json
+--let $json_field = ttl_units_per_sec
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $assert_text = ttl_units_per_sec of ubigint_scan in the purge API should be 1
+--let $assert_cond = $json_value = 1
+--source include/assert.inc
+
+# Baseline of the cumulative purge counter (the suite shares one RDRS)
+--exec curl -s $ttl_purge_base/metrics > $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_file = $MYSQL_TMP_DIR/coltypes_m.json
+--let $json_field = rows_purged_total
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $purged_base = $json_value
+
+SET @now = UNIX_TIMESTAMP();
+# Rows 1-3 expired 5 minutes ago
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (1, @now - 300, 'expired_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (2, @now - 300, 'expired_2');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (3, @now - 300, 'expired_3');
+# Row 4 is 1970-01-01 00:00:00: expired, and the smallest value there is
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (4, 0, 'at_1970');
+# Rows 5-6 have no TTL value and never expire. Rows 7-8 are a day ahead
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (5, NULL, 'null_ttl_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (6, NULL, 'null_ttl_2');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (7, @now + 86400, 'live_1');
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (8, @now + 86400, 'live_2');
+# Row 9 is the largest value: adding the TTL passes the top of the
+# range, so it never expires
+INSERT INTO ttl_coltypes.ubigint_scan (id, ttl_col, data) VALUES (9, 18446744073709551615, 'largest');
+
+# Purge activity is asserted with the rows_purged_total metric: SQL does
+# not see expired rows whether they are purged or not
+--let $expected_purge_total = `SELECT $purged_base + 4`
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_rows_purged.inc
+
+--echo # The 4 expired rows are purged. The NULL rows and the rows that are
+--echo # not expired are still there
+SELECT id, data FROM ttl_coltypes.ubigint_scan ORDER BY id;
 
 DROP DATABASE ttl_coltypes;
 

@@ -414,6 +414,8 @@ class NdbTableImpl : public NdbDictionary::Table, public NdbDictObjectImpl {
    */
   Uint32 m_ttl_sec;
   Uint32 m_ttl_col_no;
+  /* Units per second of a BIGINT TTL column, 0 for any other table */
+  Uint32 m_ttl_units_per_sec;
 };
 
 class NdbIndexImpl : public NdbDictionary::Index, public NdbDictObjectImpl {
@@ -1511,7 +1513,11 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *indexName,
   DBUG_ENTER("NdbDictionaryImpl::getIndexGlobal");
   NdbTableImpl *t = getTableGlobal(tableName);
   if (t == nullptr) DBUG_RETURN(nullptr);
-  DBUG_RETURN(getIndexGlobal(indexName, *t));
+  NdbIndexImpl *index = getIndexGlobal(indexName, *t);
+  // The index holds a reference of its own, and the caller never sees the
+  // table, so release the reference taken above.
+  releaseTableGlobal(*t, 0);
+  DBUG_RETURN(index);
 }
 
 inline int NdbDictionaryImpl::releaseTableGlobal(const NdbTableImpl &impl,

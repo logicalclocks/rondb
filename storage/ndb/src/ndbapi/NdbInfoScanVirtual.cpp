@@ -435,15 +435,24 @@ class VirtualScanContext {
     return m_ndbtab;
   }
 
+  /* Fetch the source table of a blob table list element, after getTable() has
+     returned null for it. It is held in m_ndbtab like a table from getTable(),
+     so that the next fetch or the destructor releases it.
+  */
+  const NdbDictionary::Table *getBlobSourceTable(
+      const DictionaryList::Element *el, BlobSource &blob) {
+    assert(m_ndbtab == nullptr);
+    m_ndbtab = getSourceTable(el->name, blob);
+    return m_ndbtab;
+  }
+
   /* If table is a blob table, Dictionary::getTableGlobal() has returned null.
      Try to follow path from table name back through source to blob table.
      For proper cache management, leave m_ndbtab pointing to source table.
   */
   const NdbDictionary::Table *getBlobTable(const DictionaryList::Element *el) {
     BlobSource blob;
-    assert(m_ndbtab == nullptr);
-    m_ndbtab = getSourceTable(el->name, blob);
-    if (m_ndbtab) {
+    if (getBlobSourceTable(el, blob)) {
       const NdbDictionary::Column *col = m_ndbtab->getColumn(blob.col_id);
       if (col) return col->getBlobTable();
     }
@@ -1546,17 +1555,19 @@ class BlobsTable : public VirtualTable {
                Uint32) const override {
     const DictionaryList::Element *elem;
     const NdbDictionary::Table *t;
+    const NdbDictionary::Column *col;
     BlobSource blob;
 
     do {
       elem = ctx->nextInList();
       if (elem == nullptr) return 0;  // end of list
-      t = ctx->getTable(elem) ? nullptr : ctx->getSourceTable(elem->name, blob);
-    } while (t == nullptr);
-
-    const NdbDictionary::Column *col = t->getColumn(blob.col_id);
-    assert(col);
-    assert(col->getBlobTable());
+      t = ctx->getTable(elem) ? nullptr : ctx->getBlobSourceTable(elem, blob);
+      // The source is looked up by name, so it can be a table that replaced
+      // the listed one since the list was read: skip it then.
+      col = (t != nullptr && t->getTableId() == (int)blob.table_id)
+                ? t->getColumn(blob.col_id)
+                : nullptr;
+    } while (col == nullptr || col->getBlobTable() == nullptr);
 
     w.write_number(t->getTableId());                 // table_id
     w.write_string(elem->database);                  // database_name

@@ -32,7 +32,16 @@
 #define JAM_FILE_ID 72
 
 struct AlterTabReq {
+  /*
+   * The first SignalLength words are also what DBDICT sends between the
+   * nodes as part of SCHEMA_TRANS_IMPL_REQ when it parses an alter table,
+   * so that length must not change. ttlUnitsPerSec comes after them: each
+   * DBDICT sets it from the table definition it parses, and it is sent
+   * only within a node, to DBLQH and DBTUP, with the prepare of an alter
+   * that changes the TTL of the table.
+   */
   static constexpr Uint32 SignalLength = 14;
+  static constexpr Uint32 SignalLengthWithTTLUnits = 15;
 
   enum RequestType {
     AlterTablePrepare = 0,  // Prepare alter table
@@ -67,6 +76,8 @@ struct AlterTabReq {
 
   Uint32 ttlSec;
   Uint32 ttlColumnNo;
+
+  Uint32 ttlUnitsPerSec;  // 0 unless the TTL column is a BIGINT
 
   SECTION(DICT_TAB_INFO = 0);
   SECTION(FRAGMENTATION = 1);
