@@ -856,6 +856,16 @@ NdbDictionary::Table::getTTLColumnNo() const {
   return m_impl.m_ttl_col_no;
 }
 
+void
+NdbDictionary::Table::setTTLUnitsPerSec(Uint32 units_per_sec) {
+  m_impl.m_ttl_units_per_sec = units_per_sec;
+}
+
+Uint32
+NdbDictionary::Table::getTTLUnitsPerSec() const {
+  return m_impl.m_ttl_units_per_sec;
+}
+
 bool
 NdbDictionary::Table::isTTLEnabled() const {
   return (m_impl.m_ttl_sec != RNIL && m_impl.m_ttl_col_no != RNIL);
@@ -3496,6 +3506,21 @@ NdbOut &operator<<(class NdbOut &, NdbDictionary::Table const &tab) {
   ndbout << "ExtraRowGciBits: " << tab.getExtraRowGciBits() << endl;
   ndbout << "ExtraRowAuthorBits: " << tab.getExtraRowAuthorBits() << endl;
   ndbout << "TableStatus: " << tab.getObjectStatus() << endl;
+  if (tab.isTTLEnabled()) {
+    /* TTL related: only a table with TTL has this line */
+    ndbout << "TTL: " << tab.getTTLSec() << " seconds, column ";
+    const NdbDictionary::Column *ttl_col =
+        tab.getColumn((int)tab.getTTLColumnNo());
+    if (ttl_col != nullptr) {
+      ndbout << ttl_col->getName();
+    } else {
+      ndbout << tab.getTTLColumnNo();
+    }
+    if (tab.getTTLUnitsPerSec() != 0) {
+      ndbout << ", " << tab.getTTLUnitsPerSec() << " units per second";
+    }
+    ndbout << endl;
+  }
 
   ndbout << "Table options:";
   bool first = true;

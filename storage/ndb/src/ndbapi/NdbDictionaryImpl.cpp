@@ -1070,6 +1070,7 @@ void NdbTableImpl::init() {
   m_use_new_hash_function = ndbd_support_new_hash_function(NDB_VERSION_D);
   m_ttl_sec = RNIL;
   m_ttl_col_no = RNIL;
+  m_ttl_units_per_sec = 0;
 
   NdbMutex_Init(&m_primary_node_mutex);
 #ifdef VM_TRACE
@@ -1303,6 +1304,11 @@ bool NdbTableImpl::equal(const NdbTableImpl &obj) const {
     DBUG_RETURN(false);
   }
 
+  if (m_ttl_units_per_sec != obj.m_ttl_units_per_sec)
+  {
+    DBUG_RETURN(false);
+  }
+
   DBUG_RETURN(true);
 }
 
@@ -1383,6 +1389,7 @@ int NdbTableImpl::assign(const NdbTableImpl &org) {
    */
   m_ttl_sec = org.m_ttl_sec;
   m_ttl_col_no = org.m_ttl_col_no;
+  m_ttl_units_per_sec = org.m_ttl_units_per_sec;
 
   DBUG_PRINT("info", ("NdbTableImpl::assign %u, m_use_new_hash_function: %u",
                        m_primaryTableId,
@@ -3985,6 +3992,7 @@ NdbDictInterface::parseTableInfo(NdbTableImpl ** ret,
    */
   impl->setTTLSec(tableDesc->TTLSec);
   impl->setTTLColumnNo(tableDesc->TTLColumnNo);
+  impl->setTTLUnitsPerSec(tableDesc->TTLUnitsPerSec);
 
 
   DBUG_PRINT("info", ("parseTableInfo(%u): m_logging: %u, partitionBalance: %d"
@@ -4746,6 +4754,9 @@ int NdbDictInterface::compChangeMask(const NdbTableImpl &old_impl,
   if (impl.m_ttl_col_no != old_impl.m_ttl_col_no) {
     AlterTableReq::setTTLColFlag(change_mask, true);
   }
+  if (impl.m_ttl_units_per_sec != old_impl.m_ttl_units_per_sec) {
+    AlterTableReq::setTTLUnitsFlag(change_mask, true);
+  }
 
   /*
     Check for new columns.
@@ -4944,11 +4955,13 @@ int NdbDictInterface::serializeTableDesc(NdbTableImpl &impl,
 
   tmpTab->TTLSec = impl.m_ttl_sec;
   tmpTab->TTLColumnNo = impl.m_ttl_col_no;
+  tmpTab->TTLUnitsPerSec = impl.m_ttl_units_per_sec;
 #ifdef TTL_DEBUG
   g_eventLogger->info("[TTL_RONDB_TRACE] [API]serializeTableDesc, table_name: %s, "
-                       "set TTLSec: %u, TTLColumnNo: %u",
+                       "set TTLSec: %u, TTLColumnNo: %u, TTLUnitsPerSec: %u",
                        impl.m_internalName.c_str(),
-                       impl.m_ttl_sec, impl.m_ttl_col_no);
+                       impl.m_ttl_sec, impl.m_ttl_col_no,
+                       impl.m_ttl_units_per_sec);
 #endif  // TTL_DEBUG
 
   const char *tablespace_name = impl.m_tablespace_name.c_str();

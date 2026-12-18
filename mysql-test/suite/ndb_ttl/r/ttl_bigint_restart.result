@@ -1,0 +1,121 @@
+CREATE TABLE test.t1 (
+a INT PRIMARY KEY,
+ts BIGINT,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts@1000";
+# 20 expired rows (1-20) and 20 live rows (21-40)
+SELECT a FROM test.t1 ORDER BY a;
+a
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+# --- restart node 2: it gets the table definition from node 1
+# --- stop node 1: node 2 answers alone, with the definition it got
+SELECT a FROM test.t1 ORDER BY a;
+a
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+# an expired row cannot be updated, a live one can
+UPDATE test.t1 SET v = v + 1 WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE test.t1 SET v = v + 1 WHERE a = 21;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+# --- start node 1 again: it gets the definition from node 2
+# --- stop node 2: node 1 answers alone
+SELECT a FROM test.t1 ORDER BY a;
+a
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+# --- system restart: every node reads the definition from disk
+SELECT a FROM test.t1 ORDER BY a;
+a
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+# the TTL line of ndb_desc after the system restart
+TTL: 3600 seconds, column ts, 1000 units per second
+# an insert over an expired row works, over a live row it is a duplicate
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO test.t1 VALUES (1, @now_ms + 86400000, 7);
+INSERT INTO test.t1 VALUES (21, @now_ms + 86400000, 7);
+ERROR 23000: Duplicate entry '21' for key 't1.PRIMARY'
+SELECT a, v FROM test.t1 WHERE a IN (1, 2, 21, 22) ORDER BY a;
+a	v
+1	7
+21	1
+22	0
+DROP TABLE test.t1;

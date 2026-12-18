@@ -162,6 +162,7 @@ std::string TTLPurgeCtrl::tableMetricsToJson(const TTLTableMetrics &table) {
   doc.AddMember("table_id", table.table_id, allocator);
   doc.AddMember("ttl_sec", table.ttl_sec, allocator);
   doc.AddMember("ttl_column_no", table.ttl_column_no, allocator);
+  doc.AddMember("ttl_units_per_sec", table.ttl_units_per_sec, allocator);
   doc.AddMember("current_partition", table.current_partition, allocator);
   doc.AddMember("partition_count", table.partition_count, allocator);
   doc.AddMember("current_batch_size", table.current_batch_size, allocator);
@@ -524,6 +525,7 @@ void TTLPurgeCtrl::getTables(
     tableObj.AddMember("table_id", t.table_id, allocator);
     tableObj.AddMember("ttl_sec", t.ttl_sec, allocator);
     tableObj.AddMember("ttl_column_no", t.ttl_column_no, allocator);
+    tableObj.AddMember("ttl_units_per_sec", t.ttl_units_per_sec, allocator);
     tableObj.AddMember("current_partition", t.current_partition, allocator);
     tableObj.AddMember("partition_count", t.partition_count, allocator);
     tableObj.AddMember("current_batch_size", t.current_batch_size, allocator);

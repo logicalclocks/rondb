@@ -37,6 +37,7 @@ struct CreateTabReq {
   static constexpr Uint32 SignalLengthLDM = 6 + 12;
   static constexpr Uint32 NewSignalLengthLDM = 6 + 13;
   static constexpr Uint32 NewSignalLengthLDMWithTTL = 6 + 15;
+  static constexpr Uint32 NewSignalLengthLDMWithTTLUnits = 6 + 16;
 
   enum RequestType {};
 
@@ -69,6 +70,7 @@ struct CreateTabReq {
    */
   Uint32 ttlSec;
   Uint32 ttlColumnNo;
+  Uint32 ttlUnitsPerSec;  // 0 unless the TTL column is a BIGINT
 
   SECTION(DICT_TAB_INFO = 0);
   SECTION(FRAGMENTATION = 1);

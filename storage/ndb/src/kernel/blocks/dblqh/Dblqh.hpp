@@ -687,7 +687,7 @@ class Dblqh : public SimulatedBlock {
       m_agg_n_res_recs(0),
       m_agg_interpreter(nullptr),
       m_ttl_purge_window_size(0),
-      m_ttl_now_sec(0)
+      m_ttl_now_us(0)
     {
     }
 
@@ -835,8 +835,9 @@ class Dblqh : public SimulatedBlock {
     Uint8 m_ttl_ignore_for_ral; // ignore set by Read after lock
     Uint8 m_ttl_only_expired;   // Only be insterested in expired rows
     Uint32 m_ttl_purge_window_size;
-    Uint32 m_ttl_now_sec;       // wall-clock "now" (UTC epoch sec) sampled once
-                                // per scan batch for TTL expiry checks; 0 = unset
+    Uint64 m_ttl_now_us;        // wall-clock "now" (UTC microseconds since
+                                // 1970) sampled once per scan batch for TTL
+                                // expiry checks; 0 = unset
   };
   static constexpr Uint32 DBLQH_SCAN_RECORD_TRANSIENT_POOL_INDEX = 1;
   typedef Ptr<ScanRecord> ScanRecordPtr;
@@ -2717,14 +2718,18 @@ class Dblqh : public SimulatedBlock {
     Uint32 m_ttl_col_no;
     Uint32 tmp_ttl_sec;
     Uint32 tmp_ttl_col_no;
-    /* TTL is defined on this table itself (see also Dblqh::is_ttl_table) */
+    /*
+     * TTL is defined on this table itself (see also Dblqh::is_ttl_table).
+     * DBLQH only needs to know that. The TTL units per second of a BIGINT
+     * TTL column are kept in DBTUP, where the expiry check is.
+     */
     bool isTTLEnabled() const {
       return (m_ttl_sec != RNIL && m_ttl_col_no != RNIL);
     }
   };  // Size 100 bytes
   typedef Ptr<Tablerec> TablerecPtr;
   bool is_ttl_table(Uint32 table_id);
-  void set_scan_ttl_now_sec(ScanRecord *scanPtr, Uint32 table_id);
+  void set_scan_ttl_now(ScanRecord *scanPtr, Uint32 table_id);
   // TTL related (Bug #2). True iff table_id is an internal UNIQUE hash index.
   // Used by DBTUP's same-owner check to scope the duplicate-vs-live-owner
   // rejection to unique indexes (NOT BLOB part-tables, which also have
@@ -5149,6 +5154,7 @@ public:
   bool check_fire_trig_pass(Uint32 op, Uint32 pass);
 
   bool handleLCPSurfacing(Signal *signal);
+  void commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req);
   bool is_disk_columns_in_table(Uint32 tableId);
   void sendSTART_FRAGCONF(Signal*);
   void handle_check_system_scans(Signal*);

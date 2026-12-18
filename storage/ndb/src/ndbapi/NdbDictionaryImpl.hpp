@@ -414,6 +414,8 @@ class NdbTableImpl : public NdbDictionary::Table, public NdbDictObjectImpl {
    */
   Uint32 m_ttl_sec;
   Uint32 m_ttl_col_no;
+  /* Units per second of a BIGINT TTL column, 0 for any other table */
+  Uint32 m_ttl_units_per_sec;
 };
 
 class NdbIndexImpl : public NdbDictionary::Index, public NdbDictObjectImpl {

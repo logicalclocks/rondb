@@ -109,7 +109,7 @@ SELECT COUNT(*) FROM sz1;
 COUNT(*)
 4
 ALTER TABLE sz1 CHANGE COLUMN col_b col_b INT STORAGE DISK;
-ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column type must be DATETIME/TIMESTAMP'
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column must be DATETIME/TIMESTAMP/BIGINT'
 ALTER TABLE sz1 STORAGE DISK;
 ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL column can't be an on-disk column'
 SELECT COUNT(*) FROM sz1;

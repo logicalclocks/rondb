@@ -1,0 +1,74 @@
+# ttl_bigint_backup.test
+#
+# Backup and restore of a table with a BIGINT TTL column.
+#
+# The units per second of the TTL column are part of the table definition
+# in the data nodes. They must be in the backup and come back with
+# ndb_restore -m: the restored table expires rows by the same rule, and
+# ndb_desc shows the same TTL line.
+#
+# Rows are a day old (expired, the TTL is one hour), a day ahead (live) or
+# NULL (never expires), so the time the backup and the restore take does
+# not matter. COUNT(*) does not filter on TTL: all checks select the rows.
+
+--source include/have_ndb.inc
+--source suite/ndb_ttl/include/ttl_backup_restore_setup.inc
+
+--disable_warnings
+DROP DATABASE IF EXISTS ttl_backup;
+--enable_warnings
+
+CREATE DATABASE ttl_backup;
+
+CREATE TABLE ttl_backup.b1 (
+  a INT PRIMARY KEY,
+  ts BIGINT,
+  v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts@1000";
+
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_backup.b1 VALUES
+  (1, @now_ms - 86400000, 10),
+  (2, @now_ms + 86400000, 20),
+  (3, NULL, 30);
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+
+--echo # The TTL line of ndb_desc before the backup
+--exec $NDB_DESC -d ttl_backup b1 | grep "^TTL:"
+
+--source include/ndb_backup.inc
+
+DROP DATABASE ttl_backup;
+sleep 3;
+
+--exec $NDB_RESTORE -b $the_backup_id -n 1 -m --disable-indexes --include-databases=ttl_backup $NDB_BACKUPS-$the_backup_id >> $NDB_TOOLS_OUTPUT 2>&1
+--exec $NDB_RESTORE -b $the_backup_id -n 1 -r --include-databases=ttl_backup $NDB_BACKUPS-$the_backup_id >> $NDB_TOOLS_OUTPUT 2>&1
+--exec $NDB_RESTORE -b $the_backup_id -n 2 -r --include-databases=ttl_backup $NDB_BACKUPS-$the_backup_id >> $NDB_TOOLS_OUTPUT 2>&1
+--exec $NDB_RESTORE -b $the_backup_id -n 1 --rebuild-indexes --include-databases=ttl_backup $NDB_BACKUPS-$the_backup_id >> $NDB_TOOLS_OUTPUT 2>&1
+
+# Create the database on the mysqld side to enable NDB table discovery
+--disable_warnings
+CREATE DATABASE IF NOT EXISTS ttl_backup;
+--enable_warnings
+
+--let $ttl_sync_db = ttl_backup
+--let $ttl_sync_table = b1
+--source suite/ndb_ttl/include/ttl_backup_wait_schema_sync.inc
+
+--echo # ... and after the restore: the units per second are back
+--exec $NDB_DESC -d ttl_backup b1 | grep "^TTL:"
+SHOW CREATE TABLE ttl_backup.b1;
+
+--echo # The backup holds the expired row too. It is still expired
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+
+--echo # New rows expire by the same rule
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO ttl_backup.b1 VALUES
+  (4, @now_ms - 86400000, 40),
+  (5, @now_ms + 86400000, 50);
+SELECT a, v FROM ttl_backup.b1 ORDER BY a;
+
+DROP DATABASE ttl_backup;
+--remove_file $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/backup_restore_cleanup.inc

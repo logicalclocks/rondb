@@ -544,6 +544,16 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
 5107: Cause SimulatedBlock::allocChunks() to return chunks with gaps
 5108: Cause request to fail with error 1218 SendBuffer overload (temp error)
 5109: Delay on handling BACKUP_FRAGMENT_CONF during an ALTER table operation
+5115: As 5109, but only while the LCP is at a fragment of the table whose
+      id is the extra value ("all error 5115 <table id>"). Holds the LCP at
+      that table by delaying BACKUP_FRAGMENT_CONF, so that the commit of an
+      ALTER TABLE that adds a column to the table has to wait for the LCP
+      (Dblqh::handleLCPSurfacing). Logs "Delaying BACKUP_FRAGMENT_CONF for
+      table" and "Resumed the ALTER TABLE commit that waited for the LCP"
+      in the node log. An LQH instance clears the error when it has resumed
+      a waiting commit, the other instances keep it until "all error 0".
+      (5115 is free on 26.10 as well.)
+
 5113: Timing only: slow down the NR copy fragment scan of TTL-table
       fragments (~10 ms per copy row, armed on the LIVE node) and log
       per-fragment copy start/complete like 5714. Used to make the
