@@ -833,8 +833,14 @@ void Restore::lcp_create_ctl_open(Signal *signal, FilePtr file_ptr) {
 
 void Restore::lcp_create_ctl_done_open(Signal *signal, FilePtr file_ptr) {
 #ifdef ERROR_INSERT
-  /* Backup's error range: Restore has none, and shares the LDM's Backup. */
-  if (c_backup->getErrorInsertValue() == 10062) {
+  /**
+   * Backup's error range: Restore has none. TAMPER_ORD reaches BACKUP only,
+   * never QBACKUP, which is c_backup in a query block, so read BACKUP's.
+   */
+  Backup *ldm_backup = m_is_query_block
+                           ? (Backup *)globalData.getBlock(BACKUP, 1)
+                           : c_backup;
+  if (ldm_backup != nullptr && ldm_backup->getErrorInsertValue() == 10062) {
     g_eventLogger->info(
         "Error insert 10062: crash between the open and the write of the"
         " LCP control file 0 of tab(%u,%u)",
