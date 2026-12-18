@@ -215,8 +215,9 @@ while ($k < 6)
 --eval DROP TABLE $t
 
 --echo #
---echo # Test 9: DIH knows no checkpoint and slot 1 holds a copy that is too new;
---echo # slot 1 is removed and control file 0 is created
+--echo # Test 9: DIH knows no checkpoint and slot 1 holds a copy that is too new
+--echo # and not yet synced (ValidFlag 0); slot 1 is removed and control file 0
+--echo # is created
 --echo #
 --let $t= t9src
 --source ndb_lcp_ctl_damaged_setup.inc
@@ -226,6 +227,10 @@ while ($k < 6)
 --source ndb_lcp_ctl_damaged_setup.inc
 --source ndb_lcp_ctl_damaged_stop.inc
 --exec $CTL toonew $FS $tv 0 1 $src_tv
+# A synced copy in slot 1 with no usable control file 0 cannot occur, and
+# Restore requires as much (restore.cpp, "LCP Control file ok, but not
+# recoverable"). An unsynced one is what a crash after its write leaves.
+--exec $CTL invalid $FS $tv 0 1
 --exec $CTL state $FS $tv 0
 --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
 --source ndb_lcp_ctl_damaged_up.inc
