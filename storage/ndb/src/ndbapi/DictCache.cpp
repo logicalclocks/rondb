@@ -55,6 +55,7 @@ static int ndb_dict_cache_count = 0;
 
 Ndb_local_table_info *Ndb_local_table_info::create(NdbTableImpl *table_impl,
                                                    Uint32 sz) {
+  DBUG_EXECUTE_IF("ndb_local_table_info_alloc_fail", { return nullptr; });
   Uint32 tot_size = sizeof(Ndb_local_table_info) - sizeof(Uint64) +
                     ((sz + 7) & ~7);  // round to Uint64
   void *data = malloc(tot_size);

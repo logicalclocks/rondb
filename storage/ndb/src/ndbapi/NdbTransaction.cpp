@@ -2409,26 +2409,22 @@ NdbIndexOperation *NdbTransaction::getNdbIndexOperation(
       return nullptr;
     }
 
+    // The index is looked up through table, so that both are of the same
+    // table incarnation.
     if (table->m_frm.get_data()) {
       // This unique index is defined from SQL level
       static const char *uniqueSuffix = "$unique";
       BaseString uniqueIndexName(anIndexName);
       uniqueIndexName.append(uniqueSuffix);
-      index =
-          theNdb->theDictionary->getIndex(uniqueIndexName.c_str(), aTableName);
+      index = theNdb->theDictionary->getIndex(uniqueIndexName.c_str(), *table);
     } else
-      index = theNdb->theDictionary->getIndex(anIndexName, aTableName);
-    if (table != nullptr && index != nullptr) {
-      return getNdbIndexOperation(index, table);
-    }
-    
+      index = theNdb->theDictionary->getIndex(anIndexName, *table);
     if (index == nullptr) {
-      setOperationErrorCodeAbort(4243);
+      // 4243 when the index does not exist, else the error of the lookup.
+      setOperationErrorCodeAbort(theNdb->theDictionary->getNdbError().code);
       return nullptr;
     }
-
-    setOperationErrorCodeAbort(4243);
-    return nullptr;
+    return getNdbIndexOperation(index, table);
   } 
   
   setOperationErrorCodeAbort(4114);

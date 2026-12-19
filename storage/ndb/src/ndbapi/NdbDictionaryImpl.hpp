@@ -43,6 +43,7 @@
 #include <signaldata/DictSignal.hpp>
 #include "DictCache.hpp"
 #include "my_byteorder.h"
+#include "scope_guard.h"
 
 class ListTablesReq;
 
@@ -816,8 +817,19 @@ class NdbDictInterface {
                        bool fullyQualifiedNames);
   int unpackOldListTables(NdbDictionary::Dictionary::List &list,
                           bool fullyQualifiedNames);
+  /**
+   * Fills in the database, schema and name of a listed object from its
+   * internal name, the first size bytes at data. Returns 0, or 4000 if an
+   * allocation fails.
+   */
+  static int unpackListedName(NdbDictionary::Dictionary::List::Element &element,
+                              const void *data, Uint32 size,
+                              bool fullyQualifiedNames);
 
   NdbTableImpl *getTable(int tableId);
+  // The version of the table with the id, read from the dictionary without
+  // its columns. Returns 0, or -1 with m_error set.
+  int getTableVersion(int tableId, Uint32 &version);
   NdbTableImpl *getTable(const BaseString &name);
   NdbTableImpl *getTable(class NdbApiSignal *signal, LinearSectionPtr ptr[3],
                          Uint32 noOfSections);
@@ -879,6 +891,8 @@ class NdbDictInterface {
  private:
   Uint32 m_reference;
   Uint32 m_masterNodeId;
+
+  void prepareGetTabInfoById(NdbApiSignal &signal, int tableId);
 
   class NdbImpl *m_impl;
 
@@ -1042,6 +1056,15 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
       const BaseString &internalTableName);
   NdbIndexImpl *getIndex(const char *indexName, const char *tableName);
   NdbIndexImpl *getIndex(const char *indexName, const NdbTableImpl &prim);
+  /**
+   * An index is fetched by the id of the table it indexes, and table ids are
+   * reused. Called after an index fetch: returns 0 if the table with prim's
+   * id is still prim, so that the fetched index is prim's. Otherwise sets
+   * m_error to 241 (prim was dropped or recreated) or to the error of the
+   * lookup, and returns that code. Makes one GET_TABINFOREQ, and reads only
+   * the table part of the reply.
+   */
+  int checkIndexPrimaryTable(const NdbTableImpl &prim);
   NdbEventImpl *getEvent(const char *eventName, NdbTableImpl * = nullptr);
   NdbEventImpl *getBlobEvent(const NdbEventImpl &ev, uint col_no);
 
@@ -1134,6 +1157,20 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
 
  private:
   NdbTableImpl *fetchGlobalTableImplRef(const GlobalCacheInitObject &obj);
+  /**
+   * Puts tab, fetched with fetchGlobalTableImplRef(), into the local cache,
+   * whose entry releases the global reference later. If that fails, releases
+   * it and returns nullptr with error 4000.
+   */
+  Ndb_local_table_info *putLocal(const BaseString &internalName,
+                                 NdbTableImpl *tab, Uint32 data_size);
+  // The lookups of getIndexGlobal() and getIndex() under one internal name.
+  NdbIndexImpl *getIndexGlobalByName(const BaseString &internalIndexName,
+                                     const char *indexName,
+                                     NdbTableImpl &ndbtab);
+  NdbIndexImpl *getIndexByName(const BaseString &internalIndexName,
+                               const char *indexName,
+                               const NdbTableImpl &prim);
 
   // Check that both database and schema name is set on this Ndb object
   bool checkDatabaseAndSchemaName();
@@ -1412,14 +1449,26 @@ inline Ndb_local_table_info *NdbDictionaryImpl::get_local_table_info(
   }
   if (info == nullptr) {
     NdbTableImpl *tab = fetchGlobalTableImplRef(InitTable(internalTableName));
-    if (tab) {
-      info = Ndb_local_table_info::create(tab, m_local_table_data_size);
-      if (info) {
-        m_localHash.put(internalTableName, info);
-      }
-    }
+    if (tab) info = putLocal(internalTableName, tab, m_local_table_data_size);
   }
   DBUG_RETURN(info);  // autoincrement already initialized
+}
+
+inline Ndb_local_table_info *NdbDictionaryImpl::putLocal(
+    const BaseString &internalName, NdbTableImpl *tab, Uint32 data_size) {
+  auto release =
+      create_scope_guard([this, tab] { releaseTableGlobal(*tab, 0); });
+  Ndb_local_table_info *info = Ndb_local_table_info::create(tab, data_size);
+  if (info == nullptr) {
+    m_error.code = 4000;
+    return nullptr;
+  }
+  auto destroy =
+      create_scope_guard([info] { Ndb_local_table_info::destroy(info); });
+  m_localHash.put(internalName, info);
+  destroy.release();
+  release.release();
+  return info;
 }
 
 class InitIndex : public GlobalCacheInitObject {
@@ -1436,76 +1485,78 @@ class InitIndex : public GlobalCacheInitObject {
   int init(NdbDictionaryImpl *dict, NdbTableImpl &tab) const override {
     DBUG_ENTER("InitIndex::init");
     assert(tab.m_indexType != NdbDictionary::Object::TypeUndefined);
+    // The index is built against m_prim below, and its table id and version
+    // are copied from m_prim, so check first that the index is m_prim's.
+    const int error = dict->checkIndexPrimaryTable(m_prim);
+    if (error != 0) DBUG_RETURN(error);
     /**
      * Create index impl
      */
     NdbIndexImpl *idx;
-    if (NdbDictInterface::create_index_obj_from_table(&idx, &tab, &m_prim) ==
+    errno = 0;
+    if (NdbDictInterface::create_index_obj_from_table(&idx, &tab, &m_prim) !=
         0) {
-      idx->m_table = &tab;
-      if (!idx->m_externalName.assign(m_index_name) ||
-          !idx->m_internalName.assign(m_name))
-        DBUG_RETURN(4000);
-      tab.m_index = idx;
-
-      /* Finally, create default NdbRecord for this index */
-      DBUG_RETURN(dict->createDefaultNdbRecord(&tab, &m_prim));
+      // Not an allocation failure: the index has a column m_prim lacks, so
+      // m_prim is an older definition of the table.
+      dict->m_error.code = (errno == ENOMEM) ? 4000 : 241;
+      DBUG_RETURN(dict->m_error.code);
     }
-    DBUG_RETURN(1);
+    idx->m_table = &tab;
+    tab.m_index = idx;  // deleted with tab if a step below fails
+    if (!idx->m_externalName.assign(m_index_name) ||
+        !idx->m_internalName.assign(m_name)) {
+      dict->m_error.code = 4000;
+      DBUG_RETURN(4000);
+    }
+
+    /* Finally, create default NdbRecord for this index */
+    DBUG_RETURN(dict->createDefaultNdbRecord(&tab, &m_prim));
   }
 };
+
+inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobalByName(
+    const BaseString &internal_indexname, const char *index_name,
+    NdbTableImpl &ndbtab) {
+  int retry = 2;
+  while (retry) {
+    NdbTableImpl *tab = fetchGlobalTableImplRef(
+        InitIndex(internal_indexname, index_name, ndbtab));
+    if (tab == nullptr) break;
+    // tab->m_index should be set. otherwise tab == 0
+    NdbIndexImpl *idx = tab->m_index;
+    if (idx->m_table_id == (unsigned)ndbtab.getObjectId() &&
+        idx->m_table_version == (unsigned)ndbtab.getObjectVersion()) {
+      return idx;
+    }
+    releaseIndexGlobal(*idx, 1);
+    retry--;
+  }
+  if (retry == 0) m_error.code = 241;  // Invalid schema object version
+  return nullptr;
+}
 
 inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *index_name,
                                                        NdbTableImpl &ndbtab) {
   DBUG_ENTER("NdbDictionaryImpl::getIndexGlobal");
-
-  const BaseString internal_indexname(
-      NdbIndexImpl::internal_index_name(&ndbtab, index_name));
-  int retry = 2;
-
-  while (retry) {
-    NdbTableImpl *tab = fetchGlobalTableImplRef(
-        InitIndex(internal_indexname, index_name, ndbtab));
-    if (tab) {
-      // tab->m_index should be set. otherwise tab == 0
-      NdbIndexImpl *idx = tab->m_index;
-      if (idx->m_table_id != (unsigned)ndbtab.getObjectId() ||
-          idx->m_table_version != (unsigned)ndbtab.getObjectVersion()) {
-        releaseIndexGlobal(*idx, 1);
-        retry--;
-        continue;
-      }
-      DBUG_RETURN(idx);
-    }
-    break;
-  }
-  {
-    // Index not found, try old format
-    const BaseString old_internal_indexname(
-        NdbIndexImpl::old_internal_index_name(&ndbtab, index_name));
-    retry = 2;
-    while (retry) {
-      NdbTableImpl *tab = fetchGlobalTableImplRef(
-          InitIndex(old_internal_indexname, index_name, ndbtab));
-      if (tab) {
-        // tab->m_index should be set. otherwise tab == 0
-        NdbIndexImpl *idx = tab->m_index;
-        if (idx->m_table_id != (unsigned)ndbtab.getObjectId() ||
-            idx->m_table_version != (unsigned)ndbtab.getObjectVersion()) {
-          releaseIndexGlobal(*idx, 1);
-          retry--;
-          continue;
-        }
-        DBUG_RETURN(idx);
-      }
-      break;
-    }
+  m_error.code = 0;
+  NdbIndexImpl *idx = getIndexGlobalByName(
+      NdbIndexImpl::internal_index_name(&ndbtab, index_name), index_name,
+      ndbtab);
+  // Only an index missing under the current name format can exist under the
+  // old one. Any other error, such as a dictionary timeout (4008), is the
+  // result.
+  if (idx == nullptr && m_error.code == 723) {
+    idx = getIndexGlobalByName(
+        NdbIndexImpl::old_internal_index_name(&ndbtab, index_name), index_name,
+        ndbtab);
+    if (idx != nullptr) m_error.code = 0;
   }
   // Indexes are treated as tables while fetching them from the
   // NdbDictionary. So if an index is not found, the error 723
   // "table not found" is returned. Map 723 to 4243 "index not found"
-  if (m_error.code == 0 || m_error.code == 723) m_error.code = 4243;
-  DBUG_RETURN(nullptr);
+  if (idx == nullptr && (m_error.code == 0 || m_error.code == 723))
+    m_error.code = 4243;
+  DBUG_RETURN(idx);
 }
 
 inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *indexName,
@@ -1513,11 +1564,12 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *indexName,
   DBUG_ENTER("NdbDictionaryImpl::getIndexGlobal");
   NdbTableImpl *t = getTableGlobal(tableName);
   if (t == nullptr) DBUG_RETURN(nullptr);
-  NdbIndexImpl *index = getIndexGlobal(indexName, *t);
   // The index holds a reference of its own, and the caller never sees the
-  // table, so release the reference taken above.
-  releaseTableGlobal(*t, 0);
-  DBUG_RETURN(index);
+  // table, so release the reference taken above, also when building the
+  // index name throws.
+  const auto release_table =
+      create_scope_guard([this, t] { releaseTableGlobal(*t, 0); });
+  DBUG_RETURN(getIndexGlobal(indexName, *t));
 }
 
 inline int NdbDictionaryImpl::releaseTableGlobal(const NdbTableImpl &impl,
@@ -1563,11 +1615,9 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
   return getIndex(index_name, *prim);
 }
 
-inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
-                                                 const NdbTableImpl &prim) {
-  const BaseString internal_indexname(
-      NdbIndexImpl::internal_index_name(&prim, index_name));
-
+inline NdbIndexImpl *NdbDictionaryImpl::getIndexByName(
+    const BaseString &internal_indexname, const char *index_name,
+    const NdbTableImpl &prim) {
   Ndb_local_table_info *info = m_localHash.get(internal_indexname);
   NdbTableImpl *tab;
   if (info != nullptr) {
@@ -1584,100 +1634,64 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
   if (info == nullptr) {
     tab = fetchGlobalTableImplRef(
         InitIndex(internal_indexname, index_name, prim));
-    if (!tab) goto retry;
+    if (tab == nullptr) return nullptr;
 
-    info = Ndb_local_table_info::create(tab, 0);
-    if (!info) goto retry;
-    m_localHash.put(internal_indexname, info);
+    info = putLocal(internal_indexname, tab, 0);
+    if (info == nullptr) return nullptr;
   } else
     tab = info->m_table_impl;
 
-  {
-    NdbIndexImpl *idx = tab->m_index;
-    if (unlikely(idx == nullptr)) {
-      // Not an index object (or one whose index part is gone): treat it as a
-      // stale entry rather than dereferencing it.
-      tab->m_status = NdbDictionary::Object::Invalid;
-      park_stale_object(internal_indexname);
-      m_error.code = 241;  // Invalid schema object version
-      return nullptr;
-    }
-    /**
-     * The index cache is keyed by base-table id (sys/def/<tabid>/<index_name>).
-     * After a table is dropped and recreated the base-table id can be reused by
-     * a sibling table, so a stale cached entry may resolve to the sibling's
-     * (currently valid) index and silently return the wrong table's rows with
-     * no error. Validate -- as getIndexGlobal() already does -- that the
-     * resolved index still belongs to this base-table incarnation; otherwise
-     * drop the stale entry and report a schema-version error (241) so the
-     * caller refreshes its dictionary cache and retries.
-     */
-    if (idx->m_table_id == (unsigned)prim.getObjectId() &&
-        idx->m_table_version == (unsigned)prim.getObjectVersion()) {
-      return idx;
-    }
-    // Mark the wrong-incarnation entry Invalid so the global cache refetches
-    // for future callers, but park our reference instead of releasing it
-    // inline - earlier pointers from this Ndb may still be in use.
+  NdbIndexImpl *idx = tab->m_index;
+  if (unlikely(idx == nullptr)) {
+    // Not an index object (or one whose index part is gone): treat it as a
+    // stale entry rather than dereferencing it.
     tab->m_status = NdbDictionary::Object::Invalid;
     park_stale_object(internal_indexname);
     m_error.code = 241;  // Invalid schema object version
     return nullptr;
   }
-
-retry:
-  // Index not found, try old format
-  const BaseString old_internal_indexname(
-      NdbIndexImpl::old_internal_index_name(&prim, index_name));
-
-  info = m_localHash.get(old_internal_indexname);
-  if (info != nullptr) {
-    // Honor a DROP/ALTER invalidation on a local hit; the release is parked,
-    // not inline (see get_local_table_info).
-    const NdbDictionary::Object::Status st = info->m_table_impl->m_status;
-    if (unlikely(st == NdbDictionary::Object::Invalid ||
-                 st == NdbDictionary::Object::Altered)) {
-      park_stale_object(old_internal_indexname);
-      info = nullptr;
-    }
+  /**
+   * The index cache is keyed by base-table id (sys/def/<tabid>/<index_name>).
+   * After a table is dropped and recreated the base-table id can be reused by
+   * a sibling table, so a stale cached entry may resolve to the sibling's
+   * (currently valid) index and silently return the wrong table's rows with
+   * no error. Validate -- as getIndexGlobal() already does -- that the
+   * resolved index still belongs to this base-table incarnation; otherwise
+   * drop the stale entry and report a schema-version error (241) so the
+   * caller refreshes its dictionary cache and retries.
+   */
+  if (idx->m_table_id == (unsigned)prim.getObjectId() &&
+      idx->m_table_version == (unsigned)prim.getObjectVersion()) {
+    return idx;
   }
-  if (info == nullptr) {
-    tab = fetchGlobalTableImplRef(
-        InitIndex(old_internal_indexname, index_name, prim));
-    if (!tab) goto err;
+  // Mark the wrong-incarnation entry Invalid so the global cache refetches
+  // for future callers, but park our reference instead of releasing it
+  // inline - earlier pointers from this Ndb may still be in use.
+  tab->m_status = NdbDictionary::Object::Invalid;
+  park_stale_object(internal_indexname);
+  m_error.code = 241;  // Invalid schema object version
+  return nullptr;
+}
 
-    info = Ndb_local_table_info::create(tab, 0);
-    if (!info) goto err;
-    m_localHash.put(old_internal_indexname, info);
-  } else
-    tab = info->m_table_impl;
-
-  {
-    NdbIndexImpl *idx = tab->m_index;
-    if (unlikely(idx == nullptr)) {
-      tab->m_status = NdbDictionary::Object::Invalid;
-      park_stale_object(old_internal_indexname);
-      m_error.code = 241;  // Invalid schema object version
-      return nullptr;
-    }
-    // Same validation for the old index-name format (see above).
-    if (idx->m_table_id == (unsigned)prim.getObjectId() &&
-        idx->m_table_version == (unsigned)prim.getObjectVersion()) {
-      return idx;
-    }
-    // Same wrong-incarnation handling as for the new name format above.
-    tab->m_status = NdbDictionary::Object::Invalid;
-    park_stale_object(old_internal_indexname);
-    m_error.code = 241;  // Invalid schema object version
-    return nullptr;
+inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
+                                                 const NdbTableImpl &prim) {
+  m_error.code = 0;
+  NdbIndexImpl *idx = getIndexByName(
+      NdbIndexImpl::internal_index_name(&prim, index_name), index_name, prim);
+  // Only an index missing under the current name format can exist under the
+  // old one, see getIndexGlobal().
+  if (idx == nullptr && m_error.code == 723) {
+    idx = getIndexByName(
+        NdbIndexImpl::old_internal_index_name(&prim, index_name), index_name,
+        prim);
+    if (idx != nullptr) m_error.code = 0;
   }
-
-err:
   // Indexes are treated as tables while fetching them from the
   // NdbDictionary. So if an index is not found, the error 723
   // "table not found" is returned. Map 723 to 4243 "index not found"
-  if (m_error.code == 0 || m_error.code == 723) m_error.code = 4243;
-  return nullptr;
+  if (idx == nullptr && (m_error.code == 0 || m_error.code == 723))
+    m_error.code = 4243;
+  return idx;
 }
 
 inline NdbTablespaceImpl &NdbTablespaceImpl::getImpl(
