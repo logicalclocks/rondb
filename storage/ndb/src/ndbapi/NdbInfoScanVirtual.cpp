@@ -28,6 +28,7 @@
 #include <memory>
 #include <vector>
 
+#include "NdbDictionaryImpl.hpp"
 #include "NdbInfo.hpp"
 #include "my_byteorder.h"
 #include "ndbapi/NdbApi.hpp"
@@ -331,35 +332,6 @@ VirtualTable::Row::Row(NdbInfoScanVirtual *owner, const NdbInfo::Table *table,
   m_owner->m_recAttrs.reset_recattrs();
 }
 
-int NdbInfoScanVirtual::nextResult() {
-  DBUG_ENTER("NdbInfoScanVirtual::nextResult");
-  if (m_state != MoreData) DBUG_RETURN(-1);
-
-  assert(m_buffer);
-
-  VirtualTable::Row row(this, m_table, m_buffer, m_buffer_size);
-  const int result = m_virt->read_row(m_ctx, row, m_row_counter);
-  if (result == 0) {
-    // No more rows
-    m_state = End;
-    DBUG_RETURN(0);
-  }
-
-  if (result == 1) {
-    // More rows
-
-    // Check that all columns where processed(i.e by the virtual table class)
-    assert(row.m_col_counter == m_table->columns());
-
-    m_row_counter++;
-    DBUG_RETURN(1);  // More rows
-  }
-
-  // Error occurred
-  m_state = End;
-  DBUG_RETURN(result);
-}
-
 class BlobSource {
  public:
   BlobSource() : table_id(0), col_id(0) {}
@@ -584,6 +556,36 @@ class VirtualScanContext {
   NdbScanOperation *m_scan_op{nullptr};
   NdbRecord *m_record{nullptr};
 };
+
+int NdbInfoScanVirtual::nextResult() {
+  DBUG_ENTER("NdbInfoScanVirtual::nextResult");
+  if (m_state != MoreData) DBUG_RETURN(-1);
+
+  assert(m_buffer);
+
+  VirtualTable::Row row(this, m_table, m_buffer, m_buffer_size);
+  const int result = m_virt->read_row(m_ctx, row, m_row_counter);
+  if (result == 0) {
+    // No more rows. With an index, only no row at the position sought: the
+    // next seek, such as the next lookup of a join, may find one.
+    if (!m_ctx->usingIndex()) m_state = End;
+    DBUG_RETURN(0);
+  }
+
+  if (result == 1) {
+    // More rows
+
+    // Check that all columns where processed(i.e by the virtual table class)
+    assert(row.m_col_counter == m_table->columns());
+
+    m_row_counter++;
+    DBUG_RETURN(1);  // More rows
+  }
+
+  // Error occurred
+  m_state = End;
+  DBUG_RETURN(result);
+}
 
 int NdbInfoScanVirtual::execute() {
   DBUG_ENTER("NdbInfoScanVirtual::execute");
@@ -1439,7 +1441,12 @@ class DictionaryTablesTable : public VirtualTable {
       if (elem == nullptr) return 0;  // end of list
       t = ctx->getTable(elem);
       if (t == nullptr) t = ctx->getBlobTable(elem);
-      if (ctx->usingIndex() && (t == nullptr)) return 0;
+      // The table is opened by name, which another table can have taken
+      // since the list was read. The row describes the table opened, so a
+      // lookup by table id returns it only if it has that id.
+      if (ctx->usingIndex() &&
+          (t == nullptr || t->getTableId() != (int)elem->id))
+        return 0;
     } while (t == nullptr);
 
     {
@@ -1615,12 +1622,16 @@ class EventsTable : public VirtualTable {
     const DictionaryList::Element *elem;
     NdbDictionary::Event_ptr event;
 
+    Uint32 event_id = 0;
     do {
       elem = ctx->nextInList(row);
       if (elem == nullptr) return 0;  // end of list
-      // Open Event by name from NDB
+      // Open Event by name from NDB. As in dictionary_tables, the name can
+      // belong to another event by now.
       event.reset(ctx->getDictionary()->getEvent(elem->name));
-      if (ctx->usingIndex() && (event == nullptr)) return 0;
+      if (event != nullptr) event_id = NdbEventImpl::getImpl(*event).m_eventId;
+      if (ctx->usingIndex() && (event == nullptr || event_id != elem->id))
+        return 0;
     } while (event == nullptr);
 
     {
@@ -1664,7 +1675,7 @@ class EventsTable : public VirtualTable {
 
       if (table_event == 0x1FFF) table_event++;  // "ALL"
 
-      w.write_number(elem->id);                          // id
+      w.write_number(event_id);                          // id
       w.write_string(elem->name);                        // name
       w.write_number(event->getTable()->getObjectId());  // table_id
       w.write_number(reporting);                         // reporting
@@ -1782,10 +1793,16 @@ class ForeignKeysTable : public VirtualTable {
     NdbDictionary::ForeignKey fk;
     const DictionaryList::Element *elem;
 
-    elem = ctx->nextInList(row);
-    if (elem == nullptr) return 0;  // end of list
-    int r = ctx->getDictionary()->getForeignKey(fk, elem->name);
-    if (r != 0) return 0;  // error from getForeignKey()
+    bool found;
+    do {
+      elem = ctx->nextInList(row);
+      if (elem == nullptr) return 0;  // end of list
+      // Opened by name, as in dictionary_tables. A foreign key dropped since
+      // the list was read is skipped.
+      found = ctx->getDictionary()->getForeignKey(fk, elem->name) == 0;
+      if (ctx->usingIndex() && (!found || fk.getObjectId() != (int)elem->id))
+        return 0;
+    } while (!found);
 
     /* parent_columns */
     for (unsigned int i = 0; i < fk.getParentColumnCount(); i++) {
@@ -1808,8 +1825,8 @@ class ForeignKeysTable : public VirtualTable {
     w.write_string(parent_columns.c_str());      // parent_columns
     w.write_string(fk.getChildTable());          // child_table
     w.write_string(child_columns.c_str());       // child_columns
-    w.write_string(childIdx);                    // parent_index
-    w.write_string(parentIdx);                   // child_index
+    w.write_string(parentIdx);                   // parent_index
+    w.write_string(childIdx);                    // child_index
     w.write_number(fk.getOnUpdateAction() + 1);  // on_update
     w.write_number(fk.getOnDeleteAction() + 1);  // on_delete
 
