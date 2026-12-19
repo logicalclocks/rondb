@@ -11245,6 +11245,112 @@ done:
   return result;
 }
 
+/*
+ * Creates a copy of the test table named <table>_<suffix>, with an ordered
+ * index <table>_<suffix>_idx on its primary key columns. Fills in the table
+ * and index definitions.
+ */
+static bool createTableWithIndex(NDBT_Context *ctx,
+                                 NdbDictionary::Dictionary *dict,
+                                 const char *suffix, NdbDictionary::Table &tab,
+                                 NdbDictionary::Index &idx) {
+  char name[256];
+  tab = *ctx->getTab();
+  BaseString::snprintf(name, sizeof(name), "%s_%s", tab.getName(), suffix);
+  tab.setName(name);
+  dict->dropTable(tab.getName());
+  if (dict->createTable(tab) != 0) {
+    g_err << "createTable " << tab.getName() << ": " << dict->getNdbError()
+          << endl;
+    return false;
+  }
+  BaseString::snprintf(name, sizeof(name), "%s_idx", tab.getName());
+  idx.setName(name);
+  idx.setType(NdbDictionary::Index::OrderedIndex);
+  idx.setTable(tab.getName());
+  idx.setStoredIndex(false);
+  for (Uint32 i = 0; i < (Uint32)tab.getNoOfColumns(); i++) {
+    const NdbDictionary::Column *col = tab.getColumn(i);
+    if (col->getPrimaryKey()) idx.addIndexColumn(col->getName());
+  }
+  if (dict->createIndex(idx) != 0) {
+    g_err << "createIndex " << idx.getName() << ": " << dict->getNdbError()
+          << endl;
+    dict->dropTable(tab.getName());
+    return false;
+  }
+  return true;
+}
+
+/*
+ * RONDB-1187: a dictionary timeout on the lookup of an index by its current
+ * internal name is the result of the lookup. Before the fix the lookup went
+ * on to the old index name format, found nothing there (723) and reported
+ * 4243 "Index not found". Error insert 6229 delays every GET_TABINFOREQ for
+ * an index by its current name, and DBUG keyword ndb_dictsignal_timeout makes
+ * the NDB API give up waiting after 1 s.
+ */
+int runIndexLookupTimeout(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbRestarter restarter;
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dict, "tmo", tab, idx)) return NDBT_FAILED;
+
+  int result = NDBT_FAILED;
+  int localError = 0;
+  int globalError = 0;
+  const NdbDictionary::Index *pIdx = nullptr;
+  const NdbDictionary::Index *pGlobalIdx = nullptr;
+  // Only the index lookups below may wait for the data nodes.
+  const NdbDictionary::Table *pTab = dict->getTable(tab.getName());
+  if (pTab == nullptr) {
+    g_err << "getTable: " << dict->getNdbError() << endl;
+    goto cleanup;
+  }
+  dict->invalidateIndex(idx.getName(), tab.getName());
+
+  if (restarter.insertErrorInAllNodes(6229) != 0) {
+    g_err << "Failed to insert error 6229" << endl;
+    goto cleanup;
+  }
+  DBUG_SET_INITIAL("+d,ndb_dictsignal_timeout");
+  pIdx = dict->getIndex(idx.getName(), tab.getName());
+  localError = dict->getNdbError().code;
+  pGlobalIdx = dict->getIndexGlobal(idx.getName(), *pTab);
+  globalError = dict->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_dictsignal_timeout");
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    g_err << "Failed to clear error 6229" << endl;
+    goto cleanup;
+  }
+
+  if (pIdx != nullptr || localError != 4008) {
+    g_err << "getIndex: expected error 4008, got "
+          << (pIdx ? "the index, error " : "error ") << localError << endl;
+    goto cleanup;
+  }
+  if (pGlobalIdx != nullptr || globalError != 4008) {
+    g_err << "getIndexGlobal: expected error 4008, got "
+          << (pGlobalIdx ? "the index, error " : "error ") << globalError << endl;
+    goto cleanup;
+  }
+  if (dict->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex after the timeout: " << dict->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  DBUG_SET_INITIAL("-d,ndb_dictsignal_timeout");
+  restarter.insertErrorInAllNodes(0);
+  if (pGlobalIdx != nullptr) dict->removeIndexGlobal(*pGlobalIdx, 0);
+  dict->dropIndex(idx.getName(), tab.getName());
+  dict->dropTable(tab.getName());
+  return result;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -11698,6 +11804,11 @@ TESTCASE("InvalidateParkedByPointer",
          "parked (RONDB-1092) dictionary object releases exactly its own "
          "reference and leaves the current incarnation cached") {
   INITIALIZER(runInvalidateParkedByPointer);
+}
+TESTCASE("IndexLookupTimeout",
+         "RONDB-1187: a dictionary timeout on an index lookup is reported "
+         "as 4008, not as a missing index") {
+  INITIALIZER(runIndexLookupTimeout);
 }
 NDBT_TESTSUITE_END(testDict)
 

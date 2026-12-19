@@ -201,7 +201,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
 Next DBLQH 5174 (5155-5172 are used in 26.10)
-Next DBDICT 6229
+Next DBDICT 6230
 Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
@@ -1108,6 +1108,8 @@ Dbdict:
 6222 Delay CREATE_HASH_MAP_REQ indefinitely
 6223 Only send SCHEMA_TRANS_IMPL_REQ to self preparatory to crashing
 6228 Exercise SUB_START_REQ signal handler version compatibility
+6229 Delay GET_TABINFOREQ processing indefinitely for an index by its current
+     internal name (sys/def/<table id>/<index name>) only
 
 Dbtup:
 4014 - handleInsert - Out of undo buffer
