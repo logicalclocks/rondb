@@ -315,6 +315,14 @@ NdbTableImpl *GlobalDictCache::put(const BaseString &name, NdbTableImpl *tab) {
   DBUG_RETURN(tab);
 }
 
+unsigned GlobalDictCache::get_ref_count(const BaseString &name) {
+  Vector<TableVersion> *vers = m_tableHash.getData(name.c_str(), name.length());
+  if (vers == nullptr) return 0;
+  unsigned refs = 0;
+  for (unsigned i = 0; i < vers->size(); i++) refs += (*vers)[i].m_refCount;
+  return refs;
+}
+
 unsigned GlobalDictCache::get_size() {
   NdbElement_t<Vector<TableVersion>> *curr = m_tableHash.getNext(nullptr);
   int sz = 0;

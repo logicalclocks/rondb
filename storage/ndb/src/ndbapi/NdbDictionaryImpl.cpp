@@ -3622,6 +3622,10 @@ int NdbDictInterface::getTableVersion(int tableId, Uint32 &version) {
 
   DictTabInfo::Table *tableDesc =
       (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table));
+  DBUG_EXECUTE_IF("ndb_table_version_alloc_fail", {
+    free(tableDesc);
+    tableDesc = nullptr;
+  });
   if (tableDesc == nullptr) {
     m_error.code = 4000;
     return -1;
@@ -3751,6 +3755,10 @@ void NdbDictInterface::execGET_TABINFO_CONF(const NdbApiSignal *signal,
 
   if (signal->isFirstFragment()) {
     m_fragmentId = signal->getFragmentId();
+    DBUG_EXECUTE_IF("ndb_tabinfo_buffer_alloc_fail", {
+      m_error.code = 4000;
+      goto end;
+    });
     if (m_buffer.grow(4 * conf->totalLen)) {
       m_error.code = 4000;
       goto end;
@@ -3916,6 +3924,10 @@ NdbDictInterface::parseTableInfo(NdbTableImpl ** ret,
   DBUG_ENTER("NdbDictInterface::parseTableInfo");
 
   tableDesc = (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table));
+  DBUG_EXECUTE_IF("ndb_parse_table_info_alloc_fail", {
+    free(tableDesc);
+    tableDesc = nullptr;
+  });
   if (!tableDesc) {
     DBUG_RETURN(4000);
   }
@@ -8449,6 +8461,10 @@ NdbRecord *NdbDictionaryImpl::createRecordInternal(
   const Uint32 attrIdMapBytes = (attrId_indexes_length + 1) * sizeof(int);
   rec = (NdbRecord *)calloc(1, ndbRecBytes + colArrayBytes + tableKeyMapBytes +
                                    tableDistKeyMapBytes + attrIdMapBytes);
+  DBUG_EXECUTE_IF("ndb_create_record_alloc_fail", {
+    free(rec);
+    rec = nullptr;
+  });
   if (!rec) {
     m_error.code = 4000;
     return nullptr;

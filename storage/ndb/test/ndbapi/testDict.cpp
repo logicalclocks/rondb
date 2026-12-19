@@ -46,6 +46,7 @@
 #include <Vector.hpp>
 #include <signaldata/DictTabInfo.hpp>
 #include <signaldata/DumpStateOrd.hpp>
+#include "../../src/ndbapi/NdbDictionaryImpl.hpp"
 #include "util/require.h"
 
 #define ERR_INSERT_MASTER_FAILURE1 6013
@@ -11532,6 +11533,252 @@ cleanup:
   return result;
 }
 
+/*
+ * RONDB-1186: the allocations on the lookup of a table or an index that
+ * report their failure (malloc and its relatives; a failed new throws, and
+ * nothing in the NDB API catches that) are failed one at a time with a DBUG
+ * keyword. Each lookup that reaches the allocation must fail with 4000 and
+ * leave the reference counts of the global dictionary cache as they were.
+ * The same lookup must work once the keyword is cleared, and when the Ndb is
+ * gone none of its references may remain.
+ */
+enum AllocFailLookup {
+  AFL_TABLE = 0,         // getTable()
+  AFL_TABLE_GLOBAL = 1,  // getTableGlobal()
+  AFL_INDEX = 2,         // getIndex(), with the table in the local cache
+  AFL_INDEX_GLOBAL = 3,  // getIndexGlobal(), through a table object
+  AFL_COUNT = 4
+};
+
+static const char *const allocFailLookupNames[AFL_COUNT] = {
+    "getTable", "getTableGlobal", "getIndex", "getIndexGlobal"};
+
+struct AllocFailSite {
+  const char *m_keyword;      // DBUG keyword that fails the allocation
+  const char *m_what;         // what is allocated
+  bool m_reached[AFL_COUNT];  // the lookups that make the allocation
+};
+
+static const AllocFailSite allocFailSites[] = {
+    {"ndb_tabinfo_buffer_alloc_fail",
+     "the buffer for the GET_TABINFO_CONF data",
+     {true, true, true, true}},
+    {"ndb_parse_table_info_alloc_fail",
+     "the unpacked table description",
+     {true, true, true, true}},
+    {"ndb_create_record_alloc_fail",
+     "the default NdbRecord",
+     {true, true, true, true}},
+    {"ndb_table_version_alloc_fail",
+     "the table description of the RONDB-1183 version check",
+     {false, false, true, true}},
+    {"ndb_local_table_info_alloc_fail",
+     "the local cache entry",
+     {true, false, true, false}}};
+
+// The references held on the cached versions of the object
+static unsigned globalCacheRefs(NdbDictionary::Dictionary *dict,
+                                const BaseString &internalName) {
+  GlobalDictCache *cache = NdbDictionaryImpl::getImpl(*dict).m_globalHash;
+  cache->lock();
+  const unsigned refs = cache->get_ref_count(internalName);
+  cache->unlock();
+  return refs;
+}
+
+// After this the next lookup of the object asks the data nodes
+static void invalidateInGlobalCache(NdbDictionary::Dictionary *dict,
+                                    const BaseString &internalName) {
+  GlobalDictCache *cache = NdbDictionaryImpl::getImpl(*dict).m_globalHash;
+  cache->lock();
+  cache->invalidateTable(internalName);
+  cache->unlock();
+}
+
+/*
+ * Makes the lookup and returns whether it found its object; error is the
+ * dictionary error when it did not. What a global lookup returns is released
+ * at once, so that only a local lookup leaves a reference with the Ndb.
+ */
+static bool allocFailLookupObject(NdbDictionary::Dictionary *d,
+                                  AllocFailLookup lookup, const char *tabName,
+                                  const char *idxName,
+                                  const NdbDictionary::Table *globalTab,
+                                  int &error) {
+  bool found = false;
+  switch (lookup) {
+    case AFL_TABLE:
+      found = (d->getTable(tabName) != nullptr);
+      error = d->getNdbError().code;
+      break;
+    case AFL_TABLE_GLOBAL: {
+      const NdbDictionary::Table *t = d->getTableGlobal(tabName);
+      error = d->getNdbError().code;
+      if (t != nullptr) {
+        found = true;
+        d->removeTableGlobal(*t, 0);
+      }
+      break;
+    }
+    case AFL_INDEX:
+      found = (d->getIndex(idxName, tabName) != nullptr);
+      error = d->getNdbError().code;
+      break;
+    case AFL_INDEX_GLOBAL: {
+      const NdbDictionary::Index *i = d->getIndexGlobal(idxName, *globalTab);
+      error = d->getNdbError().code;
+      if (i != nullptr) {
+        found = true;
+        d->removeIndexGlobal(*i, 0);
+      }
+      break;
+    }
+    default:
+      error = 0;
+      break;
+  }
+  return found;
+}
+
+// One site and one lookup, on an Ndb that has looked nothing up yet
+static bool allocFailOnNdb(NdbDictionary::Dictionary *d,
+                           const AllocFailSite &site, AllocFailLookup lookup,
+                           const char *tabName, const char *idxName,
+                           const BaseString &tabInternal,
+                           const BaseString &idxInternal) {
+  const char *lookupName = allocFailLookupNames[lookup];
+  // The table of an index lookup is found before the keyword is set, so
+  // that the failed allocation is one of the index lookup itself.
+  const NdbDictionary::Table *globalTab = nullptr;
+  if (lookup == AFL_INDEX) {
+    if (d->getTable(tabName) == nullptr) {
+      g_err << lookupName << ": getTable before it: " << d->getNdbError()
+            << endl;
+      return false;
+    }
+  } else if (lookup == AFL_INDEX_GLOBAL) {
+    globalTab = d->getTableGlobal(tabName);
+    if (globalTab == nullptr) {
+      g_err << lookupName << ": getTableGlobal before it: " << d->getNdbError()
+            << endl;
+      return false;
+    }
+  }
+  const unsigned tabRefs = globalCacheRefs(d, tabInternal);
+  const unsigned idxRefs = globalCacheRefs(d, idxInternal);
+
+  BaseString on;
+  BaseString off;
+  on.assfmt("+d,%s", site.m_keyword);
+  off.assfmt("-d,%s", site.m_keyword);
+  int error = 0;
+  DBUG_SET_INITIAL(on.c_str());
+  const bool found =
+      allocFailLookupObject(d, lookup, tabName, idxName, globalTab, error);
+  DBUG_SET_INITIAL(off.c_str());
+
+  bool ok = true;
+  const unsigned tabRefsFailed = globalCacheRefs(d, tabInternal);
+  const unsigned idxRefsFailed = globalCacheRefs(d, idxInternal);
+  if (found || error != 4000) {
+    g_err << lookupName << " with " << site.m_keyword
+          << ": expected error 4000, got "
+          << (found ? "the object, error " : "error ") << error << endl;
+    ok = false;
+  } else if (tabRefsFailed != tabRefs || idxRefsFailed != idxRefs) {
+    g_err << lookupName << " with " << site.m_keyword
+          << ": the failed lookup changed the references in the global cache,"
+          << " table " << tabRefs << " -> " << tabRefsFailed << ", index "
+          << idxRefs << " -> " << idxRefsFailed << endl;
+    ok = false;
+  } else if (!allocFailLookupObject(d, lookup, tabName, idxName, globalTab,
+                                    error)) {
+    g_err << lookupName << " after the failure with " << site.m_keyword
+          << ": error " << error << endl;
+    ok = false;
+  }
+  if (globalTab != nullptr) d->removeTableGlobal(*globalTab, 0);
+  return ok;
+}
+
+int runLookupAllocFailure(NDBT_Context *ctx, NDBT_Step *step) {
+  // The DBUG keywords do nothing in a build without DBUG
+  bool dbugKeywords = false;
+  DBUG_SET_INITIAL("+d,ndb_lookup_alloc_fail_probe");
+  DBUG_EXECUTE_IF("ndb_lookup_alloc_fail_probe", { dbugKeywords = true; });
+  DBUG_SET_INITIAL("-d,ndb_lookup_alloc_fail_probe");
+  if (!dbugKeywords) {
+    g_err << "LookupAllocFailure sets DBUG keywords: it needs a debug build"
+          << endl;
+    return NDBT_SKIPPED;
+  }
+
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dict, "lookup", tab, idx)) return NDBT_FAILED;
+
+  int result = NDBT_OK;
+  const NdbDictionary::Table *pTab = dict->getTable(tab.getName());
+  if (pTab == nullptr) {
+    g_err << "getTable " << tab.getName() << ": " << dict->getNdbError()
+          << endl;
+    result = NDBT_FAILED;
+  } else {
+    // The names of the table and of the index in the dictionary caches
+    const NdbTableImpl &tabImpl = NdbTableImpl::getImpl(*pTab);
+    const BaseString tabInternal(tabImpl.m_internalName);
+    const BaseString idxInternal(
+        NdbIndexImpl::internal_index_name(&tabImpl, idx.getName()));
+
+    const unsigned sites = sizeof(allocFailSites) / sizeof(allocFailSites[0]);
+    for (unsigned s = 0; s < sites && result == NDBT_OK; s++) {
+      const AllocFailSite &site = allocFailSites[s];
+      for (int l = 0; l < AFL_COUNT && result == NDBT_OK; l++) {
+        if (!site.m_reached[l]) continue;
+        const AllocFailLookup lookup = (AllocFailLookup)l;
+        const bool isIndex =
+            (lookup == AFL_INDEX || lookup == AFL_INDEX_GLOBAL);
+        g_info << allocFailLookupNames[l] << " when " << site.m_what
+               << " cannot be allocated (" << site.m_keyword << ")" << endl;
+
+        // Nothing valid is cached under the name, so the lookup asks the
+        // data nodes and makes every allocation of a first lookup.
+        invalidateInGlobalCache(dict, isIndex ? idxInternal : tabInternal);
+        const unsigned tabRefs = globalCacheRefs(dict, tabInternal);
+        const unsigned idxRefs = globalCacheRefs(dict, idxInternal);
+        bool ok = false;
+        {
+          Ndb ndb(&ctx->m_cluster_connection, pNdb->getDatabaseName());
+          if (ndb.init() != 0) {
+            g_err << "Ndb init: " << ndb.getNdbError() << endl;
+          } else {
+            ok = allocFailOnNdb(ndb.getDictionary(), site, lookup,
+                                tab.getName(), idx.getName(), tabInternal,
+                                idxInternal);
+          }
+        }
+        // The Ndb is gone, and with it every reference that it held
+        const unsigned tabRefsAfter = globalCacheRefs(dict, tabInternal);
+        const unsigned idxRefsAfter = globalCacheRefs(dict, idxInternal);
+        if (ok && (tabRefsAfter != tabRefs || idxRefsAfter != idxRefs)) {
+          g_err << allocFailLookupNames[l] << " with " << site.m_keyword
+                << ": references left in the global cache after the Ndb,"
+                << " table " << tabRefs << " -> " << tabRefsAfter << ", index "
+                << idxRefs << " -> " << idxRefsAfter << endl;
+          ok = false;
+        }
+        if (!ok) result = NDBT_FAILED;
+      }
+    }
+  }
+
+  dict->dropIndex(idx.getName(), tab.getName());
+  dict->dropTable(tab.getName());
+  return result;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -12000,6 +12247,11 @@ TESTCASE("LocalCacheAllocFailure",
          "RONDB-1186: getTable() and getIndex() fail with 4000 when the "
          "local cache entry cannot be allocated, and work afterwards") {
   INITIALIZER(runLocalCacheAllocFailure);
+}
+TESTCASE("LookupAllocFailure",
+         "RONDB-1186: a table or index lookup fails with 4000 and leaves no "
+         "reference in the global cache when one of its allocations fails") {
+  INITIALIZER(runLookupAllocFailure);
 }
 NDBT_TESTSUITE_END(testDict)
 

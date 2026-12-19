@@ -1,0 +1,27 @@
+--source include/have_ndb.inc
+--source include/have_debug.inc
+# See ndb_dict_invalidate_parked.test: TEST_DB must not differ in case.
+--source include/have_lowercase0.inc
+
+# RONDB-1186: when an allocation fails during the lookup of a table or an
+# index, NdbDictionary getTable(), getTableGlobal(), getIndex() and
+# getIndexGlobal() fail with 4000 and leave no reference in the global
+# dictionary cache, and the same lookup works once the allocation does.
+#
+# Runs testDict -n LookupAllocFailure, which fails one allocation at a time
+# with these DBUG keywords in the test program:
+#   ndb_tabinfo_buffer_alloc_fail    the buffer for the GET_TABINFO_CONF data
+#   ndb_parse_table_info_alloc_fail  the unpacked table description
+#   ndb_create_record_alloc_fail     the default NdbRecord
+#   ndb_table_version_alloc_fail     the table description of the RONDB-1183
+#                                    version check of an index lookup
+#   ndb_local_table_info_alloc_fail  the local cache entry
+# These are the allocations that report their failure. An allocation with
+# new throws instead, and the NDB API does not catch that.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n LookupAllocFailure T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc
