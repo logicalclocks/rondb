@@ -827,6 +827,9 @@ class NdbDictInterface {
                               bool fullyQualifiedNames);
 
   NdbTableImpl *getTable(int tableId);
+  // The version of the table with the id, read from the dictionary without
+  // its columns. Returns 0, or -1 with m_error set.
+  int getTableVersion(int tableId, Uint32 &version);
   NdbTableImpl *getTable(const BaseString &name);
   NdbTableImpl *getTable(class NdbApiSignal *signal, LinearSectionPtr ptr[3],
                          Uint32 noOfSections);
@@ -888,6 +891,8 @@ class NdbDictInterface {
  private:
   Uint32 m_reference;
   Uint32 m_masterNodeId;
+
+  void prepareGetTabInfoById(NdbApiSignal &signal, int tableId);
 
   class NdbImpl *m_impl;
 
@@ -1056,7 +1061,8 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
    * reused. Called after an index fetch: returns 0 if the table with prim's
    * id is still prim, so that the fetched index is prim's. Otherwise sets
    * m_error to 241 (prim was dropped or recreated) or to the error of the
-   * lookup, and returns that code. Makes one GET_TABINFOREQ.
+   * lookup, and returns that code. Makes one GET_TABINFOREQ, and reads only
+   * the table part of the reply.
    */
   int checkIndexPrimaryTable(const NdbTableImpl &prim);
   NdbEventImpl *getEvent(const char *eventName, NdbTableImpl * = nullptr);

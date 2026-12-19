@@ -97,6 +97,9 @@ static const NDBINDEX *find_matching_index(
   for (unsigned i = 0; i < index_list.count; i++) {
     const char *index_name = index_list.elements[i].name;
     const NDBINDEX *index = dict->getIndexGlobal(index_name, *tab);
+    // An index that cannot be opened (dropped since the list, or a
+    // dictionary error) is no candidate.
+    if (index == nullptr) continue;
     if (index->getType() == NDBINDEX::UniqueHashIndex) {
       uint cnt = 0, j;
       for (j = 0; columns[j] != nullptr; j++) {

@@ -3152,8 +3152,8 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
 
 int NdbDictionaryImpl::checkIndexPrimaryTable(const NdbTableImpl &prim) {
   DBUG_ENTER("NdbDictionaryImpl::checkIndexPrimaryTable");
-  NdbTableImpl *current = m_receiver.getTable(prim.m_id);
-  if (current == nullptr) {
+  Uint32 version;
+  if (m_receiver.getTableVersion(prim.m_id, version) != 0) {
     const int code = m_receiver.m_error.code;
     // 709 and 723: no table has prim's id any more.
     m_error.code = (code == 0 || code == 709 || code == 723) ? 241 : code;
@@ -3161,10 +3161,7 @@ int NdbDictionaryImpl::checkIndexPrimaryTable(const NdbTableImpl &prim) {
   }
   // A recreated table changes the major version, an online alter only the
   // minor one.
-  const bool same_table = table_version_major(current->m_version) ==
-                          table_version_major(prim.m_version);
-  delete current;
-  if (!same_table) {
+  if (table_version_major(version) != table_version_major(prim.m_version)) {
     m_error.code = 241;  // Invalid schema object version
     DBUG_RETURN(m_error.code);
   }
@@ -3598,20 +3595,55 @@ int NdbDictInterface::dictSignal(NdbApiSignal *sig, LinearSectionPtr ptr[3],
   DESCRIPTION
     Sends a GET_TABINFOREQ signal containing the table id
  */
-NdbTableImpl *NdbDictInterface::getTable(int tableId) {
-  NdbApiSignal tSignal(m_reference);
-  GetTabInfoReq *req = CAST_PTR(GetTabInfoReq, tSignal.getDataPtrSend());
+void NdbDictInterface::prepareGetTabInfoById(NdbApiSignal &signal,
+                                             int tableId) {
+  GetTabInfoReq *req = CAST_PTR(GetTabInfoReq, signal.getDataPtrSend());
 
   req->senderRef = m_reference;
   req->senderData = m_tx.nextRequestId();
   req->requestType = GetTabInfoReq::RequestById | GetTabInfoReq::LongSignalConf;
   req->tableId = tableId;
   req->schemaTransId = m_tx.transId();
-  tSignal.theReceiversBlockNumber = DBDICT;
-  tSignal.theVerId_signalNumber = GSN_GET_TABINFOREQ;
-  tSignal.theLength = GetTabInfoReq::SignalLength;
+  signal.theReceiversBlockNumber = DBDICT;
+  signal.theVerId_signalNumber = GSN_GET_TABINFOREQ;
+  signal.theLength = GetTabInfoReq::SignalLength;
+}
 
+NdbTableImpl *NdbDictInterface::getTable(int tableId) {
+  NdbApiSignal tSignal(m_reference);
+  prepareGetTabInfoById(tSignal, tableId);
   return getTable(&tSignal, nullptr, 0);
+}
+
+int NdbDictInterface::getTableVersion(int tableId, Uint32 &version) {
+  NdbApiSignal tSignal(m_reference);
+  prepareGetTabInfoById(tSignal, tableId);
+  int errCodes[] = {GetTabInfoRef::Busy, 0};
+  int timeout = DICT_SHORT_WAITFOR_TIMEOUT;
+  DBUG_EXECUTE_IF("ndb_dictsignal_timeout", { timeout = 1000; });
+  if (dictSignal(&tSignal, nullptr, 0,
+                 -1,  // any node
+                 WAIT_GET_TAB_INFO_REQ, timeout, 100, errCodes) != 0)
+    return -1;
+
+  // Only the table part of the description: no columns, no hash map.
+  const std::unique_ptr<DictTabInfo::Table, decltype(&free)> tableDesc(
+      (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table)), &free);
+  if (!tableDesc) {
+    m_error.code = 4000;
+    return -1;
+  }
+  tableDesc->init();
+  SimplePropertiesLinearReader it((const Uint32 *)m_buffer.get_data(),
+                                  m_buffer.length() / 4);
+  if (SimpleProperties::unpack(it, tableDesc.get(), DictTabInfo::TableMapping,
+                               DictTabInfo::TableMappingSize) !=
+      SimpleProperties::Break) {
+    m_error.code = 703;  // Invalid table format
+    return -1;
+  }
+  version = tableDesc->TableVersion;
+  return 0;
 }
 
 /*
