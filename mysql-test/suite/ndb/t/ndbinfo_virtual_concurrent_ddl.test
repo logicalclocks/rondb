@@ -1,0 +1,145 @@
+--source include/have_ndb.inc
+--source include/have_debug_sync.inc
+
+# RONDB-1185: ndbinfo.dictionary_tables, events and foreign_keys list the
+# dictionary objects, then open each one by name to build its row. A rename
+# or drop between the two steps gives a listed name to another object or
+# removes it. A lookup by table_id or event_id must not return the row of the
+# object that now has the listed name, a lookup without a row must not end
+# the lookups after it, and a scan reports each object it opens consistently
+# and goes on past one that is gone. foreign_keys also reports its parent and
+# child index in the right columns.
+#
+# The sync point ndbinfo_after_scan_start is reached after the list is read.
+# Statements that hold object ids are not echoed.
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT, c INT) ENGINE = NDB;
+let $t1_id = query_get_value(SELECT table_id FROM ndbinfo.dictionary_tables
+  WHERE database_name = 'test' AND table_name = 't1', table_id, 1);
+let $t2_id = query_get_value(SELECT table_id FROM ndbinfo.dictionary_tables
+  WHERE database_name = 'test' AND table_name = 't2', table_id, 1);
+let $t3_id = query_get_value(SELECT table_id FROM ndbinfo.dictionary_tables
+  WHERE database_name = 'test' AND table_name = 't3', table_id, 1);
+let $e1_id = query_get_value(SELECT event_id FROM ndbinfo.events
+  WHERE name LIKE 'REPL_test/t1', event_id, 1);
+--disable_query_log
+--eval SELECT name, table_id = $t1_id AS on_t1 FROM ndbinfo.events WHERE event_id = $e1_id
+--enable_query_log
+
+--connect (con1, localhost, root,, test)
+
+--echo # Lookup of the event of t1 by event id while t1 and t2 swap names
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT name, table_id = $t1_id AS on_t1 FROM ndbinfo.events WHERE event_id = $e1_id
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+--echo # The events of the tables after the rename, by name
+--disable_query_log
+--eval SELECT name, event_id = $e1_id AS listed_event, table_id = $t1_id AS on_t1 FROM ndbinfo.events WHERE name LIKE 'REPL_test/t_' ORDER BY name
+--enable_query_log
+
+--echo # Lookup of the first table by table id while the names swap back
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT table_name, table_id = $t1_id AS is_t1 FROM ndbinfo.dictionary_tables WHERE table_id = $t1_id
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+
+--echo # A lookup after the rename finds the table
+--disable_query_log
+--eval SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id = $t1_id
+--enable_query_log
+
+--echo # A scan while the names swap again reports each table it opens
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT table_name, table_id = $t1_id AS is_first, table_id = $t2_id AS is_second FROM ndbinfo.dictionary_tables WHERE database_name = 'test' ORDER BY table_name
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+
+--echo # A join looks the first table up by id, then t3, while the names swap
+--echo # back: no row for the first table, the row of t3
+--disable_query_log
+let $access = query_get_value(EXPLAIN SELECT STRAIGHT_JOIN d.table_name FROM (SELECT $t1_id AS id UNION ALL SELECT $t3_id) AS k JOIN ndbinfo.dictionary_tables AS d ON d.table_id = k.id, type, 2);
+--enable_query_log
+--echo # Access to dictionary_tables in the join: $access
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT STRAIGHT_JOIN d.table_name FROM (SELECT $t1_id AS id UNION ALL SELECT $t3_id) AS k JOIN ndbinfo.dictionary_tables AS d ON d.table_id = k.id
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+
+--echo # A scan of the events while the names swap again reports the events
+--echo # the rename created, with their own ids
+let $e1_id = query_get_value(SELECT event_id FROM ndbinfo.events
+  WHERE name LIKE 'REPL_test/t1', event_id, 1);
+let $e2_id = query_get_value(SELECT event_id FROM ndbinfo.events
+  WHERE name LIKE 'REPL_test/t2', event_id, 1);
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT name, event_id IN ($e1_id, $e2_id) AS listed_event FROM ndbinfo.events WHERE name LIKE 'REPL_test/t_' ORDER BY name
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+
+--echo # A scan of the foreign keys while the first two of three in the list
+--echo # are dropped goes on past them to the third
+--connection default
+CREATE TABLE child1 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+CREATE TABLE child2 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+CREATE TABLE child3 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk3 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+# An unsorted scan returns the foreign keys in the order they are listed.
+let $first = query_get_value("SELECT RIGHT(name, 1) AS n FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_'", n, 1);
+let $second = query_get_value("SELECT RIGHT(name, 1) AS n FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_'", n, 2);
+let $third = query_get_value("SELECT RIGHT(name, 1) AS n FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_'", n, 3);
+--connection con1
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR dropped';
+--disable_query_log
+--send_eval SELECT RIGHT(name, 1) = '$third' AS third, parent_index, child_index <> 'PK' AS child_has_index FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_'
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+--disable_query_log
+--eval DROP TABLE child$first, child$second
+--enable_query_log
+SET DEBUG_SYNC = 'now SIGNAL dropped';
+--connection con1
+--reap
+
+--disconnect con1
+--connection default
+SET DEBUG_SYNC = 'RESET';
+--disable_query_log
+--eval DROP TABLE child$third
+--enable_query_log
+DROP TABLE t1, t2, t3;

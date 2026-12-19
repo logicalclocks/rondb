@@ -36,6 +36,7 @@
 #include "my_dbug.h"
 #include "scope_guard.h"
 #include "sql/current_thd.h"
+#include "sql/debug_sync.h"
 #include "sql/derror.h"  // ER_THD
 #include "sql/field.h"
 #include "sql/sql_class.h"
@@ -605,6 +606,8 @@ int ha_ndbinfo::rnd_init(bool scan) {
   }
 
   m_impl.m_scan_op = scan_op;
+  // A virtual table over dictionary objects has listed them by now.
+  DEBUG_SYNC(thd, "ndbinfo_after_scan_start");
   return 0;
 }
 
