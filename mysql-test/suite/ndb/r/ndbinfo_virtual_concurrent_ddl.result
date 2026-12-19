@@ -51,6 +51,16 @@ name	listed_event
 REPL$test/t1	0
 REPL$test/t2	0
 REPL$test/t3	0
+# A read of a range of table ids, from the lowest one in the database,
+# while the names swap back: the two tables are not at their positions
+# any more, and the read goes on past them to t3
+# Access to dictionary_tables in the range read: range
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+table_name
+t3
 # A scan of the foreign keys while the first two of three in the list
 # are dropped goes on past them to the third
 CREATE TABLE child1 (a INT PRIMARY KEY, p INT,

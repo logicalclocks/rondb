@@ -822,7 +822,15 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
 
   int index_value = *(const int *)key;
   bool found = m_impl.m_scan_op->seek(seek, index_value);
-  return found ? rnd_next(buf) : HA_ERR_KEY_NOT_FOUND;
+  if (!found) return HA_ERR_KEY_NOT_FOUND;
+  const int err = rnd_next(buf);
+  if (err != HA_ERR_END_OF_FILE) return err;
+  // No row at the position sought: the object listed there is gone, or
+  // another one has its name. A read of a key or the one after or before it
+  // goes on in that direction, as index_next() and index_prev() do.
+  if (seek.high()) return index_next(buf);
+  if (seek.low()) return index_prev(buf);
+  return err;
 }
 
 int ha_ndbinfo::index_read_map(uchar *buf, const uchar *key,
@@ -841,28 +849,43 @@ int ha_ndbinfo::index_read_last_map(uchar *buf, const uchar *key,
                     HA_READ_KEY_EXACT);
 }
 
+// A position of the index can be without a row: a table over dictionary
+// objects lists them when the scan starts and opens each one when its row is
+// read, and by then the object can be gone or another one can have its name.
+// rnd_next() then returns HA_ERR_END_OF_FILE, which here is not the end of
+// the index, so index_next() and index_prev() go on to the next position.
 int ha_ndbinfo::index_next(uchar *buf) {
-  bool found = m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::next));
-  return found ? rnd_next(buf) : HA_ERR_END_OF_FILE;
+  int err;
+  do {
+    bool found = m_impl.m_scan_op->seek(
+        NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::next));
+    if (!found) return HA_ERR_END_OF_FILE;
+  } while ((err = rnd_next(buf)) == HA_ERR_END_OF_FILE);
+  return err;
 }
 
 int ha_ndbinfo::index_prev(uchar *buf) {
-  bool found = m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::previous));
-  return found ? rnd_next(buf) : HA_ERR_END_OF_FILE;
+  int err;
+  do {
+    bool found = m_impl.m_scan_op->seek(NdbInfoScanOperation::Seek(
+        NdbInfoScanOperation::Seek::Mode::previous));
+    if (!found) return HA_ERR_END_OF_FILE;
+  } while ((err = rnd_next(buf)) == HA_ERR_END_OF_FILE);
+  return err;
 }
 
 int ha_ndbinfo::index_first(uchar *buf) {
   m_impl.m_scan_op->seek(
       NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first));
-  return rnd_next(buf);
+  const int err = rnd_next(buf);
+  return err == HA_ERR_END_OF_FILE ? index_next(buf) : err;
 }
 
 int ha_ndbinfo::index_last(uchar *buf) {
   m_impl.m_scan_op->seek(
       NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last));
-  return rnd_next(buf);
+  const int err = rnd_next(buf);
+  return err == HA_ERR_END_OF_FILE ? index_prev(buf) : err;
 }
 
 static int ndbinfo_find_files(handlerton *, THD *thd, const char *db,

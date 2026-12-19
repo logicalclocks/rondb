@@ -332,6 +332,35 @@ VirtualTable::Row::Row(NdbInfoScanVirtual *owner, const NdbInfo::Table *table,
   m_owner->m_recAttrs.reset_recattrs();
 }
 
+int NdbInfoScanVirtual::nextResult() {
+  DBUG_ENTER("NdbInfoScanVirtual::nextResult");
+  if (m_state != MoreData) DBUG_RETURN(-1);
+
+  assert(m_buffer);
+
+  VirtualTable::Row row(this, m_table, m_buffer, m_buffer_size);
+  const int result = m_virt->read_row(m_ctx, row, m_row_counter);
+  if (result == 0) {
+    // No more rows
+    m_state = End;
+    DBUG_RETURN(0);
+  }
+
+  if (result == 1) {
+    // More rows
+
+    // Check that all columns where processed(i.e by the virtual table class)
+    assert(row.m_col_counter == m_table->columns());
+
+    m_row_counter++;
+    DBUG_RETURN(1);  // More rows
+  }
+
+  // Error occurred
+  m_state = End;
+  DBUG_RETURN(result);
+}
+
 class BlobSource {
  public:
   BlobSource() : table_id(0), col_id(0) {}
@@ -557,36 +586,6 @@ class VirtualScanContext {
   NdbRecord *m_record{nullptr};
 };
 
-int NdbInfoScanVirtual::nextResult() {
-  DBUG_ENTER("NdbInfoScanVirtual::nextResult");
-  if (m_state != MoreData) DBUG_RETURN(-1);
-
-  assert(m_buffer);
-
-  VirtualTable::Row row(this, m_table, m_buffer, m_buffer_size);
-  const int result = m_virt->read_row(m_ctx, row, m_row_counter);
-  if (result == 0) {
-    // No more rows. With an index, only no row at the position sought: the
-    // next seek, such as the next lookup of a join, may find one.
-    if (!m_ctx->usingIndex()) m_state = End;
-    DBUG_RETURN(0);
-  }
-
-  if (result == 1) {
-    // More rows
-
-    // Check that all columns where processed(i.e by the virtual table class)
-    assert(row.m_col_counter == m_table->columns());
-
-    m_row_counter++;
-    DBUG_RETURN(1);  // More rows
-  }
-
-  // Error occurred
-  m_state = End;
-  DBUG_RETURN(result);
-}
-
 int NdbInfoScanVirtual::execute() {
   DBUG_ENTER("NdbInfoScanVirtual::execute");
   if (m_state != Prepared) DBUG_RETURN(NdbInfo::ERR_WrongState);
@@ -656,6 +655,11 @@ bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, int key) {
     r = m_virt->seek(m_index_pos, key, mode);
   if (r == -1) return false;
   m_row_counter = r;
+  // nextResult() ends the operation when it finds no row. After a seek that
+  // was only no row at the position sought, when the object listed there is
+  // gone or another one has its name: the read at a new position, such as
+  // the next lookup of a join, starts again.
+  if (m_state == End) m_state = MoreData;
   return true;
 }
 

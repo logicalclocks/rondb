@@ -7,8 +7,9 @@
 # removes it. A lookup by table_id or event_id must not return the row of the
 # object that now has the listed name, a lookup without a row must not end
 # the lookups after it, and a scan reports each object it opens consistently
-# and goes on past one that is gone. foreign_keys also reports its parent and
-# child index in the right columns.
+# and goes on past one that is gone. A read of a range of ids goes on past a
+# position without a row. foreign_keys also reports its parent and child
+# index in the right columns.
 #
 # The sync point ndbinfo_after_scan_start is reached after the list is read.
 # Statements that hold object ids are not echoed.
@@ -101,6 +102,27 @@ let $e2_id = query_get_value(SELECT event_id FROM ndbinfo.events
 SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
 --disable_query_log
 --send_eval SELECT name, event_id IN ($e1_id, $e2_id) AS listed_event FROM ndbinfo.events WHERE name LIKE 'REPL_test/t_' ORDER BY name
+--enable_query_log
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+--connection con1
+--reap
+
+--echo # A read of a range of table ids, from the lowest one in the database,
+--echo # while the names swap back: the two tables are not at their positions
+--echo # any more, and the read goes on past them to t3
+# A position without a row is not the end of the range. Before, it ended the
+# read, and all rows after it were left out.
+let $min_id = query_get_value(SELECT MIN(table_id) AS id FROM ndbinfo.dictionary_tables WHERE database_name = 'test', id, 1);
+--disable_query_log
+let $access = query_get_value(EXPLAIN SELECT table_name FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id >= $min_id AND database_name = 'test' ORDER BY table_id, type, 1);
+--enable_query_log
+--echo # Access to dictionary_tables in the range read: $access
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+--disable_query_log
+--send_eval SELECT table_name FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id >= $min_id AND database_name = 'test' ORDER BY table_id
 --enable_query_log
 --connection default
 SET DEBUG_SYNC = 'now WAIT_FOR listed';
