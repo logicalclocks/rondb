@@ -1042,6 +1042,14 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
       const BaseString &internalTableName);
   NdbIndexImpl *getIndex(const char *indexName, const char *tableName);
   NdbIndexImpl *getIndex(const char *indexName, const NdbTableImpl &prim);
+  /**
+   * An index is fetched by the id of the table it indexes, and table ids are
+   * reused. Called after an index fetch: returns 0 if the table with prim's
+   * id is still prim, so that the fetched index is prim's. Otherwise sets
+   * m_error to 241 (prim was dropped or recreated) or to the error of the
+   * lookup, and returns that code. Makes one GET_TABINFOREQ.
+   */
+  int checkIndexPrimaryTable(const NdbTableImpl &prim);
   NdbEventImpl *getEvent(const char *eventName, NdbTableImpl * = nullptr);
   NdbEventImpl *getBlobEvent(const NdbEventImpl &ev, uint col_no);
 
@@ -1443,6 +1451,10 @@ class InitIndex : public GlobalCacheInitObject {
   int init(NdbDictionaryImpl *dict, NdbTableImpl &tab) const override {
     DBUG_ENTER("InitIndex::init");
     assert(tab.m_indexType != NdbDictionary::Object::TypeUndefined);
+    // The index is built against m_prim below, and its table id and version
+    // are copied from m_prim, so check first that the index is m_prim's.
+    const int error = dict->checkIndexPrimaryTable(m_prim);
+    if (error != 0) DBUG_RETURN(error);
     /**
      * Create index impl
      */
@@ -1479,6 +1491,7 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobalByName(
     releaseIndexGlobal(*idx, 1);
     retry--;
   }
+  if (retry == 0) m_error.code = 241;  // Invalid schema object version
   return nullptr;
 }
 

@@ -3148,6 +3148,27 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   DBUG_RETURN(impl);
 }
 
+int NdbDictionaryImpl::checkIndexPrimaryTable(const NdbTableImpl &prim) {
+  DBUG_ENTER("NdbDictionaryImpl::checkIndexPrimaryTable");
+  NdbTableImpl *current = m_receiver.getTable(prim.m_id);
+  if (current == nullptr) {
+    const int code = m_receiver.m_error.code;
+    // 709 and 723: no table has prim's id any more.
+    m_error.code = (code == 0 || code == 709 || code == 723) ? 241 : code;
+    DBUG_RETURN(m_error.code);
+  }
+  // A recreated table changes the major version, an online alter only the
+  // minor one.
+  const bool same_table = table_version_major(current->m_version) ==
+                          table_version_major(prim.m_version);
+  delete current;
+  if (!same_table) {
+    m_error.code = 241;  // Invalid schema object version
+    DBUG_RETURN(m_error.code);
+  }
+  DBUG_RETURN(0);
+}
+
 void NdbDictionaryImpl::putTable(NdbTableImpl *impl) {
   NdbTableImpl *old;
 

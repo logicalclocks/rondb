@@ -25,6 +25,7 @@
 */
 
 #include <../../include/kernel/ndb_limits.h>
+#include <../../include/kernel/kernel_types.h>
 #include <../../include/kernel/trigger_definitions.h>
 #include <NdbEnv.h>
 #include <NdbHost.h>
@@ -11351,6 +11352,120 @@ cleanup:
   return result;
 }
 
+/*
+ * RONDB-1183: an index is fetched by the id of the table it indexes
+ * (sys/def/<table id>/<index name>), and table ids are reused. Ndb A holds
+ * the table, Ndb B drops it and creates a table of the same name, which
+ * gets the same id, with an index of the same name. A's lookups of the
+ * index through the old table must fail with 241 rather than return the new
+ * table's index, through getIndexGlobal() and through getIndex().
+ */
+int runIndexOnReusedTableId(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndbA = GETNDB(step);
+  NdbDictionary::Dictionary *dA = ndbA->getDictionary();
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dA, "reuse", tab, idx)) return NDBT_FAILED;
+
+  Ndb ndbB(&ctx->m_cluster_connection, ndbA->getDatabaseName());
+  if (ndbB.init() != 0) {
+    g_err << "second Ndb init: " << ndbB.getNdbError() << endl;
+    dA->dropTable(tab.getName());
+    return NDBT_FAILED;
+  }
+  NdbDictionary::Dictionary *dB = ndbB.getDictionary();
+  Vector<BaseString> fillers;
+  int result = NDBT_FAILED;
+  const NdbDictionary::Index *pIdx = nullptr;
+  const NdbDictionary::Table *pNew = nullptr;
+  const NdbDictionary::Table *pOld = dA->getTableGlobal(tab.getName());
+  const NdbDictionary::Table *pOldLocal = dA->getTable(tab.getName());
+  if (pOld == nullptr || pOldLocal == nullptr) {
+    g_err << "getTable: " << dA->getNdbError() << endl;
+    goto cleanup;
+  }
+  if (dB->dropTable(tab.getName()) != 0) {
+    g_err << "dropTable: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+  // Dbdict gives a new object the lowest free id: fill the free ids below
+  // the dropped table's with other tables until the new table gets its id.
+  for (int i = 0; pNew == nullptr && i < 50; i++) {
+    if (dB->createTable(tab) != 0) {
+      g_err << "createTable: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    const NdbDictionary::Table *t = dB->getTable(tab.getName());
+    if (t == nullptr) {
+      g_err << "getTable of the new table: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    if (t->getObjectId() == pOld->getObjectId()) {
+      pNew = t;
+      break;
+    }
+    if (t->getObjectId() > pOld->getObjectId()) {
+      g_err << "the new table got id " << t->getObjectId() << ", above "
+            << pOld->getObjectId() << endl;
+      goto cleanup;
+    }
+    if (dB->dropTable(tab.getName()) != 0) {
+      g_err << "dropTable: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    NdbDictionary::Table filler = tab;
+    BaseString name;
+    name.assfmt("%s_fill%d", tab.getName(), i);
+    filler.setName(name.c_str());
+    if (dB->createTable(filler) != 0) {
+      g_err << "createTable " << name.c_str() << ": " << dB->getNdbError()
+            << endl;
+      goto cleanup;
+    }
+    fillers.push_back(name);
+  }
+  if (pNew == nullptr) {
+    g_err << "the new table never got id " << pOld->getObjectId() << endl;
+    goto cleanup;
+  }
+  if (table_version_major(pNew->getObjectVersion()) ==
+      table_version_major(pOld->getObjectVersion())) {
+    g_err << "the new table has the old table's version" << endl;
+    goto cleanup;
+  }
+  if (dB->createIndex(idx) != 0) {
+    g_err << "createIndex: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+
+  pIdx = dA->getIndexGlobal(idx.getName(), *pOld);
+  if (pIdx != nullptr || dA->getNdbError().code != 241) {
+    g_err << "getIndexGlobal through the dropped table: expected error 241, "
+          << "got " << (pIdx ? "an index, error " : "error ")
+          << dA->getNdbError().code << endl;
+    goto cleanup;
+  }
+  if (dA->getIndex(idx.getName(), *pOldLocal) != nullptr ||
+      dA->getNdbError().code != 241) {
+    g_err << "getIndex through the dropped table: expected error 241, got "
+          << dA->getNdbError().code << endl;
+    goto cleanup;
+  }
+  if (dB->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex through the new table: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  if (pIdx != nullptr) dA->removeIndexGlobal(*pIdx, 0);
+  if (pOld != nullptr) dA->removeTableGlobal(*pOld, 0);
+  dB->dropTable(tab.getName());
+  for (unsigned i = 0; i < fillers.size(); i++)
+    dB->dropTable(fillers[i].c_str());
+  return result;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -11809,6 +11924,11 @@ TESTCASE("IndexLookupTimeout",
          "RONDB-1187: a dictionary timeout on an index lookup is reported "
          "as 4008, not as a missing index") {
   INITIALIZER(runIndexLookupTimeout);
+}
+TESTCASE("IndexOnReusedTableId",
+         "RONDB-1183: an index lookup through a dropped table fails with "
+         "241 after a new table got its id and an index of the same name") {
+  INITIALIZER(runIndexOnReusedTableId);
 }
 NDBT_TESTSUITE_END(testDict)
 

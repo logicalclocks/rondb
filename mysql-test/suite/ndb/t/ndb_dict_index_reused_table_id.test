@@ -1,0 +1,21 @@
+--source include/have_ndb.inc
+# See ndb_dict_invalidate_parked.test: TEST_DB must not differ in case.
+--source include/have_lowercase0.inc
+
+# RONDB-1183: an index is fetched by the id of the table it indexes, and table
+# ids are reused. A lookup of the index through a dropped table must fail with
+# 241 when a new table got the dropped table's id and an index of the same
+# name, instead of returning the new table's index.
+#
+# Runs testDict -n IndexOnReusedTableId: one Ndb holds the table, a second
+# Ndb drops it and creates a table of the same name, filling lower free ids
+# with other tables until the new table gets the old id, then creates the
+# index. The first Ndb looks the index up through getIndexGlobal() and
+# getIndex().
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n IndexOnReusedTableId T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc
