@@ -1,0 +1,116 @@
+--source include/have_debug.inc
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+# RONDB-1184: RENAME TABLE to another database recreates each index with the
+# old index name format (see ndb_index_name_format.test) under the new name
+# and drops the old one, in one schema transaction, before the rename is
+# distributed to the other MySQL servers. A failure to list, create or drop
+# such an index fails the rename, which is rolled back, and the table keeps
+# its indexes.
+
+delimiter $;
+CREATE PROCEDURE show_index_names(table_name varchar(255))
+BEGIN
+  DECLARE ndb_table_id INT DEFAULT -1;
+  SELECT id FROM ndbinfo.dict_obj_info
+    WHERE fq_name = table_name
+      INTO ndb_table_id;
+  SELECT REPLACE(fq_name, ndb_table_id, '<table_id>') as index_name
+    FROM ndbinfo.dict_obj_info
+      WHERE parent_obj_id = ndb_table_id ORDER BY index_name;
+END$
+delimiter ;$
+
+set debug='+d,ndb_index_old_name_format';
+CREATE TABLE t1(
+  a int PRIMARY KEY,
+  b varchar(255) NOT NULL,
+  c int,
+  index b_index (b),
+  unique index c_unique (c)
+) ENGINE = NDB;
+CREATE TABLE parent(
+  a int,
+  c int,
+  PRIMARY KEY (a) USING HASH,
+  unique index c_unique (c) USING HASH
+) ENGINE = NDB;
+set debug='-d,ndb_index_old_name_format';
+CREATE TABLE child(
+  a int PRIMARY KEY,
+  c int,
+  FOREIGN KEY fk_c (c) REFERENCES parent (c)
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1, "one", 1), (2, "two", 2);
+INSERT INTO parent VALUES (1, 1);
+INSERT INTO child VALUES (1, 1);
+call show_index_names('test/def/t1');
+call show_index_names('test/def/parent');
+
+CREATE DATABASE test2;
+
+--echo # Error insert 6122 fails the create of the first index in the new
+--echo # database: the rename fails and is rolled back
+--exec $NDB_MGM -e "all error 6122" >> $NDB_TOOLS_OUTPUT
+--disable_abort_on_error
+RENAME TABLE t1 TO test2.t1;
+--enable_abort_on_error
+let $rename_errno = $mysql_errno;
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+SHOW WARNINGS;
+if ($rename_errno != 1025)
+{
+  --die The rename of t1 did not fail
+}
+--echo # The table and its indexes are where they were, and the unique index
+--echo # still enforces uniqueness
+call show_index_names('test/def/t1');
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (3, "three", 1);
+SELECT * FROM t1 WHERE c = 2;
+SELECT a FROM t1 WHERE b = "one";
+
+--echo # Error insert 6220 delays the list of the indexes until it times out:
+--echo # the rename fails before it changes anything
+--exec $NDB_MGM -e "all error 6220" >> $NDB_TOOLS_OUTPUT
+set @save_debug = @@session.debug;
+SET SESSION debug="+d,ndb_dictsignal_timeout";
+--disable_abort_on_error
+RENAME TABLE t1 TO test2.t1;
+--enable_abort_on_error
+let $rename_errno = $mysql_errno;
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+SHOW WARNINGS;
+SET SESSION debug=@save_debug;
+if ($rename_errno != 1025)
+{
+  --die The rename of t1 did not fail
+}
+call show_index_names('test/def/t1');
+
+--echo # A foreign key uses the old unique index of parent, so the drop of that
+--echo # index fails: the schema transaction that created the new copy is
+--echo # aborted and the rename fails
+--error ER_ERROR_ON_RENAME
+RENAME TABLE parent TO test2.parent;
+SHOW WARNINGS;
+call show_index_names('test/def/parent');
+--error ER_DUP_ENTRY
+INSERT INTO parent VALUES (2, 1);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO child VALUES (2, 99);
+
+--echo # Without a failure the indexes move to the system database
+RENAME TABLE t1 TO test2.t1;
+call show_index_names('test2/def/t1');
+--error ER_DUP_ENTRY
+INSERT INTO test2.t1 VALUES (3, "three", 1);
+SELECT * FROM test2.t1 WHERE c = 2;
+SELECT a FROM test2.t1 WHERE b = "one";
+
+DROP TABLE test2.t1;
+DROP TABLE child, parent;
+DROP DATABASE test2;
+DROP PROCEDURE show_index_names;
+--remove_file $NDB_TOOLS_OUTPUT
