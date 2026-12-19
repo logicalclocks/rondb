@@ -1,0 +1,58 @@
+#
+# Test 1: a file that fails its checksum, then one whose parts do not add
+# up to all parts, in the free slot beside the usable copy at a node start
+#
+# kind badsum, usable copy in slot 0
+slot0=ok slot1=BADSUM damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t1_0;
+all_rows
+1
+damaged=0
+DROP TABLE t1_0;
+# kind badparts, usable copy in slot 1
+slot0=BADPARTS slot1=ok damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t1_1;
+all_rows
+1
+damaged=0
+DROP TABLE t1_1;
+#
+# Test 2: a damaged control file left by a dropped table, found by the
+# first checkpoint of a new table with its table id: zeros in slot 0,
+# then a file of a wrong length in slot 1
+#
+slot0=ZEROS slot1=absent damaged=1
+seen 1: LCP control file 0 of tab.<id>,0. is damaged, its checksum or header is wrong
+seen 1: Damaged LCP control file and no usable one for tab.<id>,0.
+damaged=0
+DROP TABLE t2a;
+slot0=absent slot1=SHORT damaged=1
+seen 1: LCP control file 1 of tab.<id>,0. is damaged, its length is wrong
+seen 1: Damaged LCP control file and no usable one for tab.<id>,0.
+damaged=0
+SELECT COUNT(*) = 600 AS all_rows FROM t2b;
+all_rows
+1
+DROP TABLE t2b;
+#
+# Test 3: a usable control file of a dropped table with this table id,
+# with GCIs that are not below the create GCI of the new table
+#
+slot0=ok slot1=absent damaged=0
+seen 1: LCP control file of tab.<id>,0. is from another table with this table id
+damaged=0
+DROP TABLE t3;
+DROP TABLE t3src;
+#
+# Test 4: zeros written into the free slot beside the usable copy while
+# the node runs; the next checkpoint of the table stops the node, and
+# the start that follows removes the file
+#
+damaged=1
+seen 1: LCP control file . of tab.<id>,0. is damaged
+seen 1: Damaged LCP control file, tab.<id>,0.
+SELECT COUNT(*) = 600 AS all_rows FROM t4;
+all_rows
+1
+damaged=0
+DROP TABLE t4;

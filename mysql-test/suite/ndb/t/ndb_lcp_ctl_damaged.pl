@@ -1,6 +1,8 @@
 #!/usr/bin/perl
 # Reads and changes the LCP control files of one fragment for
-# ndb_lcp_ctl_damaged.test, with the data node stopped.
+# ndb_lcp_ctl_damaged.test, with the data node stopped, and for
+# ndb_lcp_ctl_leftover.test, which also changes them under a running node
+# while the starts of local checkpoints are stalled and none runs.
 #
 #   ndb_lcp_ctl_damaged.pl <op> <fs dir> <table id>[:<version>] <fragment id> [args]
 #
@@ -24,6 +26,12 @@
 # zeros <slot>           writes zeros at the length of the other slot's file
 # empty <slot>           writes a 0-byte file
 # odd <slot>             writes the other slot's first 5000 bytes
+# short <slot>           writes 5000 bytes that are no control file; needs
+#                        no other copy
+# badsum <slot>          writes the other slot's copy with a wrong checksum
+# badparts <slot>        writes the other slot's copy with 16 parts too many
+#                        or too few in its first part pair, the checksum
+#                        fixed
 # wrongid <slot> <from>  copies <from> into <slot> with TableId + 1000 and the
 #                        checksum fixed
 # invalid <slot>         sets ValidFlag 0 in place, the checksum fixed
@@ -31,6 +39,10 @@
 #                        <tid>, fragment 0, into <slot> as this fragment's
 #                        (TableId, FragmentId and CreateTableVersion), with
 #                        MaxGciWritten 0xFFFFFF00, the checksum fixed
+# oldtable <slot> <tid>:<version>  as toonew, but with this table's version
+#                        + 1 as CreateTableVersion: a usable control file of
+#                        another table that had this table id, which its
+#                        GCIs do not give away
 use strict;
 use warnings;
 
@@ -130,6 +142,15 @@ sub state_of {
   $x ^= $_ for unpack("N$words", $b);
   return ('BADSUM') if $x;
   return ('BADMAGIC') if substr($b, 0, 8) ne 'NDBBCKUP';
+  # The parts of all part pairs add up to all 2048 parts. A part pair is 3
+  # bytes: bits 4-7 of the second and the third byte are its number of parts.
+  return ('BADPARTS') if $HDR + 3 * $npp > $len;
+  my $parts = 0;
+  for my $i (0 .. $npp - 1) {
+    my (undef, $p1, $p2) = unpack('C3', substr($b, $HDR + 3 * $i, 3));
+    $parts += (($p1 >> 4) & 0xF) + ($p2 << 4);
+  }
+  return ('BADPARTS') if $parts != 2048;
   return ('WRONGID')
     if word($b, 56) != $tid || word($b, 60) != $fid;
   return ('absent') if defined $ver && word($b, 64) != $ver;
@@ -197,6 +218,17 @@ if ($op eq 'none') {
 } elsif ($op eq 'odd') {
   my $b = slurp(path(other($args[0]))) or die "no other copy";
   spit(path($args[0]), substr($b . ("\1" x 5000), 0, 5000));
+} elsif ($op eq 'short') {
+  spit(path($args[0]), "\1" x 5000);
+} elsif ($op eq 'badsum') {
+  my $b = slurp(path(other($args[0]))) or die "no other copy";
+  setword(\$b, 48, word($b, 48) ^ 1);
+  spit(path($args[0]), $b);
+} elsif ($op eq 'badparts') {
+  my $b = slurp(path(other($args[0]))) or die "no other copy";
+  substr($b, $HDR + 2, 1) = chr(ord(substr($b, $HDR + 2, 1)) ^ 1);
+  fix_checksum(\$b);
+  spit(path($args[0]), $b);
 } elsif ($op eq 'wrongid') {
   my ($slot, $from) = @args;
   my $b = slurp(path($from)) or die "no copy in $from";
@@ -208,7 +240,7 @@ if ($op eq 'none') {
   setword(\$b, 52, 0);
   fix_checksum(\$b);
   spit(path($args[0]), $b);
-} elsif ($op eq 'toonew') {
+} elsif ($op eq 'toonew' || $op eq 'oldtable') {
   my ($slot, $src) = @args;
   my ($dst_tid, $dst_ver) = ($tid, $ver);
   ($tid, $ver) = split(/:/, $src);
@@ -216,10 +248,10 @@ if ($op eq 'none') {
   die "no usable copy of table $src" if $src_slot < 0;
   my $b = slurp(path($src_slot));
   ($tid, $ver) = ($dst_tid, $dst_ver);
-  die "toonew needs <id>:<version>" unless defined $ver;
+  die "$op needs <id>:<version>" unless defined $ver;
   setword(\$b, 56, $tid);
   setword(\$b, 60, $fid);
-  setword(\$b, 64, $ver);
+  setword(\$b, 64, $op eq 'toonew' ? $ver : $ver + 1);
   setword(\$b, 48 + 7 * 4, 0xFFFFFF00);
   fix_checksum(\$b);
   spit(path($slot), $b);
