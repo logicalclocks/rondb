@@ -1,0 +1,124 @@
+CREATE PROCEDURE show_index_names(table_name varchar(255))
+BEGIN
+DECLARE ndb_table_id INT DEFAULT -1;
+SELECT id FROM ndbinfo.dict_obj_info
+WHERE fq_name = table_name
+INTO ndb_table_id;
+SELECT REPLACE(fq_name, ndb_table_id, '<table_id>') as index_name
+FROM ndbinfo.dict_obj_info
+WHERE parent_obj_id = ndb_table_id ORDER BY index_name;
+END$
+set debug='+d,ndb_index_old_name_format';
+CREATE TABLE t1(
+a int PRIMARY KEY,
+b varchar(255) NOT NULL,
+c int,
+index b_index (b),
+unique index c_unique (c)
+) ENGINE = NDB;
+CREATE TABLE parent(
+a int,
+c int,
+PRIMARY KEY (a) USING HASH,
+unique index c_unique (c) USING HASH
+) ENGINE = NDB;
+Warnings:
+Warning	1121	Ndb does not support unique index on NULL valued attributes, index access with NULL value will become full table scan
+set debug='-d,ndb_index_old_name_format';
+CREATE TABLE child(
+a int PRIMARY KEY,
+c int,
+FOREIGN KEY fk_c (c) REFERENCES parent (c)
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1, "one", 1), (2, "two", 2);
+INSERT INTO parent VALUES (1, 1);
+INSERT INTO child VALUES (1, 1);
+call show_index_names('test/def/t1');
+index_name
+test/def/<table_id>/b_index
+test/def/<table_id>/c_unique
+test/def/<table_id>/c_unique$unique
+test/def/<table_id>/PRIMARY
+call show_index_names('test/def/parent');
+index_name
+test/def/<table_id>/c_unique$unique
+CREATE DATABASE test2;
+# Error insert 6122 fails the create of the first index in the new
+# database: the rename fails and is rolled back
+RENAME TABLE t1 TO test2.t1;
+ERROR HY000: Error on rename of './test/t1' to './test2/t1' (errno: 9122 - Unknown error 9122)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1296	Failed to move index with old name
+Warning	1296	Got error 9122 'Unknown error code' from NDB
+Error	1025	Error on rename of './test/t1' to './test2/t1' (errno: 9122 - Unknown error 9122)
+# The table and its indexes are where they were, and the unique index
+# still enforces uniqueness
+call show_index_names('test/def/t1');
+index_name
+test/def/<table_id>/b_index
+test/def/<table_id>/c_unique
+test/def/<table_id>/c_unique$unique
+test/def/<table_id>/PRIMARY
+INSERT INTO t1 VALUES (3, "three", 1);
+ERROR 23000: Duplicate entry '1' for key 't1.c_unique'
+SELECT * FROM t1 WHERE c = 2;
+a	b	c
+2	two	2
+SELECT a FROM t1 WHERE b = "one";
+a
+1
+# Error insert 6220 delays the list of the indexes until it times out:
+# the rename fails before it changes anything
+set @save_debug = @@session.debug;
+SET SESSION debug="+d,ndb_dictsignal_timeout";
+RENAME TABLE t1 TO test2.t1;
+ERROR HY000: Error on rename of './test/t1' to './test2/t1' (errno: 4008 - Unknown error 4008)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1296	Got error 4008 'Receive from NDB failed' from NDB
+Error	1025	Error on rename of './test/t1' to './test2/t1' (errno: 4008 - Unknown error 4008)
+SET SESSION debug=@save_debug;
+call show_index_names('test/def/t1');
+index_name
+test/def/<table_id>/b_index
+test/def/<table_id>/c_unique
+test/def/<table_id>/c_unique$unique
+test/def/<table_id>/PRIMARY
+# A foreign key uses the old unique index of parent, so the drop of that
+# index fails: the schema transaction that created the new copy is
+# aborted and the rename fails
+RENAME TABLE parent TO test2.parent;
+ERROR HY000: Error on rename of './test/parent' to './test2/parent' (errno: 162 - Index needed in foreign key constraint)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1296	Failed to move index with old name
+Warning	1296	Got error 21081 'Drop index not allowed in NDB - used as parent index of a foreign key' from NDB
+Error	1025	Error on rename of './test/parent' to './test2/parent' (errno: 162 - Index needed in foreign key constraint)
+call show_index_names('test/def/parent');
+index_name
+test/def/<table_id>/c_unique$unique
+INSERT INTO parent VALUES (2, 1);
+ERROR 23000: Duplicate entry '1' for key 'parent.c_unique'
+INSERT INTO child VALUES (2, 99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `child_fk_1` FOREIGN KEY (`c`) REFERENCES `parent` (`c`) ON DELETE NO ACTION ON UPDATE NO ACTION)
+# Without a failure the indexes move to the system database
+RENAME TABLE t1 TO test2.t1;
+call show_index_names('test2/def/t1');
+index_name
+sys/def/<table_id>/b_index
+sys/def/<table_id>/c_unique
+sys/def/<table_id>/c_unique$unique
+sys/def/<table_id>/PRIMARY
+INSERT INTO test2.t1 VALUES (3, "three", 1);
+ERROR 23000: Duplicate entry '1' for key 't1.c_unique'
+SELECT * FROM test2.t1 WHERE c = 2;
+a	b	c
+2	two	2
+SELECT a FROM test2.t1 WHERE b = "one";
+a
+1
+DROP TABLE test2.t1;
+DROP TABLE child, parent;
+DROP DATABASE test2;
+DROP PROCEDURE show_index_names;

@@ -43,6 +43,7 @@
 #include "mysql/psi/mysql_thread.h"
 #include "mysql/strings/m_ctype.h"
 #include "nulls.h"
+#include "scope_guard.h"
 #include "sql/current_thd.h"
 #include "sql/debug_sync.h"  // DEBUG_SYNC
 #include "sql/derror.h"      // ER_THD
@@ -11093,6 +11094,68 @@ extern int ndb_fk_util_rename_foreign_keys(
     const std::string &old_table_name, const std::string &new_db_name,
     const std::string &new_table_name);
 
+/**
+  Recreates under the renamed table each index of the table that has the old
+  index name format in the source database, and drops the original, both in
+  one schema transaction. An old format index that is not moved cannot be
+  opened through the renamed table, and dropTableGlobal() could not find it,
+  so a failure to move one returns an error, after which the rename is rolled
+  back. Pushes warnings.
+
+  @return 0, or a MySQL error code
+*/
+static int move_old_format_indexes(Thd_ndb *thd_ndb, NDBDICT *dict,
+                                   const NDBDICT::List &index_list,
+                                   const char *old_dbname,
+                                   const NDBTAB *orig_tab,
+                                   const NdbDictionary::Table &new_tab) {
+  for (unsigned i = 0; i < index_list.count; i++) {
+    const NDBDICT::List::Element &index_el = index_list.elements[i];
+    // NOTE! This is backwards compatibility code for preserving the old
+    // index name format during a rename table, the actual table rename is done
+    // inplace and then these indexes are renamed separately.
+    // When a failed move is rolled back, the index that was not moved is
+    // already in the database the table returns to.
+    if (!my_strcasecmp(system_charset_info, index_el.database,
+                       NDB_SYSTEM_DATABASE) ||
+        my_strcasecmp(system_charset_info, index_el.database, old_dbname)) {
+      continue;
+    }
+    const NdbDictionary::Index *index =
+        dict->getIndexGlobal(index_el.name, *orig_tab);
+    if (!index) {
+      const NdbError ndb_error = dict->getNdbError();
+      thd_ndb->push_warning("Failed to move index with old name");
+      ERR_RETURN(ndb_error);
+    }
+    // createIndex() writes into the column definitions of the index it is
+    // given, the shared cached object, so the reference is released with
+    // invalidation.
+    const auto release_index = create_scope_guard(
+        [dict, index] { dict->removeIndexGlobal(*index, 1 /*invalidate*/); });
+    Ndb_schema_trans_guard schema_trans(thd_ndb, dict);
+    if (!schema_trans.begin_trans()) {
+      thd_ndb->push_warning("Failed to move index with old name");
+      return HA_ERR_INTERNAL_ERROR;
+    }
+    DBUG_PRINT("info",
+               ("Moving index %s/%s", index_el.database, index->getName()));
+    // Create the same "old" index on new tab and drop the old one. If either
+    // fails, the guard aborts the schema transaction, which undoes both.
+    if (dict->createIndex(*index, new_tab) != 0 ||
+        dict->dropIndexGlobal(*index) != 0) {
+      const NdbError ndb_error = dict->getNdbError();
+      thd_ndb->push_warning("Failed to move index with old name");
+      ERR_RETURN(ndb_error);
+    }
+    if (!schema_trans.commit_trans()) {
+      thd_ndb->push_warning("Failed to move index with old name");
+      return HA_ERR_INTERNAL_ERROR;
+    }
+  }
+  return 0;
+}
+
 int rename_table_impl(THD *thd, Ndb *ndb,
                       Ndb_schema_dist_client *schema_dist_client,
                       const NdbDictionary::Table *orig_tab,
@@ -11156,7 +11219,17 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     // When moving tables between databases the indexes need to be
     // recreated, save list of indexes before rename to allow
     // them to be recreated afterwards
-    dict->listIndexes(index_list, *orig_tab);
+    if (dict->listIndexes(index_list, *orig_tab) != 0) {
+      // A rollback still renames the table back: the index of a failed move
+      // is already in the database the table returns to.
+      const Ndb_DDL_transaction_ctx *ctx =
+          thd_ndb->get_ddl_transaction_ctx(false);
+      if (ctx == nullptr || !ctx->rollback_in_progress()) {
+        ERR_RETURN(dict->getNdbError());
+      }
+      thd_ndb->push_ndb_error_warning(dict->getNdbError());
+      index_list.clear();
+    }
   }
 
   // Change current database to that of target table
@@ -11291,6 +11364,13 @@ int rename_table_impl(THD *thd, Ndb *ndb,
                               from, to, orig_sdi);
   }
 
+  // Before the rename is distributed to the other MySQL servers and mock
+  // tables are resolved: a failure here is rolled back.
+  if (const int error = move_old_format_indexes(
+          thd_ndb, dict, index_list, old_dbname, orig_tab, new_tab)) {
+    return error;
+  }
+
   ndb_fk_util_resolve_mock_tables(thd, ndb, new_dbname, new_tabname);
 
   /* handle old table */
@@ -11413,36 +11493,6 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     }
   }
 
-  for (unsigned i = 0; i < index_list.count; i++) {
-    NDBDICT::List::Element &index_el = index_list.elements[i];
-    // NOTE! This is backwards compatibility code for preserving the old
-    // index name format during a rename table, the actual table rename is done
-    // inplace and then these indexes are renamed separately.
-    // Recreate any indexes not stored in the system database
-    if (my_strcasecmp(system_charset_info, index_el.database,
-                      NDB_SYSTEM_DATABASE)) {
-      // Get old index
-      const NdbDictionary::Index *index =
-          dict->getIndexGlobal(index_el.name, *orig_tab);
-      if (!index) {
-        // Could not open the old index, push warning and then skip
-        // create new and drop old index.
-        thd_ndb->push_ndb_error_warning(dict->getNdbError());
-        thd_ndb->push_warning("Failed to move index with old name");
-        assert(false);
-      } else {
-        DBUG_PRINT("info", ("Creating index %s/%s", index_el.database,
-                            index->getName()));
-        // Create the same "old" index on new tab
-        dict->createIndex(*index, new_tab);
-        DBUG_PRINT("info", ("Dropping index %s/%s", index_el.database,
-                            index->getName()));
-        // Drop old index
-        dict->dropIndexGlobal(*index);
-        dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
-      }
-    }
-  }
   return 0;
 }
 
