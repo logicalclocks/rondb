@@ -1157,6 +1157,13 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
 
  private:
   NdbTableImpl *fetchGlobalTableImplRef(const GlobalCacheInitObject &obj);
+  /**
+   * Puts tab, fetched with fetchGlobalTableImplRef(), into the local cache,
+   * whose entry releases the global reference later. If that fails, releases
+   * it and returns nullptr with error 4000.
+   */
+  Ndb_local_table_info *putLocal(const BaseString &internalName,
+                                 NdbTableImpl *tab, Uint32 data_size);
   // The lookups of getIndexGlobal() and getIndex() under one internal name.
   NdbIndexImpl *getIndexGlobalByName(const BaseString &internalIndexName,
                                      const char *indexName,
@@ -1442,18 +1449,26 @@ inline Ndb_local_table_info *NdbDictionaryImpl::get_local_table_info(
   }
   if (info == nullptr) {
     NdbTableImpl *tab = fetchGlobalTableImplRef(InitTable(internalTableName));
-    if (tab) {
-      info = Ndb_local_table_info::create(tab, m_local_table_data_size);
-      if (info) {
-        m_localHash.put(internalTableName, info);
-      } else {
-        // Only a local entry releases the reference later.
-        releaseTableGlobal(*tab, 0);
-        m_error.code = 4000;
-      }
-    }
+    if (tab) info = putLocal(internalTableName, tab, m_local_table_data_size);
   }
   DBUG_RETURN(info);  // autoincrement already initialized
+}
+
+inline Ndb_local_table_info *NdbDictionaryImpl::putLocal(
+    const BaseString &internalName, NdbTableImpl *tab, Uint32 data_size) {
+  auto release =
+      create_scope_guard([this, tab] { releaseTableGlobal(*tab, 0); });
+  Ndb_local_table_info *info = Ndb_local_table_info::create(tab, data_size);
+  if (info == nullptr) {
+    m_error.code = 4000;
+    return nullptr;
+  }
+  auto destroy =
+      create_scope_guard([info] { Ndb_local_table_info::destroy(info); });
+  m_localHash.put(internalName, info);
+  destroy.release();
+  release.release();
+  return info;
 }
 
 class InitIndex : public GlobalCacheInitObject {
@@ -1621,14 +1636,8 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexByName(
         InitIndex(internal_indexname, index_name, prim));
     if (tab == nullptr) return nullptr;
 
-    info = Ndb_local_table_info::create(tab, 0);
-    if (info == nullptr) {
-      // Only a local entry releases the reference later.
-      releaseTableGlobal(*tab, 0);
-      m_error.code = 4000;
-      return nullptr;
-    }
-    m_localHash.put(internal_indexname, info);
+    info = putLocal(internal_indexname, tab, 0);
+    if (info == nullptr) return nullptr;
   } else
     tab = info->m_table_impl;
 

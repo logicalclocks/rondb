@@ -3128,20 +3128,22 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   m_globalHash->unlock();
 
   if (impl == nullptr) {
-    if (error == 0)
-    {
-      impl = m_receiver.getTable(obj.m_name);
-      if (impl == 0)
-      {
-        m_error.code = m_receiver.m_error.code;
-      }
-    }
-    else
+    // Other threads wait for this name until the put() below, so complete it
+    // also when the fetch or init throws.
+    auto unblock_waiters = create_scope_guard([this, &obj] {
+      m_globalHash->lock();
+      m_globalHash->put(obj.m_name, nullptr);
+      m_globalHash->unlock();
+    });
+    std::unique_ptr<NdbTableImpl> fetched;
+    if (error == 0) {
+      fetched.reset(m_receiver.getTable(obj.m_name));
+      if (!fetched) m_error.code = m_receiver.m_error.code;
+    } else
       m_error.code = 4000;
-    if (impl != nullptr && (obj.init(this, *impl))) {
-      delete impl;
-      impl = nullptr;
-    }
+    if (fetched && obj.init(this, *fetched)) fetched.reset();
+    unblock_waiters.release();
+    impl = fetched.release();
     m_globalHash->lock();
     m_globalHash->put(obj.m_name, impl);
     m_globalHash->unlock();
