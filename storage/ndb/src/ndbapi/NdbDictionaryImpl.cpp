@@ -3123,9 +3123,17 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   NdbTableImpl *impl;
   int error = 0;
 
-  m_globalHash->lock();
-  impl = m_globalHash->get(obj.m_name, &error);
-  m_globalHash->unlock();
+  {
+    m_globalHash->lock();
+    const auto unlock =
+        create_scope_guard([this] { m_globalHash->unlock(); });
+    impl = m_globalHash->get(obj.m_name, &error);
+  }
+  if (error != 0) {
+    // get() failed to allocate and reserved nothing, so there is no put().
+    m_error.code = 4000;
+    DBUG_RETURN(nullptr);
+  }
 
   if (impl == nullptr) {
     // Other threads wait for this name until the put() below, so complete it
@@ -3135,13 +3143,11 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
       m_globalHash->put(obj.m_name, nullptr);
       m_globalHash->unlock();
     });
-    std::unique_ptr<NdbTableImpl> fetched;
-    if (error == 0) {
-      fetched.reset(m_receiver.getTable(obj.m_name));
-      if (!fetched) m_error.code = m_receiver.m_error.code;
-    } else
-      m_error.code = 4000;
-    if (fetched && obj.init(this, *fetched)) fetched.reset();
+    std::unique_ptr<NdbTableImpl> fetched(m_receiver.getTable(obj.m_name));
+    if (!fetched)
+      m_error.code = m_receiver.m_error.code;
+    else if (obj.init(this, *fetched))
+      fetched.reset();
     unblock_waiters.release();
     impl = fetched.release();
     m_globalHash->lock();
