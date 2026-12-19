@@ -11936,6 +11936,7 @@ static void clear_legacy_privilege_table_from_dictionary_cache(
     for (unsigned i = 0; i < index_list.count; i++) {
       const NdbDictionary::Index *index =
           dict->getIndexGlobal(index_list.elements[i].name, *tab);
+      if (index == nullptr) continue;  // RONDB-1183: nothing to remove
       dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
     }
   }

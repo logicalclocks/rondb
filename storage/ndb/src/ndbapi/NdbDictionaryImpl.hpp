@@ -818,6 +818,9 @@ class NdbDictInterface {
                           bool fullyQualifiedNames);
 
   NdbTableImpl *getTable(int tableId);
+  // RONDB-1183: the version of the table with the id, read from the
+  // dictionary without its columns. Returns 0, or -1 with m_error set.
+  int getTableVersion(int tableId, Uint32 &version);
   NdbTableImpl *getTable(const BaseString &name);
   NdbTableImpl *getTable(class NdbApiSignal *signal, LinearSectionPtr ptr[3],
                          Uint32 noOfSections);
@@ -1042,6 +1045,21 @@ class NdbDictionaryImpl : public NdbDictionary::Dictionary {
       const BaseString &internalTableName);
   NdbIndexImpl *getIndex(const char *indexName, const char *tableName);
   NdbIndexImpl *getIndex(const char *indexName, const NdbTableImpl &prim);
+  /**
+   * RONDB-1183: an index is fetched by the id of the table it indexes, and
+   * table ids are reused. Called after an index fetch: returns 0 if the table
+   * with prim's id is still prim, so that the fetched index is prim's.
+   * Otherwise sets m_error to 241 (prim was dropped or recreated) or to the
+   * error of the lookup, and returns that code. Makes one GET_TABINFOREQ, and
+   * reads only the table part of the reply.
+   */
+  int checkIndexPrimaryTable(const NdbTableImpl &prim);
+  /**
+   * Marks prim Invalid in the global cache, as the report of its drop does,
+   * when a lookup has shown that prim is not the current definition of its
+   * table. A lookup of the table by name then fetches it again.
+   */
+  void invalidateStaleTable(const NdbTableImpl &prim);
   NdbEventImpl *getEvent(const char *eventName, NdbTableImpl * = nullptr);
   NdbEventImpl *getBlobEvent(const NdbEventImpl &ev, uint col_no);
 
@@ -1416,6 +1434,10 @@ inline Ndb_local_table_info *NdbDictionaryImpl::get_local_table_info(
       info = Ndb_local_table_info::create(tab, m_local_table_data_size);
       if (info) {
         m_localHash.put(internalTableName, info);
+      } else {
+        // RONDB-1186: no local cache entry took over the reference to tab
+        releaseTableGlobal(*tab, 0);
+        m_error.code = 4000;
       }
     }
   }
@@ -1436,6 +1458,10 @@ class InitIndex : public GlobalCacheInitObject {
   int init(NdbDictionaryImpl *dict, NdbTableImpl &tab) const override {
     DBUG_ENTER("InitIndex::init");
     assert(tab.m_indexType != NdbDictionary::Object::TypeUndefined);
+    // RONDB-1183: the index is built against m_prim below, and its table id
+    // and version are copied from m_prim, so check first that it is m_prim's.
+    const int error = dict->checkIndexPrimaryTable(m_prim);
+    if (error != 0) DBUG_RETURN(error);
     /**
      * Create index impl
      */
@@ -1451,13 +1477,18 @@ class InitIndex : public GlobalCacheInitObject {
       /* Finally, create default NdbRecord for this index */
       DBUG_RETURN(dict->createDefaultNdbRecord(&tab, &m_prim));
     }
-    DBUG_RETURN(1);
+    // RONDB-1183: the index has a column that m_prim lacks, so m_prim is an
+    // older definition of the table (or an allocation failed).
+    dict->invalidateStaleTable(m_prim);
+    dict->m_error.code = 241;  // Invalid schema object version
+    DBUG_RETURN(241);
   }
 };
 
 inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *index_name,
                                                        NdbTableImpl &ndbtab) {
   DBUG_ENTER("NdbDictionaryImpl::getIndexGlobal");
+  m_error.code = 0;  // RONDB-1187: the code below picks the path
 
   const BaseString internal_indexname(
       NdbIndexImpl::internal_index_name(&ndbtab, index_name));
@@ -1479,7 +1510,12 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *index_name,
     }
     break;
   }
-  {
+  // Two cached indexes in a row that are not ndbtab's
+  if (retry == 0) m_error.code = 241;  // Invalid schema object version
+  // RONDB-1187: only an index that is not defined under the current name
+  // format can exist under the old one. Any other error, such as a
+  // dictionary timeout (4008), is the result of the lookup.
+  if (m_error.code == 723) {
     // Index not found, try old format
     const BaseString old_internal_indexname(
         NdbIndexImpl::old_internal_index_name(&ndbtab, index_name));
@@ -1565,6 +1601,7 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
 
 inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
                                                  const NdbTableImpl &prim) {
+  m_error.code = 0;  // RONDB-1187: the code below picks the path
   const BaseString internal_indexname(
       NdbIndexImpl::internal_index_name(&prim, index_name));
 
@@ -1587,7 +1624,12 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
     if (!tab) goto retry;
 
     info = Ndb_local_table_info::create(tab, 0);
-    if (!info) goto retry;
+    if (!info) {
+      // RONDB-1186: no local cache entry took over the reference to tab
+      releaseTableGlobal(*tab, 0);
+      m_error.code = 4000;
+      return nullptr;
+    }
     m_localHash.put(internal_indexname, info);
   } else
     tab = info->m_table_impl;
@@ -1626,6 +1668,13 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
   }
 
 retry:
+  // RONDB-1187: only an index that is not defined under the current name
+  // format can exist under the old one. Any other error, such as a
+  // dictionary timeout (4008), is the result of the lookup.
+  if (m_error.code != 723) {
+    if (m_error.code == 0) m_error.code = 4243;
+    return nullptr;
+  }
   // Index not found, try old format
   const BaseString old_internal_indexname(
       NdbIndexImpl::old_internal_index_name(&prim, index_name));

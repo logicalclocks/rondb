@@ -25,6 +25,7 @@
 */
 
 #include <../../include/kernel/ndb_limits.h>
+#include <../../include/kernel/kernel_types.h>
 #include <../../include/kernel/trigger_definitions.h>
 #include <NdbEnv.h>
 #include <NdbHost.h>
@@ -11245,6 +11246,291 @@ done:
   return result;
 }
 
+/*
+ * Creates a copy of the test table named <table>_<suffix>, with an ordered
+ * index <table>_<suffix>_idx on its primary key columns. Fills in the table
+ * and index definitions.
+ */
+static bool createTableWithIndex(NDBT_Context *ctx,
+                                 NdbDictionary::Dictionary *dict,
+                                 const char *suffix, NdbDictionary::Table &tab,
+                                 NdbDictionary::Index &idx) {
+  char name[256];
+  tab = *ctx->getTab();
+  BaseString::snprintf(name, sizeof(name), "%s_%s", tab.getName(), suffix);
+  tab.setName(name);
+  dict->dropTable(tab.getName());
+  if (dict->createTable(tab) != 0) {
+    g_err << "createTable " << tab.getName() << ": " << dict->getNdbError()
+          << endl;
+    return false;
+  }
+  BaseString::snprintf(name, sizeof(name), "%s_idx", tab.getName());
+  idx.setName(name);
+  idx.setType(NdbDictionary::Index::OrderedIndex);
+  idx.setTable(tab.getName());
+  idx.setStoredIndex(false);
+  for (Uint32 i = 0; i < (Uint32)tab.getNoOfColumns(); i++) {
+    const NdbDictionary::Column *col = tab.getColumn(i);
+    if (col->getPrimaryKey()) idx.addIndexColumn(col->getName());
+  }
+  if (dict->createIndex(idx) != 0) {
+    g_err << "createIndex " << idx.getName() << ": " << dict->getNdbError()
+          << endl;
+    dict->dropTable(tab.getName());
+    return false;
+  }
+  return true;
+}
+
+/*
+ * RONDB-1187: a dictionary timeout on the lookup of an index by its current
+ * internal name is the result of the lookup. Before the fix the lookup went
+ * on to the old index name format, found nothing there (723) and reported
+ * 4243 "Index not found". Error insert 6229 delays every GET_TABINFOREQ for
+ * an index by its current name, and DBUG keyword ndb_dictsignal_timeout makes
+ * the NDB API give up waiting after 1 s.
+ */
+int runIndexLookupTimeout(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbRestarter restarter;
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dict, "tmo", tab, idx)) return NDBT_FAILED;
+
+  int result = NDBT_FAILED;
+  int localError = 0;
+  int globalError = 0;
+  const NdbDictionary::Index *pIdx = nullptr;
+  const NdbDictionary::Index *pGlobalIdx = nullptr;
+  // Only the index lookups below may wait for the data nodes.
+  const NdbDictionary::Table *pTab = dict->getTable(tab.getName());
+  if (pTab == nullptr) {
+    g_err << "getTable: " << dict->getNdbError() << endl;
+    goto cleanup;
+  }
+  dict->invalidateIndex(idx.getName(), tab.getName());
+
+  if (restarter.insertErrorInAllNodes(6229) != 0) {
+    g_err << "Failed to insert error 6229" << endl;
+    goto cleanup;
+  }
+  DBUG_SET_INITIAL("+d,ndb_dictsignal_timeout");
+  pIdx = dict->getIndex(idx.getName(), tab.getName());
+  localError = dict->getNdbError().code;
+  pGlobalIdx = dict->getIndexGlobal(idx.getName(), *pTab);
+  globalError = dict->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_dictsignal_timeout");
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    g_err << "Failed to clear error 6229" << endl;
+    goto cleanup;
+  }
+
+  if (pIdx != nullptr || localError != 4008) {
+    g_err << "getIndex: expected error 4008, got "
+          << (pIdx ? "the index, error " : "error ") << localError << endl;
+    goto cleanup;
+  }
+  if (pGlobalIdx != nullptr || globalError != 4008) {
+    g_err << "getIndexGlobal: expected error 4008, got "
+          << (pGlobalIdx ? "the index, error " : "error ") << globalError << endl;
+    goto cleanup;
+  }
+  if (dict->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex after the timeout: " << dict->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  DBUG_SET_INITIAL("-d,ndb_dictsignal_timeout");
+  restarter.insertErrorInAllNodes(0);
+  if (pGlobalIdx != nullptr) dict->removeIndexGlobal(*pGlobalIdx, 0);
+  dict->dropIndex(idx.getName(), tab.getName());
+  dict->dropTable(tab.getName());
+  return result;
+}
+
+/*
+ * RONDB-1183: an index is fetched by the id of the table it indexes
+ * (sys/def/<table id>/<index name>), and table ids are reused. Ndb A holds
+ * the table, Ndb B drops it and creates a table of the same name, which
+ * gets the same id, with an index of the same name. A's lookups of the
+ * index through the old table must fail with 241 rather than return the new
+ * table's index, through getIndexGlobal() and through getIndex().
+ */
+int runIndexOnReusedTableId(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndbA = GETNDB(step);
+  NdbDictionary::Dictionary *dA = ndbA->getDictionary();
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dA, "reuse", tab, idx)) return NDBT_FAILED;
+
+  Ndb ndbB(&ctx->m_cluster_connection, ndbA->getDatabaseName());
+  if (ndbB.init() != 0) {
+    g_err << "second Ndb init: " << ndbB.getNdbError() << endl;
+    dA->dropTable(tab.getName());
+    return NDBT_FAILED;
+  }
+  NdbDictionary::Dictionary *dB = ndbB.getDictionary();
+  Vector<BaseString> fillers;
+  int result = NDBT_FAILED;
+  const NdbDictionary::Index *pIdx = nullptr;
+  const NdbDictionary::Table *pNew = nullptr;
+  const NdbDictionary::Table *pOld = dA->getTableGlobal(tab.getName());
+  const NdbDictionary::Table *pOldLocal = dA->getTable(tab.getName());
+  if (pOld == nullptr || pOldLocal == nullptr) {
+    g_err << "getTable: " << dA->getNdbError() << endl;
+    goto cleanup;
+  }
+  if (dB->dropTable(tab.getName()) != 0) {
+    g_err << "dropTable: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+  // Dbdict gives a new object the lowest free id: fill the free ids below
+  // the dropped table's with other tables until the new table gets its id.
+  for (int i = 0; pNew == nullptr && i < 50; i++) {
+    if (dB->createTable(tab) != 0) {
+      g_err << "createTable: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    const NdbDictionary::Table *t = dB->getTable(tab.getName());
+    if (t == nullptr) {
+      g_err << "getTable of the new table: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    if (t->getObjectId() == pOld->getObjectId()) {
+      pNew = t;
+      break;
+    }
+    if (t->getObjectId() > pOld->getObjectId()) {
+      g_err << "the new table got id " << t->getObjectId() << ", above "
+            << pOld->getObjectId() << endl;
+      goto cleanup;
+    }
+    if (dB->dropTable(tab.getName()) != 0) {
+      g_err << "dropTable: " << dB->getNdbError() << endl;
+      goto cleanup;
+    }
+    NdbDictionary::Table filler = tab;
+    BaseString name;
+    name.assfmt("%s_fill%d", tab.getName(), i);
+    filler.setName(name.c_str());
+    if (dB->createTable(filler) != 0) {
+      g_err << "createTable " << name.c_str() << ": " << dB->getNdbError()
+            << endl;
+      goto cleanup;
+    }
+    fillers.push_back(name);
+  }
+  if (pNew == nullptr) {
+    g_err << "the new table never got id " << pOld->getObjectId() << endl;
+    goto cleanup;
+  }
+  if (table_version_major(pNew->getObjectVersion()) ==
+      table_version_major(pOld->getObjectVersion())) {
+    g_err << "the new table has the old table's version" << endl;
+    goto cleanup;
+  }
+  if (dB->createIndex(idx) != 0) {
+    g_err << "createIndex: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+
+  pIdx = dA->getIndexGlobal(idx.getName(), *pOld);
+  if (pIdx != nullptr || dA->getNdbError().code != 241) {
+    g_err << "getIndexGlobal through the dropped table: expected error 241, "
+          << "got " << (pIdx ? "an index, error " : "error ")
+          << dA->getNdbError().code << endl;
+    goto cleanup;
+  }
+  if (dA->getIndex(idx.getName(), *pOldLocal) != nullptr ||
+      dA->getNdbError().code != 241) {
+    g_err << "getIndex through the dropped table: expected error 241, got "
+          << dA->getNdbError().code << endl;
+    goto cleanup;
+  }
+  if (dB->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex through the new table: " << dB->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  if (pIdx != nullptr) dA->removeIndexGlobal(*pIdx, 0);
+  if (pOld != nullptr) dA->removeTableGlobal(*pOld, 0);
+  dB->dropTable(tab.getName());
+  for (unsigned i = 0; i < fillers.size(); i++)
+    dB->dropTable(fillers[i].c_str());
+  return result;
+}
+
+/*
+ * RONDB-1186: when the local cache entry for a fetched table or index cannot
+ * be allocated, getTable() and getIndex() fail with 4000 and release the
+ * reference they took in the global cache. getIndex() went on to the old
+ * index name format and reported 4243 before. DBUG keyword
+ * ndb_local_table_info_alloc_fail fails the allocation; a new Ndb has an
+ * empty local cache. Once the keyword is cleared, the same Ndb finds both.
+ */
+int runLocalCacheAllocFailure(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dict, "alloc", tab, idx)) return NDBT_FAILED;
+
+  int result = NDBT_FAILED;
+  int tableError = 0;
+  int indexError = 0;
+  const NdbDictionary::Table *pTab = nullptr;
+  const NdbDictionary::Index *pIdx = nullptr;
+  Ndb ndb(&ctx->m_cluster_connection, pNdb->getDatabaseName());
+  NdbDictionary::Dictionary *d = ndb.getDictionary();
+  if (ndb.init() != 0) {
+    g_err << "Ndb init: " << ndb.getNdbError() << endl;
+    goto cleanup;
+  }
+
+  DBUG_SET_INITIAL("+d,ndb_local_table_info_alloc_fail");
+  pTab = d->getTable(tab.getName());
+  tableError = d->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  if (pTab != nullptr || tableError != 4000) {
+    g_err << "getTable: expected error 4000, got "
+          << (pTab ? "the table, error " : "error ") << tableError << endl;
+    goto cleanup;
+  }
+  if (d->getTable(tab.getName()) == nullptr) {
+    g_err << "getTable after the failure: " << d->getNdbError() << endl;
+    goto cleanup;
+  }
+
+  // The table is in the local cache now, so only the index entry is
+  // allocated.
+  DBUG_SET_INITIAL("+d,ndb_local_table_info_alloc_fail");
+  pIdx = d->getIndex(idx.getName(), tab.getName());
+  indexError = d->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  if (pIdx != nullptr || indexError != 4000) {
+    g_err << "getIndex: expected error 4000, got "
+          << (pIdx ? "the index, error " : "error ") << indexError << endl;
+    goto cleanup;
+  }
+  if (d->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex after the failure: " << d->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  dict->dropIndex(idx.getName(), tab.getName());
+  dict->dropTable(tab.getName());
+  return result;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -11698,6 +11984,21 @@ TESTCASE("InvalidateParkedByPointer",
          "parked (RONDB-1092) dictionary object releases exactly its own "
          "reference and leaves the current incarnation cached") {
   INITIALIZER(runInvalidateParkedByPointer);
+}
+TESTCASE("IndexLookupTimeout",
+         "RONDB-1187: a dictionary timeout on an index lookup is reported "
+         "as 4008, not as a missing index") {
+  INITIALIZER(runIndexLookupTimeout);
+}
+TESTCASE("IndexOnReusedTableId",
+         "RONDB-1183: an index lookup through a dropped table fails with "
+         "241 after a new table got its id and an index of the same name") {
+  INITIALIZER(runIndexOnReusedTableId);
+}
+TESTCASE("LocalCacheAllocFailure",
+         "RONDB-1186: getTable() and getIndex() fail with 4000 when the "
+         "local cache entry cannot be allocated, and work afterwards") {
+  INITIALIZER(runLocalCacheAllocFailure);
 }
 NDBT_TESTSUITE_END(testDict)
 

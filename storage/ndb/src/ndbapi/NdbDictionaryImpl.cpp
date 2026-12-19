@@ -3125,6 +3125,12 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   impl = m_globalHash->get(obj.m_name, &error);
   m_globalHash->unlock();
 
+  if (error != 0) {
+    // RONDB-1186: get() failed to allocate and reserved nothing, so the
+    // put() below would abort.
+    m_error.code = 4000;
+    DBUG_RETURN(nullptr);
+  }
   if (impl == nullptr) {
     if (error == 0)
     {
@@ -3146,6 +3152,38 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   }
 
   DBUG_RETURN(impl);
+}
+
+int NdbDictionaryImpl::checkIndexPrimaryTable(const NdbTableImpl &prim) {
+  DBUG_ENTER("NdbDictionaryImpl::checkIndexPrimaryTable");
+  Uint32 version;
+  if (m_receiver.getTableVersion(prim.m_id, version) != 0) {
+    const int code = m_receiver.m_error.code;
+    // 709 and 723: no table has prim's id any more.
+    if (code == 709 || code == 723) invalidateStaleTable(prim);
+    m_error.code = (code == 0 || code == 709 || code == 723) ? 241 : code;
+    DBUG_RETURN(m_error.code);
+  }
+  // A recreated table changes the major version, an online alter only the
+  // minor one.
+  if (table_version_major(version) != table_version_major(prim.m_version)) {
+    invalidateStaleTable(prim);
+    m_error.code = 241;  // Invalid schema object version
+    DBUG_RETURN(m_error.code);
+  }
+  DBUG_RETURN(0);
+}
+
+void NdbDictionaryImpl::invalidateStaleTable(const NdbTableImpl &prim) {
+  DBUG_ENTER("NdbDictionaryImpl::invalidateStaleTable");
+  DBUG_PRINT("enter", ("internal_name: %s", prim.m_internalName.c_str()));
+  // Only the cached table with prim's id and version is marked. The object
+  // stays until its last reference is released, as after a drop report.
+  m_globalHash->lock();
+  m_globalHash->alter_table_rep(prim.m_internalName, prim.m_id, prim.m_version,
+                                false);
+  m_globalHash->unlock();
+  DBUG_VOID_RETURN;
 }
 
 void NdbDictionaryImpl::putTable(NdbTableImpl *impl) {
@@ -3589,6 +3627,54 @@ NdbTableImpl *NdbDictInterface::getTable(int tableId) {
   tSignal.theLength = GetTabInfoReq::SignalLength;
 
   return getTable(&tSignal, nullptr, 0);
+}
+
+/*
+  RONDB-1183: get the version of a table using table id as the reference
+
+  DESCRIPTION
+    Sends a GET_TABINFOREQ signal containing the table id, and reads only
+    the table part of the reply: no columns, no hash map.
+ */
+int NdbDictInterface::getTableVersion(int tableId, Uint32 &version) {
+  NdbApiSignal tSignal(m_reference);
+  GetTabInfoReq *req = CAST_PTR(GetTabInfoReq, tSignal.getDataPtrSend());
+
+  req->senderRef = m_reference;
+  req->senderData = m_tx.nextRequestId();
+  req->requestType = GetTabInfoReq::RequestById | GetTabInfoReq::LongSignalConf;
+  req->tableId = tableId;
+  req->schemaTransId = m_tx.transId();
+  tSignal.theReceiversBlockNumber = DBDICT;
+  tSignal.theVerId_signalNumber = GSN_GET_TABINFOREQ;
+  tSignal.theLength = GetTabInfoReq::SignalLength;
+
+  int errCodes[] = {GetTabInfoRef::Busy, 0};
+  int timeout = DICT_SHORT_WAITFOR_TIMEOUT;
+  DBUG_EXECUTE_IF("ndb_dictsignal_timeout", { timeout = 1000; });
+  if (dictSignal(&tSignal, nullptr, 0,
+                 -1,  // any node
+                 WAIT_GET_TAB_INFO_REQ, timeout, 100, errCodes) != 0)
+    return -1;
+
+  DictTabInfo::Table *tableDesc =
+      (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table));
+  if (tableDesc == nullptr) {
+    m_error.code = 4000;
+    return -1;
+  }
+  tableDesc->init();
+  SimplePropertiesLinearReader it((const Uint32 *)m_buffer.get_data(),
+                                  m_buffer.length() / 4);
+  const SimpleProperties::UnpackStatus status = SimpleProperties::unpack(
+      it, tableDesc, DictTabInfo::TableMapping, DictTabInfo::TableMappingSize);
+  version = tableDesc->TableVersion;
+  free(tableDesc);
+  if (status != SimpleProperties::Break) {
+    m_error.code = 703;  // Invalid table format
+    return -1;
+  }
+  return 0;
 }
 
 /*
@@ -5250,7 +5336,11 @@ int NdbDictionaryImpl::dropTable(const char *name) {
   const int ret = dropTable(*tab);
   // If table stored in cache is incompatible with the one in the kernel,
   // clear the cache and try again
-  if (ret == INCOMPATIBLE_VERSION) {
+  // RONDB-1183: likewise when the lookup of one of its indexes has found the
+  // table in the cache to be stale (241) and marked it Invalid
+  if (ret == INCOMPATIBLE_VERSION ||
+      (ret == -1 && m_error.code == 241 &&
+       tab->m_status == NdbDictionary::Object::Invalid)) {
     DBUG_PRINT("info", ("INCOMPATIBLE_VERSION internal_name: %s",
                         tab->m_internalName.c_str()));
     m_localHash.drop(tab->m_internalName);
