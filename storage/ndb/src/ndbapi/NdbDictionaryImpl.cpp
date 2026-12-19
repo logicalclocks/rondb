@@ -2594,38 +2594,6 @@ const char *NdbIndexImpl::getTableName() const { return m_tableName.c_str(); }
 
 const NdbTableImpl *NdbIndexImpl::getIndexTable() const { return m_table; }
 
-const BaseString NdbIndexImpl::old_internal_index_name(
-    const NdbTableImpl *table, const char *index_name) {
-  BaseString ret;
-  DBUG_TRACE;
-  DBUG_PRINT("enter", ("index_name: %s", index_name));
-
-  if (!table) {
-    DBUG_PRINT("error", ("!table"));
-    return ret;
-  }
-
-  DBUG_PRINT("info", ("table_id: %d", table->m_id));
-
-  // The old index name format uses same database and schema as the table, get
-  // them from table
-  char dbname[MAX_TAB_NAME_SIZE];
-  char schemaname[MAX_TAB_NAME_SIZE];
-  if (table->getDbName(dbname, sizeof(dbname)) != 0 ||
-      table->getSchemaName(schemaname, sizeof(schemaname)) != 0) {
-    assert(false);
-    return ret;
-  }
-
-  // Old internal index name format <db>/<schema>/<tabid>/<index_name>
-  ret.assfmt("%s%c%s%c%d%c%s", dbname, table_name_separator, schemaname,
-             table_name_separator, table->m_id, table_name_separator,
-             index_name);
-
-  DBUG_PRINT("exit", ("internal_name: %s", ret.c_str()));
-  return ret;
-}
-
 const BaseString NdbIndexImpl::internal_index_name(const NdbTableImpl *table,
                                                    const char *index_name) {
   BaseString ret;
@@ -2635,11 +2603,6 @@ const BaseString NdbIndexImpl::internal_index_name(const NdbTableImpl *table,
   if (!table) {
     DBUG_PRINT("error", ("!table"));
     return ret;
-  }
-
-  // Force use of old format if requested by DBUG keyword
-  if (DBUG_EVALUATE_IF("ndb_index_old_name_format", true, false)) {
-    return old_internal_index_name(table, index_name);
   }
 
   DBUG_PRINT("info", ("table_id: %d", table->m_id));

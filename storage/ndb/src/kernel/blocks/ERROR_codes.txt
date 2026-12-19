@@ -1108,7 +1108,7 @@ Dbdict:
 6222 Delay CREATE_HASH_MAP_REQ indefinitely
 6223 Only send SCHEMA_TRANS_IMPL_REQ to self preparatory to crashing
 6228 Exercise SUB_START_REQ signal handler version compatibility
-6229 Delay GET_TABINFOREQ processing indefinitely for an index by its current
+6229 Delay GET_TABINFOREQ processing indefinitely for an index by its
      internal name (sys/def/<table id>/<index name>) only
 
 Dbtup:

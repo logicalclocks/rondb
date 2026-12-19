@@ -12361,7 +12361,7 @@ void Dbdict::execGET_TABINFOREQ(Signal *signal) {
     return;
   }
   if (ERROR_INSERTED(6229)) {
-    // Delay only the requests for an index by its current internal name,
+    // Delay only the requests for an index by its internal name,
     // sys/def/<table id>/<index name>. The section stays with the signal.
     const GetTabInfoReq *req = (const GetTabInfoReq *)signal->getDataPtr();
     bool delay = false;

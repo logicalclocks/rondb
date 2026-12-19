@@ -11284,12 +11284,12 @@ static bool createTableWithIndex(NDBT_Context *ctx,
 }
 
 /*
- * RONDB-1187: a dictionary timeout on the lookup of an index by its current
- * internal name is the result of the lookup. Before the fix the lookup went
- * on to the old index name format, found nothing there (723) and reported
- * 4243 "Index not found". Error insert 6229 delays every GET_TABINFOREQ for
- * an index by its current name, and DBUG keyword ndb_dictsignal_timeout makes
- * the NDB API give up waiting after 1 s.
+ * RONDB-1187: a dictionary timeout on the lookup of an index is the result of
+ * the lookup. Before the fix the lookup went on to a second request, under
+ * the index name format used before 5.1.12 (since removed), found nothing
+ * there (723) and reported 4243 "Index not found". Error insert 6229 delays
+ * every GET_TABINFOREQ for an index by its internal name, and DBUG keyword
+ * ndb_dictsignal_timeout makes the NDB API give up waiting after 1 s.
  */
 int runIndexLookupTimeout(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = GETNDB(step);
@@ -11469,10 +11469,11 @@ cleanup:
 /*
  * RONDB-1186: when the local cache entry for a fetched table or index cannot
  * be allocated, getTable() and getIndex() fail with 4000 and release the
- * reference they took in the global cache. getIndex() went on to the old
- * index name format and reported 4243 before. DBUG keyword
- * ndb_local_table_info_alloc_fail fails the allocation; a new Ndb has an
- * empty local cache. Once the keyword is cleared, the same Ndb finds both.
+ * reference they took in the global cache. getIndex() went on to a lookup
+ * under the index name format used before 5.1.12 (since removed) and
+ * reported 4243 before. DBUG keyword ndb_local_table_info_alloc_fail fails
+ * the allocation; a new Ndb has an empty local cache. Once the keyword is
+ * cleared, the same Ndb finds both.
  */
 int runLocalCacheAllocFailure(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = GETNDB(step);
