@@ -5815,7 +5815,11 @@ int NdbDictInterface::create_index_obj_from_table(NdbIndexImpl **dst,
 
     int key_id = primCol->getColumnNo();
     int fill = -1;
-    idx->m_key_ids.fill(key_id + 1, fill);
+    if (idx->m_key_ids.fill(key_id + 1, fill)) {
+      errno = ENOMEM;
+      delete idx;
+      DBUG_RETURN(-1);
+    }
     idx->m_key_ids[key_id] = i;
     col->m_keyInfoPos = key_id;
 
