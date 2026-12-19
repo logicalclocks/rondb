@@ -1472,18 +1472,24 @@ class InitIndex : public GlobalCacheInitObject {
      * Create index impl
      */
     NdbIndexImpl *idx;
-    if (NdbDictInterface::create_index_obj_from_table(&idx, &tab, &m_prim) ==
+    errno = 0;
+    if (NdbDictInterface::create_index_obj_from_table(&idx, &tab, &m_prim) !=
         0) {
-      idx->m_table = &tab;
-      if (!idx->m_externalName.assign(m_index_name) ||
-          !idx->m_internalName.assign(m_name))
-        DBUG_RETURN(4000);
-      tab.m_index = idx;
-
-      /* Finally, create default NdbRecord for this index */
-      DBUG_RETURN(dict->createDefaultNdbRecord(&tab, &m_prim));
+      // Not an allocation failure: the index has a column m_prim lacks, so
+      // m_prim is an older definition of the table.
+      dict->m_error.code = (errno == ENOMEM) ? 4000 : 241;
+      DBUG_RETURN(dict->m_error.code);
     }
-    DBUG_RETURN(1);
+    idx->m_table = &tab;
+    tab.m_index = idx;  // deleted with tab if a step below fails
+    if (!idx->m_externalName.assign(m_index_name) ||
+        !idx->m_internalName.assign(m_name)) {
+      dict->m_error.code = 4000;
+      DBUG_RETURN(4000);
+    }
+
+    /* Finally, create default NdbRecord for this index */
+    DBUG_RETURN(dict->createDefaultNdbRecord(&tab, &m_prim));
   }
 };
 
@@ -1522,6 +1528,7 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *index_name,
     idx = getIndexGlobalByName(
         NdbIndexImpl::old_internal_index_name(&ndbtab, index_name), index_name,
         ndbtab);
+    if (idx != nullptr) m_error.code = 0;
   }
   // Indexes are treated as tables while fetching them from the
   // NdbDictionary. So if an index is not found, the error 723
@@ -1662,6 +1669,7 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndex(const char *index_name,
     idx = getIndexByName(
         NdbIndexImpl::old_internal_index_name(&prim, index_name), index_name,
         prim);
+    if (idx != nullptr) m_error.code = 0;
   }
   // Indexes are treated as tables while fetching them from the
   // NdbDictionary. So if an index is not found, the error 723

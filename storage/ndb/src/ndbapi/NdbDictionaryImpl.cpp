@@ -5764,6 +5764,7 @@ int NdbDictInterface::create_index_obj_from_table(NdbIndexImpl **dst,
     // Copy column definition
     *col = *org;
     if (idx->m_columns.push_back(col)) {
+      errno = ENOMEM;
       delete col;
       delete idx;
       DBUG_RETURN(-1);
