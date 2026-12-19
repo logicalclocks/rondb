@@ -171,6 +171,8 @@ class Restore : public SimulatedBlock {
     bool m_double_lcps_found;
     bool m_found_not_restorable;
     Uint32 m_remove_ctl_file_no;
+    /* Slot of a damaged control file kept because DIH knows a checkpoint. */
+    Uint32 m_damaged_ctl_file_no;
     Uint32 m_old_max_files;
     Uint32 m_num_remove_data_files;
     Uint32 m_remove_data_file_no;
@@ -241,6 +243,7 @@ class Restore : public SimulatedBlock {
   void parse_fragment_footer(Signal *, FilePtr, const Uint32 *, Uint32 len);
   void parse_gcp_entry(Signal *, FilePtr, const Uint32 *, Uint32 len);
   void close_file(Signal *, FilePtr, bool remove_flag = false);
+  void close_damaged_ctl_file(Signal *, FilePtr);
   void nsl_publish_row_ops(FilePtr);
 
   Uint32 calculate_hash(Uint32 tableId,

@@ -1315,7 +1315,8 @@ class Backup : public SimulatedBlock {
   void finish_end_lcp(Signal *, BackupRecordPtr);
   bool check_if_in_page_range(Uint32 part_id, Uint32 start_part,
                               Uint32 num_parts);
-  void lcp_read_ctl_file(Page32Ptr, Uint32, BackupRecordPtr);
+  bool lcp_read_ctl_file(Page32Ptr, Uint32 bytesRead, Uint32 ctlFileNo,
+                         BackupRecordPtr);
   void lcp_write_ctl_file(Signal *, BackupRecordPtr);
   void lcp_write_ctl_file_to_disk(Signal *, BackupFilePtr, Page32Ptr);
   void lcp_init_ctl_file(Page32Ptr pagePtr);

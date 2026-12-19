@@ -1,0 +1,160 @@
+#
+# Test 1: zeros in the free slot beside the usable copy, both layouts
+#
+slot0=ZEROS slot1=ok damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t1a;
+all_rows
+1
+damaged=0
+damaged=0
+DROP TABLE t1a;
+slot0=ok slot1=ZEROS damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t1b;
+all_rows
+1
+damaged=0
+damaged=0
+DROP TABLE t1b;
+#
+# Test 2: DIH knows no checkpoint, a zero file in slot 0, then in slot 1
+#
+slot0=ZEROS slot1=absent damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t2a;
+all_rows
+1
+damaged=0
+DROP TABLE t2a;
+slot0=absent slot1=ZEROS damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t2b;
+all_rows
+1
+damaged=0
+DROP TABLE t2b;
+#
+# Test 3: both copies damaged under a DIH checkpoint
+#
+slot0=ZEROS slot1=ZEROS damaged=2
+seen 2: node start aborted
+seen 4: Damaged LCP control file, tab.<id>,0.
+slot0=ZEROS slot1=ZEROS damaged=2
+SELECT COUNT(*) = 600 AS all_rows FROM t3;
+all_rows
+1
+DROP TABLE t3;
+#
+# Test 4: the only copy overwritten with zeros, in slot 0, then in slot 1
+#
+slot0=ZEROS slot1=absent damaged=1
+seen 2: node start aborted
+seen 2: Damaged LCP control file, tab.<id>,0.
+slot0=ZEROS slot1=absent damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t4a;
+all_rows
+1
+DROP TABLE t4a;
+slot0=absent slot1=ZEROS damaged=1
+seen 2: node start aborted
+seen 2: Damaged LCP control file, tab.<id>,0.
+slot0=absent slot1=ZEROS damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t4b;
+all_rows
+1
+DROP TABLE t4b;
+#
+# Test 5: the only copy in slot 0 truncated to 0 bytes, then with a wrong
+# table id and a right checksum
+#
+slot0=EMPTY slot1=absent damaged=1
+seen 2: node start aborted
+seen 2: Damaged LCP control file, tab.<id>,0.
+slot0=EMPTY slot1=absent damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t5a;
+all_rows
+1
+DROP TABLE t5a;
+slot0=WRONGID slot1=absent damaged=1
+seen 2: node start aborted
+seen 2: Damaged LCP control file, tab.<id>,0.
+slot0=WRONGID slot1=absent damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t5b;
+all_rows
+1
+DROP TABLE t5b;
+#
+# Test 6: a well-formed only copy with ValidFlag 0 in slot 0, under a DIH
+# checkpoint. Its result is the baseline of the code before the change.
+#
+slot0=ok-invalid slot1=absent damaged=0
+SELECT COUNT(*) BETWEEN 100 AND 600 AS redo_rows_back FROM t6;
+redo_rows_back
+1
+slot0=ok slot1=absent damaged=0
+DROP TABLE t6;
+#
+# Test 7: a damaged file of each kind in the free slot beside the usable
+# copy, both layouts; then a checkpoint of the fragment and DROP TABLE
+#
+# kind empty, usable copy in slot 0
+slot0=ok slot1=EMPTY damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_0;
+all_rows
+1
+damaged=0
+DROP TABLE t7_0;
+# kind empty, usable copy in slot 1
+slot0=EMPTY slot1=ok damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_1;
+all_rows
+1
+damaged=0
+DROP TABLE t7_1;
+# kind odd, usable copy in slot 0
+slot0=ok slot1=SHORT damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_2;
+all_rows
+1
+damaged=0
+DROP TABLE t7_2;
+# kind odd, usable copy in slot 1
+slot0=SHORT slot1=ok damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_3;
+all_rows
+1
+damaged=0
+DROP TABLE t7_3;
+# kind wrongid, usable copy in slot 0
+slot0=ok slot1=WRONGID damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_4;
+all_rows
+1
+damaged=0
+DROP TABLE t7_4;
+# kind wrongid, usable copy in slot 1
+slot0=WRONGID slot1=ok damaged=1
+SELECT COUNT(*) = 600 AS all_rows FROM t7_5;
+all_rows
+1
+damaged=0
+DROP TABLE t7_5;
+#
+# Test 8: a crash between the open and the write of control file 0 that
+# Restore creates over test 6's fixture; the next start goes on
+#
+seen 1: Error insert 10062: crash between the open and the write of the LCP control file 0 of tab.<id>,0.
+SELECT COUNT(*) BETWEEN 100 AND 600 AS redo_rows_back FROM t8;
+redo_rows_back
+1
+slot0=ok slot1=absent damaged=0
+DROP TABLE t8;
+#
+# Test 9: DIH knows no checkpoint and slot 1 holds a copy that is too new
+# and not yet synced (ValidFlag 0); slot 1 is removed and control file 0
+# is created
+#
+slot0=absent slot1=ok-invalid damaged=0
+SELECT COUNT(*) = 600 AS all_rows FROM t9;
+all_rows
+1
+slot0=ok slot1=absent damaged=0
+DROP TABLE t9;
+DROP TABLE t9src;

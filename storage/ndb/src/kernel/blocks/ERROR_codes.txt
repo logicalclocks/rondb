@@ -209,7 +209,7 @@ Next TRPMAN 9007
 Next CMVMI 9993              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
 Next TRPMAN 9501 // RonDB numbers
-Next BACKUP 10062
+Next BACKUP 10063
 Next PGMAN 11010
 Next DBTUX 12010
 Next SUMA 13063
@@ -959,6 +959,8 @@ Backup Stuff:
 10058: In a participant node abort BACKUP_FRAGMENT_REQ by
        sending execBACKUP_FRAGMENT_REF to master
 10061: Enable error insert 10030 (Backup log buffer o/flow) during scanning
+10062: Restore crashes between the open and the write of LCP control
+       file 0 that it creates (Case 4 and Case 5)
 11001: Send UTIL_SEQUENCE_REF (in master)
 
 5028:  Crash when receiving LQHKEYREQ (in non-master)
