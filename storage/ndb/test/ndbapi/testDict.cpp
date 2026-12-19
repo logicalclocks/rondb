@@ -11466,6 +11466,71 @@ cleanup:
   return result;
 }
 
+/*
+ * RONDB-1186: when the local cache entry for a fetched table or index cannot
+ * be allocated, getTable() and getIndex() fail with 4000 and release the
+ * reference they took in the global cache. getIndex() went on to the old
+ * index name format and reported 4243 before. DBUG keyword
+ * ndb_local_table_info_alloc_fail fails the allocation; a new Ndb has an
+ * empty local cache. Once the keyword is cleared, the same Ndb finds both.
+ */
+int runLocalCacheAllocFailure(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbDictionary::Table tab;
+  NdbDictionary::Index idx;
+  if (!createTableWithIndex(ctx, dict, "alloc", tab, idx)) return NDBT_FAILED;
+
+  int result = NDBT_FAILED;
+  int tableError = 0;
+  int indexError = 0;
+  const NdbDictionary::Table *pTab = nullptr;
+  const NdbDictionary::Index *pIdx = nullptr;
+  Ndb ndb(&ctx->m_cluster_connection, pNdb->getDatabaseName());
+  NdbDictionary::Dictionary *d = ndb.getDictionary();
+  if (ndb.init() != 0) {
+    g_err << "Ndb init: " << ndb.getNdbError() << endl;
+    goto cleanup;
+  }
+
+  DBUG_SET_INITIAL("+d,ndb_local_table_info_alloc_fail");
+  pTab = d->getTable(tab.getName());
+  tableError = d->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  if (pTab != nullptr || tableError != 4000) {
+    g_err << "getTable: expected error 4000, got "
+          << (pTab ? "the table, error " : "error ") << tableError << endl;
+    goto cleanup;
+  }
+  if (d->getTable(tab.getName()) == nullptr) {
+    g_err << "getTable after the failure: " << d->getNdbError() << endl;
+    goto cleanup;
+  }
+
+  // The table is in the local cache now, so only the index entry is
+  // allocated.
+  DBUG_SET_INITIAL("+d,ndb_local_table_info_alloc_fail");
+  pIdx = d->getIndex(idx.getName(), tab.getName());
+  indexError = d->getNdbError().code;
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  if (pIdx != nullptr || indexError != 4000) {
+    g_err << "getIndex: expected error 4000, got "
+          << (pIdx ? "the index, error " : "error ") << indexError << endl;
+    goto cleanup;
+  }
+  if (d->getIndex(idx.getName(), tab.getName()) == nullptr) {
+    g_err << "getIndex after the failure: " << d->getNdbError() << endl;
+    goto cleanup;
+  }
+  result = NDBT_OK;
+
+cleanup:
+  DBUG_SET_INITIAL("-d,ndb_local_table_info_alloc_fail");
+  dict->dropIndex(idx.getName(), tab.getName());
+  dict->dropTable(tab.getName());
+  return result;
+}
+
 NDBT_TESTSUITE(testDict);
 TESTCASE("testDropDDObjects",
          "* 1. start cluster\n"
@@ -11929,6 +11994,11 @@ TESTCASE("IndexOnReusedTableId",
          "RONDB-1183: an index lookup through a dropped table fails with "
          "241 after a new table got its id and an index of the same name") {
   INITIALIZER(runIndexOnReusedTableId);
+}
+TESTCASE("LocalCacheAllocFailure",
+         "RONDB-1186: getTable() and getIndex() fail with 4000 when the "
+         "local cache entry cannot be allocated, and work afterwards") {
+  INITIALIZER(runLocalCacheAllocFailure);
 }
 NDBT_TESTSUITE_END(testDict)
 

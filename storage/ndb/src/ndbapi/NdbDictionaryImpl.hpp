@@ -43,6 +43,7 @@
 #include <signaldata/DictSignal.hpp>
 #include "DictCache.hpp"
 #include "my_byteorder.h"
+#include "scope_guard.h"
 
 class ListTablesReq;
 
@@ -816,6 +817,14 @@ class NdbDictInterface {
                        bool fullyQualifiedNames);
   int unpackOldListTables(NdbDictionary::Dictionary::List &list,
                           bool fullyQualifiedNames);
+  /**
+   * Fills in the database, schema and name of a listed object from its
+   * internal name, the first size bytes at data. Returns 0, or 4000 if an
+   * allocation fails.
+   */
+  static int unpackListedName(NdbDictionary::Dictionary::List::Element &element,
+                              const void *data, Uint32 size,
+                              bool fullyQualifiedNames);
 
   NdbTableImpl *getTable(int tableId);
   NdbTableImpl *getTable(const BaseString &name);
@@ -1431,6 +1440,10 @@ inline Ndb_local_table_info *NdbDictionaryImpl::get_local_table_info(
       info = Ndb_local_table_info::create(tab, m_local_table_data_size);
       if (info) {
         m_localHash.put(internalTableName, info);
+      } else {
+        // Only a local entry releases the reference later.
+        releaseTableGlobal(*tab, 0);
+        m_error.code = 4000;
       }
     }
   }
@@ -1523,11 +1536,12 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexGlobal(const char *indexName,
   DBUG_ENTER("NdbDictionaryImpl::getIndexGlobal");
   NdbTableImpl *t = getTableGlobal(tableName);
   if (t == nullptr) DBUG_RETURN(nullptr);
-  NdbIndexImpl *index = getIndexGlobal(indexName, *t);
   // The index holds a reference of its own, and the caller never sees the
-  // table, so release the reference taken above.
-  releaseTableGlobal(*t, 0);
-  DBUG_RETURN(index);
+  // table, so release the reference taken above, also when building the
+  // index name throws.
+  const auto release_table =
+      create_scope_guard([this, t] { releaseTableGlobal(*t, 0); });
+  DBUG_RETURN(getIndexGlobal(indexName, *t));
 }
 
 inline int NdbDictionaryImpl::releaseTableGlobal(const NdbTableImpl &impl,
@@ -1595,7 +1609,12 @@ inline NdbIndexImpl *NdbDictionaryImpl::getIndexByName(
     if (tab == nullptr) return nullptr;
 
     info = Ndb_local_table_info::create(tab, 0);
-    if (info == nullptr) return nullptr;
+    if (info == nullptr) {
+      // Only a local entry releases the reference later.
+      releaseTableGlobal(*tab, 0);
+      m_error.code = 4000;
+      return nullptr;
+    }
     m_localHash.put(internal_indexname, info);
   } else
     tab = info->m_table_impl;

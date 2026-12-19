@@ -57,6 +57,8 @@
 #include "API.hpp"
 #include "mysql/strings/m_ctype.h"
 
+#include <memory>
+
 #define INCOMPATIBLE_VERSION -2
 
 static int validate_partition_hash_metadata(const NdbTableImpl &impl,
@@ -7290,6 +7292,42 @@ int NdbDictInterface::listObjects(NdbDictionary::Dictionary::List &list,
   }
 }
 
+int NdbDictInterface::unpackListedName(
+    NdbDictionary::Dictionary::List::Element &element, const void *data,
+    Uint32 size, bool fullyQualifiedNames) {
+  const std::unique_ptr<char[]> name(new char[size]);
+  memcpy(name.get(), data, size);
+  BaseString databaseName;
+  BaseString schemaName;
+  BaseString objectName;
+  if (!databaseName || !schemaName || !objectName) return 4000;
+  if ((element.type == NdbDictionary::Object::UniqueHashIndex) ||
+      (element.type == NdbDictionary::Object::OrderedIndex)) {
+    if (!(databaseName = Ndb::getDatabaseFromInternalName(name.get())) ||
+        !(schemaName = Ndb::getSchemaFromInternalName(name.get())))
+      return 4000;
+    objectName = BaseString(
+        Ndb::externalizeIndexName(name.get(), fullyQualifiedNames));
+  } else if ((element.type == NdbDictionary::Object::SystemTable) ||
+             (element.type == NdbDictionary::Object::UserTable)) {
+    if (!(databaseName = Ndb::getDatabaseFromInternalName(name.get())) ||
+        !(schemaName = Ndb::getSchemaFromInternalName(name.get())))
+      return 4000;
+    objectName = BaseString(
+        Ndb::externalizeTableName(name.get(), fullyQualifiedNames));
+  } else if (!(objectName = BaseString(name.get()))) {
+    return 4000;
+  }
+  if (!(element.database = new char[databaseName.length() + 1]) ||
+      !(element.schema = new char[schemaName.length() + 1]) ||
+      !(element.name = new char[objectName.length() + 1]))
+    return 4000;
+  strcpy(element.database, databaseName.c_str());
+  strcpy(element.schema, schemaName.c_str());
+  strcpy(element.name, objectName.c_str());
+  return 0;
+}
+
 int NdbDictInterface::unpackListTables(NdbDictionary::Dictionary::List &list,
                                        bool fullyQualifiedNames) {
   Uint32 count = 0;
@@ -7315,73 +7353,15 @@ int NdbDictInterface::unpackListTables(NdbDictionary::Dictionary::List &list,
         ltd->getTableStore(), objectStoreMapping, 0);
     element.temp = ltd->getTableTemp();
     // table or index name
-    BaseString databaseName;
-    BaseString schemaName;
-    BaseString objectName;
-    if (!databaseName || !schemaName || !objectName) {
-      m_error.code = 4000;
-      return -1;
-    }
-    Uint32 size = tableNames[0];
-    Uint32 wsize = (size + 3) / 4;
+    const Uint32 size = tableNames[0];
+    const Uint32 wsize = (size + 3) / 4;
     tableNames++;
-    if ((element.type == NdbDictionary::Object::UniqueHashIndex) ||
-        (element.type == NdbDictionary::Object::OrderedIndex)) {
-      char *indexName = new char[size];
-      if (indexName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(indexName, tableNames, size);
-      if (!(databaseName = Ndb::getDatabaseFromInternalName(indexName)) ||
-          !(schemaName = Ndb::getSchemaFromInternalName(indexName))) {
-        delete[] indexName;
-        m_error.code = 4000;
-        return -1;
-      }
-      objectName =
-          BaseString(Ndb::externalizeIndexName(indexName, fullyQualifiedNames));
-      delete[] indexName;
-    } else if ((element.type == NdbDictionary::Object::SystemTable) ||
-               (element.type == NdbDictionary::Object::UserTable)) {
-      char *tableName = new char[size];
-      if (tableName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(tableName, tableNames, size);
-      if (!(databaseName = Ndb::getDatabaseFromInternalName(tableName)) ||
-          !(schemaName = Ndb::getSchemaFromInternalName(tableName))) {
-        delete[] tableName;
-        m_error.code = 4000;
-        return -1;
-      }
-      objectName =
-          BaseString(Ndb::externalizeTableName(tableName, fullyQualifiedNames));
-      delete[] tableName;
-    } else {
-      char *otherName = new char[size];
-      if (otherName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(otherName, tableNames, size);
-      if (!(objectName = BaseString(otherName))) {
-        delete[] otherName;
-        m_error.code = 4000;
-        return -1;
-      }
-      delete[] otherName;
-    }
-    if (!(element.database = new char[databaseName.length() + 1]) ||
-        !(element.schema = new char[schemaName.length() + 1]) ||
-        !(element.name = new char[objectName.length() + 1])) {
-      m_error.code = 4000;
+    const int error =
+        unpackListedName(element, tableNames, size, fullyQualifiedNames);
+    if (error != 0) {
+      m_error.code = error;
       return -1;
     }
-    strcpy(element.database, databaseName.c_str());
-    strcpy(element.schema, schemaName.c_str());
-    strcpy(element.name, objectName.c_str());
     count++;
     tableNames += wsize;
   }
@@ -7434,70 +7414,12 @@ int NdbDictInterface::unpackOldListTables(NdbDictionary::Dictionary::List &list,
     element.temp = OldListTablesConf::getTableTemp(d);
     // table or index name
     Uint32 n = (data[pos++] + 3) >> 2;
-    BaseString databaseName;
-    BaseString schemaName;
-    BaseString objectName;
-    if (!databaseName || !schemaName || !objectName) {
-      m_error.code = 4000;
+    const int error =
+        unpackListedName(element, &data[pos], n << 2, fullyQualifiedNames);
+    if (error != 0) {
+      m_error.code = error;
       return -1;
     }
-    if ((element.type == NdbDictionary::Object::UniqueHashIndex) ||
-        (element.type == NdbDictionary::Object::OrderedIndex)) {
-      char *indexName = new char[n << 2];
-      if (indexName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(indexName, &data[pos], n << 2);
-      if (!(databaseName = Ndb::getDatabaseFromInternalName(indexName)) ||
-          !(schemaName = Ndb::getSchemaFromInternalName(indexName))) {
-        delete[] indexName;
-        m_error.code = 4000;
-        return -1;
-      }
-      objectName =
-          BaseString(Ndb::externalizeIndexName(indexName, fullyQualifiedNames));
-      delete[] indexName;
-    } else if ((element.type == NdbDictionary::Object::SystemTable) ||
-               (element.type == NdbDictionary::Object::UserTable)) {
-      char *tableName = new char[n << 2];
-      if (tableName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(tableName, &data[pos], n << 2);
-      if (!(databaseName = Ndb::getDatabaseFromInternalName(tableName)) ||
-          !(schemaName = Ndb::getSchemaFromInternalName(tableName))) {
-        delete[] tableName;
-        m_error.code = 4000;
-        return -1;
-      }
-      objectName =
-          BaseString(Ndb::externalizeTableName(tableName, fullyQualifiedNames));
-      delete[] tableName;
-    } else {
-      char *otherName = new char[n << 2];
-      if (otherName == nullptr) {
-        m_error.code = 4000;
-        return -1;
-      }
-      memcpy(otherName, &data[pos], n << 2);
-      if (!(objectName = BaseString(otherName))) {
-        delete[] otherName;
-        m_error.code = 4000;
-        return -1;
-      }
-      delete[] otherName;
-    }
-    if (!(element.database = new char[databaseName.length() + 1]) ||
-        !(element.schema = new char[schemaName.length() + 1]) ||
-        !(element.name = new char[objectName.length() + 1])) {
-      m_error.code = 4000;
-      return -1;
-    }
-    strcpy(element.database, databaseName.c_str());
-    strcpy(element.schema, schemaName.c_str());
-    strcpy(element.name, objectName.c_str());
     pos += n;
     count++;
   }
