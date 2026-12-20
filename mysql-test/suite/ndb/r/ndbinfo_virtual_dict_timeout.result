@@ -1,0 +1,30 @@
+CREATE TABLE parent (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE child1 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+CREATE TABLE child2 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+CREATE TABLE child3 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk3 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys
+WHERE name LIKE '%/fk_' ORDER BY fk;
+fk
+fk1
+fk2
+fk3
+set @save_debug = @@session.debug;
+SET SESSION debug = "+d,ndb_dictsignal_timeout";
+# A scan while the lookups time out
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_';
+ERROR HY000: Got error 157 'Connection to NDB failed' from NDBINFO
+# A read in index order while the lookups time out
+# Access: range on PRIMARY
+ERROR HY000: Got error 157 'Connection to NDB failed' from NDBINFO
+SET SESSION debug = @save_debug;
+# Answered lookups again
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys
+WHERE name LIKE '%/fk_' ORDER BY fk;
+fk
+fk1
+fk2
+fk3
+DROP TABLE child1, child2, child3, parent;

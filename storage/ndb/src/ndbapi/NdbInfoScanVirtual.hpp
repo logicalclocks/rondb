@@ -56,7 +56,8 @@ class NdbInfoScanVirtual : public NdbInfoScanOperation {
   static void delete_virtual_tables(Vector<NdbInfo::Table *> &list);
 
  private:
-  enum State { Undefined, Initial, Prepared, MoreData, End } m_state;
+  // End: no more rows, or no row at the position sought. Failed: an error.
+  enum State { Undefined, Initial, Prepared, MoreData, End, Failed } m_state;
 
   const NdbInfo::Table *const m_table;
   const class VirtualTable *const m_virt;

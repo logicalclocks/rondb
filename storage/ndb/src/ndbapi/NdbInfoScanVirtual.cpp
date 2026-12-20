@@ -357,7 +357,7 @@ int NdbInfoScanVirtual::nextResult() {
   }
 
   // Error occurred
-  m_state = End;
+  m_state = Failed;
   DBUG_RETURN(result);
 }
 
@@ -403,6 +403,18 @@ class VirtualScanContext {
 
   NdbDictionary::Dictionary *getDictionary() const {
     return m_ndb->getDictionary();
+  }
+
+  /* After a failed lookup of a listed object: whether no data node answered
+     (a timeout or a node failure), rather than the object being gone or
+     changed since the list was read. A lookup without an answer would fail
+     the same way, after the same wait, for every object after it, so the
+     read ends there with an error instead of skipping the object.
+  */
+  bool noDictionaryAnswer() const {
+    const NdbError &error = getDictionary()->getNdbError();
+    return error.status == NdbError::UnknownResult ||
+           error.classification == NdbError::NodeRecoveryError;
   }
 
   void releaseTable() {
@@ -658,7 +670,8 @@ bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, int key) {
   // nextResult() ends the operation when it finds no row. After a seek that
   // was only no row at the position sought, when the object listed there is
   // gone or another one has its name: the read at a new position, such as
-  // the next lookup of a join, starts again.
+  // the next lookup of a join, starts again. An operation that failed stays
+  // failed.
   if (m_state == End) m_state = MoreData;
   return true;
 }
@@ -1445,6 +1458,8 @@ class DictionaryTablesTable : public VirtualTable {
       if (elem == nullptr) return 0;  // end of list
       t = ctx->getTable(elem);
       if (t == nullptr) t = ctx->getBlobTable(elem);
+      if (t == nullptr && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
       // The table is opened by name, which another table can have taken
       // since the list was read. The row describes the table opened, so a
       // lookup by table id returns it only if it has that id.
@@ -1633,6 +1648,8 @@ class EventsTable : public VirtualTable {
       // Open Event by name from NDB. As in dictionary_tables, the name can
       // belong to another event by now.
       event.reset(ctx->getDictionary()->getEvent(elem->name));
+      if (event == nullptr && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
       if (event != nullptr) event_id = NdbEventImpl::getImpl(*event).m_eventId;
       if (ctx->usingIndex() && (event == nullptr || event_id != elem->id))
         return 0;
@@ -1804,6 +1821,8 @@ class ForeignKeysTable : public VirtualTable {
       // Opened by name, as in dictionary_tables. A foreign key dropped since
       // the list was read is skipped.
       found = ctx->getDictionary()->getForeignKey(fk, elem->name) == 0;
+      if (!found && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
       if (ctx->usingIndex() && (!found || fk.getObjectId() != (int)elem->id))
         return 0;
     } while (!found);
