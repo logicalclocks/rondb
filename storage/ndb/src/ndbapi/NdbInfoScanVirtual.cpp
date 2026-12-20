@@ -175,7 +175,12 @@ int index_seek(const std::map<int, int> &index,
       iter = index.lower_bound(key);
       break;
   }
-  if (iter == index.cend()) return -1;
+  if (iter == index.cend()) {
+    // Every key is below the one sought: a seek back starts at the last one.
+    if (!seek.low() || iter == index.cbegin()) return -1;
+    iter--;
+    return iter->second;
+  }
 
   /* Check for exact match */
   if (!(seek.inclusive() && (iter->first == key))) {

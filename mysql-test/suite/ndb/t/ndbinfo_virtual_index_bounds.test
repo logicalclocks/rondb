@@ -1,0 +1,50 @@
+--source include/have_ndb.inc
+
+# RONDB-1193: a read backwards by the index of an ndbinfo virtual table, and
+# MAX() with a bound, returned no rows. MySQL reads an inclusive upper bound
+# backwards with HA_READ_PREFIX_LAST_OR_PREV, which the handler did not map,
+# and a seek backwards from above the largest key found nothing.
+#
+# Tables created one after another get increasing ids. Statements that hold
+# object ids are not echoed.
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE = NDB;
+let $t1_id = query_get_value(SELECT table_id FROM ndbinfo.dictionary_tables
+  IGNORE INDEX (PRIMARY) WHERE database_name = 'test' AND table_name = 't1', table_id, 1);
+let $t3_id = query_get_value(SELECT table_id FROM ndbinfo.dictionary_tables
+  IGNORE INDEX (PRIMARY) WHERE database_name = 'test' AND table_name = 't3', table_id, 1);
+let $max_id = query_get_value(SELECT MAX(table_id) AS id
+  FROM ndbinfo.dictionary_tables IGNORE INDEX (PRIMARY), id, 1);
+let $min_id = query_get_value(SELECT MIN(table_id) AS id
+  FROM ndbinfo.dictionary_tables IGNORE INDEX (PRIMARY), id, 1);
+
+--disable_query_log
+--echo # Read backwards from the id of t3, inclusive
+let $access = query_get_value(EXPLAIN SELECT table_name
+  FROM ndbinfo.dictionary_tables WHERE table_id <= $t3_id
+  AND database_name = 'test' ORDER BY table_id DESC, Extra, 1);
+--echo # Access: $access
+--eval SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id <= $t3_id AND database_name = 'test' ORDER BY table_id DESC
+
+--echo # Read backwards from the id of t3, exclusive
+--eval SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id < $t3_id AND database_name = 'test' ORDER BY table_id DESC
+
+--echo # Read backwards from above the largest id
+--eval SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id < $max_id + 1000 AND database_name = 'test' ORDER BY table_id DESC
+
+--echo # Read backwards between the ids of t1 and t3, the first row only
+--eval SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id BETWEEN $t1_id AND $t3_id AND database_name = 'test' ORDER BY table_id DESC LIMIT 1
+
+--echo # MAX() with a bound
+let $access = query_get_value(EXPLAIN SELECT MAX(table_id)
+  FROM ndbinfo.dictionary_tables WHERE table_id <= $t3_id, Extra, 1);
+--echo # Access: $access
+--eval SELECT MAX(table_id) = $t3_id AS at_t3 FROM ndbinfo.dictionary_tables WHERE table_id <= $t3_id
+--eval SELECT MAX(table_id) < $t3_id AS below_t3 FROM ndbinfo.dictionary_tables WHERE table_id < $t3_id
+--eval SELECT MAX(table_id) = $max_id AS at_largest FROM ndbinfo.dictionary_tables WHERE table_id < $max_id + 1000
+--eval SELECT MAX(table_id) = $max_id AS at_largest, MIN(table_id) = $min_id AS at_smallest FROM ndbinfo.dictionary_tables
+--enable_query_log
+
+DROP TABLE t1, t2, t3;

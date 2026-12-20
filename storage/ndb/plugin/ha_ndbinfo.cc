@@ -814,6 +814,12 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
   assert(key != nullptr);
   assert(key_len == sizeof(int));
 
+  // Each index is one column of a primary key, so a prefix is the whole key.
+  if (flag == HA_READ_PREFIX || flag == HA_READ_PREFIX_LAST)
+    flag = HA_READ_KEY_EXACT;
+  else if (flag == HA_READ_PREFIX_LAST_OR_PREV)
+    flag = HA_READ_KEY_OR_PREV;
+
   NdbInfoScanOperation::Seek seek(
       NdbInfoScanOperation::Seek::Mode::value,
       flag < HA_READ_AFTER_KEY,                                   // inclusive
