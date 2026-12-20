@@ -883,15 +883,17 @@ int ha_ndbinfo::index_prev(uchar *buf) {
 }
 
 int ha_ndbinfo::index_first(uchar *buf) {
-  m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first));
+  if (!m_impl.m_scan_op->seek(
+          NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first)))
+    return HA_ERR_END_OF_FILE;
   const int err = rnd_next(buf);
   return err == HA_ERR_END_OF_FILE ? index_next(buf) : err;
 }
 
 int ha_ndbinfo::index_last(uchar *buf) {
-  m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last));
+  if (!m_impl.m_scan_op->seek(
+          NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last)))
+    return HA_ERR_END_OF_FILE;
   const int err = rnd_next(buf);
   return err == HA_ERR_END_OF_FILE ? index_prev(buf) : err;
 }

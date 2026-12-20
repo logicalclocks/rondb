@@ -156,6 +156,7 @@ class VirtualTable {
 int index_seek(const std::map<Uint32, int> &index,
                std::map<Uint32, int>::const_iterator &iter, Uint32 key,
                NdbInfoScanOperation::Seek seek) {
+  if (index.empty()) return -1;
   switch (seek.mode) {
     case NdbInfoScanOperation::Seek::Mode::first:
       iter = index.cbegin();
