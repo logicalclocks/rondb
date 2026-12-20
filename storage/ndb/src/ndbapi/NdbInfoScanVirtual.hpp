@@ -50,7 +50,7 @@ class NdbInfoScanVirtual : public NdbInfoScanOperation {
                      const class VirtualTable *virt);
   int init();
   void initIndex(Uint32) override;
-  bool seek(NdbInfoScanOperation::Seek, int) override;
+  bool seek(NdbInfoScanOperation::Seek, Uint32) override;
 
   static bool create_virtual_tables(Vector<NdbInfo::Table *> &list);
   static void delete_virtual_tables(Vector<NdbInfo::Table *> &list);
@@ -70,7 +70,7 @@ class NdbInfoScanVirtual : public NdbInfoScanOperation {
   Uint32 m_row_counter;  // Current row
 
   class VirtualScanContext *m_ctx;
-  std::map<int, int>::const_iterator m_index_pos;
+  std::map<Uint32, int>::const_iterator m_index_pos;
 };
 
 #endif

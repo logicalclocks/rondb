@@ -131,7 +131,7 @@ class VirtualTable {
   virtual int read_row(VirtualScanContext *ctx, Row &row,
                        Uint32 row_number) const = 0;
 
-  int seek(std::map<int, int>::const_iterator &, const int &key,
+  int seek(std::map<Uint32, int>::const_iterator &, Uint32 key,
            NdbInfoScanOperation::Seek) const;
 
   virtual ~VirtualTable() = 0;
@@ -139,7 +139,7 @@ class VirtualTable {
   static constexpr int STRING_BUFFER = 516;  // 512 + final null + padding
 
  protected:
-  std::map<int, int> m_index;
+  std::map<Uint32, int> m_index;
   struct free_deleter {
     void operator()(void *ptr) const { ::free(ptr); }
   };
@@ -150,11 +150,11 @@ class VirtualTable {
 };
 
 /*
-  key: int32 primary key value
+  key: the value of the INT UNSIGNED primary key
   returns row number in table
 */
-int index_seek(const std::map<int, int> &index,
-               std::map<int, int>::const_iterator &iter, const int &key,
+int index_seek(const std::map<Uint32, int> &index,
+               std::map<Uint32, int>::const_iterator &iter, Uint32 key,
                NdbInfoScanOperation::Seek seek) {
   switch (seek.mode) {
     case NdbInfoScanOperation::Seek::Mode::first:
@@ -199,7 +199,7 @@ int index_seek(const std::map<int, int> &index,
   return (iter == index.cend()) ? -1 : iter->second;
 }
 
-int VirtualTable::seek(std::map<int, int>::const_iterator &iter, const int &key,
+int VirtualTable::seek(std::map<Uint32, int>::const_iterator &iter, Uint32 key,
                        NdbInfoScanOperation::Seek seek) const {
   return index_seek(m_index, iter, key, seek);
 }
@@ -575,7 +575,7 @@ class VirtualScanContext {
 
   bool usingIndex() { return m_using_index; }
 
-  int seek(std::map<int, int>::const_iterator &iter, const int &key,
+  int seek(std::map<Uint32, int>::const_iterator &iter, Uint32 key,
            NdbInfoScanOperation::Seek seek) const {
     return index_seek(m_list_index, iter, key, seek);
   }
@@ -590,7 +590,7 @@ class VirtualScanContext {
   }
 
  private:
-  std::map<int, int> m_list_index;
+  std::map<Uint32, int> m_list_index;
   DictionaryList m_list, m_inner_list;
   Uint32 m_list_cursor{0}, m_inner_cursor{0};
   bool m_using_index{false};
@@ -664,7 +664,7 @@ int NdbInfoScanVirtual::init() {
 
 void NdbInfoScanVirtual::initIndex(Uint32) { m_ctx->buildIndex(); }
 
-bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, int key) {
+bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, Uint32 key) {
   int r;
   if (m_ctx->usingIndex())
     r = m_ctx->seek(m_index_pos, key, mode);

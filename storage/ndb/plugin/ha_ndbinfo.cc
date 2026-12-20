@@ -33,6 +33,7 @@
 
 #include "m_string.h"
 #include "my_compiler.h"
+#include "my_byteorder.h"
 #include "my_dbug.h"
 #include "scope_guard.h"
 #include "sql/current_thd.h"
@@ -812,7 +813,7 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
                            uint key_len [[maybe_unused]],
                            enum ha_rkey_function flag) {
   assert(key != nullptr);
-  assert(key_len == sizeof(int));
+  assert(key_len == sizeof(Uint32));
 
   // Each index is one column of a primary key, so a prefix is the whole key.
   if (flag == HA_READ_PREFIX || flag == HA_READ_PREFIX_LAST)
@@ -826,7 +827,8 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
       flag == HA_READ_KEY_OR_PREV || flag == HA_READ_BEFORE_KEY,  // low
       flag == HA_READ_KEY_OR_NEXT || flag == HA_READ_AFTER_KEY);  // high
 
-  int index_value = *(const int *)key;
+  // The key column is INT UNSIGNED.
+  const Uint32 index_value = uint4korr(key);
   bool found = m_impl.m_scan_op->seek(seek, index_value);
   if (!found) return HA_ERR_KEY_NOT_FOUND;
   const int err = rnd_next(buf);

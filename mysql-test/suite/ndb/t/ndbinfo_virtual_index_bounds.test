@@ -4,6 +4,7 @@
 # MAX() with a bound, returned no rows. MySQL reads an inclusive upper bound
 # backwards with HA_READ_PREFIX_LAST_OR_PREV, which the handler did not map,
 # and a seek backwards from above the largest key found nothing.
+# RONDB-1194: a key value from 2^31 up was taken as a negative int.
 #
 # Tables created one after another get increasing ids. Statements that hold
 # object ids are not echoed.
@@ -45,6 +46,13 @@ let $access = query_get_value(EXPLAIN SELECT MAX(table_id)
 --eval SELECT MAX(table_id) < $t3_id AS below_t3 FROM ndbinfo.dictionary_tables WHERE table_id < $t3_id
 --eval SELECT MAX(table_id) = $max_id AS at_largest FROM ndbinfo.dictionary_tables WHERE table_id < $max_id + 1000
 --eval SELECT MAX(table_id) = $max_id AS at_largest, MIN(table_id) = $min_id AS at_smallest FROM ndbinfo.dictionary_tables
+
+--echo # Bounds from 2^31 up
+SELECT COUNT(*) FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id >= 2147483648;
+SELECT MIN(table_id) FROM ndbinfo.dictionary_tables WHERE table_id >= 2147483648;
+SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id >= 2147483648 AND database_name = 'test' ORDER BY table_id;
+SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id < 4294967295 AND database_name = 'test' ORDER BY table_id DESC;
+--eval SELECT MAX(table_id) = $max_id AS at_largest FROM ndbinfo.dictionary_tables WHERE table_id < 2147483648
 --enable_query_log
 
 DROP TABLE t1, t2, t3;

@@ -29,4 +29,16 @@ at_largest
 1
 at_largest	at_smallest
 1	1
+# Bounds from 2^31 up
+COUNT(*)
+0
+MIN(table_id)
+NULL
+table_name
+table_name
+t3
+t2
+t1
+at_largest
+1
 DROP TABLE t1, t2, t3;
