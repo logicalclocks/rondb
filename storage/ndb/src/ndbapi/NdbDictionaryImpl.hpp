@@ -211,6 +211,9 @@ class NdbTableImpl : public NdbDictionary::Table, public NdbDictObjectImpl {
   int setExtraMetadata(Uint32 version, const void *data, Uint32 data_length);
   int getExtraMetadata(Uint32 &extra_metadata_version, void **data,
                        Uint32 *data_length) const;
+  // The version alone, from the header: nothing is unpacked. Returns false
+  // when the table has no extra metadata.
+  bool getExtraMetadataVersion(Uint32 &extra_metadata_version) const;
 
   int setFragmentData(const Uint32 *data, Uint32 cnt);
   const Uint32 *getFragmentData() const;

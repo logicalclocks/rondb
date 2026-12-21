@@ -1,0 +1,55 @@
+--source include/have_ndb.inc
+--source include/have_debug.inc
+
+# RONDB-1185: ndbinfo.dictionary_tables, events and foreign_keys open each
+# listed object by name. A lookup that finds the object gone is skipped
+# (ndbinfo_virtual_concurrent_ddl). A lookup that fails because no data node
+# answers would fail the same way, after the same wait, for every object
+# after it, so the read ends there with an error, in a scan and in a read by
+# the index alike.
+#
+# Error insert 6216 makes DBDICT delay every GET_TABINFOREQ, and
+# ndb_dictsignal_timeout cuts the wait for its answer to one second, so each
+# foreign key lookup times out with error 4008.
+
+CREATE TABLE parent (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE child1 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+CREATE TABLE child2 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+CREATE TABLE child3 (a INT PRIMARY KEY, p INT,
+  CONSTRAINT fk3 FOREIGN KEY (p) REFERENCES parent (a)) ENGINE = NDB;
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys
+  WHERE name LIKE '%/fk_' ORDER BY fk;
+
+let $min_id = query_get_value(SELECT MIN(object_id) AS id
+  FROM ndbinfo.foreign_keys IGNORE INDEX (PRIMARY), id, 1);
+
+set @save_debug = @@session.debug;
+--exec $NDB_MGM -e "all error 6216" >> $NDB_TOOLS_OUTPUT
+SET SESSION debug = "+d,ndb_dictsignal_timeout";
+
+--echo # A scan while the lookups time out
+--error ER_GET_ERRMSG
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys WHERE name LIKE '%/fk_';
+
+--echo # A read in index order while the lookups time out
+--disable_query_log
+let $query = SELECT object_id FROM ndbinfo.foreign_keys
+  FORCE INDEX (PRIMARY) WHERE object_id >= $min_id ORDER BY object_id;
+let $type = query_get_value(EXPLAIN $query, type, 1);
+let $key = query_get_value(EXPLAIN $query, key, 1);
+--echo # Access: $type on $key
+--error ER_GET_ERRMSG
+--eval $query
+--enable_query_log
+
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+SET SESSION debug = @save_debug;
+
+--echo # Answered lookups again
+SELECT RIGHT(name, 3) AS fk FROM ndbinfo.foreign_keys
+  WHERE name LIKE '%/fk_' ORDER BY fk;
+
+DROP TABLE child1, child2, child3, parent;
+--remove_file $NDB_TOOLS_OUTPUT

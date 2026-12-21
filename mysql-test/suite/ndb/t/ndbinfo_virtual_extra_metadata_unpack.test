@@ -1,0 +1,29 @@
+--source include/have_ndb.inc
+--source include/have_debug.inc
+
+# ndbinfo.dictionary_tables unpacked the extra metadata of a table for every
+# row it read. It now does so only for a read of the extra_metadata column.
+# The version is in the header of the metadata and needs no unpacking.
+#
+# Debug keyword ndbinfo_extra_metadata_unpack_fails fails the read of a row
+# where it would unpack, with the error of a lost connection. A read of the
+# other columns does not get there.
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+
+set @save_debug = @@session.debug;
+SET SESSION debug = "+d,ndbinfo_extra_metadata_unpack_fails";
+
+--echo # The other columns, the version among them: not unpacked
+SELECT table_name, extra_metadata_version FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+
+--echo # extra_metadata: unpacked
+--error ER_GET_ERRMSG
+SELECT table_name, LENGTH(extra_metadata) > 0 AS has_metadata FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+
+SET SESSION debug = @save_debug;
+
+--echo # Without the keyword
+SELECT table_name, LENGTH(extra_metadata) > 0 AS has_metadata FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+
+DROP TABLE t1;

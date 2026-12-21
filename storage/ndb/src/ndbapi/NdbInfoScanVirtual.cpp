@@ -28,6 +28,7 @@
 #include <memory>
 #include <vector>
 
+#include "NdbDictionaryImpl.hpp"
 #include "NdbInfo.hpp"
 #include "my_byteorder.h"
 #include "ndbapi/NdbApi.hpp"
@@ -83,6 +84,9 @@ class VirtualTable {
     void write_number64(Uint64 val);
     void write_null();
     void write_blob(const void *data, Uint32 len);  // borrow data
+    // Whether the column written next is read. A value that is costly to get
+    // is got only then.
+    bool is_requested() const;
 
    private:
     friend class NdbInfoScanVirtual;
@@ -130,7 +134,7 @@ class VirtualTable {
   virtual int read_row(VirtualScanContext *ctx, Row &row,
                        Uint32 row_number) const = 0;
 
-  int seek(std::map<int, int>::const_iterator &, const int &key,
+  int seek(std::map<Uint32, int>::const_iterator &, Uint32 key,
            NdbInfoScanOperation::Seek) const;
 
   virtual ~VirtualTable() = 0;
@@ -138,23 +142,20 @@ class VirtualTable {
   static constexpr int STRING_BUFFER = 516;  // 512 + final null + padding
 
  protected:
-  std::map<int, int> m_index;
-  struct free_deleter {
-    void operator()(void *ptr) const { ::free(ptr); }
-  };
-  mutable std::vector<std::unique_ptr<void, free_deleter>> m_pending_frees;
+  std::map<Uint32, int> m_index;
   static constexpr int column_buff_size = 512;
   static constexpr const char *TRUNCATION_MARK = ",...";
   static constexpr int TRUNCATE_AT = 508;  // 512 - TRUNCATION_MARK size
 };
 
 /*
-  key: int32 primary key value
+  key: the value of the INT UNSIGNED primary key
   returns row number in table
 */
-int index_seek(const std::map<int, int> &index,
-               std::map<int, int>::const_iterator &iter, const int &key,
+int index_seek(const std::map<Uint32, int> &index,
+               std::map<Uint32, int>::const_iterator &iter, Uint32 key,
                NdbInfoScanOperation::Seek seek) {
+  if (index.empty()) return -1;
   switch (seek.mode) {
     case NdbInfoScanOperation::Seek::Mode::first:
       iter = index.cbegin();
@@ -174,7 +175,12 @@ int index_seek(const std::map<int, int> &index,
       iter = index.lower_bound(key);
       break;
   }
-  if (iter == index.cend()) return -1;
+  if (iter == index.cend()) {
+    // Every key is below the one sought: a seek back starts at the last one.
+    if (!seek.low() || iter == index.cbegin()) return -1;
+    iter--;
+    return iter->second;
+  }
 
   /* Check for exact match */
   if (!(seek.inclusive() && (iter->first == key))) {
@@ -193,7 +199,7 @@ int index_seek(const std::map<int, int> &index,
   return (iter == index.cend()) ? -1 : iter->second;
 }
 
-int VirtualTable::seek(std::map<int, int>::const_iterator &iter, const int &key,
+int VirtualTable::seek(std::map<Uint32, int>::const_iterator &iter, Uint32 key,
                        NdbInfoScanOperation::Seek seek) const {
   return index_seek(m_index, iter, key, seek);
 }
@@ -310,14 +316,20 @@ void VirtualTable::Row::write_blob(const void *data, Uint32 len) {
   m_owner->m_recAttrs.set_recattr(col_idx, m_curr, clen);
 
   /*
-   * Write data length and pointer to buffer without making a copy. That is,
-   * caller must ensure data pointer is valid as long as needed.
+   * Write data length and pointer to buffer without making a copy. The data
+   * is valid until the scan reads its next row or ends, see
+   * VirtualScanContext::holdRowData(). The reader of the row copies what it
+   * uses after that.
    */
   int4store(m_curr, len);
   memcpy(m_curr + 4, static_cast<const void *>(&data), 8);
   m_curr += 12;
 
   DBUG_VOID_RETURN;
+}
+
+bool VirtualTable::Row::is_requested() const {
+  return m_owner->m_recAttrs.is_requested(m_col_counter);
 }
 
 VirtualTable::Row::Row(NdbInfoScanVirtual *owner, const NdbInfo::Table *table,
@@ -356,7 +368,7 @@ int NdbInfoScanVirtual::nextResult() {
   }
 
   // Error occurred
-  m_state = End;
+  m_state = Failed;
   DBUG_RETURN(result);
 }
 
@@ -402,6 +414,18 @@ class VirtualScanContext {
 
   NdbDictionary::Dictionary *getDictionary() const {
     return m_ndb->getDictionary();
+  }
+
+  /* After a failed lookup of a listed object: whether no data node answered
+     (a timeout or a node failure), rather than the object being gone or
+     changed since the list was read. A lookup without an answer would fail
+     the same way, after the same wait, for every object after it, so the
+     read ends there with an error instead of skipping the object.
+  */
+  bool noDictionaryAnswer() const {
+    const NdbError &error = getDictionary()->getNdbError();
+    return error.status == NdbError::UnknownResult ||
+           error.classification == NdbError::NodeRecoveryError;
   }
 
   void releaseTable() {
@@ -557,10 +581,17 @@ class VirtualScanContext {
 
   bool usingIndex() { return m_using_index; }
 
-  int seek(std::map<int, int>::const_iterator &iter, const int &key,
+  int seek(std::map<Uint32, int>::const_iterator &iter, Uint32 key,
            NdbInfoScanOperation::Seek seek) const {
     return index_seek(m_list_index, iter, key, seek);
   }
+
+  /* Take over malloc'ed data that the row being read borrows, see
+     Row::write_blob(). It is freed when the next row hands over its data or
+     the scan ends. A table shared by all scans can not keep it: it would
+     grow with every row read, and scans run at the same time.
+  */
+  void holdRowData(void *data) { m_row_data.reset(data); }
 
   ~VirtualScanContext() {
     if (m_record) m_ndb->getDictionary()->releaseRecord(m_record);
@@ -572,7 +603,7 @@ class VirtualScanContext {
   }
 
  private:
-  std::map<int, int> m_list_index;
+  std::map<Uint32, int> m_list_index;
   DictionaryList m_list, m_inner_list;
   Uint32 m_list_cursor{0}, m_inner_cursor{0};
   bool m_using_index{false};
@@ -583,6 +614,10 @@ class VirtualScanContext {
   NdbTransaction *m_trans{nullptr};
   NdbScanOperation *m_scan_op{nullptr};
   NdbRecord *m_record{nullptr};
+  struct free_deleter {
+    void operator()(void *ptr) const { ::free(ptr); }
+  };
+  std::unique_ptr<void, free_deleter> m_row_data;
 };
 
 int NdbInfoScanVirtual::execute() {
@@ -646,7 +681,7 @@ int NdbInfoScanVirtual::init() {
 
 void NdbInfoScanVirtual::initIndex(Uint32) { m_ctx->buildIndex(); }
 
-bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, int key) {
+bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, Uint32 key) {
   int r;
   if (m_ctx->usingIndex())
     r = m_ctx->seek(m_index_pos, key, mode);
@@ -654,6 +689,12 @@ bool NdbInfoScanVirtual::seek(NdbInfoScanOperation::Seek mode, int key) {
     r = m_virt->seek(m_index_pos, key, mode);
   if (r == -1) return false;
   m_row_counter = r;
+  // nextResult() ends the operation when it finds no row. After a seek that
+  // was only no row at the position sought, when the object listed there is
+  // gone or another one has its name: the read at a new position, such as
+  // the next lookup of a join, starts again. An operation that failed stays
+  // failed.
+  if (m_state == End) m_state = MoreData;
   return true;
 }
 
@@ -1439,7 +1480,14 @@ class DictionaryTablesTable : public VirtualTable {
       if (elem == nullptr) return 0;  // end of list
       t = ctx->getTable(elem);
       if (t == nullptr) t = ctx->getBlobTable(elem);
-      if (ctx->usingIndex() && (t == nullptr)) return 0;
+      if (t == nullptr && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
+      // The table is opened by name, which another table can have taken
+      // since the list was read. The row describes the table opened, so a
+      // lookup by table id returns it only if it has that id.
+      if (ctx->usingIndex() &&
+          (t == nullptr || t->getTableId() != (int)elem->id))
+        return 0;
     } while (t == nullptr);
 
     {
@@ -1500,17 +1548,29 @@ class DictionaryTablesTable : public VirtualTable {
       w.write_number(t->getForceVarPart());            // force_var_part
       w.write_number(t->getExtraRowGciBits());         // GCI_bits
       w.write_number(t->getExtraRowAuthorBits());      // author_bits
-      void *metadata = nullptr;
-      Uint32 metalen = 0;
+      // The version is in the header of the extra metadata. Unpacking the
+      // metadata is the costly part of a row, and only a read of
+      // extra_metadata needs it.
       Uint32 ver = 0;
-      if (t->getExtraMetadata(ver, &metadata, &metalen) == 0) {
-        m_pending_frees.emplace_back(metadata);
-        assert(metadata != nullptr);
-        w.write_number(ver);              // extra_metadata_version
-        w.write_blob(metadata, metalen);  // extra_metadata
-      } else {
+      if (NdbTableImpl::getImpl(*t).getExtraMetadataVersion(ver))
+        w.write_number(ver);  // extra_metadata_version
+      else
         w.write_null();  // extra_metadata_version
-        w.write_null();  // extra_metadata
+      if (w.is_requested()) {
+        // Lets a test see that a read of the other columns does not unpack.
+        DBUG_EXECUTE_IF("ndbinfo_extra_metadata_unpack_fails",
+                        return NdbInfo::ERR_ClusterFailure;);
+        void *metadata = nullptr;
+        Uint32 metalen = 0;
+        if (t->getExtraMetadata(ver, &metadata, &metalen) == 0) {
+          ctx->holdRowData(metadata);
+          assert(metadata != nullptr);
+          w.write_blob(metadata, metalen);  // extra_metadata
+        } else {
+          w.write_null();  // extra_metadata
+        }
+      } else {
+        w.write_null();  // extra_metadata, not read
       }
     }
     return 1;
@@ -1615,12 +1675,18 @@ class EventsTable : public VirtualTable {
     const DictionaryList::Element *elem;
     NdbDictionary::Event_ptr event;
 
+    Uint32 event_id = 0;
     do {
       elem = ctx->nextInList(row);
       if (elem == nullptr) return 0;  // end of list
-      // Open Event by name from NDB
+      // Open Event by name from NDB. As in dictionary_tables, the name can
+      // belong to another event by now.
       event.reset(ctx->getDictionary()->getEvent(elem->name));
-      if (ctx->usingIndex() && (event == nullptr)) return 0;
+      if (event == nullptr && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
+      if (event != nullptr) event_id = NdbEventImpl::getImpl(*event).m_eventId;
+      if (ctx->usingIndex() && (event == nullptr || event_id != elem->id))
+        return 0;
     } while (event == nullptr);
 
     {
@@ -1664,7 +1730,7 @@ class EventsTable : public VirtualTable {
 
       if (table_event == 0x1FFF) table_event++;  // "ALL"
 
-      w.write_number(elem->id);                          // id
+      w.write_number(event_id);                          // id
       w.write_string(elem->name);                        // name
       w.write_number(event->getTable()->getObjectId());  // table_id
       w.write_number(reporting);                         // reporting
@@ -1782,10 +1848,18 @@ class ForeignKeysTable : public VirtualTable {
     NdbDictionary::ForeignKey fk;
     const DictionaryList::Element *elem;
 
-    elem = ctx->nextInList(row);
-    if (elem == nullptr) return 0;  // end of list
-    int r = ctx->getDictionary()->getForeignKey(fk, elem->name);
-    if (r != 0) return 0;  // error from getForeignKey()
+    bool found;
+    do {
+      elem = ctx->nextInList(row);
+      if (elem == nullptr) return 0;  // end of list
+      // Opened by name, as in dictionary_tables. A foreign key dropped since
+      // the list was read is skipped.
+      found = ctx->getDictionary()->getForeignKey(fk, elem->name) == 0;
+      if (!found && ctx->noDictionaryAnswer())
+        return NdbInfo::ERR_ClusterFailure;
+      if (ctx->usingIndex() && (!found || fk.getObjectId() != (int)elem->id))
+        return 0;
+    } while (!found);
 
     /* parent_columns */
     for (unsigned int i = 0; i < fk.getParentColumnCount(); i++) {
@@ -1808,8 +1882,8 @@ class ForeignKeysTable : public VirtualTable {
     w.write_string(parent_columns.c_str());      // parent_columns
     w.write_string(fk.getChildTable());          // child_table
     w.write_string(child_columns.c_str());       // child_columns
-    w.write_string(childIdx);                    // parent_index
-    w.write_string(parentIdx);                   // child_index
+    w.write_string(parentIdx);                   // parent_index
+    w.write_string(childIdx);                    // child_index
     w.write_number(fk.getOnUpdateAction() + 1);  // on_update
     w.write_number(fk.getOnDeleteAction() + 1);  // on_delete
 
