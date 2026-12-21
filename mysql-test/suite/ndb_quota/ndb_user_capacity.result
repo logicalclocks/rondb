@@ -59,7 +59,7 @@ USER CAPACITY takes no parameters
 USER CAPACITY command failed: Error:
 *  5000: Error
 *        Data node 2 is not started
-# So does one that fails before it answers (6229 crashes it when the
+# So does one that fails before it answers (6231 crashes it when the
 # request arrives).
 USER CAPACITY command failed: Error:
 *  5000: Error

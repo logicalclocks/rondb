@@ -42,9 +42,9 @@ SELECT node_id, COUNT(*) AS threads FROM ndbinfo.threads
 --exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
 --exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT
 
---echo # So does one that fails before it answers (6229 crashes it when the
+--echo # So does one that fails before it answers (6231 crashes it when the
 --echo # request arrives).
---exec $NDB_MGM -e "2 ERROR 6229" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "2 ERROR 6231" >> $NDB_TOOLS_OUTPUT
 --error 255,65280
 --exec $NDB_MGM -e "USER CAPACITY"
 --exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT

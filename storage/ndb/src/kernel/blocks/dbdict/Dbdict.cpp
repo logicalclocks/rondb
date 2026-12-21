@@ -36154,7 +36154,7 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
  */
 void Dbdict::execGET_RATE_CAPACITY_REQ(Signal *signal) {
   jamEntry();
-  CRASH_INSERTION(6229);
+  CRASH_INSERTION(6231);
   const GetRateCapacityReq req =
     *(const GetRateCapacityReq*)signal->getDataPtr();
   GetRateCapacityConf* conf = (GetRateCapacityConf*)signal->getDataPtrSend();
