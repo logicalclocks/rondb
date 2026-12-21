@@ -4139,6 +4139,255 @@ int testPKUpdates(NDBT_Context *ctx, NDBT_Step *step) {
 }
 ///////////////////////////
 
+/**
+ * GitHub issue 79: an event operation that does not ask for all primary
+ * key columns.
+ *
+ * The data node sends all primary key columns with every data event. The
+ * NDB API took them in step with the key columns the application had called
+ * getValue() for, so with a key column left out it lost its place among the
+ * received columns: the columns after it came out UNDEFINED, or with the
+ * value of another column. A key column with getValue() and no
+ * getPreValue() made the API use a null pointer.
+ *
+ * The table has its primary key (K1, K4, K6) spread among the other
+ * columns, and columns of different sizes, as in the report. Each case
+ * takes one event operation through an insert, an update and a delete of
+ * one row, and checks every value and pre-value it asked for.
+ */
+static const Uint32 KS_COLS = 6;
+static const char *const ks_col_name[KS_COLS] = {"K1", "C2", "C3",
+                                                 "K4", "C5", "K6"};
+static const NdbDictionary::Column::Type ks_col_type[KS_COLS] = {
+    NdbDictionary::Column::Bigunsigned,  NdbDictionary::Column::Unsigned,
+    NdbDictionary::Column::Tinyunsigned, NdbDictionary::Column::Bigunsigned,
+    NdbDictionary::Column::Bigunsigned,  NdbDictionary::Column::Bigunsigned};
+static const bool ks_col_is_key[KS_COLS] = {true, false, false,
+                                            true, false, true};
+
+static const NdbDictionary::Table *createKeySubsetTable(Ndb *pNdb,
+                                                        const char *name) {
+  NdbDictionary::Dictionary *dict = pNdb->getDictionary();
+  NdbDictionary::Table tab;
+  tab.setName(name);
+  for (Uint32 i = 0; i < KS_COLS; i++) {
+    NdbDictionary::Column col;
+    col.setName(ks_col_name[i]);
+    col.setType(ks_col_type[i]);
+    col.setLength(1);
+    col.setNullable(false);
+    col.setPrimaryKey(ks_col_is_key[i]);
+    tab.addColumn(col);
+  }
+  dict->dropTable(name);
+  if (dict->createTable(tab) != 0) {
+    g_err << "Failed to create table " << name << ": "
+          << dict->getNdbError().code << " " << dict->getNdbError().message
+          << endl;
+    return NULL;
+  }
+  return dict->getTable(name);
+}
+
+enum KeySubsetOp { KS_INSERT, KS_UPDATE, KS_DELETE };
+
+/**
+ * One transaction with one operation on the row whose key is in 'row'. An
+ * insert or an update sets the other columns from 'row' as well.
+ */
+static int keySubsetWrite(Ndb *ndb, const NdbDictionary::Table *tab,
+                          KeySubsetOp opType, const Uint64 *row) {
+  static const char *const opName[] = {"Insert", "Update", "Delete"};
+  NdbTransaction *pTrans = ndb->startTransaction();
+  CHK(pTrans != NULL, "Failed to startTransaction()");
+  NdbOperation *pOp = pTrans->getNdbOperation(tab);
+  bool ok = (pOp != NULL);
+  if (ok) {
+    switch (opType) {
+      case KS_INSERT:
+        ok = (pOp->insertTuple() == 0);
+        break;
+      case KS_UPDATE:
+        ok = (pOp->updateTuple() == 0);
+        break;
+      case KS_DELETE:
+        ok = (pOp->deleteTuple() == 0);
+        break;
+    }
+  }
+  ok = ok && pOp->equal("K1", row[0]) == 0 && pOp->equal("K4", row[3]) == 0 &&
+       pOp->equal("K6", row[5]) == 0;
+  if (ok && opType != KS_DELETE) {
+    const Uint32 c2 = Uint32(row[1]);
+    const Uint8 c3 = Uint8(row[2]);
+    ok = pOp->setValue("C2", c2) == 0 &&
+         pOp->setValue("C3", (const char *)&c3) == 0 &&
+         pOp->setValue("C5", row[4]) == 0;
+  }
+  ok = ok && pTrans->execute(Commit) == 0;
+  if (!ok) {
+    g_err << "ERR: " << opName[opType]
+          << " failed: " << pTrans->getNdbError().code << " "
+          << pTrans->getNdbError().message << endl;
+  }
+  ndb->closeTransaction(pTrans);
+  return ok ? NDBT_OK : NDBT_FAILED;
+}
+
+static Uint64 keySubsetValue(Uint32 col, const NdbRecAttr *recAttr) {
+  switch (ks_col_type[col]) {
+    case NdbDictionary::Column::Unsigned:
+      return recAttr->u_32_value();
+    case NdbDictionary::Column::Tinyunsigned:
+      return recAttr->u_8_value();
+    default:
+      return recAttr->u_64_value();
+  }
+}
+
+/**
+ * Check the RecAttrs of the values, or of the pre-values, against the event
+ * just received. 'keyRow' has the values that the key columns must have and
+ * 'dataRow' those of the other columns. NULL for either says that the event
+ * has no value for those columns, which must then be UNDEFINED. A column
+ * that was not asked for has no RecAttr.
+ */
+static int keySubsetVerify(const char *eventType, const char *list,
+                           NdbRecAttr *const *recAttr, const Uint64 *keyRow,
+                           const Uint64 *dataRow) {
+  for (Uint32 i = 0; i < KS_COLS; i++) {
+    if (recAttr[i] == NULL) continue;
+    const Uint64 *row = ks_col_is_key[i] ? keyRow : dataRow;
+    if (row == NULL) {
+      CHK(recAttr[i]->isNULL() == -1,
+          eventType << ": " << list << " of " << ks_col_name[i]
+                    << " is not UNDEFINED");
+      continue;
+    }
+    CHK(recAttr[i]->isNULL() == 0,
+        eventType << ": " << list << " of " << ks_col_name[i]
+                  << " is UNDEFINED or NULL");
+    const Uint64 value = keySubsetValue(i, recAttr[i]);
+    CHK(value == row[i], eventType << ": " << list << " of " << ks_col_name[i]
+                                   << " is " << value << ", expected "
+                                   << row[i]);
+  }
+  return NDBT_OK;
+}
+
+/**
+ * getValue() for the columns in postMask and getPreValue() for those in
+ * preMask, where bit i is column i. Then an insert, an update and a delete
+ * of one row, each followed by a check of its event.
+ */
+static int keySubsetEvents(Ndb *ndb, const NdbDictionary::Table *tab,
+                           NdbEventOperation *pEvent, Uint32 postMask,
+                           Uint32 preMask) {
+  NdbRecAttr *post[KS_COLS];
+  NdbRecAttr *pre[KS_COLS];
+  for (Uint32 i = 0; i < KS_COLS; i++) {
+    post[i] = NULL;
+    pre[i] = NULL;
+    if ((postMask & (1U << i)) != 0) {
+      post[i] = pEvent->getValue(ks_col_name[i]);
+      CHK(post[i] != NULL, "getValue() failed for " << ks_col_name[i]);
+    }
+    if ((preMask & (1U << i)) != 0) {
+      pre[i] = pEvent->getPreValue(ks_col_name[i]);
+      CHK(pre[i] != NULL, "getPreValue() failed for " << ks_col_name[i]);
+    }
+  }
+  CHK(pEvent->execute() == 0, "Event operation execute() failed");
+
+  // Every column has a value of its own, in both rows, so that a value in
+  // the wrong column is seen. The update changes all columns outside the
+  // key, which puts them all in the UPDATE event.
+  const Uint64 row1[KS_COLS] = {0x0101010111111111ULL, 0x12121212,
+                                0x13,                  0x0404040444444444ULL,
+                                0x1515151555555555ULL, 0x0606060666666666ULL};
+  const Uint64 row2[KS_COLS] = {0x0101010111111111ULL, 0x22222222,
+                                0x23,                  0x0404040444444444ULL,
+                                0x2525252555555555ULL, 0x0606060666666666ULL};
+
+  // INSERT: all values, no pre-values
+  CHK(keySubsetWrite(ndb, tab, KS_INSERT, row1) == NDBT_OK, "Insert failed");
+  CHK(verifyEventType(ndb, NdbDictionary::Event::TE_INSERT) == NDBT_OK,
+      "Didn't receive the expected INSERT-event");
+  CHK(keySubsetVerify("INSERT", "value", post, row1, row1) == NDBT_OK &&
+          keySubsetVerify("INSERT", "pre-value", pre, NULL, NULL) == NDBT_OK,
+      "Wrong values in the INSERT-event");
+
+  // UPDATE: the new row as values, the old row as pre-values
+  CHK(keySubsetWrite(ndb, tab, KS_UPDATE, row2) == NDBT_OK, "Update failed");
+  CHK(verifyEventType(ndb, NdbDictionary::Event::TE_UPDATE) == NDBT_OK,
+      "Didn't receive the expected UPDATE-event");
+  CHK(keySubsetVerify("UPDATE", "value", post, row2, row2) == NDBT_OK &&
+          keySubsetVerify("UPDATE", "pre-value", pre, row1, row1) == NDBT_OK,
+      "Wrong values in the UPDATE-event");
+
+  // DELETE: the key as values, the deleted row as pre-values
+  CHK(keySubsetWrite(ndb, tab, KS_DELETE, row2) == NDBT_OK, "Delete failed");
+  CHK(verifyEventType(ndb, NdbDictionary::Event::TE_DELETE) == NDBT_OK,
+      "Didn't receive the expected DELETE-event");
+  CHK(keySubsetVerify("DELETE", "value", post, row2, NULL) == NDBT_OK &&
+          keySubsetVerify("DELETE", "pre-value", pre, row2, row2) == NDBT_OK,
+      "Wrong values in the DELETE-event");
+  return NDBT_OK;
+}
+
+static int keySubsetCase(Ndb *ndb, const NdbDictionary::Table *tab,
+                         const char *eventName, Uint32 postMask,
+                         Uint32 preMask) {
+  ndbout_c("getValue() for columns 0x%x, getPreValue() for columns 0x%x",
+           postMask, preMask);
+  NdbEventOperation *pEvent = ndb->createEventOperation(eventName);
+  CHK(pEvent != NULL, "Event operation creation failed");
+  const int result = keySubsetEvents(ndb, tab, pEvent, postMask, preMask);
+  CHK(ndb->dropEventOperation(pEvent) == 0, "dropEventOperation() failed");
+  return result;
+}
+
+int runEventOpKeyColumnSubset(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  BaseString name;
+  name.assfmt("TAB_KEYSUBSET%d", rand() & 65535);
+  const NdbDictionary::Table *tab = createKeySubsetTable(ndb, name.c_str());
+  if (tab == NULL) return NDBT_FAILED;
+
+  // The columns of each case, where bit i is column i:
+  // K1 0x01, C2 0x02, C3 0x04, K4 0x08, C5 0x10, K6 0x20
+  static const struct {
+    Uint32 postMask;
+    Uint32 preMask;
+  } cases[] = {
+      {0x3f, 0x3f},  // all columns
+      {0x0f, 0x0f},  // as reported: the last key column, K6, left out
+      {0x33, 0x33},  // the middle key column, K4, left out
+      {0x3e, 0x3e},  // the first key column, K1, left out
+      {0x16, 0x16},  // no key column
+      {0x25, 0x1a},  // different columns for values and pre-values
+      {0x2b, 0x00},  // no pre-values
+      {0x00, 0x2b},  // no values
+  };
+
+  // The event has all columns of the table. The data node sends the same
+  // columns whatever columns the event has.
+  int result = NDBT_FAILED;
+  if (createEvent(ndb, *tab, false, false) == NDBT_OK) {
+    char eventName[1024];
+    generateEventName(eventName, name.c_str(), 0);
+    result = NDBT_OK;
+    for (Uint32 i = 0;
+         i < sizeof(cases) / sizeof(cases[0]) && result == NDBT_OK; i++) {
+      result = keySubsetCase(ndb, tab, eventName, cases[i].postMask,
+                             cases[i].preMask);
+    }
+    if (dropEvent(ndb, *tab) != NDBT_OK) result = NDBT_FAILED;
+  }
+  ndb->getDictionary()->dropTable(name.c_str());
+  return result;
+}
+
 int runBug35208_createTable(NDBT_Context *ctx, NDBT_Step *step) {
   NdbDictionary::Table tab = *ctx->getTab();
 
@@ -7367,6 +7616,11 @@ TESTCASE("PrimaryKeyUpdates",
   STEP(testPKUpdates);
   FINALIZER(runDropEvent);
   FINALIZER(dropCharPKTable);
+}
+TESTCASE("EventOpKeyColumnSubset",
+         "An event operation that asks for some of the primary key columns "
+         "only, or for none, gets the right value in every column") {
+  INITIALIZER(runEventOpKeyColumnSubset);
 }
 TESTCASE("Apiv2EmptyEpochs",
          "Verify the behaviour of the new API w.r.t."
