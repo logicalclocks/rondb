@@ -178,7 +178,8 @@ class UserDBs {
   // make_rate_limit_identity(ProjectName, username). RDRS never bills the
   // Hive offline "<project>_featurestore" db, so it has no entry. Sorted by
   // database, so a request finds one by binary search on a
-  // std::string_view without allocating.
+  // std::string_view without allocating. Empty unless .RateLimit.Enable is
+  // set with .RateLimit.Identity "username".
   std::vector<std::pair<std::string, std::string>> rlIdentities;
   NDB_TICKS m_lastUsed;
   NDB_TICKS m_lastUpdated;

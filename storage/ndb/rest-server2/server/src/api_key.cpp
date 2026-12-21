@@ -833,9 +833,13 @@ std::vector<std::pair<std::string, std::string>> make_rate_limit_identities(
 RS_Status APIKeyCache::update_record(HopsworksUserGrants &grants,
                                      UserDBs *userDBs) {
   NDB_TICKS lastUpdated = NdbTick_getCurrentTicks();
-  // Project-user rate limit identities (RONDB-978, username mode).
+  // Project-user rate limit identities (RONDB-978), built only when requests
+  // are tagged in username mode: with an empty map authenticate does no
+  // identity lookup, so rate limiting off costs a request nothing.
   userDBs->rlIdentities.clear();
-  if (!grants.username.empty()) {
+  if (globalConfigs.rateLimit.enable &&
+      globalConfigs.rateLimit.identity == "username" &&
+      !grants.username.empty()) {
     userDBs->rlIdentities = make_rate_limit_identities(grants);
   }
   userDBs->userDBs.clear();

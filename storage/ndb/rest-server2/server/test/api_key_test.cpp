@@ -2193,6 +2193,41 @@ our byte size() agree and "byte-identical" is achievable.
 These are plain TESTs, not APIKeyTest fixture tests: the rule is a pure
 function, so they need neither a cluster nor seeded test databases.
 */
+// A request gets a project-user identity only when RDRS tags transactions
+// in username mode. With rate limiting off, or in apikey mode, the key's
+// cache entry holds no identities, so authenticate looks none up.
+TEST_F(APIKeyTest, TestRateLimitIdentitiesOnlyInUsernameMode) {
+  const RateLimit saved = globalConfigs.rateLimit;
+  struct Mode {
+    bool enable;
+    const char *identity;
+    const char *expected;
+  };
+  // macho (uid 10000) owns the test key and is a member of project db001.
+  const Mode modes[] = {{false, "username", ""},
+                        {true, "apikey", ""},
+                        {true, "username", "db001_macho"}};
+  for (const Mode &mode : modes) {
+    globalConfigs.rateLimit.enable = mode.enable;
+    globalConfigs.rateLimit.identity = mode.identity;
+    apiKeyCachePtr = start_api_key_cache();
+    TableAccessRequest accessReq;
+    accessReq.db = DB001;
+    RateLimitIdentity identity;
+    identity.db = DB001;
+    RateLimitIdentities identities{&identity, 1};
+    RS_Status status = apiKeyCachePtr->validate_api_key(
+      HOPSWORKS_TEST_API_KEY, {accessReq}, &identities);
+    EXPECT_EQ(status.http_code,
+              static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
+        << status.message;
+    EXPECT_EQ(std::string(identity.name, identity.len), mode.expected)
+        << "Enable " << mode.enable << ", Identity " << mode.identity;
+    stop_api_key_cache();
+  }
+  globalConfigs.rateLimit = saved;
+}
+
 namespace {
 
 // What Hopsworks' Java would produce, restated independently of the code
