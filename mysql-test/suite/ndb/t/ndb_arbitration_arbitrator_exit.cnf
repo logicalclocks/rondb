@@ -1,0 +1,94 @@
+!include include/default_mysqld.cnf
+!include include/default_ndbd.cnf
+
+[cluster_config.1]
+ndbd=,,
+ndb_mgmd=
+mysqld=,
+ndbapi=,,,,
+NoOfReplicas=3
+# The test restarts the management server. Default ArbitrationRankWait is
+# 60000 ms, shorten it so that the restarted management server accepts
+# client commands again sooner.
+ArbitrationRankWait=5000
+
+# The test kills data node processes and expects one data node to shut
+# itself down, all while the management server is stopped. With
+# StopOnError=0 the angel process stays and starts the data node again
+# when the management server is back.
+#
+# The node ids must equal the numbers of the data nodes in the section
+# names: the test finds the directory of a data node by its node id.
+[cluster_config.ndbd.1.1]
+NodeId=1
+StopOnError=0
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+StopOnError=0
+
+[cluster_config.ndbd.3.1]
+NodeId=3
+StopOnError=0
+
+# The management server is the only arbitrator candidate: it has
+# ArbitrationRank 1 by default, the API nodes have 0.
+[cluster_config.ndb_mgmd.1.1]
+NodeId=4
+
+[cluster_config.mysqld.1.1]
+NodeId=49
+Dedicated=1
+
+[cluster_config.mysqld.2.1]
+NodeId=16
+Dedicated=1
+
+[cluster_config.ndbapi.1.1]
+NodeId=32
+Dedicated=1
+
+[cluster_config.ndbapi.2.1]
+NodeId=48
+Dedicated=1
+
+[cluster_config.ndbapi.3.1]
+NodeId=56
+Dedicated=1
+
+[cluster_config.ndbapi.4.1]
+NodeId=171
+Dedicated=1
+
+# The angel of a data node that is down waits for the management server
+# for connect-retries times 5 seconds and then exits, which fails the
+# test. The default is 12, one minute. The management server is back well
+# within that, the higher value is for a slow machine.
+[ndbd]
+connect-retries=60
+
+[mysqld]
+ndbcluster
+ndb-wait-connected=30
+ndb-wait-setup=120
+ndb-cluster-connection-pool=3
+ndb-extra-logging=99
+local-infile=true
+
+[mysqld.1.1]
+ndb-cluster-connection-pool-nodeids=49,56,171
+skip-log-bin
+skip-log-replica-updates
+
+[mysqld.2.1]
+ndb-cluster-connection-pool-nodeids=16,32,48
+skip-log-bin
+skip-log-replica-updates
+
+[ENV]
+NDB_CONNECTSTRING=             @mysql_cluster.1.ndb_connectstring
+NDB_MGMD_NODEID=               @cluster_config.ndb_mgmd.1.1.NodeId
+MASTER_MYSOCK=                 @mysqld.1.1.socket
+MASTER_MYPORT=                 @mysqld.1.1.port
+MASTER_MYPORT1=                @mysqld.2.1.port
+NDB_BACKUP_DIR=                @cluster_config.ndbd.1.1.BackupDataDir

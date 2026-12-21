@@ -22,7 +22,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
-Next QMGR 965
+Next QMGR 966
 Next NDBCNTR 1030
 Next NDBFS 2002
 Next DBACC 3007
@@ -457,6 +457,11 @@ QMGR
 964:  Starting node does not send CM_NODEINFOREQ, so the president aborts
       its inclusion with CM_ADD(Abort) after 10 seconds, as for a node
       without connections to the cluster nodes
+965:  Handle the failure of the API node given as extra value two seconds
+      late, once. Each data node sees the failure of an API node on its
+      own. With this a data node handles the failure of an arbitrator
+      that exits after the ARBIT_PREPREQ that the president sends when it
+      gets ARBIT_STOPREP from that arbitrator, and not before it
 
 ERROR CODES FOR TESTING NODE FAILURE, FAILURE IN COPY FRAGMENT PROCESS:
 -----------------------------------------------------------------------
