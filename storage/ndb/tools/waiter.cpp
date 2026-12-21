@@ -293,6 +293,9 @@ NdbMgmHandle handle = nullptr;
 
 Vector<ndb_mgm_node_state> ndbNodes;
 
+/* Pause before the next poll when a status request failed after a reconnect */
+static const int RECONNECT_PAUSE_MILLIS = 1000;
+
 int getStatus() {
   struct ndb_mgm_cluster_state *status;
 
@@ -322,9 +325,17 @@ int getStatus() {
        * The management server we reconnected to is not ready (it waits for
        * arbitrator selection), or it is on its way down: a server that is
        * shutting down can still accept a connection and then drop it. That
-       * is no reason to give up. Poll again, the next round reconnects. The
-       * wait is still bounded by the timeout.
+       * is no reason to give up. Poll again. The wait is still bounded by
+       * the timeout.
+       *
+       * A server that is not ready keeps the session open and the next poll
+       * uses it. After any other error the next poll makes a new connection.
+       * Pause before that: the polls are 100 ms apart, and each of them
+       * would connect again to a server that just failed.
        */
+      if (ndb_mgm_get_latest_error(handle) != NDB_MGM_SERVER_NOT_READY) {
+        NdbSleep_MilliSleep(RECONNECT_PAUSE_MILLIS);
+      }
       return -2;
     }
   }
@@ -407,6 +418,13 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
     ndberr << "Could not create ndb_mgm handle" << endl;
     return -3;
   }
+  /**
+   * The management API prints its own error messages to stdout by default.
+   * Send them to stderr, so that stdout has the node states only. The
+   * config is read again and again during the wait, a management server
+   * that refuses it would otherwise print into the node states each time.
+   */
+  ndb_mgm_set_error_stream(handle, stderr);
 
   if (ndb_mgm_set_connectstring(handle, _addr)) {
     MGMERR(handle);
@@ -450,7 +468,11 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
   int attempts = 0;
   int resetAttempts = 0;
   const int MAX_RESET_ATTEMPTS = 10;
-  const Uint64 CONFIG_REFRESH_MILLIS = 1000;
+  /**
+   * Time between two reads of the config. The config read is the full
+   * config, with all its connections, so it is not read at each poll.
+   */
+  const Uint64 CONFIG_REFRESH_MILLIS = 5000;
   bool allInState = false;
 
   NDB_TICKS start = NdbTick_getCurrentTicks();
@@ -509,7 +531,7 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
 
     /**
      * A node can be activated or deactivated while we wait, so read the set
-     * of inactive nodes again about once a second. If that fails we go on
+     * of inactive nodes again every 5 seconds. If that fails we go on
      * with the set we have and try again later. If it failed because the
      * connection to the management server was lost, getStatus() below
      * reconnects.
@@ -570,7 +592,7 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
     if (allInState && !config_is_fresh) {
       /**
        * The nodes we wait for are all in the wanted state, but the set of
-       * inactive nodes can be up to a second old. Read it again and end the
+       * inactive nodes can be up to 5 seconds old. Read it again and end the
        * wait only if it is unchanged, otherwise check the nodes again.
        */
       bool changed = false;

@@ -11,6 +11,7 @@
 # --let $ndb_waiter_bg_out = OUT
 # --let $ndb_waiter_bg_rc = RC
 # [--let $ndb_waiter_bg_pattern = PERL_REGEX]
+# [--let $ndb_waiter_bg_timeout = SECONDS]
 # --source suite/ndb/include/ndb_waiter_bg_wait.inc
 #
 # Parameters:
@@ -23,12 +24,16 @@
 #     If not set, return when ndb_waiter has exited, and print its exit code
 #     and the "Node <id>: <state>" lines of OUT.
 #
-# The test fails if the wait takes more than 180 seconds.
-# $ndb_waiter_bg_pattern is cleared on return.
+#   $ndb_waiter_bg_timeout
+#     The test fails if the wait takes more than this many seconds.
+#     Default 180.
+#
+# $ndb_waiter_bg_pattern and $ndb_waiter_bg_timeout are cleared on return.
 
 --let _NWB_OUT = $ndb_waiter_bg_out
 --let _NWB_RC = $ndb_waiter_bg_rc
 --let _NWB_PATTERN = $ndb_waiter_bg_pattern
+--let _NWB_TIMEOUT = $ndb_waiter_bg_timeout
 
 --perl
   use strict;
@@ -36,7 +41,7 @@
   my $rc_file = $ENV{'_NWB_RC'} or die "ndb_waiter_bg_rc is not set";
   my $pattern = $ENV{'_NWB_PATTERN'};
   $pattern = '' unless defined $pattern;
-  my $timeout = 180;
+  my $timeout = $ENV{'_NWB_TIMEOUT'} || 180;
 
   sub read_file {
     my ($name) = @_;
@@ -82,3 +87,4 @@
 EOF
 
 --let $ndb_waiter_bg_pattern =
+--let $ndb_waiter_bg_timeout =

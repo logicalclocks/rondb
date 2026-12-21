@@ -76,3 +76,5 @@ MASTER_MYSOCK=                 @mysqld.1.1.socket
 MASTER_MYPORT=                 @mysqld.1.1.port
 MASTER_MYPORT1=                @mysqld.2.1.port
 NDB_BACKUP_DIR=                @cluster_config.ndbd.1.1.BackupDataDir
+# The test starts a process for node 3 itself and has to make its directory
+NDB_NDBD_3_DATADIR=            @cluster_config.ndbd.3.1.DataDir

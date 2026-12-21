@@ -4,23 +4,35 @@
 # RONDB-974: ndb_waiter and data nodes that are inactive in the config.
 #
 # The cluster has the data nodes 1 and 2, and the inactive data node 3.
-# mysql-test-run.pl starts no process for node 3, the test only activates
-# and deactivates it in the config.
+# mysql-test-run.pl starts no process for node 3. The test activates and
+# deactivates it in the config, and in part 3 it starts a process for it.
 #
 # ndb_waiter does not wait for an inactive node. It reads the config again
 # while it waits, since a node can be activated or deactivated meanwhile.
 #
-# Part 1: node 3 is activated, then deactivated, while ndb_waiter waits.
+# Part 1: ndb_waiter options and an inactive node.
+#   - With only inactive nodes to wait for, ndb_waiter waits until the
+#     timeout and fails. It does not report success for an empty set.
+#   - With --verbose=0 nothing is printed, also not that a node is inactive.
+#
+# Part 2: node 3 is activated, then deactivated, while ndb_waiter waits.
 #   - ndb_waiter starts to wait for node 3 when it is activated, and does
 #     not end the wait when the other nodes have started.
 #   - ndb_waiter stops waiting for node 3 when it is deactivated again.
 #   - Each change is reported once, not at each poll.
 #
-# Part 2: the management server is restarted while ndb_waiter waits.
+# Part 3: node 3 is activated and started while ndb_waiter waits.
+#   - ndb_waiter ends when node 3 has started, and reports its state.
+#
+# Part 4: the management server fails status requests while ndb_waiter waits.
+#   - ndb_waiter does not give up when a status request fails also on the
+#     connection that it made after the first failure.
+#
+# Part 5: the management server is restarted while ndb_waiter waits.
 #   - ndb_waiter reconnects and goes on waiting, also when it was the
 #     reading of the config that found the connection lost.
 #
-# In both parts ndb_waiter runs in the background and waits for node 2,
+# In parts 2 to 5 ndb_waiter runs in the background and waits for node 2,
 # which the test has restarted to the not started state.
 ###############################################################################
 --source include/have_ndb.inc
@@ -31,7 +43,20 @@
 --let $ndb_waiter_bg_rc = $MYSQLTEST_VARDIR/tmp/ndb_waiter_bg.rc
 
 --echo #
---echo # Part 1: node 3 is activated, then deactivated, while ndb_waiter waits
+--echo # Part 1: ndb_waiter options and an inactive node
+--echo #
+
+--echo # Only an inactive node to wait for, ndb_waiter waits until the timeout
+# Exit code 1 is a failed wait. Wrong arguments give 2, no connection 3.
+--error 1
+--exec $NDB_WAITER --wait-nodes=3 --timeout=5 >> $NDB_TOOLS_OUTPUT 2>&1
+
+--echo # With --verbose=0 nothing is printed
+# What ndb_waiter writes to stdout would end up in the result file
+--exec $NDB_WAITER --verbose=0
+
+--echo #
+--echo # Part 2: node 3 is activated, then deactivated, while ndb_waiter waits
 --echo #
 
 --echo # Restart node 2 to not started, ndb_waiter has to wait for it
@@ -65,7 +90,95 @@
 --remove_file $ndb_waiter_bg_rc
 
 --echo #
---echo # Part 2: the management server is restarted while ndb_waiter waits
+--echo # Part 3: node 3 is activated and started while ndb_waiter waits
+--echo #
+
+--echo # Restart node 2 to not started, ndb_waiter has to wait for it
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --nowait-nodes=1 --not-started >> $NDB_TOOLS_OUTPUT
+
+--echo # Start ndb_waiter in the background, node 3 is inactive
+--exec_in_background sh -c "$NDB_WAITER --timeout=300 > $ndb_waiter_bg_out 2>&1; echo \$? > $ndb_waiter_bg_rc" > /dev/null 2>&1
+--let $ndb_waiter_bg_pattern = ^Node 3: INACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # Activate node 3, ndb_waiter notices
+--exec $NDB_MGM -e "3 ACTIVATE" >> $NDB_TOOLS_OUTPUT
+--let $ndb_waiter_bg_pattern = ^Node 3: ACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # Start node 2 and wait until it has started
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+--echo # Start a data node process for node 3
+# mysql-test-run.pl started no process for node 3 and made no directory for
+# it. Start it the way mysql-test-run.pl starts a data node: the group
+# [ndbd.3.1] of my.cnf has its node id and its connect string. The process
+# is not known to mysql-test-run.pl, so the test stops it again below.
+--perl
+  use strict;
+  use File::Path;
+  my $dir = $ENV{'NDB_NDBD_3_DATADIR'} or die "NDB_NDBD_3_DATADIR not set";
+  mkpath($dir) unless -d $dir;
+EOF
+--exec_in_background $NDBMTD --defaults-group-suffix=.3.1 --nodaemon --initial > $NDB_NDBD_3_DATADIR/ndbd.log 2>&1
+
+--echo # ndb_waiter ends when node 3 has started
+# Node 3 makes an initial node restart, give it more than the default time
+--let $ndb_waiter_bg_timeout = 300
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--remove_file $ndb_waiter_bg_out
+--remove_file $ndb_waiter_bg_rc
+
+--echo # Stop node 3 and deactivate it again
+# Deactivate it when it is down. DEACTIVATE of a node that is up stops the
+# node as well, here the two steps are separate so that each can be waited
+# for.
+--exec $NDB_MGM -e "3 STOP" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=3 --no-contact --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "3 DEACTIVATE" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Part 4: the management server fails status requests while ndb_waiter waits
+--echo #
+
+--echo # Restart node 2 to not started, ndb_waiter has to wait for it
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --nowait-nodes=1 --not-started >> $NDB_TOOLS_OUTPUT
+
+--echo # Start ndb_waiter in the background
+--exec_in_background sh -c "$NDB_WAITER --timeout=300 > $ndb_waiter_bg_out 2>&1; echo \$? > $ndb_waiter_bg_rc" > /dev/null 2>&1
+--let $ndb_waiter_bg_pattern = ^Node 3: INACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # The management server drops each session that asks for the status
+# Error insert 10001 of the management server, it is for all its sessions.
+# ndb_waiter gets no reply to its status request, connects again, and gets
+# no reply on the new connection either. That used to end ndb_waiter.
+# ACTIVATE, DEACTIVATE and SHOW ask for the status as well, so none of them
+# is used until the error insert is cleared.
+--exec $NDB_MGM -e "$NDB_MGMD_NODEID ERROR 10001" >> $NDB_TOOLS_OUTPUT
+--sleep 5
+
+--echo # ndb_waiter has not given up
+--error 1
+--file_exists $ndb_waiter_bg_rc
+
+--echo # The management server answers status requests again
+--exec $NDB_MGM -e "$NDB_MGMD_NODEID ERROR 0" >> $NDB_TOOLS_OUTPUT
+
+--echo # Start node 2, ndb_waiter ends when it has started
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--remove_file $ndb_waiter_bg_out
+--remove_file $ndb_waiter_bg_rc
+
+--echo #
+--echo # Part 5: the management server is restarted while ndb_waiter waits
 --echo #
 
 --echo # Restart node 2 to not started, ndb_waiter has to wait for it
