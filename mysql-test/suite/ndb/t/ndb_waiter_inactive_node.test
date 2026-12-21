@@ -1,0 +1,159 @@
+###############################################################################
+# ndb_waiter_inactive_node
+#
+# RONDB-974: ndb_waiter and data nodes that are inactive in the config.
+#
+# The cluster has the data nodes 1 and 2, and the inactive data node 3.
+# mysql-test-run.pl starts no process for node 3, the test only activates
+# and deactivates it in the config.
+#
+# ndb_waiter does not wait for an inactive node. It reads the config again
+# while it waits, since a node can be activated or deactivated meanwhile.
+#
+# Part 1: node 3 is activated, then deactivated, while ndb_waiter waits.
+#   - ndb_waiter starts to wait for node 3 when it is activated, and does
+#     not end the wait when the other nodes have started.
+#   - ndb_waiter stops waiting for node 3 when it is deactivated again.
+#   - Each change is reported once, not at each poll.
+#
+# Part 2: the management server is restarted while ndb_waiter waits.
+#   - ndb_waiter reconnects and goes on waiting, also when it was the
+#     reading of the config that found the connection lost.
+#
+# In both parts ndb_waiter runs in the background and waits for node 2,
+# which the test has restarted to the not started state.
+###############################################################################
+--source include/have_ndb.inc
+# The background ndb_waiter is started through a shell
+--source include/not_windows.inc
+
+--let $ndb_waiter_bg_out = $MYSQLTEST_VARDIR/tmp/ndb_waiter_bg.out
+--let $ndb_waiter_bg_rc = $MYSQLTEST_VARDIR/tmp/ndb_waiter_bg.rc
+
+--echo #
+--echo # Part 1: node 3 is activated, then deactivated, while ndb_waiter waits
+--echo #
+
+--echo # Restart node 2 to not started, ndb_waiter has to wait for it
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --nowait-nodes=1 --not-started >> $NDB_TOOLS_OUTPUT
+
+--echo # Start ndb_waiter in the background, node 3 is inactive
+--exec_in_background sh -c "$NDB_WAITER --timeout=300 > $ndb_waiter_bg_out 2>&1; echo \$? > $ndb_waiter_bg_rc" > /dev/null 2>&1
+--let $ndb_waiter_bg_pattern = ^Node 3: INACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # Activate node 3, ndb_waiter notices
+--exec $NDB_MGM -e "3 ACTIVATE" >> $NDB_TOOLS_OUTPUT
+--let $ndb_waiter_bg_pattern = ^Node 3: ACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # Start node 2 and wait until it has started
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+--echo # ndb_waiter still waits, node 3 is active and has not started
+--sleep 3
+--error 1
+--file_exists $ndb_waiter_bg_rc
+
+--echo # Deactivate node 3, ndb_waiter has no node left to wait for
+--exec $NDB_MGM -e "3 DEACTIVATE" >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--remove_file $ndb_waiter_bg_out
+--remove_file $ndb_waiter_bg_rc
+
+--echo #
+--echo # Part 2: the management server is restarted while ndb_waiter waits
+--echo #
+
+--echo # Restart node 2 to not started, ndb_waiter has to wait for it
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --nowait-nodes=1 --not-started >> $NDB_TOOLS_OUTPUT
+
+--echo # Start ndb_waiter in the background
+# The management server is down for about 45 seconds below. Let ndb_waiter
+# try to reconnect for longer than that.
+--exec_in_background sh -c "$NDB_WAITER --timeout=300 --connect-retries=150 --connect-retry-delay=1 > $ndb_waiter_bg_out 2>&1; echo \$? > $ndb_waiter_bg_rc" > /dev/null 2>&1
+--let $ndb_waiter_bg_pattern = ^Node 3: INACTIVE
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--echo # Restart the management server
+# Same sequence as in ndb_rolling_restart_mgmd_first.test. First ask
+# mysql-test-run.pl to keep the management server stopped. The STOP command
+# returns before the old process has exited.
+--write_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+wait
+EOF
+
+--exec $NDB_MGM -e "$NDB_MGMD_NODEID stop" > /dev/null 2>&1
+
+# Give the old management server time to finish its shutdown
+--sleep 45
+
+# Now ask mysql-test-run.pl to start it again. With --config-change it does
+# not run ndb_mgmd_wait_started, which waits for data nodes with no contact
+# and only succeeds at a cold start. The config has not changed.
+--remove_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+--write_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+restart:--config-change
+EOF
+
+# Wait for mysql-test-run.pl to act on the expect file and remove it
+--perl
+  use strict;
+  my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+  my $expect_file = "$vardir/tmp/cluster_config.ndb_mgmd.1.1.expect";
+  my $timeout = 120;
+  my $start = time();
+  while (-f $expect_file) {
+    if (time() - $start > $timeout) {
+      die "Timeout waiting for MTR to process .expect file";
+    }
+    select(undef, undef, undef, 0.5);
+  }
+EOF
+
+# Wait until the new management server accepts ordinary client commands
+--perl
+  use strict;
+  my $ndb_mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+  my $timeout = 120;
+  my $start = time();
+  while (system("$ndb_mgm -e \"show\" >/dev/null 2>&1") != 0) {
+    if (time() - $start > $timeout) {
+      die "Timeout waiting for ndb_mgm show to succeed";
+    }
+    select(undef, undef, undef, 0.5);
+  }
+EOF
+
+--echo # Start node 2 through the new management server
+# Node 2 must first have connected to the new management server
+--exec $NDB_WAITER --nowait-nodes=1 --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+
+--echo # ndb_waiter has reconnected and ends when node 2 has started
+--source suite/ndb/include/ndb_waiter_bg_wait.inc
+
+--remove_file $ndb_waiter_bg_out
+--remove_file $ndb_waiter_bg_rc
+
+--echo # Wait for mysqld to connect to the cluster
+--source include/ndb_not_readonly.inc
+
+--disable_query_log ONCE
+CALL mtr.add_suppression("cluster disconnect");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Got NDB error");
+
+--remove_file $NDB_TOOLS_OUTPUT
+
+# Remove the config.ini that MTR generated for the management server
+# restart, the check of the test case otherwise reports it as left behind
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_config.ini
+
+# The management server now runs with --config-file and a new config
+# generation, so the next test gets a cluster started from scratch
+--source include/force_restart.inc

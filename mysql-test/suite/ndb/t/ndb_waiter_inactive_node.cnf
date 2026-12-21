@@ -1,0 +1,78 @@
+!include include/default_mysqld.cnf
+!include include/default_ndbd.cnf
+
+[cluster_config.1]
+ndbd=,,
+ndb_mgmd=
+mysqld=,
+ndbapi=,,,,
+NoOfReplicas=3
+# The test restarts the management server. Default ArbitrationRankWait is
+# 60000 ms, shorten it so that the restarted management server accepts
+# client commands again sooner.
+ArbitrationRankWait=5000
+
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+# Inactive data node. mysql-test-run.pl starts no process for it, the test
+# activates and deactivates it in the config only.
+[cluster_config.ndbd.3.1]
+NodeId=3
+NodeActive=0
+
+[cluster_config.ndb_mgmd.1.1]
+NodeId=4
+
+[cluster_config.mysqld.1.1]
+NodeId=49
+Dedicated=1
+
+[cluster_config.mysqld.2.1]
+NodeId=16
+Dedicated=1
+
+[cluster_config.ndbapi.1.1]
+NodeId=32
+Dedicated=1
+
+[cluster_config.ndbapi.2.1]
+NodeId=48
+Dedicated=1
+
+[cluster_config.ndbapi.3.1]
+NodeId=56
+Dedicated=1
+
+[cluster_config.ndbapi.4.1]
+NodeId=171
+Dedicated=1
+
+[mysqld]
+ndbcluster
+ndb-wait-connected=30
+ndb-wait-setup=120
+ndb-cluster-connection-pool=3
+ndb-extra-logging=99
+local-infile=true
+
+[mysqld.1.1]
+ndb-cluster-connection-pool-nodeids=49,56,171
+skip-log-bin
+skip-log-replica-updates
+
+[mysqld.2.1]
+ndb-cluster-connection-pool-nodeids=16,32,48
+skip-log-bin
+skip-log-replica-updates
+
+[ENV]
+NDB_CONNECTSTRING=             @mysql_cluster.1.ndb_connectstring
+NDB_MGMD_NODEID=               @cluster_config.ndb_mgmd.1.1.NodeId
+MASTER_MYSOCK=                 @mysqld.1.1.socket
+MASTER_MYPORT=                 @mysqld.1.1.port
+MASTER_MYPORT1=                @mysqld.2.1.port
+NDB_BACKUP_DIR=                @cluster_config.ndbd.1.1.BackupDataDir

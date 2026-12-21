@@ -4330,6 +4330,19 @@ sub ndbd_start {
   return;
 }
 
+# A data node that is inactive in the cluster config (NodeActive=0) gets
+# no node id from the management server. A process started for it only
+# retries for a while and then exits, which fails the test. So no process
+# is started for an inactive data node. A test can still activate and
+# deactivate the node with the management client.
+sub ndbd_is_inactive ($) {
+  my $ndbd = shift;
+
+  my $active = $ndbd->if_exist('NodeActive');
+  return 0 unless defined $active;
+  return ($active =~ /^\s*(0|false|n|no|off)\s*$/i) ? 1 : 0;
+}
+
 sub ndbcluster_start ($) {
   my $cluster = shift;
 
@@ -4342,6 +4355,10 @@ sub ndbcluster_start ($) {
 
   foreach my $ndbd (in_cluster($cluster, ndbds())) {
     next if started($ndbd);
+    if (ndbd_is_inactive($ndbd)) {
+      mtr_verbose("Not starting inactive data node " . $ndbd->name());
+      next;
+    }
     ndbd_start($cluster, $ndbd);
   }
 

@@ -5304,7 +5304,20 @@ void Qmgr::checkStartInterface(Signal* signal, NDB_TICKS now)
           NodeRecPtr myNodePtr;
           myNodePtr.i = getOwnNodeId();
           ptrAss(myNodePtr, nodeRec);
-          if (myNodePtr.p->phase != ZINIT) {
+          /**
+           * Before start phase 1 (own phase ZINIT) we only talk to the
+           * management servers. Communication to data nodes is opened at
+           * CM_INFOCONF, so a data node waits until then: opening it here
+           * would be a second OPEN_COMORD for it, and execCONNECT_REP
+           * accepts only management servers in ZINIT.
+           *
+           * A management server must be opened again here also in ZINIT.
+           * Nothing in start phase 1 opens it, and a node that waits for
+           * its start order gets that order from a management server. If
+           * the management server restarts meanwhile and we do not open
+           * communication to it again, this node can never be started.
+           */
+          if (myNodePtr.p->phase != ZINIT || type == NodeInfo::MGM) {
             jam();
             g_eventLogger->info("Open communication to node %u after"
                                 " disconnect", nodePtr.i);
