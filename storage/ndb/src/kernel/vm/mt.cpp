@@ -6829,7 +6829,9 @@ void releaseSection(SectionSegmentPool::Cache &cache, Uint32 firstSegmentIVal);
  * A signal from another node is dropped and its sections are released.
  * This node shall not stop for what another node sends. The first ten
  * such signals in a thread are logged, after that every 1024th, so that
- * a node that keeps sending them does not fill the log.
+ * a node that keeps sending them does not fill the log. A build with
+ * ndbassert stops the node instead, unless a test has said that it sends
+ * such signals, see below.
  *
  * secPtrI points at the section i-values that follow the signal data in
  * the job buffer.
@@ -6854,6 +6856,26 @@ static void signal_with_no_block(thr_data *selfptr, const SignalHeader *s,
   if (senderNode == 0 || senderNode == globalData.ownId) {
     ERROR_SET(ecError, NDBD_EXIT_BLOCK_BNR_ZERO, buf, __FILE__);
   }
+
+#if defined(VM_TRACE) || defined(ERROR_INSERT)
+  /**
+   * In a build with ndbassert the node stops here, as for a failed
+   * ndbassert. No node shall send such a signal, so one that is seen in
+   * a test run is an error to find in the node that sent it.
+   *
+   * A test that sends such a signal on purpose sets error insert 9992 in
+   * CMVMI of this node, the signal is then dropped as in any other
+   * build.
+   */
+  bool expected = false;
+#ifdef ERROR_INSERT
+  const SimulatedBlock *cmvmi = globalData.getBlock(CMVMI);
+  expected = (cmvmi != nullptr && cmvmi->getErrorInsertValue() == 9992);
+#endif
+  if (!expected) {
+    ERROR_SET(ecError, NDBD_EXIT_NDBASSERT, buf, __FILE__);
+  }
+#endif
 
   const Uint32 count = ++selfptr->m_no_block_signals;
   if (count <= 10 || (count & 1023) == 0) {
