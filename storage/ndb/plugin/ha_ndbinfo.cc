@@ -798,11 +798,14 @@ ulong ha_ndbinfo::index_flags(uint, uint, bool) const {
   return HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE;
 }
 
+// An offline table has no scan operation: rnd_init() returns 0 for it and
+// creates none. Its index reads return no rows, as rnd_next() does.
 int ha_ndbinfo::index_init(uint index, bool) {
   assert(index == 0);
   active_index = index;  // required
   int err = rnd_init(true);
   if (err != 0) return err;
+  if (is_offline()) return 0;
   m_impl.m_scan_op->initIndex(index);
   return 0;
 }
@@ -814,6 +817,8 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
                            enum ha_rkey_function flag) {
   assert(key != nullptr);
   assert(key_len == sizeof(Uint32));
+
+  if (is_offline()) return HA_ERR_END_OF_FILE;
 
   // Each index is one column of a primary key, so a prefix is the whole key.
   if (flag == HA_READ_PREFIX || flag == HA_READ_PREFIX_LAST)
@@ -863,6 +868,7 @@ int ha_ndbinfo::index_read_last_map(uchar *buf, const uchar *key,
 // rnd_next() then returns HA_ERR_END_OF_FILE, which here is not the end of
 // the index, so index_next() and index_prev() go on to the next position.
 int ha_ndbinfo::index_next(uchar *buf) {
+  if (is_offline()) return HA_ERR_END_OF_FILE;
   int err;
   do {
     bool found = m_impl.m_scan_op->seek(
@@ -873,6 +879,7 @@ int ha_ndbinfo::index_next(uchar *buf) {
 }
 
 int ha_ndbinfo::index_prev(uchar *buf) {
+  if (is_offline()) return HA_ERR_END_OF_FILE;
   int err;
   do {
     bool found = m_impl.m_scan_op->seek(NdbInfoScanOperation::Seek(
@@ -883,6 +890,7 @@ int ha_ndbinfo::index_prev(uchar *buf) {
 }
 
 int ha_ndbinfo::index_first(uchar *buf) {
+  if (is_offline()) return HA_ERR_END_OF_FILE;
   if (!m_impl.m_scan_op->seek(
           NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first)))
     return HA_ERR_END_OF_FILE;
@@ -891,6 +899,7 @@ int ha_ndbinfo::index_first(uchar *buf) {
 }
 
 int ha_ndbinfo::index_last(uchar *buf) {
+  if (is_offline()) return HA_ERR_END_OF_FILE;
   if (!m_impl.m_scan_op->seek(
           NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last)))
     return HA_ERR_END_OF_FILE;
