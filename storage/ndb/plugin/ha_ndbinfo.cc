@@ -32,6 +32,7 @@
 #include <mysql/plugin.h>
 
 #include "m_string.h"
+#include "my_alloc.h"
 #include "my_compiler.h"
 #include "my_byteorder.h"
 #include "my_dbug.h"
@@ -172,6 +173,8 @@ struct ha_ndbinfo_impl {
   NdbInfoScanOperation *m_scan_op;
   std::vector<const NdbInfoRecAttr *> m_columns;
   bool m_first_use;
+  // The blob data of the rows read, kept until reset(): see unpack_record().
+  MEM_ROOT m_blob_root;
 
   enum struct Table_Status {
     CLOSED,
@@ -185,6 +188,7 @@ struct ha_ndbinfo_impl {
       : m_table(nullptr),
         m_scan_op(nullptr),
         m_first_use(true),
+        m_blob_root(PSI_INSTRUMENT_ME, 8192),
         m_status(Table_Status::CLOSED) {}
 };
 
@@ -472,6 +476,12 @@ int ha_ndbinfo::close(void) {
     m_impl.m_table = nullptr;
     m_impl.m_status = ha_ndbinfo_impl::Table_Status::CLOSED;
   }
+  return 0;
+}
+
+// The statement is done with the rows it read: free their blob data.
+int ha_ndbinfo::reset() {
+  m_impl.m_blob_root.Clear();
   return 0;
 }
 
@@ -768,8 +778,22 @@ int ha_ndbinfo::unpack_record(uchar *dst_row) {
       }
 
       case MYSQL_TYPE_BLOB: {
-        memcpy(field->field_ptr(), record->ptr(), field->pack_length());
         assert(field->pack_length() == 12);
+        // The scan lends the data of a blob until it reads its next row or
+        // ends. The server can use the row after that: position() saves it
+        // whole, with the pointer to the data, and rnd_pos() returns it when
+        // the scan is released. So the row gets a copy, kept until reset().
+        const uchar *blob = static_cast<const uchar *>(record->ptr());
+        const uint32 length = uint4korr(blob);
+        const uchar *data;
+        memcpy(&data, blob + 4, sizeof(data));
+        uchar *copy = nullptr;
+        if (length > 0) {
+          copy = static_cast<uchar *>(m_impl.m_blob_root.Alloc(length));
+          if (copy == nullptr) return HA_ERR_OUT_OF_MEM;
+          memcpy(copy, data, length);
+        }
+        static_cast<Field_blob *>(field)->set_ptr(length, copy);
         break;
       }
 

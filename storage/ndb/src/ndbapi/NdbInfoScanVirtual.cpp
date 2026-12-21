@@ -140,10 +140,6 @@ class VirtualTable {
 
  protected:
   std::map<Uint32, int> m_index;
-  struct free_deleter {
-    void operator()(void *ptr) const { ::free(ptr); }
-  };
-  mutable std::vector<std::unique_ptr<void, free_deleter>> m_pending_frees;
   static constexpr int column_buff_size = 512;
   static constexpr const char *TRUNCATION_MARK = ",...";
   static constexpr int TRUNCATE_AT = 508;  // 512 - TRUNCATION_MARK size
@@ -317,8 +313,10 @@ void VirtualTable::Row::write_blob(const void *data, Uint32 len) {
   m_owner->m_recAttrs.set_recattr(col_idx, m_curr, clen);
 
   /*
-   * Write data length and pointer to buffer without making a copy. That is,
-   * caller must ensure data pointer is valid as long as needed.
+   * Write data length and pointer to buffer without making a copy. The data
+   * is valid until the scan reads its next row or ends, see
+   * VirtualScanContext::holdRowData(). The reader of the row copies what it
+   * uses after that.
    */
   int4store(m_curr, len);
   memcpy(m_curr + 4, static_cast<const void *>(&data), 8);
@@ -581,6 +579,13 @@ class VirtualScanContext {
     return index_seek(m_list_index, iter, key, seek);
   }
 
+  /* Take over malloc'ed data that the row being read borrows, see
+     Row::write_blob(). It is freed when the next row hands over its data or
+     the scan ends. A table shared by all scans can not keep it: it would
+     grow with every row read, and scans run at the same time.
+  */
+  void holdRowData(void *data) { m_row_data.reset(data); }
+
   ~VirtualScanContext() {
     if (m_record) m_ndb->getDictionary()->releaseRecord(m_record);
     if (m_scan_op) m_scan_op->close();
@@ -602,6 +607,10 @@ class VirtualScanContext {
   NdbTransaction *m_trans{nullptr};
   NdbScanOperation *m_scan_op{nullptr};
   NdbRecord *m_record{nullptr};
+  struct free_deleter {
+    void operator()(void *ptr) const { ::free(ptr); }
+  };
+  std::unique_ptr<void, free_deleter> m_row_data;
 };
 
 int NdbInfoScanVirtual::execute() {
@@ -1536,7 +1545,7 @@ class DictionaryTablesTable : public VirtualTable {
       Uint32 metalen = 0;
       Uint32 ver = 0;
       if (t->getExtraMetadata(ver, &metadata, &metalen) == 0) {
-        m_pending_frees.emplace_back(metadata);
+        ctx->holdRowData(metadata);
         assert(metadata != nullptr);
         w.write_number(ver);              // extra_metadata_version
         w.write_blob(metadata, metalen);  // extra_metadata

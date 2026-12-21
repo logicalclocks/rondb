@@ -1,0 +1,16 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY, b VARCHAR(32)) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT, c INT) ENGINE = NDB;
+# Sorted after a table scan
+SELECT table_name, extra_metadata_version, JSON_UNQUOTE(JSON_EXTRACT(CONVERT(extra_metadata USING utf8mb4), '$.dd_object.name')) AS metadata_of FROM ndbinfo.dictionary_tables WHERE database_name = 'test' ORDER BY table_name DESC;
+table_name	extra_metadata_version	metadata_of
+t3	SDI	t3
+t2	SDI	t2
+t1	SDI	t1
+# Sorted after a read by the index
+SELECT table_name, JSON_UNQUOTE(JSON_EXTRACT(CONVERT(extra_metadata USING utf8mb4), '$.dd_object.name')) AS metadata_of FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id > 0 AND database_name = 'test' ORDER BY table_name DESC;
+table_name	metadata_of
+t3	t3
+t2	t2
+t1	t1
+DROP TABLE t1, t2, t3;
