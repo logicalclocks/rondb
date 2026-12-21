@@ -96,6 +96,9 @@ class GlobalDictCache : public NdbLockable {
                        Uint32 tableVersion, bool altered);
 
   unsigned get_size();
+  // RONDB-1186: the references held on the cached versions of the name,
+  // for tests. The caller holds the lock.
+  unsigned get_ref_count(const BaseString &name);
   void invalidate_all();
 
   // update reference count by +1 or -1

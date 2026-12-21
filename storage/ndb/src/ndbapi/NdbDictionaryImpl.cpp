@@ -1813,6 +1813,11 @@ int NdbTableImpl::getExtraMetadata(Uint32 &version, void **data,
   return 0;
 }
 
+bool NdbTableImpl::getExtraMetadataVersion(Uint32 &version) const {
+  return Extra_metadata::check_header(m_frm.get_data(), m_frm.length(),
+                                      version);
+}
+
 const void *NdbTableImpl::getFrmData() const { return m_frm.get_data(); }
 
 Uint32 NdbTableImpl::getFrmLength() const { return m_frm.length(); }
@@ -2594,38 +2599,6 @@ const char *NdbIndexImpl::getTableName() const { return m_tableName.c_str(); }
 
 const NdbTableImpl *NdbIndexImpl::getIndexTable() const { return m_table; }
 
-const BaseString NdbIndexImpl::old_internal_index_name(
-    const NdbTableImpl *table, const char *index_name) {
-  BaseString ret;
-  DBUG_TRACE;
-  DBUG_PRINT("enter", ("index_name: %s", index_name));
-
-  if (!table) {
-    DBUG_PRINT("error", ("!table"));
-    return ret;
-  }
-
-  DBUG_PRINT("info", ("table_id: %d", table->m_id));
-
-  // The old index name format uses same database and schema as the table, get
-  // them from table
-  char dbname[MAX_TAB_NAME_SIZE];
-  char schemaname[MAX_TAB_NAME_SIZE];
-  if (table->getDbName(dbname, sizeof(dbname)) != 0 ||
-      table->getSchemaName(schemaname, sizeof(schemaname)) != 0) {
-    assert(false);
-    return ret;
-  }
-
-  // Old internal index name format <db>/<schema>/<tabid>/<index_name>
-  ret.assfmt("%s%c%s%c%d%c%s", dbname, table_name_separator, schemaname,
-             table_name_separator, table->m_id, table_name_separator,
-             index_name);
-
-  DBUG_PRINT("exit", ("internal_name: %s", ret.c_str()));
-  return ret;
-}
-
 const BaseString NdbIndexImpl::internal_index_name(const NdbTableImpl *table,
                                                    const char *index_name) {
   BaseString ret;
@@ -2635,11 +2608,6 @@ const BaseString NdbIndexImpl::internal_index_name(const NdbTableImpl *table,
   if (!table) {
     DBUG_PRINT("error", ("!table"));
     return ret;
-  }
-
-  // Force use of old format if requested by DBUG keyword
-  if (DBUG_EVALUATE_IF("ndb_index_old_name_format", true, false)) {
-    return old_internal_index_name(table, index_name);
   }
 
   DBUG_PRINT("info", ("table_id: %d", table->m_id));
@@ -3125,6 +3093,12 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   impl = m_globalHash->get(obj.m_name, &error);
   m_globalHash->unlock();
 
+  if (error != 0) {
+    // RONDB-1186: get() failed to allocate and reserved nothing, so the
+    // put() below would abort.
+    m_error.code = 4000;
+    DBUG_RETURN(nullptr);
+  }
   if (impl == nullptr) {
     if (error == 0)
     {
@@ -3146,6 +3120,38 @@ NdbTableImpl *NdbDictionaryImpl::fetchGlobalTableImplRef(
   }
 
   DBUG_RETURN(impl);
+}
+
+int NdbDictionaryImpl::checkIndexPrimaryTable(const NdbTableImpl &prim) {
+  DBUG_ENTER("NdbDictionaryImpl::checkIndexPrimaryTable");
+  Uint32 version;
+  if (m_receiver.getTableVersion(prim.m_id, version) != 0) {
+    const int code = m_receiver.m_error.code;
+    // 709 and 723: no table has prim's id any more.
+    if (code == 709 || code == 723) invalidateStaleTable(prim);
+    m_error.code = (code == 0 || code == 709 || code == 723) ? 241 : code;
+    DBUG_RETURN(m_error.code);
+  }
+  // A recreated table changes the major version, an online alter only the
+  // minor one.
+  if (table_version_major(version) != table_version_major(prim.m_version)) {
+    invalidateStaleTable(prim);
+    m_error.code = 241;  // Invalid schema object version
+    DBUG_RETURN(m_error.code);
+  }
+  DBUG_RETURN(0);
+}
+
+void NdbDictionaryImpl::invalidateStaleTable(const NdbTableImpl &prim) {
+  DBUG_ENTER("NdbDictionaryImpl::invalidateStaleTable");
+  DBUG_PRINT("enter", ("internal_name: %s", prim.m_internalName.c_str()));
+  // Only the cached table with prim's id and version is marked. The object
+  // stays until its last reference is released, as after a drop report.
+  m_globalHash->lock();
+  m_globalHash->alter_table_rep(prim.m_internalName, prim.m_id, prim.m_version,
+                                false);
+  m_globalHash->unlock();
+  DBUG_VOID_RETURN;
 }
 
 void NdbDictionaryImpl::putTable(NdbTableImpl *impl) {
@@ -3592,6 +3598,58 @@ NdbTableImpl *NdbDictInterface::getTable(int tableId) {
 }
 
 /*
+  RONDB-1183: get the version of a table using table id as the reference
+
+  DESCRIPTION
+    Sends a GET_TABINFOREQ signal containing the table id, and reads only
+    the table part of the reply: no columns, no hash map.
+ */
+int NdbDictInterface::getTableVersion(int tableId, Uint32 &version) {
+  NdbApiSignal tSignal(m_reference);
+  GetTabInfoReq *req = CAST_PTR(GetTabInfoReq, tSignal.getDataPtrSend());
+
+  req->senderRef = m_reference;
+  req->senderData = m_tx.nextRequestId();
+  req->requestType = GetTabInfoReq::RequestById | GetTabInfoReq::LongSignalConf;
+  req->tableId = tableId;
+  req->schemaTransId = m_tx.transId();
+  tSignal.theReceiversBlockNumber = DBDICT;
+  tSignal.theVerId_signalNumber = GSN_GET_TABINFOREQ;
+  tSignal.theLength = GetTabInfoReq::SignalLength;
+
+  int errCodes[] = {GetTabInfoRef::Busy, 0};
+  int timeout = DICT_SHORT_WAITFOR_TIMEOUT;
+  DBUG_EXECUTE_IF("ndb_dictsignal_timeout", { timeout = 1000; });
+  if (dictSignal(&tSignal, nullptr, 0,
+                 -1,  // any node
+                 WAIT_GET_TAB_INFO_REQ, timeout, 100, errCodes) != 0)
+    return -1;
+
+  DictTabInfo::Table *tableDesc =
+      (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table));
+  DBUG_EXECUTE_IF("ndb_table_version_alloc_fail", {
+    free(tableDesc);
+    tableDesc = nullptr;
+  });
+  if (tableDesc == nullptr) {
+    m_error.code = 4000;
+    return -1;
+  }
+  tableDesc->init();
+  SimplePropertiesLinearReader it((const Uint32 *)m_buffer.get_data(),
+                                  m_buffer.length() / 4);
+  const SimpleProperties::UnpackStatus status = SimpleProperties::unpack(
+      it, tableDesc, DictTabInfo::TableMapping, DictTabInfo::TableMappingSize);
+  version = tableDesc->TableVersion;
+  free(tableDesc);
+  if (status != SimpleProperties::Break) {
+    m_error.code = 703;  // Invalid table format
+    return -1;
+  }
+  return 0;
+}
+
+/*
   Get dictionary information for a table using table name as the reference
 
   DESCRIPTION
@@ -3702,6 +3760,10 @@ void NdbDictInterface::execGET_TABINFO_CONF(const NdbApiSignal *signal,
 
   if (signal->isFirstFragment()) {
     m_fragmentId = signal->getFragmentId();
+    DBUG_EXECUTE_IF("ndb_tabinfo_buffer_alloc_fail", {
+      m_error.code = 4000;
+      goto end;
+    });
     if (m_buffer.grow(4 * conf->totalLen)) {
       m_error.code = 4000;
       goto end;
@@ -3867,6 +3929,10 @@ NdbDictInterface::parseTableInfo(NdbTableImpl ** ret,
   DBUG_ENTER("NdbDictInterface::parseTableInfo");
 
   tableDesc = (DictTabInfo::Table *)malloc(sizeof(DictTabInfo::Table));
+  DBUG_EXECUTE_IF("ndb_parse_table_info_alloc_fail", {
+    free(tableDesc);
+    tableDesc = nullptr;
+  });
   if (!tableDesc) {
     DBUG_RETURN(4000);
   }
@@ -5250,7 +5316,11 @@ int NdbDictionaryImpl::dropTable(const char *name) {
   const int ret = dropTable(*tab);
   // If table stored in cache is incompatible with the one in the kernel,
   // clear the cache and try again
-  if (ret == INCOMPATIBLE_VERSION) {
+  // RONDB-1183: likewise when the lookup of one of its indexes has found the
+  // table in the cache to be stale (241) and marked it Invalid
+  if (ret == INCOMPATIBLE_VERSION ||
+      (ret == -1 && m_error.code == 241 &&
+       tab->m_status == NdbDictionary::Object::Invalid)) {
     DBUG_PRINT("info", ("INCOMPATIBLE_VERSION internal_name: %s",
                         tab->m_internalName.c_str()));
     m_localHash.drop(tab->m_internalName);
@@ -8396,6 +8466,10 @@ NdbRecord *NdbDictionaryImpl::createRecordInternal(
   const Uint32 attrIdMapBytes = (attrId_indexes_length + 1) * sizeof(int);
   rec = (NdbRecord *)calloc(1, ndbRecBytes + colArrayBytes + tableKeyMapBytes +
                                    tableDistKeyMapBytes + attrIdMapBytes);
+  DBUG_EXECUTE_IF("ndb_create_record_alloc_fail", {
+    free(rec);
+    rec = nullptr;
+  });
   if (!rec) {
     m_error.code = 4000;
     return nullptr;

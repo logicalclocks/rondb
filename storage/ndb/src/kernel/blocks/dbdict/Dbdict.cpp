@@ -12493,6 +12493,31 @@ void Dbdict::execGET_TABINFOREQ(Signal *signal) {
                         signal->length(), &handle);
     return;
   }
+  if (ERROR_INSERTED(6229)) {
+    // Delay only the requests for an index by its internal name,
+    // sys/def/<table id>/<index name>. The section stays with the signal.
+    const GetTabInfoReq *req = (const GetTabInfoReq *)signal->getDataPtr();
+    bool delay = false;
+    if ((req->requestType & GetTabInfoReq::RequestByName) &&
+        signal->header.m_noOfSections == 1 && req->tableNameLen <= PATH_MAX) {
+      SectionHandle peek(this, signal->m_sectionPtrI[0]);
+      SegmentedSectionPtr ssPtr;
+      Uint32 name[(PATH_MAX + 3) / 4];
+      if (peek.getSection(ssPtr, 0) && ssPtr.sz <= NDB_ARRAY_SIZE(name)) {
+        copy(name, ssPtr);
+        const char *n = (const char *)name;
+        delay = strncmp(n, "sys/def/", 8) == 0 && n[8] >= '0' && n[8] <= '9';
+      }
+      peek.clear();
+    }
+    if (delay) {
+      g_eventLogger->info("Delaying GSN_GET_TABINFOREQ of an index");
+      SectionHandle handle(this, signal);
+      sendSignalWithDelay(reference(), GSN_GET_TABINFOREQ, signal, 1000,
+                          signal->length(), &handle);
+      return;
+    }
+  }
 
   /**
    * First stage response / queueing handled here

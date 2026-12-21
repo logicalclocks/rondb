@@ -65,7 +65,7 @@ class NdbInfoScanOperation {
   virtual int execute() = 0;
   virtual int nextResult() = 0;
   virtual void initIndex(Uint32) = 0;
-  virtual bool seek(Seek, int value = 0) = 0;
+  virtual bool seek(Seek, Uint32 value = 0) = 0;
   virtual ~NdbInfoScanOperation() {}
 };
 

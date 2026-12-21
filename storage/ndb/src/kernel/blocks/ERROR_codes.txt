@@ -206,10 +206,10 @@ Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8329 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
-Next CMVMI 9993              Note: CMVMI grows downwards
+Next CMVMI 9991              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
 Next TRPMAN 9501 // RonDB numbers
-Next BACKUP 10062
+Next BACKUP 10063
 Next PGMAN 11010
 Next DBTUX 12010
 Next SUMA 13063
@@ -457,6 +457,11 @@ QMGR
 964:  Starting node does not send CM_NODEINFOREQ, so the president aborts
       its inclusion with CM_ADD(Abort) after 10 seconds, as for a node
       without connections to the cluster nodes
+965:  Handle the failure of the API node given as extra value two seconds
+      late, once. Each data node sees the failure of an API node on its
+      own. With this a data node handles the failure of an arbitrator
+      that exits after the ARBIT_PREPREQ that the president sends when it
+      gets ARBIT_STOPREP from that arbitrator, and not before it
 987:  Report version 26.04.2 in API_REGCONF to management servers, a
       release that sorts above this one and lacks user aliases.
       (970-986 are used here and on newer release lines.)
@@ -820,6 +825,15 @@ TRPMAN
 
 CMVMI
 -----
+9992: The node is to get signals from other nodes to blocks that it does not
+      have. It drops them, as a build without ndbassert always does. With
+      no such error insert a build with ndbassert stops the node for such a
+      signal, as for a failed ndbassert. Read in signal_with_no_block() in
+      mt.cpp
+9993: Send ARBIT_CHOOSEREQ with one section to block API_CLUSTERMGR in the
+      node given as extra value. No data node has that block. Another data
+      node drops the signal, the node itself (its own node id or 0) stops
+      with a send signal error
 9998: Enter endless loop (trigger watchdog)
 9999: Crash system immediately
 
@@ -978,6 +992,8 @@ Backup Stuff:
 10058: In a participant node abort BACKUP_FRAGMENT_REQ by
        sending execBACKUP_FRAGMENT_REF to master
 10061: Enable error insert 10030 (Backup log buffer o/flow) during scanning
+10062: Restore crashes between the open and the write of LCP control
+       file 0 that it creates (Case 4 and Case 5)
 11001: Send UTIL_SEQUENCE_REF (in master)
 
 5028:  Crash when receiving LQHKEYREQ (in non-master)
@@ -1127,6 +1143,8 @@ Dbdict:
 6222 Delay CREATE_HASH_MAP_REQ indefinitely
 6223 Only send SCHEMA_TRANS_IMPL_REQ to self preparatory to crashing
 6228 Exercise SUB_START_REQ signal handler version compatibility
+6229 Delay GET_TABINFOREQ processing indefinitely for an index by its
+     internal name (sys/def/<table id>/<index name>) only
 6230 Treat the other data nodes as lacking user alias support
 6231 Crash when GET_RATE_CAPACITY_REQ (USER CAPACITY) arrives
 

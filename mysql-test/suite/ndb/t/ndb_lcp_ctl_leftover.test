@@ -1,0 +1,179 @@
+# What the local checkpoint of a running node does with an LCP control file
+# that it cannot use, and what the conversion of a control file refuses.
+# ndb_lcp_ctl_damaged has the damaged files that a node start finds; this
+# test uses its helper and its include files.
+#
+# For a table that exists Restore has dealt with the control files before
+# the node started: it removes a damaged file or stops the start. What a
+# checkpoint can still meet is a file left by a dropped table that had the
+# same table id, on a table created after the node started.
+#
+# - A file that fails its checksum, or whose parts do not add up to all
+#   parts, beside a usable copy at a node start: removed as a damaged file.
+# - A damaged file left by a dropped table, at the first checkpoint of a new
+#   table with its table id: Backup removes every checkpoint file of the
+#   fragment and then takes the checkpoint.
+# - A usable control file of a dropped table that its GCIs do not give away:
+#   known by its table version and removed the same way.
+# - A damaged file beside the usable copy of a table that exists: the
+#   checkpoint stops the node, and the start that follows removes the file.
+
+--source include/have_ndb.inc
+
+--let $FS= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndb_1_fs
+--let $NDBD_LOG= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndbd.log
+--let $CLUSTER_LOG= $MYSQLTEST_VARDIR/mysql_cluster.1/ndb_mgmd.1/ndb_2_cluster.log
+--let $CTL= perl $MYSQL_TEST_DIR/suite/ndb/t/ndb_lcp_ctl_damaged.pl
+--let $MARK= $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.mark
+--let $no_lcp= 0
+
+--echo #
+--echo # Test 1: a file that fails its checksum, then one whose parts do not add
+--echo # up to all parts, in the free slot beside the usable copy at a node start
+--echo #
+# Backup::convert_ctl_page_to_host refuses both, so Restore removes them as
+# it removes the damaged files of ndb_lcp_ctl_damaged's test 7. Before, the
+# first stopped a debug build on an assert and the second every build on a
+# require.
+--let $k= 0
+while ($k < 2)
+{
+  --let $layout= $k
+  --let $kind= `SELECT ELT($k + 1, 'badsum', 'badparts')`
+  --let $t= t1_$k
+  --echo # kind $kind, usable copy in slot $layout
+  --source ndb_lcp_ctl_damaged_setup.inc
+  --source ndb_lcp_ctl_damaged_stop.inc
+  --exec $CTL move $FS $tv 0 $usable $layout
+  --let $bad= `SELECT 1 - $layout`
+  --exec $CTL $kind $FS $tv 0 $bad
+  --exec $CTL state $FS $tv 0
+  --exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+  --source ndb_lcp_ctl_damaged_up.inc
+  --exec $CTL damaged $FS $tv 0
+  --let $old= $lcp_id
+  --exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+  --exec $CTL wait_lcp $FS $tv 0 $old
+  --eval DROP TABLE $t
+  --inc $k
+}
+
+--echo #
+--echo # Test 2: a damaged control file left by a dropped table, found by the
+--echo # first checkpoint of a new table with its table id: zeros in slot 0,
+--echo # then a file of a wrong length in slot 1
+--echo #
+# The table is created with the node running, so Restore never read the
+# file. The starts of checkpoints are stalled since the setup, and none
+# runs, when the file is written. With no control file of the table beside
+# it, Backup takes the damaged file for a leftover: it removes every
+# checkpoint file of the fragment and then takes the checkpoint. The node
+# start after the second table restores it from that checkpoint.
+--let $no_lcp= 1
+--let $t= t2a
+--source ndb_lcp_ctl_damaged_setup.inc
+# Any usable control file that a dropped table left goes first: it would
+# take the fragment the same way, by its GCIs.
+--exec $CTL rm $FS $tv 0 0
+--exec $CTL rm $FS $tv 0 1
+--exec $CTL zeros $FS $tv 0 0
+--exec $CTL state $FS $tv 0
+--exec $CTL mark $NDBD_LOG $MARK
+--exec $NDB_MGM -e "all dump 7027 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL wait_lcp $FS $tv 0 0
+--exec $CTL waitlog $NDBD_LOG "LCP control file 0 of tab.$tid,0. is damaged, its checksum or header is wrong" 1 $MARK
+--exec $CTL waitlog $NDBD_LOG "Damaged LCP control file and no usable one for tab.$tid,0." 1 $MARK
+--remove_file $MARK
+--exec $CTL damaged $FS $tv 0
+--eval DROP TABLE $t
+
+--let $t= t2b
+--source ndb_lcp_ctl_damaged_setup.inc
+--exec $CTL rm $FS $tv 0 0
+--exec $CTL rm $FS $tv 0 1
+--exec $CTL short $FS $tv 0 1
+--exec $CTL state $FS $tv 0
+--exec $CTL mark $NDBD_LOG $MARK
+--exec $NDB_MGM -e "all dump 7027 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL wait_lcp $FS $tv 0 0
+--exec $CTL waitlog $NDBD_LOG "LCP control file 1 of tab.$tid,0. is damaged, its length is wrong" 1 $MARK
+--exec $CTL waitlog $NDBD_LOG "Damaged LCP control file and no usable one for tab.$tid,0." 1 $MARK
+--remove_file $MARK
+--exec $CTL damaged $FS $tv 0
+--let $no_lcp= 0
+--source ndb_lcp_ctl_damaged_stop.inc
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_up.inc
+--eval DROP TABLE $t
+
+--echo #
+--echo # Test 3: a usable control file of a dropped table with this table id,
+--echo # with GCIs that are not below the create GCI of the new table
+--echo #
+# Only its table version tells that the file is of another table, which is
+# how Restore knows such a file too. Backup removes the checkpoint files of
+# the fragment as it does when the GCIs give the file away, and then takes
+# the checkpoint. The state is read without the table version, since with
+# it the helper reads a file of another table version as absent.
+--let $t= t3src
+--source ndb_lcp_ctl_damaged_setup.inc
+--let $src_tv= $tv
+--let $no_lcp= 1
+--let $t= t3
+--source ndb_lcp_ctl_damaged_setup.inc
+--exec $CTL rm $FS $tv 0 0
+--exec $CTL rm $FS $tv 0 1
+--exec $CTL oldtable $FS $tv 0 0 $src_tv
+--exec $CTL state $FS $tid 0
+--exec $CTL mark $NDBD_LOG $MARK
+--exec $NDB_MGM -e "all dump 7027 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL wait_lcp $FS $tv 0 0
+--exec $CTL waitlog $NDBD_LOG "LCP control file of tab.$tid,0. is from another table with this table id" 1 $MARK
+--remove_file $MARK
+--exec $CTL damaged $FS $tv 0
+--eval DROP TABLE $t
+--let $no_lcp= 0
+DROP TABLE t3src;
+
+--echo #
+--echo # Test 4: zeros written into the free slot beside the usable copy while
+--echo # the node runs; the next checkpoint of the table stops the node, and
+--echo # the start that follows removes the file
+--echo #
+# For a table that exists Backup relies on Restore, which has removed every
+# damaged control file before the node started. A damaged file beside a
+# usable copy is thus no file of a dropped table, and the checkpoint stops
+# the node. With StopOnError=0 the angel starts the node again, and Restore
+# removes the file as in ndb_lcp_ctl_damaged's test 1. The slot of the
+# damaged file depends on the checkpoints before, so the line is matched
+# with any slot.
+--let $t= t4
+--source ndb_lcp_ctl_damaged_setup.inc
+--exec $NDB_MGM -e "all dump 7027 91919191" >> $NDB_TOOLS_OUTPUT
+--source ndb_lcp_ctl_damaged_quiet.inc
+--exec $CTL lcpid_inc $FS $tv 0 > $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
+--source $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_lcp_ctl.inc
+--exec $CTL zeros $FS $tv 0 $free
+--exec $CTL damaged $FS $tv 0
+--exec $CTL mark $NDBD_LOG $MARK
+--exec $NDB_MGM -e "all dump 7027 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all dump 7099" >> $NDB_TOOLS_OUTPUT
+--exec $CTL waitlog $NDBD_LOG "LCP control file . of tab.$tid,0. is damaged" 1 $MARK
+--exec $CTL waitlog $NDBD_LOG "Damaged LCP control file, tab.$tid,0." 1 $MARK
+--remove_file $MARK
+--source ndb_lcp_ctl_damaged_up.inc
+--exec $CTL damaged $FS $tv 0
+--eval DROP TABLE $t
+
+# The second MySQL Server connects to the cluster again after the last start
+# at its own pace; MTR's check after the test reads ndbinfo through it.
+--connect(mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1,)
+--connection mysqld2
+--source include/ndb_not_readonly.inc
+--connection default
+--disconnect mysqld2
+--remove_file $NDB_TOOLS_OUTPUT

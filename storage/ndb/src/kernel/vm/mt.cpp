@@ -122,11 +122,23 @@ static constexpr Uint32 SIGNAL_RNIL = 0xFFFFFFFF;
 
 static void dumpJobQueues(void);
 
+/**
+ * The block instance that executes a signal, or nullptr if this data node
+ * has no such block or no such instance of it. execute_signals() handles
+ * a signal that has no block to execute it.
+ */
 inline SimulatedBlock *GlobalData::mt_getBlock(BlockNumber blockNo,
                                                Uint32 instanceNo) {
-  require(blockNo >= MIN_BLOCK_NO && blockNo <= MAX_BLOCK_NO);
+  if (unlikely(blockNo < MIN_BLOCK_NO || blockNo > MAX_BLOCK_NO)) {
+    return nullptr;
+  }
   SimulatedBlock *b = getBlock(blockNo);
-  if (b != 0 && instanceNo != 0) b = b->getInstance(instanceNo);
+  if (b != nullptr && instanceNo != 0) {
+    if (unlikely(instanceNo >= NDBMT_MAX_BLOCK_INSTANCES)) {
+      return nullptr;
+    }
+    b = b->getInstance(instanceNo);
+  }
   return b;
 }
 
@@ -1359,6 +1371,7 @@ struct thr_send_thread_instance;
 struct alignas(NDB_CL) thr_data {
   thr_data()
       : m_signal_id_counter(0),
+        m_no_block_signals(0),
         m_pending_send_trps(nullptr),
         m_send_buffer_pool(0, THR_SEND_BUFFER_MAX_FREE,
                            THR_SEND_BUFFER_ALLOC_SIZE),
@@ -1670,6 +1683,11 @@ struct alignas(NDB_CL) thr_data {
   Uint32 m_watchdog_counter;
   /* Latest executed signal id assigned in this thread */
   Uint32 m_signal_id_counter;
+  /*
+   * Signals from other nodes dropped in this thread since no block here
+   * could execute them, see signal_with_no_block()
+   */
+  Uint32 m_no_block_signals;
 
   struct thr_send_thread_instance *m_send_instance;
   Uint32 m_send_instance_no;
@@ -6415,14 +6433,13 @@ static inline bool publish_prioa_signal(thr_job_queue *q, Uint32 write_pos,
 static inline Uint32 copy_signal(Uint32 *dst, const SignalHeader *sh,
                                  const Uint32 *data, const Uint32 secPtr[3]) {
   const Uint32 datalen = sh->theLength;
-#ifdef VM_TRACE
+  /**
+   * The receiver block is not checked here, also not in a debug build.
+   * execute_signals() checks it and handles a signal to a block that
+   * does not exist, which a signal from another node may be.
+   */
   assert(sh->theReceiversBlockNumber < (1 << 16));
   assert(sh->theLength <= 25);
-  Uint32 bno = blockToMain(sh->theReceiversBlockNumber);
-  Uint32 ino = blockToInstance(sh->theReceiversBlockNumber);
-  SimulatedBlock* block = globalData.mt_getBlock(bno, ino);
-  assert(block != 0);
-#endif
   memcpy(dst, sh, sizeof(*sh));
   Uint32 siglen = (sizeof(*sh) >> 2);
   memcpy(dst + siglen, data, 4 * datalen);
@@ -6796,6 +6813,81 @@ static void prepare_congested_execution(thr_data *selfptr) {
 
 static void recheck_congested_job_buffers(thr_data *selfptr);
 
+/* Defined in LongSignal.cpp */
+void releaseSection(SectionSegmentPool::Cache &cache, Uint32 firstSegmentIVal);
+
+/**
+ * A signal has a receiver block, or an instance of a block, that this
+ * data node does not have, so there is no block to execute it.
+ *
+ * A signal from a block in this node stops the node, it is an error in
+ * the code here. The code that sent the signal is not in the trace of
+ * this thread, so the error data names the signal, the sender and the
+ * signal id of the sender. With them the place is found in the trace of
+ * the thread of the sender.
+ *
+ * A signal from another node is dropped and its sections are released.
+ * This node shall not stop for what another node sends. The first ten
+ * such signals in a thread are logged, after that every 1024th, so that
+ * a node that keeps sending them does not fill the log. A build with
+ * ndbassert stops the node instead, unless a test has said that it sends
+ * such signals, see below.
+ *
+ * secPtrI points at the section i-values that follow the signal data in
+ * the job buffer.
+ */
+static void signal_with_no_block(thr_data *selfptr, const SignalHeader *s,
+                                 const Uint32 *secPtrI) {
+  const Uint32 gsn = s->theVerId_signalNumber;
+  const Uint32 senderRef = s->theSendersBlockRef;
+  const Uint32 senderNode = refToNode(senderRef);
+  char buf[255];
+  BaseString::snprintf(
+      buf, sizeof(buf),
+      "Signal %s (GSN: %u, Length: %u, Sections: %u) from node %u"
+      " (block reference 0x%x, signal id %u) to block number %u"
+      " (block %u, instance %u), which is not a block in this node",
+      getSignalName(gsn), gsn, Uint32(s->theLength),
+      Uint32(s->m_noOfSections), senderNode, senderRef,
+      Uint32(s->theSendersSignalId), Uint32(s->theReceiversBlockNumber),
+      Uint32(blockToMain(s->theReceiversBlockNumber)),
+      Uint32(blockToInstance(s->theReceiversBlockNumber)));
+
+  if (senderNode == 0 || senderNode == globalData.ownId) {
+    ERROR_SET(ecError, NDBD_EXIT_BLOCK_BNR_ZERO, buf, __FILE__);
+  }
+
+#if defined(VM_TRACE) || defined(ERROR_INSERT)
+  /**
+   * In a build with ndbassert the node stops here, as for a failed
+   * ndbassert. No node shall send such a signal, so one that is seen in
+   * a test run is an error to find in the node that sent it.
+   *
+   * A test that sends such a signal on purpose sets error insert 9992 in
+   * CMVMI of this node, the signal is then dropped as in any other
+   * build.
+   */
+  bool expected = false;
+#ifdef ERROR_INSERT
+  const SimulatedBlock *cmvmi = globalData.getBlock(CMVMI);
+  expected = (cmvmi != nullptr && cmvmi->getErrorInsertValue() == 9992);
+#endif
+  if (!expected) {
+    ERROR_SET(ecError, NDBD_EXIT_NDBASSERT, buf, __FILE__);
+  }
+#endif
+
+  const Uint32 count = ++selfptr->m_no_block_signals;
+  if (count <= 10 || (count & 1023) == 0) {
+    g_eventLogger->error(
+        "Dropped a signal from another node, number %u in this thread: %s",
+        count, buf);
+  }
+  for (Uint32 i = 0; i < s->m_noOfSections; i++) {
+    releaseSection(selfptr->m_sectionPoolCache, secPtrI[i]);
+  }
+}
+
 /*
  * Execute at most MAX_SIGNALS signals from one job queue, updating local read
  * state as appropriate.
@@ -6876,7 +6968,28 @@ execute_signals(thr_data *selfptr,
     Uint32 bno = blockToMain(s->theReceiversBlockNumber);
     Uint32 ino = blockToInstance(s->theReceiversBlockNumber);
     SimulatedBlock *block = globalData.mt_getBlock(bno, ino);
-    assert(block != 0);
+    if (unlikely(block == nullptr)) {
+      /**
+       * This node has no block to execute the signal. A signal from a
+       * block here stops the node. A signal from another node has been
+       * dropped when we return, go on with the next signal.
+       */
+      signal_with_no_block(selfptr, s,
+                           read_buffer->m_data + read_pos + siglen);
+      if (likely(priob_signal)) {
+        wmb();
+        assert(s->theSenderThreadId < NDB_MAX_BLOCK_THREADS);
+        selfptr->m_exec_thread_signal_id[s->theSenderThreadId] =
+            s->theThreadSenderSignalId;
+      }
+      read_pos += siglen + seccnt;
+#if SIZEOF_CHARP == 8
+      /* Handle 8-byte alignment. */
+      read_pos = (read_pos + 1) & ~((Uint32)1);
+#endif
+      r->m_read_pos = read_pos;
+      continue;
+    }
 
     Uint32 gsn = s->theVerId_signalNumber;
     *watchDogCounter = 1 + (bno << 8) + (gsn << 20);
@@ -7175,14 +7288,35 @@ struct thr_map_entry {
   thr_map_entry() : thr_no(NULL_THR_NO) {}
 };
 
-static struct thr_map_entry thr_map[NO_OF_BLOCKS][NDBMT_MAX_BLOCK_INSTANCES];
+/**
+ * The map from block and instance to the thread that executes it.
+ *
+ * The map has an entry for every block number and instance that
+ * blockToMain() and blockToInstance() can return, not only for the blocks
+ * and instances that this data node has, and block2ThreadId() masks its
+ * index to the size of the map. So the thread of a signal is found with no
+ * check of the receiver block number, also when no such block exists
+ * here. That can be a signal from another node. It can also be a signal
+ * from a block here that used a block reference of an API node with node
+ * id 0, which means the own node.
+ *
+ * mt_finalize_thr_map() gives the entries of blocks and instances that do
+ * not exist the thread of CMVMI. The signal is then found to have no
+ * block when it is executed, see execute_signals().
+ */
+static const Uint32 THR_MAP_BLOCKS = (1 << NDBMT_REAL_BLOCK_BITS);
+static const Uint32 THR_MAP_INSTANCES = NDBMT_MAX_INSTANCES;
+static_assert(NO_OF_BLOCKS <= THR_MAP_BLOCKS, "");
+static_assert(NDBMT_MAX_BLOCK_INSTANCES <= THR_MAP_INSTANCES, "");
+static_assert((THR_MAP_INSTANCES & (THR_MAP_INSTANCES - 1)) == 0, "");
+
+static struct thr_map_entry thr_map[THR_MAP_BLOCKS][THR_MAP_INSTANCES];
 static Uint32 block_instance_count[NO_OF_BLOCKS];
 
 static inline Uint32 block2ThreadId(Uint32 block, Uint32 instance) {
-  assert(block >= MIN_BLOCK_NO && block <= MAX_BLOCK_NO);
-  Uint32 index = block - MIN_BLOCK_NO;
-  assert(instance < NDB_ARRAY_SIZE(thr_map[index]));
-  const thr_map_entry &entry = thr_map[index][instance];
+  const Uint32 index = (block - MIN_BLOCK_NO) & (THR_MAP_BLOCKS - 1);
+  const thr_map_entry &entry =
+      thr_map[index][instance & (THR_MAP_INSTANCES - 1)];
   assert(entry.thr_no < glob_num_threads);
   return entry.thr_no;
 }
@@ -7191,7 +7325,7 @@ void add_thr_map(Uint32 main, Uint32 instance, Uint32 thr_no) {
   assert(main == blockToMain(main));
   Uint32 index = main - MIN_BLOCK_NO;
   assert(index < NO_OF_BLOCKS);
-  assert(instance < NDB_ARRAY_SIZE(thr_map[index]));
+  assert(instance < NDBMT_MAX_BLOCK_INSTANCES);
 
   SimulatedBlock *b = globalData.getBlock(main, instance);
   require(b != 0);
@@ -7437,15 +7571,15 @@ void mt_finalize_thr_map() {
   for (Uint32 b = 0; b < NO_OF_BLOCKS; b++) {
     Uint32 bno = b + MIN_BLOCK_NO;
     Uint32 cnt = 0;
-    while (cnt < NDB_ARRAY_SIZE(thr_map[b]) &&
+    while (cnt < NDBMT_MAX_BLOCK_INSTANCES &&
            thr_map[b][cnt].thr_no != thr_map_entry::NULL_THR_NO) {
       cnt++;
     }
     block_instance_count[b] = cnt;
-    if (cnt != NDB_ARRAY_SIZE(thr_map[b])) {
+    if (cnt != NDBMT_MAX_BLOCK_INSTANCES) {
       SimulatedBlock *main = globalData.getBlock(bno, 0);
       if (main != nullptr) {
-        for (Uint32 i = cnt; i < NDB_ARRAY_SIZE(thr_map[b]); i++) {
+        for (Uint32 i = cnt; i < NDBMT_MAX_BLOCK_INSTANCES; i++) {
           Uint32 dup = (cnt == 1) ? 0 : 1 + ((i - 1) % (cnt - 1));
           if (thr_map[b][i].thr_no == thr_map_entry::NULL_THR_NO) {
             thr_map[b][i] = thr_map[b][dup];
@@ -7458,6 +7592,21 @@ void mt_finalize_thr_map() {
             require(false);
           }
         }
+      }
+    }
+  }
+
+  /**
+   * The entries still not set are for block numbers and instances that
+   * this data node does not have. Give them the thread of CMVMI, so that
+   * block2ThreadId() returns a thread for any receiver block number.
+   */
+  const thr_map_entry no_block_entry = thr_map[CMVMI - MIN_BLOCK_NO][0];
+  require(no_block_entry.thr_no < glob_num_threads);
+  for (Uint32 b = 0; b < THR_MAP_BLOCKS; b++) {
+    for (Uint32 i = 0; i < THR_MAP_INSTANCES; i++) {
+      if (thr_map[b][i].thr_no == thr_map_entry::NULL_THR_NO) {
+        thr_map[b][i] = no_block_entry;
       }
     }
   }
@@ -10955,7 +11104,7 @@ Uint32 mt_get_threads_for_blocks_no_proxy(const Uint32 blocks[],
     assert(block == blockToMain(block));
     const Uint32 index = block - MIN_BLOCK_NO;
     const Uint32 instance_count = block_instance_count[index];
-    require(instance_count <= NDB_ARRAY_SIZE(thr_map[index]));
+    require(instance_count <= NDBMT_MAX_BLOCK_INSTANCES);
     // If more than one instance, avoid proxy instance 0
     const Uint32 first_instance = (instance_count > 1) ? 1 : 0;
     for (Uint32 instance = first_instance; instance < instance_count;

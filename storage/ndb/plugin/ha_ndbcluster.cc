@@ -11149,15 +11149,6 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     return HA_ERR_NO_CONNECTION;
 
   NDBDICT *dict = ndb->getDictionary();
-  NDBDICT::List index_list;
-  if (my_strcasecmp(system_charset_info, new_dbname, old_dbname)) {
-    // NOTE! This is backwards compatibility code for preserving the old
-    // index name format during a rename table.
-    // When moving tables between databases the indexes need to be
-    // recreated, save list of indexes before rename to allow
-    // them to be recreated afterwards
-    dict->listIndexes(index_list, *orig_tab);
-  }
 
   // Change current database to that of target table
   const Ndb_dbname_guard dbname_guard(ndb, new_dbname);
@@ -11413,36 +11404,6 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     }
   }
 
-  for (unsigned i = 0; i < index_list.count; i++) {
-    NDBDICT::List::Element &index_el = index_list.elements[i];
-    // NOTE! This is backwards compatibility code for preserving the old
-    // index name format during a rename table, the actual table rename is done
-    // inplace and then these indexes are renamed separately.
-    // Recreate any indexes not stored in the system database
-    if (my_strcasecmp(system_charset_info, index_el.database,
-                      NDB_SYSTEM_DATABASE)) {
-      // Get old index
-      const NdbDictionary::Index *index =
-          dict->getIndexGlobal(index_el.name, *orig_tab);
-      if (!index) {
-        // Could not open the old index, push warning and then skip
-        // create new and drop old index.
-        thd_ndb->push_ndb_error_warning(dict->getNdbError());
-        thd_ndb->push_warning("Failed to move index with old name");
-        assert(false);
-      } else {
-        DBUG_PRINT("info", ("Creating index %s/%s", index_el.database,
-                            index->getName()));
-        // Create the same "old" index on new tab
-        dict->createIndex(*index, new_tab);
-        DBUG_PRINT("info", ("Dropping index %s/%s", index_el.database,
-                            index->getName()));
-        // Drop old index
-        dict->dropIndexGlobal(*index);
-        dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
-      }
-    }
-  }
   return 0;
 }
 
@@ -11936,6 +11897,7 @@ static void clear_legacy_privilege_table_from_dictionary_cache(
     for (unsigned i = 0; i < index_list.count; i++) {
       const NdbDictionary::Index *index =
           dict->getIndexGlobal(index_list.elements[i].name, *tab);
+      if (index == nullptr) continue;  // RONDB-1183: nothing to remove
       dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
     }
   }

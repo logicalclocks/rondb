@@ -1,0 +1,23 @@
+--source include/have_ndb.inc
+
+# ndbinfo.dictionary_tables kept the unpacked extra metadata of every row it
+# read until the server stopped, in a list that all scans shared without a
+# lock. A scan now keeps the metadata of the row it is at, and the handler
+# keeps a copy of it until the statement is done with the table.
+#
+# The server uses a row after the scan has left it. A sort of rows with
+# extra_metadata, a LONGBLOB, sorts row ids and reads each row again when the
+# scan is over. Each row still has the metadata of its own table then: the
+# name of the table in it is the name in the row.
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY, b VARCHAR(32)) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT, c INT) ENGINE = NDB;
+
+--echo # Sorted after a table scan
+SELECT table_name, extra_metadata_version, JSON_UNQUOTE(JSON_EXTRACT(CONVERT(extra_metadata USING utf8mb4), '$.dd_object.name')) AS metadata_of FROM ndbinfo.dictionary_tables WHERE database_name = 'test' ORDER BY table_name DESC;
+
+--echo # Sorted after a read by the index
+SELECT table_name, JSON_UNQUOTE(JSON_EXTRACT(CONVERT(extra_metadata USING utf8mb4), '$.dd_object.name')) AS metadata_of FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id > 0 AND database_name = 'test' ORDER BY table_name DESC;
+
+DROP TABLE t1, t2, t3;

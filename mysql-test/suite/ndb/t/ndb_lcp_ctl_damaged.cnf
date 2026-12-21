@@ -1,0 +1,20 @@
+!include ../my.cnf
+
+# One data node, one LDM and one partition: every table has one fragment,
+# F0, and each start of the node is a system restart that restores it from
+# its local checkpoint.
+#
+# A start that stops on a damaged control file stops again at every start.
+# With StopOnError=0 the angel starts the node again after each stop, so the
+# test counts the stops in the node's log, then puts the files back and the
+# next start comes up.
+
+[cluster_config.1]
+NoOfReplicas=1
+ndbd=
+PartitionsPerNode=1
+ThreadConfig=main,rep,recv,ldm={count=1}
+StopOnError=0
+# The angel waits this long before it starts the node again after a failed
+# start, so the test puts the files back before the third start reads them.
+StartFailRetryDelay=10
