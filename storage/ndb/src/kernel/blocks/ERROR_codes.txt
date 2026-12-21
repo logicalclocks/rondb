@@ -206,7 +206,7 @@ Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
 Next TRPMAN 9007
-Next CMVMI 9993              Note: CMVMI grows downwards
+Next CMVMI 9992              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
 Next TRPMAN 9501 // RonDB numbers
 Next BACKUP 10062
@@ -806,6 +806,10 @@ TRPMAN
 
 CMVMI
 -----
+9993: Send ARBIT_CHOOSEREQ with one section to block API_CLUSTERMGR in the
+      node given as extra value. No data node has that block. Another data
+      node drops the signal, the node itself (its own node id or 0) stops
+      with a send signal error
 9998: Enter endless loop (trigger watchdog)
 9999: Crash system immediately
 

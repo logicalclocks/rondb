@@ -1,0 +1,14 @@
+!include ../my.cnf
+
+# The test makes data node 1 stop with an error. With StopOnError=0 its
+# angel process stays and starts the data node again.
+#
+# The node ids must equal the numbers of the data nodes in the section
+# names: the test finds the directory of a data node by its node id.
+[cluster_config.ndbd.1.1]
+NodeId=1
+StopOnError=0
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+StopOnError=0

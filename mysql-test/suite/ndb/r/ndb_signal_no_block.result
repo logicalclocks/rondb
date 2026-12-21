@@ -1,0 +1,11 @@
+#
+# A signal from another data node is dropped
+#
+Node 2 dropped the signal
+# Node 2 has not stopped with an error
+#
+# A signal from a block in the node itself stops the node
+#
+Node 1 stopped with a send signal error
+The error data names the signal, the sender and the block number
+# Node 1 starts again
