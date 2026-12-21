@@ -1,0 +1,39 @@
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+#
+# Step 1: all data nodes have the management server as arbitrator
+#
+#
+# Step 2: set the error inserts
+#
+#
+# Step 3: stop the management server and keep it stopped
+#
+include/assert_grep.inc [The arbitrator told the president that it exits]
+#
+# Step 4: make sure that the president is down
+#
+#
+# Step 5: two data nodes are left, they have won on node count
+#
+# The new president has no arbitrator and looks for one
+# The other data node has no arbitrator
+SELECT IF(node_id = president, 'president', 'other') AS node, arb_state, arbitrator FROM ndbinfo.membership ORDER BY node;
+node	arb_state	arbitrator
+other	ARBIT_NULL	0
+president	ARBIT_FIND	0
+#
+# Step 6: kill the new president
+#
+#
+# Step 7: half of the data nodes are left and there is no arbitrator
+#
+The last data node shut itself down with error 2305
+#
+# Step 8: start the management server, all data nodes start again
+#
+# Wait for the MySQL servers to connect to the cluster
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3
+DROP TABLE t1;
