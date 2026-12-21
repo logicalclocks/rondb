@@ -1,0 +1,22 @@
+--source include/have_ndb.inc
+--source include/have_debug.inc
+--source have_ndb_error_insert.inc
+# See ndb_dict_invalidate_parked.test: TEST_DB must not differ in case.
+--source include/have_lowercase0.inc
+
+# RONDB-1187: a dictionary timeout on the lookup of an index is reported as
+# 4008, not as 4243 "Index not found". The lookup used to retry under the
+# index name format used before 5.1.12, where it found nothing; that retry
+# is removed.
+#
+# Runs testDict -n IndexLookupTimeout, which sets data node error insert 6229
+# (delay GET_TABINFOREQ of an index by its internal name) and DBUG keyword
+# ndb_dictsignal_timeout in the test program, then looks the index up through
+# getIndex() and getIndexGlobal().
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n IndexLookupTimeout T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

@@ -28,6 +28,7 @@
 #include "my_dbug.h"
 #include "mysql/service_thd_alloc.h"
 #include "mysql/strings/m_ctype.h"
+#include "sql/current_thd.h"
 #include "sql/key_spec.h"
 #include "sql/mysqld.h"  // global_system_variables table_alias_charset ...
 #include "sql/sql_class.h"
@@ -97,6 +98,26 @@ static const NDBINDEX *find_matching_index(
   for (unsigned i = 0; i < index_list.count; i++) {
     const char *index_name = index_list.elements[i].name;
     const NDBINDEX *index = dict->getIndexGlobal(index_name, *tab);
+    if (index == nullptr) {
+      // RONDB-1183: with 4243 the index was dropped since the list was read,
+      // or is not online, so it is no candidate. Any other error, such as a
+      // dictionary timeout, says nothing about the index, and choosing among
+      // the others could bind the foreign key to a worse one. Find no index
+      // then, so that the caller fails the statement. The error stays in dict.
+      const NdbError &ndb_err = dict->getNdbError();
+      if (ndb_err.code == 4243) continue;
+      THD *thd = current_thd;
+      if (thd != nullptr) {
+        push_warning_printf(thd, Sql_condition::SL_WARNING,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Failed to open index '%s', Ndb error: %d '%s'",
+                            index_name, ndb_err.code, ndb_err.message);
+      }
+      if (best_matching_index) {
+        dict->removeIndexGlobal(*best_matching_index, noinvalidate);
+      }
+      return nullptr;
+    }
     if (index->getType() == NDBINDEX::UniqueHashIndex) {
       uint cnt = 0, j;
       for (j = 0; columns[j] != nullptr; j++) {
