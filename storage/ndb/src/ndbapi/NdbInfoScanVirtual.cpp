@@ -84,6 +84,9 @@ class VirtualTable {
     void write_number64(Uint64 val);
     void write_null();
     void write_blob(const void *data, Uint32 len);  // borrow data
+    // Whether the column written next is read. A value that is costly to get
+    // is got only then.
+    bool is_requested() const;
 
    private:
     friend class NdbInfoScanVirtual;
@@ -323,6 +326,10 @@ void VirtualTable::Row::write_blob(const void *data, Uint32 len) {
   m_curr += 12;
 
   DBUG_VOID_RETURN;
+}
+
+bool VirtualTable::Row::is_requested() const {
+  return m_owner->m_recAttrs.is_requested(m_col_counter);
 }
 
 VirtualTable::Row::Row(NdbInfoScanVirtual *owner, const NdbInfo::Table *table,
@@ -1541,17 +1548,29 @@ class DictionaryTablesTable : public VirtualTable {
       w.write_number(t->getForceVarPart());            // force_var_part
       w.write_number(t->getExtraRowGciBits());         // GCI_bits
       w.write_number(t->getExtraRowAuthorBits());      // author_bits
-      void *metadata = nullptr;
-      Uint32 metalen = 0;
+      // The version is in the header of the extra metadata. Unpacking the
+      // metadata is the costly part of a row, and only a read of
+      // extra_metadata needs it.
       Uint32 ver = 0;
-      if (t->getExtraMetadata(ver, &metadata, &metalen) == 0) {
-        ctx->holdRowData(metadata);
-        assert(metadata != nullptr);
-        w.write_number(ver);              // extra_metadata_version
-        w.write_blob(metadata, metalen);  // extra_metadata
-      } else {
+      if (NdbTableImpl::getImpl(*t).getExtraMetadataVersion(ver))
+        w.write_number(ver);  // extra_metadata_version
+      else
         w.write_null();  // extra_metadata_version
-        w.write_null();  // extra_metadata
+      if (w.is_requested()) {
+        // Lets a test see that a read of the other columns does not unpack.
+        DBUG_EXECUTE_IF("ndbinfo_extra_metadata_unpack_fails",
+                        return NdbInfo::ERR_ClusterFailure;);
+        void *metadata = nullptr;
+        Uint32 metalen = 0;
+        if (t->getExtraMetadata(ver, &metadata, &metalen) == 0) {
+          ctx->holdRowData(metadata);
+          assert(metadata != nullptr);
+          w.write_blob(metadata, metalen);  // extra_metadata
+        } else {
+          w.write_null();  // extra_metadata
+        }
+      } else {
+        w.write_null();  // extra_metadata, not read
       }
     }
     return 1;

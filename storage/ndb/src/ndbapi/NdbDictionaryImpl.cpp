@@ -1813,6 +1813,11 @@ int NdbTableImpl::getExtraMetadata(Uint32 &version, void **data,
   return 0;
 }
 
+bool NdbTableImpl::getExtraMetadataVersion(Uint32 &version) const {
+  return Extra_metadata::check_header(m_frm.get_data(), m_frm.length(),
+                                      version);
+}
+
 const void *NdbTableImpl::getFrmData() const { return m_frm.get_data(); }
 
 Uint32 NdbTableImpl::getFrmLength() const { return m_frm.length(); }
