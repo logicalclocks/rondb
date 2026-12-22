@@ -3166,6 +3166,18 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
   Uint32 senderRef = req->senderRef;
   Uint32 senderData = req->senderData;
 
+  /* CREATE_TAB_REQ is a local signal, so it has one length and one form. */
+  ndbrequire(signal->length() == CreateTabReq::SignalLengthLDM);
+  CreateTabOptions options;
+  {
+    SectionHandle handle(this, signal);
+    SegmentedSectionPtr optionsPtr;
+    ndbrequire(handle.getSection(optionsPtr, CreateTabReq::TABLE_OPTIONS));
+    ndbrequire(optionsPtr.sz == CreateTabOptions::SectionLength);
+    copy((Uint32 *)&options, optionsPtr);
+    releaseSections(handle);
+  }
+
   if (tabptr.p->tableStatus != Tablerec::NOT_DEFINED) {
     jam();
     CreateTabRef *ref = (CreateTabRef *)signal->getDataPtrSend();
@@ -3176,35 +3188,6 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
                CreateTabRef::SignalLength, JBB);
     return;
   }
-  if (signal->length() < CreateTabReq::SignalLengthLDM)
-  {
-    jam();
-    req->useVarSizedDiskData = 0;
-  }
-  if (signal->length() < CreateTabReq::NewSignalLengthLDM)
-  {
-    jam();
-    req->hashFunctionFlag = 0;
-  }
-  if (signal->length() < CreateTabReq::NewSignalLengthLDMWithTTL)
-  {
-    jam();
-    /* RNIL = disabled, unlike the zero-fill of the legacy fields above. */
-    req->ttlSec = RNIL;
-    req->ttlColumnNo = RNIL;
-  }
-  if (signal->length() < CreateTabReq::NewSignalLengthLDMWithRingBuffer)
-  {
-    jam();
-    req->ringBufferSize = RNIL;
-    req->ringIdxColumnNo = RNIL;
-    req->ringMetaColumnNo = RNIL;
-  }
-  /*
-   * CreateTabReq is a local signal, no need to consider
-   * the length compatibility.
-   */
-  ndbassert(signal->length() == CreateTabReq::NewSignalLengthLDMWithRingBuffer);
 
   DEB_HASH(("(%u) lqh_tab(%u) hashFunctionFlag: %u",
             instance(),
@@ -3212,7 +3195,7 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
             req->hashFunctionFlag));
   seizeAddfragrec(signal);
   addfragptr.p->m_createTabReq = *req;
-  addfragptr.p->m_createTabReq_len = CreateTabReq::NewSignalLengthLDMWithRingBuffer;
+  addfragptr.p->m_createTabOptions = options;
 
   req = &addfragptr.p->m_createTabReq;
 
@@ -3237,18 +3220,18 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
   tabptr.p->m_use_new_hash_function = (req->hashFunctionFlag != 0);
 
   // TTL related
-  tabptr.p->m_ttl_sec = req->ttlSec;
-  tabptr.p->m_ttl_col_no = req->ttlColumnNo;
+  tabptr.p->m_ttl_sec = options.ttlSec;
+  tabptr.p->m_ttl_col_no = options.ttlColumnNo;
 
   TTL_RONDB_TRACE(tabptr.i, "[LQH]Gen Tablerec, table_id: %u, TTL sec: %u, "
                   "TTL column no: %u, TTL units per sec: %u", tabptr.i,
                   tabptr.p->m_ttl_sec, tabptr.p->m_ttl_col_no,
-                  req->ttlUnitsPerSec);
+                  options.ttlUnitsPerSec);
 
   // Ring Buffer related
-  tabptr.p->m_ring_buffer_size = req->ringBufferSize;
-  tabptr.p->m_ring_idx_col_no = req->ringIdxColumnNo;
-  tabptr.p->m_ring_meta_col_no = req->ringMetaColumnNo;
+  tabptr.p->m_ring_buffer_size = options.ringBufferSize;
+  tabptr.p->m_ring_idx_col_no = options.ringIdxColumnNo;
+  tabptr.p->m_ring_meta_col_no = options.ringMetaColumnNo;
 
   if (req->primaryTableId != RNIL)
   {
@@ -3300,29 +3283,33 @@ void Dblqh::sendCreateTabReq(Signal *signal, AddFragRecordPtr addfragptr) {
   req->senderRef = reference();
   req->senderData = addfragptr.i;
 
-  Uint32 ref = calcInstanceBlockRef(DBTUP);
   switch (addfragptr.p->addfragStatus) {
-    case AddFragRecord::WAIT_TUP:
+    case AddFragRecord::WAIT_TUP: {
       if (DictTabInfo::isOrderedIndex(tabPtr.p->tableType)) {
         jam();
         req->noOfAttributes = 1;
         req->noOfKeyAttr = 1;
         req->noOfNullAttributes = 0;
       }
+      LinearSectionPtr ptr[3];
+      ptr[CreateTabReq::TABLE_OPTIONS].p =
+          (Uint32 *)&addfragptr.p->m_createTabOptions;
+      ptr[CreateTabReq::TABLE_OPTIONS].sz = CreateTabOptions::SectionLength;
+      sendSignal(calcInstanceBlockRef(DBTUP), GSN_CREATE_TAB_REQ, signal,
+                 CreateTabReq::SignalLengthLDM, JBB, ptr, 1);
       break;
+    }
     case AddFragRecord::WAIT_TUX:
       jam();
       ndbrequire(req->noOfAttributes >= 2);
       req->noOfAttributes--;
-      ref = calcInstanceBlockRef(DBTUX);
+      sendSignal(calcInstanceBlockRef(DBTUX), GSN_CREATE_TAB_REQ, signal,
+                 CreateTabReq::SignalLengthLDM, JBB);
       break;
     default:
       jamLine(addfragptr.p->addfragStatus);
       ndbabort();
   }
-
-  sendSignal(ref, GSN_CREATE_TAB_REQ, signal,
-             addfragptr.p->m_createTabReq_len, JBB);
 }
 
 void Dblqh::execCREATE_TAB_REF(Signal *signal) {

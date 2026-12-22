@@ -8110,14 +8110,20 @@ void Dbdict::createTab_local(Signal *signal, SchemaOpPtr op_ptr,
     ((tabPtr.p->m_bits & TableRecord::TR_UseVarSizedDiskData) == 0) ? 0 : 1;
   req->hashFunctionFlag =
     ((tabPtr.p->m_bits & TableRecord::TR_HashFunction) == 0) ? 0 : 1;
-  req->ttlSec = tabPtr.p->ttlSec;
-  req->ttlColumnNo = tabPtr.p->ttlColumnNo;
-  req->ttlUnitsPerSec = tabPtr.p->ttlUnitsPerSec;
-  req->ringBufferSize = tabPtr.p->ringBufferSize;
-  req->ringIdxColumnNo = tabPtr.p->ringIdxColNo;
-  req->ringMetaColumnNo = tabPtr.p->ringMetaColNo;
+
+  CreateTabOptions options;
+  options.ttlSec = tabPtr.p->ttlSec;
+  options.ttlColumnNo = tabPtr.p->ttlColumnNo;
+  options.ttlUnitsPerSec = tabPtr.p->ttlUnitsPerSec;
+  options.ringBufferSize = tabPtr.p->ringBufferSize;
+  options.ringIdxColumnNo = tabPtr.p->ringIdxColNo;
+  options.ringMetaColumnNo = tabPtr.p->ringMetaColNo;
+
+  LinearSectionPtr ptr[3];
+  ptr[CreateTabReq::TABLE_OPTIONS].p = (Uint32 *)&options;
+  ptr[CreateTabReq::TABLE_OPTIONS].sz = CreateTabOptions::SectionLength;
   sendSignal(DBLQH_REF, GSN_CREATE_TAB_REQ, signal,
-             CreateTabReq::NewSignalLengthLDMWithRingBuffer, JBB);
+             CreateTabReq::SignalLengthLDM, JBB, ptr, 1);
 
   /**
    * Create KeyDescriptor
@@ -9988,11 +9994,27 @@ void Dbdict::execDROP_TABLE_REF(Signal *signal) {
 
 // MODULE: AlterTable
 
+/*
+ * SCHEMA_TRANS_IMPL_REQ carries the first words of AlterTabReq with a table
+ * definition and, when partitions are added, a fragmentation section. When
+ * they do not fit in one signal it is sent as a fragmented signal, and each
+ * fragment then also has the number of each of its sections and a fragment
+ * id in its signal data. Signal data and sections together can not pass 25.
+ */
+static_assert(offsetof(AlterTabReq, ttlSec) ==
+              AlterTabReq::SignalLengthTransImpl * sizeof(Uint32));
+static_assert(SchemaTransImplReq::SignalLength +
+                  AlterTabReq::SignalLengthTransImpl +
+                  2 +  // section numbers
+                  1 +  // fragment id
+                  2    // sections
+              <= 25);
+
 const Dbdict::OpInfo Dbdict::AlterTableRec::g_opInfo = {
     {'A', 'T', 'a', 0},
     ~RT_DBDICT_ALTER_TABLE,
     GSN_ALTER_TAB_REQ,
-    AlterTabReq::SignalLength,
+    AlterTabReq::SignalLengthTransImpl,
     //
     &Dbdict::alterTable_seize,
     &Dbdict::alterTable_release,
@@ -10261,6 +10283,11 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     D("alterTable_parse: obj id = " << alterTabPtr.p->m_newTable_realObjectId
                                     << " " V(*objEntry));
   }
+  /*
+   * The TTL and ring buffer words are not among the words the master sends
+   * to the other nodes (see AlterTabReq): each node sets them here from the
+   * table definition, which is the same on all of them.
+   */
   impl_req->ttlSec = newTablePtr.p->ttlSec;
   impl_req->ttlColumnNo = newTablePtr.p->ttlColumnNo;
   impl_req->ringBufferSize = newTablePtr.p->ringBufferSize;
@@ -10284,12 +10311,6 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
       return;
     }
   }
-  /*
-   * TTL related
-   * ttlUnitsPerSec is not among the words the master sends to the other
-   * nodes (see AlterTabReq): each node sets it here from the table
-   * definition, which is the same on all of them.
-   */
   impl_req->ttlUnitsPerSec = newTablePtr.p->ttlUnitsPerSec;
   g_eventLogger->info("[DICT], alterTable_parse(), AlterTableReq on Table "
                        "%u, [%u, %u, %u]",
@@ -29906,7 +29927,10 @@ void Dbdict::handleClientReq(Signal *signal, SchemaOpPtr op_ptr,
   req->requestInfo = requestInfo;
   req->transId = trans_ptr.p->m_transId;
   req->parse.gsn = gsn;
-  //Signal doesn't fit in fragmented signal as it is now
+  /*
+   * A fragment has the section numbers and a fragment id after these words,
+   * see the static_assert at AlterTableRec::g_opInfo.
+   */
   sendFragmentedSignal(rg, GSN_SCHEMA_TRANS_IMPL_REQ, signal,
                        SchemaTransImplReq::SignalLength + extra_length, JBB,
                        &handle);

@@ -3234,6 +3234,15 @@ class Dbdict : public SimulatedBlock {
 
     AlterTableRec() : OpRec(g_opInfo, (Uint32 *)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
+      /*
+       * Not sent between the nodes. An operation that parses a table
+       * definition sets them from it, for the others they stay unset.
+       */
+      m_request.ttlSec = RNIL;
+      m_request.ttlColumnNo = RNIL;
+      m_request.ringBufferSize = RNIL;
+      m_request.ringIdxColumnNo = RNIL;
+      m_request.ringMetaColumnNo = RNIL;
       m_newTablePtrI = RNIL;
       m_dihAddFragPtr = RNIL;
       m_lqhFragPtr = RNIL;

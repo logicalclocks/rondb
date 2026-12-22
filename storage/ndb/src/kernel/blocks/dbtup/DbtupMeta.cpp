@@ -138,6 +138,16 @@ void Dbtup::execCREATE_TAB_REQ(Signal *signal) {
   CreateTabReq reqCopy = *(CreateTabReq *)signal->getDataPtr();
   CreateTabReq *req = &reqCopy;
 
+  CreateTabOptions options;
+  {
+    SectionHandle handle(this, signal);
+    SegmentedSectionPtr optionsPtr;
+    ndbrequire(handle.getSection(optionsPtr, CreateTabReq::TABLE_OPTIONS));
+    ndbrequire(optionsPtr.sz == CreateTabOptions::SectionLength);
+    ::copy((Uint32 *)&options, optionsPtr);
+    releaseSections(handle);
+  }
+
   TablerecPtr regTabPtr;
   FragoperrecPtr fragOperPtr;
   regTabPtr.i = req->tableId;
@@ -193,11 +203,11 @@ void Dbtup::execCREATE_TAB_REQ(Signal *signal) {
             req->hashFunctionFlag));
 
   // TTL related
-  regTabPtr.p->m_ttl_sec = req->ttlSec;
-  regTabPtr.p->m_ttl_col_no = req->ttlColumnNo;
+  regTabPtr.p->m_ttl_sec = options.ttlSec;
+  regTabPtr.p->m_ttl_col_no = options.ttlColumnNo;
   regTabPtr.p->m_is_ttl_table =
-      (req->ttlSec != RNIL && req->ttlColumnNo != RNIL) ? 1 : 0;
-  regTabPtr.p->m_ttl_units_per_sec = req->ttlUnitsPerSec;
+      (options.ttlSec != RNIL && options.ttlColumnNo != RNIL) ? 1 : 0;
+  regTabPtr.p->m_ttl_units_per_sec = options.ttlUnitsPerSec;
   TTL_RONDB_TRACE(regTabPtr.i, /* == req->tableId */
                   "[TUP]Gen Tablerec, table_id: %u, TTL sec: %u, "
                   "TTL column no: %u, TTL units per sec: %u", regTabPtr.i,
@@ -206,9 +216,9 @@ void Dbtup::execCREATE_TAB_REQ(Signal *signal) {
                   regTabPtr.p->m_ttl_units_per_sec);
 
   // Ring Buffer related
-  regTabPtr.p->m_ring_buffer_size = req->ringBufferSize;
-  regTabPtr.p->m_ring_idx_col_no = req->ringIdxColumnNo;
-  regTabPtr.p->m_ring_meta_col_no = req->ringMetaColumnNo;
+  regTabPtr.p->m_ring_buffer_size = options.ringBufferSize;
+  regTabPtr.p->m_ring_idx_col_no = options.ringIdxColumnNo;
+  regTabPtr.p->m_ring_meta_col_no = options.ringMetaColumnNo;
 
   regTabPtr.p->m_offsets[MM].m_disk_ref_offset = 0;
   regTabPtr.p->m_offsets[MM].m_null_words = 0;

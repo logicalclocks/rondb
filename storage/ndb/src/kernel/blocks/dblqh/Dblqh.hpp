@@ -791,8 +791,8 @@ class Dblqh : public SimulatedBlock {
     UintR tupConnectptr;
     UintR tuxConnectptr;
 
-    Uint32 m_createTabReq_len;
     CreateTabReq m_createTabReq;
+    CreateTabOptions m_createTabOptions;
     LqhFragReq m_lqhFragReq;
     LqhAddAttrReq m_addAttrReq;
     DropFragReq m_dropFragReq;
