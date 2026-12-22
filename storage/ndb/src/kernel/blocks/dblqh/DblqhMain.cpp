@@ -41046,6 +41046,10 @@ Dblqh::update_rate_usage(Uint32 tableId,
                          Uint64 userId,
                          Uint32 added_rate_ns) {
   if (!m_restart_completed) return;
+  if (ERROR_INSERTED(5174)) {
+    /* 25 operations are enough to use 100 seconds */
+    added_rate_ns = 4000000000;
+  }
   /**
    * This always runs on the instance owning the fragment (query threads
    * call it through m_ldm_instance_used), but several threads charge this
@@ -41080,6 +41084,16 @@ Dblqh::update_rate_usage(Uint32 tableId,
     unlock_database_hash();
     return;
   }
+  if (dbPtr.p->m_rate_report_limit_ns == 0) {
+    /**
+     * No rate limit, the rate usage isn't reported and must not accumulate.
+     * Otherwise it would all be part of the next report, whatever the reason
+     * for that report is. If a rate limit is added, then the database would be
+     * throttled until its usage from before the rate limit was paid back.
+     */
+    unlock_database_hash();
+    return;
+  }
   Uint64 rate_usage = dbPtr.p->m_rate_usage += added_rate_ns;
 #ifdef DEBUG_RATE_DETAIL
   {
@@ -41094,9 +41108,8 @@ Dblqh::update_rate_usage(Uint32 tableId,
   NDB_TICKS now = getHighResTimer();
   Uint64 milli_secs =
     NdbTick_Elapsed(dbPtr.p->m_last_quota_report_time, now).milliSec();
-  if ((dbPtr.p->m_rate_report_limit_ns > 0) &&
-        ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
-        (milli_secs >= 50))) {
+  if ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
+      (milli_secs >= 50)) {
     /* Send report about changes to DBTC */
     /* A query thread calls this on the LDM instance it executes for
      * (m_ldm_instance_used), so the jam buffer of this block is another

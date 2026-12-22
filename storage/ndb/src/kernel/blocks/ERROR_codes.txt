@@ -200,7 +200,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       node-failure protocol); emits [JOIN_AGG_MERGE_HELD node=N iteration=I
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
-Next DBLQH 5174 (5155-5172 are used in 26.10)
+Next DBLQH 5175 (5155-5172 are used in 26.10)
 Next DBDICT 6230
 Next DBDIH 7251
 Next DBTC 8135
@@ -581,6 +581,12 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
       (ndb.ndb_query_thread_read_miss, RONDB-1178). Set in the LDM
       blocks, read by the query blocks through m_curr_lqh. Stays set
       until cleared with error 0. (5155-5172 are used in 26.10.)
+
+5174: Charge 4 seconds of rate usage for each operation and scanned row,
+      instead of a few microseconds (update_rate_usage). Used to reach
+      the rate usage of hours of traffic with a few hundred operations
+      (ndb_quota.ndb_quota_rate_accumulation). Needs ActivateRateLimits.
+      Stays set until cleared with error 0.
 
 5118: Escalate a replica-rowid-mismatch rejection (error 1245, TTL error 899
       hardening) to ndbabort on the detecting replica (autotest hard stop

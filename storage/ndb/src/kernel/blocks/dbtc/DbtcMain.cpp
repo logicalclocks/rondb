@@ -27453,7 +27453,12 @@ Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   Int32 memory_change = (Int32)rep.diff_memory_usage;
   Int32 disk_change = (Int32)rep.diff_disk_space_usage;
   Uint32 added_rate_us = rep.rate_usage;
-  ndbrequire(added_rate_us < 100000000); //Check rate is reasonable
+  /**
+   * Check that the rate is reasonable. This only finds errors in the
+   * accounting, any value is handled below. Thus no reason to stop the node
+   * in a production build.
+   */
+  ndbassert(added_rate_us < 100000000);
   if ((reqInfo & 1) == 0) {
     ndbrequire((Int32)dbPtr.p->m_current_in_memory_size8k >= memory_change);
     memory_change = -memory_change;
