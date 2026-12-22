@@ -1670,6 +1670,16 @@ void MgmApiSession::getStatus(Parser<MgmApiSession>::Context &,
     while (m_mgmsrv.getNextNodeId(&nodeId, types[i])) noOfNodes++;
   }
 
+  if (ERROR_INSERTED(10001)) {
+    /**
+     * Close the session with no reply, as a management server that is on
+     * its way down does. The error insert is for all sessions, so a client
+     * that connects again and asks for the status is dropped as well.
+     */
+    m_stop = true;
+    return;
+  }
+
   SLEEP_ERROR_INSERTED(5);
   m_output->println("node status");
   SLEEP_ERROR_INSERTED(6);

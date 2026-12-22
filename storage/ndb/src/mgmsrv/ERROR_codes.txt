@@ -1,7 +1,7 @@
 Copyright (c) 2007, 2026, Oracle and/or its affiliates.
 
 Next Session 10
-Next Global  10001
+Next Global  10002
 
 
 #define MGM_ERROR_MAX_INJECT_SESSION_ONLY 10000
@@ -29,6 +29,7 @@ num	where		type		testing
 9	node status	sleep		end of status printing
 
 10000	events PING	no ping		don't send pings to event listeners
+10001	node status	no reply	close the session with no reply
 
 
 OTHERS
