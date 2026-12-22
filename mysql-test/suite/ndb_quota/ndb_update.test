@@ -1,4 +1,6 @@
 --source include/have_ndb.inc
---exec $NDB_MGM -e "DATABASE QUOTA SET test --rate-per-sec = 500 --in-memory-size=1"
+# The last table in the test has a unique index. With 8 fragments it uses about
+# 1.4 MByte in each data node, even with only 64 rows, so 1 MByte is too small.
+--exec $NDB_MGM -e "DATABASE QUOTA SET test --rate-per-sec = 500 --in-memory-size=2"
 --source suite/ndb/t/ndb_update.test
 --exec $NDB_MGM -e "DATABASE QUOTA DROP test"

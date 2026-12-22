@@ -6083,10 +6083,10 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
 
   /* Send buffered DATABASE_QUOTA_REP signals. Every producer
    * (update_rate_usage, update_memory_usage, update_disk_space_usage,
-   * execCONNECT_TABLE_DB_REQ) appends to this buffer from any thread under
-   * the database hash mutex, so the drain holds it too: an append landing
-   * between the count read and the reset below would otherwise be wiped
-   * unsent. */
+   * execCONNECT_TABLE_DB_REQ, execALTER_DB_REQ) appends to this buffer from
+   * any thread under the database hash mutex, so the drain holds it too: an
+   * append landing between the count read and the reset below would otherwise
+   * be wiped unsent. */
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
   Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
@@ -40606,10 +40606,15 @@ void Dblqh::change_report_limits(DatabaseRecord *dbPtrP,
   }
   dbPtrP->m_rate_report_limit_ns = rate_report_limit_ns;
 
+  /**
+   * Report changes when 0.5% of the memory quota has changed. A report limit
+   * of 0 means no memory quota and thus no reports. Check the quota and not
+   * the calculated limit, 0.5% of a 1 MByte quota is rounded down to 0.
+   */
   Uint64 memory_report_limit = in_memory_size_mbyte;
   memory_report_limit *= 128; // in 8kB pages
   memory_report_limit /= 200;
-  if (memory_report_limit != 0)
+  if (in_memory_size_mbyte != 0)
     memory_report_limit = MAX(memory_report_limit, MEMORY_REPORT_LIMIT);
   dbPtrP->m_memory_report_limit = Uint32(memory_report_limit);
 
@@ -40734,6 +40739,17 @@ Dblqh::execALTER_DB_REQ(Signal *signal) {
                        req.inMemorySizeMB,
                        req.diskSpaceSizeGB);
 
+  /**
+   * DBTC has already stored the new limits, but it only compares them with the
+   * usage when it receives a report. Always send one here, even if the usage
+   * hasn't changed since the last report:
+   * - A database that has reached its quota gets no more reports, since its
+   *   writes are rejected. It would stay blocked after the quota was raised.
+   * - A lowered quota would not be enforced until the usage changes.
+   * - Usage isn't reported while there is no quota on it, thus DBTC doesn't
+   *   know the current usage when such a quota is added.
+   */
+  send_database_quota_rep(dbPtr, getHighResTimer());
   unlock_database_hash();
   AlterDbConf* conf = (AlterDbConf*)signal->getDataPtrSend();
   conf->senderRef = reference();
