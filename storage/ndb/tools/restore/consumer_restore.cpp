@@ -227,10 +227,17 @@ void *BackupRestore::convert_integral(const void *source, void *target,
   return target;
 }
 
+/*
+ * The fraction of a time value is a number of units of 10^-n, where n
+ * is the precision of the column.  Going to a higher precision the
+ * fraction is scaled up: .123 is 123 with precision 3 and 123000 with
+ * precision 6.  Going to a lower precision the digits that do not fit
+ * are cut off.
+ */
 static uint truncate_fraction(uint f, uint n_old, uint n_new, bool &truncated) {
   static const uint pow10[1 + 6] = {1, 10, 100, 1000, 10000, 100000, 1000000};
   assert(n_old <= 6 && n_new <= 6);
-  if (n_old <= n_new) return f;
+  if (n_old <= n_new) return f * pow10[n_new - n_old];
   uint k = n_old - n_new;
   uint n = pow10[k];
   uint g = f / n;
