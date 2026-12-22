@@ -217,3 +217,135 @@ COMMENT="NDB_TABLE=PARTITION_BALANCE=unknown_part_bal";
 Warnings:
 Warning	1296	Got error 4500 'Comment contains non-supported fragment count type' from NDB
 DROP TABLE t1;
+#
+# Change the comment of a table with a specific number of partitions.
+# The number stays the same, and the comment does not need to have
+# PARTITION_BALANCE. TTL is a part of the comment.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, ts DATETIME) ENGINE=NDB
+PARTITION BY KEY () PARTITIONS 4;
+INSERT INTO t1 VALUES (1, NULL), (2, '2000-01-01 00:00:00');
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+4
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT a FROM t1 ORDER BY a;
+a
+1
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT a FROM t1 ORDER BY a;
+a
+1
+2
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int NOT NULL,
+  `ts` datetime DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='NDB_TABLE=TTL=OFF'
+/*!50100 PARTITION BY KEY ()
+PARTITIONS 4 */
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+4
+# SPECIFIC is what the table has already
+ALTER TABLE t1 ALGORITHM=INPLACE,
+COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+4
+# Add partitions, then change the TTL. SPECIFIC stays in the comment
+ALTER TABLE t1 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 2;
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT a FROM t1 ORDER BY a;
+a
+1
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT a FROM t1 ORDER BY a;
+a
+1
+2
+SELECT table_comment AS comment_of_t1 FROM information_schema.tables
+WHERE table_schema = 'test' AND table_name = 't1';
+comment_of_t1
+NDB_TABLE=PARTITION_BALANCE=SPECIFIC,TTL=OFF
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+6
+# A copying alter keeps the number too
+ALTER TABLE t1 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT a FROM t1 ORDER BY a;
+a
+1
+2
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+6
+# The same for a table where MAX_ROWS gives the number of partitions
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000;
+SELECT COUNT(DISTINCT fragment_num) INTO @partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t2';
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t2 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT COUNT(DISTINCT fragment_num) = @partitions AS same_number
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t2';
+same_number
+1
+# The same for a table with default partitioning and added partitions
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE=NDB;
+ALTER TABLE t3 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 2;
+SELECT COUNT(DISTINCT fragment_num) INTO @partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t3';
+ALTER TABLE t3 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t3 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT COUNT(DISTINCT fragment_num) = @partitions AS same_number
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t3';
+same_number
+1
+DROP TABLE t1, t2, t3;
+#
+# CREATE TABLE with PARTITION_BALANCE=SPECIFIC needs a number of
+# partitions, from PARTITIONS or MAX_ROWS
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_BALANCE=SPECIFIC needs PARTITIONS or MAX_ROWS'
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB;
+ALTER TABLE t1 ALGORITHM=COPY,
+COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'PARTITION_BALANCE=SPECIFIC needs PARTITIONS or MAX_ROWS'
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB
+COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC"
+  PARTITION BY KEY () PARTITIONS 4;
+SELECT COUNT(DISTINCT fragment_num) AS partitions
+FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+partitions
+4
+DROP TABLE t1;
+# MAX_ROWS gives the same number with and without SPECIFIC, also after
+# a copying alter
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000
+COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+SELECT COUNT(DISTINCT IF(fq_name LIKE '%t1', fragment_num, NULL)) =
+COUNT(DISTINCT IF(fq_name LIKE '%t2', fragment_num, NULL)) AS same_number
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name IN ('test/def/t1', 'test/def/t2');
+same_number
+1
+ALTER TABLE t2 ALGORITHM=COPY, ADD COLUMN b INT;
+SELECT COUNT(DISTINCT IF(fq_name LIKE '%t1', fragment_num, NULL)) =
+COUNT(DISTINCT IF(fq_name LIKE '%t2', fragment_num, NULL)) AS same_number
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name IN ('test/def/t1', 'test/def/t2');
+same_number
+1
+DROP TABLE t1, t2;
