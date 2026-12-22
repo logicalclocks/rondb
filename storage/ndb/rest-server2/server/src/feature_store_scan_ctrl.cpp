@@ -924,9 +924,9 @@ void FeatureStoreScanCtrl::featureStoreScan(
   /*
    * 1. Parse the JSON request
    * 2. Feature view metadata from the cache
-   * 3. Root feature group / star schema checks, limit
-   * 4. Resolve filter and index columns to the root online table
-   * 5. Authenticate
+   * 3. Authenticate
+   * 4. Root feature group / star schema checks, limit
+   * 5. Resolve filter and index columns to the root online table
    * 6. Primary-key fast path, or
    * 7. Scan the root table and fan out to the joined feature groups
    * 8. Serialise
@@ -980,7 +980,22 @@ void FeatureStoreScanCtrl::featureStoreScan(
     return;
   }
 
-  // 3. Root feature group, star schema, limit
+  /* 3. Authenticate, before the checks below: their errors name feature
+   * groups of the view. */
+  std::string rl_identity;
+  if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
+    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
+    status = authenticate(api_key, *metadata);
+    if (unlikely(status.http_code != SUCCESS)) {
+      sendError(resp, callback,
+                static_cast<drogon::HttpStatusCode>(status.http_code),
+                status.message);
+      return;
+    }
+    rl_identity = get_rate_limit_identity(api_key);
+  }
+
+  // 4. Root feature group, star schema, limit
   if (unlikely(metadata->rootFgIndex < 0)) {
     sendRestError(resp, callback, ROOT_FG_NOT_ONLINE->NewMessage(
       "Feature view has no root feature group with online features"));
@@ -1017,7 +1032,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
   reqStruct.scan.limit = limit;
   const std::string rootFgKey = metadata::GetFeatureGroupKeyByTDFeature(rootFg);
 
-  // 4. Column resolution and scan validation
+  // 5. Column resolution and scan validation
   err = feature_store_scan::ResolveScanColumns(reqStruct.scan, *metadata);
   if (unlikely(err != nullptr)) {
     sendRestError(resp, callback, err);
@@ -1036,20 +1051,6 @@ void FeatureStoreScanCtrl::featureStoreScan(
       sendError(resp, callback, drogon::k400BadRequest, status.message);
       return;
     }
-  }
-
-  // 5. Authenticate
-  std::string rl_identity;
-  if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    status = authenticate(api_key, *metadata);
-    if (unlikely(status.http_code != SUCCESS)) {
-      sendError(resp, callback,
-                static_cast<drogon::HttpStatusCode>(status.http_code),
-                status.message);
-      return;
-    }
-    rl_identity = get_rate_limit_identity(api_key);
   }
 
   fsds::ScanOptions options = reqStruct.GetOptions();
