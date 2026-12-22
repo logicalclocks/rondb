@@ -1,0 +1,75 @@
+# ndb_add_partition_wide_table.test
+#
+# Add partitions in place to a table with a large definition.
+#
+# When partitions are added, the master DBDICT sends the new table definition
+# and the new fragmentation to all data nodes, as two sections of the signal
+# SCHEMA_TRANS_IMPL_REQ. A definition above 7400 words makes it a fragmented
+# signal, and each fragment then has the section numbers and a fragment id
+# after its signal data. Signal data and sections together can not pass 25
+# words. With one word too many the sending data node stops, and the
+# ALTER TABLE below fails.
+#
+# A column takes at least 32 words of the definition (16 properties of 2
+# words each), so 300 columns give at least 9600 words.
+
+--source include/have_ndb.inc
+
+SET SESSION group_concat_max_len = 1000000;
+
+# The statements that name all columns are long: they are built here, and
+# only described in the result.
+let $create_table= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('CREATE TABLE t1 (c1 INT NOT NULL PRIMARY KEY, ',
+                GROUP_CONCAT('c', n, ' INT' ORDER BY n SEPARATOR ', '),
+                ') ENGINE=NDB PARTITION BY KEY () PARTITIONS 4')
+  FROM seq`;
+
+let $insert_rows= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('INSERT INTO t1 WITH RECURSIVE ids(id) AS ',
+                '(SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 500) ',
+                'SELECT id, ',
+                GROUP_CONCAT('id + ', n ORDER BY n SEPARATOR ', '),
+                ' FROM ids')
+  FROM seq`;
+
+let $check_rows= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('SELECT COUNT(*) AS total_rows, SUM(',
+                GROUP_CONCAT('c', n, ' = c1 + ', n
+                             ORDER BY n SEPARATOR ' AND '),
+                ') AS correct_rows FROM t1')
+  FROM seq`;
+
+--echo # Create t1 with the INT columns c1 (primary key) to c300, 4 partitions
+--disable_query_log
+eval $create_table;
+--enable_query_log
+
+--echo # Insert 500 rows, column cN holds c1 + N
+--disable_query_log
+eval $insert_rows;
+--enable_query_log
+
+--echo # Check all columns of all rows
+--disable_query_log
+eval $check_rows;
+--enable_query_log
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name = 'test/def/t1' AND fixed_elem_count > 0;
+
+ALTER TABLE t1 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+
+--echo # Check all columns of all rows, about half of them have moved
+--disable_query_log
+eval $check_rows;
+--enable_query_log
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name = 'test/def/t1' AND fixed_elem_count > 0;
+
+DROP TABLE t1;
+SET SESSION group_concat_max_len = DEFAULT;
