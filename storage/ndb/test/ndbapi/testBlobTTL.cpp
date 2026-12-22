@@ -40,11 +40,22 @@
  * that leaves the blob column out, of the record or of the mask, over an
  * expired multi-part row, must leave the blob NULL with no part rows. The
  * new row must not read back the expired value.
+ *
+ * AlterTtlWaitLcp...: not a blob test, but one that needs the NDB API. An
+ * alterTable() that adds a column and changes the TTL in one request must
+ * change the TTL in DBLQH too when its commit has to wait for an LCP of the
+ * table (Dblqh::handleLCPSurfacing). mysqld never sends such a request: it
+ * adds a column in place only when the statement changes nothing else. The
+ * steps are test cases of their own, since the MTR test
+ * ndb_ttl.ttl_alter_wait_lcp holds the LCP at the table between them and
+ * checks that the commit waited.
  */
 
 #include <NDBT.hpp>
 #include <NDBT_Test.hpp>
+#include <NdbRestarter.hpp>
 #include <NdbSleep.h>
+#include <ndb_limits.h>
 #include <time.h>
 
 static const char *const TabName = "T_BLOB_TTL";
@@ -467,6 +478,297 @@ int runRollbackUnsentInsert(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+/*
+ * AlterTtlWaitLcp...
+ *
+ * Two tables of LcpRows rows in the database "test", which every MySQL
+ * Server has: T_TTL_LCP_ON starts without TTL and gets one, T_TTL_LCP_OFF
+ * starts with TTL and loses it. Each alterTable() also adds a column: only
+ * the commit of an alter that adds a column can wait for an LCP.
+ */
+static const char *const LcpDbName = "test";
+static const char *const LcpTabOn = "T_TTL_LCP_ON";
+static const char *const LcpTabOff = "T_TTL_LCP_OFF";
+static const Uint32 LcpRows = 40;
+static const Uint32 LcpTtlSec = 3600;
+static const Uint32 LcpTtlColNo = 1;
+static const Uint32 DaySec = 86400;
+
+static int createLcpTable(NdbDictionary::Dictionary *dict, const char *name,
+                          bool ttl) {
+  if (dict->getTable(name) != nullptr) {
+    CHK_NDB(dict->dropTable(name) == 0, dict);
+  }
+
+  NdbDictionary::Table tab(name);
+  /* A column can only be added online to a table that has a var part. */
+  tab.setForceVarPart(true);
+  {
+    NdbDictionary::Column col("id");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setPrimaryKey(true);
+    tab.addColumn(col);
+  }
+  {
+    NdbDictionary::Column col("ttl");
+    col.setType(NdbDictionary::Column::Timestamp2);
+    col.setPrecision(0);
+    col.setNullable(false);
+    tab.addColumn(col);
+  }
+  {
+    NdbDictionary::Column col("v");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setNullable(false);
+    tab.addColumn(col);
+  }
+  if (ttl) {
+    tab.setTTLSec(LcpTtlSec);
+    tab.setTTLColumnNo(LcpTtlColNo);
+  }
+  CHK_NDB(dict->createTable(tab) == 0, dict);
+  return NDBT_OK;
+}
+
+/* Insert one row. errCode is 0, or the error the transaction got. */
+static int insertLcpRow(Ndb *ndb, const NdbDictionary::Table *tab, Uint32 id,
+                        Uint32 ttlSec, Uint32 v, int &errCode) {
+  unsigned char ttl[4];
+  packTimestamp2(ttl, ttlSec);
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
+  NdbOperation *op = trans->getNdbOperation(tab);
+  CHK_NDB(op != nullptr, trans);
+  CHK_NDB(op->insertTuple() == 0, op);
+  CHK_NDB(op->equal("id", id) == 0, op);
+  CHK_NDB(op->setValue("ttl", reinterpret_cast<const char *>(ttl)) == 0, op);
+  CHK_NDB(op->setValue("v", v) == 0, op);
+  trans->execute(NdbTransaction::Commit);
+  errCode = trans->getNdbError().code;
+  return NDBT_OK;
+}
+
+/*
+ * Read column v of one row without TTL bypass. errCode is 0, or 626 for a
+ * row that is not there or has expired.
+ */
+static int readLcpRow(Ndb *ndb, const NdbDictionary::Table *tab, Uint32 id,
+                      Uint32 &v, int &errCode) {
+  NdbTransaction *trans = ndb->startTransaction();
+  CHK_NDB(trans != nullptr, ndb);
+  TransGuard transGuard(ndb, trans);
+  NdbOperation *op = trans->getNdbOperation(tab);
+  CHK_NDB(op != nullptr, trans);
+  CHK_NDB(op->readTuple(NdbOperation::LM_CommittedRead) == 0, op);
+  CHK_NDB(op->equal("id", id) == 0, op);
+  NdbRecAttr *ra = op->getValue("v");
+  CHK_NDB(ra != nullptr, op);
+  trans->execute(NdbTransaction::Commit);
+  errCode = trans->getNdbError().code;
+  if (errCode == 0) {
+    v = ra->u_32_value();
+  }
+  return NDBT_OK;
+}
+
+/* LcpRows rows with v = 0 and the given time in the TTL column. */
+static int loadLcpTable(Ndb *ndb, const char *name, Uint32 ttlSec) {
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(name);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    int errCode = 0;
+    CHK(insertLcpRow(ndb, tab, id, ttlSec, 0, errCode) == NDBT_OK);
+    if (errCode != 0) {
+      g_err << "Insert of row " << id << " into " << name
+            << " fails with error " << errCode << endl;
+      return NDBT_FAILED;
+    }
+  }
+  return NDBT_OK;
+}
+
+/*
+ * One alterTable() that adds a nullable dynamic column and sets the TTL of
+ * the table (RNIL, RNIL for no TTL).
+ */
+static int alterAddColumnAndTtl(NdbDictionary::Dictionary *dict,
+                                const char *name, Uint32 ttlSec,
+                                Uint32 ttlColNo) {
+  const NdbDictionary::Table *oldTab = dict->getTable(name);
+  CHK_NDB(oldTab != nullptr, dict);
+  NdbDictionary::Table newTab(*oldTab);
+  {
+    NdbDictionary::Column col("c");
+    col.setType(NdbDictionary::Column::Unsigned);
+    col.setNullable(true);
+    col.setDynamic(true);
+    col.setStorageType(NdbDictionary::Column::StorageTypeMemory);
+    newTab.addColumn(col);
+  }
+  newTab.setTTLSec(ttlSec);
+  newTab.setTTLColumnNo(ttlColNo);
+  const int alterRes = dict->alterTable(*oldTab, newTab);
+  /*
+   * The MTR test set error insert 5115 to hold the LCP at the table. When
+   * a test case ends, NDBT checks that no error insert is left in any block
+   * of any data node (NDB_TAMPER 1) and a node that has one stops. The LQH
+   * instances that resumed a waiting commit have cleared theirs, the other
+   * blocks have not: clear it everywhere, also when the alter failed.
+   */
+  NdbRestarter restarter;
+  const int clearRes = restarter.insertErrorInAllNodes(0);
+  CHK_NDB(alterRes == 0, dict);
+  CHK(clearRes == 0);
+  dict->invalidateTable(name);
+  return NDBT_OK;
+}
+
+int runLcpSetup(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const Uint32 now = Uint32(time(nullptr));
+
+  CHK(createLcpTable(dict, LcpTabOn, false) == NDBT_OK);
+  CHK(createLcpTable(dict, LcpTabOff, true) == NDBT_OK);
+  /* A day old: expired as soon as the table gets its TTL of an hour. */
+  CHK(loadLcpTable(ndb, LcpTabOn, now - DaySec) == NDBT_OK);
+  /* A day ahead: live for as long as the table has TTL. */
+  CHK(loadLcpTable(ndb, LcpTabOff, now + DaySec) == NDBT_OK);
+  return NDBT_OK;
+}
+
+int runLcpAlterOn(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  return alterAddColumnAndTtl(ndb->getDictionary(), LcpTabOn, LcpTtlSec,
+                              LcpTtlColNo);
+}
+
+int runLcpAlterOff(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  return alterAddColumnAndTtl(ndb->getDictionary(), LcpTabOff, RNIL, RNIL);
+}
+
+/*
+ * The table got its TTL: every row has expired, and an insert of each key
+ * lands on an expired row and must work.
+ */
+int runLcpCheckOn(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(LcpTabOn);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  CHK(tab->isTTLEnabled());
+  CHK(tab->getNoOfColumns() == 4);
+  const Uint32 now = Uint32(time(nullptr));
+
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    Uint32 v = 0;
+    int errCode = 0;
+    CHK(readLcpRow(ndb, tab, id, v, errCode) == NDBT_OK);
+    if (errCode != 626) {
+      g_err << "Row " << id << " is a day old and the TTL is an hour, but "
+            << "reading it gives error " << errCode << ", not 626" << endl;
+      return NDBT_FAILED;
+    }
+  }
+
+  Uint32 failed = 0;
+  int firstErr = 0;
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    int errCode = 0;
+    CHK(insertLcpRow(ndb, tab, id, now + DaySec, 1, errCode) == NDBT_OK);
+    if (errCode != 0) {
+      if (failed == 0) firstErr = errCode;
+      failed++;
+    }
+  }
+  if (failed != 0) {
+    g_err << failed << " of " << LcpRows << " inserts over an expired row "
+          << "failed, the first with error " << firstErr << endl;
+    return NDBT_FAILED;
+  }
+
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    Uint32 v = 0;
+    int errCode = 0;
+    CHK(readLcpRow(ndb, tab, id, v, errCode) == NDBT_OK);
+    if (errCode != 0 || v != 1) {
+      g_err << "Row " << id << " after the insert: error " << errCode
+            << ", v = " << v << endl;
+      return NDBT_FAILED;
+    }
+  }
+  return NDBT_OK;
+}
+
+/*
+ * The table lost its TTL: an insert of an existing key is a duplicate
+ * (error 630) and leaves the row as it is.
+ */
+int runLcpCheckOff(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  const NdbDictionary::Table *tab = ndb->getDictionary()->getTable(LcpTabOff);
+  CHK_NDB(tab != nullptr, ndb->getDictionary());
+  CHK(!tab->isTTLEnabled());
+  CHK(tab->getNoOfColumns() == 4);
+  const Uint32 now = Uint32(time(nullptr));
+  int result = NDBT_OK;
+
+  Uint32 notDuplicate = 0;
+  int firstOther = 0;
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    int errCode = 0;
+    CHK(insertLcpRow(ndb, tab, id, now + DaySec, 1, errCode) == NDBT_OK);
+    if (errCode != 630) {
+      if (notDuplicate == 0) firstOther = errCode;
+      notDuplicate++;
+    }
+  }
+  if (notDuplicate != 0) {
+    g_err << notDuplicate << " of " << LcpRows << " inserts of an existing "
+          << "key did not fail with 630 (duplicate), the first got error "
+          << firstOther << " (0: it succeeded)" << endl;
+    result = NDBT_FAILED;
+  }
+
+  Uint32 replaced = 0;
+  for (Uint32 id = 0; id < LcpRows; id++) {
+    Uint32 v = 0;
+    int errCode = 0;
+    CHK(readLcpRow(ndb, tab, id, v, errCode) == NDBT_OK);
+    if (errCode != 0) {
+      g_err << "Row " << id << " cannot be read, error " << errCode << endl;
+      return NDBT_FAILED;
+    }
+    if (v != 0) replaced++;
+  }
+  if (replaced != 0) {
+    g_err << replaced << " of " << LcpRows << " rows were replaced by an "
+          << "insert of an existing key" << endl;
+    result = NDBT_FAILED;
+  }
+  return result;
+}
+
+int runLcpDrop(NDBT_Context *ctx, NDBT_Step *step) {
+  Ndb *ndb = GETNDB(step);
+  CHK_NDB(ndb->setDatabaseName(LcpDbName) == 0, ndb);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  if (dict->getTable(LcpTabOn) != nullptr) {
+    CHK_NDB(dict->dropTable(LcpTabOn) == 0, dict);
+  }
+  if (dict->getTable(LcpTabOff) != nullptr) {
+    CHK_NDB(dict->dropTable(LcpTabOff) == 0, dict);
+  }
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(testBlobTTL);
 TESTCASE("RecAttrInsertOverExpired",
          "An NdbRecAttr insert that sets no blob value, over an expired "
@@ -496,6 +798,32 @@ TESTCASE("RecordInsertBlobMaskedOut",
   INITIALIZER(runCreateTable);
   STEP(runRecordInsertBlobLeftOut);
   FINALIZER(runDropTable);
+}
+TESTCASE("AlterTtlWaitLcpSetup",
+         "Create and fill the two tables of the AlterTtlWaitLcp cases") {
+  INITIALIZER(runLcpSetup);
+}
+TESTCASE("AlterTtlWaitLcpAlterOn",
+         "One alterTable() that adds a column and turns TTL on") {
+  INITIALIZER(runLcpAlterOn);
+}
+TESTCASE("AlterTtlWaitLcpCheckOn",
+         "After AlterTtlWaitLcpAlterOn every row has expired and an insert "
+         "over each of them works") {
+  INITIALIZER(runLcpCheckOn);
+}
+TESTCASE("AlterTtlWaitLcpAlterOff",
+         "One alterTable() that adds a column and turns TTL off") {
+  INITIALIZER(runLcpAlterOff);
+}
+TESTCASE("AlterTtlWaitLcpCheckOff",
+         "After AlterTtlWaitLcpAlterOff an insert of an existing key is a "
+         "duplicate and leaves the row as it is") {
+  INITIALIZER(runLcpCheckOff);
+}
+TESTCASE("AlterTtlWaitLcpDrop",
+         "Drop the two tables of the AlterTtlWaitLcp cases") {
+  INITIALIZER(runLcpDrop);
 }
 NDBT_TESTSUITE_END(testBlobTTL)
 

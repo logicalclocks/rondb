@@ -1430,6 +1430,7 @@ void DblqhProxy::execALTER_TAB_REQ(Signal *signal) {
   ss.m_req = *req;
   const Uint32 sig_len = signal->getLength();
   ndbrequire(sig_len == AlterTabReq::SignalLength ||
+             sig_len == AlterTabReq::SignalLengthWithTTLUnits ||
              sig_len == AlterTabReq::SignalLengthWithRingBuffer);
   ss.m_sig_len = sig_len;
 

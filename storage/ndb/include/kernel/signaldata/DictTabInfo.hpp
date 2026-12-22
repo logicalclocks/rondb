@@ -172,6 +172,14 @@ class DictTabInfo {
      */
     TTLSec = 164,
     TTLColumnNo = 165,
+    /*
+     * The number of units per second of a TTL column of type BIGINT or
+     * BIGINT UNSIGNED, which holds units since 1970 (see
+     * util/ttl_expiry.hpp). 0 for every other table.
+     * 169, 170 and 171 are RingBufferSize, RingIdxColumnNo and
+     * RingMetaColumnNo from RonDB 26.10 on and must stay unused here.
+     */
+    TTLUnitsPerSec = 172,
 
     /*
      * Partition hash fanout
@@ -414,6 +422,7 @@ class DictTabInfo {
 
     Uint32 TTLSec;
     Uint32 TTLColumnNo;
+    Uint32 TTLUnitsPerSec;
 
     Uint32 PartitionHashBaseKeyCount;
     Uint32 PartitionHashDetailKeyCount;

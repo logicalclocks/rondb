@@ -296,6 +296,7 @@ class Dbdict : public SimulatedBlock {
       fullyReplicatedTriggerId = RNIL;
       ttlSec = RNIL;
       ttlColumnNo = RNIL;
+      ttlUnitsPerSec = 0;
       partitionHashBaseKeyCount = 0;
       partitionHashDetailKeyCount = 0;
       partitionHashFanout = 1;
@@ -507,6 +508,8 @@ class Dbdict : public SimulatedBlock {
      */
     Uint32 ttlSec;
     Uint32 ttlColumnNo;
+    /* Units per second of a BIGINT TTL column, 0 for any other table */
+    Uint32 ttlUnitsPerSec;
 
     /*
      * Ring Buffer

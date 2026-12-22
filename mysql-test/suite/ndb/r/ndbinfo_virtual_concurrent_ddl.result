@@ -1,0 +1,78 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT, c INT) ENGINE = NDB;
+name	on_t1
+REPL$test/t1	1
+# Lookup of the event of t1 by event id while t1 and t2 swap names
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+name	on_t1
+# The events of the tables after the rename, by name
+name	listed_event	on_t1
+REPL$test/t1	0	0
+REPL$test/t2	0	1
+REPL$test/t3	0	0
+# Lookup of the first table by table id while the names swap back
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+table_name	is_t1
+# A lookup after the rename finds the table
+table_name
+t1
+# A scan while the names swap again reports each table it opens
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+table_name	is_first	is_second
+t1	0	1
+t2	1	0
+t3	0	0
+# A join looks the first table up by id, then t3, while the names swap
+# back: no row for the first table, the row of t3
+# Access to dictionary_tables in the join: eq_ref
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+table_name
+t3
+# A scan of the events while the names swap again reports the events
+# the rename created, with their own ids
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+name	listed_event
+REPL$test/t1	0
+REPL$test/t2	0
+REPL$test/t3	0
+# A read of a range of table ids, from the lowest one in the database,
+# while the names swap back: the two tables are not at their positions
+# any more, and the read goes on past them to t3
+# Access to dictionary_tables in the range read: range
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR renamed';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+RENAME TABLE t1 TO t_tmp, t2 TO t1, t_tmp TO t2;
+SET DEBUG_SYNC = 'now SIGNAL renamed';
+table_name
+t3
+# A scan of the foreign keys while the first two of three in the list
+# are dropped goes on past them to the third
+CREATE TABLE child1 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+CREATE TABLE child2 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+CREATE TABLE child3 (a INT PRIMARY KEY, p INT,
+CONSTRAINT fk3 FOREIGN KEY (p) REFERENCES t3 (a)) ENGINE = NDB;
+SET DEBUG_SYNC = 'ndbinfo_after_scan_start SIGNAL listed WAIT_FOR dropped';
+SET DEBUG_SYNC = 'now WAIT_FOR listed';
+SET DEBUG_SYNC = 'now SIGNAL dropped';
+third	parent_index	child_has_index
+1	PK	1
+SET DEBUG_SYNC = 'RESET';
+DROP TABLE t1, t2, t3;

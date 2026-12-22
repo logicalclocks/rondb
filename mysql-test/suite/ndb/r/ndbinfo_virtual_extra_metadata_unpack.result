@@ -1,0 +1,16 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+set @save_debug = @@session.debug;
+SET SESSION debug = "+d,ndbinfo_extra_metadata_unpack_fails";
+# The other columns, the version among them: not unpacked
+SELECT table_name, extra_metadata_version FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+table_name	extra_metadata_version
+t1	SDI
+# extra_metadata: unpacked
+SELECT table_name, LENGTH(extra_metadata) > 0 AS has_metadata FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+ERROR HY000: Got error 157 'Connection to NDB failed' from NDBINFO
+SET SESSION debug = @save_debug;
+# Without the keyword
+SELECT table_name, LENGTH(extra_metadata) > 0 AS has_metadata FROM ndbinfo.dictionary_tables WHERE database_name = 'test';
+table_name	has_metadata
+t1	1
+DROP TABLE t1;

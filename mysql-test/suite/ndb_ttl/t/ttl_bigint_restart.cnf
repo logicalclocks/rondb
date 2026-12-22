@@ -1,0 +1,5 @@
+# The test stops one data node at a time and lets the other one answer
+# alone: that needs NoOfReplicas=2 with exactly 2 data nodes (one node
+# group). Reuse the canonical 2-replica NDB config, as
+# ttl_node_restart_copyfrag does.
+!include suite/ndb/my_2rpl.cnf

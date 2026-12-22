@@ -35,6 +35,7 @@
 #include "include/myisampack.h"
 #include "sql/tzfile.h"
 #include "NdbSleep.h"
+#include "util/ttl_expiry.hpp"
 
 #include <EventLogger.hpp>
 extern EventLogger *g_eventLogger;
@@ -423,9 +424,10 @@ retry:
           continue;
         }
         g_eventLogger->info("[TTL SWatcher] Remove[4] TTL of table %s "
-                             "in cache: [%u, %u@%u]",
+                             "in cache: [%u, %u@%u@%u]",
                              iter->first.c_str(), iter->second.table_id,
-                             iter->second.ttl_sec, iter->second.col_no);
+                             iter->second.ttl_sec, iter->second.col_no,
+                             iter->second.units_per_sec);
         if (pos + 1 < iter->first.length()) {
           std::string table = iter->first.substr(pos + 1);
           dict->invalidateTable(table.c_str());
@@ -936,7 +938,7 @@ TTLPurger::ReconcileResult TTLPurger::ReconcileTables(
     present.insert(key);
 
     // Tracked tables are re-fetched every pass too: an out-of-band NdbAPI
-    // alterTable can change the TTL metadata (ttl_sec/col_no) IN PLACE --
+    // alterTable can change the TTL metadata (ttl_sec/col_no/units) IN PLACE --
     // same table id, no ndb_schema event -- so an id compare alone would
     // leave the cache stale until an unrelated watcher restart. The fetched
     // metadata is compared below so an unchanged table stays a no-op.
@@ -966,7 +968,8 @@ TTLPurger::ReconcileResult TTLPurger::ReconcileTables(
     if (tracked && tab->isTTLEnabled() &&
         cached.table_id == tab->getTableId() &&
         cached.ttl_sec == tab->getTTLSec() &&
-        cached.col_no == tab->getTTLColumnNo()) {
+        cached.col_no == tab->getTTLColumnNo() &&
+        cached.units_per_sec == tab->getTTLUnitsPerSec()) {
       continue;  // tracked and unchanged
     }
     // Real change: a new TTL table, an out-of-band recreate/alter (id or TTL
@@ -1042,22 +1045,25 @@ bool TTLPurger::UpdateLocalCache(const std::string& db,
           iter->second.table_id = tab->getTableId();
         }
         g_eventLogger->info("[TTL SWatcher] Update TTL of table %s.%s "
-                            "in cache: [%u, %u@%u] -> [%u, %u@%u]",
+                            "in cache: [%u, %u@%u@%u] -> [%u, %u@%u@%u]",
                             db.c_str(), table.c_str(),
                             iter->second.table_id, iter->second.ttl_sec,
-                            iter->second.col_no,
+                            iter->second.col_no, iter->second.units_per_sec,
                             tab->getTableId(), tab->getTTLSec(),
-                            tab->getTTLColumnNo());
+                            tab->getTTLColumnNo(), tab->getTTLUnitsPerSec());
         iter->second.ttl_sec = tab->getTTLSec();
         iter->second.col_no = tab->getTTLColumnNo();
+        iter->second.units_per_sec = tab->getTTLUnitsPerSec();
         // Also update table_metrics_ if entry exists (for immediate API visibility)
         UpdateTableMetricsTTL(db + "/" + table, tab->getTTLSec(),
-                              tab->getTTLColumnNo());
+                              tab->getTTLColumnNo(),
+                              tab->getTTLUnitsPerSec());
       } else {
         g_eventLogger->info("[TTL SWatcher] Remove[1] TTL of table %s.%s "
-                             "in cache: [%u, %u@%u]",
+                             "in cache: [%u, %u@%u@%u]",
                              db.c_str(), table.c_str(), iter->second.table_id,
-                             iter->second.ttl_sec, iter->second.col_no);
+                             iter->second.ttl_sec, iter->second.col_no,
+                             iter->second.units_per_sec);
         ttl_cache_.erase(iter);
         // Clean up stale table metrics
         RemoveTableMetrics(db + "/" + table);
@@ -1066,11 +1072,13 @@ bool TTLPurger::UpdateLocalCache(const std::string& db,
     } else {
       if (tab->isTTLEnabled()) {
         g_eventLogger->info("[TTL SWatcher] Insert TTL of table %s.%s "
-                             "in cache: [%u, %u@%u]",
+                             "in cache: [%u, %u@%u@%u]",
                              db.c_str(), table.c_str(), tab->getTableId(),
-                             tab->getTTLSec(), tab->getTTLColumnNo());
+                             tab->getTTLSec(), tab->getTTLColumnNo(),
+                             tab->getTTLUnitsPerSec());
         ttl_cache_.insert({db + "/" + table, {tab->getTableId(),
-                           tab->getTTLSec(), tab->getTTLColumnNo()}});
+                           tab->getTTLSec(), tab->getTTLColumnNo(),
+                           tab->getTTLUnitsPerSec()}});
         // Also add to table_metrics_ for immediate API visibility
         // (without waiting for purge worker to process it first)
         // Lock ordering: mutex_ -> table_metrics_mutex_ (consistent with existing code)
@@ -1084,6 +1092,7 @@ bool TTLPurger::UpdateLocalCache(const std::string& db,
             metrics.table_id = tab->getTableId();
             metrics.ttl_sec = tab->getTTLSec();
             metrics.ttl_column_no = tab->getTTLColumnNo();
+            metrics.ttl_units_per_sec = tab->getTTLUnitsPerSec();
             table_metrics_[key] = metrics;
           }
         }
@@ -1100,9 +1109,10 @@ bool TTLPurger::UpdateLocalCache(const std::string& db,
   } else {
     if (iter != ttl_cache_.end()) {
       g_eventLogger->info("[TTL SWatcher] Remove[2] TTL of table %s.%s "
-                           "in cache: [%u, %u@%u]",
+                           "in cache: [%u, %u@%u@%u]",
                            db.c_str(), table.c_str(), iter->second.table_id,
-                           iter->second.ttl_sec, iter->second.col_no);
+                           iter->second.ttl_sec, iter->second.col_no,
+                           iter->second.units_per_sec);
       ttl_cache_.erase(iter);
       // Clean up stale table metrics
       RemoveTableMetrics(db + "/" + table);
@@ -1205,9 +1215,10 @@ bool TTLPurger::DropDBLocalCache(const std::string& db_str,
       std::string db = iter->first.substr(0, pos);
       if (db == db_str) {
         g_eventLogger->info("[TTL SWatcher] Remove[3] TTL of table %s "
-                             "in cache: [%u, %u@%u]",
+                             "in cache: [%u, %u@%u@%u]",
                              iter->first.c_str(), iter->second.table_id,
-                             iter->second.ttl_sec, iter->second.col_no);
+                             iter->second.ttl_sec, iter->second.col_no,
+                             iter->second.units_per_sec);
         if (pos + 1 < iter->first.length()) {
           std::string table = iter->first.substr(pos + 1);
           dict->invalidateTable(table.c_str());
@@ -1224,6 +1235,36 @@ bool TTLPurger::DropDBLocalCache(const std::string& db_str,
     RemoveDBTableMetrics(db_str);
   }
   return updated;
+}
+
+/*
+ * TTL related
+ * Whether the purge can scan the ordered index ttl_index of a TTL table
+ * and not the table itself: the first column of the index must be the
+ * TTL column of the table, and its type must fit the TTL units per second
+ * the purge has cached for the table (a BIGINT TTL column has them, a
+ * DATETIME or TIMESTAMP one has none, see util/ttl_expiry.hpp). When the
+ * cache is behind the table, a table scan is used: it needs neither.
+ */
+static bool TTLIndexUsable(const NdbDictionary::Index* ttl_index,
+                           const NdbDictionary::Table* ttl_tab,
+                           Uint32 ttl_col_no, Uint32 ttl_units_per_sec) {
+  if (ttl_index == nullptr) {
+    return false;
+  }
+  const NdbDictionary::Column* ttl_col_index = ttl_index->getColumn(0);
+  if (ttl_col_index == nullptr) {
+    return false;
+  }
+  const NdbDictionary::Column* ttl_col_table =
+      ttl_tab->getColumn(ttl_col_index->getName());
+  if (ttl_col_table == nullptr ||
+      ttl_col_table->getColumnNo() != static_cast<int>(ttl_col_no)) {
+    return false;
+  }
+  return (ttl_col_index->getType() == ttl_col_table->getType() &&
+          ttl_units_per_sec_valid(Uint32(ttl_col_table->getType()),
+                                  ttl_units_per_sec));
 }
 
 enum SpecialShardVal {
@@ -1384,7 +1425,7 @@ void TTLPurger::PurgeWorkerJob() {
       // without this every TTL-relevant schema event would restart the
       // rotation at the first partition (nodeId offset or, in sharded mode,
       // partition 0) and starve the high partitions under TTL-DDL churn.
-      // ttl_sec/col_no deliberately come from the fresh shared entry. The
+      // ttl_sec/col_no/units deliberately come from the fresh shared entry. The
       // offset flag is carried verbatim: a never-visited table (flag still
       // false) must still get its initial nodeId%partition_count offset.
       for (auto& kv : local_ttl_cache) {
@@ -1755,43 +1796,26 @@ retry_trx:
       }
       purge_trx_started = true;
 
-      use_index = false;
       ttl_index = dict->getIndex(kTTLPurgeIndexName, table_str.c_str());
-      if (ttl_index != nullptr) {
-        const NdbDictionary::Column* ttl_col_index = ttl_index->getColumn(0);
-        if (ttl_col_index != nullptr &&
-              (ttl_col_index->getType() == NdbDictionary::Column::Datetime2 ||
-              ttl_col_index->getType() == NdbDictionary::Column::Timestamp2)) {
-        const NdbDictionary::Column* ttl_col_table =
-               ttl_tab->getColumn(ttl_col_index->getName());
-          if (ttl_col_table != nullptr &&
-               (ttl_col_table->getType() == NdbDictionary::Column::Datetime2 ||
-                ttl_col_table->getType() ==
-                                          NdbDictionary::Column::Timestamp2) &&
-               ttl_col_table->getColumnNo() == static_cast<int>(ttl_col_no)) {
-            use_index = true;
-          }
-        }
-      }
+      use_index = TTLIndexUsable(ttl_index, ttl_tab, ttl_col_no,
+                                 iter->second.units_per_sec);
 
       check = 0;
       deletedRows = 0;
       if (use_index) {
         // Found index on ttl column, use it
         log_buf += "[INDEX scan]";
+        // TTLIndexUsable() checked the column: it is the TTL column of the
+        // table and a DATETIME2, TIMESTAMP2, BIGINT or BIGINT UNSIGNED.
         const NdbDictionary::Column* ttl_col_index = ttl_index->getColumn(0);
-        assert(ttl_col_index != nullptr &&
-              (ttl_col_index->getType() == NdbDictionary::Column::Datetime2 ||
-              ttl_col_index->getType() == NdbDictionary::Column::Timestamp2));
-        const NdbDictionary::Column* ttl_col_table =
-               ttl_tab->getColumn(ttl_col_index->getName());
-        assert(ttl_col_table != nullptr &&
-               (ttl_col_table->getType() == NdbDictionary::Column::Datetime2 ||
-                ttl_col_table->getType() ==
-                                          NdbDictionary::Column::Timestamp2) &&
-               ttl_col_table->getColumnNo() == static_cast<int>(ttl_col_no));
-        bool type_timestamp = (ttl_col_index->getType() ==
-                               NdbDictionary::Column::Timestamp2);
+        assert(ttl_col_index != nullptr);
+        const Uint32 ttl_col_type = Uint32(ttl_col_index->getType());
+        assert(ttl_column_type_supported(ttl_col_type));
+        const bool type_timestamp = (ttl_col_type == NDB_TYPE_TIMESTAMP2);
+        // A BIGINT TTL column holds units since 1970 and no date: its
+        // bounds, the high-water mark and the log text are plain numbers.
+        const bool type_bigint = ttl_column_type_is_bigint(ttl_col_type);
+        const bool type_unsigned = (ttl_col_type == NDB_TYPE_BIGUNSIGNED);
 
         NdbIndexScanOperation* index_scan_op =
           trans->getNdbIndexScanOperation(ttl_index);
@@ -1842,24 +1866,51 @@ retry_trx:
             packed_last = purge_part_iter->second;
           }
         }
-        if (packed_last != 0) {
+        if (packed_last == 0) {
+          log_buf += "hwm:INF";
+        } else if (type_bigint) {
+          log_buf += "hwm:" + (type_unsigned
+                                   ? std::to_string(Uint64(packed_last))
+                                   : std::to_string(packed_last));
+        } else {
           TIME_from_longlong_datetime_packed(&datetime, packed_last);
           log_buf += "hwm:" +
                      std::to_string(TIME_to_ulonglong_datetime(datetime));
-        } else {
-          log_buf += "hwm:INF";
         }
         // Lower bound = infimum: always scan the whole expired prefix.
-        memset(encoded_last, 0, 8);
         // Upper bound = expiry threshold = now - (ttl_sec + purge_window).
         // The kernel adds purge_window to ttl_sec when judging expiry
         // (DbtupExecQuery), so this bounds the index scan to exactly the rows
         // SF_OnlyExpiredScan accepts -- instead of [infimum, now) = every row.
-        packed_now = GetNow(encoded_threshold, type_timestamp,
-                            Uint64(iter->second.ttl_sec) + purge_window);
-        TIME_from_longlong_datetime_packed(&datetime, packed_now);
-        log_buf += " --- expire<=" +
-                   std::to_string(TIME_to_ulonglong_datetime(datetime)) + "]";
+        // A row with a NULL TTL column never expires. It sorts below every
+        // value, so having a lower bound at all keeps it out of the scan.
+        if (type_bigint) {
+          // Both bounds are the 8 bytes of the column, in its own units
+          // since 1970: the smallest value of the type, and the largest
+          // value that is expired now (ttl_expiry_threshold_bigint).
+          const Uint32 units_per_sec = iter->second.units_per_sec;
+          const Uint64 lowest =
+              type_unsigned ? Uint64(0) : Uint64(INT64_MIN);
+          memcpy(encoded_last, &lowest, sizeof(lowest));
+          const Uint64 threshold = ttl_expiry_threshold_bigint(
+              type_unsigned,
+              Uint64(iter->second.ttl_sec) + Uint64(purge_window),
+              units_per_sec,
+              ttl_now_units(Uint64(my_micro_time()), units_per_sec));
+          memcpy(encoded_threshold, &threshold, sizeof(threshold));
+          log_buf += " --- expire<=" +
+                     (type_unsigned ? std::to_string(threshold)
+                                    : std::to_string(Int64(threshold))) +
+                     "]";
+        } else {
+          memset(encoded_last, 0, 8);
+          packed_now = GetNow(encoded_threshold, type_timestamp,
+                              Uint64(iter->second.ttl_sec) + purge_window);
+          TIME_from_longlong_datetime_packed(&datetime, packed_now);
+          log_buf += " --- expire<=" +
+                     std::to_string(TIME_to_ulonglong_datetime(datetime)) +
+                     "]";
+        }
 
         if (index_scan_op->setBound(ttl_col_index->getName(),
                             NdbIndexScanOperation::BoundLE,
@@ -1929,6 +1980,8 @@ retry_trx:
                   TIME_to_longlong_datetime_packed(tmp),
                   encoded_curr_purge, 0);
             } else {
+              // DATETIME2: the packed datetime. BIGINT: the 8 bytes of
+              // the value.
               memcpy(encoded_curr_purge, rec_attr[0]->aRef(),
                      rec_attr[0]->get_size_in_bytes());
             }
@@ -2012,7 +2065,15 @@ retry_trx:
           }
 	  goto table_err;
         } else if (*reinterpret_cast<Int64*>(encoded_curr_purge) != 0) {
-          packed_last = my_datetime_packed_from_binary(encoded_curr_purge, 0);
+          // The high-water mark is only logged (hwm above). For a BIGINT
+          // column it is the value itself, and a last purged value of 0
+          // shows as no mark.
+          if (type_bigint) {
+            packed_last = Int64(ttl_read_bigint(encoded_curr_purge));
+          } else {
+            packed_last =
+                my_datetime_packed_from_binary(encoded_curr_purge, 0);
+          }
           if (purge_tab_iter != purged_pos_.end()) {
             purge_tab_iter->second[iter->second.part_id] = packed_last;
           } else {
@@ -2201,6 +2262,7 @@ retry_trx:
           tm.table_id = iter->second.table_id;
           tm.ttl_sec = iter->second.ttl_sec;
           tm.ttl_column_no = iter->second.col_no;
+          tm.ttl_units_per_sec = iter->second.units_per_sec;
           tm.current_partition = iter->second.part_id;
           tm.partition_count = ttl_tab->getPartitionCount();
           tm.current_batch_size = iter->second.batch_size;
@@ -2274,9 +2336,10 @@ table_err:
               continue;
             }
             g_eventLogger->info("[TTL SWatcher] Remove[5] TTL of table %s "
-                "in cache: [%u, %u@%u]",
+                "in cache: [%u, %u@%u@%u]",
                 iter->first.c_str(), iter->second.table_id,
-                iter->second.ttl_sec, iter->second.col_no);
+                iter->second.ttl_sec, iter->second.col_no,
+                iter->second.units_per_sec);
             if (pos + 1 < iter->first.length()) {
               std::string table = iter->first.substr(pos + 1);
               /*
@@ -3095,12 +3158,14 @@ void TTLPurger::RemoveDBTableMetrics(const std::string& db) {
 }
 
 void TTLPurger::UpdateTableMetricsTTL(const std::string& key,
-                                      Uint32 ttl_sec, Uint32 ttl_col_no) {
+                                      Uint32 ttl_sec, Uint32 ttl_col_no,
+                                      Uint32 ttl_units_per_sec) {
   const std::lock_guard<std::shared_mutex> lock(table_metrics_mutex_);
   auto it = table_metrics_.find(key);
   if (it != table_metrics_.end()) {
     it->second.ttl_sec = ttl_sec;
     it->second.ttl_column_no = ttl_col_no;
+    it->second.ttl_units_per_sec = ttl_units_per_sec;
   }
   // If entry doesn't exist, it will be created on next purge round
 }

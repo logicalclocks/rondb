@@ -833,18 +833,18 @@ class Dblqh : public SimulatedBlock {
       m_agg_interpreter(nullptr),
       m_vs_interpreter(nullptr),
       m_jit_filter_entry(nullptr),
-      m_jit_filter_reject_code(0),
-      m_jit_filter_ineligible(0),
       m_join_agg_state_key(RNIL),
       m_join_agg_evict_rows(0),
       m_rows_examined(0),
-      m_outer_join_agg_scan(0),
-      m_join_agg_existence(0),
       m_local_matched_ranges(nullptr),
       m_local_matched_words(0),
+      m_jit_filter_reject_code(0),
+      m_outer_join_agg_scan(0),
+      m_jit_filter_ineligible(0),
+      m_join_agg_existence(0),
+      m_route_api_signals(0),
       m_ttl_purge_window_size(0),
-      m_ttl_now_sec(0),
-      m_route_api_signals(0)
+      m_ttl_now_us(0)
     {
     }
 
@@ -1008,35 +1008,36 @@ class Dblqh : public SimulatedBlock {
      * so ERROR_INSERT 4060 treats the interpreter fallback as expected
      * rather than a wiring failure. */
     void* m_jit_filter_entry;
-    Uint16 m_jit_filter_reject_code;
-    Uint8 m_jit_filter_ineligible;
     Uint32 m_join_agg_state_key;    // Pool index for shared join agg state (RNIL if none)
     Uint32 m_join_agg_ident_word;   // RONDB-1120 P2: identity word saved by
                                     // initScanrec for the parked-scan flow
     Uint32 m_join_agg_evict_rows;   // Evicted group rows sent to API during this scan batch
     Uint32 m_rows_examined;          // Total rows examined in this scan batch
+    Uint32 *m_local_matched_ranges;  // Per-ScanRecord local bitmask (allocated per scan)
+    Uint32 m_local_matched_words;    // Size of the local bitmask in words
+    Uint32 m_local_matched_range_count; // Number of ranges to track
+    Uint16 m_jit_filter_reject_code;
     Uint8 m_outer_join_agg_scan;     // Set from OuterJoinAggFlag in SCAN_FRAGREQ
+    Uint8 m_jit_filter_ineligible;
     /* RONDB-1167: the scan is the leaf of an existence join (the existence
      * flag of the OuterJoinAgg word): a row marks its range as matched and
      * ends it, and is not given to the aggregation. */
     Uint8 m_join_agg_existence;
-    Uint32 *m_local_matched_ranges;  // Per-ScanRecord local bitmask (allocated per scan)
-    Uint32 m_local_matched_words;    // Size of the local bitmask in words
-    Uint32 m_local_matched_range_count; // Number of ranges to track
     // TTL
     Uint8 m_ttl_ignore;         // ignore set by API
     Uint8 m_ttl_ignore_for_ral; // ignore set by Read after lock
     Uint8 m_ttl_only_expired;   // Only be insterested in expired rows
-    Uint32 m_ttl_purge_window_size;
     Uint8 m_ring_buffer_show_meta;
-    Uint32 m_ttl_now_sec;       // wall-clock "now" (UTC epoch sec) sampled once
-                                // per scan batch for TTL expiry checks; 0 = unset
     /**
      * Set once per scan batch by set_scan_api_route(): the batch sends its
      * KEYINFO20 (DBLQH) and TRANSID_AI (DBTUP) routed via TC, also when the
      * connection to the API node comes up during the batch.
      */
     Uint8 m_route_api_signals;
+    Uint32 m_ttl_purge_window_size;
+    Uint64 m_ttl_now_us;        // wall-clock "now" (UTC microseconds since
+                                // 1970) sampled once per scan batch for TTL
+                                // expiry checks; 0 = unset
   };
   static constexpr Uint32 DBLQH_SCAN_RECORD_TRANSIENT_POOL_INDEX = 1;
   typedef Ptr<ScanRecord> ScanRecordPtr;
@@ -2933,7 +2934,11 @@ class Dblqh : public SimulatedBlock {
     Uint32 tmp_ring_buffer_size;
     Uint32 tmp_ring_idx_col_no;
     Uint32 tmp_ring_meta_col_no;
-    /* TTL is defined on this table itself (see also Dblqh::is_ttl_table) */
+    /*
+     * TTL is defined on this table itself (see also Dblqh::is_ttl_table).
+     * DBLQH only needs to know that. The TTL units per second of a BIGINT
+     * TTL column are kept in DBTUP, where the expiry check is.
+     */
     bool isTTLEnabled() const {
       return (m_ttl_sec != RNIL && m_ttl_col_no != RNIL);
     }
@@ -2941,8 +2946,8 @@ class Dblqh : public SimulatedBlock {
   typedef Ptr<Tablerec> TablerecPtr;
   bool is_ttl_table(Uint32 table_id);
   bool is_ring_buffer_table(Uint32 table_id);
-  void set_scan_ttl_now_sec(ScanRecord *scanPtr, Uint32 table_id);
   void set_scan_api_route(ScanRecord *scanPtr);
+  void set_scan_ttl_now(ScanRecord *scanPtr, Uint32 table_id);
   // TTL related (Bug #2). True iff table_id is an internal UNIQUE hash index.
   // Used by DBTUP's same-owner check to scope the duplicate-vs-live-owner
   // rejection to unique indexes (NOT BLOB part-tables, which also have
@@ -5844,6 +5849,7 @@ public:
   bool check_fire_trig_pass(Uint32 op, Uint32 pass);
 
   bool handleLCPSurfacing(Signal *signal);
+  void commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req);
   bool is_disk_columns_in_table(Uint32 tableId);
   void sendSTART_FRAGCONF(Signal*);
   void handle_check_system_scans(Signal*);
@@ -6625,8 +6631,15 @@ inline bool Dblqh::is_refresh_frag_access(TcConnectionrec *regTcPtr) {
 }
 
 inline bool Dblqh::is_write_key_frag_access(TcConnectionrec *regTcPtr) {
+  /**
+   * ZINSERT_TTL is a ZINSERT that DBACC found an expired row for. The lock is
+   * acquired again with this operation after a real-time break that loads
+   * the row's disk page (setup_key_pointers), and DBTUP then upgrades it to
+   * write key access to change the ordered indexes.
+   */
   if (regTcPtr->operation == ZWRITE || regTcPtr->operation == ZUNLOCK ||
-      regTcPtr->operation == ZUPDATE || regTcPtr->operation == ZINSERT) {
+      regTcPtr->operation == ZUPDATE || regTcPtr->operation == ZINSERT ||
+      regTcPtr->operation == ZINSERT_TTL) {
     return true;
   }
   return false;

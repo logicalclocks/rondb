@@ -814,6 +814,7 @@ class Qmgr : public SimulatedBlock {
   // Private arbitration routines
   Uint32 getArbitDelay();
   Uint32 getArbitTimeout();
+  bool arbitRunHasArbitrator();
   void startArbitThread(Signal *signal);
   void runArbitThread(Signal *signal);
   void stateArbitInit(Signal *signal);

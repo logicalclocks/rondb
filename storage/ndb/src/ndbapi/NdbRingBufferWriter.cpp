@@ -30,6 +30,7 @@
 #include <NdbOperation.hpp>
 #include <NdbSqlUtil.hpp>
 #include <NdbTransaction.hpp>
+#include <util/ttl_expiry.hpp>
 
 #include "API.hpp"
 
@@ -110,7 +111,7 @@ NdbRingBufferWriter::NdbRingBufferWriter(const NdbDictionary::Table *table,
       m_notnull_cols(nullptr),
       m_num_notnull_cols(0),
       m_has_ttl_col(false),
-      m_ttl_col_is_timestamp(false),
+      m_ttl_col_type(NdbDictionary::Column::Undefined),
       m_ttl_col_prec(0),
       m_required_mask(nullptr),
       m_meta_mask(nullptr),
@@ -374,12 +375,9 @@ int NdbRingBufferWriter::initColumnMetadata() {
     const NdbRecord::Attr *rec_attr =
         ttl_col ? findAttrByAttrId(m_ndb_record, ttl_col->getAttrId())
                 : nullptr;
-    if (rec_attr &&
-        (ttl_col->getType() == NdbDictionary::Column::Timestamp2 ||
-         ttl_col->getType() == NdbDictionary::Column::Datetime2)) {
+    if (rec_attr && ttl_column_type_supported(ttl_col->getType())) {
       m_has_ttl_col = true;
-      m_ttl_col_is_timestamp =
-          (ttl_col->getType() == NdbDictionary::Column::Timestamp2);
+      m_ttl_col_type = ttl_col->getType();
       m_ttl_col_prec = ttl_col->getPrecision();
       m_ttl_col_info.attr_id = rec_attr->attrId;
       m_ttl_col_info.offset = rec_attr->offset;
@@ -473,10 +471,11 @@ void NdbRingBufferWriter::zeroNotNullColumnsInBuffer(char *buf) const {
 
 /*
  * Meta row TTL column = type maximum (TIMESTAMP '2038-01-19 03:14:07' UTC,
- * DATETIME '9999-12-31 23:59:59'), regardless of nullability, so that the
- * meta row's entry in an ordered index on the TTL column sorts after every
- * purge candidate. Not needed for correctness: DBTUP never expires a ring
- * meta row whatever this column holds.
+ * DATETIME '9999-12-31 23:59:59', the largest number of a BIGINT or BIGINT
+ * UNSIGNED), regardless of nullability, so that the meta row's entry in an
+ * ordered index on the TTL column sorts after every purge candidate. Not
+ * needed for correctness: DBTUP never expires a ring meta row whatever this
+ * column holds.
  */
 void NdbRingBufferWriter::setTTLColumnMaxInBuffer(char *buf) const {
   if (!m_has_ttl_col) return;
@@ -486,7 +485,11 @@ void NdbRingBufferWriter::setTTLColumnMaxInBuffer(char *buf) const {
   }
   unsigned char *dst = reinterpret_cast<unsigned char *>(buf + ci.offset);
   memset(dst, 0, ci.max_size);
-  if (m_ttl_col_is_timestamp) {
+  if (m_ttl_col_type == NdbDictionary::Column::Bigint) {
+    int8store(dst, INT_MAX64);
+  } else if (m_ttl_col_type == NdbDictionary::Column::Bigunsigned) {
+    int8store(dst, UINT_MAX64);
+  } else if (m_ttl_col_type == NdbDictionary::Column::Timestamp2) {
     NdbSqlUtil::Timestamp2 ts;
     ts.second = 0x7FFFFFFF;
     ts.fraction = 0;

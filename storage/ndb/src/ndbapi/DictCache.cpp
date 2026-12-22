@@ -55,6 +55,7 @@ static int ndb_dict_cache_count = 0;
 
 Ndb_local_table_info *Ndb_local_table_info::create(NdbTableImpl *table_impl,
                                                    Uint32 sz) {
+  DBUG_EXECUTE_IF("ndb_local_table_info_alloc_fail", { return nullptr; });
   Uint32 tot_size = sizeof(Ndb_local_table_info) - sizeof(Uint64) +
                     ((sz + 7) & ~7);  // round to Uint64
   void *data = malloc(tot_size);
@@ -312,6 +313,14 @@ NdbTableImpl *GlobalDictCache::put(const BaseString &name, NdbTableImpl *tab) {
   }
   NdbCondition_Broadcast(m_waitForTableCondition);
   DBUG_RETURN(tab);
+}
+
+unsigned GlobalDictCache::get_ref_count(const BaseString &name) {
+  Vector<TableVersion> *vers = m_tableHash.getData(name.c_str(), name.length());
+  if (vers == nullptr) return 0;
+  unsigned refs = 0;
+  for (unsigned i = 0; i < vers->size(); i++) refs += (*vers)[i].m_refCount;
+  return refs;
 }
 
 unsigned GlobalDictCache::get_size() {

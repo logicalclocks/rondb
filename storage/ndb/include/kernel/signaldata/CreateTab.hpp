@@ -37,7 +37,8 @@ struct CreateTabReq {
   static constexpr Uint32 SignalLengthLDM = 6 + 12;
   static constexpr Uint32 NewSignalLengthLDM = 6 + 13;
   static constexpr Uint32 NewSignalLengthLDMWithTTL = 6 + 15;
-  static constexpr Uint32 NewSignalLengthLDMWithRingBuffer = 6 + 18;
+  static constexpr Uint32 NewSignalLengthLDMWithTTLUnits = 6 + 16;
+  static constexpr Uint32 NewSignalLengthLDMWithRingBuffer = 6 + 19;
 
   enum RequestType {};
 
@@ -70,6 +71,7 @@ struct CreateTabReq {
    */
   Uint32 ttlSec;
   Uint32 ttlColumnNo;
+  Uint32 ttlUnitsPerSec;  // 0 unless the TTL column is a BIGINT
 
   /*
    * Ring Buffer

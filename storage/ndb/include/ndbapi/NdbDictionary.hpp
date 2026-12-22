@@ -1356,6 +1356,23 @@ class NdbDictionary {
     Uint32 getTTLColumnNo() const;
 
     /*
+     * Set TTL units per second
+     *
+     * The TTL column is a DATETIME, a TIMESTAMP, a BIGINT or a BIGINT
+     * UNSIGNED. A BIGINT TTL column holds an instant as a number of units
+     * since 1970-01-01 00:00:00 UTC, and this says how many units there
+     * are per second: 1 for seconds, 1000 for milliseconds, and so on up
+     * to 1000000000 for nanoseconds. It must be set for a BIGINT TTL
+     * column and must be 0, the default, for any other table.
+     */
+    void setTTLUnitsPerSec(Uint32 units_per_sec);
+
+    /*
+     * Get TTL units per second, 0 unless the TTL column is a BIGINT
+     */
+    Uint32 getTTLUnitsPerSec() const;
+
+    /*
      * Is TTL enabled
      */
     bool isTTLEnabled() const;

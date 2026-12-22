@@ -229,6 +229,27 @@ void Cmvmi::execNDB_TAMPER(Signal *signal) {
     ndbabort();
   }
 
+  if (ERROR_INSERTED(9993)) {
+    /**
+     * Send a signal with one section to block API_CLUSTERMGR in the node
+     * given as extra value. No data node has that block.
+     *
+     * Another data node drops the signal. If the node is this node, or
+     * 0 which also means this node, this node stops with a send signal
+     * error when the signal is to be executed.
+     */
+    jam();
+    const Uint32 nodeId = ERROR_INSERT_EXTRA;
+    CLEAR_ERROR_INSERT_VALUE;
+    Uint32 section[4] = {1, 2, 3, 4};
+    LinearSectionPtr lsptr[3];
+    lsptr[0].p = section;
+    lsptr[0].sz = 4;
+    signal->theData[0] = 0;
+    sendSignal(numberToRef(API_CLUSTERMGR, nodeId), GSN_ARBIT_CHOOSEREQ,
+               signal, 1, JBB, lsptr, 1);
+  }
+
 #ifdef ERROR_INSERT
 #ifndef _WIN32
   if (ERROR_INSERTED(9996)) {

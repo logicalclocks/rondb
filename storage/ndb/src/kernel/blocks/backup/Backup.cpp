@@ -14288,6 +14288,16 @@ void Backup::execFSREADCONF(Signal *signal) {
 
   if (ptr.p->deleteFilePtr == filePtr.i) {
     jam();
+    /**
+     * This is the control file that this node wrote and synced earlier in
+     * this LCP, read again to set its ValidFlag. It was written with 4096
+     * or 8192 bytes over a file that the LCP prepare read as empty or as
+     * 4096 or 8192 bytes: a file of any other length is never kept for an
+     * LCP, see lcp_read_ctl_file_done. So any other length here means that
+     * the file changed on disk under the running node. The entry in the
+     * delete queue that leads here does not survive a restart, so no file
+     * that a crash left half written is read here.
+     */
     ndbrequire(filePtr.p->bytesRead ==
                    BackupFormat::NDB_LCP_CTL_FILE_SIZE_SMALL ||
                filePtr.p->bytesRead == BackupFormat::NDB_LCP_CTL_FILE_SIZE_BIG);
@@ -14308,6 +14318,8 @@ void Backup::execFSREADCONF(Signal *signal) {
 
 void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
   BackupFilePtr filePtr[2];
+  Uint32 numDamagedCtlFiles = 0;
+  bool noPrevLcp = false;
   for (Uint32 i = 0; i < 2; i++) {
     jam();
     ndbrequire(
@@ -14318,7 +14330,10 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
       Page32Ptr pagePtr;
       jam();
       filePtr[i].p->pages.getPtr(pagePtr, 0);
-      lcp_read_ctl_file(pagePtr, filePtr[i].p->bytesRead, ptr);
+      if (!lcp_read_ctl_file(pagePtr, filePtr[i].p->bytesRead, i, ptr)) {
+        jam();
+        numDamagedCtlFiles++;
+      }
     } else {
       Page32Ptr pagePtr;
       jam();
@@ -14412,6 +14427,7 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
        * We set m_num_parts_in_lcp to 0 to indicate this is first LCP for
        * this fragment and thus needs to always be a full LCP.
        */
+      noPrevLcp = true;
       ptr.p->prepareDeleteCtlFileNumber = RNIL;
       ptr.p->m_prepare_num_parts_in_lcp = 0;
       ptr.p->m_prepare_max_parts_in_lcp = 0;
@@ -14454,13 +14470,46 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
   lqhCreateTableVersion = c_lqh->getCreateSchemaVersion(tabPtr.p->tableId);
 
   Uint32 maxGci = MAX(maxGciCompleted, maxGciWritten);
-  if ((maxGci < fragPtrP->createGci &&
-       maxGci != 0) ||
-       (c_initial_start_lcp_not_done_yet &&
-        (ptr.p->preparePrevLocalLcpId != 0 ||
-         ptr.p->preparePrevLcpId != 0)))
-  {
+  const bool oldTableFiles =
+      (maxGci < fragPtrP->createGci && maxGci != 0) ||
+      (c_initial_start_lcp_not_done_yet &&
+       (ptr.p->preparePrevLocalLcpId != 0 || ptr.p->preparePrevLcpId != 0));
+  /**
+   * The most recent control file was written for a table of another
+   * version, so it is a file left by a dropped table with this table id
+   * that the GCI check above did not catch. RESTORE knows such a file by
+   * its table version as well. lqhCreateTableVersion == 0 means that the
+   * table is being dropped, the drop removes its files.
+   */
+  const bool otherTableVersion = (lqhCreateTableVersion != 0 &&
+                                  lqhCreateTableVersion != createTableVersion);
+  /**
+   * A damaged control file was found and no control file describes an LCP
+   * of this fragment, so the damaged file was left by a dropped table that
+   * had this table id. The data files that it described, if any, are known
+   * to no control file, so nothing else would ever remove them.
+   */
+  const bool damagedFilesOnly = (numDamagedCtlFiles > 0 && noPrevLcp);
+  if (oldTableFiles || otherTableVersion || damagedFilesOnly) {
     jam();
+    if (oldTableFiles) {
+      jam();
+    } else if (otherTableVersion) {
+      jam();
+      g_eventLogger->warning(
+          "(%u)LCP control file of tab(%u,%u) is from another table with"
+          " this table id (table version %u, now %u), all LCP files of the"
+          " fragment are removed before its LCP",
+          instance(), tabPtr.p->tableId, fragPtrP->fragmentId,
+          createTableVersion, lqhCreateTableVersion);
+    } else {
+      jam();
+      g_eventLogger->warning(
+          "(%u)Damaged LCP control file and no usable one for tab(%u,%u),"
+          " left by a dropped table with this table id, all LCP files of"
+          " the fragment are removed before its LCP",
+          instance(), tabPtr.p->tableId, fragPtrP->fragmentId);
+    }
     /**
      * This case is somewhat obscure. Due to the fact that we support the
      * config variable __at_restart_skip_indexes we can actually come here
@@ -14484,6 +14533,13 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
      *
      * We can also get here when doing an initial node restart and there
      * is old LCP files to clean up.
+     *
+     * The same route is taken for a control file of another table version
+     * that the GCI check did not catch, and when a damaged control file was
+     * found and no usable one is left. In the first case the LCP on disk is
+     * of another table, in the second no control file describes an LCP. So
+     * nothing that a restore of this fragment could use is removed, and the
+     * LCP that follows is a full LCP.
      */
     DEB_LCP(("(%u)TAGT Drop case: tab(%u,%u).%u (now %u),"
              " maxGciCompleted: %u,"
@@ -14503,6 +14559,17 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
               true);
     return;
   }
+  /**
+   * A damaged control file beside a usable control file of this table is
+   * not a file left by a dropped table. RESTORE removes such a file before
+   * the node starts, or stops the start, and an LCP leaves none behind: so
+   * for a table that exists we rely on RESTORE and stop here. The restart
+   * lets RESTORE remove the damaged file. This also means that the file
+   * kept for this LCP was read as empty or as 4096 or 8192 bytes, which
+   * the rewrite of the control file requires since the file is written in
+   * place (see execFSREADCONF).
+   */
+  ndbrequire(numDamagedCtlFiles == 0);
   /* Initialise page to write to next CTL file with new LCP id */
   lcp_set_lcp_id(ptr, lcpCtlFilePtr);
 
@@ -14526,18 +14593,10 @@ void Backup::lcp_read_ctl_file_done(Signal *signal, BackupRecordPtr ptr) {
    * lqhCreateTableVersion == 0 means that the table is no longer active.
    * We will continue as if things were ok, the table is being dropped so
    * no need to abort here, the file will be dropped anyways.
+   *
+   * A control file of another table version went the drop case route
+   * above, so the versions are equal here.
    */
-  if (lqhCreateTableVersion != 0 &&
-      lqhCreateTableVersion != createTableVersion)
-  {
-    g_eventLogger->info("(%u) tab(%u,%u) lqhCreateTableVersion: %u"
-                        ", createTableVersion: %u",
-                        instance(),
-                        tabPtr.p->tableId,
-                        fragPtrP->fragmentId,
-                        lqhCreateTableVersion,
-                        createTableVersion);
-  }
   ndbrequire(createTableVersion == lqhCreateTableVersion ||
              lqhCreateTableVersion == 0);
 
@@ -14594,8 +14653,24 @@ Uint32 Backup::get_file_sub(Uint32 start_file, Uint32 num_files) {
   }
 }
 
-void Backup::lcp_read_ctl_file(Page32Ptr pagePtr, Uint32 bytesRead,
-                               BackupRecordPtr ptr) {
+/**
+ * Returns false when the file read is damaged, that is not a usable LCP
+ * control file of the fragment: its length is neither SMALL nor BIG, its
+ * checksum or header is wrong, or it names another table or fragment. The
+ * page is then set up as for a file that does not exist.
+ *
+ * For a table that exists RESTORE has dealt with the control files before
+ * the node started: it removes a damaged file or stops the start. What the
+ * LCP can still meet is a damaged file left by a dropped table that had
+ * the same table id, on a fragment created after the node started. A crash
+ * in the middle of a write of the file, with the table dropped before the
+ * node started again, leaves one. This is not known here, so the caller
+ * decides: with no control file of this table beside it the damaged file
+ * is such a leftover and is removed with the other LCP files of the
+ * fragment, else the node stops (see lcp_read_ctl_file_done).
+ */
+bool Backup::lcp_read_ctl_file(Page32Ptr pagePtr, Uint32 bytesRead,
+                               Uint32 ctlFileNo, BackupRecordPtr ptr) {
   struct BackupFormat::LCPCtlFile *lcpCtlFilePtr =
       (struct BackupFormat::LCPCtlFile *)pagePtr.p;
   /**
@@ -14607,20 +14682,33 @@ void Backup::lcp_read_ctl_file(Page32Ptr pagePtr, Uint32 bytesRead,
    * This information is used to decide which header file to close (the most
    * recent one) and which header file to use for the next LCP.
    */
-  ndbrequire(BackupFormat::NDB_LCP_CTL_FILE_SIZE_SMALL == bytesRead ||
-             BackupFormat::NDB_LCP_CTL_FILE_SIZE_BIG == bytesRead);
-  if (!convert_ctl_page_to_host(lcpCtlFilePtr)) {
+  TablePtr tabPtr;
+  Fragment *fragPtrP;
+  ptr.p->prepare_table.first(tabPtr);
+  get_lcp_fragment(&fragPtrP, tabPtr);
+
+  const char *reason = nullptr;
+  if (bytesRead != BackupFormat::NDB_LCP_CTL_FILE_SIZE_SMALL &&
+      bytesRead != BackupFormat::NDB_LCP_CTL_FILE_SIZE_BIG) {
     jam();
-    lcp_init_ctl_file(pagePtr);
+    reason = "its length is wrong";
+  } else if (!convert_ctl_page_to_host(lcpCtlFilePtr)) {
+    jam();
+    reason = "its checksum or header is wrong";
+  } else if (lcpCtlFilePtr->TableId != tabPtr.p->tableId ||
+             lcpCtlFilePtr->FragmentId != fragPtrP->fragmentId) {
+    jam();
+    reason = "it names another table or fragment";
+  } else {
+    jam();
+    return true;
   }
-  {
-    TablePtr tabPtr;
-    Fragment* fragPtrP;
-    ptr.p->prepare_table.first(tabPtr);
-    get_lcp_fragment(&fragPtrP, tabPtr);
-    ndbrequire(lcpCtlFilePtr->TableId == tabPtr.p->tableId)
-    ndbrequire(lcpCtlFilePtr->FragmentId == fragPtrP->fragmentId);
-  }
+  g_eventLogger->warning(
+      "(%u)LCP control file %u of tab(%u,%u) is damaged, %s (%u bytes read)",
+      instance(), ctlFileNo, tabPtr.p->tableId, fragPtrP->fragmentId, reason,
+      bytesRead);
+  lcp_init_ctl_file(pagePtr);
+  return false;
 }
 
 /**
@@ -14637,6 +14725,20 @@ void Backup::lcp_read_ctl_file(Page32Ptr pagePtr, Uint32 bytesRead,
 #define LCP_CTL_FILE_HEADER_SIZE \
   (sizeof(BackupFormat::LCPCtlFile) - sizeof(BackupFormat::PartPair))
 
+/**
+ * Converts an LCP control file as read from disk to the format used in
+ * memory. Returns false when the page does not hold a usable control file;
+ * the page is then partly converted and of no use.
+ *
+ * What a file contains is never a reason to crash in this function, also
+ * not in a debug build: it is called on files that a crash can have left
+ * half written, and on files left by a dropped table. The caller knows
+ * what a file that is not usable means. RESTORE removes it or stops a node
+ * start that needs it. The LCP removes it when a dropped table left it and
+ * stops the node otherwise. DROP TABLE removes all files of the fragment.
+ * The rewrite of a control file that this node wrote itself requires it to
+ * be usable.
+ */
 bool Backup::convert_ctl_page_to_host(
     struct BackupFormat::LCPCtlFile *lcpCtlFilePtr) {
   Uint32 *pageData = (Uint32 *)lcpCtlFilePtr;
@@ -14646,8 +14748,8 @@ bool Backup::convert_ctl_page_to_host(
 
   /* Checksum is calculated on compressed network byte order */
   if (numPartPairs > BackupFormat::NDB_MAX_LCP_PARTS) {
+    jam();
     DEB_LCP(("(%u)numPartPairs: %x", instance(), numPartPairs));
-    ndbassert(false);
     return false;
   }
   /**
@@ -14659,14 +14761,16 @@ bool Backup::convert_ctl_page_to_host(
   for (Uint32 i = 0; i < words; i++) {
     chksum ^= pageData[i];
   }
-  ndbassert(chksum == 0);
-
   if (chksum != 0) {
     jam();
-    ndbassert(false);
     return false;
   }
   /* Magic is written/read as is */
+  if (memcmp(BACKUP_MAGIC, lcpCtlFilePtr->fileHeader.Magic, 8) != 0) {
+    /* A file of zeros passes the checksum; it is not a control file. */
+    jam();
+    return false;
+  }
   lcpCtlFilePtr->fileHeader.BackupVersion =
       ntohl(lcpCtlFilePtr->fileHeader.BackupVersion);
   lcpCtlFilePtr->fileHeader.SectionType =
@@ -14677,9 +14781,7 @@ bool Backup::convert_ctl_page_to_host(
       ntohl(lcpCtlFilePtr->fileHeader.FileType);
   lcpCtlFilePtr->fileHeader.BackupId =
       ntohl(lcpCtlFilePtr->fileHeader.BackupId);
-  ndbrequire(lcpCtlFilePtr->fileHeader.BackupKey_0 == 0);
-  ndbrequire(lcpCtlFilePtr->fileHeader.BackupKey_1 == 0);
-  /* ByteOrder as is */
+  /* BackupKey_0 and BackupKey_1 are 0 in either byte order, ByteOrder as is */
   lcpCtlFilePtr->fileHeader.NdbVersion =
       ntohl(lcpCtlFilePtr->fileHeader.NdbVersion);
   lcpCtlFilePtr->fileHeader.MySQLVersion =
@@ -14700,18 +14802,36 @@ bool Backup::convert_ctl_page_to_host(
   lcpCtlFilePtr->MaxPartPairs = ntohl(lcpCtlFilePtr->MaxPartPairs);
   lcpCtlFilePtr->NumPartPairs = ntohl(lcpCtlFilePtr->NumPartPairs);
 
+  /* Holds for any number of parts up to NDB_MAX_LCP_PARTS, checked above. */
   ndbrequire(BackupFormat::NDB_LCP_CTL_FILE_SIZE_BIG >= real_bytes_read);
-  ndbrequire(lcpCtlFilePtr->fileHeader.FileType == BackupFormat::LCP_CTL_FILE);
-  ndbrequire(memcmp(BACKUP_MAGIC, lcpCtlFilePtr->fileHeader.Magic, 8) == 0);
-  ndbrequire(lcpCtlFilePtr->NumPartPairs <= lcpCtlFilePtr->MaxPartPairs);
-  ndbrequire(lcpCtlFilePtr->NumPartPairs > 0);
-  Uint32 total_parts;
-  ndbrequire(lcpCtlFilePtr->fileHeader.BackupVersion >= NDBD_USE_PARTIAL_LCP_v2)
-      lcpCtlFilePtr->RowCountLow = ntohl(lcpCtlFilePtr->RowCountLow);
+  /**
+   * The checksum and the magic passed, so the file was written as an LCP
+   * control file. A header with values that no LCP control file has makes
+   * it a file that is not usable all the same, as a failed checksum does.
+   */
+  if (lcpCtlFilePtr->fileHeader.BackupKey_0 != 0 ||
+      lcpCtlFilePtr->fileHeader.BackupKey_1 != 0 ||
+      lcpCtlFilePtr->fileHeader.FileType != BackupFormat::LCP_CTL_FILE ||
+      lcpCtlFilePtr->fileHeader.BackupVersion < NDBD_USE_PARTIAL_LCP_v2 ||
+      lcpCtlFilePtr->NumPartPairs == 0 ||
+      lcpCtlFilePtr->NumPartPairs > lcpCtlFilePtr->MaxPartPairs) {
+    jam();
+    return false;
+  }
+  lcpCtlFilePtr->RowCountLow = ntohl(lcpCtlFilePtr->RowCountLow);
   lcpCtlFilePtr->RowCountHigh = ntohl(lcpCtlFilePtr->RowCountHigh);
-  total_parts = decompress_part_pairs(
+  const Uint32 total_parts = decompress_part_pairs(
       lcpCtlFilePtr, lcpCtlFilePtr->NumPartPairs, &lcpCtlFilePtr->partPairs[0]);
-  ndbrequire(total_parts <= lcpCtlFilePtr->MaxPartPairs);
+  /**
+   * The parts of a control file always add up to all parts, see
+   * compress_part_pairs. A part pair with more parts than there are is
+   * caught by the sum as well.
+   */
+  if (total_parts != BackupFormat::NDB_MAX_LCP_PARTS ||
+      total_parts > lcpCtlFilePtr->MaxPartPairs) {
+    jam();
+    return false;
+  }
   return true;
 }
 
@@ -14838,6 +14958,12 @@ Uint32 Backup::compress_part_pairs(
   return total_parts;
 }
 
+/**
+ * Returns the sum of the parts of all part pairs. The part pairs come from
+ * a file, so the caller is the one to refuse a sum that is not all parts,
+ * which a part pair with more parts than there are also leads to. Both
+ * numbers of a part pair are 12 bits and fit in the PartPair they go to.
+ */
 Uint32 Backup::decompress_part_pairs(
     struct BackupFormat::LCPCtlFile *lcpCtlFilePtr, Uint32 num_parts,
     struct BackupFormat::PartPair *partPairs) {
@@ -14852,7 +14978,6 @@ Uint32 Backup::decompress_part_pairs(
     Uint32 part_2 = c_part_array[j + 2];
     Uint32 startPart = ((part_1 & 0xF) + (part_0 << 4));
     Uint32 numParts = (((part_1 >> 4) & 0xF)) + (part_2 << 4);
-    ndbrequire(numParts <= BackupFormat::NDB_MAX_LCP_PARTS);
     partPairs[part].startPart = startPart;
     partPairs[part].numParts = numParts;
     total_parts += numParts;
@@ -14862,7 +14987,6 @@ Uint32 Backup::decompress_part_pairs(
          startPart, numParts));
     j += 3;
   }
-  ndbassert(total_parts == BackupFormat::NDB_MAX_LCP_PARTS);
   return total_parts;
 }
 

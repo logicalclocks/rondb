@@ -1,0 +1,79 @@
+# ==========================================================================
+# An insert over an expired row of a TTL table that has a disk column and an
+# ordered index, when the row's disk page is not in the page cache.
+#
+# This is the case of ttl_disk_insert_over_expired_redo in normal operation:
+# DBACC turns the insert into ZINSERT_TTL, DBLQH takes a real-time break to
+# load the disk page, and the page callback acquires the fragment lock again
+# with the operation ZINSERT_TTL.
+#
+# Scenario:
+#   1. INSERT row A (id=7), force an LCP so that it holds A, let A expire.
+#   2. System restart, so that the disk page cache is empty. Nothing reads
+#      row A after the restart.
+#   3. INSERT id=7 again as B.
+#
+# Correct: B replaces A and both data nodes stay started. With the lock taken
+# as plain read key, the data node that holds the row stops with error 2301 in
+# Dblqh::handle_upgrade_to_write_key_frag_access.
+# ==========================================================================
+
+--source include/have_ndb.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+
+CREATE LOGFILE GROUP lg_cold
+  ADD UNDOFILE 'lg_cold_undofile.dat'
+  INITIAL_SIZE 16M
+  UNDO_BUFFER_SIZE 1M
+  ENGINE NDB;
+
+CREATE TABLESPACE ts_cold
+  ADD DATAFILE 'ts_cold_datafile.dat'
+  USE LOGFILE GROUP lg_cold
+  INITIAL_SIZE 64M
+  ENGINE NDB;
+
+CREATE TABLE t1 (
+  id      INT PRIMARY KEY,
+  ttl_col DATETIME,
+  data    VARCHAR(20),
+  d       VARCHAR(200) STORAGE DISK
+) TABLESPACE ts_cold, ENGINE=NDB, COMMENT="NDB_TABLE=TTL=5@ttl_col";
+
+--echo # --- row A (id=7), expires 5 s from now
+INSERT INTO t1 VALUES (7, NOW(), 'A', 'disk A');
+
+--echo # --- let A's global checkpoint complete, so that the REDO log the restart
+--echo #     executes starts after A's insert
+--sleep 6
+
+--echo # --- force an LCP that holds A, and wait past A's TTL
+--exec $NDB_MGM -e "all dump 7099" > /dev/null 2>&1
+--sleep 15
+
+--echo # --- system restart: the disk page cache is empty after it
+--exec $NDB_MGM -e "all restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --not-started --timeout=90 > /dev/null 2>&1
+--exec $NDB_MGM -e "all start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=180 > /dev/null 2>&1
+
+--let $ttl_restart_table = test.t1
+--source suite/ndb_ttl/include/ttl_wait_after_system_restart.inc
+
+--echo # --- INSERT id=7 again: A is expired and its disk page is not cached
+INSERT INTO t1 VALUES (7, NOW() + INTERVAL 1 HOUR, 'B', 'disk B');
+SELECT id, data, d FROM t1 WHERE id = 7;
+
+SELECT COUNT(*) = 2 AS all_data_nodes_started
+  FROM ndbinfo.nodes WHERE status = 'STARTED';
+
+DROP TABLE t1;
+ALTER TABLESPACE ts_cold DROP DATAFILE 'ts_cold_datafile.dat';
+DROP TABLESPACE ts_cold;
+DROP LOGFILE GROUP lg_cold ENGINE NDB;

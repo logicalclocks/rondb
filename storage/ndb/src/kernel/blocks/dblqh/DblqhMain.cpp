@@ -3241,8 +3241,9 @@ void Dblqh::execCREATE_TAB_REQ(Signal *signal) {
   tabptr.p->m_ttl_col_no = req->ttlColumnNo;
 
   TTL_RONDB_TRACE(tabptr.i, "[LQH]Gen Tablerec, table_id: %u, TTL sec: %u, "
-                  "TTL column no: %u", tabptr.i,
-                  tabptr.p->m_ttl_sec, tabptr.p->m_ttl_col_no);
+                  "TTL column no: %u, TTL units per sec: %u", tabptr.i,
+                  tabptr.p->m_ttl_sec, tabptr.p->m_ttl_col_no,
+                  req->ttlUnitsPerSec);
 
   // Ring Buffer related
   tabptr.p->m_ring_buffer_size = req->ringBufferSize;
@@ -5171,12 +5172,20 @@ bool Dblqh::is_ring_buffer_table(Uint32 table_id) {
  * (m_ttl_ignore == 0), i.e. normal user scans and the background purge scan.
  * Otherwise leave it 0 so checkTTL keeps its per-row clock read (it isn't
  * called for non-TTL/ignored scans anyway) and non-TTL scans pay no TTL cost.
+ *
+ * The sample is kept in microseconds, the unit of the clock, and not in
+ * the units of the TTL column (seconds for DATETIME2 and TIMESTAMP2, the
+ * TTL units per second of the table for BIGINT). checkTTL converts it for
+ * each row with the units the table has at that moment: an ALTER TABLE
+ * that changes the TTL column or its units can commit between two
+ * real-time breaks of a batch, and a sample already converted to the old
+ * units would then be compared with values in the new ones.
  */
-void Dblqh::set_scan_ttl_now_sec(ScanRecord *scanPtr, Uint32 table_id) {
+void Dblqh::set_scan_ttl_now(ScanRecord *scanPtr, Uint32 table_id) {
   if (scanPtr->m_ttl_ignore == 0 && is_ttl_table(table_id)) {
-    scanPtr->m_ttl_now_sec = (Uint32)(my_micro_time() / 1000000);
+    scanPtr->m_ttl_now_us = Uint64(my_micro_time());
   } else {
-    scanPtr->m_ttl_now_sec = 0;
+    scanPtr->m_ttl_now_us = 0;
   }
 }
 
@@ -5196,7 +5205,7 @@ void Dblqh::set_scan_ttl_now_sec(ScanRecord *scanPtr, Uint32 table_id) {
  * restart.
  *
  * So decide at each batch start, at the same points as
- * set_scan_ttl_now_sec(), and keep routing for the whole batch. The
+ * set_scan_ttl_now(), and keep routing for the whole batch. The
  * receiver of the next batch has received all rows of this batch before it
  * asks for it, and a prefetched batch of a parallel ordered scan goes to
  * another receiver. A connection that goes down during a batch still
@@ -5438,43 +5447,10 @@ bool Dblqh::handleLCPSurfacing(Signal *signal) {
 
   AlterTabReq *req = (AlterTabReq *)signal->getDataPtr();
   *req = c_keep_alter_tab_req;
-  const Uint32 newTableVersion = req->newTableVersion;
   const Uint32 senderRef = req->senderRef;
   const Uint32 senderData = req->senderData;
 
-  tablePtr.p->schemaVersion = newTableVersion;
-  DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u", instance(),
-                      tablePtr.p->schemaVersion, tablePtr.i,
-                      tablePtr.p->tableStatus));
-  if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
-    jam();
-    commit_reorg(tablePtr);
-  }
-  /* The deferred commit must apply the staged TTL / ring buffer fields
-     exactly like the non-deferred path in execALTER_TAB_REQ does -
-     otherwise this LDM keeps the stale values until restart. */
-  if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-      AlterTableReq::getTTLColFlag(req->changeMask)) {
-    jam();
-    tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
-    tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
-    tablePtr.p->tmp_ttl_sec = RNIL;
-    tablePtr.p->tmp_ttl_col_no = RNIL;
-    g_eventLogger->info("[DBLQH], handleLCPSurfacing, update TTL on table "
-                        "%u, [%u, %u]",
-                        tablePtr.i,
-                        tablePtr.p->m_ttl_sec,
-                        tablePtr.p->m_ttl_col_no);
-  }
-  if (AlterTableReq::getRingBufferSizeFlag(req->changeMask)) {
-    jam();
-    tablePtr.p->m_ring_buffer_size = tablePtr.p->tmp_ring_buffer_size;
-    tablePtr.p->m_ring_idx_col_no = tablePtr.p->tmp_ring_idx_col_no;
-    tablePtr.p->m_ring_meta_col_no = tablePtr.p->tmp_ring_meta_col_no;
-    tablePtr.p->tmp_ring_buffer_size = RNIL;
-    tablePtr.p->tmp_ring_idx_col_no = RNIL;
-    tablePtr.p->tmp_ring_meta_col_no = RNIL;
-  }
+  commitAlterTable(tablePtr, req);
   Uint32 len = c_keep_alter_tab_req_len;
   EXECUTE_DIRECT(getDBTUP(), GSN_ALTER_TAB_REQ, signal, len);
   jamEntry();
@@ -5493,6 +5469,48 @@ bool Dblqh::handleLCPSurfacing(Signal *signal) {
   return true;
 }
 
+/**
+ * The part of an ALTER TABLE commit that DBLQH does in its own table
+ * record, before it passes the commit on to DBTUP: the new schema version,
+ * the commit of a reorg and the TTL that the prepare staged.
+ *
+ * It has two callers, the commit in execALTER_TAB_REQ and
+ * handleLCPSurfacing, which finishes a commit that had to wait for an LCP.
+ * Keep every such step here: a step done in only one of them is lost for
+ * the other (the staged TTL was, see ndb_ttl.ttl_alter_wait_lcp).
+ */
+void Dblqh::commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req) {
+  tablePtr.p->schemaVersion = req->newTableVersion;
+  DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u (3)", instance(),
+                      tablePtr.p->schemaVersion, tablePtr.i,
+                      tablePtr.p->tableStatus));
+  if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
+    jam();
+    commit_reorg(tablePtr);
+  }
+  if (AlterTableReq::getTTLChanged(req->changeMask)) {
+    jam();
+    tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
+    tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
+    tablePtr.p->tmp_ttl_sec = RNIL;
+    tablePtr.p->tmp_ttl_col_no = RNIL;
+    g_eventLogger->info("[DBLQH], execALTER_TAB_REQ, update TTL on table "
+                         "%u, [%u, %u]",
+                         tablePtr.i,
+                         tablePtr.p->m_ttl_sec,
+                         tablePtr.p->m_ttl_col_no);
+  }
+  if (AlterTableReq::getRingBufferSizeFlag(req->changeMask)) {
+    jam();
+    tablePtr.p->m_ring_buffer_size = tablePtr.p->tmp_ring_buffer_size;
+    tablePtr.p->m_ring_idx_col_no = tablePtr.p->tmp_ring_idx_col_no;
+    tablePtr.p->m_ring_meta_col_no = tablePtr.p->tmp_ring_meta_col_no;
+    tablePtr.p->tmp_ring_buffer_size = RNIL;
+    tablePtr.p->tmp_ring_idx_col_no = RNIL;
+    tablePtr.p->tmp_ring_meta_col_no = RNIL;
+  }
+}
+
 void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   jamEntry();
 
@@ -5505,7 +5523,6 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   const Uint32 senderData = req->senderData;
   const Uint32 tableId = req->tableId;
   const Uint32 tableVersion = req->tableVersion;
-  const Uint32 newTableVersion = req->newTableVersion;
   const Uint32 ttlSec = req->ttlSec;
   const Uint32 ttlColumnNo = req->ttlColumnNo;
   const Uint32 ringBufferSize = req->ringBufferSize;
@@ -5525,8 +5542,13 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
   switch (requestType) {
     case AlterTabReq::AlterTablePrepare:
       jam();
-      if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-          AlterTableReq::getTTLColFlag(req->changeMask)) {
+      if (AlterTableReq::getTTLChanged(req->changeMask)) {
+        /*
+         * This signal also has the TTL units per second, and more words if
+         * the alter changes the ring buffer too. DBTUP reads the units
+         * below. DBLQH keeps only whether the table has TTL.
+         */
+        ndbrequire(len >= AlterTabReq::SignalLengthWithTTLUnits);
         tablePtr.p->tmp_ttl_sec = ttlSec;
         tablePtr.p->tmp_ttl_col_no = ttlColumnNo;
       }
@@ -5571,34 +5593,7 @@ void Dblqh::execALTER_TAB_REQ(Signal *signal) {
           return;
         }
       }
-      tablePtr.p->schemaVersion = newTableVersion;
-      DEB_SCHEMA_VERSION(("(%u)tab(%u): %u tableStatus = %u (3)", instance(),
-                          tablePtr.p->schemaVersion, tablePtr.i,
-                          tablePtr.p->tableStatus));
-      if (AlterTableReq::getReorgFragFlag(req->changeMask)) {
-        jam();
-        commit_reorg(tablePtr);
-      }
-      if (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-          AlterTableReq::getTTLColFlag(req->changeMask)) {
-        tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
-        tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
-        tablePtr.p->tmp_ttl_sec = RNIL;
-        tablePtr.p->tmp_ttl_col_no = RNIL;
-        g_eventLogger->info("[DBLQH], execALTER_TAB_REQ, update TTL on table "
-                             "%u, [%u, %u]",
-                             tableId,
-                             tablePtr.p->m_ttl_sec,
-                             tablePtr.p->m_ttl_col_no);
-      }
-      if (AlterTableReq::getRingBufferSizeFlag(req->changeMask)) {
-        tablePtr.p->m_ring_buffer_size = tablePtr.p->tmp_ring_buffer_size;
-        tablePtr.p->m_ring_idx_col_no = tablePtr.p->tmp_ring_idx_col_no;
-        tablePtr.p->m_ring_meta_col_no = tablePtr.p->tmp_ring_meta_col_no;
-        tablePtr.p->tmp_ring_buffer_size = RNIL;
-        tablePtr.p->tmp_ring_idx_col_no = RNIL;
-        tablePtr.p->tmp_ring_meta_col_no = RNIL;
-      }
+      commitAlterTable(tablePtr, req);
       break;
     case AlterTabReq::AlterTableComplete:
       jam();
@@ -19792,8 +19787,8 @@ void Dblqh::execSCAN_NEXTREQ(Signal *signal) {
   // scans): its timestamp was sampled when the prefetch started, and the
   // batch after it resamples at its own start in sendScanFragConf.
   if (scanPtr->m_continous_scan_state == ScanRecord::CONTINOUS_SCAN_IDLE) {
-    set_scan_ttl_now_sec(scanPtr, tcConnectptr.p->tableref);
     set_scan_api_route(scanPtr);
+    set_scan_ttl_now(scanPtr, tcConnectptr.p->tableref);
   }
 
   /* --------------------------------------------------------------------
@@ -30685,8 +30680,8 @@ void Dblqh::restart_queued_scan(Signal *signal, Uint32 scanPtrI) {
   // TTL: this scan may have waited in the scan queue arbitrarily long;
   // resample the per-batch "now" so its first batch doesn't evaluate TTL
   // expiry with the clock read back at SCAN_FRAGREQ time (initScanrec).
-  set_scan_ttl_now_sec(loc_scanptr.p, m_tc_connect_ptr.p->tableref);
   set_scan_api_route(loc_scanptr.p);
+  set_scan_ttl_now(loc_scanptr.p, m_tc_connect_ptr.p->tableref);
   // Hiding read only version in outer scope
   continueAfterReceivingAllAiLab(signal, m_tc_connect_ptr);
   jamDebug();
@@ -30769,7 +30764,7 @@ Uint32 Dblqh::initScanrec(const ScanFragReq *scanFragReq,
       ScanFragReq::getRingBufferShowMetaFragFlag(reqinfo);
   // Sample "now" for the first batch; resampled at every later batch start
   // (execSCAN_NEXTREQ, queued-scan restart, prefetched-batch start).
-  set_scan_ttl_now_sec(scanPtr, tcConnectptr.p->tableref);
+  set_scan_ttl_now(scanPtr, tcConnectptr.p->tableref);
 
   const Uint32 descending = ScanFragReq::getDescendingFlag(reqinfo);
   Uint32 tupScan = ScanFragReq::getTupScanFlag(reqinfo);
@@ -31425,8 +31420,8 @@ void Dblqh::init_release_scanrec(Signal *signal, ScanRecord *scanPtr) {
   // TTL: keep the per-batch "now" cache defined for every (re)used scan record,
   // including the NR copy-fragment scan, which is set up directly and bypasses
   // initScanrec (it runs with m_ttl_ignore=1, so checkTTL never reads this).
-  scanPtr->m_ttl_now_sec = 0;
   scanPtr->m_route_api_signals = 0;
+  scanPtr->m_ttl_now_us = 0;
   /*
    * PA related
    * reset aggregation variables
@@ -32287,8 +32282,8 @@ void Dblqh::sendScanFragConf(Signal *signal,
     // TTL: the prefetched next batch starts scanning now; resample the
     // per-batch "now" so its rows don't reuse the timestamp sampled when
     // the batch just sent to the API began.
-    set_scan_ttl_now_sec(scanPtr, regTcPtr->tableref);
     set_scan_api_route(scanPtr);
+    set_scan_ttl_now(scanPtr, regTcPtr->tableref);
 
     DEB_CONT_SCAN(("(%u) LQH SCAN_FRAGCONF sent scanPtrI: %u, "
                    "CONT_SCAN_IDLE -> CONT_SCAN_ACTIVE"
@@ -36095,6 +36090,35 @@ void Dblqh::execBACKUP_FRAGMENT_CONF(Signal *signal) {
       CLEAR_ERROR_INSERT_VALUE;
     }
     return;
+  }
+
+  if (ERROR_INSERTED(5115)) {
+    /*
+     * As 5109, but only while the LCP is at a fragment of one table, whose
+     * id is the extra value. The LCP stays at that table until an ALTER
+     * TABLE commit has waited for it (see handleLCPSurfacing), which a
+     * test can then count on. The two lines in the node log tell the test
+     * that the LCP is held and that a waiting commit was resumed.
+     */
+    lcpPtr.i = 0;
+    ptrCheckGuard(lcpPtr, clcpFileSize, lcpRecord);
+    const Uint32 lcpTableId = lcpPtr.p->currentRunFragment.lcpFragOrd.tableId;
+    if (lcpTableId == ERROR_INSERT_EXTRA) {
+      jam();
+      g_eventLogger->info("(%u)Delaying BACKUP_FRAGMENT_CONF for table %u"
+                          " (error insert 5115)",
+                          instance(), lcpTableId);
+      sendSignalWithDelay(reference(), GSN_BACKUP_FRAGMENT_CONF, signal, 500,
+                          signal->getLength());
+      if (handleLCPSurfacing(signal)) {
+        jam();
+        g_eventLogger->info("(%u)Resumed the ALTER TABLE commit that waited"
+                            " for the LCP of table %u (error insert 5115)",
+                            instance(), lcpTableId);
+        CLEAR_ERROR_INSERT_VALUE;
+      }
+      return;
+    }
   }
 
   BackupFragmentConf *conf = (BackupFragmentConf *)signal->getDataPtr();

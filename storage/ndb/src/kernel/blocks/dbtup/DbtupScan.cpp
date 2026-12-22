@@ -591,9 +591,10 @@ void Dbtup::scanReply(Signal *signal, ScanOpPtr scanPtr) {
     tablePtr.i = fragPtr.p->fragTableId;
     ptrCheckGuard(tablePtr, cnoOfTablerec, tablerec);
     TTL_RONDB_TRACE(tablePtr.i, "Dbtup::scanReply(), table_id: %u, "
-                    "ttl_sec: %u, ttl_col_no: %u",
+                    "ttl_sec: %u, ttl_col_no: %u, ttl_units_per_sec: %u",
                     tablePtr.i,
-                    tablePtr.p->m_ttl_sec, tablePtr.p->m_ttl_col_no);
+                    tablePtr.p->m_ttl_sec, tablePtr.p->m_ttl_col_no,
+                    tablePtr.p->m_ttl_units_per_sec);
     if (is_ttl_table(fragPtr.p->fragTableId)) {
       ttl_table = true;
     }
