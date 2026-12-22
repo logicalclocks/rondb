@@ -74,6 +74,7 @@ GetTrainingDatasetJoinData(int featureViewID) {
     retTdjs[i].id     = tdjs[i].id;
     retTdjs[i].prefix = tdjs[i].prefix;
     retTdjs[i].index  = tdjs[i].idx;
+    retTdjs[i].computed = tdjs[i].computed != 0;
   }
   free(tdjs);
   return {retTdjs, CRS_Status::SUCCESS.status};

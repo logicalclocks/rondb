@@ -50,6 +50,7 @@ struct TrainingDatasetJoin {
   int id;
   std::string prefix;
   int index;
+  bool computed = false;  // see metadata::FeatureMetadata
 };
 
 std::tuple<int, RS_Status> GetProjectID(const int featureStoreID);

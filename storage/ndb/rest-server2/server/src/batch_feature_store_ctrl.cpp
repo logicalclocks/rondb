@@ -540,10 +540,17 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       return;
     }
   } else {
-    auto emptyFeatures =
-      std::vector<std::vector<std::vector<char>>>(reqStruct.entries.size());
-    features = emptyFeatures;
-    noOps = 0;
+    features.resize(reqStruct.entries.size());
+    if (metadata->hasComputed) {
+      // Nothing to read, but the entity keys come from the entries.
+      for (size_t i = 0; i < features.size(); i++) {
+        if (featureStatus[i] !=
+              feature_store_data_structs::FeatureStatus::Error) {
+          features[i] = std::get<0>(GetFeatureValues(
+            {}, reqStruct.entries[i], *metadata, false, use_compressed));
+        }
+      }
+    }
   }
   fillPassedFeaturesMultipleEntries(features,
                                     reqStruct.passedFeatures,
@@ -632,14 +639,13 @@ BatchResponseJSON
   getPkReadResponseJson(int numEntries,
                         const metadata::FeatureViewMetadata &metadata) {
   auto response = BatchResponseJSON();
-  // Count non-spine feature groups
-  int nonSpineFGCount = 0;
+  int readFGCount = 0;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (!fgFeature.isSpine()) {
-      nonSpineFGCount++;
+    if (fgFeature.isRead()) {
+      readFGCount++;
     }
   }
-  response.Init(nonSpineFGCount * numEntries);
+  response.Init(readFGCount * numEntries);
   return response;
 }
 

@@ -801,7 +801,7 @@ static RS_Status assembleScanBatch(
       if (includeDetailedStatus) {
         size_t pos = 0;
         for (int k = 0; k < md.rootFgIndex; k++) {
-          if (!md.featureGroupFeatures[k].isSpine()) {
+          if (md.featureGroupFeatures[k].isRead()) {
             pos++;
           }
         }
@@ -992,6 +992,12 @@ void FeatureStoreScanCtrl::featureStoreScan(
     sendRestError(resp, callback, ROOT_FG_NOT_ONLINE->NewMessage(
       "Feature group " + rootFg.featureGroupName + " is " +
       (rootFg.isSpine() ? "a spine" : "an on-demand") + " feature group"));
+    return;
+  }
+  if (unlikely(rootFg.computed)) {
+    sendRestError(resp, callback, ROOT_FG_NOT_ONLINE->NewMessage(
+      "The features of feature group " + rootFg.featureGroupName +
+      " are collected or aggregated; read them with /ronsql"));
     return;
   }
   if (unlikely(!metadata->isStarSchema)) {
