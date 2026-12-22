@@ -1,0 +1,206 @@
+# ==========================================================================
+# ALTER TABLE that turns TTL on and off in place
+# ==========================================================================
+#
+# DBACC keeps in each fragment whether the table has TTL. The flag was set
+# when the fragment was created, and an in-place ALTER TABLE did not update
+# it. Until the next node restart:
+#   - TTL turned on: an INSERT over an expired row failed with a duplicate
+#     key, and a scan without locks that found an expired row stopped the
+#     data node.
+#   - TTL turned off: an INSERT of an existing key replaced the row without
+#     an error.
+# The fragments of unique indexes and of blob part tables have the flag too,
+# and follow the TTL of the base table.
+#
+# t1 is created without TTL, t2 with TTL, so that both values of the flag at
+# creation are tested. ALGORITHM=INPLACE is needed: a copying ALTER TABLE
+# creates new fragments.
+#
+# An expired row has a TTL column one day old and the TTL is one hour, so
+# nothing expires during the test. No purge runs in this suite: an expired
+# row stays until it is written over. Each statement uses several rows, to
+# reach more than one fragment.
+#
+# Column v tells who wrote the row: 1 the first insert, 2 and 3 an insert
+# over an expired row, 9 an insert that must fail.
+# --------------------------------------------------------------------------
+
+--source include/have_ndb.inc
+
+SET time_zone = '+00:00';
+
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  ts TIMESTAMP NULL,
+  u INT,
+  v INT,
+  b BLOB,
+  UNIQUE KEY uk_u (u),
+  KEY ix_v (v)
+) ENGINE=NDB;
+
+# A blob has 256 bytes in the row and the rest in parts of 2000 bytes:
+# 10256 bytes are 5 parts, 4256 bytes 2 parts and 14256 bytes 7 parts.
+let $check_t1= SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+  SUM(b = REPEAT('a', 10256)) AS blob_a,
+  SUM(b = REPEAT('b', 4256)) AS blob_b,
+  SUM(b = REPEAT('c', 14256)) AS blob_c
+  FROM t1 GROUP BY v ORDER BY v;
+
+--echo # Rows 1-8 are new, rows 9-24 are one day old
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS
+    (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 24)
+  SELECT n, IF(n <= 8, NOW(), NOW() - INTERVAL 1 DAY), 1000 + n, 1,
+         REPEAT('a', 10256)
+  FROM seq;
+eval $check_t1;
+
+--echo #
+--echo # TTL turned on, on a table created without TTL
+--echo #
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+
+--echo # Insert over the expired rows 9-16, with the same unique values
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS
+    (SELECT 9 UNION ALL SELECT n + 1 FROM seq WHERE n < 16)
+  SELECT n, NOW(), 1000 + n, 2, REPEAT('b', 4256) FROM seq;
+eval $check_t1;
+
+--echo # Blob parts: 8 * 5 + 8 * 2 + 8 * 5 = 96, in 2 replicas
+SELECT SUM(fixed_elem_count) AS part_rows_x_replicas
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name = (SELECT CONCAT('test/def/NDB', CHAR(36), 'BLOB_', id, '_4')
+                   FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t1');
+
+--echo # An insert of each of the live rows 1-16 fails
+--disable_query_log
+--disable_result_log
+let $a= 16;
+while ($a)
+{
+  --error ER_DUP_ENTRY
+  eval INSERT INTO t1 VALUES ($a, NOW(), 1000 + $a, 9, REPEAT('x', 3000));
+  dec $a;
+}
+--enable_result_log
+--enable_query_log
+
+--echo # A unique value is taken, by a live row and by an expired row
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (101, NOW(), 1001, 9, NULL);
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (101, NOW(), 1017, 9, NULL);
+eval $check_t1;
+
+--echo # Scans that find the expired rows 17-24. The first two take no locks:
+--echo # they do not read the blob, which needs a lock
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR SHARE;
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR UPDATE;
+
+--echo # Key reads of an expired row and of a row that was written over
+SELECT a, v FROM t1 WHERE a = 17;
+SELECT a, v FROM t1 WHERE u = 1017;
+SELECT a, v FROM t1 WHERE a = 9;
+SELECT a, v FROM t1 WHERE u = 1009;
+
+--echo #
+--echo # TTL turned off again: rows 17-24 are back
+--echo #
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+eval $check_t1;
+
+--echo # An insert of each of the rows 1-24 fails
+--disable_query_log
+--disable_result_log
+let $a= 24;
+while ($a)
+{
+  --error ER_DUP_ENTRY
+  eval INSERT INTO t1 VALUES ($a, NOW(), 1000 + $a, 9, REPEAT('x', 3000));
+  dec $a;
+}
+--enable_result_log
+--enable_query_log
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (101, NOW(), 1017, 9, NULL);
+
+--echo # A new row with an old time does not expire
+INSERT INTO t1 VALUES (25, NOW() - INTERVAL 1 DAY, 1025, 1, NULL);
+SELECT a, v FROM t1 WHERE a = 25;
+eval $check_t1;
+
+--echo #
+--echo # TTL turned on a second time: rows 17-25 are expired
+--echo #
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+eval $check_t1;
+
+--echo # Insert over the expired rows 17-24, with a longer blob
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS
+    (SELECT 17 UNION ALL SELECT n + 1 FROM seq WHERE n < 24)
+  SELECT n, NOW(), 1000 + n, 3, REPEAT('c', 14256) FROM seq;
+eval $check_t1;
+
+--echo # Scans without locks that find the expired row 25
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+  FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
+
+DROP TABLE t1;
+
+--echo #
+--echo # TTL turned off, on a table created with TTL
+--echo #
+CREATE TABLE t2 (
+  a INT PRIMARY KEY,
+  ts TIMESTAMP NULL,
+  u INT,
+  v INT,
+  b BLOB,
+  UNIQUE KEY uk_u (u)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
+
+let $check_t2= SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+  SUM(b = REPEAT('a', 10256)) AS blob_a
+  FROM t2 GROUP BY v ORDER BY v;
+
+--echo # Rows 1-8 are new, rows 9-16 are expired
+INSERT INTO t2
+  WITH RECURSIVE seq(n) AS
+    (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 16)
+  SELECT n, IF(n <= 8, NOW(), NOW() - INTERVAL 1 DAY), 1000 + n, 1,
+         REPEAT('a', 10256)
+  FROM seq;
+eval $check_t2;
+
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+eval $check_t2;
+
+--echo # An insert of each of the rows 1-16 fails and changes nothing
+--disable_query_log
+--disable_result_log
+let $a= 16;
+while ($a)
+{
+  --error ER_DUP_ENTRY
+  eval INSERT INTO t2 VALUES ($a, NOW(), 1000 + $a, 9, REPEAT('x', 3000));
+  dec $a;
+}
+--enable_result_log
+--enable_query_log
+--error ER_DUP_ENTRY
+INSERT INTO t2 VALUES (101, NOW(), 1009, 9, NULL);
+eval $check_t2;
+
+DROP TABLE t2;

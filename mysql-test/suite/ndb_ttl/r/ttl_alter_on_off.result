@@ -1,0 +1,193 @@
+SET time_zone = '+00:00';
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+ts TIMESTAMP NULL,
+u INT,
+v INT,
+b BLOB,
+UNIQUE KEY uk_u (u),
+KEY ix_v (v)
+) ENGINE=NDB;
+# Rows 1-8 are new, rows 9-24 are one day old
+INSERT INTO t1
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 24)
+SELECT n, IF(n <= 8, NOW(), NOW() - INTERVAL 1 DAY), 1000 + n, 1,
+REPEAT('a', 10256)
+FROM seq;
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	24	300	24	0	0
+#
+# TTL turned on, on a table created without TTL
+#
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+# Insert over the expired rows 9-16, with the same unique values
+INSERT INTO t1
+WITH RECURSIVE seq(n) AS
+(SELECT 9 UNION ALL SELECT n + 1 FROM seq WHERE n < 16)
+SELECT n, NOW(), 1000 + n, 2, REPEAT('b', 4256) FROM seq;
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	8	36	8	0	0
+2	8	100	0	8	0
+# Blob parts: 8 * 5 + 8 * 2 + 8 * 5 = 96, in 2 replicas
+SELECT SUM(fixed_elem_count) AS part_rows_x_replicas
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = (SELECT CONCAT('test/def/NDB', CHAR(36), 'BLOB_', id, '_4')
+FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t1');
+part_rows_x_replicas
+192
+# An insert of each of the live rows 1-16 fails
+# A unique value is taken, by a live row and by an expired row
+INSERT INTO t1 VALUES (101, NOW(), 1001, 9, NULL);
+ERROR 23000: Duplicate entry '1001' for key 't1.uk_u'
+INSERT INTO t1 VALUES (101, NOW(), 1017, 9, NULL);
+ERROR 23000: Duplicate entry '1017' for key 't1.uk_u'
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	8	36	8	0	0
+2	8	100	0	8	0
+# Scans that find the expired rows 17-24. The first two take no locks:
+# they do not read the blob, which needs a lock
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
+n	sum_a	sum_v
+16	136	24
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
+n	sum_a	sum_v
+16	136	24
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR SHARE;
+n	sum_a	sum_v
+16	136	24
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR UPDATE;
+n	sum_a	sum_v
+16	136	24
+# Key reads of an expired row and of a row that was written over
+SELECT a, v FROM t1 WHERE a = 17;
+a	v
+SELECT a, v FROM t1 WHERE u = 1017;
+a	v
+SELECT a, v FROM t1 WHERE a = 9;
+a	v
+9	2
+SELECT a, v FROM t1 WHERE u = 1009;
+a	v
+9	2
+#
+# TTL turned off again: rows 17-24 are back
+#
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	16	200	16	0	0
+2	8	100	0	8	0
+# An insert of each of the rows 1-24 fails
+INSERT INTO t1 VALUES (101, NOW(), 1017, 9, NULL);
+ERROR 23000: Duplicate entry '1017' for key 't1.uk_u'
+# A new row with an old time does not expire
+INSERT INTO t1 VALUES (25, NOW() - INTERVAL 1 DAY, 1025, 1, NULL);
+SELECT a, v FROM t1 WHERE a = 25;
+a	v
+25	1
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	17	225	16	0	0
+2	8	100	0	8	0
+#
+# TTL turned on a second time: rows 17-25 are expired
+#
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	8	36	8	0	0
+2	8	100	0	8	0
+# Insert over the expired rows 17-24, with a longer blob
+INSERT INTO t1
+WITH RECURSIVE seq(n) AS
+(SELECT 17 UNION ALL SELECT n + 1 FROM seq WHERE n < 24)
+SELECT n, NOW(), 1000 + n, 3, REPEAT('c', 14256) FROM seq;
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a,
+SUM(b = REPEAT('b', 4256)) AS blob_b,
+SUM(b = REPEAT('c', 14256)) AS blob_c
+FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a	blob_b	blob_c
+1	8	36	8	0	0
+2	8	100	0	8	0
+3	8	164	0	0	8
+# Scans without locks that find the expired row 25
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
+n	sum_a	sum_v
+24	300	48
+SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
+n	sum_a	sum_v
+24	300	48
+DROP TABLE t1;
+#
+# TTL turned off, on a table created with TTL
+#
+CREATE TABLE t2 (
+a INT PRIMARY KEY,
+ts TIMESTAMP NULL,
+u INT,
+v INT,
+b BLOB,
+UNIQUE KEY uk_u (u)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
+# Rows 1-8 are new, rows 9-16 are expired
+INSERT INTO t2
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 16)
+SELECT n, IF(n <= 8, NOW(), NOW() - INTERVAL 1 DAY), 1000 + n, 1,
+REPEAT('a', 10256)
+FROM seq;
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a
+FROM t2 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a
+1	8	36	8
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a
+FROM t2 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a
+1	16	136	16
+# An insert of each of the rows 1-16 fails and changes nothing
+INSERT INTO t2 VALUES (101, NOW(), 1009, 9, NULL);
+ERROR 23000: Duplicate entry '1009' for key 't2.uk_u'
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a,
+SUM(b = REPEAT('a', 10256)) AS blob_a
+FROM t2 GROUP BY v ORDER BY v;
+v	n	sum_a	blob_a
+1	16	136	16
+DROP TABLE t2;
