@@ -1,0 +1,22 @@
+SET SESSION group_concat_max_len = 1000000;
+# Create t1 with the INT columns c1 (primary key) to c300, 4 partitions
+# Insert 500 rows, column cN holds c1 + N
+# Check all columns of all rows
+total_rows	correct_rows
+500	500
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t1' AND fixed_elem_count > 0;
+fragments_with_rows
+4
+ALTER TABLE t1 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+# Check all columns of all rows, about half of them have moved
+total_rows	correct_rows
+500	500
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t1' AND fixed_elem_count > 0;
+fragments_with_rows
+8
+DROP TABLE t1;
+SET SESSION group_concat_max_len = DEFAULT;
