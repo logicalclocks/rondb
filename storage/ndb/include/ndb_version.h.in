@@ -1558,13 +1558,13 @@ ndbd_ttl_insert_as_insert(Uint32 x) {
  *
  * Per-series floors, as for ndbd_ttl_insert_as_insert(): the feature
  * lands in the 26.02 series at 26.02.19, and the 26.10 series gets it at
- * 26.10.3, with the merge of 26.02.19: 26.10.0 to 26.10.2 are without it.
+ * 26.10.4, with the merge of 26.02.19: 26.10.0 to 26.10.3 are without it.
  * Every series after the 26 series has it from its first release. Any
  * other 26 series (26.04, 26.05) has no floor and is treated as not
  * supporting.
  */
 #define NDBD_TTL_BIGINT_2602 NDB_MAKE_VERSION(26,2,19)
-#define NDBD_TTL_BIGINT_2610 NDB_MAKE_VERSION(26,10,3)
+#define NDBD_TTL_BIGINT_2610 NDB_MAKE_VERSION(26,10,4)
 static inline
 bool
 ndbd_ttl_bigint(Uint32 x) {
