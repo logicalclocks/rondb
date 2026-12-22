@@ -5477,6 +5477,7 @@ void Dblqh::commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req) {
   }
   if (AlterTableReq::getTTLChanged(req->changeMask)) {
     jam();
+    const bool had_ttl = tablePtr.p->isTTLEnabled();
     tablePtr.p->m_ttl_sec = tablePtr.p->tmp_ttl_sec;
     tablePtr.p->m_ttl_col_no = tablePtr.p->tmp_ttl_col_no;
     tablePtr.p->tmp_ttl_sec = RNIL;
@@ -5486,6 +5487,10 @@ void Dblqh::commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req) {
                          tablePtr.i,
                          tablePtr.p->m_ttl_sec,
                          tablePtr.p->m_ttl_col_no);
+    if (tablePtr.p->isTTLEnabled() != had_ttl) {
+      jam();
+      updateAccTTL(tablePtr);
+    }
   }
   if (AlterTableReq::getRingBufferSizeFlag(req->changeMask)) {
     jam();
@@ -5495,6 +5500,41 @@ void Dblqh::commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req) {
     tablePtr.p->tmp_ring_buffer_size = RNIL;
     tablePtr.p->tmp_ring_idx_col_no = RNIL;
     tablePtr.p->tmp_ring_meta_col_no = RNIL;
+  }
+}
+
+/**
+ * DBACC keeps the answer of is_ttl_table() in each fragment, since it needs
+ * it for every key operation. Update it when an ALTER TABLE has turned TTL on
+ * or off for the base table tablePtr. With an old answer
+ * - after TTL is turned on, an insert over an expired row fails with 630, and
+ *   a scan without locks that finds an expired row stops the node
+ *   (Dbacc::WhetherSkipTTL),
+ * - after TTL is turned off, an insert of an existing key replaces the row.
+ *
+ * is_ttl_table() answers for the base table also when asked about one of its
+ * unique indexes or blob part tables, so their fragments are updated too. No
+ * list has them (m_next_index_table has the ordered indexes only), so look
+ * through all tables. Ordered indexes have no fragment in DBACC.
+ */
+void Dblqh::updateAccTTL(TablerecPtr tablePtr) {
+  const bool is_ttl = tablePtr.p->isTTLEnabled();
+  TablerecPtr tabPtr;
+  for (tabPtr.i = 0; tabPtr.i < ctabrecFileSize; tabPtr.i++) {
+    ptrAss(tabPtr, tablerec);
+    if (tabPtr.p->primaryTableId != tablePtr.i) continue;
+    jam();
+    jamLine(tabPtr.i);
+    const Uint32 num_fragments_in_array = tabPtr.p->num_fragments_in_array;
+    for (Uint32 i = 0; i < num_fragments_in_array; i++) {
+      FragrecordPtr fragPtr;
+      fragPtr.i = tabPtr.p->fragrec[i];
+      if (fragPtr.i == RNIL64) continue;
+      ndbrequire(c_fragment_pool.getPtr(fragPtr));
+      if (fragPtr.p->accFragptr == RNIL64) continue;
+      jamDebug();
+      c_acc->set_ttl_table(fragPtr.p->accFragptr, is_ttl);
+    }
   }
 }
 

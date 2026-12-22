@@ -518,9 +518,9 @@ struct Fragmentrec {
   //Use new hash function or not
   Uint8 m_use_new_hash_function;
 
-  // Cached TTL flag: 1 if the table this fragment belongs to has TTL
-  // configured, 0 otherwise. Set once at fragment creation; TTL is a
-  // CREATE TABLE property that does not change at runtime.
+  // Cached TTL flag: the answer of Dblqh::is_ttl_table() for the table this
+  // fragment belongs to, 1 or 0. Set at fragment creation. ALTER TABLE can
+  // turn TTL on and off, DBLQH then updates it (Dblqh::commitAlterTable).
   Uint8 m_is_ttl_table;
 
   // Number of Page8 pages allocated for the hash index.
@@ -691,6 +691,7 @@ public:
   typedef RecordPool64<RWPool64<Fragmentrec> > Fragment_pool;
   Fragment_pool c_fragment_pool;
   void set_tup_fragptr(Uint64 fragptr, Uint64 tup_fragptr);
+  void set_ttl_table(Uint64 fragptr, bool is_ttl);
 
   RSS_OP_COUNTER(cnoOfAllocatedFragrec);
   RSS_OP_SNAPSHOT(cnoOfAllocatedFragrec);

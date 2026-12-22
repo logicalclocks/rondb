@@ -5850,6 +5850,7 @@ public:
 
   bool handleLCPSurfacing(Signal *signal);
   void commitAlterTable(TablerecPtr tablePtr, const AlterTabReq *req);
+  void updateAccTTL(TablerecPtr tablePtr);
   bool is_disk_columns_in_table(Uint32 tableId);
   void sendSTART_FRAGCONF(Signal*);
   void handle_check_system_scans(Signal*);
