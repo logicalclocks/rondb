@@ -114,6 +114,55 @@ ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
 SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
 n	sum_a	correct
 160	12880	160
+# Create a table with a unique index, and one with a foreign key to it
+CREATE TABLE parent1 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+UNIQUE KEY uk (b)
+) ENGINE=NDB;
+CREATE TABLE child1 (
+a INT PRIMARY KEY,
+p INT NOT NULL,
+KEY k (p),
+CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES parent1 (a)
+) ENGINE=NDB;
+# Parent rows 1-20, of which 1-10 have a child row
+INSERT INTO parent1
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20)
+SELECT n, n + 100 FROM seq;
+INSERT INTO child1 SELECT a, a FROM parent1 WHERE a <= 10;
+# The triggers of both indexes on b must see this update
+UPDATE parent1 SET b = b + 100;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT a, b FROM parent1 WHERE b = 105;
+a	b
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+# A duplicate in the unique index, a child row without a parent row and
+# a delete of a parent row that has a child row fail
+INSERT INTO parent1 VALUES (21, 205);
+INSERT INTO child1 VALUES (11, 21);
+DELETE FROM parent1 WHERE a = 5;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
 #
 # Phase 2: restart node 2 on the old version, node 1 becomes the master
 #
@@ -140,6 +189,17 @@ SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 # All columns of all rows of t3
 n	correct
 200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
 node 1: new version, master
 node 2: old version
 # A TTL of 7 days: the rows that are one day old are not expired
@@ -215,6 +275,55 @@ ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
 SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
 n	sum_a	correct
 160	12880	160
+# Create a table with a unique index, and one with a foreign key to it
+CREATE TABLE parent2 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+UNIQUE KEY uk (b)
+) ENGINE=NDB;
+CREATE TABLE child2 (
+a INT PRIMARY KEY,
+p INT NOT NULL,
+KEY k (p),
+CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES parent2 (a)
+) ENGINE=NDB;
+# Parent rows 1-20, of which 1-10 have a child row
+INSERT INTO parent2
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20)
+SELECT n, n + 100 FROM seq;
+INSERT INTO child2 SELECT a, a FROM parent2 WHERE a <= 10;
+# The triggers of both indexes on b must see this update
+UPDATE parent2 SET b = b + 100;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT a, b FROM parent2 WHERE b = 105;
+a	b
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+# A duplicate in the unique index, a child row without a parent row and
+# a delete of a parent row that has a child row fail
+INSERT INTO parent2 VALUES (21, 205);
+INSERT INTO child2 VALUES (11, 21);
+DELETE FROM parent2 WHERE a = 5;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
 # Add partitions to the table with 300 columns
 ALTER TABLE t3 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
 # All columns of all rows of t3
@@ -252,6 +361,17 @@ SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 # All columns of all rows of t3
 n	correct
 200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
 #
 # Restart node 2 on the new version
 #
@@ -280,5 +400,17 @@ SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 # All columns of all rows of t3
 n	correct
 200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+DROP TABLE child1, child2, parent1, parent2;
 DROP TABLE t1, t2, t3;
 SET SESSION group_concat_max_len = DEFAULT;

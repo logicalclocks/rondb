@@ -1,7 +1,8 @@
 # suite/ndb/include/ndb_alter_table_mixed_versions_check.inc
 #
-# Check all rows of the three tables of ndb_alter_table_mixed_versions, and
-# the column that was added last, c$phase.
+# Check all rows of t1, t2 and t3 of ndb_alter_table_mixed_versions, the column
+# that was added last, c$phase, and the tables that were created last,
+# parent$phase and child$phase, through their indexes.
 #
 # USAGE
 #
@@ -22,3 +23,6 @@ SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 --disable_query_log
 eval $check_t3;
 --enable_query_log
+eval $check_ordered_index;
+eval $check_unique_index;
+eval $check_child;

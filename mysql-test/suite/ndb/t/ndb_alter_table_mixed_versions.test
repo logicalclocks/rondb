@@ -1,5 +1,6 @@
 # ==========================================================================
-# In-place ALTER TABLE while the data nodes run different versions
+# In-place ALTER TABLE and CREATE TABLE while the data nodes run different
+# versions
 # ==========================================================================
 #
 # When a table is altered in place, the master DBDICT sends the first words
@@ -19,6 +20,13 @@
 # definition. The exception is a sub-operation of ADD PARTITION, which has no
 # table definition: there the words are not set, and must not be used.
 #
+# Triggers have a similar problem. ADD PARTITION, an ordered or unique index
+# and a foreign key all create triggers, and the master sends the mask of
+# their columns to the other data nodes. The mask has 128 words from 26.10 on
+# and 16 words before, and a node refuses a mask that is longer than its own
+# with error 4247. So a 26.10 master must leave out the words that are not
+# used (see Dbdict::createTrigger_maskLength in 26.10).
+#
 # The cluster starts with both data nodes on ndbmtd_v2, the old version:
 #
 #   phase 1   node 1 new, node 2 old and master
@@ -35,6 +43,10 @@
 # words, so the signal is sent in fragments, and 14 words do not fit. Phase 1
 # can not do that: the old master would stop, which is what the shorter
 # signal fixes.
+#
+# Both phases also create a table with a primary key and a unique index, and a
+# table with a foreign key to it. Rows are read through the indexes, and the
+# unique index and the foreign key must refuse rows.
 #
 # After each phase one node is stopped and all rows are read from the other
 # one: from the new node after phase 1, from the old node after phase 2.
@@ -230,6 +242,7 @@ SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
 --source suite/ndb/include/ndb_mixed_version_nodes.inc
 --source suite/ndb/include/ndb_alter_table_mixed_versions_check.inc
 
+DROP TABLE child1, child2, parent1, parent2;
 DROP TABLE t1, t2, t3;
 SET SESSION group_concat_max_len = DEFAULT;
 
