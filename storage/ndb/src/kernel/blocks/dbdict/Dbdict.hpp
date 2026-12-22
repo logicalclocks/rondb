@@ -3980,6 +3980,7 @@ class Dbdict : public SimulatedBlock {
   void createTrigger_parse(Signal *, bool master, SchemaOpPtr, SectionHandle &,
                            ErrorInfo &);
   void createTrigger_parse_endpoint(Signal *, SchemaOpPtr op_ptr, ErrorInfo &);
+  static Uint32 createTrigger_maskLength(const AttributeMask &mask);
   bool createTrigger_subOps(Signal *, SchemaOpPtr);
   void createTrigger_toCreateEndpoint(Signal *, SchemaOpPtr,
                                       CreateTrigReq::EndpointFlag);

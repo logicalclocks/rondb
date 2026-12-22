@@ -7922,7 +7922,7 @@ void Dbdict::createTable_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   AttributeMask mask;
   mask.clear();
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -11459,7 +11459,7 @@ void Dbdict::alterTable_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   AttributeMask mask;
   mask.clear();
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -16001,7 +16001,7 @@ void Dbdict::alterIndex_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   lsPtr[0].sz = w.getWordsUsed();
 
   lsPtr[1].p = alterIndexPtr.p->m_attrMask.rep.data;
-  lsPtr[1].sz = alterIndexPtr.p->m_attrMask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(alterIndexPtr.p->m_attrMask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -16970,7 +16970,7 @@ void Dbdict::buildIndex_toCreateConstraint(Signal *signal, SchemaOpPtr op_ptr) {
   ls_ptr[0].sz = w.getWordsUsed();
 
   ls_ptr[1].p = buildIndexPtr.p->m_attrMask.rep.data;
-  ls_ptr[1].sz = buildIndexPtr.p->m_attrMask.getSizeInWords();
+  ls_ptr[1].sz = createTrigger_maskLength(buildIndexPtr.p->m_attrMask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, ls_ptr, 2);
@@ -21021,6 +21021,22 @@ void Dbdict::execCREATE_TRIG_REQ(Signal *signal) {
 }
 
 // CreateTrigger: PARSE
+
+/*
+ * The number of words to send of the attribute mask in CREATE_TRIG_REQ, which
+ * SCHEMA_TRANS_IMPL_REQ carries on to the other nodes.
+ *
+ * The size of AttributeMask depends on the version: 128 words from 26.10, 16
+ * words before. A node refuses a mask that is longer than its own with error
+ * 4247 and fills up a shorter one with zeros. So leave out the zero words at
+ * the end, then a node of an older version takes part in the operation as long
+ * as the columns in the mask are within its own limit. At least one word is
+ * sent, since the receiver needs the section also when the mask is empty.
+ */
+Uint32 Dbdict::createTrigger_maskLength(const AttributeMask &mask) {
+  const Uint32 length = mask.getPackedLengthInWords();
+  return length == 0 ? 1 : length;
+}
 
 void Dbdict::createTrigger_parse(Signal *signal, bool master,
                                  SchemaOpPtr op_ptr, SectionHandle &handle,
@@ -27679,7 +27695,7 @@ void Dbdict::createFK_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   }
 
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
