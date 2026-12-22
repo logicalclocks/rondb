@@ -514,14 +514,7 @@ ResultPrinter::compile()
         cmd.type = Cmd::Type::PRINT_AGGREGATE;
         cmd.print_aggregate.reg_a = o->aggregate.agg_index;
         cmd.print_aggregate.charset = aggregate_arg_charset(o);
-        {
-          // D15: only format with fixed scale when the source DECIMAL is within
-          // DOUBLE's exact range (precision <= 15); wider DECIMALs keep compact
-          // formatting (the value is already a lossy DOUBLE).
-          int sc = aggregate_arg_scale(o);
-          int pr = aggregate_arg_precision(o);
-          cmd.print_aggregate.scale = (pr > 0 && pr <= 15) ? sc : 0;
-        }
+        cmd.print_aggregate.scale = aggregate_fixed_scale(o);
         // D17 + temporal: MIN/MAX over a temporal column → decode the
         // Bigunsigned packed value back to its text form.
         {
@@ -538,6 +531,7 @@ ResultPrinter::compile()
         cmd.type = Cmd::Type::PRINT_AVG;
         cmd.print_avg.reg_a_sum = o->avg.agg_index_sum;
         cmd.print_avg.reg_a_count = o->avg.agg_index_count;
+        cmd.print_avg.scale = aggregate_fixed_scale(o);
         m_program.push(cmd);
         break;
       }
@@ -865,25 +859,10 @@ ResultPrinter::print_stored_record(StoredRow& row, std::ostream& out)
       break;
     case Cmd::Type::PRINT_AVG:
       {
-        NdbAggregator::Result result_sum = m_regs_a[cmd.print_avg.reg_a_sum];
-        NdbAggregator::Result result_count = m_regs_a[cmd.print_avg.reg_a_count];
-        if (result_sum.is_null() &&
-            !result_count.is_null() &&
-            result_count.type() == NdbDictionary::Column::Type::Bigunsigned &&
-            result_count.data_uint64() == 0) {
-          out << m_null_representation;
-        } else {
-          double numerator = convert_result_to_double(result_sum);
-          double denominator = convert_result_to_double(result_count);
-          double result = numerator / denominator;
-          char buffer[FLOATING_POINT_BUFFER];
-          bool error;
-          my_fcvt(result, 4, buffer, &error);
-          if (error)
-            out << m_null_representation;
-          else
-            out << buffer;
-        }
+        print_avg_result(out,
+                         m_regs_a[cmd.print_avg.reg_a_sum],
+                         m_regs_a[cmd.print_avg.reg_a_count],
+                         cmd.print_avg.scale);
       }
       break;
     case Cmd::Type::PRINT_STR:
@@ -1830,25 +1809,10 @@ ResultPrinter::print_record(NdbAggregator::ResultRecord& record, std::ostream& o
       break;
     case Cmd::Type::PRINT_AVG:
       {
-        NdbAggregator::Result result_sum = m_regs_a[cmd.print_avg.reg_a_sum];
-        NdbAggregator::Result result_count = m_regs_a[cmd.print_avg.reg_a_count];
-        if (result_sum.is_null() &&
-            !result_count.is_null() &&
-            result_count.type() == NdbDictionary::Column::Type::Bigunsigned &&
-            result_count.data_uint64() == 0) {
-          out << m_null_representation;
-        } else {
-          double numerator = convert_result_to_double(result_sum);
-          double denominator = convert_result_to_double(result_count);
-          double result = numerator / denominator;
-          char buffer[FLOATING_POINT_BUFFER];
-          bool error;
-          my_fcvt(result, 4, buffer, &error);
-          if (error)
-            out << m_null_representation;
-          else
-            out << buffer;
-        }
+        print_avg_result(out,
+                         m_regs_a[cmd.print_avg.reg_a_sum],
+                         m_regs_a[cmd.print_avg.reg_a_count],
+                         cmd.print_avg.scale);
       }
       break;
     case Cmd::Type::PRINT_STR:
@@ -2200,6 +2164,29 @@ ronsql_first_load_in_expr(const AggregationAPICompiler::Expr* e)
   return NULL;
 }
 
+// The argument of an output whose printed form depends on the source DECIMAL
+// scale, or NULL.  D15: MIN/MAX over a scale-bearing DECIMAL-derived column.
+// D1: SUM over the same — SUM over a scale>0 DECIMAL widens to DOUBLE in the
+// kernel and must print with the source scale (e.g. 15051277.50) like MySQL's
+// exact DECIMAL sum, instead of the compact full-precision DOUBLE form.  AVG
+// divides that same SUM.
+static const AggregationAPICompiler::Expr*
+ronsql_scaled_arg(const Outputs* out)
+{
+  if (out == NULL) return NULL;
+  if (out->type == Outputs::Type::AVG) return out->avg.arg;
+  if (out->type != Outputs::Type::AGGREGATE) return NULL;
+  switch (out->aggregate.fun)
+  {
+  case T_MIN:
+  case T_MAX:
+  case T_SUM:
+    return out->aggregate.arg;
+  default:
+    return NULL;
+  }
+}
+
 // Source DECIMAL scale of a MIN/MAX aggregate's argument column, so the
 // printer can format the (DOUBLE-widened) result with a fixed scale to match
 // MySQL's DECIMAL output (e.g. 20055.00, not 20055).  Returns 0 when the
@@ -2208,18 +2195,9 @@ ronsql_first_load_in_expr(const AggregationAPICompiler::Expr* e)
 int
 ResultPrinter::aggregate_arg_scale(const Outputs* out) const
 {
-  if (out == NULL || out->type != Outputs::Type::AGGREGATE)
-    return 0;
-  // D15: MIN/MAX over a scale-bearing DECIMAL-derived column.  D1: SUM over
-  // the same — SUM over a scale>0 DECIMAL widens to DOUBLE in the kernel and
-  // must print with the source scale (e.g. 15051277.50) like MySQL's exact
-  // DECIMAL sum, instead of the compact full-precision DOUBLE form.
-  if (out->aggregate.fun != T_MIN && out->aggregate.fun != T_MAX &&
-      out->aggregate.fun != T_SUM)
-    return 0;
   // D8: handle a direct Load or a Greatest2/Least2 watermark over Loads.
   const AggregationAPICompiler::Expr* loadExpr =
-      ronsql_first_load_in_expr(out->aggregate.arg);
+      ronsql_first_load_in_expr(ronsql_scaled_arg(out));
   if (loadExpr == NULL)
     return 0;
   Uint32 col_idx = loadExpr->getLoadIdx();
@@ -2240,16 +2218,11 @@ ResultPrinter::aggregate_arg_scale(const Outputs* out) const
 int
 ResultPrinter::aggregate_arg_precision(const Outputs* out) const
 {
-  if (out == NULL || out->type != Outputs::Type::AGGREGATE)
-    return 0;
-  // D15 (MIN/MAX) + D1 (SUM): see aggregate_arg_scale.  The precision gate
-  // keeps fixed-scale formatting within the DOUBLE-exact range (<= 15).
-  if (out->aggregate.fun != T_MIN && out->aggregate.fun != T_MAX &&
-      out->aggregate.fun != T_SUM)
-    return 0;
+  // The precision gate keeps fixed-scale formatting within the DOUBLE-exact
+  // range (<= 15).
   // D8: handle a direct Load or a Greatest2/Least2 watermark over Loads.
   const AggregationAPICompiler::Expr* loadExpr =
-      ronsql_first_load_in_expr(out->aggregate.arg);
+      ronsql_first_load_in_expr(ronsql_scaled_arg(out));
   if (loadExpr == NULL)
     return 0;
   Uint32 col_idx = loadExpr->getLoadIdx();
@@ -2261,6 +2234,16 @@ ResultPrinter::aggregate_arg_precision(const Outputs* out) const
     return 0;
   }
   return m_column_metadata[col_idx].precision;
+}
+
+// The scale to print an output with, or 0 for the compact form.  Only a source
+// DECIMAL within DOUBLE's exact range (precision <= 15) gets a fixed scale;
+// for wider ones the value is already a lossy DOUBLE.
+int
+ResultPrinter::aggregate_fixed_scale(const Outputs* out) const
+{
+  int precision = aggregate_arg_precision(out);
+  return (precision > 0 && precision <= 15) ? aggregate_arg_scale(out) : 0;
 }
 
 // D17 + temporal extension: which temporal decode (if any) applies to a
@@ -2383,6 +2366,41 @@ convert_result_to_double(NdbAggregator::Result result)
     throw RonSQLPermanentError("Unexpected data type in results underlying AVG."
                                " Please report a bug.");
   }
+}
+
+// MySQL's AVG result type follows the argument: an exact type gives a DECIMAL
+// with div_precision_increment (default 4) more decimals than the argument,
+// FLOAT and DOUBLE give a DOUBLE.  The kernel sums scale-0 types as integers.
+void
+ResultPrinter::print_avg_result(std::ostream& out,
+                                NdbAggregator::Result sum,
+                                NdbAggregator::Result count,
+                                int scale)
+{
+  static constexpr int DIV_PRECISION_INCREMENT = 4;
+  if (sum.is_null() &&
+      !count.is_null() &&
+      count.type() == NdbDictionary::Column::Type::Bigunsigned &&
+      count.data_uint64() == 0)
+  {
+    out << m_null_representation;
+    return;
+  }
+  double avg = convert_result_to_double(sum) / convert_result_to_double(count);
+  bool exact_type = scale > 0 ||
+      (!sum.is_null() && sum.type() != NdbDictionary::Column::Type::Double);
+  if (!exact_type)
+  {
+    print_float_or_double(out, avg);
+    return;
+  }
+  char buffer[FLOATING_POINT_BUFFER];
+  bool error;
+  my_fcvt(avg, scale + DIV_PRECISION_INCREMENT, buffer, &error);
+  if (error)
+    out << m_null_representation;
+  else
+    out << buffer;
 }
 
 void

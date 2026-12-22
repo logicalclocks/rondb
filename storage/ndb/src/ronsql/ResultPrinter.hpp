@@ -114,6 +114,7 @@ private:
       {
         Uint32 reg_a_sum;
         Uint32 reg_a_count;
+        int scale;
       } print_avg;
       struct
       {
@@ -178,9 +179,14 @@ private:
                               int scale,
                               TemporalDisplay temporal,
                               int temporal_fsp);
+  void print_avg_result(std::ostream& out,
+                        NdbAggregator::Result sum,
+                        NdbAggregator::Result count,
+                        int scale);
   CHARSET_INFO* aggregate_arg_charset(const Outputs* out) const;
   int aggregate_arg_scale(const Outputs* out) const;
   int aggregate_arg_precision(const Outputs* out) const;
+  int aggregate_fixed_scale(const Outputs* out) const;
   // Returns the temporal decode for a MIN/MAX aggregate's source column
   // (NONE if not temporal); sets fsp to the source column's fractional
   // precision for DATETIME2 / TIME2.
