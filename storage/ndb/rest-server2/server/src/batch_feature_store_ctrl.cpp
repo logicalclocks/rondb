@@ -540,15 +540,15 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       return;
     }
   } else {
+    /* Nothing to read: every entry is in error, or all feature groups are
+     * spine, collected or aggregated. The entity keys still come from the
+     * entries, and the passed features need a full-size vector per entry. */
     features.resize(reqStruct.entries.size());
-    if (metadata->hasComputed) {
-      // Nothing to read, but the entity keys come from the entries.
-      for (size_t i = 0; i < features.size(); i++) {
-        if (featureStatus[i] !=
-              feature_store_data_structs::FeatureStatus::Error) {
-          features[i] = std::get<0>(GetFeatureValues(
-            {}, reqStruct.entries[i], *metadata, false, use_compressed));
-        }
+    for (size_t i = 0; i < features.size(); i++) {
+      if (featureStatus[i] !=
+            feature_store_data_structs::FeatureStatus::Error) {
+        features[i] = std::get<0>(GetFeatureValues(
+          {}, reqStruct.entries[i], *metadata, false, use_compressed));
       }
     }
   }
