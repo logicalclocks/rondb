@@ -1,0 +1,92 @@
+--source include/have_ndb.inc
+
+--echo # ndb_import of time values that have more fraction digits than the
+--echo # column. They are rounded to the precision of the column, as LOAD
+--echo # DATA does.
+
+create table t1 (
+  a int primary key,
+  t0 time not null,
+  t3 time(3) not null,
+  t5 time(5) not null,
+  d0 datetime not null,
+  d3 datetime(3) not null,
+  s0 timestamp not null,
+  s3 timestamp(3) not null
+) engine=ndb;
+
+create table t1ver like t1;
+
+# The time columns get the first value of a line and the datetime and
+# timestamp columns the second one.
+#   1: plain rounding down and up
+#   2: a half is rounded up
+#   3: just below a half
+#   4: rounds up to the next minute and hour, and to the next year
+#   5: rounds up to hour 24, and to February 29
+#   6: rounds down to zero
+#   7: no fraction
+#   8: fewer digits than the column
+
+--write_file $MYSQLTEST_VARDIR/tmp/t1.csv
+1,10:11:12.123456,10:11:12.123456,10:11:12.123456,2023-05-06 10:11:12.123456,2023-05-06 10:11:12.123456,2023-05-06 10:11:12.123456,2023-05-06 10:11:12.123456
+2,10:11:12.5,10:11:12.5,10:11:12.5,2023-05-06 10:11:12.5,2023-05-06 10:11:12.5,2023-05-06 10:11:12.5,2023-05-06 10:11:12.5
+3,10:11:12.4999,10:11:12.4999,10:11:12.4999,2023-05-06 10:11:12.4999,2023-05-06 10:11:12.4999,2023-05-06 10:11:12.4999,2023-05-06 10:11:12.4999
+4,10:59:59.9995,10:59:59.9995,10:59:59.9995,2023-12-31 23:59:59.9995,2023-12-31 23:59:59.9995,2023-12-31 23:59:59.9995,2023-12-31 23:59:59.9995
+5,23:59:59.999999,23:59:59.999999,23:59:59.999999,2024-02-28 23:59:59.999999,2024-02-28 23:59:59.999999,2024-02-28 23:59:59.999999,2024-02-28 23:59:59.999999
+6,00:00:00.0004,00:00:00.0004,00:00:00.0004,2023-05-06 00:00:00.0004,2023-05-06 00:00:00.0004,2023-05-06 00:00:00.0004,2023-05-06 00:00:00.0004
+7,10:11:12,10:11:12,10:11:12,2023-05-06 10:11:12,2023-05-06 10:11:12,2023-05-06 10:11:12,2023-05-06 10:11:12
+8,10:11:12.1,10:11:12.1,10:11:12.1,2023-05-06 10:11:12.1,2023-05-06 10:11:12.1,2023-05-06 10:11:12.1,2023-05-06 10:11:12.1
+EOF
+
+exec $NDB_IMPORT --state-dir=$MYSQLTEST_VARDIR/tmp --keep-state --log-level=1
+     --csvopt=cn
+     test $MYSQLTEST_VARDIR/tmp/t1.csv >> $NDB_TOOLS_OUTPUT 2>&1;
+
+--disable_query_log
+--disable_warnings
+eval load data infile '$MYSQLTEST_VARDIR/tmp/t1.csv'
+into table t1ver
+fields terminated by ',' lines terminated by '\n';
+--enable_warnings
+--enable_query_log
+
+select * from t1 order by a;
+
+--echo # the same as LOAD DATA gave
+select count(*) from t1 x, t1ver y where x.a = y.a and x.t0 = y.t0 and x.t3 = y.t3 and x.t5 = y.t5 and x.d0 = y.d0 and x.d3 = y.d3 and x.s0 = y.s0 and x.s3 = y.s3;
+
+--echo # A value that rounds up past the last day of year 9999 is rejected
+
+create table t2 (
+  a int primary key,
+  d3 datetime(3) not null
+) engine=ndb;
+
+--write_file $MYSQLTEST_VARDIR/tmp/t2.csv
+1,9999-12-31 23:59:59.9994
+2,9999-12-31 23:59:59.9995
+3,9999-12-30 23:59:59.9995
+EOF
+
+exec $NDB_IMPORT --state-dir=$MYSQLTEST_VARDIR/tmp --keep-state --log-level=1
+     --csvopt=cn --rejects=1
+     test $MYSQLTEST_VARDIR/tmp/t2.csv > $NDB_TOOLS_OUTPUT 2>&1;
+
+--let $assert_file=$NDB_TOOLS_OUTPUT
+--let $assert_text=The row with no next day to round up to is rejected
+--let $assert_select=rejected 1
+--let $assert_match= rejected 1
+--source include/assert_grep.inc
+
+select * from t2 order by a;
+
+drop table t1, t1ver, t2;
+
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.csv
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.map
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.rej
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.res
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.sto
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp t*.stt
+--remove_file $NDB_TOOLS_OUTPUT

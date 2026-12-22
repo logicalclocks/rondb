@@ -1014,24 +1014,39 @@ int NdbEventOperationImpl::receive_event() {
   //   PK-values in BEFORE if found.
   //
   // First the pk's
+  //
+  // The data node sends all primary key columns, in attribute id order,
+  // ahead of the other columns, whatever columns the application asked
+  // for. The application may have called getValue() and getPreValue() for
+  // some of the key columns only, or for none, and not for the same ones.
+  // So the loop goes by the received key columns and gives each of the two
+  // lists the values it has a RecAttr for. A key column that was not asked
+  // for is skipped.
   {
     NdbRecAttr *tAttr = theFirstPkAttrs[0];
     NdbRecAttr *tAttr1 = theFirstPkAttrs[1];
-    while (tAttr) {
-      assert(aAttrPtr < aAttrEndPtr);
-      unsigned tDataSz = AttributeHeader(*aAttrPtr).getByteSize();
-      assert(tAttr->attrId() == AttributeHeader(*aAttrPtr).getAttributeId());
-      receive_data(tAttr, aDataPtr, tDataSz);
-      if (!is_insert)
-        receive_data(tAttr1, aDataPtr, tDataSz);
-      else
-        tAttr1->setUNDEFINED();  // do not leave unspecified
-      tAttr1 = tAttr1->next();
+    const Uint32 noOfKeys = m_eventImpl->m_tableImpl->m_noOfKeys;
+    for (Uint32 i = 0; i < noOfKeys && aAttrPtr < aAttrEndPtr; i++) {
+      const Uint32 tAttrId = AttributeHeader(*aAttrPtr).getAttributeId();
+      const Uint32 tDataSz = AttributeHeader(*aAttrPtr).getByteSize();
+      if (tAttr != nullptr && tAttr->attrId() == tAttrId) {
+        receive_data(tAttr, aDataPtr, tDataSz);
+        tAttr = tAttr->next();
+      }
+      if (tAttr1 != nullptr && tAttr1->attrId() == tAttrId) {
+        if (!is_insert)
+          receive_data(tAttr1, aDataPtr, tDataSz);
+        else
+          tAttr1->setUNDEFINED();  // do not leave unspecified
+        tAttr1 = tAttr1->next();
+      }
       // next
       aAttrPtr++;
       aDataPtr += (tDataSz + 3) >> 2;
-      tAttr = tAttr->next();
     }
+    // Every key column asked for was among the key columns received
+    assert(tAttr == nullptr);
+    assert(tAttr1 == nullptr);
   }
 
   bool hasSomeData = (operation != NdbDictionary::Event::_TE_UPDATE);

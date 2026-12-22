@@ -387,7 +387,12 @@ static net_async_status native_password_auth_client_nonblocking(
       if (mysql->passwd[0]) {
         char scrambled[SCRAMBLE_LENGTH + 1];
         DBUG_PRINT("info", ("sending scramble"));
-        scramble(scrambled, (char *)pkt, mysql->passwd);
+        /*
+          Use the scramble saved in MYSQL, not pkt: pkt is set only by the
+          read above, and this state is entered without that read when the
+          write below returned NET_ASYNC_NOT_READY in an earlier call.
+        */
+        scramble(scrambled, mysql->scramble, mysql->passwd);
         const net_async_status status = vio->write_packet_nonblocking(
             vio, (uchar *)scrambled, SCRAMBLE_LENGTH, &io_result);
         if (status == NET_ASYNC_NOT_READY) {

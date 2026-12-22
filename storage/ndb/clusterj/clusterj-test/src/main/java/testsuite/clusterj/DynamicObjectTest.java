@@ -110,10 +110,21 @@ public class DynamicObjectTest extends AbstractClusterJModelTest {
     @PersistenceCapable(table="t_basic")
     public static class AnnotatedTBasic extends DynamicObject {}
 
+    /** Mapped to t_basic by a name that differs in case from the name in
+     * the NDB dictionary.
+     */
+    public static class MixedCaseTBasic extends DynamicObject {
+        @Override
+        public String table() {
+            return "T_Basic";
+        }
+    }
+
     public void test() {
         insert();
         find();
         findAnnotated();
+        findMixedCase();
         lookup();
         query();
         badClass(DynamicObjectPrivate.class);
@@ -136,6 +147,14 @@ public class DynamicObjectTest extends AbstractClusterJModelTest {
 
     private void findAnnotated() {
         AnnotatedTBasic instance = session.find(AnnotatedTBasic.class, 0);
+        validateInstance(instance);
+    }
+
+    /** The dictionary has no table T_Basic: the lookup of the table must
+     * go on to the lower case name instead of failing with error 723.
+     */
+    private void findMixedCase() {
+        MixedCaseTBasic instance = session.find(MixedCaseTBasic.class, 0);
         validateInstance(instance);
     }
 

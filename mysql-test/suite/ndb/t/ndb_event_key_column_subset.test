@@ -1,0 +1,33 @@
+--source include/have_ndb.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys and replay can
+# recreate the database during a later mysqld restart.
+--source include/have_case_sensitive_file_system.inc
+
+# Runs the NDB API test case test_event -n EventOpKeyColumnSubset against
+# the MTR cluster (GitHub issue 79).
+#
+# A data node sends all primary key columns with every data event. An event
+# operation need not ask for them all: getValue() and getPreValue() can be
+# called for some of the key columns only, for none of them, and for
+# different columns. The NDB API used to take the received key columns in
+# step with the key columns asked for, so with one left out the columns
+# after it came out UNDEFINED or with the value of another column, and a
+# key column with getValue() and no getPreValue() made it use a null
+# pointer.
+#
+# The test case has a table with the primary key spread among the other
+# columns. For each choice of columns it takes one event operation through
+# an insert, an update and a delete of a row and checks every value and
+# pre-value.
+#
+# The test program creates and drops table T1 and a table of its own in
+# TEST_DB.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=test_event;
+let NDBAPITEST_ARGS=-n EventOpKeyColumnSubset T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

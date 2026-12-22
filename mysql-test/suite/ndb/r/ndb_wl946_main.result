@@ -535,9 +535,17 @@ ex(e) - OrderedIndex
 fx(f) - OrderedIndex
 # restore data from backup with promote
 # check contents
-select count(*), sum(crc32(replace(concat(a,b,c,d,e,f),".000","."))) from t1;
-count(*)	sum(crc32(replace(concat(a,b,c,d,e,f),".000",".")))
+select count(*) from t1 where microsecond(d) % 1000 != 0 or microsecond(e) % 1000 != 0 or microsecond(f) % 1000 != 0;
+count(*)
+0
+create temporary table t1tmp (
+x char(255)
+) engine=myisam;
+insert into t1tmp select concat(a,b,c,left(d,length(d)-3),left(e,length(e)-3),left(f,length(f)-3)) from t1;
+select count(*), sum(crc32(x)) from t1tmp;
+count(*)	sum(crc32(x))
 500	1099869477618
+drop table t1tmp;
 # drop table prec 6
 drop table t1;
 # create table prec 3

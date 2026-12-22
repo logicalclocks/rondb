@@ -140,6 +140,11 @@ class NdbEventOperation {
    *       getPreValue() for retrieving the current and
    *       previous value respectively.
    *
+   * @note getValue() and getPreValue() can be called for any of the
+   *       columns of the table, and need not be called for the same
+   *       columns. The primary key columns can be left out, although
+   *       their values are part of every data event.
+   *
    * @note This method does not fetch the attribute value from
    *       the database!  The NdbRecAttr object returned by this method
    *       is <em>not</em> readable/printable before the

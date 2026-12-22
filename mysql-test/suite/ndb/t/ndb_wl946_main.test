@@ -227,8 +227,16 @@ show create table t1;
 --exec $NDB_RESTORE -b $backup_id_3 -n 2 -r --promote-attributes $NDB_BACKUPS-$backup_id_3 >> $NDB_TOOLS_OUTPUT
 
 --echo # check contents
-# replace fraction .000123 by .123
-select count(*), sum(crc32(replace(concat(a,b,c,d,e,f),".000","."))) from t1;
+# the promoted fraction .123 is .123000
+select count(*) from t1 where microsecond(d) % 1000 != 0 or microsecond(e) % 1000 != 0 or microsecond(f) % 1000 != 0;
+# without the last three digits it is the contents with prec 3,
+# the checksum is taken as for the contents truncated to prec 3 above
+create temporary table t1tmp (
+  x char(255)
+) engine=myisam;
+insert into t1tmp select concat(a,b,c,left(d,length(d)-3),left(e,length(e)-3),left(f,length(f)-3)) from t1;
+select count(*), sum(crc32(x)) from t1tmp;
+drop table t1tmp;
 
 --echo # drop table prec 6
 drop table t1;

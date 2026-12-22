@@ -72,19 +72,32 @@ class DictionaryImpl implements com.mysql.clusterj.core.store.Dictionary {
         this.defaultDatabase = defaultDatabase;
     }
 
+    /** NDB error "No such table existed", the result of a lookup by name
+     * of a table that is not in the dictionary.
+     */
+    private static final int NO_SUCH_TABLE = 723;
+
     public Table getTable(String tableName) {
         TableConst ndbTable = ndbDictionary.getTable(tableName);
         if (ndbTable == null) {
             NdbErrorConst error = ndbDictionary.getNdbError();
-            if (error.code() != 0) {
+            int code = error.code();
+            if (code != 0 && code != NO_SUCH_TABLE) {
+                // Any other error, a cluster failure for example, is reported
+                // at once. A missing table falls through to the second lookup.
                 Utility.throwError(null, error, tableName);
             }
 
             // try the lower case table name
             ndbTable = ndbDictionary.getTable(tableName.toLowerCase());
-            error = ndbDictionary.getNdbError();
-            if (error.code() != 0) {
-                Utility.throwError(null, error, tableName);
+            if (ndbTable == null) {
+                // Look at the error only when the table was not found: a
+                // lookup that the NDB API answers from its dictionary cache
+                // leaves the error of the first lookup in place.
+                error = ndbDictionary.getNdbError();
+                if (error.code() != 0) {
+                    Utility.throwError(null, error, tableName);
+                }
             }
         }
         if (ndbTable == null) {
