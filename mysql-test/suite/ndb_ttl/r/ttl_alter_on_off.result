@@ -62,19 +62,19 @@ v	n	sum_a	blob_a	blob_b	blob_c
 2	8	100	0	8	0
 # Scans that find the expired rows 17-24. The first two take no locks:
 # they do not read the blob, which needs a lock
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
 n	sum_a	sum_v
 16	136	24
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
 n	sum_a	sum_v
 16	136	24
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR SHARE;
 n	sum_a	sum_v
 16	136	24
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR UPDATE;
 n	sum_a	sum_v
 16	136	24
@@ -144,11 +144,11 @@ v	n	sum_a	blob_a	blob_b	blob_c
 2	8	100	0	8	0
 3	8	164	0	0	8
 # Scans without locks that find the expired row 25
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
 n	sum_a	sum_v
 24	300	48
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
 FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
 n	sum_a	sum_v
 24	300	48

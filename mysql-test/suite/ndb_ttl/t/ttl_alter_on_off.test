@@ -24,6 +24,10 @@
 #
 # Column v tells who wrote the row: 1 the first insert, 2 and 3 an insert
 # over an expired row, 9 an insert that must fail.
+#
+# The scans use COUNT(v). Without WHERE and GROUP BY, MySQL takes COUNT(*)
+# from the row counts of the fragments and not from the scan, also when the
+# scan is done for a SUM. Those counts include expired rows.
 # --------------------------------------------------------------------------
 
 --source include/have_ndb.inc
@@ -97,13 +101,13 @@ eval $check_t1;
 
 --echo # Scans that find the expired rows 17-24. The first two take no locks:
 --echo # they do not read the blob, which needs a lock
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR SHARE;
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v) FOR UPDATE;
 
 --echo # Key reads of an expired row and of a row that was written over
@@ -152,9 +156,9 @@ INSERT INTO t1
 eval $check_t1;
 
 --echo # Scans without locks that find the expired row 25
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 IGNORE INDEX (PRIMARY, uk_u, ix_v);
-SELECT COUNT(*) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v) AS sum_v
   FROM t1 FORCE INDEX (ix_v) WHERE v > 0;
 
 DROP TABLE t1;
