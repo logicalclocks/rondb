@@ -29,18 +29,19 @@
 # The node that has been running for the longest time is the master, so
 # phase 1 is what happens in a rolling upgrade and phase 2 in a downgrade.
 #
-# Phase 1 and 2 change the TTL of t1, turn it off and on, add a column to t1
-# and add partitions to t2. Phase 2 also adds partitions to t3, which has 300
-# columns. Its definition is above 7400 words, so the signal is sent in
-# fragments, and 14 words do not fit. Phase 1 can not do that: the old master
-# would stop, which is what the shorter signal fixes.
+# Phase 1 and 2 change the TTL of t1, turn it off and on, and add a column to
+# t1. They add partitions to t2, and turn its TTL off and on. Phase 2 also
+# adds partitions to t3, which has 300 columns. Its definition is above 7400
+# words, so the signal is sent in fragments, and 14 words do not fit. Phase 1
+# can not do that: the old master would stop, which is what the shorter
+# signal fixes.
 #
 # After each phase one node is stopped and all rows are read from the other
 # one: from the new node after phase 1, from the old node after phase 2.
 #
 # The expired rows of t2 are counted with a DELETE that sees them and is
-# rolled back. TTL can not be turned off in place for t2: mysqld refuses a
-# change of the table comment when the number of partitions was given.
+# rolled back. That does not alter the table, so it is also done when only
+# one node is started.
 #
 # t1 and t2 are created with TTL. Up to 26.10.3 a data node of the 26.04 and
 # 26.10 series does not handle that TTL is turned on in place for a table

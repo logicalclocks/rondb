@@ -105,6 +105,15 @@ SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
 n	sum_a	correct
 160	12880	160
+# TTL turned off and on for t2
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+200	20100	200
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
 #
 # Phase 2: restart node 2 on the old version, node 1 becomes the master
 #
@@ -194,6 +203,15 @@ n
 200
 ROLLBACK;
 SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# TTL turned off and on for t2
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+200	20100	200
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
 SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
 n	sum_a	correct
 160	12880	160

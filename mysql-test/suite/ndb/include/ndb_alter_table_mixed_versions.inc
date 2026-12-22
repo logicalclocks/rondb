@@ -67,3 +67,8 @@ SELECT ROW_COUNT() AS n;
 ROLLBACK;
 SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
 eval $check_t2;
+--echo # TTL turned off and on for t2
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+eval $check_t2;
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+eval $check_t2;
