@@ -1262,6 +1262,73 @@ static bool ndb_import_csv_parse_date(const NdbImportCsv::Attr &attr,
   return true;
 }
 
+/*
+ * Takes the fraction read from the CSV file, 'digits' digits of it and
+ * at most 6, to the fraction of a column of precision 'prec', which is
+ * in units of 10^-prec.  Fewer digits than 'prec' are scaled up.  More
+ * digits are rounded to the nearest value, a half upwards, as mysqld
+ * does in LOAD DATA.  Returns true if the fraction rounded up to a full
+ * second.  The fraction is then 0 and the caller adds the second.
+ */
+static bool ndb_import_csv_round_fraction(uint &fraction, uint digits,
+                                          uint prec) {
+  static const uint pow10[1 + 6] = {1, 10, 100, 1000, 10000, 100000, 1000000};
+  require(digits <= 6 && prec <= 6);
+  if (digits <= prec) {
+    fraction *= pow10[prec - digits];
+    return false;
+  }
+  const uint unit = pow10[digits - prec];
+  fraction = (fraction + unit / 2) / unit;
+  if (fraction < pow10[prec]) return false;
+  fraction = 0;
+  return true;
+}
+
+/*
+ * Adds the second of a fraction that rounded up to a full second.
+ * Returns false if there is no next day to move to: the date is not a
+ * date of the calendar, or the next day is past year 9999.
+ */
+static bool ndb_import_csv_datetime2_add_second(NdbSqlUtil::Datetime2 &s) {
+  static const uint days_in_month[12] = {31, 28, 31, 30, 31, 30,
+                                         31, 31, 30, 31, 30, 31};
+  if (s.second < 59) {
+    s.second++;
+    return true;
+  }
+  s.second = 0;
+  if (s.minute < 59) {
+    s.minute++;
+    return true;
+  }
+  s.minute = 0;
+  if (s.hour < 23) {
+    s.hour++;
+    return true;
+  }
+  s.hour = 0;
+  if (s.month < 1 || s.month > 12) return false;
+  uint days = days_in_month[s.month - 1];
+  // year 0 is not a leap year in mysqld
+  if (s.month == 2 && s.year % 4 == 0 &&
+      (s.year % 100 != 0 || (s.year % 400 == 0 && s.year != 0)))
+    days = 29;
+  if (s.day < 1 || s.day > days) return false;
+  if (s.day < days) {
+    s.day++;
+    return true;
+  }
+  s.day = 1;
+  if (s.month < 12) {
+    s.month++;
+    return true;
+  }
+  s.month = 1;
+  s.year++;
+  return s.year <= 9999;
+}
+
 static bool ndb_import_csv_parse_time2(const NdbImportCsv::Attr &attr,
                                        const char *datac, NdbSqlUtil::Time2 &s,
                                        Ndb_import_csv_error &csv_error) {
@@ -1364,7 +1431,20 @@ static bool ndb_import_csv_parse_time2(const NdbImportCsv::Attr &attr,
     while (isdigit(*p)) s.fraction = 10 * s.fraction + (*p++ - '0');
     if (p - q <= 6) {
       uint n = p - q;
-      while (n++ < attr.m_precision) s.fraction *= 10;
+      if (ndb_import_csv_round_fraction(s.fraction, n, attr.m_precision)) {
+        // the fraction rounded up to a full second
+        if (s.second < 59)
+          s.second++;
+        else {
+          s.second = 0;
+          if (s.minute < 59)
+            s.minute++;
+          else {
+            s.minute = 0;
+            s.hour++;
+          }
+        }
+      }
     } else {
       csv_error = ndb_import_csv_error[Ndb_import_csv_error::Format_error];
       csv_error.error_line = __LINE__;
@@ -1537,7 +1617,12 @@ static bool ndb_import_csv_parse_datetime2(const NdbImportCsv::Attr &attr,
     while (isdigit(*p)) s.fraction = 10 * s.fraction + (*p++ - '0');
     if (p - q <= 6) {
       uint n = p - q;
-      while (n++ < attr.m_precision) s.fraction *= 10;
+      if (ndb_import_csv_round_fraction(s.fraction, n, attr.m_precision) &&
+          !ndb_import_csv_datetime2_add_second(s)) {
+        csv_error = ndb_import_csv_error[Ndb_import_csv_error::Value_error];
+        csv_error.error_line = __LINE__;
+        return false;
+      }
     } else {
       csv_error = ndb_import_csv_error[Ndb_import_csv_error::Format_error];
       csv_error.error_line = __LINE__;
@@ -2752,6 +2837,134 @@ static int testinput2() {
   return 0;
 }
 
+// The fraction of a time value: fewer digits than the precision of the
+// column are scaled up, more digits are rounded as mysqld rounds them.
+
+struct MyTime2 {
+  uint prec;
+  const char *buf;
+  uint hour, minute, second, fraction;
+};
+
+static const MyTime2 mytime2list[] = {
+    {3, "10:11:12", 10, 11, 12, 0},
+    {3, "10:11:12.1", 10, 11, 12, 100},
+    {3, "10:11:12.123", 10, 11, 12, 123},
+    {3, "10:11:12.1234", 10, 11, 12, 123},
+    {3, "10:11:12.1235", 10, 11, 12, 124},
+    {3, "10:11:12.123456", 10, 11, 12, 123},
+    {3, "10:11:12.999499", 10, 11, 12, 999},
+    {3, "10:11:12.9995", 10, 11, 13, 0},
+    {3, "10:11:59.9995", 10, 12, 0, 0},
+    {3, "10:59:59.9995", 11, 0, 0, 0},
+    {3, "101159.9995", 10, 12, 0, 0},
+    {0, "10:11:12.4", 10, 11, 12, 0},
+    {0, "10:11:12.5", 10, 11, 13, 0},
+    {0, "10:11:12.499999", 10, 11, 12, 0},
+    {1, "10:11:12.95", 10, 11, 13, 0},
+    {5, "10:11:12.123455", 10, 11, 12, 12346},
+    {6, "10:11:12.12", 10, 11, 12, 120000},
+    {6, "10:11:12.123456", 10, 11, 12, 123456},
+};
+
+static const uint mytime2cnt = sizeof(mytime2list) / sizeof(mytime2list[0]);
+
+struct MyDatetime2 {
+  uint prec;
+  const char *buf;
+  bool ok;
+  uint year, month, day;
+  uint hour, minute, second, fraction;
+};
+
+static const MyDatetime2 mydatetime2list[] = {
+    {3, "2023-05-06 10:11:12.12", true, 2023, 5, 6, 10, 11, 12, 120},
+    {3, "2023-05-06 10:11:12.1235", true, 2023, 5, 6, 10, 11, 12, 124},
+    {3, "2023-05-06 10:11:12.9995", true, 2023, 5, 6, 10, 11, 13, 0},
+    {3, "2023-05-06 10:59:59.9995", true, 2023, 5, 6, 11, 0, 0, 0},
+    {3, "2023-05-06 23:59:59.9995", true, 2023, 5, 7, 0, 0, 0, 0},
+    {3, "2023-04-30 23:59:59.9995", true, 2023, 5, 1, 0, 0, 0, 0},
+    {3, "2023-02-28 23:59:59.9995", true, 2023, 3, 1, 0, 0, 0, 0},
+    {3, "2024-02-28 23:59:59.9995", true, 2024, 2, 29, 0, 0, 0, 0},
+    {3, "2024-02-29 23:59:59.9995", true, 2024, 3, 1, 0, 0, 0, 0},
+    {3, "1900-02-28 23:59:59.9995", true, 1900, 3, 1, 0, 0, 0, 0},
+    {3, "2000-02-28 23:59:59.9995", true, 2000, 2, 29, 0, 0, 0, 0},
+    {0, "2023-12-31 23:59:59.4", true, 2023, 12, 31, 23, 59, 59, 0},
+    {0, "2023-12-31 23:59:59.5", true, 2024, 1, 1, 0, 0, 0, 0},
+    {6, "2023-12-31 23:59:59.999999", true, 2023, 12, 31, 23, 59, 59, 999999},
+    {3, "9999-12-31 23:59:59.9994", true, 9999, 12, 31, 23, 59, 59, 999},
+    // no next day
+    {3, "9999-12-31 23:59:59.9995", false, 0, 0, 0, 0, 0, 0, 0},
+    {3, "2023-00-10 23:59:59.9995", false, 0, 0, 0, 0, 0, 0, 0},
+    {3, "2023-02-30 23:59:59.9995", false, 0, 0, 0, 0, 0, 0, 0},
+};
+
+static const uint mydatetime2cnt =
+    sizeof(mydatetime2list) / sizeof(mydatetime2list[0]);
+
+static int testfraction() {
+  NdbImportUtil util;
+  NdbOut &out = *util.c_log.out;
+  out << "testfraction" << endl;
+  for (uint i = 0; i < mytime2cnt; i++) {
+    const MyTime2 &my = mytime2list[i];
+    out << "time(" << my.prec << ") " << my.buf << endl;
+    UtilAttr attr;
+    attr.m_precision = my.prec;
+    NdbSqlUtil::Time2 s;
+    Ndb_import_csv_error csv_error;
+    require(ndb_import_csv_parse_time2(attr, my.buf, s, csv_error));
+    require(s.sign == 1);
+    require(s.hour == my.hour);
+    require(s.minute == my.minute);
+    require(s.second == my.second);
+    require(s.fraction == my.fraction);
+    // the value survives the format of the column
+    uchar val[6];
+    NdbSqlUtil::Time2 s2;
+    NdbSqlUtil::pack_time2(s, val, my.prec);
+    NdbSqlUtil::unpack_time2(s2, val, my.prec);
+    require(s2.hour == my.hour);
+    require(s2.minute == my.minute);
+    require(s2.second == my.second);
+    require(s2.fraction == my.fraction);
+  }
+  for (uint i = 0; i < mydatetime2cnt; i++) {
+    const MyDatetime2 &my = mydatetime2list[i];
+    out << "datetime(" << my.prec << ") " << my.buf << endl;
+    UtilAttr attr;
+    attr.m_precision = my.prec;
+    NdbSqlUtil::Datetime2 s;
+    Ndb_import_csv_error csv_error;
+    bool ok = ndb_import_csv_parse_datetime2(attr, my.buf, s, csv_error);
+    require(ok == my.ok);
+    if (!ok) {
+      require(csv_error.error_code == Ndb_import_csv_error::Value_error);
+      continue;
+    }
+    require(s.year == my.year);
+    require(s.month == my.month);
+    require(s.day == my.day);
+    require(s.hour == my.hour);
+    require(s.minute == my.minute);
+    require(s.second == my.second);
+    require(s.fraction == my.fraction);
+    // the value survives the format of the column
+    uchar val[8];
+    NdbSqlUtil::Datetime2 s2;
+    NdbSqlUtil::pack_datetime2(s, val, my.prec);
+    NdbSqlUtil::unpack_datetime2(s2, val, my.prec);
+    require(s2.year == my.year);
+    require(s2.month == my.month);
+    require(s2.day == my.day);
+    require(s2.hour == my.hour);
+    require(s2.minute == my.minute);
+    require(s2.second == my.second);
+    require(s2.fraction == my.fraction);
+  }
+  return 0;
+}
+
 static int testmain() {
   ndb_init();
 #ifdef VM_TRACE
@@ -2760,6 +2973,7 @@ static int testmain() {
 #endif
   if (testinput1() != 0) return -1;
   if (testinput2() != 0) return -1;
+  if (testfraction() != 0) return -1;
   return 0;
 }
 

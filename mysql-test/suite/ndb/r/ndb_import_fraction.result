@@ -1,0 +1,39 @@
+# ndb_import of time values that have more fraction digits than the
+# column. They are rounded to the precision of the column, as LOAD
+# DATA does.
+create table t1 (
+a int primary key,
+t0 time not null,
+t3 time(3) not null,
+t5 time(5) not null,
+d0 datetime not null,
+d3 datetime(3) not null,
+s0 timestamp not null,
+s3 timestamp(3) not null
+) engine=ndb;
+create table t1ver like t1;
+select * from t1 order by a;
+a	t0	t3	t5	d0	d3	s0	s3
+1	10:11:12	10:11:12.123	10:11:12.12346	2023-05-06 10:11:12	2023-05-06 10:11:12.123	2023-05-06 10:11:12	2023-05-06 10:11:12.123
+2	10:11:13	10:11:12.500	10:11:12.50000	2023-05-06 10:11:13	2023-05-06 10:11:12.500	2023-05-06 10:11:13	2023-05-06 10:11:12.500
+3	10:11:12	10:11:12.500	10:11:12.49990	2023-05-06 10:11:12	2023-05-06 10:11:12.500	2023-05-06 10:11:12	2023-05-06 10:11:12.500
+4	11:00:00	11:00:00.000	10:59:59.99950	2024-01-01 00:00:00	2024-01-01 00:00:00.000	2024-01-01 00:00:00	2024-01-01 00:00:00.000
+5	24:00:00	24:00:00.000	24:00:00.00000	2024-02-29 00:00:00	2024-02-29 00:00:00.000	2024-02-29 00:00:00	2024-02-29 00:00:00.000
+6	00:00:00	00:00:00.000	00:00:00.00040	2023-05-06 00:00:00	2023-05-06 00:00:00.000	2023-05-06 00:00:00	2023-05-06 00:00:00.000
+7	10:11:12	10:11:12.000	10:11:12.00000	2023-05-06 10:11:12	2023-05-06 10:11:12.000	2023-05-06 10:11:12	2023-05-06 10:11:12.000
+8	10:11:12	10:11:12.100	10:11:12.10000	2023-05-06 10:11:12	2023-05-06 10:11:12.100	2023-05-06 10:11:12	2023-05-06 10:11:12.100
+# the same as LOAD DATA gave
+select count(*) from t1 x, t1ver y where x.a = y.a and x.t0 = y.t0 and x.t3 = y.t3 and x.t5 = y.t5 and x.d0 = y.d0 and x.d3 = y.d3 and x.s0 = y.s0 and x.s3 = y.s3;
+count(*)
+8
+# A value that rounds up past the last day of year 9999 is rejected
+create table t2 (
+a int primary key,
+d3 datetime(3) not null
+) engine=ndb;
+include/assert_grep.inc [The row with no next day to round up to is rejected]
+select * from t2 order by a;
+a	d3
+1	9999-12-31 23:59:59.999
+3	9999-12-31 00:00:00.000
+drop table t1, t1ver, t2;
