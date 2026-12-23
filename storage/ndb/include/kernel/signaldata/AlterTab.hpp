@@ -33,13 +33,21 @@
 
 struct AlterTabReq {
   /*
-   * The first SignalLength words are also what DBDICT sends between the
-   * nodes as part of SCHEMA_TRANS_IMPL_REQ when it parses an alter table,
-   * so that length must not change. ttlUnitsPerSec comes after them: each
-   * DBDICT sets it from the table definition it parses, and it is sent
-   * only within a node, to DBLQH and DBTUP, with the prepare of an alter
-   * that changes the TTL of the table.
+   * The first SignalLengthTransImpl words are what DBDICT sends between the
+   * nodes as part of SCHEMA_TRANS_IMPL_REQ when it parses an alter table.
+   * That signal has up to two sections and is fragmented when the table
+   * definition is large, which leaves room for exactly 12 words here (see
+   * the static_assert at AlterTableRec::g_opInfo in Dbdict.cpp). One more
+   * section does not give more room: a section takes two of the 25 words
+   * in a fragmented signal.
+   *
+   * The TTL words come after them. Each DBDICT sets them from the table
+   * definition it parses, which is the same in all nodes, and they are sent
+   * only within a node: the TTL seconds and column in every signal, the
+   * units per second to DBLQH and DBTUP with the prepare of an alter that
+   * changes the TTL of the table.
    */
+  static constexpr Uint32 SignalLengthTransImpl = 12;
   static constexpr Uint32 SignalLength = 14;
   static constexpr Uint32 SignalLengthWithTTLUnits = 15;
 

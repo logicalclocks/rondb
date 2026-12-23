@@ -220,9 +220,7 @@ ALTER TABLE t3 PARTITION BY KEY () PARTITIONS 3;
 ALTER TABLE t3 PARTITION BY KEY (b);
 
 # Making a PARTITION_HASH table fully replicated is rejected.
-# Use t2 (default partitioning): on t3 the explicit PARTITIONS 8 gives
-# PARTITION_BALANCE=SPECIFIC, so a comment-changing alter is stopped by the
-# PARTITION_BALANCE merge check before PARTITION_HASH validation is reached.
+# Use t2, which has default partitioning.
 --error ER_ILLEGAL_HA_CREATE_OPTION
 ALTER TABLE t2 COMMENT="NDB_TABLE=FULLY_REPLICATED=1,PARTITION_HASH=2:0:1";
 
