@@ -71,10 +71,13 @@ bool ndb_get_table_statistics(THD *thd, Ndb *ndb,
   @param[out] ndb_err        The NDB error which caused function to fail
   @param[out] commit_count   Pointer to variable where to return the commit
                              count for the table.
+  @param is_applier          The caller is a replica applier, which must not be
+                             stopped by a rate limit
 
   @return false on success
 */
 bool ndb_get_table_commit_count(Ndb *ndb, const NdbDictionary::Table *ndbtab,
-                                NdbError &ndb_error, Uint64 *commit_count);
+                                NdbError &ndb_error, Uint64 *commit_count,
+                                bool is_applier);
 
 #endif

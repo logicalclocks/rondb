@@ -354,6 +354,7 @@ NdbTransaction::NdbTransaction(Ndb *aNdb)
       //
       m_tcRef(numberToRef(DBTC, 0)),
       m_enable_schema_obj_owner_check(false),
+      m_replica_applier(false),
       m_user_id(RNIL),
       m_user_id_version(0),
       m_current_username_len(0),
@@ -409,6 +410,9 @@ int NdbTransaction::init() {
   m_user_id_version       = 0;
   m_current_username      = nullptr;
   m_current_username_len  = 0;
+
+  /* Pooled as well, the next transaction need not be a replica applier */
+  m_replica_applier       = false;
 
   theFirstOpInList	  = nullptr;
   theLastOpInList	  = nullptr;

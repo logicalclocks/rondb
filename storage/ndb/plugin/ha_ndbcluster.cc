@@ -6544,8 +6544,8 @@ int ha_ndbcluster::Copying_alter::save_commit_count(
     Thd_ndb *thd_ndb, const NdbDictionary::Table *ndbtab) {
   NdbError ndb_err;
   Uint64 commit_count;
-  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err,
-                                 &commit_count)) {
+  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err, &commit_count,
+                                 thd_ndb->get_applier() != nullptr)) {
     return ndb_to_mysql_error(&ndb_err);
   }
 
@@ -6559,8 +6559,8 @@ int ha_ndbcluster::Copying_alter::check_saved_commit_count(
     Thd_ndb *thd_ndb, const NdbDictionary::Table *ndbtab) const {
   NdbError ndb_err;
   Uint64 commit_count;
-  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err,
-                                 &commit_count)) {
+  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err, &commit_count,
+                                 thd_ndb->get_applier() != nullptr)) {
     return ndb_to_mysql_error(&ndb_err);
   }
 
@@ -7791,6 +7791,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_row(
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 
@@ -7824,6 +7828,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_key(uint index_num,
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 
@@ -7856,6 +7864,10 @@ NdbTransaction *ha_ndbcluster::start_transaction(int &error) {
         return nullptr;
       }
     }
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
   ERR_SET(m_thd_ndb->ndb->getNdbError(), error);
@@ -7880,6 +7892,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_part_id(Uint32 part_id,
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 

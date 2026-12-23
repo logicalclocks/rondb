@@ -33,6 +33,7 @@
 #include "storage/ndb/include/ndbapi/NdbTransaction.hpp"
 #include "storage/ndb/plugin/ndb_sleep.h"
 #include "storage/ndb/plugin/ndb_thd.h"
+#include "storage/ndb/plugin/ndb_thd_ndb.h"
 
 // Empty mask for reading no attributes using NdbRecord, will be initialized
 // to all zeros by linker.
@@ -86,6 +87,11 @@ bool ndb_get_table_statistics(THD *thd, Ndb *ndb,
     if ((trans = ndb->startTransaction(ndbtab)) == nullptr) {
       ndb_error = ndb->getNdbError();
       goto retry;
+    }
+    if (get_thd_ndb(thd)->get_applier()) {
+      // The applier must be able to open tables although the database is
+      // overloaded
+      trans->setReplicaApplier();
     }
 
     NdbScanOperation::ScanOptions options;
@@ -184,7 +190,8 @@ bool ndb_get_table_statistics(THD *thd, Ndb *ndb,
 }
 
 bool ndb_get_table_commit_count(Ndb *ndb, const NdbDictionary::Table *ndbtab,
-                                NdbError &ndb_error, Uint64 *commit_count) {
+                                NdbError &ndb_error, Uint64 *commit_count,
+                                bool is_applier) {
   DBUG_TRACE;
 
   Uint64 fragment_commit_count;
@@ -225,6 +232,7 @@ bool ndb_get_table_commit_count(Ndb *ndb, const NdbDictionary::Table *ndbtab,
       ndb_error = isolNdb.getNdbError();
       goto retry;
     }
+    if (is_applier) trans->setReplicaApplier();
 
     NdbScanOperation::ScanOptions options;
     options.optionsPresent = NdbScanOperation::ScanOptions::SO_BATCH |

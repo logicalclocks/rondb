@@ -3314,6 +3314,11 @@ private:
     return LqhKeyReq::getNrCopyFlag(m_tc_connect_ptr.p->reqinfo) |
            c_executing_redo_log;
   }
+  /* Is the key operation being executed sent by a replica applier */
+  bool is_replica_applier_op() const {
+    return (m_tc_connect_ptr.p->m_flags &
+            TcConnectionrec::OP_REPLICA_APPLIER) != 0;
+  }
  private:
   BLOCK_DEFINES(Dblqh);
 

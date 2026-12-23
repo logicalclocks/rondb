@@ -10120,8 +10120,8 @@ void Dblqh::execLQHKEYREQ(Signal *signal) {
   if (refToMain(regTcPtr->clientBlockref) != getRESTORE())
   {
     if (unlikely(tabptr.p->databaseRecord != RNIL64 &&
-                ((regTcPtr->m_flags | TcConnectionrec::OP_REPLICA_APPLIER) !=
-                 TcConnectionrec::OP_REPLICA_APPLIER) &&
+                ((regTcPtr->m_flags & TcConnectionrec::OP_REPLICA_APPLIER) ==
+                 0) &&
                 ((op == ZWRITE) || (op == ZINSERT) || (op == ZUPDATE)) &&
                 (refToNode(senderRef != getOwnNodeId() ||
                  refToMain(senderRef == DBTC)))))
@@ -13264,6 +13264,15 @@ void Dblqh::packLqhkeyreqLab(Signal *signal,
    * and backup replicas.
    */
   LqhKeyReq::setTTLOnlyExpiredFlag(Treqinfo, regTcPtr->ttl_only_expired);
+
+  /**
+   * The quota is checked in all replicas, so all of them must know that this
+   * is a replica applier. Use m_flags, the bit in reqinfo can be junk if DBTC
+   * is in a node with an older version.
+   */
+  LqhKeyReq::setReplicaApplierFlag(
+      Treqinfo,
+      (regTcPtr->m_flags & TcConnectionrec::OP_REPLICA_APPLIER) != 0);
 
 #ifdef VM_TRACE
   if (LqhKeyReq::getRowidFlag(Treqinfo)) {
