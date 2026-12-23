@@ -1,0 +1,6 @@
+!include suite/ndb/my_4rpl.cnf
+
+[cluster_config.1]
+# With the default StopOnError=1 a data node that dies unexpectedly stays
+# down, and the test cannot bring the cluster back.
+StopOnError=0

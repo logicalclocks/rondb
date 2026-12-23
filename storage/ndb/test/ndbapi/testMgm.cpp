@@ -33,6 +33,7 @@
 #include <NdbRestarter.hpp>
 #include <signaldata/EventReport.hpp>
 #include "../../src/mgmapi/mgmapi_internal.h"
+#include "../../src/mgmsrv/ndb_mgmd_error.h"
 #include "NdbMgmd.hpp"
 #include "util/TlsKeyManager.hpp"
 #include "util/require.h"
@@ -3322,13 +3323,51 @@ static int runCheckClusterStarted(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
-static int runGracefulStopRestartNodesInNG0(NDBT_Context *ctx,
-                                            NDBT_Step *step) {
+/**
+ * Stop a node gracefully and leave it not started, retrying in the same way
+ * as an operator or a script has to.
+ *
+ * The cluster lets one node at a time stop gracefully. A node that has to
+ * wait for longer than GracefulShutdownTimeout gives up its stop, remains
+ * started and reports NODE_SHUTDOWN_PERMISSION_TIMEOUT, which asks for a
+ * retry. All other errors are final.
+ *
+ * Returns 0 when the node has stopped, otherwise the error code from the
+ * management server, or -1 if there was none.
+ */
+static int gracefulStopWithRetry(NdbRestarter &restarter, int nodeId,
+                                 int maxAttempts) {
+  int error = -1;
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (restarter.restartOneDbNode(nodeId,
+                                   false,  // initial
+                                   true,   // nostart
+                                   false,  // abort
+                                   false)  // force
+        == 0) {
+      ndbout_c("Node %d stopped gracefully in attempt %d", nodeId, attempt);
+      return 0;
+    }
+
+    // The description is "<error code>-<error text>"
+    const char *desc = ndb_mgm_get_latest_error_desc(restarter.handle);
+    if (sscanf(desc, "%d-", &error) != 1) error = -1;
+    ndbout_c("Node %d not stopped in attempt %d/%d : %s", nodeId, attempt,
+             maxAttempts, desc);
+    if (error != NODE_SHUTDOWN_PERMISSION_TIMEOUT) break;
+  }
+  return error;
+}
+
+static int runGracefulStopNodesInNG0(NDBT_Context *ctx, NDBT_Step *step) {
   /**
    * Find nodes in NG0
    * Decide which one (if any) I will stop
-   * Wait for permission to go
-   * Issue restart command
+   * Wait until all steps are ready to go
+   * Stop my node, retrying for as long as the cluster asks for it
+   *
+   * One node after the other stops, until only one is left. The cluster must
+   * refuse to stop that one, since it would cause a cluster outage.
    */
   NdbRestarter restarter;
   const int numReplicas = restarter.getNumReplicas();
@@ -3358,39 +3397,77 @@ static int runGracefulStopRestartNodesInNG0(NDBT_Context *ctx,
   }
 
   const int myNodeId = ng0members[step->getStepTypeNo()];
-  ndbout_c("Step %u/%u restarting node id %u", stepNo, step->getStepTypeCount(),
+  ndbout_c("Step %u/%u stopping node id %u", stepNo, step->getStepTypeCount(),
            myNodeId);
   ndbout_c("Wait for sync");
   ctx->incProperty("ReplicasReady");
-  ctx->getPropertyWait("ReplicasReady", numReplicas);
-
-  int res = restarter.restartOneDbNode(myNodeId, false, true, false, false);
-
-  ndbout_c("restart node %u result : %d", myNodeId, res);
-
-  if (res == 0) {
-    ctx->incProperty("ReplicasRestarted");
-  } else {
-    ndbout_c("ndb_mgm_restart failed %s %d",
-             ndb_mgm_get_latest_error_msg(restarter.handle),
-             ndb_mgm_get_latest_error(restarter.handle));
-    if (res == -2) {
-      // Timeout, unknown state of restart
-      return NDBT_FAILED;
-    }
+  if (ctx->getPropertyWait("ReplicasReady", numReplicas)) {
+    // Another step failed
+    return NDBT_FAILED;
   }
 
+  /**
+   * The last node waits for all others to stop, which takes some 15 seconds
+   * each. Allow for twice GracefulShutdownTimeout (27 seconds) per replica.
+   */
+  const int error = gracefulStopWithRetry(restarter, myNodeId, 2 * numReplicas);
+  if (error == 0) {
+    ctx->incProperty("ReplicasStopped");
+    return NDBT_OK;
+  }
+  if (error == NODE_SHUTDOWN_WOULD_CAUSE_SYSTEM_CRASH) {
+    ctx->setProperty("RefusedNodeId", Uint32(myNodeId));
+    ctx->incProperty("ReplicasRefused");
+    return NDBT_OK;
+  }
+
+  ndbout_c("Failed - unexpected error %d when stopping node %d", error,
+           myNodeId);
+  return NDBT_FAILED;
+}
+
+static int runCheckLastReplicaRefused(NDBT_Context *ctx, NDBT_Step *step) {
+  const int replicas = ctx->getProperty("ReplicasReady");
+  const int stopped = ctx->getProperty("ReplicasStopped");
+  const int refused = ctx->getProperty("ReplicasRefused");
+  ndbout_c("Replicas %d, stopped %d, refused %d", replicas, stopped, refused);
+  if (stopped != replicas - 1 || refused != 1) {
+    ndbout_c("Failed - expected all replicas but one to stop");
+    return NDBT_FAILED;
+  }
+
+  NdbRestarter restarter;
+  const int refusedNodeId = ctx->getProperty("RefusedNodeId");
+  if (restarter.waitNodesStarted(&refusedNodeId, 1) != 0) {
+    ndbout_c("Failed - node %d was refused to stop, but is not started",
+             refusedNodeId);
+    return NDBT_FAILED;
+  }
   return NDBT_OK;
 }
 
-static int runCheckOutcome(NDBT_Context *ctx, NDBT_Step *step) {
+static int runGracefulStopLastReplica(NDBT_Context *ctx, NDBT_Step *step) {
+  /**
+   * The last replica can stop as soon as the others are back, so that is
+   * what an operator has to do to get all of them stopped.
+   */
+  NdbRestarter restarter;
+  const int nodeId = ctx->getProperty("RefusedNodeId");
   const int replicas = ctx->getProperty("ReplicasReady");
-  const int replicasRestarted = ctx->getProperty("ReplicasRestarted");
-  ndbout_c("Replicas %u, replicas restarted %u", replicas, replicasRestarted);
-  if (replicasRestarted != replicas - 1) {
-    ndbout_c("Failed - wrong number of replicas successfully restarted");
+
+  ndbout_c("Starting the stopped nodes, to be able to stop node %d", nodeId);
+  if (restarter.startAll() != 0 || restarter.waitClusterStarted() != 0) {
+    ndbout_c("Failed - the stopped nodes did not start");
     return NDBT_FAILED;
   }
+
+  const int error = gracefulStopWithRetry(restarter, nodeId, 2 * replicas);
+  if (error != 0) {
+    ndbout_c("Failed - error %d when stopping last node %d", error, nodeId);
+    return NDBT_FAILED;
+  }
+
+  ndbout_c("All %d replicas have been stopped gracefully", replicas);
   return NDBT_OK;
 }
 
@@ -3595,11 +3672,13 @@ TESTCASE("TestConnectionFailure",
   FINALIZER(runCheckClusterStarted);
 }
 TESTCASE("TestConcurrentGracefulStop",
-         "Test that concurrent single node graceful stops do not "
-         "succeed.") {
+         "Test that concurrent single node graceful stops are serialised, "
+         "that the last replica is refused to stop, and that all replicas "
+         "can be stopped by retrying and starting the stopped ones again.") {
   INITIALIZER(runCheckClusterStarted);
-  STEPS(runGracefulStopRestartNodesInNG0, 4);
-  VERIFIER(runCheckOutcome);
+  STEPS(runGracefulStopNodesInNG0, 4);
+  VERIFIER(runCheckLastReplicaRefused);
+  VERIFIER(runGracefulStopLastReplica);
   FINALIZER(runStartNodes);
 }
 TESTCASE("TestReportCommandsRestart",

@@ -1,0 +1,17 @@
+# Concurrent graceful stops of all replicas in a node group
+#
+# Runs TestConcurrentGracefulStop from the testMgm NDBT program against a
+# cluster with four replicas. ndb.test_mgm runs all of testMgm, but only
+# with two replicas.
+#
+# The cluster lets one data node at a time stop gracefully. With four
+# replicas the third node has to wait for two complete stops, which takes
+# longer than GracefulShutdownTimeout. The node then gives up its stop with
+# error 5029, and whoever asked for the stop has to retry. With two
+# replicas no node has to wait for more than one stop.
+
+--source include/have_ndb.inc
+
+let NDBAPITEST_NAME=testMgm;
+let NDBAPITEST_ARGS=-n TestConcurrentGracefulStop;
+--source suite/ndb/include/run_ndbapitest.inc
