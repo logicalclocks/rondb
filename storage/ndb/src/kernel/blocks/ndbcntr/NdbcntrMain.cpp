@@ -5463,9 +5463,10 @@ bool Ndbcntr::use_early_stop_permission() const {
 }
 
 void Ndbcntr::request_stop_permission(Signal *signal) {
+  c_stopRec.m_stop_perm_request_id++;
   StopPermReq *req = (StopPermReq *)&signal->theData[0];
   req->senderRef = reference();
-  req->senderData = 12;
+  req->senderData = c_stopRec.m_stop_perm_request_id;
   sendSignal(DBDIH_REF, GSN_STOP_PERM_REQ, signal, StopPermReq::SignalLength,
              JBB);
   c_stopRec.m_stop_perm = StopRecord::SP_REQUESTED;
@@ -5500,9 +5501,24 @@ void Ndbcntr::execSTOP_PERM_REF(Signal *signal) {
 
   const StopPermRef *const ref = (StopPermRef *)&signal->theData[0];
   const Uint32 errorCode = ref->errorCode;
+  const Uint32 requestId = ref->senderData;
 
   if (c_stopRec.stopReq.senderRef == 0) {
     jam();
+    return;
+  }
+
+  if (c_stopRec.m_stop_perm != StopRecord::SP_REQUESTED ||
+      requestId != c_stopRec.m_stop_perm_request_id) {
+    jam();
+    /**
+     * Two requests were on their way, one of this stop and one left over
+     * from a stop that was given up just before it. Either this is the
+     * answer to the old one, or the old one was granted and DIH refuses the
+     * other since this node is already stopping. Do not retry it, and in
+     * particular keep the permission: the node would ask for it again and
+     * be refused because of itself, for ever.
+     */
     return;
   }
 
@@ -5537,7 +5553,7 @@ void Ndbcntr::execSTOP_PERM_REF(Signal *signal) {
      */
     StopPermReq *req = (StopPermReq *)&signal->theData[0];
     req->senderRef = reference();
-    req->senderData = 12;
+    req->senderData = c_stopRec.m_stop_perm_request_id;
     sendSignalWithDelay(DBDIH_REF, GSN_STOP_PERM_REQ, signal, 100,
                         StopPermReq::SignalLength);
     return;
@@ -5576,6 +5592,10 @@ void Ndbcntr::execSTOP_PERM_CONF(Signal *signal) {
     return;
   }
 
+  /**
+   * Also valid when it answers a request left over from an earlier stop,
+   * the permission is for the node. See execSTOP_PERM_REF().
+   */
   c_stopRec.m_stop_perm = StopRecord::SP_GRANTED;
 
   if (getNodeState().startLevel != NodeState::SL_STARTED) {

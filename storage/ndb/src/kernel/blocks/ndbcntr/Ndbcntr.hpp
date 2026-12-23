@@ -554,6 +554,7 @@ class Ndbcntr : public SimulatedBlock {
       stopReq.senderRef = 0;
       m_stop_perm = SP_NONE;
       m_stop_perm_polling = false;
+      m_stop_perm_request_id = 0;
       m_stop_perm_ref_logged = false;
     }
 
@@ -581,6 +582,14 @@ class Ndbcntr : public SimulatedBlock {
      * than starting a second one.
      */
     bool m_stop_perm_polling;
+
+    /**
+     * Sent as senderData in STOP_PERM_REQ, a new one for each stop attempt.
+     * When a stop is given up, its last request may still wait in the delay
+     * queue. If a new stop begins before that one is answered, the refusal
+     * of the old request must not be taken for one of the new stop.
+     */
+    Uint32 m_stop_perm_request_id;
 
     /**
      * A refusal is retried every 100 ms, so only the first one of a stop
