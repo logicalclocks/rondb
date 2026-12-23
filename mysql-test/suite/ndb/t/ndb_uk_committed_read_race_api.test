@@ -1,0 +1,25 @@
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+# NDBT uses uppercase TEST_DB. On a case-insensitive filesystem, CREATE
+# and DROP can use different schema-distribution keys and replay can
+# recreate the database during a later mysqld restart.
+--source include/have_case_sensitive_file_system.inc
+
+# Runs the NDB API test case UkCommittedReadCommitRace against the MTR
+# cluster: when the base row of a committed unique index row has not
+# committed yet (error insert 5160 delays user table commits), a committed
+# read through the unique hash index gives temporary error 627 instead of
+# "no row".
+#
+# The test cases for these reads that need no error insert run in
+# ndb_uk_committed_read_api.
+#
+# The test program creates and drops its own index on table T1 in TEST_DB.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n UkCommittedReadCommitRace T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc
