@@ -1,0 +1,38 @@
+--source include/have_ndb.inc
+--source include/have_binlog_format_mixed_or_row.inc
+--source suite/ndb_rpl/ndb_rpl_init_source_replica.inc
+
+# A quota in a replica cluster must not stop the replication.
+#
+# The source cluster has no quotas. The replica cluster has a quota that is
+# much smaller than what is replicated to it. The replica applier must still
+# apply everything, but other writes in the replica cluster must be rejected.
+#
+# The errors are temporary errors. If the applier gets them it retries the
+# transaction and then stops, since the quota is still exceeded. The test then
+# fails when it waits for the replica cluster.
+
+--echo #
+--echo # 1. Rate limit in the replica cluster.
+--echo #
+# The limit is in microseconds of usage per second, and a write costs at least
+# 4 in each replica. All requests are rejected when the usage is 60 times the
+# limit, and with this limit it takes minutes until they are accepted again.
+let $quota_db = quota_db1;
+let $quota_option = --rate-per-sec=1;
+let $row_size = 100;
+let $check_delete = 1;
+--source suite/ndb_rpl/t/ndb_rpl_database_quota.inc
+
+--echo #
+--echo # 2. Memory quota in the replica cluster.
+--echo #
+# Rows of this size need a 32 kB page each. The first 150 rows use more than
+# twice the quota.
+let $quota_db = quota_db2;
+let $quota_option = --in-memory-size=2;
+let $row_size = 19000;
+let $check_delete = 0;
+--source suite/ndb_rpl/t/ndb_rpl_database_quota.inc
+
+--source include/rpl/deinit.inc

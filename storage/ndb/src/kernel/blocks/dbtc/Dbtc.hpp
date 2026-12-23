@@ -2133,6 +2133,8 @@ class Dbtc : public SimulatedBlock {
     bool m_scan_dist_key_interval_flag;
     bool m_scan_dist_key_part_id_flag;
     bool m_par_ordered_scan_flag;
+    /* Scan in a replica applier transaction, never stopped by a rate limit */
+    bool m_is_replica_applier;
     Uint32 m_scan_dist_key;
     Uint32 m_read_any_node;
     NDB_TICKS m_start_ticks;

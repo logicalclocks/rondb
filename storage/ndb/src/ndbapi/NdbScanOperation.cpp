@@ -2783,6 +2783,15 @@ int NdbScanOperation::prepareSendScan(Uint32 /*aTC_ConnectPtr*/,
       req->storedProcId,
       (m_pruneState == SPS_FIXED) && m_pruningKeyPartitionId &&
           ndbd_support_partition_hash_fanout(theNdb->getMinDbNodeVersion()));
+  /*
+   * A rate limit must not stop the scans of a replica applier. This bit has
+   * the same requirement on the data nodes as the one above. Data nodes that
+   * understand the extended bits, but not this one, ignore it.
+   */
+  ScanTabReq::setReplicaApplierFlag(
+      req->storedProcId,
+      m_transConnection->m_replica_applier &&
+          ndbd_support_partition_hash_fanout(theNdb->getMinDbNodeVersion()));
 
   /* Set aggregation information */
   if (m_aggregation_code != nullptr) {

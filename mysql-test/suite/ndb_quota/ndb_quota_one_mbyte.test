@@ -1,0 +1,52 @@
+--source include/have_ndb.inc
+
+# The smallest memory quota, 1 MByte, must be enforced as the database grows.
+#
+# DBLQH reports memory usage to DBTC when it has changed by 0.5% of the quota,
+# but at least 16 pages of 8 kBytes. For 1 MByte the 0.5% was rounded down to 0,
+# and 0 means that there is no memory quota and nothing to report. DBTC then
+# never saw the database grow, and the quota was never enforced.
+#
+# No rate limit is set. With a rate limit the memory usage is also included in
+# the rate reports, which hides the problem.
+#
+# Rows of 19000 bytes use a 32 kByte page each, so 200 rows are 6.25 MByte in
+# each data node, far above the quota.
+
+--echo #
+--echo # 1. The quota is created on a database with a small table.
+--echo #
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+let $table = quota_db1.t1;
+let $first_key = 1;
+let $num_rows = 100;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db1 --in-memory-size=1"
+
+let $first_key = 1000;
+let $num_rows = 200;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db1.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db1"
+DROP DATABASE quota_db1;
+
+--echo #
+--echo # 2. The quota is created before the database.
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db2 --in-memory-size=1"
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+let $table = quota_db2.t1;
+let $first_key = 1000;
+let $num_rows = 200;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db2.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db2"
+DROP DATABASE quota_db2;

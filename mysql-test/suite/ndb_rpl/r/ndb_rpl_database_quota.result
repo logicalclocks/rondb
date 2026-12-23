@@ -1,0 +1,124 @@
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+#
+# 1. Rate limit in the replica cluster.
+#
+[connection master]
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(20000), c INT, d TEXT, UNIQUE KEY (c)) ENGINE=NDB CHARACTER SET latin1;
+CREATE TABLE quota_db1.t2 (a INT, b VARCHAR(100)) ENGINE=NDB;
+CREATE TABLE quota_db1.t3 (a INT, b VARCHAR(100), KEY (a)) ENGINE=NDB;
+CREATE TABLE quota_db1.t4 (a INT PRIMARY KEY) ENGINE=NDB;
+CREATE TABLE quota_db1.t5 (a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES quota_db1.t4 (a) ON DELETE CASCADE) ENGINE=NDB;
+include/rpl/sync_to_replica.inc
+DATABASE QUOTA SET successfully executed
+# Use more than the quota of the replica cluster.
+[connection master]
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (3 - 1), REPEAT('b', 100), n + 50 * (3 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (2 - 1), REPEAT('b', 100), n + 50 * (2 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (1 - 1), REPEAT('b', 100), n + 50 * (1 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db1.t2 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, 'k' FROM seq;
+INSERT INTO quota_db1.t3 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, 'k' FROM seq;
+INSERT INTO quota_db1.t4 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n FROM seq;
+INSERT INTO quota_db1.t5 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, n FROM seq;
+include/rpl/sync_to_replica.inc
+# The replica cluster rejects its own writes.
+INSERT INTO quota_db1.t1 VALUES (5000, 'x', 5000, 'x');
+ERROR HY000: Got temporary error 243 or 2203 'Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+UPDATE quota_db1.t1 SET b = 'x' WHERE a = 1;
+ERROR HY000: Got temporary error 243 or 2203 'Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+DELETE FROM quota_db1.t1 WHERE a = 1;
+ERROR HY000: Got temporary error 243 or 2203 'Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+# The applier must be able to open tables while the quota is exceeded.
+FLUSH TABLES;
+# The quota is exceeded, all kinds of changes must still be applied.
+[connection master]
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 1000, REPEAT('e', 100), n + 1000, REPEAT('f', 5000) FROM seq;
+UPDATE quota_db1.t1 SET b = REPEAT('g', 100), c = c + 10000 WHERE a <= 20;
+UPDATE quota_db1.t1 SET d = REPEAT('h', 9000) WHERE a > 20 AND a <= 40;
+DELETE FROM quota_db1.t1 WHERE a > 140 AND a <= 150;
+BEGIN;
+INSERT INTO quota_db1.t1 VALUES (2000, REPEAT('i', 100), 2000, REPEAT('j', 5000));
+UPDATE quota_db1.t1 SET c = 2001 WHERE a = 2000;
+DELETE FROM quota_db1.t1 WHERE a = 50;
+COMMIT;
+UPDATE quota_db1.t2 SET b = 'l' WHERE a <= 10;
+DELETE FROM quota_db1.t2 WHERE a > 15;
+UPDATE quota_db1.t3 SET b = 'l' WHERE a <= 10;
+DELETE FROM quota_db1.t3 WHERE a > 15;
+DELETE FROM quota_db1.t4 WHERE a <= 5;
+include/rpl/sync_to_replica.inc
+# The quota is still exceeded.
+INSERT INTO quota_db1.t1 VALUES (5000, 'x', 5000, 'x');
+ERROR HY000: Got temporary error 243 or 2203 'Rate limit reached and queues are overloaded for database' from NDBCLUSTER
+# Compare the tables without the quota, a rate limit rejects reads too.
+DATABASE QUOTA DROP successfully executed
+SELECT (SELECT COUNT(*) FROM quota_db1.t1) AS t1, (SELECT COUNT(*) FROM quota_db1.t2) AS t2, (SELECT COUNT(*) FROM quota_db1.t3) AS t3, (SELECT COUNT(*) FROM quota_db1.t4) AS t4, (SELECT COUNT(*) FROM quota_db1.t5) AS t5;
+t1	t2	t3	t4	t5
+190	15	15	15	15
+[connection master]
+DROP TABLE quota_db1.t5;
+DROP DATABASE quota_db1;
+include/rpl/sync_to_replica.inc
+#
+# 2. Memory quota in the replica cluster.
+#
+[connection master]
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(20000), c INT, d TEXT, UNIQUE KEY (c)) ENGINE=NDB CHARACTER SET latin1;
+CREATE TABLE quota_db2.t2 (a INT, b VARCHAR(100)) ENGINE=NDB;
+CREATE TABLE quota_db2.t3 (a INT, b VARCHAR(100), KEY (a)) ENGINE=NDB;
+CREATE TABLE quota_db2.t4 (a INT PRIMARY KEY) ENGINE=NDB;
+CREATE TABLE quota_db2.t5 (a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES quota_db2.t4 (a) ON DELETE CASCADE) ENGINE=NDB;
+include/rpl/sync_to_replica.inc
+DATABASE QUOTA SET successfully executed
+# Use more than the quota of the replica cluster.
+[connection master]
+INSERT INTO quota_db2.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (3 - 1), REPEAT('b', 19000), n + 50 * (3 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db2.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (2 - 1), REPEAT('b', 19000), n + 50 * (2 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db2.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 50 * (1 - 1), REPEAT('b', 19000), n + 50 * (1 - 1), REPEAT('d', 5000) FROM seq;
+INSERT INTO quota_db2.t2 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, 'k' FROM seq;
+INSERT INTO quota_db2.t3 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, 'k' FROM seq;
+INSERT INTO quota_db2.t4 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n FROM seq;
+INSERT INTO quota_db2.t5 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT n, n FROM seq;
+include/rpl/sync_to_replica.inc
+# The replica cluster rejects its own writes.
+INSERT INTO quota_db2.t1 VALUES (5000, 'x', 5000, 'x');
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+UPDATE quota_db2.t1 SET b = 'x' WHERE a = 1;
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+# The applier must be able to open tables while the quota is exceeded.
+FLUSH TABLES;
+# The quota is exceeded, all kinds of changes must still be applied.
+[connection master]
+INSERT INTO quota_db2.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n + 1000, REPEAT('e', 19000), n + 1000, REPEAT('f', 5000) FROM seq;
+UPDATE quota_db2.t1 SET b = REPEAT('g', 19000), c = c + 10000 WHERE a <= 20;
+UPDATE quota_db2.t1 SET d = REPEAT('h', 9000) WHERE a > 20 AND a <= 40;
+DELETE FROM quota_db2.t1 WHERE a > 140 AND a <= 150;
+BEGIN;
+INSERT INTO quota_db2.t1 VALUES (2000, REPEAT('i', 19000), 2000, REPEAT('j', 5000));
+UPDATE quota_db2.t1 SET c = 2001 WHERE a = 2000;
+DELETE FROM quota_db2.t1 WHERE a = 50;
+COMMIT;
+UPDATE quota_db2.t2 SET b = 'l' WHERE a <= 10;
+DELETE FROM quota_db2.t2 WHERE a > 15;
+UPDATE quota_db2.t3 SET b = 'l' WHERE a <= 10;
+DELETE FROM quota_db2.t3 WHERE a > 15;
+DELETE FROM quota_db2.t4 WHERE a <= 5;
+include/rpl/sync_to_replica.inc
+# The quota is still exceeded.
+INSERT INTO quota_db2.t1 VALUES (5000, 'x', 5000, 'x');
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+# Compare the tables without the quota, a rate limit rejects reads too.
+DATABASE QUOTA DROP successfully executed
+SELECT (SELECT COUNT(*) FROM quota_db2.t1) AS t1, (SELECT COUNT(*) FROM quota_db2.t2) AS t2, (SELECT COUNT(*) FROM quota_db2.t3) AS t3, (SELECT COUNT(*) FROM quota_db2.t4) AS t4, (SELECT COUNT(*) FROM quota_db2.t5) AS t5;
+t1	t2	t3	t4	t5
+190	15	15	15	15
+[connection master]
+DROP TABLE quota_db2.t5;
+DROP DATABASE quota_db2;
+include/rpl/sync_to_replica.inc
+include/rpl/deinit.inc

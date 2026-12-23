@@ -109,6 +109,12 @@ class ScanTabReq {
     setPartitionId()), which also makes TTL purge scans work on tables
     with partition hash fanout. Only valid together with the distribution
     key flag, and never together with the interval flag.
+
+    storedProcId bit 29 is not free, 26.10 uses it for the parallel scans
+    flag. 26.04 and 26.10 also use bits 16-17.
+
+    storedProcId bit 28 carries the replica applier flag: the scan is sent
+    by a replica applier and must not be stopped by a rate limit.
   */
   UintR storedProcId;        // DATA 5
   UintR transId1;            // DATA 6
@@ -142,6 +148,7 @@ class ScanTabReq {
   static Uint8 getDistributionKeyFlag(const UintR &requestInfo);
   static Uint8 getDistributionKeyIntervalFlag(const UintR &storedProcId);
   static Uint8 getDistributionKeyPartIdFlag(const UintR &storedProcId);
+  static Uint8 getReplicaApplierFlag(const UintR &storedProcId);
   static Uint16 getStoredProcId(const UintR &storedProcId);
   static UintR getNoDiskFlag(const UintR &requestInfo);
   static Uint32 getViaSPJFlag(const Uint32 &requestInfo);
@@ -172,6 +179,7 @@ class ScanTabReq {
   static void setDistributionKeyFlag(Uint32 &requestInfo, Uint32 flag);
   static void setDistributionKeyIntervalFlag(Uint32 &storedProcId, Uint32 flag);
   static void setDistributionKeyPartIdFlag(Uint32 &storedProcId, Uint32 flag);
+  static void setReplicaApplierFlag(Uint32 &storedProcId, Uint32 flag);
   static void setNoDiskFlag(UintR &requestInfo, UintR val);
   static void setViaSPJFlag(Uint32 &requestInfo, Uint32 val);
   static void setPassAllConfsFlag(Uint32 &requestInfo, Uint32 val);
@@ -267,6 +275,8 @@ class ScanTabReq {
 #define SCAN_DISTR_KEY_INTERVAL_MASK (1)
 #define SCAN_DISTR_KEY_PART_ID_SHIFT (30)
 #define SCAN_DISTR_KEY_PART_ID_MASK (1)
+#define SCAN_REPLICA_APPLIER_SHIFT (28)
+#define SCAN_REPLICA_APPLIER_MASK (1)
 #define SCAN_STORED_PROC_ID_MASK (0xFFFF)
 
 #define SCAN_NODISK_SHIFT (9)
@@ -459,6 +469,24 @@ inline void ScanTabReq::setDistributionKeyPartIdFlag(UintR &storedProcId,
          << SCAN_DISTR_KEY_PART_ID_SHIFT)) |
       ((flag & SCAN_DISTR_KEY_PART_ID_MASK)
        << SCAN_DISTR_KEY_PART_ID_SHIFT);
+}
+
+inline Uint8 ScanTabReq::getReplicaApplierFlag(const UintR &storedProcId) {
+  /* High half is zero unless the sender uses extended request-info bits. */
+  if ((storedProcId >> 16) == 0) {
+    return 0;
+  }
+  return (Uint8)((storedProcId >> SCAN_REPLICA_APPLIER_SHIFT) &
+                 SCAN_REPLICA_APPLIER_MASK);
+}
+
+inline void ScanTabReq::setReplicaApplierFlag(UintR &storedProcId,
+                                              Uint32 flag) {
+  ASSERT_BOOL(flag, "ScanTabReq::setReplicaApplierFlag");
+  storedProcId =
+      (storedProcId &
+       ~((UintR)SCAN_REPLICA_APPLIER_MASK << SCAN_REPLICA_APPLIER_SHIFT)) |
+      ((flag & SCAN_REPLICA_APPLIER_MASK) << SCAN_REPLICA_APPLIER_SHIFT);
 }
 
 inline Uint16 ScanTabReq::getStoredProcId(const UintR &storedProcId) {

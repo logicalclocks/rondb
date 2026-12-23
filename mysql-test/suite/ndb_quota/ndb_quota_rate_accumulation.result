@@ -1,0 +1,30 @@
+#
+# 1. Create a table after a lot of traffic without a rate limit.
+#
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+DATABASE QUOTA SET successfully executed
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT n, 'x' FROM seq;
+CREATE TABLE quota_db1.t2 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+SELECT COUNT(*) FROM quota_db1.t1;
+COUNT(*)
+400
+#
+# 2. Add a rate limit after a lot of traffic without a rate limit.
+#
+INSERT INTO quota_db1.t2 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT n, 'x' FROM seq;
+DATABASE QUOTA ALTER successfully executed
+quota_db1.t2: all 50 rows of size 1 were inserted
+DROP TABLE quota_db1.t1;
+DROP TABLE quota_db1.t2;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db1;
+#
+# 3. Verify that the error insert works, using a rate limit.
+#
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+DATABASE QUOTA SET successfully executed
+quota_db2.t1: rows of size 1 were inserted until the quota was reached
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db2;

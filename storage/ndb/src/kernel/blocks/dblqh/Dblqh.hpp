@@ -3314,6 +3314,11 @@ private:
     return LqhKeyReq::getNrCopyFlag(m_tc_connect_ptr.p->reqinfo) |
            c_executing_redo_log;
   }
+  /* Is the key operation being executed sent by a replica applier */
+  bool is_replica_applier_op() const {
+    return (m_tc_connect_ptr.p->m_flags &
+            TcConnectionrec::OP_REPLICA_APPLIER) != 0;
+  }
  private:
   BLOCK_DEFINES(Dblqh);
 
@@ -5564,6 +5569,7 @@ private:
                                Uint32 pageId);
   void update_rate_usage(Uint32 tableId, Uint64 userId, Uint32 added_rate);
   void send_database_quota_rep(DatabaseRecordPtr dbPtr, NDB_TICKS);
+  void report_database_usage_after_restart();
   Uint32 get_delay(Uint32 tableId);
   void change_report_limits(DatabaseRecord *dbPtrP,
                             Uint32 rate_per_sec,

@@ -1,0 +1,26 @@
+CREATE DATABASE quota_db;
+CREATE TABLE quota_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+DATABASE QUOTA SET successfully executed
+#
+# 1. Fill the database until the quota is reached.
+#
+quota_db.t1: rows of size 19000 were inserted until the quota was reached
+#
+# 2. Restart one data node at a time.
+#
+# Restarting node 1, timeouts: start: 120 seconds, stop: 60 seconds:
+# Restarting node 2, timeouts: start: 120 seconds, stop: 60 seconds:
+quota_db.t1: the first row of size 1 was rejected
+#
+# 3. Restart the cluster.
+#
+# System restart:
+quota_db.t1: the first row of size 1 was rejected
+#
+# 4. The usage is counted only once after the restarts.
+#
+DATABASE QUOTA ALTER successfully executed
+quota_db.t1: all 50 rows of size 1 were inserted
+DROP TABLE quota_db.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db;

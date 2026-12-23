@@ -1814,6 +1814,10 @@ void Dblqh::execSTTOR(Signal *signal) {
       send_connect_debug(signal);
 #endif
       m_restart_completed = true;
+      if (!m_is_query_block) {
+        jam();
+        report_database_usage_after_restart();
+      }
       return;
     default:
       jam();
@@ -6083,10 +6087,11 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
 
   /* Send buffered DATABASE_QUOTA_REP signals. Every producer
    * (update_rate_usage, update_memory_usage, update_disk_space_usage,
-   * execCONNECT_TABLE_DB_REQ) appends to this buffer from any thread under
-   * the database hash mutex, so the drain holds it too: an append landing
-   * between the count read and the reset below would otherwise be wiped
-   * unsent. */
+   * execCONNECT_TABLE_DB_REQ, execALTER_DB_REQ,
+   * report_database_usage_after_restart) appends to this buffer from any
+   * thread under the database hash mutex, so the drain holds it too: an append
+   * landing between the count read and the reset below would otherwise be
+   * wiped unsent. */
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
   Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
@@ -10115,8 +10120,8 @@ void Dblqh::execLQHKEYREQ(Signal *signal) {
   if (refToMain(regTcPtr->clientBlockref) != getRESTORE())
   {
     if (unlikely(tabptr.p->databaseRecord != RNIL64 &&
-                ((regTcPtr->m_flags | TcConnectionrec::OP_REPLICA_APPLIER) !=
-                 TcConnectionrec::OP_REPLICA_APPLIER) &&
+                ((regTcPtr->m_flags & TcConnectionrec::OP_REPLICA_APPLIER) ==
+                 0) &&
                 ((op == ZWRITE) || (op == ZINSERT) || (op == ZUPDATE)) &&
                 (refToNode(senderRef != getOwnNodeId() ||
                  refToMain(senderRef == DBTC)))))
@@ -13259,6 +13264,15 @@ void Dblqh::packLqhkeyreqLab(Signal *signal,
    * and backup replicas.
    */
   LqhKeyReq::setTTLOnlyExpiredFlag(Treqinfo, regTcPtr->ttl_only_expired);
+
+  /**
+   * The quota is checked in all replicas, so all of them must know that this
+   * is a replica applier. Use m_flags, the bit in reqinfo can be junk if DBTC
+   * is in a node with an older version.
+   */
+  LqhKeyReq::setReplicaApplierFlag(
+      Treqinfo,
+      (regTcPtr->m_flags & TcConnectionrec::OP_REPLICA_APPLIER) != 0);
 
 #ifdef VM_TRACE
   if (LqhKeyReq::getRowidFlag(Treqinfo)) {
@@ -40606,10 +40620,15 @@ void Dblqh::change_report_limits(DatabaseRecord *dbPtrP,
   }
   dbPtrP->m_rate_report_limit_ns = rate_report_limit_ns;
 
+  /**
+   * Report changes when 0.5% of the memory quota has changed. A report limit
+   * of 0 means no memory quota and thus no reports. Check the quota and not
+   * the calculated limit, 0.5% of a 1 MByte quota is rounded down to 0.
+   */
   Uint64 memory_report_limit = in_memory_size_mbyte;
   memory_report_limit *= 128; // in 8kB pages
   memory_report_limit /= 200;
-  if (memory_report_limit != 0)
+  if (in_memory_size_mbyte != 0)
     memory_report_limit = MAX(memory_report_limit, MEMORY_REPORT_LIMIT);
   dbPtrP->m_memory_report_limit = Uint32(memory_report_limit);
 
@@ -40734,6 +40753,17 @@ Dblqh::execALTER_DB_REQ(Signal *signal) {
                        req.inMemorySizeMB,
                        req.diskSpaceSizeGB);
 
+  /**
+   * DBTC has already stored the new limits, but it only compares them with the
+   * usage when it receives a report. Always send one here, even if the usage
+   * hasn't changed since the last report:
+   * - A database that has reached its quota gets no more reports, since its
+   *   writes are rejected. It would stay blocked after the quota was raised.
+   * - A lowered quota would not be enforced until the usage changes.
+   * - Usage isn't reported while there is no quota on it, thus DBTC doesn't
+   *   know the current usage when such a quota is added.
+   */
+  send_database_quota_rep(dbPtr, getHighResTimer());
   unlock_database_hash();
   AlterDbConf* conf = (AlterDbConf*)signal->getDataPtrSend();
   conf->senderRef = reference();
@@ -40957,7 +40987,10 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      /* The jam buffer of this block belongs to the owning thread. Query
+       * threads, and recover threads during a restart, also get here, so jam
+       * in the buffer of the executing thread. */
+      thrjam(getThrJamBuf());
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -41018,7 +41051,8 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      /* Jam in the executing thread's buffer, see update_memory_usage */
+      thrjam(getThrJamBuf());
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -41030,6 +41064,10 @@ Dblqh::update_rate_usage(Uint32 tableId,
                          Uint64 userId,
                          Uint32 added_rate_ns) {
   if (!m_restart_completed) return;
+  if (ERROR_INSERTED(5174)) {
+    /* 25 operations are enough to use 100 seconds */
+    added_rate_ns = 4000000000;
+  }
   /**
    * This always runs on the instance owning the fragment (query threads
    * call it through m_ldm_instance_used), but several threads charge this
@@ -41064,6 +41102,16 @@ Dblqh::update_rate_usage(Uint32 tableId,
     unlock_database_hash();
     return;
   }
+  if (dbPtr.p->m_rate_report_limit_ns == 0) {
+    /**
+     * No rate limit, the rate usage isn't reported and must not accumulate.
+     * Otherwise it would all be part of the next report, whatever the reason
+     * for that report is. If a rate limit is added, then the database would be
+     * throttled until its usage from before the rate limit was paid back.
+     */
+    unlock_database_hash();
+    return;
+  }
   Uint64 rate_usage = dbPtr.p->m_rate_usage += added_rate_ns;
 #ifdef DEBUG_RATE_DETAIL
   {
@@ -41078,9 +41126,8 @@ Dblqh::update_rate_usage(Uint32 tableId,
   NDB_TICKS now = getHighResTimer();
   Uint64 milli_secs =
     NdbTick_Elapsed(dbPtr.p->m_last_quota_report_time, now).milliSec();
-  if ((dbPtr.p->m_rate_report_limit_ns > 0) &&
-        ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
-        (milli_secs >= 50))) {
+  if ((rate_usage >= Uint64(dbPtr.p->m_rate_report_limit_ns)) ||
+      (milli_secs >= 50)) {
     /* Send report about changes to DBTC */
     /* A query thread calls this on the LDM instance it executes for
      * (m_ldm_instance_used), so the jam buffer of this block is another
@@ -41106,6 +41153,32 @@ Uint32 Dblqh::get_delay(Uint32 tableId) {
     return dbPtr.p->m_continue_delay;
   }
   return 0;
+}
+
+/**
+ * Nothing is reported to DBTC until the restart is completed, so DBTC doesn't
+ * know about the memory and disk space of the restored tables. Report it now.
+ * Otherwise a database that has reached its quota accepts writes until its
+ * usage changes, and writes that fit in the existing pages don't change it.
+ *
+ * Reports that don't fit in the buffer are sent later by execSEND_PACKED.
+ */
+void
+Dblqh::report_database_usage_after_restart() {
+  ndbrequire(m_restart_completed);
+  NDB_TICKS now = getHighResTimer();
+  DatabaseRecord_hash::Iterator iter;
+  lock_database_hash();
+  bool more = m_databaseRecordHash.first(iter);
+  while (more) {
+    if (iter.curr.p->m_in_memory_page8k != 0 ||
+        iter.curr.p->m_disk_space_page32k != 0) {
+      jam();
+      send_database_quota_rep(iter.curr, now);
+    }
+    more = m_databaseRecordHash.next(iter);
+  }
+  unlock_database_hash();
 }
 
 void

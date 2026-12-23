@@ -321,6 +321,12 @@ class NdbTransaction {
   }
 
   /**
+   * Mark the transaction as sent by a replica applier. Quotas and rate limits
+   * then never stop it. Call it before the first operation or scan is defined.
+   */
+  void setReplicaApplier() { m_replica_applier = true; }
+
+  /**
    * @name Execute Transaction
    * @{
    */
@@ -1261,6 +1267,14 @@ class NdbTransaction {
   Uint32 m_tcRef;
 
   bool m_enable_schema_obj_owner_check;
+  /*
+    Set by setReplicaApplier() and when an operation is defined with
+    OO_REPLICA_APPLIER. All operations and scans of the transaction are then
+    sent with the replica applier flag, also those that the NDB API adds
+    itself, such as the read of the blob head that is sent before a write of a
+    row with blobs.
+  */
+  bool m_replica_applier;
   Uint32 m_user_id;
   Uint32 m_user_id_version;
   Uint32 m_current_username_len;

@@ -1,0 +1,60 @@
+CREATE DATABASE quota_db;
+CREATE TABLE quota_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+CREATE TABLE quota_db.t2 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+CREATE TABLE test.t3 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+INSERT INTO quota_db.t2 VALUES (1, 1);
+INSERT INTO test.t3 VALUES (1, 1);
+#
+# 1. Fill the database while it has no quota.
+#
+SELECT COUNT(*) FROM quota_db.t1;
+COUNT(*)
+200
+SELECT node_id, SUM(fixed_elem_alloc_bytes + var_elem_alloc_bytes) > 2.5 * 1024 * 1024 AS above_quota FROM ndbinfo.memory_per_fragment WHERE fq_name = 'quota_db/def/t1' GROUP BY node_id ORDER BY node_id;
+node_id	above_quota
+1	1
+2	1
+#
+# 2. Create a quota that is smaller than the current usage.
+#
+DATABASE QUOTA SET successfully executed
+#
+# 3. No table in the database accepts any more data.
+#
+INSERT INTO quota_db.t1 VALUES (1000, 'x');
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+INSERT INTO quota_db.t1 VALUES (1001, REPEAT('x', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+INSERT INTO quota_db.t2 VALUES (2, 2);
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+UPDATE quota_db.t1 SET b = REPEAT('b', 19000) WHERE a = 1;
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+SELECT COUNT(*) FROM quota_db.t1;
+COUNT(*)
+200
+SELECT * FROM quota_db.t2;
+a	b
+1	1
+#
+# 4. Other databases are not affected.
+#
+INSERT INTO test.t3 VALUES (2, 2);
+SELECT * FROM test.t3 ORDER BY a;
+a	b
+1	1
+2	2
+#
+# 5. Deleting data is allowed, and it makes room for new data.
+#
+DELETE FROM quota_db.t1;
+SELECT COUNT(*) FROM quota_db.t1;
+COUNT(*)
+50
+#
+# Cleanup
+#
+DROP TABLE quota_db.t1;
+DROP TABLE quota_db.t2;
+DROP TABLE test.t3;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db;
