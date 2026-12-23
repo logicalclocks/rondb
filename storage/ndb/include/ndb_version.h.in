@@ -1960,4 +1960,47 @@ ndbd_ttl_insert_as_insert(Uint32 x) {
   }
   return false;
 }
+
+/**
+ * TTL on a column of type BIGINT or BIGINT UNSIGNED.
+ *
+ * Such a column holds a number of units since 1970-01-01 00:00 UTC, and
+ * the table definition says how many units there are per second
+ * (DictTabInfo::TTLUnitsPerSec). A data node that supports this feature
+ * knows the two types in its expiry check (Dbtup::checkTTL). An older data
+ * node accepts DATETIME2 and TIMESTAMP2 only, in the check and when DBDICT
+ * parses the table definition.
+ *
+ * The master DBDICT creates or alters a table with a BIGINT TTL column
+ * only when every data node passes this check, and fails the request with
+ * error 794 (Schema feature requires data node upgrade) until then.
+ *
+ * There is no way back while such a table exists: an older data node
+ * cannot read its definition from the dictionary.
+ *
+ * Per-series floors, as for ndbd_ttl_insert_as_insert(): the feature
+ * lands in the 26.02 series at 26.02.19, and the 26.10 series gets it at
+ * 26.10.4, with the merge of 26.02.19: 26.10.0 to 26.10.3 are without it.
+ * Every series after the 26 series has it from its first release. Any
+ * other 26 series (26.04, 26.05) has no floor and is treated as not
+ * supporting.
+ */
+#define NDBD_TTL_BIGINT_2602 NDB_MAKE_VERSION(26,2,19)
+#define NDBD_TTL_BIGINT_2610 NDB_MAKE_VERSION(26,10,4)
+static inline
+bool
+ndbd_ttl_bigint(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+  if (major > 26) {
+    return true;
+  }
+  if (major == 26 && minor == 2) {
+    return x >= NDBD_TTL_BIGINT_2602;
+  }
+  if (major == 26 && minor == 10) {
+    return x >= NDBD_TTL_BIGINT_2610;
+  }
+  return false;
+}
 #endif

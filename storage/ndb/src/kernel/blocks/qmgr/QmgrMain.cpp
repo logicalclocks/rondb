@@ -5539,7 +5539,20 @@ void Qmgr::checkStartInterface(Signal* signal, NDB_TICKS now)
           NodeRecPtr myNodePtr;
           myNodePtr.i = getOwnNodeId();
           ptrAss(myNodePtr, nodeRec);
-          if (myNodePtr.p->phase != ZINIT) {
+          /**
+           * Before start phase 1 (own phase ZINIT) we only talk to the
+           * management servers. Communication to data nodes is opened at
+           * CM_INFOCONF, so a data node waits until then: opening it here
+           * would be a second OPEN_COMORD for it, and execCONNECT_REP
+           * accepts only management servers in ZINIT.
+           *
+           * A management server must be opened again here also in ZINIT.
+           * Nothing in start phase 1 opens it, and a node that waits for
+           * its start order gets that order from a management server. If
+           * the management server restarts meanwhile and we do not open
+           * communication to it again, this node can never be started.
+           */
+          if (myNodePtr.p->phase != ZINIT || type == NodeInfo::MGM) {
             jam();
             g_eventLogger->info("Open communication to node %u after"
                                 " disconnect", nodePtr.i);
@@ -7591,6 +7604,25 @@ void Qmgr::execCLOSE_COMCONF(Signal *signal) {
       }
       CLEAR_ERROR_INSERT_VALUE;
     }
+    if (ERROR_INSERTED(965) &&
+        ERROR_INSERT_EXTRA == closeCom->failedNodeId) {
+      /**
+       * Handle the failure of the API node given as extra value two
+       * seconds late, once.
+       *
+       * Each data node sees the failure of an API node on its own, so
+       * the data nodes do not handle it at the same time. An arbitrator
+       * that exits sends ARBIT_STOPREP to the president only, and the
+       * president then sends ARBIT_PREPREQ to the other data nodes at
+       * once. With this error insert a data node handles the failure of
+       * the arbitrator after that ARBIT_PREPREQ, and not before it.
+       */
+      jam();
+      CLEAR_ERROR_INSERT_VALUE;
+      sendSignalWithDelay(reference(), GSN_CLOSE_COMCONF, signal, 2000,
+                          signal->getLength());
+      return;
+    }
     handleApiCloseComConf(signal);
     return;
   }
@@ -8747,6 +8779,42 @@ void Qmgr::handleArbitNdbAdd(Signal *signal, Uint16 nodeId) {
 }
 
 /**
+ * Check in ARBIT_RUN that there is an arbitrator that can be asked.
+ *
+ * A node that takes over as president has its arbitrator and ticket from
+ * the ARBIT_PREPREQ signals of the old president, and each node handles
+ * the failure of an API node on its own. A node that handles the failure
+ * of an arbitrator before it gets the PrepPart2 that names it enters
+ * ARBIT_RUN with an arbitrator that is gone, and nothing tells it so
+ * afterwards.
+ *
+ * ARBIT_CHOOSEREQ to an arbitrator that is not connected is dropped, so
+ * the node would wait for the arbitration timeout and then fail. Sent to
+ * arbitrator 0 it would be taken as a signal to our own node.
+ *
+ * With external arbitration there is no arbitrator node to check.
+ */
+bool Qmgr::arbitRunHasArbitrator() {
+  ndbrequire(arbitRec.state == ARBIT_RUN);
+  if (arbitRec.method != ArbitRec::METHOD_DEFAULT) {
+    jam();
+    return true;
+  }
+  if (arbitRec.node == 0) {
+    jam();
+    g_eventLogger->info("Arbitration state is ARBIT_RUN with no arbitrator");
+    return false;
+  }
+  if (!c_connectedNodes.get(arbitRec.node)) {
+    jam();
+    g_eventLogger->info("Arbitrator node %u is not connected",
+                        (unsigned)arbitRec.node);
+    return false;
+  }
+  return true;
+}
+
+/**
  * Check if current nodeset can survive.  The decision is
  * based on node count, node groups, and on external arbitrator
  * (if we have one).  Always starts a new thread because
@@ -8850,6 +8918,14 @@ void Qmgr::handleArbitCheck(Signal *signal) {
         ndbabort();
     }
   }
+  /**
+   * In ARBIT_RUN we keep the arbitrator if we win without it, and we ask
+   * it if half of the nodes are left. Both need an arbitrator that can
+   * be asked. If there is none we do as in any other state: look for a
+   * new arbitrator if we win, and fail if half of the nodes are left.
+   */
+  const bool arbit_run =
+      (arbitRec.state == ARBIT_RUN) && arbitRunHasArbitrator();
   switch (arbitRec.code) {
     case ArbitCode::LoseNodes:
       jam();
@@ -8862,7 +8938,7 @@ void Qmgr::handleArbitCheck(Signal *signal) {
       [[fallthrough]];
     case ArbitCode::WinGroups:
       jam();
-      if (arbitRec.state == ARBIT_RUN) {
+      if (arbit_run) {
         jam();
         break;
       }
@@ -8871,7 +8947,7 @@ void Qmgr::handleArbitCheck(Signal *signal) {
       arbitRec.newstate = true;
       break;
     case ArbitCode::Partitioning:
-      if (arbitRec.state == ARBIT_RUN) {
+      if (arbit_run) {
         jam();
         arbitRec.state = ARBIT_CHOOSE;
         DEB_ARBIT(("Arbit state = ARBIT_CHOOSE from RUN"));
@@ -9253,6 +9329,35 @@ void Qmgr::execARBIT_PREPREQ(Signal *signal) {
       jam();
       arbitRec.node = 0;
       arbitRec.ticket.clear();
+      if (arbitRec.state == ARBIT_RUN &&
+          arbitRec.method == ArbitRec::METHOD_DEFAULT) {
+        /**
+         * ARBIT_RUN says that we have an arbitrator and a ticket for it,
+         * and now we have neither. We get them back with PrepPart2, but
+         * PrepPart2 does not come if the president fails first, or if
+         * the arbitrator that the president has selected fails first.
+         *
+         * The second case is what happens when an arbitrator exits. It
+         * sends ARBIT_STOPREP to the president only. The president
+         * selects a new arbitrator at once, and that can be the same
+         * node again since it is still connected. Then the president
+         * sees it fail and sends no PrepPart2. We see it fail too, but
+         * it is no longer our arbitrator, so handleArbitApiFail() does
+         * nothing.
+         *
+         * So leave ARBIT_RUN here, as handleArbitApiFail() does when we
+         * lose the arbitrator. If we stayed in ARBIT_RUN and became
+         * president, we would never look for an arbitrator, and with
+         * half of the nodes left we would send ARBIT_CHOOSEREQ to
+         * node 0.
+         *
+         * With external arbitration there is no arbitrator node, and
+         * ARBIT_RUN with node 0 is the normal state.
+         */
+        jam();
+        arbitRec.state = ARBIT_NULL;
+        DEB_ARBIT(("Arbit state = ARBIT_NULL PrepPart1"));
+      }
       break;
     case ArbitCode::PrepPart2:  // non-president enters RUN state
       jam();

@@ -32,12 +32,15 @@
 #include <mysql/plugin.h>
 
 #include "m_string.h"
+#include "my_alloc.h"
 #include "my_compiler.h"
+#include "my_byteorder.h"
 #include "my_dbug.h"
 #include "scope_guard.h"
 #include "sql/auth/auth_acls.h"    // PROCESS_ACL
 #include "sql/auth/auth_common.h"  // check_global_access
 #include "sql/current_thd.h"
+#include "sql/debug_sync.h"
 #include "sql/derror.h"  // ER_THD
 #include "sql/field.h"
 #include "sql/sql_class.h"
@@ -172,6 +175,8 @@ struct ha_ndbinfo_impl {
   NdbInfoScanOperation *m_scan_op;
   std::vector<const NdbInfoRecAttr *> m_columns;
   bool m_first_use;
+  // The blob data of the rows read, kept until reset(): see unpack_record().
+  MEM_ROOT m_blob_root;
 
   enum struct Table_Status {
     CLOSED,
@@ -185,6 +190,7 @@ struct ha_ndbinfo_impl {
       : m_table(nullptr),
         m_scan_op(nullptr),
         m_first_use(true),
+        m_blob_root(PSI_INSTRUMENT_ME, 8192),
         m_status(Table_Status::CLOSED) {}
 };
 
@@ -486,6 +492,12 @@ static bool ndbinfo_table_requires_process_acl(const char *table_name) {
          native_strcasecmp(table_name, "security_violation_counts") == 0;
 }
 
+// The statement is done with the rows it read: free their blob data.
+int ha_ndbinfo::reset() {
+  m_impl.m_blob_root.Clear();
+  return 0;
+}
+
 int ha_ndbinfo::rnd_init(bool scan) {
   DBUG_TRACE;
   DBUG_PRINT("info", ("scan: %d", scan));
@@ -631,6 +643,8 @@ int ha_ndbinfo::rnd_init(bool scan) {
   }
 
   m_impl.m_scan_op = scan_op;
+  // A virtual table over dictionary objects has listed them by now.
+  DEBUG_SYNC(thd, "ndbinfo_after_scan_start");
   return 0;
 }
 
@@ -790,8 +804,22 @@ int ha_ndbinfo::unpack_record(uchar *dst_row) {
       }
 
       case MYSQL_TYPE_BLOB: {
-        memcpy(field->field_ptr(), record->ptr(), field->pack_length());
         assert(field->pack_length() == 12);
+        // The scan lends the data of a blob until it reads its next row or
+        // ends. The server can use the row after that: position() saves it
+        // whole, with the pointer to the data, and rnd_pos() returns it when
+        // the scan is released. So the row gets a copy, kept until reset().
+        const uchar *blob = static_cast<const uchar *>(record->ptr());
+        const uint32 length = uint4korr(blob);
+        const uchar *data;
+        memcpy(&data, blob + 4, sizeof(data));
+        uchar *copy = nullptr;
+        if (length > 0) {
+          copy = static_cast<uchar *>(m_impl.m_blob_root.Alloc(length));
+          if (copy == nullptr) return HA_ERR_OUT_OF_MEM;
+          memcpy(copy, data, length);
+        }
+        static_cast<Field_blob *>(field)->set_ptr(length, copy);
         break;
       }
 
@@ -820,11 +848,14 @@ ulong ha_ndbinfo::index_flags(uint, uint, bool) const {
   return HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE;
 }
 
+// An offline table has no scan operation: rnd_init() returns 0 for it and
+// creates none. Its index reads return no rows, as rnd_next() does.
 int ha_ndbinfo::index_init(uint index, bool) {
   assert(index == 0);
   active_index = index;  // required
   int err = rnd_init(true);
   if (err != 0) return err;
+  if (is_offline()) return 0;
   m_impl.m_scan_op->initIndex(index);
   return 0;
 }
@@ -835,7 +866,15 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
                            uint key_len [[maybe_unused]],
                            enum ha_rkey_function flag) {
   assert(key != nullptr);
-  assert(key_len == sizeof(int));
+  assert(key_len == sizeof(Uint32));
+
+  if (is_offline()) return HA_ERR_END_OF_FILE;
+
+  // Each index is one column of a primary key, so a prefix is the whole key.
+  if (flag == HA_READ_PREFIX || flag == HA_READ_PREFIX_LAST)
+    flag = HA_READ_KEY_EXACT;
+  else if (flag == HA_READ_PREFIX_LAST_OR_PREV)
+    flag = HA_READ_KEY_OR_PREV;
 
   NdbInfoScanOperation::Seek seek(
       NdbInfoScanOperation::Seek::Mode::value,
@@ -843,9 +882,18 @@ int ha_ndbinfo::index_read(uchar *buf, const uchar *key,
       flag == HA_READ_KEY_OR_PREV || flag == HA_READ_BEFORE_KEY,  // low
       flag == HA_READ_KEY_OR_NEXT || flag == HA_READ_AFTER_KEY);  // high
 
-  int index_value = *(const int *)key;
+  // The key column is INT UNSIGNED.
+  const Uint32 index_value = uint4korr(key);
   bool found = m_impl.m_scan_op->seek(seek, index_value);
-  return found ? rnd_next(buf) : HA_ERR_KEY_NOT_FOUND;
+  if (!found) return HA_ERR_KEY_NOT_FOUND;
+  const int err = rnd_next(buf);
+  if (err != HA_ERR_END_OF_FILE) return err;
+  // No row at the position sought: the object listed there is gone, or
+  // another one has its name. A read of a key or the one after or before it
+  // goes on in that direction, as index_next() and index_prev() do.
+  if (seek.high()) return index_next(buf);
+  if (seek.low()) return index_prev(buf);
+  return err;
 }
 
 int ha_ndbinfo::index_read_map(uchar *buf, const uchar *key,
@@ -864,28 +912,49 @@ int ha_ndbinfo::index_read_last_map(uchar *buf, const uchar *key,
                     HA_READ_KEY_EXACT);
 }
 
+// A position of the index can be without a row: a table over dictionary
+// objects lists them when the scan starts and opens each one when its row is
+// read, and by then the object can be gone or another one can have its name.
+// rnd_next() then returns HA_ERR_END_OF_FILE, which here is not the end of
+// the index, so index_next() and index_prev() go on to the next position.
 int ha_ndbinfo::index_next(uchar *buf) {
-  bool found = m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::next));
-  return found ? rnd_next(buf) : HA_ERR_END_OF_FILE;
+  if (is_offline()) return HA_ERR_END_OF_FILE;
+  int err;
+  do {
+    bool found = m_impl.m_scan_op->seek(
+        NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::next));
+    if (!found) return HA_ERR_END_OF_FILE;
+  } while ((err = rnd_next(buf)) == HA_ERR_END_OF_FILE);
+  return err;
 }
 
 int ha_ndbinfo::index_prev(uchar *buf) {
-  bool found = m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::previous));
-  return found ? rnd_next(buf) : HA_ERR_END_OF_FILE;
+  if (is_offline()) return HA_ERR_END_OF_FILE;
+  int err;
+  do {
+    bool found = m_impl.m_scan_op->seek(NdbInfoScanOperation::Seek(
+        NdbInfoScanOperation::Seek::Mode::previous));
+    if (!found) return HA_ERR_END_OF_FILE;
+  } while ((err = rnd_next(buf)) == HA_ERR_END_OF_FILE);
+  return err;
 }
 
 int ha_ndbinfo::index_first(uchar *buf) {
-  m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first));
-  return rnd_next(buf);
+  if (is_offline()) return HA_ERR_END_OF_FILE;
+  if (!m_impl.m_scan_op->seek(
+          NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::first)))
+    return HA_ERR_END_OF_FILE;
+  const int err = rnd_next(buf);
+  return err == HA_ERR_END_OF_FILE ? index_next(buf) : err;
 }
 
 int ha_ndbinfo::index_last(uchar *buf) {
-  m_impl.m_scan_op->seek(
-      NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last));
-  return rnd_next(buf);
+  if (is_offline()) return HA_ERR_END_OF_FILE;
+  if (!m_impl.m_scan_op->seek(
+          NdbInfoScanOperation::Seek(NdbInfoScanOperation::Seek::Mode::last)))
+    return HA_ERR_END_OF_FILE;
+  const int err = rnd_next(buf);
+  return err == HA_ERR_END_OF_FILE ? index_prev(buf) : err;
 }
 
 static int ndbinfo_find_files(handlerton *, THD *thd, const char *db,

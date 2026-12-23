@@ -1,0 +1,36 @@
+SET time_zone = '+00:00';
+CREATE LOGFILE GROUP lg_cold
+ADD UNDOFILE 'lg_cold_undofile.dat'
+  INITIAL_SIZE 16M
+UNDO_BUFFER_SIZE 1M
+ENGINE NDB;
+CREATE TABLESPACE ts_cold
+ADD DATAFILE 'ts_cold_datafile.dat'
+  USE LOGFILE GROUP lg_cold
+INITIAL_SIZE 64M
+ENGINE NDB;
+CREATE TABLE t1 (
+id      INT PRIMARY KEY,
+ttl_col DATETIME,
+data    VARCHAR(20),
+d       VARCHAR(200) STORAGE DISK
+) TABLESPACE ts_cold, ENGINE=NDB, COMMENT="NDB_TABLE=TTL=5@ttl_col";
+# --- row A (id=7), expires 5 s from now
+INSERT INTO t1 VALUES (7, NOW(), 'A', 'disk A');
+# --- let A's global checkpoint complete, so that the REDO log the restart
+#     executes starts after A's insert
+# --- force an LCP that holds A, and wait past A's TTL
+# --- system restart: the disk page cache is empty after it
+# --- INSERT id=7 again: A is expired and its disk page is not cached
+INSERT INTO t1 VALUES (7, NOW() + INTERVAL 1 HOUR, 'B', 'disk B');
+SELECT id, data, d FROM t1 WHERE id = 7;
+id	data	d
+7	B	disk B
+SELECT COUNT(*) = 2 AS all_data_nodes_started
+FROM ndbinfo.nodes WHERE status = 'STARTED';
+all_data_nodes_started
+1
+DROP TABLE t1;
+ALTER TABLESPACE ts_cold DROP DATAFILE 'ts_cold_datafile.dat';
+DROP TABLESPACE ts_cold;
+DROP LOGFILE GROUP lg_cold ENGINE NDB;

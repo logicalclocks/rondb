@@ -1,0 +1,21 @@
+SET @@global.ndbinfo_offline = TRUE;
+# A read by key
+SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id = 1;
+table_name
+# A read of a key range
+SELECT table_name FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id > 1;
+table_name
+# A read in key order, forwards and backwards
+SELECT table_id FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) ORDER BY table_id;
+table_id
+SELECT table_id FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) ORDER BY table_id DESC;
+table_id
+# MIN() and MAX()
+SELECT MIN(table_id), MAX(table_id) FROM ndbinfo.dictionary_tables;
+MIN(table_id)	MAX(table_id)
+NULL	NULL
+SET @@global.ndbinfo_offline = FALSE;
+# Online again, a read by key returns its row
+SELECT block_name FROM ndbinfo.blocks WHERE block_number = 245;
+block_name
+DBTC

@@ -296,6 +296,7 @@ class Dbdict : public SimulatedBlock {
       fullyReplicatedTriggerId = RNIL;
       ttlSec = RNIL;
       ttlColumnNo = RNIL;
+      ttlUnitsPerSec = 0;
       partitionHashBaseKeyCount = 0;
       partitionHashDetailKeyCount = 0;
       partitionHashFanout = 1;
@@ -507,6 +508,8 @@ class Dbdict : public SimulatedBlock {
      */
     Uint32 ttlSec;
     Uint32 ttlColumnNo;
+    /* Units per second of a BIGINT TTL column, 0 for any other table */
+    Uint32 ttlUnitsPerSec;
 
     /*
      * Ring Buffer
@@ -3231,6 +3234,15 @@ class Dbdict : public SimulatedBlock {
 
     AlterTableRec() : OpRec(g_opInfo, (Uint32 *)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
+      /*
+       * Not sent between the nodes. An operation that parses a table
+       * definition sets them from it, for the others they stay unset.
+       */
+      m_request.ttlSec = RNIL;
+      m_request.ttlColumnNo = RNIL;
+      m_request.ringBufferSize = RNIL;
+      m_request.ringIdxColumnNo = RNIL;
+      m_request.ringMetaColumnNo = RNIL;
       m_newTablePtrI = RNIL;
       m_dihAddFragPtr = RNIL;
       m_lqhFragPtr = RNIL;
@@ -3968,6 +3980,7 @@ class Dbdict : public SimulatedBlock {
   void createTrigger_parse(Signal *, bool master, SchemaOpPtr, SectionHandle &,
                            ErrorInfo &);
   void createTrigger_parse_endpoint(Signal *, SchemaOpPtr op_ptr, ErrorInfo &);
+  static Uint32 createTrigger_maskLength(const AttributeMask &mask);
   bool createTrigger_subOps(Signal *, SchemaOpPtr);
   void createTrigger_toCreateEndpoint(Signal *, SchemaOpPtr,
                                       CreateTrigReq::EndpointFlag);

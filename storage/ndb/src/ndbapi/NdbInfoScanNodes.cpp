@@ -364,7 +364,7 @@ int NdbInfoScanNodes::nextResult() {
   DBUG_RETURN(-1);
 }
 
-bool NdbInfoScanNodes::seek(NdbInfoScanOperation::Seek, int) {
+bool NdbInfoScanNodes::seek(NdbInfoScanOperation::Seek, Uint32) {
   assert(false);
   return false;
 }

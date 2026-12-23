@@ -33,6 +33,7 @@
 #include "storage/ndb/plugin/ha_ndbcluster.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -648,11 +649,12 @@ int check_index_columns(THD *thd, const NdbDictionary::Table *ndbtab,
 */
 /*
   TTL ring buffer table: the meta row's TTL column holds the type maximum
-  (TIMESTAMP '2038-01-19 03:14:07' UTC, DATETIME '9999-12-31 23:59:59'),
-  nullable or not, so that its entry in an ordered index on the TTL column
-  sorts after every purge candidate. Not needed for correctness: DBTUP never
-  expires a ring meta row. Shared by the single-row and the batched meta
-  write. The TTL column is an NDB column number; virtual generated columns
+  (TIMESTAMP '2038-01-19 03:14:07' UTC, DATETIME '9999-12-31 23:59:59', the
+  largest number of a BIGINT or BIGINT UNSIGNED), nullable or not, so that
+  its entry in an ordered index on the TTL column sorts after every purge
+  candidate. Not needed for correctness: DBTUP never expires a ring meta
+  row. Shared by the single-row and the batched meta write. The TTL column
+  is an NDB column number; virtual generated columns
   shift the MySQL field numbering, so map it through the table map.
 */
 static void ring_buffer_set_meta_ttl_max(TABLE *table,
@@ -668,6 +670,12 @@ static void ring_buffer_set_meta_ttl_max(TABLE *table,
   if (ttl_field->real_type() == MYSQL_TYPE_TIMESTAMP2) {
     const my_timeval tv = {TYPE_TIMESTAMP_MAX_VALUE, 0};
     ttl_field->store_timestamp(&tv);
+  } else if (ttl_field->real_type() == MYSQL_TYPE_LONGLONG) {
+    if (ttl_field->is_unsigned()) {
+      ttl_field->store(static_cast<longlong>(ULLONG_MAX), true);
+    } else {
+      ttl_field->store(LLONG_MAX, false);
+    }
   } else {
     MYSQL_TIME max_dt;
     memset(&max_dt, 0, sizeof(max_dt));

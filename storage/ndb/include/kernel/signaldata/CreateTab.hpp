@@ -33,11 +33,8 @@
 
 struct CreateTabReq {
   static constexpr Uint32 SignalLength = 6;
-  static constexpr Uint32 OldSignalLengthLDM = 6 + 11;
-  static constexpr Uint32 SignalLengthLDM = 6 + 12;
-  static constexpr Uint32 NewSignalLengthLDM = 6 + 13;
-  static constexpr Uint32 NewSignalLengthLDMWithTTL = 6 + 15;
-  static constexpr Uint32 NewSignalLengthLDMWithRingBuffer = 6 + 18;
+  /* To DBLQH, DBTUP and DBTUX, always from a block in the same node */
+  static constexpr Uint32 SignalLengthLDM = 6 + 13;
 
   enum RequestType {};
 
@@ -65,11 +62,32 @@ struct CreateTabReq {
   Uint32 useVarSizedDiskData;
   Uint32 hashFunctionFlag;
 
+  /* Sections in DBDICT */
+  SECTION(DICT_TAB_INFO = 0);
+  SECTION(FRAGMENTATION = 1);
+
+  /*
+   * Section when sent to DBLQH and DBTUP: a CreateTabOptions. DBTUX has no
+   * use for it and gets the signal without a section.
+   */
+  SECTION(TABLE_OPTIONS = 0);
+};
+
+/**
+ * The table properties of CREATE_TAB_REQ to DBLQH and DBTUP that have no
+ * room in the signal data: with them it had 25 words, which is all a signal
+ * can have, and that only when it has no section. Add new table properties
+ * here.
+ */
+struct CreateTabOptions {
+  static constexpr Uint32 SectionLength = 6;
+
   /*
    * TTL
    */
   Uint32 ttlSec;
   Uint32 ttlColumnNo;
+  Uint32 ttlUnitsPerSec;  // 0 unless the TTL column is a BIGINT
 
   /*
    * Ring Buffer
@@ -77,10 +95,12 @@ struct CreateTabReq {
   Uint32 ringBufferSize;
   Uint32 ringIdxColumnNo;
   Uint32 ringMetaColumnNo;
-
-  SECTION(DICT_TAB_INFO = 0);
-  SECTION(FRAGMENTATION = 1);
 };
+
+static_assert(sizeof(CreateTabReq) ==
+              CreateTabReq::SignalLengthLDM * sizeof(Uint32));
+static_assert(sizeof(CreateTabOptions) ==
+              CreateTabOptions::SectionLength * sizeof(Uint32));
 
 struct CreateTabConf {
   static constexpr Uint32 SignalLength = 3;

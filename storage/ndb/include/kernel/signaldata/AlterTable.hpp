@@ -68,9 +68,10 @@ struct AlterTableReq {
   S = TTL sec
   O = TTL col
   B = Ring Buffer size
+  T = TTL units per second
            1111111111222222222233
  01234567890123456789012345678901
- nfdrtsafrcCuUFRmSOB-------------
+ nfdrtsafrcCuUFRmSOBT------------
 */
 #define NAME_SHIFT (0)
 #define FRM_SHIFT (1)
@@ -91,6 +92,7 @@ struct AlterTableReq {
 #define TTL_SEC_SHIFT (16)
 #define TTL_COL_SHIFT (17)
 #define RING_BUFFER_SIZE_SHIFT (18)
+#define TTL_UNITS_SHIFT (19)
 
   /**
    * Getters and setters
@@ -129,6 +131,10 @@ struct AlterTableReq {
   static Uint8 getTTLColFlag(const UintR &changeMask);
   static void setRingBufferSizeFlag(UintR &changeMask, Uint32 rbFlag);
   static Uint8 getRingBufferSizeFlag(const UintR &changeMask);
+  static void setTTLUnitsFlag(UintR &changeMask, Uint32 tsFlg);
+  static Uint8 getTTLUnitsFlag(const UintR &changeMask);
+  /* The TTL seconds, the TTL column or the TTL units per second changed */
+  static bool getTTLChanged(const UintR &changeMask);
 
   /**
    * These flags are never used.
@@ -338,6 +344,20 @@ inline Uint8 AlterTableReq::getRingBufferSizeFlag(const UintR &changeMask) {
 inline void AlterTableReq::setRingBufferSizeFlag(UintR &changeMask,
                                                   Uint32 rbFlag) {
   changeMask |= (rbFlag << RING_BUFFER_SIZE_SHIFT);
+}
+
+inline Uint8 AlterTableReq::getTTLUnitsFlag(const UintR &changeMask) {
+  return (Uint8)((changeMask >> TTL_UNITS_SHIFT) & 1);
+}
+
+inline void AlterTableReq::setTTLUnitsFlag(UintR &changeMask,
+                                           Uint32 rbFlag) {
+  changeMask |= (rbFlag << TTL_UNITS_SHIFT);
+}
+
+inline bool AlterTableReq::getTTLChanged(const UintR &changeMask) {
+  return (getTTLSecFlag(changeMask) != 0 || getTTLColFlag(changeMask) != 0 ||
+          getTTLUnitsFlag(changeMask) != 0);
 }
 
 struct AlterTableConf {

@@ -273,7 +273,8 @@ class NdbRingBufferWriter {
   // meta row carries the type maximum so that its entry in an ordered
   // index on the TTL column sorts past every purge range.
   bool m_has_ttl_col;
-  bool m_ttl_col_is_timestamp;  // Timestamp2, else Datetime2
+  // Timestamp2, Datetime2, Bigint or Bigunsigned
+  NdbDictionary::Column::Type m_ttl_col_type;
   Uint32 m_ttl_col_prec;
   ColumnInfo m_ttl_col_info;
 

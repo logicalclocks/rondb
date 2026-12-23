@@ -1,0 +1,87 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+#
+# An ALTER TABLE commit that waits for an LCP must change the TTL of the
+# table in DBLQH too.
+#
+# DBLQH holds back the commit of an alter table that adds a column while an
+# LCP scans a fragment of the same table, and finishes it when the LCP has
+# surfaced (Dblqh::handleLCPSurfacing). An alter table that adds a column
+# and changes the TTL in one request stages the new TTL in DBLQH at
+# prepare. The delayed commit forgot to apply it: DBTUP had the new TTL,
+# while DBLQH, and DBACC and DBTUX which ask DBLQH, kept the old answer to
+# "does this table have TTL" until the next alter table or node restart.
+#
+#   TTL turned on:  DBTUP hides the expired rows, but DBACC does not turn
+#                   an insert over an expired row into a write. The insert
+#                   fails with a duplicate key.
+#   TTL turned off: DBACC still turns an insert of an existing key into a
+#                   write, and DBTUP, without TTL, does not check the row.
+#                   The insert replaces a live row and reports no error.
+#
+# mysqld cannot send such a request: an ALTER TABLE that adds a column is
+# done in place only when it changes nothing else ("Only add column
+# exclusively can be performed online"), and with a new COMMENT it becomes
+# a copying ALTER. So the alter table is done through the NDB API, by the
+# AlterTtlWaitLcp cases of testBlobTTL, in the database "test".
+#
+# Error insert 5115 holds the LCP at the table, so that the commit has to
+# wait in every data node. The test checks in the node logs that it did.
+# The Alter cases clear the error insert themselves before they end: NDBT
+# checks at the end of every test case that none is left, and a data node
+# that still has one stops.
+#
+
+--echo # Two tables of 40 rows: T_TTL_LCP_ON without TTL, T_TTL_LCP_OFF with
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpSetup;
+--source suite/ndb/include/run_ndbapitest.inc
+
+--echo # --- TTL turned on together with a new column, with the LCP at the table
+--let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/T_TTL_LCP_ON', id, 1)
+let TTL_LCP_STEP= mark;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+--exec $NDB_MGM -e "all error 5115 $tid" > /dev/null 2>&1
+--exec $NDB_MGM -e "all dump 7099" > /dev/null 2>&1
+let TTL_LCP_STEP= wait_delay;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+# Give every LDM instance that has a fragment of the table time to get there
+--sleep 2
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOn;
+--source suite/ndb/include/run_ndbapitest.inc
+let TTL_LCP_STEP= wait_resume;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+
+--echo # Every row has expired, and an insert of each key works
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpCheckOn;
+--source suite/ndb/include/run_ndbapitest.inc
+
+--echo # --- TTL turned off together with a new column, with the LCP at the table
+--let $tid = query_get_value(SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/T_TTL_LCP_OFF', id, 1)
+let TTL_LCP_STEP= mark;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+--exec $NDB_MGM -e "all error 5115 $tid" > /dev/null 2>&1
+--exec $NDB_MGM -e "all dump 7099" > /dev/null 2>&1
+let TTL_LCP_STEP= wait_delay;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+# Give every LDM instance that has a fragment of the table time to get there
+--sleep 2
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpAlterOff;
+--source suite/ndb/include/run_ndbapitest.inc
+let TTL_LCP_STEP= wait_resume;
+--source suite/ndb_ttl/include/ttl_lcp_log.inc
+
+--echo # An insert of an existing key is a duplicate and leaves the row as it is
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpCheckOff;
+--source suite/ndb/include/run_ndbapitest.inc
+
+--echo # Drop the tables
+let NDBAPITEST_NAME=testBlobTTL;
+let NDBAPITEST_ARGS=-n AlterTtlWaitLcpDrop;
+--source suite/ndb/include/run_ndbapitest.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/ttl_lcp_log.marks

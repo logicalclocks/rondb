@@ -1,0 +1,19 @@
+--source include/have_ndb.inc
+--source include/have_debug.inc
+# See ndb_dict_invalidate_parked.test: TEST_DB must not differ in case.
+--source include/have_lowercase0.inc
+
+# RONDB-1186: when the local cache entry for a table or index fetched into the
+# global cache cannot be allocated, NdbDictionary getTable() and getIndex()
+# release the global reference and fail with 4000, and the same Ndb finds
+# both once the allocation works again.
+#
+# Runs testDict -n LocalCacheAllocFailure, which sets DBUG keyword
+# ndb_local_table_info_alloc_fail in the test program.
+
+CREATE DATABASE TEST_DB;
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n LocalCacheAllocFailure T1;
+let NDBAPITEST_CLEANUP_QUERY=DROP DATABASE TEST_DB;
+--source suite/ndb/include/run_ndbapitest.inc

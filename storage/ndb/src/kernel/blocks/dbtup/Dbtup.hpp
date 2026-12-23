@@ -496,6 +496,7 @@ struct Fragoperrec {
     Uint32 *dynTableDescriptor[2];
     Uint32 ttlSec;
     Uint32 ttlColumnNo;
+    Uint32 ttlUnitsPerSec;
     Uint32 ringBufferSize;
     Uint32 ringIdxColNo;
     Uint32 ringMetaColNo;
@@ -1427,6 +1428,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
           tuxCustomTriggers(triggerPool),
           m_ttl_sec(RNIL),
           m_ttl_col_no(RNIL),
+          m_ttl_units_per_sec(0),
           m_is_ttl_table(0),
           m_ring_buffer_size(RNIL),
           m_ring_idx_col_no(RNIL),
@@ -1631,6 +1633,8 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
      */
     Uint32 m_ttl_sec;
     Uint32 m_ttl_col_no;
+    /* Units per second of a BIGINT TTL column, 0 for any other table */
+    Uint32 m_ttl_units_per_sec;
     // Cached: non-zero iff (m_ttl_sec != RNIL && m_ttl_col_no != RNIL).
     // Set whenever m_ttl_sec / m_ttl_col_no are updated. Lets hot-path
     // is_ttl_table() be a single byte load + branch instead of two
@@ -2186,7 +2190,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_use_corr_factor = 0;
       m_linked_attr_data = nullptr;
       m_linked_attr_len = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
       m_interpreter_input_defined = 0;
       m_interpreter_output_defined = 0;
     }
@@ -2206,7 +2210,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_use_corr_factor = 0;
       m_linked_attr_data = nullptr;
       m_linked_attr_len = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
       m_interpreter_input_defined = 0;
       m_interpreter_output_defined = 0;
     }
@@ -2250,7 +2254,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       poison_debug(tup);
       jamBuffer = tup->jamBuffer();
       m_dbtup_ptr = tup;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
     }
 
     /*
@@ -2280,7 +2284,7 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
       m_use_corr_factor = 0;
       m_linked_attr_data = nullptr;
       m_linked_attr_len = 0;
-      ttl_now_sec = 0;
+      ttl_now_us = 0;
       m_interpreter_input_defined = 0;
       m_interpreter_output_defined = 0;
     }
@@ -2544,8 +2548,9 @@ Uint32 cnoOfMaxAllocatedTriggerRec;
      */
     const Uint32* m_linked_attr_data;
     Uint32 m_linked_attr_len;
-    Uint32 ttl_now_sec;  // per-scan-batch UTC "now" from DBLQH; 0 = read the
-                         // clock in checkTTL (PK ops, unsampled scans)
+    Uint64 ttl_now_us;  // per-scan-batch UTC "now" from DBLQH, microseconds
+                        // since 1970; 0 = read the clock in checkTTL (PK
+                        // ops, unsampled scans)
   };
 
   friend struct Undo_buffer;

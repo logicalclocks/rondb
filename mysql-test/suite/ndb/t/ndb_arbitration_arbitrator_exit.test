@@ -1,0 +1,293 @@
+###############################################################################
+# ndb_arbitration_arbitrator_exit
+#
+# Three replicas in one node group, the management server is the arbitrator.
+# The arbitrator exits and then two of the three data nodes fail, one after
+# the other. The last data node has no arbitrator to ask, so it must shut
+# itself down with the arbitration error 2305. It must not fail in any
+# other way.
+#
+# What goes wrong without the fix:
+#
+#   An arbitrator that exits sends ARBIT_STOPREP to the president only. The
+#   president at once starts to select a new arbitrator and sends
+#   ARBIT_PREPREQ(PrepPart1) to the other data nodes. They clear their
+#   arbitrator and ticket and stay in ARBIT_RUN. When they afterwards see
+#   the arbitrator fail, they ignore it, since it is no longer their
+#   arbitrator. If no ARBIT_PREPREQ(PrepPart2) follows, they stay in
+#   ARBIT_RUN with arbitrator 0:
+#
+#   - As president such a node never looks for a new arbitrator.
+#   - When half of the nodes fail, it sends ARBIT_CHOOSEREQ to node 0. That
+#     is taken as a signal to block API_CLUSTERMGR in the own node, which
+#     has no such block. The node fails on an internal check in the
+#     scheduler instead of with error 2305.
+#
+# The test makes the order of events certain with two error inserts:
+#
+#   914, in the president: crash when the arbitration thread enters
+#        ARBIT_PREP2, that is before any PrepPart2 is sent. The president
+#        gets there only if it sees the arbitrator fail more than 200 ms
+#        after ARBIT_STOPREP. If it sees it sooner, it goes back to look for
+#        an arbitrator and sends no PrepPart2 either. The test then kills
+#        it.
+#   965, in the other two data nodes: handle the failure of the management
+#        server two seconds late, so certainly after PrepPart1.
+#
+# Sequence:
+#   1. Wait until all data nodes have the management server as arbitrator.
+#   2. Set the error inserts.
+#   3. Stop the management server and keep it stopped.
+#   4. Make sure that the president is down.
+#   5. Show the arbitration state of the two data nodes that are left.
+#   6. Kill the new president.
+#   7. Show how the last data node ended.
+#   8. Start the management server, all data nodes start again.
+###############################################################################
+--source include/have_ndb.inc
+# The test uses error inserts
+--source include/have_ndb_debug.inc
+# Data node processes are killed with a signal
+--source include/not_windows.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+
+--echo #
+--echo # Step 1: all data nodes have the management server as arbitrator
+--echo #
+--let $wait_timeout = 120
+--let $wait_condition = SELECT COUNT(*) = 3 FROM ndbinfo.membership WHERE arb_state = 'ARBIT_RUN' AND arbitrator = $NDB_MGMD_NODEID
+--source include/wait_condition.inc
+if (!$success)
+{
+  SELECT * FROM ndbinfo.membership;
+  --die The management server did not become arbitrator
+}
+
+# Any of the data nodes can be the president
+--let $president = `SELECT president FROM ndbinfo.membership LIMIT 1`
+--let $other1 = `SELECT MIN(node_id) FROM ndbinfo.membership WHERE node_id <> president`
+--let $other2 = `SELECT MAX(node_id) FROM ndbinfo.membership WHERE node_id <> president`
+
+--echo #
+--echo # Step 2: set the error inserts
+--echo #
+--exec $NDB_MGM -e "$president ERROR 914" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "$other1 ERROR 965 $NDB_MGMD_NODEID" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "$other2 ERROR 965 $NDB_MGMD_NODEID" >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Step 3: stop the management server and keep it stopped
+--echo #
+--write_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+wait
+EOF
+
+--exec $NDB_MGM -e "$NDB_MGMD_NODEID stop" > /dev/null 2>&1
+
+# The management server can spend about 30 seconds on its shutdown before
+# it stops its arbitrator. The other two data nodes then get PrepPart1
+# from the president and clear their arbitrator.
+--let $wait_timeout = 120
+--let $wait_condition = SELECT COUNT(*) = 2 FROM ndbinfo.membership WHERE node_id IN ($other1, $other2) AND arbitrator = 0
+--source include/wait_condition.inc
+if (!$success)
+{
+  SELECT * FROM ndbinfo.membership;
+  --die The data nodes did not lose their arbitrator
+}
+
+# Error insert 965 delays the handling of the failure of the management
+# server by two seconds in the other two data nodes. Let them handle it.
+--sleep 4
+
+# The test is only of use if the president got ARBIT_STOPREP while it still
+# had contact with the management server. If it saw the management server
+# fail first, it sent no PrepPart1.
+--let $assert_text= The arbitrator told the president that it exits
+--let $assert_file= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.$president/ndbd.log
+--let $assert_select= Lost arbitrator node $NDB_MGMD_NODEID - process exit
+--let $assert_count_condition= >= 1
+--source include/assert_grep.inc
+
+--echo #
+--echo # Step 4: make sure that the president is down
+--echo #
+# Error insert 914 has crashed it, or it is still up and is killed here
+--let $ndb_kill_data_node = $president
+--source suite/ndb/include/ndb_kill_data_node.inc
+
+# Let the MySQL server see that the node is down before ndbinfo is read
+--sleep 2
+
+--let $wait_timeout = 120
+--let $wait_condition = SELECT COUNT(*) = 2 FROM ndbinfo.membership WHERE president <> $president
+--source include/wait_condition.inc
+if (!$success)
+{
+  SELECT * FROM ndbinfo.membership;
+  --die The failure of the president was not handled
+}
+# Let the new president finish the handling of the node failure, the
+# arbitration check is part of it
+--sleep 3
+
+--echo #
+--echo # Step 5: two data nodes are left, they have won on node count
+--echo #
+--echo # The new president has no arbitrator and looks for one
+--echo # The other data node has no arbitrator
+SELECT IF(node_id = president, 'president', 'other') AS node, arb_state, arbitrator FROM ndbinfo.membership ORDER BY node;
+
+--echo #
+--echo # Step 6: kill the new president
+--echo #
+--let $president2 = `SELECT president FROM ndbinfo.membership LIMIT 1`
+--let $survivor = `SELECT node_id FROM ndbinfo.membership WHERE node_id <> president`
+
+--let $ndb_kill_data_node = $president2
+--source suite/ndb/include/ndb_kill_data_node.inc
+
+--echo #
+--echo # Step 7: half of the data nodes are left and there is no arbitrator
+--echo #
+# The last data node must shut itself down. Wait for its process to exit
+# and report the last entry in its error log.
+--let _NDB_SURVIVOR = $survivor
+--perl
+  use strict;
+  my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+  my $node = $ENV{'_NDB_SURVIVOR'} or die "survivor is not set";
+  my $dir = "$vardir/mysql_cluster.1/ndbd.$node";
+  my $log = "$dir/ndbd.log";
+  my $error_log = "$dir/ndb_${node}_error.log";
+
+  sub read_file {
+    my ($name) = @_;
+    open(my $fh, '<', $name) or return '';
+    local $/ = undef;
+    my $text = <$fh>;
+    close($fh);
+    return defined $text ? $text : '';
+  }
+
+  # The angel logs the process id of each child that it starts. It starts
+  # no new child while the management server is stopped.
+  my $pid;
+  foreach my $line (split(/\n/, read_file($log))) {
+    if ($line =~ /Wrote data node PID: (\d+) into pidfile/ ||
+        $line =~ /Angel pid: \d+ started child: (\d+)/) {
+      $pid = $1;
+    }
+  }
+  die "No process id of a data node in $log" unless $pid;
+
+  my $start = time();
+  while (kill(0, $pid)) {
+    if (time() - $start > 120) {
+      print "The last data node is still running\n";
+      exit(0);
+    }
+    select(undef, undef, undef, 0.2);
+  }
+
+  # Each entry of the error log ends with ***EOM***, take the last one
+  my @entries = split(/\*\*\*EOM\*\*\*/, read_file($error_log));
+  my $entry = '';
+  foreach my $e (@entries) {
+    $entry = $e if $e =~ /^Error: \d+/m;
+  }
+  my $error = ($entry =~ /^Error: (\d+)/m) ? $1 : 0;
+
+  if ($error == 2305) {
+    print "The last data node shut itself down with error 2305\n";
+    exit(0);
+  }
+
+  print "The last data node did not shut itself down with error 2305\n";
+  if ($entry eq '') {
+    print "No entry in its error log\n";
+  }
+  foreach my $line (split(/\n/, $entry)) {
+    print "$line\n"
+      if $line =~ /^(Status|Message|Error|Error data|Error object): /;
+  }
+  foreach my $line (split(/\n/, read_file($log))) {
+    print "$1\n" if $line =~ /(Child process terminated by signal \d+)/;
+  }
+EOF
+
+--echo #
+--echo # Step 8: start the management server, all data nodes start again
+--echo #
+--remove_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+--write_file $MYSQLTEST_VARDIR/tmp/cluster_config.ndb_mgmd.1.1.expect
+restart:--config-change
+EOF
+
+# Wait for mysql-test-run.pl to act on the expect file and remove it
+--perl
+  use strict;
+  my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+  my $expect_file = "$vardir/tmp/cluster_config.ndb_mgmd.1.1.expect";
+  my $timeout = 120;
+  my $start = time();
+  while (-f $expect_file) {
+    die "Timeout waiting for MTR to process .expect file"
+      if time() - $start > $timeout;
+    select(undef, undef, undef, 0.5);
+  }
+EOF
+
+# Wait until the new management server accepts ordinary client commands
+--perl
+  use strict;
+  my $ndb_mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+  my $timeout = 120;
+  my $start = time();
+  while (system("$ndb_mgm -e \"show\" >/dev/null 2>&1") != 0) {
+    die "Timeout waiting for ndb_mgm show to succeed"
+      if time() - $start > $timeout;
+    select(undef, undef, undef, 0.5);
+  }
+EOF
+
+# All three data nodes are down. Their angels connect to the new management
+# server and start them, which is a system restart.
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo # Wait for the MySQL servers to connect to the cluster
+--source include/ndb_not_readonly.inc
+--disable_query_log ONCE
+CALL mtr.add_suppression("cluster disconnect");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Got NDB error");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* missed heartbeat");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* declared dead");
+
+--connect (mysqld2,127.0.0.1,root,,test,$MASTER_MYPORT1)
+--source include/ndb_not_readonly.inc
+--disable_query_log ONCE
+CALL mtr.add_suppression("cluster disconnect");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Got NDB error");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* missed heartbeat");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* declared dead");
+--disconnect mysqld2
+--connection default
+
+SELECT COUNT(*) FROM t1;
+DROP TABLE t1;
+
+# Remove the config.ini that MTR generated for the management server
+# restart, the check of the test case otherwise reports it as left behind
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_config.ini
+
+# The management server now runs with --config-file and the data nodes
+# were killed, so the next test gets a cluster started from scratch
+--source include/force_restart.inc

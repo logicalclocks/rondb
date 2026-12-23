@@ -47,6 +47,7 @@
 #include <Properties.hpp>
 #include <SectionReader.hpp>
 #include <SimpleProperties.hpp>
+#include <util/ttl_expiry.hpp>
 #include <signaldata/DictSchemaInfo.hpp>
 #include <signaldata/DictTabInfo.hpp>
 #include <signaldata/DropTabFile.hpp>
@@ -1295,6 +1296,15 @@ void Dbdict::packTableIntoPages(SimpleProperties::Writer &w,
     w.add(DictTabInfo::RingBufferSize, tablePtr.p->ringBufferSize);
     w.add(DictTabInfo::RingIdxColumnNo, tablePtr.p->ringIdxColNo);
     w.add(DictTabInfo::RingMetaColumnNo, tablePtr.p->ringMetaColNo);
+  }
+  if (tablePtr.p->ttlUnitsPerSec != 0) {
+    /*
+     * TTL related
+     * Only a table with a BIGINT TTL column has the key, so that the
+     * definition of every other table stays as it was before the key
+     * existed. A reader that finds no key gets 0.
+     */
+    w.add(DictTabInfo::TTLUnitsPerSec, tablePtr.p->ttlUnitsPerSec);
   }
 
   D("packTableIntoPages: tableId: "
@@ -2902,6 +2912,7 @@ void Dbdict::initialiseTableRecord(TableRecordPtr tablePtr, Uint32 tableId) {
   tablePtr.p->ringBufferSize = RNIL;
   tablePtr.p->ringIdxColNo = RNIL;
   tablePtr.p->ringMetaColNo = RNIL;
+  tablePtr.p->ttlUnitsPerSec = 0;
 }  // Dbdict::initialiseTableRecord()
 
 void Dbdict::initialiseTriggerRecord(TriggerRecordPtr triggerPtr,
@@ -5948,6 +5959,32 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
     ndbrequire(parseP->requestType == DictTabInfo::AlterTableFromAPI);
   }
 
+  if (c_tableDesc.TTLUnitsPerSec != 0 &&
+      (parseP->requestType == DictTabInfo::CreateTableFromAPI ||
+       parseP->requestType == DictTabInfo::AlterTableFromAPI)) {
+    jam();
+    /*
+     * TTL related
+     * A BIGINT TTL column needs data nodes that know the type in their
+     * expiry check: refuse to create or alter the table until all of them
+     * do (see ndbd_ttl_bigint()). A table read from disk or received from
+     * another DBDICT already passed this check.
+     */
+    bool support_ttl_bigint = true;
+    for (Uint32 node = 1; node < MAX_NDB_NODES; node++) {
+      if (getNodeInfo(node).getType() == NodeInfo::DB &&
+          getNodeInfo(node).m_version != 0 &&
+          !ndbd_ttl_bigint(getNodeInfo(node).m_version)) {
+        jam();
+        jamData(Uint16(node));
+        jamDataDebug(getNodeInfo(node).m_version);
+        support_ttl_bigint = false;
+        break;
+      }
+    }
+    tabRequire(support_ttl_bigint, CreateTableRef::FeatureRequiresUpgrade);
+  }
+
   /* ---------------------------------------------------------------- */
   // Verify that table name is an allowed table name.
   // TODO
@@ -6425,6 +6462,7 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
 
   tablePtr.p->ttlSec = c_tableDesc.TTLSec;
   tablePtr.p->ttlColumnNo = c_tableDesc.TTLColumnNo;
+  tablePtr.p->ttlUnitsPerSec = c_tableDesc.TTLUnitsPerSec;
   Uint32 partitionHashBaseKeyCount = c_tableDesc.PartitionHashBaseKeyCount;
   Uint32 partitionHashDetailKeyCount = c_tableDesc.PartitionHashDetailKeyCount;
   Uint32 partitionHashFanout = c_tableDesc.PartitionHashFanout;
@@ -6551,14 +6589,18 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
   }
 
   g_eventLogger->info("[DICT]s< parsed c_tableDesc , table_id: %u, "
-                      "TTL sec: %u, TTL column no: %u",
+                      "TTL sec: %u, TTL column no: %u, "
+                      "TTL units per sec: %u",
                       tablePtr.p->tableId,
                       c_tableDesc.TTLSec,
-                      c_tableDesc.TTLColumnNo);
+                      c_tableDesc.TTLColumnNo,
+                      c_tableDesc.TTLUnitsPerSec);
   g_eventLogger->info("[DICT]GEN TableRecord: table_id: %u, "
-                      "TTL sec: %u, TTL column no: %u",
+                      "TTL sec: %u, TTL column no: %u, "
+                      "TTL units per sec: %u",
                       tablePtr.p->tableId, tablePtr.p->ttlSec,
-                      tablePtr.p->ttlColumnNo);
+                      tablePtr.p->ttlColumnNo,
+                      tablePtr.p->ttlUnitsPerSec);
 
   handleTabInfo(it, parseP, c_tableDesc);
 
@@ -6919,10 +6961,18 @@ void Dbdict::handleTabInfo(SimpleProperties::Reader &it,
        * NdbAPI client, not only from a mysqld that already validated it.
        */
       tabRequire(tableDesc.TTLSec <= RNIL, CreateTableRef::InvalidFormat);
-      tabRequire(AttributeDescriptor::getType(attrPtr.p->attributeDescriptor)
-                 == DictTabInfo::ExtTimestamp2 ||
-                 AttributeDescriptor::getType(attrPtr.p->attributeDescriptor)
-                 == DictTabInfo::ExtDatetime2,
+      /*
+       * The TTL column is a DATETIME2, a TIMESTAMP2 or, holding units
+       * since 1970, a BIGINT or BIGINT UNSIGNED. The BIGINT types must
+       * come with the number of units per second and the date types must
+       * not (util/ttl_expiry.hpp).
+       */
+      const Uint32 ttl_col_type =
+          AttributeDescriptor::getType(attrPtr.p->attributeDescriptor);
+      tabRequire(ttl_column_type_supported(ttl_col_type),
+                 CreateTableRef::InvalidFormat);
+      tabRequire(ttl_units_per_sec_valid(ttl_col_type,
+                                         tableDesc.TTLUnitsPerSec),
                  CreateTableRef::InvalidFormat);
       /* The TTL column must be in-memory: checkTTL reads it on every row
          visit without loading disk pages (mysqld DDL enforces this too). */
@@ -7151,6 +7201,9 @@ void Dbdict::handleTabInfo(SimpleProperties::Reader &it,
    * validates the binding before it gets here).
    */
   tabRequire(tableDesc.TTLColumnNo == RNIL || ttl_column_seen,
+             CreateTableRef::InvalidFormat);
+  /* The units per second belong to a BIGINT TTL column: none without one */
+  tabRequire(tableDesc.TTLColumnNo != RNIL || tableDesc.TTLUnitsPerSec == 0,
              CreateTableRef::InvalidFormat);
 
   tablePtr.p->m_disk_based = disk_based;
@@ -7690,10 +7743,6 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     bool checkExist = true;
     handleTabInfoInit(signal, trans_ptr, r, &parseRecord, checkExist);
 
-    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
-                                     parseRecord.tablePtr.p->fragmentCount);
-    Uint32 replicaLenWords = replicaLenBytes / 4;
-    propSize += replicaLenWords;
     if (parseRecord.errorCode != 0)
     {
       jam();
@@ -7702,6 +7751,11 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
                            "%s", c_tableDesc.TableName);
       return;
     }
+    // tablePtr is only set when the parse succeeded.
+    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
+                                     parseRecord.tablePtr.p->fragmentCount);
+    Uint32 replicaLenWords = replicaLenBytes / 4;
+    propSize += replicaLenWords;
     if (propSize >= MAX_WORDS_META_FILE)
     {
       jam();
@@ -7868,7 +7922,7 @@ void Dbdict::createTable_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   AttributeMask mask;
   mask.clear();
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -8056,13 +8110,20 @@ void Dbdict::createTab_local(Signal *signal, SchemaOpPtr op_ptr,
     ((tabPtr.p->m_bits & TableRecord::TR_UseVarSizedDiskData) == 0) ? 0 : 1;
   req->hashFunctionFlag =
     ((tabPtr.p->m_bits & TableRecord::TR_HashFunction) == 0) ? 0 : 1;
-  req->ttlSec = tabPtr.p->ttlSec;
-  req->ttlColumnNo = tabPtr.p->ttlColumnNo;
-  req->ringBufferSize = tabPtr.p->ringBufferSize;
-  req->ringIdxColumnNo = tabPtr.p->ringIdxColNo;
-  req->ringMetaColumnNo = tabPtr.p->ringMetaColNo;
+
+  CreateTabOptions options;
+  options.ttlSec = tabPtr.p->ttlSec;
+  options.ttlColumnNo = tabPtr.p->ttlColumnNo;
+  options.ttlUnitsPerSec = tabPtr.p->ttlUnitsPerSec;
+  options.ringBufferSize = tabPtr.p->ringBufferSize;
+  options.ringIdxColumnNo = tabPtr.p->ringIdxColNo;
+  options.ringMetaColumnNo = tabPtr.p->ringMetaColNo;
+
+  LinearSectionPtr ptr[3];
+  ptr[CreateTabReq::TABLE_OPTIONS].p = (Uint32 *)&options;
+  ptr[CreateTabReq::TABLE_OPTIONS].sz = CreateTabOptions::SectionLength;
   sendSignal(DBLQH_REF, GSN_CREATE_TAB_REQ, signal,
-             CreateTabReq::NewSignalLengthLDMWithRingBuffer, JBB);
+             CreateTabReq::SignalLengthLDM, JBB, ptr, 1);
 
   /**
    * Create KeyDescriptor
@@ -9933,11 +9994,27 @@ void Dbdict::execDROP_TABLE_REF(Signal *signal) {
 
 // MODULE: AlterTable
 
+/*
+ * SCHEMA_TRANS_IMPL_REQ carries the first words of AlterTabReq with a table
+ * definition and, when partitions are added, a fragmentation section. When
+ * they do not fit in one signal it is sent as a fragmented signal, and each
+ * fragment then also has the number of each of its sections and a fragment
+ * id in its signal data. Signal data and sections together can not pass 25.
+ */
+static_assert(offsetof(AlterTabReq, ttlSec) ==
+              AlterTabReq::SignalLengthTransImpl * sizeof(Uint32));
+static_assert(SchemaTransImplReq::SignalLength +
+                  AlterTabReq::SignalLengthTransImpl +
+                  2 +  // section numbers
+                  1 +  // fragment id
+                  2    // sections
+              <= 25);
+
 const Dbdict::OpInfo Dbdict::AlterTableRec::g_opInfo = {
     {'A', 'T', 'a', 0},
     ~RT_DBDICT_ALTER_TABLE,
     GSN_ALTER_TAB_REQ,
-    AlterTabReq::SignalLength,
+    AlterTabReq::SignalLengthTransImpl,
     //
     &Dbdict::alterTable_seize,
     &Dbdict::alterTable_release,
@@ -10034,6 +10111,7 @@ Dbdict::execALTER_TABLE_REQ(Signal* signal)
     impl_req->newNoOfKeyAttrs = 0;
     impl_req->ttlSec = RNIL;
     impl_req->ttlColumnNo = RNIL;
+    impl_req->ttlUnitsPerSec = 0;
     impl_req->ringBufferSize = RNIL;
     impl_req->ringIdxColumnNo = RNIL;
     impl_req->ringMetaColumnNo = RNIL;
@@ -10152,16 +10230,16 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     handleTabInfoInit(signal,
                       trans_ptr, r, &parseRecord, false); // Will not save info
 
-    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
-                                     parseRecord.tablePtr.p->fragmentCount);
-    Uint32 replicaLenWords = replicaLenBytes / 4;
-    propSize += replicaLenWords;
-
     if (parseRecord.errorCode != 0) {
       jam();
       setError(error, parseRecord);
       return;
     }
+    // tablePtr is only set when the parse succeeded.
+    Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
+                                     parseRecord.tablePtr.p->fragmentCount);
+    Uint32 replicaLenWords = replicaLenBytes / 4;
+    propSize += replicaLenWords;
     if (propSize >= MAX_WORDS_META_FILE)
     {
       jam();
@@ -10205,6 +10283,11 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     D("alterTable_parse: obj id = " << alterTabPtr.p->m_newTable_realObjectId
                                     << " " V(*objEntry));
   }
+  /*
+   * The TTL and ring buffer words are not among the words the master sends
+   * to the other nodes (see AlterTabReq): each node sets them here from the
+   * table definition, which is the same on all of them.
+   */
   impl_req->ttlSec = newTablePtr.p->ttlSec;
   impl_req->ttlColumnNo = newTablePtr.p->ttlColumnNo;
   impl_req->ringBufferSize = newTablePtr.p->ringBufferSize;
@@ -10228,10 +10311,12 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
       return;
     }
   }
+  impl_req->ttlUnitsPerSec = newTablePtr.p->ttlUnitsPerSec;
   g_eventLogger->info("[DICT], alterTable_parse(), AlterTableReq on Table "
-                       "%u, [%u, %u]",
+                       "%u, [%u, %u, %u]",
                        impl_req->tableId,
-                       impl_req->ttlSec, impl_req->ttlColumnNo);
+                       impl_req->ttlSec, impl_req->ttlColumnNo,
+                       impl_req->ttlUnitsPerSec);
 
   // set the new version now
   impl_req->newTableVersion =
@@ -11374,7 +11459,7 @@ void Dbdict::alterTable_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   AttributeMask mask;
   mask.clear();
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -11656,13 +11741,15 @@ void Dbdict::alterTable_toLocal(Signal *signal, SchemaOpPtr op_ptr) {
   req->newNoOfKeyAttrs = impl_req->newNoOfKeyAttrs;
   req->ttlSec = impl_req->ttlSec;
   req->ttlColumnNo = impl_req->ttlColumnNo;
+  req->ttlUnitsPerSec = impl_req->ttlUnitsPerSec;
   req->ringBufferSize = impl_req->ringBufferSize;
   req->ringIdxColumnNo = impl_req->ringIdxColumnNo;
   req->ringMetaColumnNo = impl_req->ringMetaColumnNo;
   g_eventLogger->info("[DICT], alterTable_toLocal(), AlterTableReq on Table "
-                       "%u, [%u, %u]",
+                       "%u, [%u, %u, %u]",
                        impl_req->tableId,
-                       impl_req->ttlSec, impl_req->ttlColumnNo);
+                       impl_req->ttlSec, impl_req->ttlColumnNo,
+                       impl_req->ttlUnitsPerSec);
 
   Callback c = {safe_cast(&Dbdict::alterTable_fromLocal), op_ptr.p->op_key};
   op_ptr.p->m_callback = c;
@@ -11681,8 +11768,7 @@ void Dbdict::alterTable_toLocal(Signal *signal, SchemaOpPtr op_ptr) {
 
   BlockReference blockRef = numberToRef(blockNo, getOwnNodeId());
 
-  bool ttl_changed = (AlterTableReq::getTTLSecFlag(req->changeMask) ||
-                      AlterTableReq::getTTLColFlag(req->changeMask));
+  const bool ttl_changed = AlterTableReq::getTTLChanged(req->changeMask);
   bool ring_buffer_changed =
       AlterTableReq::getRingBufferSizeFlag(req->changeMask);
 
@@ -11703,6 +11789,15 @@ void Dbdict::alterTable_toLocal(Signal *signal, SchemaOpPtr op_ptr) {
     ptr[0].p = newAttrData;
     ptr[0].sz = 2 * impl_req->noOfNewAttr;
     Uint32 sig_len = AlterTabReq::SignalLength;
+    /*
+     * TTL related
+     * DBLQH and DBTUP read ttlUnitsPerSec in the prepare of an alter that
+     * changes the TTL, so that one gets the word.
+     */
+    if (ttl_changed) {
+      jam();
+      sig_len = AlterTabReq::SignalLengthWithTTLUnits;
+    }
     if (ring_buffer_changed) {
       sig_len = AlterTabReq::SignalLengthWithRingBuffer;
     }
@@ -11955,14 +12050,15 @@ void Dbdict::alterTable_commit(Signal *signal, SchemaOpPtr op_ptr) {
       newTablePtr.p->m_bits |= save_old;
     }
 
-    if (AlterTableReq::getTTLSecFlag(impl_req->changeMask) ||
-        AlterTableReq::getTTLColFlag(impl_req->changeMask)) {
+    if (AlterTableReq::getTTLChanged(impl_req->changeMask)) {
       tablePtr.p->ttlSec = impl_req->ttlSec;
       tablePtr.p->ttlColumnNo = impl_req->ttlColumnNo;
+      tablePtr.p->ttlUnitsPerSec = impl_req->ttlUnitsPerSec;
       g_eventLogger->info("[DICT], alterTable_commit, update TTL on table "
-                           "%u, [%u, %u]",
+                           "%u, [%u, %u, %u]",
                            tablePtr.p->tableId,
-                           tablePtr.p->ttlSec, tablePtr.p->ttlColumnNo);
+                           tablePtr.p->ttlSec, tablePtr.p->ttlColumnNo,
+                           tablePtr.p->ttlUnitsPerSec);
     }
     if (AlterTableReq::getRingBufferSizeFlag(impl_req->changeMask)) {
       tablePtr.p->ringBufferSize = impl_req->ringBufferSize;
@@ -12641,6 +12737,31 @@ void Dbdict::execGET_TABINFOREQ(Signal *signal) {
     sendSignalWithDelay(reference(), GSN_GET_TABINFOREQ, signal, 1000,
                         signal->length(), &handle);
     return;
+  }
+  if (ERROR_INSERTED(6229)) {
+    // Delay only the requests for an index by its internal name,
+    // sys/def/<table id>/<index name>. The section stays with the signal.
+    const GetTabInfoReq *req = (const GetTabInfoReq *)signal->getDataPtr();
+    bool delay = false;
+    if ((req->requestType & GetTabInfoReq::RequestByName) &&
+        signal->header.m_noOfSections == 1 && req->tableNameLen <= PATH_MAX) {
+      SectionHandle peek(this, signal->m_sectionPtrI[0]);
+      SegmentedSectionPtr ssPtr;
+      Uint32 name[(PATH_MAX + 3) / 4];
+      if (peek.getSection(ssPtr, 0) && ssPtr.sz <= NDB_ARRAY_SIZE(name)) {
+        copy(name, ssPtr);
+        const char *n = (const char *)name;
+        delay = strncmp(n, "sys/def/", 8) == 0 && n[8] >= '0' && n[8] <= '9';
+      }
+      peek.clear();
+    }
+    if (delay) {
+      g_eventLogger->info("Delaying GSN_GET_TABINFOREQ of an index");
+      SectionHandle handle(this, signal);
+      sendSignalWithDelay(reference(), GSN_GET_TABINFOREQ, signal, 1000,
+                          signal->length(), &handle);
+      return;
+    }
   }
 
   /**
@@ -15880,7 +16001,7 @@ void Dbdict::alterIndex_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   lsPtr[0].sz = w.getWordsUsed();
 
   lsPtr[1].p = alterIndexPtr.p->m_attrMask.rep.data;
-  lsPtr[1].sz = alterIndexPtr.p->m_attrMask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(alterIndexPtr.p->m_attrMask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -16849,7 +16970,7 @@ void Dbdict::buildIndex_toCreateConstraint(Signal *signal, SchemaOpPtr op_ptr) {
   ls_ptr[0].sz = w.getWordsUsed();
 
   ls_ptr[1].p = buildIndexPtr.p->m_attrMask.rep.data;
-  ls_ptr[1].sz = buildIndexPtr.p->m_attrMask.getSizeInWords();
+  ls_ptr[1].sz = createTrigger_maskLength(buildIndexPtr.p->m_attrMask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, ls_ptr, 2);
@@ -20900,6 +21021,22 @@ void Dbdict::execCREATE_TRIG_REQ(Signal *signal) {
 }
 
 // CreateTrigger: PARSE
+
+/*
+ * The number of words to send of the attribute mask in CREATE_TRIG_REQ, which
+ * SCHEMA_TRANS_IMPL_REQ carries on to the other nodes.
+ *
+ * The size of AttributeMask depends on the version: 128 words from 26.10, 16
+ * words before. A node refuses a mask that is longer than its own with error
+ * 4247 and fills up a shorter one with zeros. So leave out the zero words at
+ * the end, then a node of an older version takes part in the operation as long
+ * as the columns in the mask are within its own limit. At least one word is
+ * sent, since the receiver needs the section also when the mask is empty.
+ */
+Uint32 Dbdict::createTrigger_maskLength(const AttributeMask &mask) {
+  const Uint32 length = mask.getPackedLengthInWords();
+  return length == 0 ? 1 : length;
+}
 
 void Dbdict::createTrigger_parse(Signal *signal, bool master,
                                  SchemaOpPtr op_ptr, SectionHandle &handle,
@@ -27558,7 +27695,7 @@ void Dbdict::createFK_toCreateTrigger(Signal *signal, SchemaOpPtr op_ptr) {
   }
 
   lsPtr[1].p = mask.rep.data;
-  lsPtr[1].sz = mask.getSizeInWords();
+  lsPtr[1].sz = createTrigger_maskLength(mask);
 
   sendSignal(reference(), GSN_CREATE_TRIG_REQ, signal,
              CreateTrigReq::SignalLength, JBB, lsPtr, 2);
@@ -29806,7 +29943,10 @@ void Dbdict::handleClientReq(Signal *signal, SchemaOpPtr op_ptr,
   req->requestInfo = requestInfo;
   req->transId = trans_ptr.p->m_transId;
   req->parse.gsn = gsn;
-  //Signal doesn't fit in fragmented signal as it is now
+  /*
+   * A fragment has the section numbers and a fragment id after these words,
+   * see the static_assert at AlterTableRec::g_opInfo.
+   */
   sendFragmentedSignal(rg, GSN_SCHEMA_TRANS_IMPL_REQ, signal,
                        SchemaTransImplReq::SignalLength + extra_length, JBB,
                        &handle);

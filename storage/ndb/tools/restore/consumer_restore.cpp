@@ -2208,7 +2208,10 @@ bool BackupRestore::table_compatible_check(TableS &tableS) {
             dict->getNdbError().code, dict->getNdbError().message);
         return false;
       }
-      if ((int)index->getType() == (int)NdbDictionary::Index::UniqueHashIndex) {
+      const bool is_unique =
+          (int)index->getType() == (int)NdbDictionary::Index::UniqueHashIndex;
+      dict->removeIndexGlobal(*index, 0);
+      if (is_unique) {
         if (!contains_unique_indexes) {
           restoreLogger.log_error("Unique indexes: ");
         }

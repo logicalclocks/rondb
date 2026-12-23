@@ -539,6 +539,14 @@ void Dbacc::set_tup_fragptr(Uint64 fragptr, Uint64 tup_fragptr)
   fragrecptr.p->tupFragptr = tup_fragptr;
 }
 
+/* Called by DBLQH when an ALTER TABLE turns TTL on or off. */
+void Dbacc::set_ttl_table(Uint64 fragptr, bool is_ttl)
+{
+  FragmentrecPtr fragPtr;
+  ndbrequire(c_fragment_pool.getPtr(fragPtr, fragptr));
+  fragPtr.p->m_is_ttl_table = is_ttl ? 1 : 0;
+}
+
 /* -------------------------------------------------------------------------*/
 /* -------------------------------------------------------------------------*/
 /* ------------------------------------------------------------------------ */
