@@ -30,6 +30,7 @@
 #include <my_base.h>
 
 #include <string>
+#include <string_view>
 
 #include "db_operations/pk/common.hpp"
 #include "error_strings.h"
@@ -102,6 +103,40 @@ TEST(GetColumn, MissingColumnIsAServerError) {
             std::string::npos) << message;
   // Permanent: it must not be retried
   EXPECT_FALSE(CanRetryOperation(status));
+}
+
+/*
+ * The primary key reads look up the columns of a request by a name that is
+ * not null-terminated. In a table with at most 5 columns, the first column
+ * that begins with the name was returned, so that a request got the values of
+ * another column.
+ */
+TEST(GetColumn, NameOfColumnMustMatchInFull) {
+  // The columns of a larger table are found through a hash table
+  for (const int num_columns : {3, 10}) {
+    NdbDictionary::Table table("people");
+    for (int i = 0; i < num_columns; i++) {
+      const std::string name = i == 0 ? "id" : i == 1 ? "age_group" :
+                               i == 2 ? "age" : "col" + std::to_string(i);
+      NdbDictionary::Column column(name.c_str());
+      column.setType(NdbDictionary::Column::Int);
+      ASSERT_EQ(table.addColumn(column), 0);
+    }
+    const NdbDictionary::Table &tab = table;
+    // Not null-terminated: more characters follow each name
+    const std::string text = "age_groups";
+    std::string_view age(text.data(), 3);
+    std::string_view age_group(text.data(), 9);
+    ASSERT_NE(tab.getColumn(age), nullptr);
+    EXPECT_STREQ(tab.getColumn(age)->getName(), "age");
+    ASSERT_NE(tab.getColumn(age_group), nullptr);
+    EXPECT_STREQ(tab.getColumn(age_group)->getName(), "age_group");
+    for (const size_t len : {0, 1, 2, 4, 10}) {
+      std::string_view name(text.data(), len);
+      EXPECT_EQ(tab.getColumn(name), nullptr)
+          << "'" << name << "' of " << num_columns << " columns";
+    }
+  }
 }
 
 /*

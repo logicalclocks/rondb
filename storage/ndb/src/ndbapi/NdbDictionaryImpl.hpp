@@ -1308,9 +1308,11 @@ inline const NdbColumnImpl *NdbTableImpl::getColumn(
     NdbColumnImpl *const *cols = m_columns.getBase();
     for (Uint32 i = 0; i < sz; i++, cols++) {
       NdbColumnImpl *col = *cols;
-      if (col != nullptr && memcmp(name.data(),
-                                   col->m_name.c_str(),
-                                   name.size()) == 0) return col;
+      // Compare the lengths too, the name is not null-terminated
+      if (col != nullptr && col->m_name.length() == name.size() &&
+          memcmp(name.data(), col->m_name.c_str(), name.size()) == 0) {
+        return col;
+      }
     }
     return nullptr;
   }
