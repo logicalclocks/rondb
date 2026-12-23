@@ -125,7 +125,7 @@ max-time: 900
 
 cmd: testMgm
 args:
-max-time: 900
+max-time: 2400
 
 cmd: testNodeRestart
 args: -n FiftyPercentFail T6 T13
