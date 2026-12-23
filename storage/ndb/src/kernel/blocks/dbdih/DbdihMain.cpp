@@ -35,6 +35,7 @@
 #include "Configuration.hpp"
 #include "Dbdih.hpp"
 #include "../ndbcntr/Ndbcntr.hpp"
+#include "../qmgr/Qmgr.hpp"
 
 #include <signaldata/AllocNodeId.hpp>
 #include <signaldata/BlockCommitOrd.hpp>
@@ -1958,6 +1959,7 @@ void Dbdih::execSTTOR(Signal *signal) {
     case 1:
       jam();
       c_ndbcntr = (Ndbcntr *)globalData.getBlock(NDBCNTR);
+      c_qmgr = (Qmgr *)globalData.getBlock(QMGR);
       createMutexes(signal, 0);
       init_lcp_pausing_module();
 #ifdef DEBUG_LCP_COMP
@@ -28955,8 +28957,15 @@ void Dbdih::execSTOP_PERM_REQ(Signal *signal) {
       return;
     }
 
-    if (c_nodeStartMaster.activeState) {
+    if (c_nodeStartMaster.activeState || c_qmgr->is_including_node()) {
       jam();
+      /**
+       * While QMGR includes a starting node in the cluster the restart
+       * barrier check below does not see that node yet. It would join and
+       * then go down when the stopping node disconnects. The other way
+       * around, QMGR does not include a node while a node is stopping,
+       * see get_stopping_nodes().
+       */
       ref->senderData = senderData;
       ref->errorCode = StopPermRef::NodeStartInProgress;
       sendSignal(senderRef, GSN_STOP_PERM_REF, signal,
@@ -29026,6 +29035,23 @@ void Dbdih::execSTOP_PERM_REQ(Signal *signal) {
                StopPermReq::SignalLength, JBB);
   }  // if
 }  // Dbdih::execSTOP_PERM_REQ()
+
+NdbNodeBitmask Dbdih::get_stopping_nodes() const {
+  NdbNodeBitmask nodes;
+  for (Uint32 i = c_stopPermMaster.stoppingNodes.find_first();
+       i != NdbNodeBitmask::NotFound;
+       i = c_stopPermMaster.stoppingNodes.find_next(i + 1)) {
+    /**
+     * An older node does not send STOP_PERM_REL when it gives up its stop.
+     * It is then in stoppingNodes until it fails, maybe for good, and must
+     * not keep starting nodes out of the cluster.
+     */
+    if (ndbd_restart_phase_110_barrier(getNodeInfo(i).m_version)) {
+      nodes.set(i);
+    }
+  }
+  return nodes;
+}  // Dbdih::get_stopping_nodes()
 
 void Dbdih::switch_primary_stop_node(Signal *signal, Uint32 node_id,
                                      Uint32 ret_val) {

@@ -2451,6 +2451,9 @@ class Dbdih : public SimulatedBlock {
   // Direct pointer to NDBCNTR (same thread), used to check the
   // restart barrier state in STOP_PERM handling (RONDB-1096)
   class Ndbcntr *c_ndbcntr;
+  // Direct pointer to QMGR (same thread), used in STOP_PERM handling to
+  // check whether a starting node is being included in the cluster
+  class Qmgr *c_qmgr;
   Uint16 cownNodeId;
   BlockReference cndbStartReqBlockref;
   BlockReference cntrlblockref;
@@ -2470,6 +2473,14 @@ class Dbdih : public SimulatedBlock {
   CountingSemaphore c_lcpTabDefWritesControl;
 
  public:
+  /**
+   * The data nodes that this node, as master, has given permission to stop
+   * gracefully and that have not failed yet. QMGR shares DBDIH's main
+   * thread and asks before it includes a starting node, see
+   * Qmgr::get_leaving_nodes().
+   */
+  NdbNodeBitmask get_stopping_nodes() const;
+
   /**
    * [NODE-START] state read by other blocks through the free functions
    * declared in NodeStartLog.hpp. NDBCNTR shares DBDIH's main thread
