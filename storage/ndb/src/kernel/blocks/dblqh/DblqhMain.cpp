@@ -40973,7 +40973,10 @@ Dblqh::update_memory_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_memory_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      /* The jam buffer of this block belongs to the owning thread. Query
+       * threads, and recover threads during a restart, also get here, so jam
+       * in the buffer of the executing thread. */
+      thrjam(getThrJamBuf());
       send_database_quota_rep(dbPtr, now);
     }
   }
@@ -41034,7 +41037,8 @@ Dblqh::update_disk_space_usage(Uint32 tableId,
           (milli_secs >= 50) ||
           (after_disk_value == 0))) {
       /* Send report about changes to DBTC */
-      jam();
+      /* Jam in the executing thread's buffer, see update_memory_usage */
+      thrjam(getThrJamBuf());
       send_database_quota_rep(dbPtr, now);
     }
   }
