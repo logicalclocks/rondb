@@ -923,7 +923,8 @@ void FeatureStoreScanCtrl::featureStoreScan(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   /*
    * 1. Parse the JSON request
-   * 2. Feature view metadata from the cache
+   * 2. Feature view metadata from the cache (needs a valid API key when it
+   *    is not there)
    * 3. Root feature group / star schema checks, limit
    * 4. Resolve filter and index columns to the root online table
    * 5. Authenticate
@@ -973,8 +974,17 @@ void FeatureStoreScanCtrl::featureStoreScan(
       reqStruct.featureStoreName,
       reqStruct.featureViewName,
       reqStruct.featureViewVersion,
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &status,
       &metadata_cache_entry);
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
+  if (unlikely(status.http_code != SUCCESS)) {
+    sendError(resp, callback,
+              static_cast<drogon::HttpStatusCode>(status.http_code),
+              status.message);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     sendRestError(resp, callback, err);
     return;

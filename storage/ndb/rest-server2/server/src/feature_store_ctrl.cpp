@@ -695,14 +695,26 @@ void FeatureStoreCtrl::featureStore(
   // Get metadata for Feature Store request
   char *metadata_cache_entry = nullptr;
   DEB_FS_CTRL("Get metadata for Feature Store request");
+  RS_Status authStatus;
   auto [metadata, err] =
-    metadata::FeatureViewMetadataCache_Get(reqStruct.featureStoreName,
-                                           reqStruct.featureViewName,
-                                           reqStruct.featureViewVersion,
-                                           &metadata_cache_entry);
+    metadata::FeatureViewMetadataCache_Get(
+      reqStruct.featureStoreName,
+      reqStruct.featureViewName,
+      reqStruct.featureViewVersion,
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &authStatus,
+      &metadata_cache_entry);
 
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
 
+  if (unlikely(authStatus.http_code != HTTP_CODE::SUCCESS)) {
+    resp->setBody(std::string(authStatus.message));
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(authStatus.http_code));
+    callback(resp);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     resp->setBody(err->Error());
     resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);

@@ -78,4 +78,12 @@ RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);
 
 RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp);
 
+/**
+ * The result of a single-row read, after a successful execute(): SUCCESS,
+ * NOT_FOUND when the row does not exist, or the error. A read that fails does
+ * not fail execute(), the error is only on the operation, and the values then
+ * look like those of a row of zeros and empty strings.
+ */
+RS_Status check_read_tuple(const NdbOperation *ndbOp);
+
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_NDB_API_HELPER_H_

@@ -94,9 +94,10 @@ RS_Status find_project_id_int(Ndb *ndb_object,
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
 
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   *project_id = projct_id_attr->int32_value();
@@ -616,9 +617,10 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
     return RS_RONDB_SERVER_ERROR(ndb_error, 
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
   if (online_enabled_attr == nullptr || online_enabled_attr->isNULL()) {
     // This is due to incompatible schema, assume online enabled.
@@ -896,9 +898,10 @@ RS_Status find_feature_store_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
   Uint32 name_attr_bytes;
   const char *name_attr_start = nullptr;
@@ -1293,9 +1296,10 @@ RS_Status find_feature_group_schema_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   Uint64 length = 0;
@@ -1564,9 +1568,10 @@ RS_Status find_on_demand_feature_group_int(Ndb *ndb_object, int id, OnDemandFeat
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
 
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   odfg->spine = spine_attr->int8_value();

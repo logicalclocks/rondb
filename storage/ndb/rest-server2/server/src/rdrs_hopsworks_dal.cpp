@@ -472,17 +472,10 @@ static RS_Status find_api_key_by_id_int(Ndb *ndb_object,
     return RS_RONDB_SERVER_ERROR(err,
       std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  // A failed committed read, also of a row that does not exist, does not fail
-  // execute(): the error is only on the operation
-  err = op->getNdbError();
-  if (err.classification == NdbError::NoDataFound) {
+  status = check_read_tuple(op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
-  }
-  if (unlikely(err.code != 0)) {
-    ndb_object->closeTransaction(tx);
-    return RS_RONDB_SERVER_ERROR(err,
-      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+    return status;
   }
 
   Uint32 prefix_bytes;
@@ -1019,9 +1012,10 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_OK;
+    return status.http_code == NOT_FOUND ? RS_OK : status;
   }
   Uint32 name_attr_bytes;
   const char *name_data_start = nullptr;
@@ -1501,9 +1495,10 @@ static RS_Status find_feature_group_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_OK;
+    return status.http_code == NOT_FOUND ? RS_OK : status;
   }
   Uint32 name_attr_bytes;
   const char *name_data_start = nullptr;
@@ -1933,18 +1928,13 @@ static RS_Status find_user_in_group_int(
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  // A failed committed read, also of a row that does not exist, does not fail
-  // execute(): the error is only on the operation
-  err = op->getNdbError();
+  status = check_read_tuple(op);
   ndb_object->closeTransaction(tx);
-  if (err.classification == NdbError::NoDataFound) {
+  if (status.http_code == NOT_FOUND) {
     return RS_OK;
   }
-  if (unlikely(err.code != 0)) {
-    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
-  }
-  *found = true;
-  return RS_OK;
+  *found = status.http_code == SUCCESS;
+  return status;
 }
 
 static RS_Status find_api_key_is_admin_int(

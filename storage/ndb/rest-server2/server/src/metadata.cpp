@@ -18,6 +18,7 @@
  */
 
 #include "metadata.hpp"
+#include "api_key.hpp"
 #include "error_strings.h"
 #include "ndb_types.h"
 #include "operations_feature_store.hpp"
@@ -726,13 +727,25 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
   FeatureViewMetadataCache_Get(const std::string &featureStoreName,
                                const std::string &featureViewName,
                                int featureViewVersion,
+                               const std::string *apiKey,
+                               RS_Status *authStatus,
                                char **metadata_cache_entry) {
   std::string fvCacheKey =
       getFeatureViewCacheKey(featureStoreName,
                              featureViewName,
                              featureViewVersion);
+  *authStatus = CRS_Status::SUCCESS.status;
   FSCacheEntry *entry = nullptr;
-  auto cache_metadata = fs_metadata_cache_get(fvCacheKey, &entry);
+  auto cache_metadata =
+    fs_metadata_cache_get(fvCacheKey, &entry, apiKey == nullptr);
+  if (entry == nullptr && apiKey != nullptr) {
+    *authStatus = authenticate_empty(*apiKey);
+    if (authStatus->http_code != HTTP_CODE::SUCCESS) {
+      *metadata_cache_entry = nullptr;
+      return {nullptr, nullptr};
+    }
+    cache_metadata = fs_metadata_cache_get(fvCacheKey, &entry);
+  }
   *metadata_cache_entry = (char*)entry;
   if (entry == nullptr) {
     require(cache_metadata == nullptr);

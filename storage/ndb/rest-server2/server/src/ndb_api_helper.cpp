@@ -183,6 +183,18 @@ RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp) {
   return RS_OK;
 }
 
+RS_Status check_read_tuple(const NdbOperation *ndbOp) {
+  const NdbError &err = ndbOp->getNdbError();
+  if (likely(err.code == 0)) {
+    return RS_OK;
+  }
+  if (err.classification == NdbError::NoDataFound) {
+    return RS_CLIENT_404_ERROR();
+  }
+  return RS_RONDB_SERVER_ERROR(err,
+      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+}
+
 RS_Status get_op(Ndb *ndb_object, NdbTransaction *tx, const char *table_name,
                  NdbOperation **ndbOp) {
   *ndbOp = tx->getNdbOperation(table_name);

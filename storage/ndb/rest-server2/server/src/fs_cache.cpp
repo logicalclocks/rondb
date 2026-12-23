@@ -79,6 +79,12 @@
 extern EventLogger *g_eventLogger;
 extern RDRSRonDBConnectionPool *rdrsRonDBConnectionPool;
 
+/* How long a failure to load metadata is cached. It keeps requests for a
+ * feature view that does not exist from all reading RonDB, but a temporary
+ * error must not stay, and neither must the entries of names that nobody asks
+ * for again. The API key cache keeps invalid keys as long. */
+static constexpr Uint64 INVALID_ENTRY_TTL_MS = 5000;
+
 FSMetadataCache *g_fs_metadata_cache = nullptr;
 
 /* Guards the g_fs_metadata_cache global against the reconnect listener
@@ -231,8 +237,9 @@ void FSMetadataCache::cleanup() {
 
 metadata::FeatureViewMetadata* fs_metadata_cache_get(
   const std::string &fs_key,
-  FSCacheEntry** entry) {
-  return g_fs_metadata_cache->get_fs_metadata(fs_key, entry);
+  FSCacheEntry** entry,
+  bool create) {
+  return g_fs_metadata_cache->get_fs_metadata(fs_key, entry, create);
 }
 
 void fs_metadata_update_cache(
@@ -244,7 +251,8 @@ void fs_metadata_update_cache(
 
 metadata::FeatureViewMetadata*
 FSMetadataCache::get_fs_metadata(const std::string &fs_key,
-                                 FSCacheEntry** entry) {
+                                 FSCacheEntry** entry,
+                                 bool create) {
   *entry = nullptr;
 #if (NUM_FS_CACHES == 1)
   Uint32 hash = 0;
@@ -261,7 +269,9 @@ FSMetadataCache::get_fs_metadata(const std::string &fs_key,
   auto it = m_fs_cache[key_cache_id].find(fs_key);
 
   if (it == m_fs_cache[key_cache_id].end()) {
-    *entry = allocate_empty_cache_entry(fs_key, key_cache_id);
+    if (create) {
+      *entry = allocate_empty_cache_entry(fs_key, key_cache_id);
+    }
     NdbMutex_Unlock(m_rwLock[key_cache_id]);
     DEB_FS("FS Key not found, Line: %u", __LINE__);
     return nullptr;
@@ -358,7 +368,7 @@ void FSMetadataCache::update_cache(
     DEB_FS("FS Key create CacheEntry succeeded, valid, Line: %u", __LINE__);
   } else {
     DEB_FS("FS Key create CacheEntry succeeded, invalid, Line: %u", __LINE__);
-    entry->m_state = FSCacheEntry::IS_INVALID;
+    set_invalid(entry);
   }
 #ifdef DEBUG_FS
   {
@@ -405,6 +415,78 @@ void FSMetadataCache::remove_entry(FSCacheEntry *entry, Uint32 key_cache_id) {
   entry->m_prev_cache_entry = nullptr;
 }
 
+/* The caller holds the m_waitLock of the entry */
+void FSMetadataCache::set_invalid(FSCacheEntry *entry) {
+  const Uint32 key_cache_id = entry->m_key_cache_id;
+  entry->m_state = FSCacheEntry::IS_INVALID;
+  entry->m_invalid_since = NdbTick_getCurrentTicks();
+  NdbMutex_Lock(m_queueLock[key_cache_id]);
+  m_invalid_keys[key_cache_id].emplace_back(entry->m_key,
+                                            entry->m_invalid_since);
+  NdbMutex_Unlock(m_queueLock[key_cache_id]);
+}
+
+static bool invalid_entry_expired(NDB_TICKS invalid_since) {
+  return NdbTick_Elapsed(invalid_since, NdbTick_getCurrentTicks())
+           .milliSec() >= INVALID_ENTRY_TTL_MS;
+}
+
+/* The next request for a removed key loads the metadata again */
+void FSMetadataCache::remove_expired_invalid_entries(Uint32 key_cache_id) {
+  auto &invalid_keys = m_invalid_keys[key_cache_id];
+  std::vector<std::string> expired_keys;
+  NdbMutex_Lock(m_queueLock[key_cache_id]);
+  while (!invalid_keys.empty() &&
+         invalid_entry_expired(invalid_keys.front().second)) {
+    expired_keys.push_back(std::move(invalid_keys.front().first));
+    invalid_keys.pop_front();
+  }
+  NdbMutex_Unlock(m_queueLock[key_cache_id]);
+
+  for (const std::string &key : expired_keys) {
+    // Lock and unlock for each key, requests need m_rwLock too
+    NdbMutex_Lock(m_rwLock[key_cache_id]);
+    auto it = m_fs_cache[key_cache_id].find(key);
+    if (it == m_fs_cache[key_cache_id].end()) {
+      NdbMutex_Unlock(m_rwLock[key_cache_id]);
+      continue;
+    }
+    FSCacheEntry *entry = it->second;
+    NdbMutex_Lock(entry->m_waitLock);
+    if (entry->m_state != FSCacheEntry::IS_INVALID ||
+        !invalid_entry_expired(entry->m_invalid_since)) {
+      // Loaded since, or invalid again and then in the queue once more
+      NdbMutex_Unlock(entry->m_waitLock);
+      NdbMutex_Unlock(m_rwLock[key_cache_id]);
+      continue;
+    }
+    if (entry->m_ref_count > 0) {
+      // A request is using it: try again the next time
+      NdbMutex_Lock(m_queueLock[key_cache_id]);
+      invalid_keys.emplace_front(key, entry->m_invalid_since);
+      NdbMutex_Unlock(m_queueLock[key_cache_id]);
+      NdbMutex_Unlock(entry->m_waitLock);
+      NdbMutex_Unlock(m_rwLock[key_cache_id]);
+      continue;
+    }
+    m_fs_cache[key_cache_id].erase(it);
+    NdbMutex_Lock(m_queueLock[key_cache_id]);
+    remove_entry(entry, key_cache_id);
+    NdbMutex_Unlock(m_queueLock[key_cache_id]);
+    NdbMutex_Unlock(entry->m_waitLock);
+    NdbMutex_Unlock(m_rwLock[key_cache_id]);
+    DEB_FS("Invalid FS Key %s removed", key.c_str());
+
+    // A feature view deleted while in use still has its metadata
+    if (entry->m_data != nullptr) {
+      for (auto& [feature, decoder] : entry->m_data->complexFeatures) {
+        decoder.unregister_with_go_layer();
+      }
+    }
+    delete entry;
+  }
+}
+
 void FSMetadataCache::cache_entry_updater(Uint32 key_cache_id) {
   m_is_thread_running = true;
   while (true) {
@@ -416,7 +498,10 @@ void FSMetadataCache::cache_entry_updater(Uint32 key_cache_id) {
     bool stopped = m_stopped;
     NdbMutex_Unlock(m_sleepLock);
 
-    if (!stopped) continue;
+    if (!stopped) {
+      remove_expired_invalid_entries(key_cache_id);
+      continue;
+    }
 
     // Shutdown: drain all cache entries with ref_count == 0
     NdbMutex_Lock(m_rwLock[key_cache_id]);
@@ -661,7 +746,7 @@ void FSMetadataCache::evict_entry(const std::string &cacheKey) {
   if (entry->m_ref_count > 0 ||
       entry->m_state == FSCacheEntry::IS_FILLING) {
     // In use or being loaded — mark invalid so it won't be served again.
-    entry->m_state = FSCacheEntry::IS_INVALID;
+    set_invalid(entry);
     if (entry->m_errorCode == nullptr) {
       entry->m_errorCode = FV_NOT_EXIST->NewMessage(
         "Feature view was deleted");

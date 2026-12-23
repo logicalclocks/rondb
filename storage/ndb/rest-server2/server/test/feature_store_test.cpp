@@ -18,6 +18,7 @@
  */
 
 #include "../src/config_structs.hpp"
+#include "api_key.hpp"
 #include "connection.hpp"
 #include "constants.hpp"
 #include "feature_store_data_structs.hpp"
@@ -1035,8 +1036,9 @@ TEST_F(FeatureStoreTest, TestLazyLoadFallback) {
 
   // Use the full cache-get path (which lazy-loads on miss)
   char *cache_entry_ptr = nullptr;
+  RS_Status auth_status;
   auto [data, errorCode] = metadata::FeatureViewMetadataCache_Get(
-    FSDB002, "sample_2", 1, &cache_entry_ptr);
+    FSDB002, "sample_2", 1, nullptr, &auth_status, &cache_entry_ptr);
   EXPECT_EQ(errorCode, nullptr) << "Lazy load should succeed: "
                                 << (errorCode ? errorCode->ToString() : "");
   EXPECT_NE(data, nullptr) << "Expected metadata from lazy load";
@@ -1048,6 +1050,115 @@ TEST_F(FeatureStoreTest, TestLazyLoadFallback) {
   }
 
   stop_fs_cache();
+}
+
+// True if the key is in the cache. Creates no entry.
+static bool is_cached(const std::string &cacheKey) {
+  FSCacheEntry *entry = nullptr;
+  fs_metadata_cache_get(cacheKey, &entry, false);
+  fs_cache_dec_ref_count(reinterpret_cast<char*>(entry));
+  return entry != nullptr;
+}
+
+// An error is cached for 5 seconds, not until the feature view is created or
+// RDRS restarts. An entry that a request is using is kept until it is done.
+TEST_F(FeatureStoreTest, TestCachedErrorExpires) {
+  start_fs_cache();
+  ASSERT_NE(g_fs_metadata_cache, nullptr);
+
+  const std::string key =
+    metadata::getFeatureViewCacheKey(FSDB001, "expire_unused", 1);
+  const std::string used_key =
+    metadata::getFeatureViewCacheKey(FSDB001, "expire_used", 1);
+  FSCacheEntry *entry = nullptr;
+  FSCacheEntry *used_entry = nullptr;
+  fs_metadata_cache_get(key, &entry);
+  fs_metadata_cache_get(used_key, &used_entry);
+  ASSERT_NE(entry, nullptr);
+  ASSERT_NE(used_entry, nullptr);
+  fs_metadata_update_cache(nullptr, entry,
+    FV_READ_FAIL->NewMessage("temporary error"));
+  fs_metadata_update_cache(nullptr, used_entry,
+    FV_READ_FAIL->NewMessage("temporary error"));
+  fs_cache_dec_ref_count(reinterpret_cast<char*>(entry));
+
+  EXPECT_TRUE(is_cached(key)) << "A new error should be cached";
+
+  // 5 seconds, and up to one more until the cache thread looks
+  NdbSleep_MilliSleep(8000);
+  EXPECT_FALSE(is_cached(key)) << "The error should have expired";
+  EXPECT_TRUE(is_cached(used_key)) << "An entry in use must not be removed";
+  EXPECT_EQ(used_entry->m_state, FSCacheEntry::IS_INVALID);
+
+  fs_cache_dec_ref_count(reinterpret_cast<char*>(used_entry));
+  NdbSleep_MilliSleep(3000);
+  EXPECT_FALSE(is_cached(used_key))
+      << "The entry should be removed when it is no longer in use";
+
+  stop_fs_cache();
+}
+
+// Without a valid API key a request can neither make the server read the
+// metadata nor add an entry to the cache.
+TEST_F(FeatureStoreTest, TestUncachedMetadataNeedsApiKey) {
+  start_api_key_cache();
+  start_fs_cache();
+  ASSERT_NE(g_fs_metadata_cache, nullptr);
+
+  const char *fv_name = "no_such_fv";
+  const std::string cacheKey =
+    metadata::getFeatureViewCacheKey(FSDB002, fv_name, 1);
+
+  for (const std::string &api_key : {std::string(), std::string("bad")}) {
+    char *cache_entry = nullptr;
+    RS_Status auth_status;
+    auto [data, errorCode] = metadata::FeatureViewMetadataCache_Get(
+      FSDB002, fv_name, 1, &api_key, &auth_status, &cache_entry);
+    EXPECT_EQ(auth_status.http_code, CLIENT_ERROR) << auth_status.message;
+    EXPECT_EQ(data, nullptr);
+    EXPECT_EQ(errorCode, nullptr) << "The error is that of the API key";
+    EXPECT_EQ(cache_entry, nullptr);
+    EXPECT_FALSE(is_cached(cacheKey));
+  }
+
+  // API keys not used
+  char *cache_entry = nullptr;
+  RS_Status auth_status;
+  auto [data, errorCode] = metadata::FeatureViewMetadataCache_Get(
+    FSDB002, fv_name, 1, nullptr, &auth_status, &cache_entry);
+  EXPECT_EQ(auth_status.http_code, SUCCESS);
+  EXPECT_EQ(data, nullptr);
+  ASSERT_NE(errorCode, nullptr);
+  EXPECT_EQ(errorCode->GetReason(), FV_NOT_EXIST->GetReason());
+  EXPECT_TRUE(is_cached(cacheKey));
+  fs_cache_dec_ref_count(cache_entry);
+
+  stop_fs_cache();
+  stop_api_key_cache();
+}
+
+// A read of a row that does not exist does not fail execute()
+TEST_F(FeatureStoreTest, TestReadMissingRows) {
+  auto [name, status] = GetFeatureStoreName(67);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  EXPECT_EQ(name, FSDB001);
+
+  const int missing_id = -1;
+  auto [no_name, no_status] = GetFeatureStoreName(missing_id);
+  EXPECT_EQ(no_status.http_code, NOT_FOUND) << no_status.message;
+  EXPECT_EQ(no_name, "");
+
+  int project_id = 0;
+  status = find_project_id(missing_id, &project_id);
+  EXPECT_EQ(status.http_code, NOT_FOUND) << status.message;
+
+  Feature_Group fg;
+  status = find_feature_group_data(missing_id, &fg);
+  EXPECT_EQ(status.http_code, NOT_FOUND) << status.message;
+
+  OnDemandFeatureGroup odfg;
+  status = find_on_demand_feature_group(missing_id, &odfg);
+  EXPECT_EQ(status.http_code, NOT_FOUND) << status.message;
 }
 
 // ---- NDB helpers for feature_view event tests ----

@@ -64,10 +64,12 @@ import (
 	"strings"
 	"testing"
 
+	"hopsworks.ai/rdrs2/internal/config"
 	"hopsworks.ai/rdrs2/internal/integrationtests/batchfeaturestore"
 	"hopsworks.ai/rdrs2/internal/integrationtests/feature_store"
 	"hopsworks.ai/rdrs2/internal/integrationtests/featurestorescan"
 	"hopsworks.ai/rdrs2/internal/integrationtests/testclient"
+	"hopsworks.ai/rdrs2/internal/testutils"
 	"hopsworks.ai/rdrs2/pkg/api"
 	"hopsworks.ai/rdrs2/resources/testdbs"
 )
@@ -1096,6 +1098,40 @@ func Test_Sharing_RonSQL_FVParity(t *testing.T) {
 						tt.scenario, denialBodies, tt.errMsgContains)
 				}
 			}
+		})
+	}
+}
+
+// The metadata of a feature view that is not in the cache is loaded only for a
+// request with a valid API key. It used to be loaded, and a failure cached,
+// before the key was checked, so that a caller without a key could fill the
+// cache and find out which feature views exist.
+func Test_Sharing_UnknownFeatureViewNeedsValidKey(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("needs API keys")
+	}
+	prefix, _, _ := strings.Cut(testdbs.USERA_API_KEY, ".")
+	for _, tt := range []struct {
+		name, apiKey, message string
+		// of feature_store and batch_feature_store, and of feature_store_scan
+		status, scanStatus int
+	}{
+		{"no key", "", "the apikey is nil", http.StatusBadRequest, http.StatusBadRequest},
+		{"wrong secret", prefix + ".wrong", "bad API key", http.StatusBadRequest, http.StatusBadRequest},
+		{"valid key", testdbs.USERA_API_KEY, "Feature view does not exist", http.StatusBadRequest, http.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// A new name for each request, so that it is not in the cache
+			newFV := func() string { return "no_such_fv_" + testutils.RandString(12) }
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				createFeatureStoreRequest(useraProject, newFV(), 1),
+				tt.message, tt.status)
+			getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+				createBatchFeatureStoreRequest(useraProject, newFV(), []int{1, 2}),
+				tt.message, tt.status)
+			featureStoreScanWithKey(t, tt.apiKey,
+				featurestorescan.NewScanRequest(useraProject, newFV(), 1),
+				tt.message, tt.scanStatus)
 		})
 	}
 }
