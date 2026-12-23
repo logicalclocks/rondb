@@ -1814,6 +1814,10 @@ void Dblqh::execSTTOR(Signal *signal) {
       send_connect_debug(signal);
 #endif
       m_restart_completed = true;
+      if (!m_is_query_block) {
+        jam();
+        report_database_usage_after_restart();
+      }
       return;
     default:
       jam();
@@ -6083,10 +6087,11 @@ void Dblqh::execSEND_PACKED(Signal *signal) {
 
   /* Send buffered DATABASE_QUOTA_REP signals. Every producer
    * (update_rate_usage, update_memory_usage, update_disk_space_usage,
-   * execCONNECT_TABLE_DB_REQ, execALTER_DB_REQ) appends to this buffer from
-   * any thread under the database hash mutex, so the drain holds it too: an
-   * append landing between the count read and the reset below would otherwise
-   * be wiped unsent. */
+   * execCONNECT_TABLE_DB_REQ, execALTER_DB_REQ,
+   * report_database_usage_after_restart) appends to this buffer from any
+   * thread under the database hash mutex, so the drain holds it too: an append
+   * landing between the count read and the reset below would otherwise be
+   * wiped unsent. */
   lock_database_hash();
   Uint32 num_tc_threads = globalData.ndbMtTcWorkers;
   Uint32 num_send_database_quota_rep = m_num_send_database_quota_rep;
@@ -41139,6 +41144,32 @@ Uint32 Dblqh::get_delay(Uint32 tableId) {
     return dbPtr.p->m_continue_delay;
   }
   return 0;
+}
+
+/**
+ * Nothing is reported to DBTC until the restart is completed, so DBTC doesn't
+ * know about the memory and disk space of the restored tables. Report it now.
+ * Otherwise a database that has reached its quota accepts writes until its
+ * usage changes, and writes that fit in the existing pages don't change it.
+ *
+ * Reports that don't fit in the buffer are sent later by execSEND_PACKED.
+ */
+void
+Dblqh::report_database_usage_after_restart() {
+  ndbrequire(m_restart_completed);
+  NDB_TICKS now = getHighResTimer();
+  DatabaseRecord_hash::Iterator iter;
+  lock_database_hash();
+  bool more = m_databaseRecordHash.first(iter);
+  while (more) {
+    if (iter.curr.p->m_in_memory_page8k != 0 ||
+        iter.curr.p->m_disk_space_page32k != 0) {
+      jam();
+      send_database_quota_rep(iter.curr, now);
+    }
+    more = m_databaseRecordHash.next(iter);
+  }
+  unlock_database_hash();
 }
 
 void

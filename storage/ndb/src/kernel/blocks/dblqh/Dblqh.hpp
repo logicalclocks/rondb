@@ -5564,6 +5564,7 @@ private:
                                Uint32 pageId);
   void update_rate_usage(Uint32 tableId, Uint64 userId, Uint32 added_rate);
   void send_database_quota_rep(DatabaseRecordPtr dbPtr, NDB_TICKS);
+  void report_database_usage_after_restart();
   Uint32 get_delay(Uint32 tableId);
   void change_report_limits(DatabaseRecord *dbPtrP,
                             Uint32 rate_per_sec,
