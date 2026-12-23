@@ -24,6 +24,7 @@
 #include "feature_store_data_structs.hpp"
 #include "feature_util.hpp"
 #include "metadata.hpp"
+#include "ndb_api_helper.hpp"
 #include "resources/seed_check.hpp"
 #include "resources/test_constants.hpp"
 #include "rdrs_dal.h"
@@ -45,6 +46,7 @@
 #include <vector>
 
 NdbMutex *globalConfigsMutex = nullptr;
+extern RDRSRonDBConnectionPool *rdrsRonDBConnectionPool;
 MYSQL *CreateMySQLConnectionDataCluster() {
   auto conf = globalConfigs;
   auto connection_string =
@@ -927,6 +929,64 @@ TEST_F(FeatureStoreTest, TestMetadata_ReadDeletedJointFg) {
       << ". But found: " << errorCode->GetReason();
 }
 
+/*
+ * The ids in the Hopsworks tables are INT columns, which the other tests cover.
+ * Here the same functions are used with a BIGINT column, which is what an id
+ * becomes if Hopsworks makes it wider. The comparison then used 4 bytes that
+ * are not part of the value.
+ */
+TEST_F(FeatureStoreTest, TestIntegerComparisonWithBigintColumn) {
+  Ndb *ndb_object = nullptr;
+  RS_Status status = rdrsRonDBConnectionPool->GetMetadataNdbObject(&ndb_object);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  const NdbDictionary::Table *table_dict = nullptr;
+  status = select_table(ndb_object, FSDB001.c_str(), "sample_1_1", &table_dict);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  const NdbDictionary::Column *id_col = nullptr;
+  status = get_column(table_dict, "id1", &id_col);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  ASSERT_EQ(id_col->getType(), NdbDictionary::Column::Bigint);
+  const int id = 73;
+  const Int64 data1 = 17;
+
+  NdbTransaction *tx = nullptr;
+  status = start_transaction(ndb_object, &tx);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  NdbOperation *op = tx->getNdbOperation(table_dict);
+  ASSERT_NE(op, nullptr);
+  ASSERT_EQ(op->readTuple(NdbOperation::LM_CommittedRead), 0);
+  ASSERT_EQ(equal_int(op, "id1", id), 0);
+  NdbRecAttr *data1_attr = op->getValue("data1");
+  ASSERT_NE(data1_attr, nullptr);
+  ASSERT_EQ(tx->execute(NdbTransaction::Commit), 0);
+  EXPECT_EQ(check_read_tuple(op).http_code, SUCCESS);
+  EXPECT_EQ(data1_attr->int64_value(), data1);
+  ndb_object->closeTransaction(tx);
+
+  status = start_transaction(ndb_object, &tx);
+  ASSERT_EQ(status.http_code, SUCCESS) << status.message;
+  NdbScanOperation *scan_op = tx->getNdbScanOperation(table_dict);
+  ASSERT_NE(scan_op, nullptr);
+  ASSERT_EQ(scan_op->readTuples(NdbOperation::LM_CommittedRead), 0);
+  NdbScanFilter filter(scan_op);
+  ASSERT_EQ(filter.begin(NdbScanFilter::AND), 0);
+  ASSERT_EQ(filter_eq_int(&filter, id_col->getColumnNo(), id), 0);
+  ASSERT_EQ(filter.end(), 0);
+  data1_attr = scan_op->getValue("data1");
+  ASSERT_NE(data1_attr, nullptr);
+  ASSERT_EQ(tx->execute(NdbTransaction::NoCommit), 0);
+  int count = 0;
+  while (scan_op->nextResult(true) == 0) {
+    do {
+      count++;
+      EXPECT_EQ(data1_attr->int64_value(), data1);
+    } while (scan_op->nextResult(false) == 0);
+  }
+  EXPECT_EQ(count, 1);
+  ndb_object->closeTransaction(tx);
+  rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb_object, &status);
+}
+
 TEST_F(FeatureStoreTest, TestMetadata_FvNotExist) {
   metadata::FeatureViewMetadata *metadata;
   std::shared_ptr<RestErrorCode> errorCode;
@@ -1194,8 +1254,6 @@ TEST_F(FeatureStoreTest, TestReadMissingRows) {
 }
 
 // ---- NDB helpers for feature_view event tests ----
-
-extern RDRSRonDBConnectionPool *rdrsRonDBConnectionPool;
 
 static void prepare_short_varchar(char *buf, const char *str, size_t len) {
   buf[0] = (char)len;

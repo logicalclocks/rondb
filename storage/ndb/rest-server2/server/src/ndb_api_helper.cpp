@@ -212,6 +212,14 @@ bool copy_string_value(char *buffer,
   return true;
 }
 
+int filter_eq_int(NdbScanFilter *filter, int col_id, Int64 value) {
+  return filter->cmp(NdbScanFilter::COND_EQ, col_id, &value, sizeof(value));
+}
+
+int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value) {
+  return ndbOp->equal(column_str, value);
+}
+
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
   NdbError err;
   if (unlikely(scanOp->readTuples(NdbOperation::LM_CommittedRead) != 0)) {

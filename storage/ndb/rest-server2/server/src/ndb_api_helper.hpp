@@ -107,6 +107,18 @@ bool copy_string_value(char *buffer,
                        const char *value,
                        Uint32 value_len);
 
+/**
+ * Compare an integer column with a value, in a scan filter and in the key of an
+ * operation. The NDB API reads as many bytes of the value as the column in the
+ * table has, whatever the type of the value. With a 32-bit value and a column
+ * that Hopsworks has made wider, that is 4 bytes too many. 64 bits are enough
+ * for an integer column of any size, as our hosts are little-endian. Both
+ * return 0 if successful, -1 otherwise.
+ */
+int filter_eq_int(NdbScanFilter *filter, int col_id, Int64 value);
+
+int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value);
+
 /* Both read the last committed version of the rows, without locking them. The
  * exception is a read of a blob, for which the NDB API takes a shared lock. */
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);

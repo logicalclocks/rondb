@@ -436,7 +436,7 @@ static RS_Status find_api_key_by_id_int(Ndb *ndb_object,
     return RS_RONDB_SERVER_ERROR(err,
       std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  if (unlikely(op->equal("id", id) != 0)) {
+  if (unlikely(equal_int(op, "id", id) != 0)) {
     err = op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err,
@@ -572,7 +572,7 @@ RS_Status find_user_int(Ndb *ndb_object,
   int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -792,8 +792,8 @@ RS_Status find_projects_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -929,8 +929,8 @@ RS_Status find_shared_feature_store_ids_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -1015,7 +1015,7 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", fs_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", fs_id) != 0)) {
     err = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
@@ -1187,8 +1187,8 @@ static RS_Status find_shared_feature_groups_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -1271,8 +1271,8 @@ static RS_Status find_shared_features_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -1361,7 +1361,7 @@ static RS_Status find_restricted_feature_groups_int(
   int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, (Uint32)uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1432,7 +1432,7 @@ static RS_Status find_restricted_features_int(
   int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, (Uint32)uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1523,7 +1523,7 @@ static RS_Status find_feature_group_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", fg_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", fg_id) != 0)) {
     err = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
@@ -1895,7 +1895,7 @@ static RS_Status find_id_by_name_int(
     int col_id = filter_column->getColumnNo();
     NdbScanFilter filter(scanOp);
     if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-                 filter.eq(col_id, (Uint32)filter_value) < 0 ||
+                 filter_eq_int(&filter, col_id, filter_value) < 0 ||
                  filter.end() < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
@@ -1971,8 +1971,8 @@ static RS_Status find_user_in_group_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
   if (unlikely(op->readTuple(NdbOperation::LM_CommittedRead) != 0 ||
-               op->equal("uid", uid) != 0 ||
-               op->equal("gid", gid) != 0 ||
+               equal_int(op, "uid", uid) != 0 ||
+               equal_int(op, "gid", gid) != 0 ||
                op->getValue("uid") == nullptr)) {
     err = op->getNdbError();
     ndb_object->closeTransaction(tx);
