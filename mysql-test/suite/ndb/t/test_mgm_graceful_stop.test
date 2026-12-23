@@ -6,8 +6,11 @@
 #
 # The cluster lets one data node at a time stop gracefully. With four
 # replicas the third node has to wait for two complete stops, which takes
-# longer than GracefulShutdownTimeout. The node then gives up its stop with
-# error 5029, and whoever asked for the stop has to retry. With two
+# longer than the GracefulShutdownTimeout that is set in the .cnf file. The
+# default is long enough for them. The node then gives up its stop with
+# error 5029, and whoever asked for the stop has to retry. The test does so
+# at once, while the last request for permission of the stop that was given up
+# may still be on its way. The data node must keep the two apart. With two
 # replicas no node has to wait for more than one stop.
 
 --source include/have_ndb.inc

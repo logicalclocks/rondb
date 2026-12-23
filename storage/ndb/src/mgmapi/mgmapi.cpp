@@ -634,6 +634,8 @@ static const Properties *ndb_mgm_call(
   this problem by setting an even larger timeout for all commands
   or only around restart and stop.
 
+  The default is longer than the management server waits for a stop, see
+  MAX_STOP_REQ_WAIT_MS in MgmtSrvr.cpp, so that its error is received.
 */
 
 static inline const Properties *ndb_mgm_call_slow(
@@ -642,7 +644,7 @@ static inline const Properties *ndb_mgm_call_slow(
     const char *cmd, const Properties *cmd_args,
     unsigned int extended_timeout) {
   unsigned int min_timeout = extended_timeout ? 
-    60 * 60 * 1000 : 5 * 60 * 1000;  // ms
+    60 * 60 * 1000 : 8 * 60 * 1000;  // ms
   const char *cmd_bulk = nullptr;
   const unsigned int save_timeout = handle->timeout;
   if (min_timeout > save_timeout) handle->timeout = min_timeout;

@@ -3408,7 +3408,8 @@ static int runGracefulStopNodesInNG0(NDBT_Context *ctx, NDBT_Step *step) {
 
   /**
    * The last node waits for all others to stop, which takes some 15 seconds
-   * each. Allow for twice GracefulShutdownTimeout (27 seconds) per replica.
+   * each. With the default GracefulShutdownTimeout of 270 seconds the first
+   * attempt is enough. Allow for a timeout that is shorter than that wait.
    */
   const int error = gracefulStopWithRetry(restarter, myNodeId, 2 * numReplicas);
   if (error == 0) {

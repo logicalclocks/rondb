@@ -305,12 +305,13 @@ static constexpr unsigned MAX_MGM_API_SESSIONS = 4096;
  * notices the client hanging up -- the session is never reaped and
  * every later stop or restart command blocks behind it.
  *
- * Sized above any legitimate wait (the call waits for the node to
- * actually go down, which includes its LCP/GCP work) but below the MGM
- * client's own 300 s budget for stop and restart commands, so the
- * client gets a real error rather than its own timeout.
+ * Sized above any legitimate wait (the default GracefulShutdownTimeout of
+ * 270 s, and then the call waits for the node to actually go down, which
+ * includes its LCP/GCP work) but below the MGM client's own 480 s budget
+ * for stop and restart commands, see ndb_mgm_call_slow(), so the client
+ * gets a real error rather than its own timeout.
  */
-static constexpr Uint32 MAX_STOP_REQ_WAIT_MS = 240000;
+static constexpr Uint32 MAX_STOP_REQ_WAIT_MS = 420000;
 
 MgmtSrvr::MgmtSrvr(const MgmtOpts &opts)
     : m_opts(opts),

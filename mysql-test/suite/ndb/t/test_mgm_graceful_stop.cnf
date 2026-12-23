@@ -4,3 +4,5 @@
 # With the default StopOnError=1 a data node that dies unexpectedly stays
 # down, and the test cannot bring the cluster back.
 StopOnError=0
+# Shorter than two graceful stops, so that a node gives up waiting for them
+GracefulShutdownTimeout=27000

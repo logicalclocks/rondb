@@ -513,7 +513,7 @@ void Qmgr::execREAD_CONFIG_REQ(Signal *signal) {
       m_ctx.m_config.getOwnConfigIterator();
   ndbrequire(p != 0);
 
-  m_graceful_shutdown_timeout_ms = 27000;
+  m_graceful_shutdown_timeout_ms = 270000;
   ndb_mgm_get_int_parameter(p, CFG_DB_GRACEFUL_SHUTDOWN_TIMEOUT,
                             &m_graceful_shutdown_timeout_ms);
 
@@ -4132,8 +4132,10 @@ void Qmgr::handle_graceful_shutdown(Signal *signal)
      * (0 = wait forever) since a graceful stop can legitimately be
      * delayed by the cluster, e.g. while another node restart is
      * below the restart barrier in start phase 110 (RONDB-1096).
-     * The default of 27000 ms fits within the default Kubernetes
-     * terminationGracePeriodSeconds of 30 seconds.
+     * The default of 270000 ms gives several nodes that stop at the same
+     * time the time to do it one by one. It fits within the 300 seconds
+     * that rondb-helm sets as terminationGracePeriodSeconds of the data
+     * nodes. The default of Kubernetes itself is only 30 seconds.
      */
     Uint64 elapsed =
         NdbTick_Elapsed(m_graceful_shutdown_start_time, now).milliSec();
