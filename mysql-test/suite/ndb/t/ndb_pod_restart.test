@@ -1,0 +1,108 @@
+###############################################################################
+# ndb_pod_restart
+#
+# Data nodes are stopped and started the way Kubernetes does it, one in the
+# middle of the other. Kubernetes does not ask the management server to
+# restart a data node: it sends SIGTERM, sends SIGKILL when the grace period
+# has passed, and then creates a new pod. So nothing that ndb_mgmd does to
+# coordinate restarts has any effect here, the data nodes have to cope.
+#
+# In each scenario the node groups always have a started data node. So:
+#
+#   - The data nodes that the scenario does not stop stay up.
+#   - A data node that gets SIGTERM stops gracefully within the grace period.
+#   - A new pod gets started without going down on the way.
+#   - Writes to the cluster go on, and no confirmed write is lost.
+#
+# Two more scenarios have tests of their own:
+#
+#   ndb_pod_restart_start_during_stop    a data node starts while one in the
+#                                        other node group is stopping
+#   ndb_pod_restart_stop_during_start    SIGTERM to a data node while another
+#                                        one is starting
+#
+# For that reason the scenarios here create no new pod until the other data
+# nodes have stopped.
+###############################################################################
+--source suite/ndb/include/ndb_pod_test_begin.inc
+
+--echo # SIGTERM to one data node in each node group at the same time
+# Only one data node at a time gets permission to stop. The other one has to
+# wait and must not be forced to stop meanwhile. One of them is the master,
+# which hands out the permission. Both start at the same time afterwards.
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to one data node in each node group");
+  my @nodes = ($n->{master}, $n->{other1});
+  pod_stop(@nodes);
+  pod_wait_stopped(@nodes);
+  pod_start(@nodes);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGTERM to a data node that is starting
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to a data node that is starting");
+  my $node = $n->{other1};
+  pod_stop($node);
+  pod_wait_stopped($node);
+  pod_start($node);
+  pod_wait_starting($node);
+  pod_stop($node);
+  pod_wait_stopped($node);
+  pod_start($node);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGKILL to a data node in the middle of its graceful stop
+# The data node had permission to stop. The master must take it back, or no
+# other data node can stop gracefully.
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGKILL in the middle of a graceful stop");
+  my ($killed, $next) = ($n->{other1}, $n->{partner});
+  pod_stop($killed);
+  pod_wait_stopping($killed);
+  pod_crash($killed);
+  pod_stop($next);
+  pod_wait_stopped($next);
+  pod_start($killed, $next);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGKILL to a data node while one in the other node group is stopping
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGKILL while another data node is stopping");
+  my ($killed, $stopping) = ($n->{other1}, $n->{partner});
+  pod_stop($stopping);
+  pod_wait_stopping($stopping);
+  pod_crash($killed);
+  pod_wait_stopped($stopping);
+  pod_start($killed, $stopping);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # The management server is down while a data node stops and starts
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("Management server down during stop and start");
+  my $node = $n->{other1};
+  pod_stop($node);
+  pod_wait_stopping($node);
+  mgmd_crash();
+  pod_wait_stopped($node);
+  pod_start($node);
+  # Let the new pod find out that there is no management server
+  sleep(5);
+  mgmd_start();
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--source suite/ndb/include/ndb_pod_test_end.inc

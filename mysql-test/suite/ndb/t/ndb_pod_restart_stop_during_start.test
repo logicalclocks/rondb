@@ -1,0 +1,52 @@
+###############################################################################
+# ndb_pod_restart_stop_during_start
+#
+# A data node gets SIGTERM while another data node is starting. See
+# ndb_pod_restart for how the data nodes are stopped and started, and for
+# what is expected.
+#
+# Kubernetes does this when a node is drained or a pod is deleted by hand,
+# the readiness of other pods only holds back a rolling restart.
+#
+# The stop has to wait until the other data node has started. The data node
+# that got SIGTERM goes on as before, checks every second whether it can stop
+# and then stops gracefully, see Qmgr::request_graceful_shutdown(). The grace
+# period of the test is long enough for that.
+###############################################################################
+--source suite/ndb/include/ndb_pod_test_begin.inc
+
+--echo # SIGTERM to the only started data node of a node group
+# If it stopped right away, the cluster would go down
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to the last started data node of a group");
+  my ($starting, $stopping) = ($n->{other1}, $n->{other2});
+  pod_stop($starting);
+  pod_wait_stopped($starting);
+  pod_start($starting);
+  pod_wait_starting($starting);
+  pod_stop($stopping);
+  pod_wait_stopped($stopping);
+  pod_start($stopping);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGTERM to the master while one in the other node group is starting
+# If the master stopped right away, the starting data node would go down
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to the master during a start");
+  my ($starting, $stopping) = ($n->{other1}, $n->{master});
+  pod_stop($starting);
+  pod_wait_stopped($starting);
+  pod_start($starting);
+  pod_wait_starting($starting);
+  pod_stop($stopping);
+  pod_wait_stopped($stopping);
+  pod_start($stopping);
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--source suite/ndb/include/ndb_pod_test_end.inc

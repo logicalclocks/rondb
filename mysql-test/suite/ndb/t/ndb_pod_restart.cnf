@@ -1,0 +1,37 @@
+# Two node groups with two data nodes each and StopOnError=0
+!include suite/ndb/t/ndb_restart_barrier.cnf
+
+[cluster_config.1]
+# As in a pod with terminationGracePeriodSeconds=60: the data node gives up
+# its graceful stop a bit before Kubernetes sends SIGKILL.
+GracefulShutdownTimeout=55000
+# The management server is restarted. The default is 60000 ms, shorten it so
+# that the new management server accepts client commands sooner.
+ArbitrationRankWait=5000
+
+# The node ids must equal the numbers of the data nodes in the section names,
+# ndb_pods.pl finds the directory of a data node by its node id.
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+[cluster_config.ndbd.3.1]
+NodeId=3
+
+[cluster_config.ndbd.4.1]
+NodeId=4
+
+[cluster_config.ndb_mgmd.1.1]
+NodeId=5
+
+# A new data node pod can be created while the management server is down. The
+# angel tries to connect to it connect-retries times, 5 seconds apart, and
+# then exits, which fails the test. The default is 12.
+[ndbd]
+connect-retries=60
+
+[ENV]
+# terminationGracePeriodSeconds, used by ndb_pods.pl
+NDB_POD_GRACE_PERIOD=60
