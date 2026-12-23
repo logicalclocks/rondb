@@ -5312,20 +5312,9 @@ bool Ndbcntr::StopRecord::checkNodeFail(Signal *signal) {
     ndbMask.clear(cntr.getOwnNodeId());
   }
 
-  CheckNodeGroups *sd = (CheckNodeGroups *)&signal->theData[0];
-  sd->blockRef = cntr.reference();
-  sd->requestType = CheckNodeGroups::Direct | CheckNodeGroups::ArbitCheck |
-                    CheckNodeGroups::UseBeforeFailMask;
-  sd->mask = ndbMask;
-  sd->before_fail_mask = cntr.c_startedNodeSet;
-  cntr.EXECUTE_DIRECT(DBDIH, GSN_CHECKNODEGROUPSREQ, signal,
-                      CheckNodeGroups::SignalLengthArbitCheckLong);
-  jamEntry();
-  switch (sd->output) {
-    case CheckNodeGroups::Win:
-    case CheckNodeGroups::Partitioning:
-      return true;
-      break;
+  if (cntr.node_groups_survive(signal, ndbMask)) {
+    jam();
+    return true;
   }
 
   StopRef *const ref = (StopRef *)&signal->theData[0];
@@ -5359,6 +5348,57 @@ bool Ndbcntr::StopRecord::checkNodeFail(Signal *signal) {
   cntr.sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 1, JBB);
 
   return false;
+}
+
+/**
+ * Does every node group have a started node when only these of the started
+ * nodes remain?
+ */
+bool Ndbcntr::node_groups_survive(Signal *signal, const NdbNodeBitmask &nodes) {
+  CheckNodeGroups *sd = (CheckNodeGroups *)&signal->theData[0];
+  sd->blockRef = reference();
+  sd->requestType = CheckNodeGroups::Direct | CheckNodeGroups::ArbitCheck |
+                    CheckNodeGroups::UseBeforeFailMask;
+  sd->mask = nodes;
+  sd->before_fail_mask = c_startedNodeSet;
+  EXECUTE_DIRECT(DBDIH, GSN_CHECKNODEGROUPSREQ, signal,
+                 CheckNodeGroups::SignalLengthArbitCheckLong);
+  jamEntry();
+  return sd->output == CheckNodeGroups::Win ||
+         sd->output == CheckNodeGroups::Partitioning;
+}
+
+/**
+ * The conditions are those on which execSTOP_REQ() and checkNodeFail() give
+ * up a stop. A stop that only has to wait for its permission counts as
+ * possible, execSTOP_PERM_REF() asks for that until it is granted.
+ */
+Ndbcntr::GracefulStopState Ndbcntr::get_graceful_stop_state(Signal *signal) {
+  if (c_stopRec.stopReq.senderRef != 0) {
+    jam();
+    return GSS_IN_PROGRESS;
+  }
+  if (cmasterNodeId == getOwnNodeId() && !c_start.m_starting.isclear()) {
+    jam();
+    return GSS_NODE_STARTING;
+  }
+  NdbNodeBitmask remaining;
+  remaining.assign(c_startedNodeSet);
+  remaining.clear(getOwnNodeId());
+  if (!node_groups_survive(signal, remaining)) {
+    jam();
+    /**
+     * Other nodes of the node group count also when they are not active. In
+     * Kubernetes a data node is deactivated when its pod is stopped, and
+     * activated again when the new pod starts.
+     */
+    NdbNodeBitmask others;
+    get_node_group_mask(signal, getOwnNodeId(), others);
+    others.clear(getOwnNodeId());
+    return others.isclear() ? GSS_ONLY_REPLICA : GSS_NODE_GROUP_LOST;
+  }
+  jam();
+  return GSS_POSSIBLE;
 }
 
 void Ndbcntr::StopRecord::checkApiTimeout(Signal *signal) {

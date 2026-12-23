@@ -4118,8 +4118,14 @@ void Qmgr::initData(Signal *signal) {
 
 void Qmgr::handle_graceful_shutdown(Signal *signal)
 {
-  NDB_TICKS now = NdbTick_getCurrentTicks();
-  if (m_graceful_shutdown_started)
+  const NDB_TICKS now = NdbTick_getCurrentTicks();
+  if (!m_graceful_shutdown_started)
+  {
+    jam();
+    m_graceful_shutdown_started = true;
+    m_graceful_shutdown_start_time = now;
+  }
+  else
   {
     /**
      * The deadline is configurable through GracefulShutdownTimeout
@@ -4141,16 +4147,94 @@ void Qmgr::handle_graceful_shutdown(Signal *signal)
                           m_graceful_shutdown_timeout_ms);
       childReportSignal(15);
       globalData.theRestartFlag = perform_stop;
+      return;
     }
-    return;
+    if (NdbTick_Elapsed(m_graceful_shutdown_check_time, now).milliSec() <
+        ZGRACEFUL_SHUTDOWN_RETRY_DELAY)
+    {
+      return;
+    }
   }
-  m_graceful_shutdown_started = true;
-  m_graceful_shutdown_start_time = now;
+  m_graceful_shutdown_check_time = now;
+  request_graceful_shutdown(signal);
+}
+
+/**
+ * Request the graceful stop of this node after SIGTERM, unless it is under
+ * way. NDBCNTR drops a stop that is not possible, also one it has already
+ * begun, e.g. when the other node of the node group fails meanwhile. There
+ * is nobody to report that to, whoever sent the signal just waits for this
+ * process to exit. So this is called again and again until the node stops.
+ */
+void Qmgr::request_graceful_shutdown(Signal *signal)
+{
+  if (getNodeState().startLevel >= NodeState::SL_STARTED)
+  {
+    jam();
+    const Ndbcntr::GracefulStopState last_state = m_graceful_shutdown_state;
+    const Ndbcntr::GracefulStopState state =
+        c_ndbcntr->get_graceful_stop_state(signal);
+    m_graceful_shutdown_state = state;
+
+    const char *reason = nullptr;
+    switch (state)
+    {
+      case Ndbcntr::GSS_POSSIBLE:
+        jam();
+        if (last_state == Ndbcntr::GSS_IN_PROGRESS)
+        {
+          jam();
+          /**
+           * The stop was given up. Its last delayed signals may still be
+           * on their way, let them arrive before a new stop begins.
+           */
+          return;
+        }
+        break;
+      case Ndbcntr::GSS_IN_PROGRESS:
+        jam();
+        return;
+      case Ndbcntr::GSS_NODE_STARTING:
+        jam();
+        reason = "it is the master and another node is starting";
+        break;
+      case Ndbcntr::GSS_NODE_GROUP_LOST:
+        jam();
+        reason = "no other node of its node group is started";
+        break;
+      case Ndbcntr::GSS_ONLY_REPLICA:
+        jam();
+        // NoOfReplicas=1, there is no node to wait for
+        g_eventLogger->info("Got SIGTERM and there is no other node in the"
+                            " node group, stopping at once");
+        childReportSignal(15);
+        globalData.theRestartFlag = perform_stop;
+        return;
+    }
+    if (reason != nullptr)
+    {
+      jam();
+      if (state != last_state)
+      {
+        jam();
+        g_eventLogger->info("Got SIGTERM but cannot stop gracefully yet, %s."
+                            " Stopping as soon as possible"
+                            " (GracefulShutdownTimeout: %u ms)",
+                            reason, m_graceful_shutdown_timeout_ms);
+        infoEvent("Got SIGTERM but cannot stop gracefully yet, %s", reason);
+      }
+      return;
+    }
+  }
+  /**
+   * A node that is not started stops at once. No force flag: if a node has
+   * failed since the check above, the stop is given up before it asks for
+   * permission.
+   */
   StopReq* stopReq = (StopReq*)signal->getDataPtrSend();
   stopReq->senderData = 124;
   stopReq->senderRef = RNIL;
   stopReq->requestInfo = 0;
-  StopReq::setForceFlag(stopReq->requestInfo, 1);
   stopReq->apiTimeout = 5000;
   stopReq->transactionTimeout = 1000;
   stopReq->readOperationTimeout = 1000;

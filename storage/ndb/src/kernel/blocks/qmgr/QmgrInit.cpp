@@ -34,6 +34,7 @@
 
 void Qmgr::initData() {
   m_graceful_shutdown_started = false;
+  m_graceful_shutdown_state = Ndbcntr::GSS_POSSIBLE;
   creadyDistCom = ZFALSE;
   c_nsl_last_regref_node = 0;
   c_nsl_last_regref_code = 0;
