@@ -21,6 +21,7 @@
 #include "error_strings.h"
 #include "status.hpp"
 #include <my_compiler.h>
+#include <cstring>
 
 #include <iostream>
 #include <string>
@@ -177,6 +178,38 @@ RS_Status get_column(const NdbDictionary::Table *table_dict,
       std::string(". Column: ") + std::string(column_str));
   }
   return RS_OK;
+}
+
+bool varchar_filter_value(NdbDictionary::Column::ArrayType array_type,
+                          Uint32 column_size,
+                          const char *str,
+                          std::string *value) {
+  const size_t str_len = strlen(str);
+  const Uint32 length_bytes =
+    array_type == NdbDictionary::Column::ArrayTypeMediumVar ? 2 : 1;
+  if (unlikely(str_len + length_bytes > column_size)) {
+    return false;
+  }
+  // The size of the column, as that is the most that the NDB API reads
+  value->assign(column_size, '\0');
+  (*value)[0] = static_cast<char>(str_len & 0xFF);
+  if (length_bytes == 2) {
+    (*value)[1] = static_cast<char>(str_len >> 8);
+  }
+  value->replace(length_bytes, str_len, str, str_len);
+  return true;
+}
+
+bool copy_string_value(char *buffer,
+                       size_t buffer_size,
+                       const char *value,
+                       Uint32 value_len) {
+  if (unlikely(value_len >= buffer_size)) {
+    return false;
+  }
+  memcpy(buffer, value, value_len);
+  buffer[value_len] = '\0';
+  return true;
 }
 
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {

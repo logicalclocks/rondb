@@ -140,6 +140,55 @@ TEST(GetColumn, NameOfColumnMustMatchInFull) {
 }
 
 /*
+ * The names in a request were checked against the size of the column in the
+ * table, but copied to a buffer of the size in rdrs_const.h, with one byte for
+ * the length. A name in a column that Hopsworks has made wider could overflow
+ * the buffer.
+ */
+TEST(VarcharFilterValue, FollowsTheColumnInTheTable) {
+  const auto short_var = NdbDictionary::Column::ArrayTypeShortVar;
+  const auto medium_var = NdbDictionary::Column::ArrayTypeMediumVar;
+  std::string value;
+
+  // VARCHAR(63), one length byte
+  ASSERT_TRUE(varchar_filter_value(short_var, 64, "abc", &value));
+  EXPECT_EQ(value, "\x03" "abc" + std::string(60, '\0'));
+  EXPECT_TRUE(varchar_filter_value(
+      short_var, 64, std::string(63, 'x').c_str(), &value));
+  EXPECT_FALSE(varchar_filter_value(
+      short_var, 64, std::string(64, 'x').c_str(), &value));
+
+  // VARCHAR(255), still one length byte
+  std::string name(200, 'x');
+  ASSERT_TRUE(varchar_filter_value(short_var, 256, name.c_str(), &value));
+  EXPECT_EQ(value, "\xC8" + name + std::string(55, '\0'));
+
+  // VARCHAR(1000), two length bytes with the low byte first
+  name.assign(300, 'x');
+  ASSERT_TRUE(varchar_filter_value(medium_var, 1002, name.c_str(), &value));
+  EXPECT_EQ(value, "\x2C\x01" + name + std::string(700, '\0'));
+  EXPECT_TRUE(varchar_filter_value(
+      medium_var, 1002, std::string(1000, 'x').c_str(), &value));
+  EXPECT_FALSE(varchar_filter_value(
+      medium_var, 1002, std::string(1001, 'x').c_str(), &value));
+}
+
+/*
+ * The other direction: a value that is read from a wider column must not be
+ * copied past the end of the buffer, and neither must its null terminator.
+ */
+TEST(CopyStringValue, LeavesRoomForTheNullTerminator) {
+  char buffer[4] = "";
+  EXPECT_TRUE(copy_string_value(buffer, sizeof(buffer), "abcdef", 3));
+  EXPECT_STREQ(buffer, "abc");
+  EXPECT_FALSE(copy_string_value(buffer, sizeof(buffer), "defghi", 4));
+  EXPECT_FALSE(copy_string_value(buffer, sizeof(buffer), "defghi", 6));
+  EXPECT_STREQ(buffer, "abc");
+  EXPECT_TRUE(copy_string_value(buffer, sizeof(buffer), "", 0));
+  EXPECT_STREQ(buffer, "");
+}
+
+/*
  * The reconnection trigger set: only the states where the API node has
  * lost its transporter connection to EVERY data node. These strand the
  * NDB API in CS_waiting_for_clean_cache, and they also guarantee the

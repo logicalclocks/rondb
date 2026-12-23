@@ -24,15 +24,6 @@
 extern "C" {
 #endif
 
-// number of bytes need to store string length for varchar columns in NDB
-static inline int bytes_for_ndb_str_len(int ndb_str_len) {
-  if (ndb_str_len <= 255) {
-    return 1;
-  } else {
-    return 2;
-  }
-}
-
 // 4 bytes. Max addressable memrory is 4GB
 // which is max supported blob size
 #define ADDRESS_SIZE 4
@@ -119,7 +110,6 @@ static inline int bytes_for_ndb_str_len(int ndb_str_len) {
 #define API_KEY_SECRET_SIZE                512 + 2   /* +2 for ndb len or '\0'*/
 #define API_KEY_SALT_SIZE                  256 + 2   /* +2 for ndb len or '\0'*/
 #define USERS_EMAIL_SIZE                   150 + 1   /* +1 for ndb len or '\0'*/
-#define PROJECT_TEAM_TEAM_MEMBER_SIZE      150 + 1   /* +1 for ndb len or '\0'*/
 #define PROJECT_TEAM_TEAM_ROLE_SIZE        32 + 1    /* +1 for ndb len or '\0'*/
 #define SHARED_FEATURE_NAME_SIZE           63 + 1    /* +1 for ndb len or '\0'*/
 #define PROJECT_PROJECTNAME_SIZE           100 + 1   /* +1 for ndb len or '\0'*/
@@ -135,7 +125,6 @@ static inline int bytes_for_ndb_str_len(int ndb_str_len) {
 #define SERVING_KEY_FEATURE_NAME_SIZE      1000 + 2  /* +2 for ndb len or '\0'*/
 #define SERVING_KEY_JOIN_ON_SIZE           1000 + 2  /* +2 for ndb len or '\0'*/
 #define SERVING_KEY_JOIN_PREFIX_SIZE       63 + 1    /* +1 for ndb len or '\0'*/
-#define FEATURE_GROUP_SUBJECT_SIZE         255 + 1   /* +1 for ndb len or '\0'*/
 
 // Data types
 #define DECIMAL_MAX_SIZE_IN_BYTES           9 * 4   /*4 bytes per 9 digits. 65/9 + 1 * 4*/

@@ -132,27 +132,21 @@ RS_Status find_api_key_int(Ndb *ndb_object,
     return status;
   }
   int col_id = filter_column->getColumnNo();
-  Uint32 col_size = (Uint32)filter_column->getSizeInBytes();
-  assert(col_size == API_KEY_PREFIX_SIZE);
-  size_t prefix_len = strlen(prefix);
-  if (unlikely(prefix_len >
-              (col_size - bytes_for_ndb_str_len(API_KEY_PREFIX_SIZE)))) {
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(filter_column->getArrayType(),
+                                     (Uint32)filter_column->getSizeInBytes(),
+                                     prefix,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of the search key");
   }
-  // Note: api_key is varchar column.
-  char cmp_str[API_KEY_PREFIX_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(API_KEY_PREFIX_SIZE),
-         prefix,
-         prefix_len);
-  cmp_str[0] = static_cast<char>(prefix_len);
 
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           col_id,
-                          cmp_str,
-                          API_KEY_PREFIX_SIZE) < 0 ||
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -608,7 +602,7 @@ RS_Status find_user_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(users->email) < email_attr_bytes)) {
+      if (unlikely(sizeof(users->email) <= email_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -676,28 +670,21 @@ RS_Status find_project_team_int(
     return status;
   }
   int col_id = filter_column->getColumnNo();
-  Uint32 col_size = (Uint32)filter_column->getSizeInBytes();
-  assert(col_size == PROJECT_TEAM_TEAM_MEMBER_SIZE);
-
-  size_t email_len = strlen(users->email);
-  if (unlikely(email_len >
-      (col_size - bytes_for_ndb_str_len(PROJECT_TEAM_TEAM_MEMBER_SIZE)))) {
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(filter_column->getArrayType(),
+                                     (Uint32)filter_column->getSizeInBytes(),
+                                     users->email,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of the search key");
   }
-  // Note: project_team is varchar column.
-  char cmp_str[PROJECT_TEAM_TEAM_MEMBER_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(PROJECT_TEAM_TEAM_MEMBER_SIZE),
-         users->email,
-         email_len);
-  cmp_str[0] = static_cast<char>(email_len);
 
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           col_id,
-                          cmp_str,
-                          PROJECT_TEAM_TEAM_MEMBER_SIZE) < 0 ||
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -729,7 +716,7 @@ RS_Status find_project_team_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(project_team.team_role) < role_attr_bytes)) {
+      if (unlikely(sizeof(project_team.team_role) <= role_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -844,7 +831,7 @@ RS_Status find_projects_int(
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
 
-      if (unlikely(sizeof(project.projectname) < projectname_attr_bytes)) {
+      if (unlikely(sizeof(project.projectname) <= projectname_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -1057,7 +1044,7 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  if (unlikely(sizeof(store_db->projectname) < name_attr_bytes)) {
+  if (unlikely(sizeof(store_db->projectname) <= name_attr_bytes)) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
   }
@@ -1325,7 +1312,7 @@ static RS_Status find_shared_features_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(row.feature) < feature_attr_bytes)) {
+      if (unlikely(sizeof(row.feature) <= feature_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -1477,7 +1464,7 @@ static RS_Status find_restricted_features_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(row.feature) < feature_attr_bytes)) {
+      if (unlikely(sizeof(row.feature) <= feature_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }

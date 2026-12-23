@@ -23,6 +23,7 @@
 #include "rdrs_dal.h"
 
 #include <NdbApi.hpp>
+#include <string>
 
 /**
  * Clear the dictionary's sticky error. Call before a getTable() whose
@@ -83,6 +84,28 @@ RS_Status get_op(Ndb *ndb_object,
 RS_Status get_column(const NdbDictionary::Table *table_dict,
                      const char *column_str,
                      const NdbDictionary::Column **column);
+
+/**
+ * Make the value to compare a VARCHAR column with in a scan filter: the
+ * length of the string, in as many bytes as the column uses for it, and the
+ * string. The array type and the size are those of the column in the table,
+ * not the sizes in rdrs_const.h, so that a column which Hopsworks has made
+ * wider works too. Returns false if the string is too long for the column.
+ */
+bool varchar_filter_value(NdbDictionary::Column::ArrayType array_type,
+                          Uint32 column_size,
+                          const char *str,
+                          std::string *value);
+
+/**
+ * Copy a string that was read from a table to a buffer, and null-terminate it.
+ * Returns false if it does not fit, which means that the column is wider than
+ * the size in rdrs_const.h.
+ */
+bool copy_string_value(char *buffer,
+                       size_t buffer_size,
+                       const char *value,
+                       Uint32 value_len);
 
 /* Both read the last committed version of the rows, without locking them. The
  * exception is a read of a blob, for which the NDB API takes a shared lock. */
