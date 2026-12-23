@@ -3471,6 +3471,122 @@ static int runGracefulStopLastReplica(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+static int runPickRestartAndStopNodes(NDBT_Context *ctx, NDBT_Step *step) {
+  /**
+   * Pick one node to restart, and up to two nodes to stop during that
+   * restart. At least one node in each node group must remain started.
+   */
+  NdbRestarter restarter;
+  const int numNodes = restarter.getNumDbNodes();
+  if (numNodes < 1) {
+    ndbout_c("Failed to get the data nodes");
+    return NDBT_FAILED;
+  }
+  const Vector<ndb_mgm_node_state> &nodes = restarter.ndbNodes;
+
+  std::vector<bool> picked(numNodes, false);
+  picked[0] = true;
+  ctx->setProperty("RestartNodeId", Uint32(nodes[0].node_id));
+
+  Uint32 numStopNodes = 0;
+  for (int n = 1; n < numNodes && numStopNodes < 2; n++) {
+    bool othersInNodeGroup = false;
+    for (int other = 0; other < numNodes; other++) {
+      if (other != n && !picked[other] &&
+          nodes[other].node_group == nodes[n].node_group) {
+        othersInNodeGroup = true;
+      }
+    }
+    if (othersInNodeGroup) {
+      picked[n] = true;
+      BaseString name;
+      name.assfmt("StopNodeId%u", numStopNodes);
+      ctx->setProperty(name.c_str(), Uint32(nodes[n].node_id));
+      numStopNodes++;
+    }
+  }
+  ctx->setProperty("NumStopNodes", numStopNodes);
+
+  if (numStopNodes == 0) {
+    ndbout_c("Too few data nodes to stop one while another one restarts");
+    return NDBT_SKIPPED;
+  }
+  return NDBT_OK;
+}
+
+static int runRestartDuringStops(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbRestarter restarter;
+  const int nodeId = ctx->getProperty("RestartNodeId");
+
+  // Returns when the node has stopped and has been told to start again
+  ndbout_c("Restarting node %d", nodeId);
+  if (restarter.restartOneDbNode(nodeId) != 0) {
+    ndbout_c("Failed - node %d did not restart", nodeId);
+    return NDBT_FAILED;
+  }
+
+  const Uint32 numStopNodes = ctx->getProperty("NumStopNodes");
+  for (Uint32 i = 0; i < numStopNodes; i++) {
+    BaseString name;
+    name.assfmt("StopNodeId%u", i);
+    const int stopNodeId = ctx->getProperty(name.c_str());
+    const int status = restarter.getNodeStatus(stopNodeId);
+    ndbout_c("Node %d was told to start with node %d in state %s", nodeId,
+             stopNodeId,
+             ndb_mgm_get_node_status_string(ndb_mgm_node_status(status)));
+    if (status != NDB_MGM_NODE_STATUS_NOT_STARTED &&
+        status != NDB_MGM_NODE_STATUS_NO_CONTACT) {
+      ndbout_c("Failed - node %d had not stopped yet", stopNodeId);
+      return NDBT_FAILED;
+    }
+  }
+
+  // The connect count changes if the node goes down during its start
+  const int connectCount = restarter.getNodeConnectCount(nodeId);
+  if (restarter.waitNodesStarted(&nodeId, 1) != 0) {
+    ndbout_c("Failed - node %d did not start", nodeId);
+    return NDBT_FAILED;
+  }
+  if (restarter.getNodeConnectCount(nodeId) != connectCount) {
+    ndbout_c("Failed - node %d went down during its start", nodeId);
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+static int runStopDuringRestart(NDBT_Context *ctx, NDBT_Step *step) {
+  const Uint32 stepNo = step->getStepTypeNo();
+  if (stepNo >= ctx->getProperty("NumStopNodes")) {
+    // This step thread not needed
+    return NDBT_OK;
+  }
+
+  NdbRestarter restarter;
+  const int restartNodeId = ctx->getProperty("RestartNodeId");
+  BaseString name;
+  name.assfmt("StopNodeId%u", stepNo);
+  const int nodeId = ctx->getProperty(name.c_str());
+
+  /**
+   * Wait until the other node has begun its restart, so that the stop of
+   * this node is queued behind it. That node is stopping for several
+   * seconds, so this is not missed.
+   */
+  while (restarter.getNodeStatus(restartNodeId) ==
+         NDB_MGM_NODE_STATUS_STARTED) {
+    if (ctx->isTestStopped()) return NDBT_FAILED;
+    NdbSleep_MilliSleep(100);
+  }
+
+  ndbout_c("Stopping node %d", nodeId);
+  const int error = gracefulStopWithRetry(restarter, nodeId, 8);
+  if (error != 0) {
+    ndbout_c("Failed - error %d when stopping node %d", error, nodeId);
+    return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
 static int runStartNodes(NDBT_Context *ctx, NDBT_Step *step) {
   NdbRestarter restarter;
 
@@ -3679,6 +3795,15 @@ TESTCASE("TestConcurrentGracefulStop",
   STEPS(runGracefulStopNodesInNG0, 4);
   VERIFIER(runCheckLastReplicaRefused);
   VERIFIER(runGracefulStopLastReplica);
+  FINALIZER(runStartNodes);
+}
+TESTCASE("TestRestartDuringGracefulStop",
+         "Test that a restarted node is not started again until the nodes "
+         "that stop gracefully at the same time have stopped.") {
+  INITIALIZER(runCheckClusterStarted);
+  INITIALIZER(runPickRestartAndStopNodes);
+  STEP(runRestartDuringStops);
+  STEPS(runStopDuringRestart, 2);
   FINALIZER(runStartNodes);
 }
 TESTCASE("TestReportCommandsRestart",
