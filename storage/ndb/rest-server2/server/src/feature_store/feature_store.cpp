@@ -633,11 +633,8 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
   fg->feature_store_id = feature_store_id_attr->int32_value();
   fg->version = feature_group_version_attr->int32_value();
   
-  if (on_demand_feature_group_id_attr->isNULL()) {
-    fg->on_demand_feature_group_id = 0;
-  } else {
-    fg->on_demand_feature_group_id = on_demand_feature_group_id_attr->int32_value();
-  }
+  fg->on_demand_feature_group_id =
+    int32_or_zero(on_demand_feature_group_id_attr);
 
   Uint32 name_attr_bytes;
   const char *name_attr_start = nullptr;
@@ -771,10 +768,11 @@ RS_Status find_training_dataset_data_int(Ndb *ndb_object,
     do {
       Training_Dataset_Feature tdf;
       tdf.feature_id = feature_id_attr->int32_value();
-      tdf.training_dataset = training_dataset_attr->int32_value();
-      tdf.feature_group_id = feature_group_id_attr->int32_value();
-      tdf.td_join_id = td_join_id_attr->int32_value();
-      tdf.idx = idx_attr->int32_value();
+      // The group and the join are NULL when the feature group is deleted
+      tdf.training_dataset = int32_or_zero(training_dataset_attr);
+      tdf.feature_group_id = int32_or_zero(feature_group_id_attr);
+      tdf.td_join_id = int32_or_zero(td_join_id_attr);
+      tdf.idx = int32_or_zero(idx_attr);
       tdf.label = label_attr->int32_value();
       tdf.feature_view_id = feature_view_id_attr->int32_value();
 

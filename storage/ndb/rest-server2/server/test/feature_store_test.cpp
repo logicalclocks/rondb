@@ -930,6 +930,24 @@ TEST_F(FeatureStoreTest, TestMetadata_ReadDeletedJointFg) {
 }
 
 /*
+ * A feature of a deleted feature group in a feature view that has other feature
+ * groups as well. The feature was taken for one of the feature group in the row
+ * before it in the scan, unless it came first.
+ */
+TEST_F(FeatureStoreTest, TestMetadata_ReadPartlyDeletedFg) {
+  metadata::FeatureViewMetadata *metadata;
+  std::shared_ptr<RestErrorCode> errorCode;
+  std::tie(metadata, errorCode) =
+      metadata::GetFeatureViewMetadata(FSDB001, "test_partly_deleted_fg", 1);
+  ASSERT_NE(errorCode, nullptr) << "This should fail.";
+  EXPECT_NE(errorCode->GetReason().find(FG_NOT_EXIST->GetReason()),
+            std::string::npos) << errorCode->GetReason();
+  // The error is about the right feature
+  EXPECT_NE(errorCode->ToString().find("`data2`"),
+            std::string::npos) << errorCode->ToString();
+}
+
+/*
  * The ids in the Hopsworks tables are INT columns, which the other tests cover.
  * Here the same functions are used with a BIGINT column, which is what an id
  * becomes if Hopsworks makes it wider. The comparison then used 4 bytes that

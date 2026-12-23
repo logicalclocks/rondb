@@ -220,6 +220,10 @@ int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value) {
   return ndbOp->equal(column_str, value);
 }
 
+Int32 int32_or_zero(const NdbRecAttr *attr) {
+  return attr->isNULL() ? 0 : attr->int32_value();
+}
+
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
   NdbError err;
   if (unlikely(scanOp->readTuples(NdbOperation::LM_CommittedRead) != 0)) {

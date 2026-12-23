@@ -119,6 +119,13 @@ int filter_eq_int(NdbScanFilter *filter, int col_id, Int64 value);
 
 int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value);
 
+/**
+ * The value of an INT column that may be NULL: 0 if it is, which is not the id
+ * of anything in the Hopsworks tables. In a scan, int32_value() is then the
+ * value of an earlier row, as the NDB API leaves that in place for a NULL.
+ */
+Int32 int32_or_zero(const NdbRecAttr *attr);
+
 /* Both read the last committed version of the rows, without locking them. The
  * exception is a read of a blob, for which the NDB API takes a shared lock. */
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);

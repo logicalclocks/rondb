@@ -1087,6 +1087,14 @@ INSERT INTO `feature_view` SET
   `creator` = 10000,
   `version` = 1,
   `description` = '';
+INSERT INTO `feature_view` SET
+  `id` = 4124,
+  `name` = 'test_partly_deleted_fg',
+  `feature_store_id` = 67,
+  `created` = '2026-12-23 00:00:00',
+  `creator` = 10000,
+  `version` = 1,
+  `description` = '';
 
 
 
@@ -4462,6 +4470,58 @@ INSERT INTO `training_dataset_feature` SET
   `training_helper_column` = 0,
   `feature_view_id` = 4123,
   `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5194,
+  `training_dataset` = NULL,
+  `feature_group` = 2069,
+  `name` = 'id1',
+  `type` = 'bigint',
+  `td_join` = 5145,
+  `idx` = 0,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5195,
+  `training_dataset` = NULL,
+  `feature_group` = 2069,
+  `name` = 'ts',
+  `type` = 'timestamp',
+  `td_join` = 5145,
+  `idx` = 1,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5196,
+  `training_dataset` = NULL,
+  `feature_group` = 2069,
+  `name` = 'data1',
+  `type` = 'bigint',
+  `td_join` = 5145,
+  `idx` = 2,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
+INSERT INTO `training_dataset_feature` SET
+  `id` = 5197,
+  `training_dataset` = NULL,
+  `feature_group` = NULL,
+  `name` = 'data2',
+  `type` = 'bigint',
+  `td_join` = NULL,
+  `idx` = 3,
+  `label` = 0,
+  `inference_helper_column` = 0,
+  `training_helper_column` = 0,
+  `feature_view_id` = 4124,
+  `on_demand_transformation` = NULL;
 
 
 
@@ -5178,6 +5238,20 @@ INSERT INTO `training_dataset_join` SET
   `parent_idx` = 0,
   `prefix` = NULL,
   `feature_view_id` = 4123,
+  `lookback_key` = NULL,
+  `lookback_start_window` = NULL,
+  `lookback_end_window` = NULL;
+INSERT INTO `training_dataset_join` SET
+  `id` = 5145,
+  `training_dataset` = NULL,
+  `feature_group` = 2069,
+  `left_feature_group` = NULL,
+  `feature_group_commit_id` = NULL,
+  `type` = 0,
+  `idx` = 0,
+  `parent_idx` = 0,
+  `prefix` = NULL,
+  `feature_view_id` = 4124,
   `lookback_key` = NULL,
   `lookback_start_window` = NULL,
   `lookback_end_window` = NULL;
