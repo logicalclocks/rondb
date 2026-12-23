@@ -19,6 +19,7 @@
 
 #include "../src/api_key.hpp"
 #include "../src/config_structs.hpp"
+#include "../src/metadata.hpp"
 #include "connection.hpp"
 #include "resources/seed_check.hpp"
 #include "resources/test_constants.hpp"
@@ -2000,6 +2001,33 @@ TEST_F(APIKeyTest, TestFineGrainedSharedAccess) {
     HOPSWORKS_TEST_API_KEY, table_request(usera_db, transactions_table, nullptr));
   EXPECT_NE(status.http_code, static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
       << "Whole-row read of a column-shared table must be rejected";
+
+  // A feature view needs the features that it serves and the primary key of
+  // the feature group, also when the primary key is not one of its features
+  metadata::FeatureViewMetadata fv{};
+  fv.featureStoreName = usera_db;
+  metadata::FeatureGroupFeatures fg{};
+  fg.featureStoreName = usera_db;
+  fg.featureGroupName = "usera_transactions_fg";
+  fg.featureGroupVersion = 1;
+  metadata::FeatureMetadata feature{};
+  feature.name = "num_transactions_30d";
+  fg.features.push_back(feature);
+  ServingKey key{};
+  key.featureName = "customer_id";
+  fg.primaryKeyMap.push_back(key);
+  fv.featureGroupFeatures.push_back(fg);
+  status = authenticate(HOPSWORKS_TEST_API_KEY, fv);
+  EXPECT_EQ(status.http_code, static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
+      << "Shared feature and primary key should be enough: " << status.message;
+  // One more column in the primary key, which is not shared
+  key.featureName = "event_time";
+  fv.featureGroupFeatures[0].primaryKeyMap.push_back(key);
+  status = authenticate(HOPSWORKS_TEST_API_KEY, fv);
+  EXPECT_EQ(status.http_code, AUTH_ERROR)
+      << "Unshared primary key column must be rejected: " << status.message;
+  EXPECT_NE(std::string(status.message).find("column(s) event_time of"),
+            std::string::npos) << status.message;
 
   // Restricted per-user grant: same ladder, keyed by user instead of project
   ASSERT_TRUE(ndb_insert_restricted_feature_group_access(restricted_id,

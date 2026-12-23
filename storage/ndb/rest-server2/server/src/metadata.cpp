@@ -784,7 +784,8 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
     cache_metadata = metadata;
   }
   if (apiKey != nullptr) {
-    // Access to the feature store and to every feature group and feature
+    // Access to the feature store, and to the features and the primary key of
+    // every feature group
     *authStatus = authenticate(*apiKey, *cache_metadata);
     if (authStatus->http_code != HTTP_CODE::SUCCESS) {
       return {nullptr, nullptr};

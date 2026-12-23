@@ -40,6 +40,11 @@
 //   userl  restricted, customers entirely + transactions subset
 //          {customer_id, event_time, num_transactions_30d}
 //          (+ userl_own_fv in usera_project)                       (D3/F5)
+//   usern  restricted, customers entirely + transactions subset
+//          {event_time, num_transactions_30d}, without the primary
+//          key. Not from the cluster: Hopsworks adds the primary key
+//          to every subset, so only a grant that was not written
+//          completely looks like this                              (D6)
 //
 // Denial contract (design doc par.2.5, decision D3 refined): HTTP 401 with
 // a message naming the blocking object - the database for store-level
@@ -89,6 +94,7 @@ const (
 	denyTxTable   = useraProject + "/" + transactionsTable
 	denyCustTable = useraProject + "/" + customersTable
 	denySpendCol  = "total_spend_30d"
+	denyTxKey     = "not authorized to access column(s) customer_id of " + denyTxTable
 )
 
 // feature column sets, in the FVs' serving order (training_dataset_feature.idx)
@@ -421,6 +427,28 @@ var fvReadTests = []fvReadTest{
 		errMsgContains: denyTxTable,
 	},
 
+	// D6: usern's transactions subset lacks the primary key
+	// The narrow FV serves only granted features, but the transactions rows
+	// are found by customer_id. The FV serves customer_id too, but from the
+	// customers table, which is granted.
+	{
+		scenario:       "D6_usern_narrow_fv",
+		apiKey:         testdbs.USERN_API_KEY,
+		fsName:         useraProject,
+		fvName:         narrowFV,
+		httpCode:       http.StatusUnauthorized,
+		errMsgContains: denyTxKey,
+	},
+	// Control: an FV over the customers table only does not need it.
+	{
+		scenario:      "D6_usern_reads_userk_own_fv",
+		apiKey:        testdbs.USERN_API_KEY,
+		fsName:        useraProject,
+		fvName:        "userk_own_fv",
+		httpCode:      http.StatusOK,
+		customersCols: narrowFVCustomersCols,
+	},
+
 	// consumers must not reach each other's stores either
 	// userb's store-entirely grant covers usera_project only - userc's
 	// store (where userc_own_fv's metadata lives) stays off-limits.
@@ -726,6 +754,16 @@ var pkReadTests = []pkReadTest{
 		readColumns:    []string{"total_spend_30d"},
 		httpCode:       http.StatusUnauthorized,
 		errMsgContains: denySpendCol,
+	},
+	// D6: the column is granted, but not the primary key that the request
+	// filters on.
+	{
+		scenario:       "D6_usern_transactions_ungranted_key",
+		apiKey:         testdbs.USERN_API_KEY,
+		table:          transactionsTable,
+		readColumns:    []string{"num_transactions_30d"},
+		httpCode:       http.StatusUnauthorized,
+		errMsgContains: denyTxKey,
 	},
 	// Control: the same column is perfectly readable for the
 	// store-entirely grantee - the denial above is about the grant, not

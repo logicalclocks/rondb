@@ -276,9 +276,12 @@ RS_Status authenticate(const std::string &apiKey,
 /*
 Serving a feature view requires the FV's own store to be at least visible
 (members, restricted members, shared and placeholder-shared stores) and
-every constituent feature group's online table to be readable for exactly
-the features the FV serves. Spine feature groups have no online table -
-their store only needs visibility.
+every constituent feature group's online table to be readable for the
+features the FV serves and for its primary key. Spine feature groups have
+no online table - their store only needs visibility.
+
+Hopsworks adds the primary key to every column-level grant, so only a grant
+that was not written completely lacks it.
 */
 RS_Status authenticate(const std::string &apiKey,
                        const metadata::FeatureViewMetadata &fvMetadata) {
@@ -307,11 +310,21 @@ RS_Status authenticate(const std::string &apiKey,
                          std::to_string(fgf.featureGroupVersion));
     accessReq.table = tableNames.back();
     columnLists.emplace_back();
-    columnLists.back().reserve(fgf.features.size());
+    std::vector<std::string_view> &columns = columnLists.back();
+    columns.reserve(fgf.features.size() + fgf.primaryKeyMap.size());
     for (const metadata::FeatureMetadata &feature : fgf.features) {
-      columnLists.back().push_back(feature.name);
+      columns.push_back(feature.name);
     }
-    accessReq.columns = &columnLists.back();
+    // The rows are found by the primary key, and feature_store_scan can
+    // filter on it, which exposes its values - check it like the pk-read
+    // and scan endpoints do. It is often a feature of the FV as well.
+    for (const ServingKey &key : fgf.primaryKeyMap) {
+      if (std::find(columns.begin(), columns.end(), key.featureName) ==
+          columns.end()) {
+        columns.push_back(key.featureName);
+      }
+    }
+    accessReq.columns = &columns;
     accessReqs.push_back(accessReq);
   }
   return apiKeyCache->validate_api_key(apiKey, accessReqs);
