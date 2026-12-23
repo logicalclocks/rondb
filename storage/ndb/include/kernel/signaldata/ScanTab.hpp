@@ -110,7 +110,10 @@ class ScanTabReq {
     with partition hash fanout. Only valid together with the distribution
     key flag, and never together with the interval flag.
 
-    storedProcId bit 29 carries the replica applier flag: the scan is sent
+    storedProcId bit 29 is not free, 26.10 uses it for the parallel scans
+    flag. 26.04 and 26.10 also use bits 16-17.
+
+    storedProcId bit 28 carries the replica applier flag: the scan is sent
     by a replica applier and must not be stopped by a rate limit.
   */
   UintR storedProcId;        // DATA 5
@@ -272,7 +275,7 @@ class ScanTabReq {
 #define SCAN_DISTR_KEY_INTERVAL_MASK (1)
 #define SCAN_DISTR_KEY_PART_ID_SHIFT (30)
 #define SCAN_DISTR_KEY_PART_ID_MASK (1)
-#define SCAN_REPLICA_APPLIER_SHIFT (29)
+#define SCAN_REPLICA_APPLIER_SHIFT (28)
 #define SCAN_REPLICA_APPLIER_MASK (1)
 #define SCAN_STORED_PROC_ID_MASK (0xFFFF)
 
