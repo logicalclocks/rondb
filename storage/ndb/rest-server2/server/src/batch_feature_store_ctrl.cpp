@@ -326,17 +326,29 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   }
   // Validate
   // Complete validation is delegated to Execute()
-  // check if requested fv and fs exist
+  // Check the access to the fv and fs, and that they exist. No response
+  // before this may depend on the metadata.
   char *metadata_cache_entry = nullptr;
+  RS_Status authStatus;
   auto [metadata, err] =
     metadata::FeatureViewMetadataCache_Get(
       reqStruct.featureStoreName,
       reqStruct.featureViewName,
       reqStruct.featureViewVersion,
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &authStatus,
       &metadata_cache_entry);
 
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
 
+  if (unlikely(authStatus.http_code != HTTP_CODE::SUCCESS)) {
+    resp->setBody(std::string(authStatus.message));
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(authStatus.http_code));
+    callback(resp);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     resp->setBody(err->Error());
     resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
@@ -363,27 +375,10 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     return;
   }
 
-  // Authenticate
   std::string rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    if (unlikely(err != nullptr)) {
-      resp->setBody(err->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-      callback(resp);
-      return;
-    }
-    // Validate access to the FV's store and to every constituent feature
-    // group's table/columns (shared and restricted grants included)
-    auto status = authenticate(api_key, *metadata);
-    if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
-                   drogon::HttpStatusCode::k200OK)) {
-      resp->setBody(std::string(status.message));
-      resp->setStatusCode((drogon::HttpStatusCode)status.http_code);
-      callback(resp);
-      return;
-    }
-    rl_identity = get_rate_limit_identity(api_key);
+    rl_identity =
+      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE));
   }
 
   // Execute

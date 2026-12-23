@@ -26,16 +26,19 @@
 #include "feature_store_error_code.hpp"
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <thread>
 #include <chrono>
 #include <ndb_init.h>
 #include <ndb_types.h>
 #include <NdbSleep.h>
+#include <NdbTick.h>
 #include <NdbMutex.h>
 #include <NdbCondition.h>
 #include <NdbThread.h>
@@ -65,6 +68,8 @@ class FSCacheEntry {
     IS_VALID = 2
   };
   Uint8 m_state;
+  // When m_state became IS_INVALID
+  NDB_TICKS m_invalid_since;
   std::atomic<int> m_ref_count;
 
   FSCacheEntry() {
@@ -82,8 +87,12 @@ class FSCacheEntry {
   }
 };
 
+/* Without create, a key that is not in the cache gives a null entry. With it,
+ * the caller gets a new entry that it must fill with
+ * fs_metadata_update_cache(). */
 metadata::FeatureViewMetadata*
-  fs_metadata_cache_get(const std::string&, FSCacheEntry**);
+  fs_metadata_cache_get(const std::string&, FSCacheEntry**,
+                        bool create = true);
 void fs_metadata_update_cache(metadata::FeatureViewMetadata*,
                               FSCacheEntry*,
                               std::shared_ptr<RestErrorCode>);
@@ -102,7 +111,7 @@ class FSMetadataCache {
   }
 
   metadata::FeatureViewMetadata*
-    get_fs_metadata(const std::string&, FSCacheEntry**);
+    get_fs_metadata(const std::string&, FSCacheEntry**, bool create);
   void update_cache(metadata::FeatureViewMetadata*,
                     FSCacheEntry*,
                     std::shared_ptr<RestErrorCode>);
@@ -125,6 +134,9 @@ class FSMetadataCache {
   NdbCondition *m_sleepCond;
   FSCacheEntry* m_first_cache_entry[NUM_FS_CACHES];
   FSCacheEntry* m_last_cache_entry[NUM_FS_CACHES];
+  // Keys of the entries that became IS_INVALID, oldest first, and when they
+  // did. Protected by m_queueLock.
+  std::deque<std::pair<std::string, NDB_TICKS>> m_invalid_keys[NUM_FS_CACHES];
   NdbThread* m_cache_threads[NUM_FS_CACHES];
   NdbThread* m_event_watcher_thread;
   std::string m_event_name;
@@ -135,6 +147,8 @@ class FSMetadataCache {
                                            const Uint32 key_cache_id);
   void insert_last(FSCacheEntry*, Uint32);
   void remove_entry(FSCacheEntry*, Uint32);
+  void set_invalid(FSCacheEntry*);
+  void remove_expired_invalid_entries(Uint32 key_cache_id);
 
   void load_single_feature_view(const std::string &fsName,
                                 const std::string &fvName,

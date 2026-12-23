@@ -125,33 +125,34 @@ RS_Status find_api_key_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("prefix")->getColumnNo();
-  Uint32 col_size = (Uint32)table_dict->getColumn("prefix")->getSizeInBytes();
-  assert(col_size == API_KEY_PREFIX_SIZE);
-  size_t prefix_len = strlen(prefix);
-  if (unlikely(prefix_len >
-              (col_size - bytes_for_ndb_str_len(API_KEY_PREFIX_SIZE)))) {
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "prefix", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(filter_column->getArrayType(),
+                                     (Uint32)filter_column->getSizeInBytes(),
+                                     prefix,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of the search key");
   }
-  // Note: api_key is varchar column.
-  char cmp_str[API_KEY_PREFIX_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(API_KEY_PREFIX_SIZE),
-         prefix,
-         prefix_len);
-  cmp_str[0] = static_cast<char>(prefix_len);
 
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           col_id,
-                          cmp_str,
-                          API_KEY_PREFIX_SIZE) < 0 ||
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
+  NdbRecAttr *id = scanOp->getValue("id");
   NdbRecAttr *user_id = scanOp->getValue("user_id");
   NdbRecAttr *secret = scanOp->getValue("secret");
   NdbRecAttr *salt = scanOp->getValue("salt");
@@ -178,7 +179,8 @@ RS_Status find_api_key_int(Ndb *ndb_object,
   assert(API_KEY_NAME_SIZE ==
          (Uint32)table_dict->getColumn("name")->getSizeInBytes());
 
-  if (unlikely(user_id == nullptr ||
+  if (unlikely(id == nullptr ||
+               user_id == nullptr ||
                secret == nullptr ||
                salt == nullptr ||
                name == nullptr ||
@@ -239,6 +241,7 @@ RS_Status find_api_key_int(Ndb *ndb_object,
       memcpy(api_key->salt, salt_data_start, salt_attr_bytes);
       api_key->salt[salt_attr_bytes] = '\0';
 
+      api_key->id = id->int32_value();
       api_key->user_id = user_id->int32_value();
       // No expiry column (pre-V73 schema) => key never expires.
       api_key->expiry_epoch =
@@ -433,7 +436,7 @@ static RS_Status find_api_key_by_id_int(Ndb *ndb_object,
     return RS_RONDB_SERVER_ERROR(err,
       std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  if (unlikely(op->equal("id", id) != 0)) {
+  if (unlikely(equal_int(op, "id", id) != 0)) {
     err = op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err,
@@ -466,11 +469,13 @@ static RS_Status find_api_key_by_id_int(Ndb *ndb_object,
   if (unlikely(tx->execute(NdbTransaction::Commit) != 0)) {
     err = tx->getNdbError();
     ndb_object->closeTransaction(tx);
-    if (err.code == 626) {  // Tuple did not exist
-      return RS_CLIENT_404_ERROR();
-    }
     return RS_RONDB_SERVER_ERROR(err,
       std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  status = check_read_tuple(op);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
   }
 
   Uint32 prefix_bytes;
@@ -526,6 +531,9 @@ RS_Status find_api_key_by_id(int id, HopsworksAPIKeyEntry *entry) {
 RS_Status find_user_int(Ndb *ndb_object,
                         Uint32 uid,
                         HopsworksUsers *users) {
+  // A user that does not exist is not an error here. The empty email matches
+  // no project_team row, so such a user gets no grants.
+  users->email[0] = '\0';
   // FIX ME: Use batch PK lookups instead of Index Scan Op
   NdbError err;
   const NdbDictionary::Table *table_dict;
@@ -555,10 +563,16 @@ RS_Status find_user_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("uid")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "uid", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -566,6 +580,8 @@ RS_Status find_user_int(Ndb *ndb_object,
   }
   NdbRecAttr *email = scanOp->getValue("email");
   if (unlikely(email == nullptr)) {
+    err = scanOp->getNdbError();
+    ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
   assert(USERS_EMAIL_SIZE ==
@@ -586,7 +602,7 @@ RS_Status find_user_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(users->email) < email_attr_bytes)) {
+      if (unlikely(sizeof(users->email) <= email_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -647,30 +663,28 @@ RS_Status find_project_team_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("team_member")->getColumnNo();
-  Uint32 col_size =
-    (Uint32)table_dict->getColumn("team_member")->getSizeInBytes();
-  assert(col_size == PROJECT_TEAM_TEAM_MEMBER_SIZE);
-
-  size_t email_len = strlen(users->email);
-  if (unlikely(email_len >
-      (col_size - bytes_for_ndb_str_len(PROJECT_TEAM_TEAM_MEMBER_SIZE)))) {
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "team_member", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(filter_column->getArrayType(),
+                                     (Uint32)filter_column->getSizeInBytes(),
+                                     users->email,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of the search key");
   }
-  // Note: project_team is varchar column.
-  char cmp_str[PROJECT_TEAM_TEAM_MEMBER_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(PROJECT_TEAM_TEAM_MEMBER_SIZE),
-         users->email,
-         email_len);
-  cmp_str[0] = static_cast<char>(email_len);
 
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           col_id,
-                          cmp_str,
-                          PROJECT_TEAM_TEAM_MEMBER_SIZE) < 0 ||
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -679,6 +693,7 @@ RS_Status find_project_team_int(
   NdbRecAttr *project_id = scanOp->getValue("project_id");
   NdbRecAttr *team_role = scanOp->getValue("team_role");
   if (unlikely(project_id == nullptr || team_role == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -701,7 +716,7 @@ RS_Status find_project_team_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(project_team.team_role) < role_attr_bytes)) {
+      if (unlikely(sizeof(project_team.team_role) <= role_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -763,7 +778,13 @@ RS_Status find_projects_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("id")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "id", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -771,8 +792,8 @@ RS_Status find_projects_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -785,6 +806,7 @@ RS_Status find_projects_int(
   }
   NdbRecAttr *projectname = scanOp->getValue("projectname");
   if (unlikely(projectname == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -809,7 +831,7 @@ RS_Status find_projects_int(
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
 
-      if (unlikely(sizeof(project.projectname) < projectname_attr_bytes)) {
+      if (unlikely(sizeof(project.projectname) <= projectname_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -893,7 +915,13 @@ RS_Status find_shared_feature_store_ids_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -901,8 +929,8 @@ RS_Status find_shared_feature_store_ids_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -916,6 +944,7 @@ RS_Status find_shared_feature_store_ids_int(
   NdbRecAttr *feature_store_id = scanOp->getValue("feature_store");
   NdbRecAttr *shared_entirely = scanOp->getValue("shared_entirely");
   if (unlikely(feature_store_id == nullptr || shared_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -986,7 +1015,7 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", fs_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", fs_id) != 0)) {
     err = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
@@ -1004,9 +1033,10 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_OK;
+    return status.http_code == NOT_FOUND ? RS_OK : status;
   }
   Uint32 name_attr_bytes;
   const char *name_data_start = nullptr;
@@ -1014,7 +1044,7 @@ RS_Status find_feature_store_name_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  if (unlikely(sizeof(store_db->projectname) < name_attr_bytes)) {
+  if (unlikely(sizeof(store_db->projectname) <= name_attr_bytes)) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
   }
@@ -1143,7 +1173,13 @@ static RS_Status find_shared_feature_groups_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -1151,8 +1187,8 @@ static RS_Status find_shared_feature_groups_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -1168,6 +1204,7 @@ static RS_Status find_shared_feature_groups_int(
   NdbRecAttr *shared_entirely = scanOp->getValue("shared_entirely");
   if (unlikely(feature_group == nullptr || shared_with_project == nullptr ||
                shared_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1220,7 +1257,13 @@ static RS_Status find_shared_features_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -1228,8 +1271,8 @@ static RS_Status find_shared_features_int(
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   for (Uint32 i = 0; i < project_team_vec->size(); i++) {
-    if (unlikely(filter.eq(col_id,
-                 (Uint32)(*project_team_vec)[i].project_id) < 0)) {
+    if (unlikely(filter_eq_int(&filter, col_id,
+                               (*project_team_vec)[i].project_id) < 0)) {
       err = filter.getNdbError();
       ndb_object->closeTransaction(tx);
       return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
@@ -1245,6 +1288,7 @@ static RS_Status find_shared_features_int(
   NdbRecAttr *feature = scanOp->getValue("feature");
   if (unlikely(feature_group == nullptr || shared_with_project == nullptr ||
                feature == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1268,7 +1312,7 @@ static RS_Status find_shared_features_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(row.feature) < feature_attr_bytes)) {
+      if (unlikely(sizeof(row.feature) <= feature_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -1308,10 +1352,16 @@ static RS_Status find_restricted_feature_groups_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("granted_to_user")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "granted_to_user", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, (Uint32)uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1322,6 +1372,7 @@ static RS_Status find_restricted_feature_groups_int(
   NdbRecAttr *can_access_entirely = scanOp->getValue("can_access_entirely");
   if (unlikely(row_id == nullptr || feature_group == nullptr ||
                can_access_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1372,10 +1423,16 @@ static RS_Status find_restricted_features_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("granted_to_user")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "granted_to_user", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.eq(col_id, (Uint32)uid) < 0 ||
+               filter_eq_int(&filter, col_id, uid) < 0 ||
                filter.end() < 0)) {
     err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1384,6 +1441,7 @@ static RS_Status find_restricted_features_int(
   NdbRecAttr *rfga_id = scanOp->getValue("restricted_feature_group_access");
   NdbRecAttr *feature = scanOp->getValue("feature");
   if (unlikely(rfga_id == nullptr || feature == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1406,7 +1464,7 @@ static RS_Status find_restricted_features_int(
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(row.feature) < feature_attr_bytes)) {
+      if (unlikely(sizeof(row.feature) <= feature_attr_bytes)) {
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
@@ -1465,7 +1523,7 @@ static RS_Status find_feature_group_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", fg_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", fg_id) != 0)) {
     err = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
@@ -1486,9 +1544,10 @@ static RS_Status find_feature_group_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_OK;
+    return status.http_code == NOT_FOUND ? RS_OK : status;
   }
   Uint32 name_attr_bytes;
   const char *name_data_start = nullptr;
@@ -1790,6 +1849,195 @@ RS_Status find_user_databases(int uid, HopsworksUserGrants *grants) {
       std::make_tuple(HOPSWORKS, RESTRICTED_FEATURE_ACCESS),
       std::make_tuple(HOPSWORKS, FEATURE_GROUP),
       std::make_tuple(HOPSWORKS, FEATURE_STORE)});
+  )
+  rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb_object, &status);
+  return status;
+}
+
+/*
+ * SELECT {id_col} FROM hopsworks.{table_name}
+ * WHERE {name_col} = '{name}' [AND {filter_col} = {filter_value}]
+ *
+ * filter_col may be nullptr. The name is compared here, byte by byte, and
+ * not in the scan filter, which would need the declared size of the column.
+ */
+static RS_Status find_id_by_name_int(
+  Ndb *ndb_object,
+  const char *table_name,
+  const char *id_col,
+  const char *name_col,
+  const char *name,
+  const char *filter_col,
+  int filter_value,
+  bool *found,
+  int *id) {
+
+  *found = false;
+  NdbError err;
+  const NdbDictionary::Table *table_dict;
+  NdbTransaction *tx;
+  NdbScanOperation *scanOp;
+  RS_Status status = open_grant_scan_int(ndb_object,
+                                         table_name,
+                                         &table_dict,
+                                         &tx,
+                                         &scanOp);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  if (filter_col != nullptr) {
+    const NdbDictionary::Column *filter_column;
+    status = get_column(table_dict, filter_col, &filter_column);
+    if (unlikely(status.http_code != SUCCESS)) {
+      ndb_object->closeTransaction(tx);
+      return status;
+    }
+    int col_id = filter_column->getColumnNo();
+    NdbScanFilter filter(scanOp);
+    if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
+                 filter_eq_int(&filter, col_id, filter_value) < 0 ||
+                 filter.end() < 0)) {
+      err = filter.getNdbError();
+      ndb_object->closeTransaction(tx);
+      return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
+    }
+  }
+  NdbRecAttr *id_attr = scanOp->getValue(id_col);
+  NdbRecAttr *name_attr = scanOp->getValue(name_col);
+  if (unlikely(id_attr == nullptr || name_attr == nullptr)) {
+    err = scanOp->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(tx->execute(NdbTransaction::NoCommit) != 0)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  const size_t name_len = strlen(name);
+  int check;
+  while ((check = scanOp->nextResult(true)) == 0) {
+    do {
+      Uint32 attr_bytes;
+      const char *attr_start = nullptr;
+      if (unlikely(GetByteArray(name_attr, &attr_start, &attr_bytes) != 0)) {
+        ndb_object->closeTransaction(tx);
+        return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+      }
+      if (attr_bytes == name_len && memcmp(attr_start, name, name_len) == 0) {
+        *found = true;
+        *id = id_attr->int32_value();
+      }
+    } while ((check = scanOp->nextResult(false)) == 0);
+  }
+  NdbError error = scanOp->getNdbError();
+  ndb_object->closeTransaction(tx);
+  if (unlikely(error.code != 4120 /*Scan already complete*/)) {
+    *found = false;
+    return RS_RONDB_SERVER_ERROR(
+      error, "Failed Reading API Key. Fn find_id_by_name_int");
+  }
+  return RS_OK;
+}
+
+/*
+ * SELECT uid FROM hopsworks.user_group WHERE uid = {uid} AND gid = {gid}
+ */
+static RS_Status find_user_in_group_int(
+  Ndb *ndb_object,
+  int uid,
+  int gid,
+  bool *found) {
+
+  *found = false;
+  NdbError err;
+  const NdbDictionary::Table *table_dict;
+  NdbTransaction *tx;
+  RS_Status status = select_table(ndb_object,
+                                  HOPSWORKS,
+                                  USER_GROUP,
+                                  &table_dict);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  status = start_transaction(ndb_object, &tx);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  NdbOperation *op = tx->getNdbOperation(table_dict);
+  if (unlikely(op == nullptr)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(op->readTuple(NdbOperation::LM_CommittedRead) != 0 ||
+               equal_int(op, "uid", uid) != 0 ||
+               equal_int(op, "gid", gid) != 0 ||
+               op->getValue("uid") == nullptr)) {
+    err = op->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(tx->execute(NdbTransaction::Commit) != 0)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  status = check_read_tuple(op);
+  ndb_object->closeTransaction(tx);
+  if (status.http_code == NOT_FOUND) {
+    return RS_OK;
+  }
+  *found = status.http_code == SUCCESS;
+  return status;
+}
+
+static RS_Status find_api_key_is_admin_int(
+  Ndb *ndb_object,
+  const char *prefix,
+  bool *is_admin) {
+
+  *is_admin = false;
+  HopsworksAPIKey api_key;
+  RS_Status status = find_api_key_int(ndb_object, prefix, &api_key);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  bool found = false;
+  int scope_id = 0;
+  status = find_id_by_name_int(ndb_object, API_KEY_SCOPE, "id",
+                               "scope", API_KEY_ADMIN_SCOPE,
+                               "api_key", api_key.id,
+                               &found, &scope_id);
+  if (status.http_code != SUCCESS || !found) {
+    return status;
+  }
+  int admin_gid = 0;
+  status = find_id_by_name_int(ndb_object, BBC_GROUP, "gid",
+                               "group_name", HOPSWORKS_ADMIN_GROUP,
+                               nullptr, 0,
+                               &found, &admin_gid);
+  if (status.http_code != SUCCESS || !found) {
+    return status;
+  }
+  return find_user_in_group_int(ndb_object, api_key.user_id, admin_gid,
+                                is_admin);
+}
+
+RS_Status find_api_key_is_admin(const char *prefix, bool *is_admin) {
+  *is_admin = false;
+  Ndb *ndb_object = nullptr;
+  RS_Status status = rdrsRonDBConnectionPool->GetMetadataNdbObject(&ndb_object);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  METADATA_OP_RETRY_HANDLER(
+    status = find_api_key_is_admin_int(ndb_object, prefix, is_admin);
+    HandleSchemaErrors(ndb_object, status, {
+      std::make_tuple(HOPSWORKS, API_KEY),
+      std::make_tuple(HOPSWORKS, API_KEY_SCOPE),
+      std::make_tuple(HOPSWORKS, BBC_GROUP),
+      std::make_tuple(HOPSWORKS, USER_GROUP)});
   )
   rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb_object, &status);
   return status;

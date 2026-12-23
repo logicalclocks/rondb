@@ -18,8 +18,8 @@
  */
 
 #include "ttl_purge_ctrl.hpp"
+#include "admin_auth.hpp"
 #include "config_structs.hpp"
-#include "api_key.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -45,6 +45,17 @@ static bool checkPurgerAvailable(
     return false;
   }
   return true;
+}
+
+// The check for the GET endpoints. They are open unless configured otherwise,
+// see .TTLPurge.ReadRequiresAuth. Returns false when it has answered the
+// request, as requireAdmin() does.
+static bool checkReadAccess(
+    const drogon::HttpRequestPtr &req,
+    const drogon::HttpResponsePtr &resp,
+    const std::function<void(const drogon::HttpResponsePtr &)> &callback) {
+  return !globalConfigs.ttlPurge.readRequiresAuth ||
+         requireAdmin(req, resp, callback);
 }
 
 const char* TTLPurgeCtrl::stateToString(TTLPurgeStatus::State state) {
@@ -181,7 +192,8 @@ void TTLPurgeCtrl::getAll(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 
@@ -257,7 +269,8 @@ void TTLPurgeCtrl::getConfig(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 
@@ -273,22 +286,9 @@ void TTLPurgeCtrl::updateConfig(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!requireAdmin(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
-  }
-
-  // Authenticate if API keys are configured
-  if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    auto status = authenticate_empty(api_key);
-    if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
-        drogon::HttpStatusCode::k200OK)) {
-      resp->setBody(std::string(status.message));
-      resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-      resp->setStatusCode((drogon::HttpStatusCode)status.http_code);
-      callback(resp);
-      return;
-    }
   }
 
   // Parse JSON body
@@ -316,46 +316,40 @@ void TTLPurgeCtrl::updateConfig(
     return;
   }
 
-  // Try to get each field
+  // A value of the wrong type rejects the whole request: ignoring it would
+  // answer 200 to a change that was not made
+  std::string error;
+  auto parseUint32 = [&error](auto value, const char *name, Uint32 *out) {
+    auto val = value.get_uint64();
+    if (val.error() || val.value_unsafe() > UINT32_MAX) {
+      error = std::string(name) + " must be an integer from 0 to 4294967295";
+      return;
+    }
+    *out = static_cast<Uint32>(val.value_unsafe());
+  };
   try {
     auto obj = doc.get_object();
     for (auto field : obj) {
       std::string_view key = field.unescaped_key();
       if (key == "enabled") {
         auto val = field.value().get_bool();
-        if (!val.error()) {
+        if (val.error()) {
+          error = "enabled must be true or false";
+        } else {
           config.enabled = val.value();
         }
       } else if (key == "min_batch_size") {
-        auto val = field.value().get_uint64();
-        if (!val.error()) {
-          config.min_batch_size = static_cast<Uint32>(val.value());
-        }
+        parseUint32(field.value(), "min_batch_size", &config.min_batch_size);
       } else if (key == "max_batch_size") {
-        auto val = field.value().get_uint64();
-        if (!val.error()) {
-          config.max_batch_size = static_cast<Uint32>(val.value());
-        }
+        parseUint32(field.value(), "max_batch_size", &config.max_batch_size);
       } else if (key == "sleep_interval_ms") {
-        auto val = field.value().get_uint64();
-        if (!val.error()) {
-          config.sleep_interval_ms = static_cast<Uint32>(val.value());
-        }
+        parseUint32(field.value(), "sleep_interval_ms",
+                    &config.sleep_interval_ms);
       } else if (key == "reconcile_interval_sec") {
-        auto val = field.value().get_uint64();
-        if (!val.error()) {
-          // Cap to one day to avoid a uint64->Uint32 wrap (which could
-          // silently land on 0 = disabled) and pathological intervals.
-          // 0 legitimately disables periodic reconciliation.
-          uint64_t v = val.value();
-          config.reconcile_interval_sec =
-              v > 86400 ? 86400 : static_cast<Uint32>(v);
-        }
+        // 0 legitimately disables periodic reconciliation
+        parseUint32(field.value(), "reconcile_interval_sec",
+                    &config.reconcile_interval_sec);
       } else if (key == "active_window") {
-        // Reject malformed values (wrong type or bad spec) rather than
-        // ignore them: a silently-dropped window would change WHEN purging
-        // happens. Wrong types on the older numeric fields keep their
-        // pre-existing silent-ignore behavior.
         auto val = field.value().get_string();
         bool bad = val.error();
         if (!bad) {
@@ -372,20 +366,19 @@ void TTLPurgeCtrl::updateConfig(
           }
         }
         if (bad) {
-          resp->setBody("{\"error\": \"active_window must be a string "
-                        "\\\"HH:MM-HH:MM\\\" (UTC) or empty\"}");
-          resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-          resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-          callback(resp);
-          return;
+          error = "active_window must be a string \"HH:MM-HH:MM\" (UTC) or "
+                  "empty";
         }
+      }
+      if (!error.empty()) {
+        break;
       }
     }
   } catch (...) {
-    resp->setBody("{\"error\": \"Failed to parse JSON\"}");
-    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-    resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-    callback(resp);
+    error = "Failed to parse JSON";
+  }
+  if (!error.empty()) {
+    sendJsonError(resp, callback, drogon::HttpStatusCode::k400BadRequest, error);
     return;
   }
 
@@ -398,6 +391,14 @@ void TTLPurgeCtrl::updateConfig(
   }
   if (config.sleep_interval_ms < 100) {
     config.sleep_interval_ms = 100;
+  }
+  // At most one day. The purge worker computes the sleep as a signed int,
+  // which a larger value could overflow.
+  if (config.sleep_interval_ms > 86400U * 1000) {
+    config.sleep_interval_ms = 86400U * 1000;
+  }
+  if (config.reconcile_interval_sec > 86400) {
+    config.reconcile_interval_sec = 86400;
   }
 
   // Apply config
@@ -439,7 +440,8 @@ void TTLPurgeCtrl::getStatus(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 
@@ -455,7 +457,8 @@ void TTLPurgeCtrl::getMetrics(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 
@@ -471,7 +474,8 @@ void TTLPurgeCtrl::getTables(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 
@@ -555,7 +559,8 @@ void TTLPurgeCtrl::getTable(
     const std::string &table) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!checkPurgerAvailable(resp, callback)) {
+  if (!checkReadAccess(req, resp, callback) ||
+      !checkPurgerAvailable(resp, callback)) {
     return;
   }
 

@@ -636,9 +636,9 @@ void FeatureStoreCtrl::featureStore(
    * 1. Receive the HTTP request from Drogon
    * 2. Parse the JSON request using simdjson
    * 3. Get the Feature Store metadata from the FS metadata cache
-   * 4. Validate the primary keys
-   * 5. Validate the passed features (Optional)
-   * 6. Validate the Hopsworks API key in API Key cache
+   * 4. Validate the Hopsworks API key in API Key cache (done by 3)
+   * 5. Validate the primary keys
+   * 6. Validate the passed features (Optional)
    * 7. Get and validate the columns to read
    * 8. Prepare the HTTP response packet
    * 9. Perform the batched PK read
@@ -692,17 +692,30 @@ void FeatureStoreCtrl::featureStore(
       return;
     }
   }
-  // Get metadata for Feature Store request
+  // Get metadata for Feature Store request, and check the access to it. No
+  // response before this may depend on the metadata.
   char *metadata_cache_entry = nullptr;
   DEB_FS_CTRL("Get metadata for Feature Store request");
+  RS_Status authStatus;
   auto [metadata, err] =
-    metadata::FeatureViewMetadataCache_Get(reqStruct.featureStoreName,
-                                           reqStruct.featureViewName,
-                                           reqStruct.featureViewVersion,
-                                           &metadata_cache_entry);
+    metadata::FeatureViewMetadataCache_Get(
+      reqStruct.featureStoreName,
+      reqStruct.featureViewName,
+      reqStruct.featureViewVersion,
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &authStatus,
+      &metadata_cache_entry);
 
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
 
+  if (unlikely(authStatus.http_code != HTTP_CODE::SUCCESS)) {
+    resp->setBody(std::string(authStatus.message));
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(authStatus.http_code));
+    callback(resp);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     resp->setBody(err->Error());
     resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
@@ -736,28 +749,10 @@ void FeatureStoreCtrl::featureStore(
       return;
     }
   }
-  // Authenticate
-  DEB_FS_CTRL("Authenticate Feature Store request");
   std::string rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    auto api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    if (unlikely(err != nullptr)) {
-      resp->setBody(err->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-      callback(resp);
-      return;
-    }
-    // Validate access to the FV's store and to every constituent feature
-    // group's table/columns (shared and restricted grants included)
-    auto status = authenticate(api_key, *metadata);
-    if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
-                   drogon::HttpStatusCode::k200OK)) {
-      resp->setBody(std::string(status.message));
-      resp->setStatusCode((drogon::HttpStatusCode)status.http_code);
-      callback(resp);
-      return;
-    }
-    rl_identity = get_rate_limit_identity(api_key);
+    rl_identity =
+      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE));
   }
   ArenaMalloc amalloc(64 * 1024);
   // Execute

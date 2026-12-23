@@ -1951,7 +1951,8 @@ NdbColumnImpl *NdbTableImpl::getColumnByHash(const char *name,
     tmp = *hashtable;
     if (hashValue == (tmp & ColNameHashMask)) {
       NdbColumnImpl *col = cols[tmp >> ColShift];
-      if (memcmp(name, col->m_name.c_str(), len) == 0) {
+      if (col->m_name.length() == len &&
+          memcmp(name, col->m_name.c_str(), len) == 0) {
         return col;
       }
     }

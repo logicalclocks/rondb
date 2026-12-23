@@ -40,6 +40,11 @@
 //   userl  restricted, customers entirely + transactions subset
 //          {customer_id, event_time, num_transactions_30d}
 //          (+ userl_own_fv in usera_project)                       (D3/F5)
+//   usern  restricted, customers entirely + transactions subset
+//          {event_time, num_transactions_30d}, without the primary
+//          key. Not from the cluster: Hopsworks adds the primary key
+//          to every subset, so only a grant that was not written
+//          completely looks like this                              (D6)
 //
 // Denial contract (design doc par.2.5, decision D3 refined): HTTP 401 with
 // a message naming the blocking object - the database for store-level
@@ -64,10 +69,12 @@ import (
 	"strings"
 	"testing"
 
+	"hopsworks.ai/rdrs2/internal/config"
 	"hopsworks.ai/rdrs2/internal/integrationtests/batchfeaturestore"
 	"hopsworks.ai/rdrs2/internal/integrationtests/feature_store"
 	"hopsworks.ai/rdrs2/internal/integrationtests/featurestorescan"
 	"hopsworks.ai/rdrs2/internal/integrationtests/testclient"
+	"hopsworks.ai/rdrs2/internal/testutils"
 	"hopsworks.ai/rdrs2/pkg/api"
 	"hopsworks.ai/rdrs2/resources/testdbs"
 )
@@ -87,6 +94,7 @@ const (
 	denyTxTable   = useraProject + "/" + transactionsTable
 	denyCustTable = useraProject + "/" + customersTable
 	denySpendCol  = "total_spend_30d"
+	denyTxKey     = "not authorized to access column(s) customer_id of " + denyTxTable
 )
 
 // feature column sets, in the FVs' serving order (training_dataset_feature.idx)
@@ -419,6 +427,28 @@ var fvReadTests = []fvReadTest{
 		errMsgContains: denyTxTable,
 	},
 
+	// D6: usern's transactions subset lacks the primary key
+	// The narrow FV serves only granted features, but the transactions rows
+	// are found by customer_id. The FV serves customer_id too, but from the
+	// customers table, which is granted.
+	{
+		scenario:       "D6_usern_narrow_fv",
+		apiKey:         testdbs.USERN_API_KEY,
+		fsName:         useraProject,
+		fvName:         narrowFV,
+		httpCode:       http.StatusUnauthorized,
+		errMsgContains: denyTxKey,
+	},
+	// Control: an FV over the customers table only does not need it.
+	{
+		scenario:      "D6_usern_reads_userk_own_fv",
+		apiKey:        testdbs.USERN_API_KEY,
+		fsName:        useraProject,
+		fvName:        "userk_own_fv",
+		httpCode:      http.StatusOK,
+		customersCols: narrowFVCustomersCols,
+	},
+
 	// consumers must not reach each other's stores either
 	// userb's store-entirely grant covers usera_project only - userc's
 	// store (where userc_own_fv's metadata lives) stays off-limits.
@@ -724,6 +754,16 @@ var pkReadTests = []pkReadTest{
 		readColumns:    []string{"total_spend_30d"},
 		httpCode:       http.StatusUnauthorized,
 		errMsgContains: denySpendCol,
+	},
+	// D6: the column is granted, but not the primary key that the request
+	// filters on.
+	{
+		scenario:       "D6_usern_transactions_ungranted_key",
+		apiKey:         testdbs.USERN_API_KEY,
+		table:          transactionsTable,
+		readColumns:    []string{"num_transactions_30d"},
+		httpCode:       http.StatusUnauthorized,
+		errMsgContains: denyTxKey,
 	},
 	// Control: the same column is perfectly readable for the
 	// store-entirely grantee - the denial above is about the grant, not
@@ -1096,6 +1136,124 @@ func Test_Sharing_RonSQL_FVParity(t *testing.T) {
 						tt.scenario, denialBodies, tt.errMsgContains)
 				}
 			}
+		})
+	}
+}
+
+// The metadata of a feature view that is not in the cache is loaded only for a
+// request with a valid API key. It used to be loaded, and a failure cached,
+// before the key was checked, so that a caller without a key could fill the
+// cache and find out which feature views exist.
+func Test_Sharing_UnknownFeatureViewNeedsValidKey(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("needs API keys")
+	}
+	prefix, _, _ := strings.Cut(testdbs.USERA_API_KEY, ".")
+	for _, tt := range []struct {
+		name, apiKey, message string
+		// of feature_store and batch_feature_store, and of feature_store_scan
+		status, scanStatus int
+	}{
+		{"no key", "", "the apikey is nil", http.StatusBadRequest, http.StatusBadRequest},
+		{"wrong secret", prefix + ".wrong", "bad API key", http.StatusBadRequest, http.StatusBadRequest},
+		{"valid key", testdbs.USERA_API_KEY, "Feature view does not exist", http.StatusBadRequest, http.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// A new name for each request, so that it is not in the cache
+			newFV := func() string { return "no_such_fv_" + testutils.RandString(12) }
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				createFeatureStoreRequest(useraProject, newFV(), 1),
+				tt.message, tt.status)
+			getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+				createBatchFeatureStoreRequest(useraProject, newFV(), []int{1, 2}),
+				tt.message, tt.status)
+			featureStoreScanWithKey(t, tt.apiKey,
+				featurestorescan.NewScanRequest(useraProject, newFV(), 1),
+				tt.message, tt.scanStatus)
+		})
+	}
+}
+
+// A caller without access gets the same answer whatever the request is wrong
+// about, so that it says nothing about the feature store. The primary keys,
+// the passed features and the scan columns used to be checked against the
+// cached metadata before the access, and a cached error was returned without
+// any check.
+func Test_Sharing_AccessCheckedFirst(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("needs API keys")
+	}
+	const noFV = "no_such_fv"
+	const noStore = "no_such_project"
+	value := []byte("1")
+	fsRequest := func(fsName, fvName, pk, passedFeature string) *api.FeatureStoreRequest {
+		return feature_store.CreateFeatureStoreRequest(fsName, fvName, 1,
+			[]string{pk}, []interface{}{value},
+			[]string{passedFeature}, []interface{}{value})
+	}
+	batchRequest := func(fsName, fvName string, passedFeatures int) *api.BatchFeatureStoreRequest {
+		passed := make([][]interface{}, passedFeatures)
+		for i := range passed {
+			passed[i] = []interface{}{value}
+		}
+		return batchfeaturestore.CreateBatchFeatureStoreRequest(fsName, fvName, 1,
+			[]string{"customer_id"}, [][]interface{}{{value}}, []string{"age"}, passed)
+	}
+	scanRequest := func(fsName, fvName string) featurestorescan.ScanRequest {
+		return featurestorescan.NewScanRequest(fsName, fvName, 1).
+			With("filters", featurestorescan.Cmp("no_such_column", "EQ", 1))
+	}
+
+	prefix, _, _ := strings.Cut(testdbs.USERA_API_KEY, ".")
+	for _, tt := range []struct {
+		name, apiKey string
+		// the answers for usera_project, and for a project that does not exist
+		message, noStoreMessage string
+		status                  int
+	}{
+		{"no key", "", "the apikey is nil", "the apikey is nil", http.StatusBadRequest},
+		{"wrong secret", prefix + ".wrong", "bad API key", "bad API key", http.StatusBadRequest},
+		{"no access", testdbs.USERF_API_KEY, denyDB, "not authorized to access " + noStore,
+			http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Have the metadata, and the error for noFV, in the cache. With
+			// access, the errors tell what is wrong with the request.
+			key := testdbs.USERA_API_KEY
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, fullFV, "no_such_key", "age"),
+				"does not belong to the set of primary keys", http.StatusBadRequest)
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, fullFV, "customer_id", "no_such_feature"),
+				"does not exist in the feature view", http.StatusBadRequest)
+			getBatchFeatureStoreResponseWithKey(t, key,
+				batchRequest(useraProject, fullFV, 2),
+				"Length of passed feature", http.StatusBadRequest)
+			featureStoreScanWithKey(t, key, scanRequest(useraProject, fullFV),
+				"not a feature of the feature view", http.StatusBadRequest)
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, noFV, "customer_id", "age"),
+				"Feature view does not exist", http.StatusBadRequest)
+
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, fullFV, "no_such_key", "age"), tt.message, tt.status)
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, fullFV, "customer_id", "no_such_feature"), tt.message, tt.status)
+			for _, fvName := range []string{fullFV, noFV} {
+				getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+					batchRequest(useraProject, fvName, 2), tt.message, tt.status)
+				featureStoreScanWithKey(t, tt.apiKey,
+					scanRequest(useraProject, fvName), tt.message, tt.status)
+			}
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, noFV, "customer_id", "age"), tt.message, tt.status)
+
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(noStore, noFV, "customer_id", "age"), tt.noStoreMessage, tt.status)
+			getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+				batchRequest(noStore, noFV, 2), tt.noStoreMessage, tt.status)
+			featureStoreScanWithKey(t, tt.apiKey,
+				scanRequest(noStore, noFV), tt.noStoreMessage, tt.status)
 		})
 	}
 }

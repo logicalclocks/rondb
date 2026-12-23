@@ -143,7 +143,7 @@ std::tuple<std::string, RS_Status> GetFeatureStoreName(int fsId) {
   char nameBuff[FEATURE_STORE_NAME_SIZE];
   auto ret = find_feature_store_data(fsId, nameBuff);
   if (ret.http_code != static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK)) {
-    // TODO
+    return {std::string(), ret};
   }
   return {std::string(nameBuff), CRS_Status::SUCCESS.status};
 }

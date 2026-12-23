@@ -19,6 +19,7 @@
 
 #include "../src/api_key.hpp"
 #include "../src/config_structs.hpp"
+#include "../src/metadata.hpp"
 #include "connection.hpp"
 #include "resources/seed_check.hpp"
 #include "resources/test_constants.hpp"
@@ -1265,6 +1266,69 @@ TEST_F(APIKeyTest, TestEventUpdate) {
   stop_api_key_cache();
 }
 
+// The event watcher reads an updated key back by id. The key can be deleted
+// before that read, which has to be reported and not to succeed with an empty
+// prefix and user id 0.
+TEST_F(APIKeyTest, TestFindAPIKeyById) {
+  const int test_id = 99990;
+  const char *test_prefix = "FIND_BY_ID_TEST1";  // 16 chars
+  const char *test_secret =
+      "709faa77accc3f30394cfb53b67253ba64881528cb3056eea110703ca430cce4";
+  const char *test_salt =
+      "1/1TxiaiIB01rIcY2E36iuwKP6fm2GzBaNaQqOVGMhH0AvcIlIzaUIw0fMDjKNLa0OWxAOrfTSPqAolpI/n+ug==";
+  const int test_user_id = 10000;
+  const time_t expiry = time(nullptr) + 3600;
+
+  // Cleanup leftovers from any previous failed run
+  ndb_delete_api_key_by_id(test_id);
+
+  HopsworksAPIKeyEntry missing;
+  RS_Status status = find_api_key_by_id(test_id, &missing);
+  EXPECT_EQ(status.http_code, HTTP_CODE::NOT_FOUND)
+      << "A key that never existed must not be found: " << status.message;
+
+  ASSERT_TRUE(ndb_insert_api_key(test_id, test_prefix, test_secret,
+                                 test_salt, "find_by_id", test_user_id,
+                                 expiry))
+      << "Failed to insert test API key via NDB";
+  HopsworksAPIKeyEntry key;
+  status = find_api_key_by_id(test_id, &key);
+  EXPECT_EQ(status.http_code, HTTP_CODE::SUCCESS)
+      << "An existing key must be found: " << status.message;
+  if (status.http_code == HTTP_CODE::SUCCESS) {
+    EXPECT_EQ(key.prefix, test_prefix);
+    EXPECT_EQ(key.secret, test_secret);
+    EXPECT_EQ(key.salt, test_salt);
+    EXPECT_EQ(key.user_id, test_user_id);
+    EXPECT_EQ(key.expiry_epoch, (long long)expiry);
+  }
+
+  ASSERT_TRUE(ndb_delete_api_key_by_id(test_id))
+      << "Failed to delete test API key via NDB";
+  HopsworksAPIKeyEntry deleted;
+  status = find_api_key_by_id(test_id, &deleted);
+  EXPECT_EQ(status.http_code, HTTP_CODE::NOT_FOUND)
+      << "A deleted key must not be found: " << status.message;
+}
+
+// A user that does not exist has no grants. In particular not those of the
+// user resolved just before by the same thread, whose email could be left on
+// the stack.
+TEST_F(APIKeyTest, TestMissingUserHasNoGrants) {
+  HopsworksUserGrants grants;
+  RS_Status status = find_user_databases(10000, &grants);
+  ASSERT_EQ(status.http_code, HTTP_CODE::SUCCESS) << status.message;
+  ASSERT_FALSE(grants.full_dbs.empty())
+      << "The test user should have databases";
+
+  HopsworksUserGrants no_grants;
+  status = find_user_databases(424242, &no_grants);
+  EXPECT_EQ(status.http_code, HTTP_CODE::SUCCESS) << status.message;
+  EXPECT_TRUE(no_grants.full_dbs.empty());
+  EXPECT_TRUE(no_grants.visible_dbs.empty());
+  EXPECT_TRUE(no_grants.fine_grants.empty());
+}
+
 // Test that keys not in cache fall back to lazy loading
 TEST_F(APIKeyTest, TestLazyLoadFallback) {
   apiKeyCachePtr = start_api_key_cache();
@@ -1937,6 +2001,33 @@ TEST_F(APIKeyTest, TestFineGrainedSharedAccess) {
     HOPSWORKS_TEST_API_KEY, table_request(usera_db, transactions_table, nullptr));
   EXPECT_NE(status.http_code, static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
       << "Whole-row read of a column-shared table must be rejected";
+
+  // A feature view needs the features that it serves and the primary key of
+  // the feature group, also when the primary key is not one of its features
+  metadata::FeatureViewMetadata fv{};
+  fv.featureStoreName = usera_db;
+  metadata::FeatureGroupFeatures fg{};
+  fg.featureStoreName = usera_db;
+  fg.featureGroupName = "usera_transactions_fg";
+  fg.featureGroupVersion = 1;
+  metadata::FeatureMetadata feature{};
+  feature.name = "num_transactions_30d";
+  fg.features.push_back(feature);
+  ServingKey key{};
+  key.featureName = "customer_id";
+  fg.primaryKeyMap.push_back(key);
+  fv.featureGroupFeatures.push_back(fg);
+  status = authenticate(HOPSWORKS_TEST_API_KEY, fv);
+  EXPECT_EQ(status.http_code, static_cast<HTTP_CODE>(drogon::HttpStatusCode::k200OK))
+      << "Shared feature and primary key should be enough: " << status.message;
+  // One more column in the primary key, which is not shared
+  key.featureName = "event_time";
+  fv.featureGroupFeatures[0].primaryKeyMap.push_back(key);
+  status = authenticate(HOPSWORKS_TEST_API_KEY, fv);
+  EXPECT_EQ(status.http_code, AUTH_ERROR)
+      << "Unshared primary key column must be rejected: " << status.message;
+  EXPECT_NE(std::string(status.message).find("column(s) event_time of"),
+            std::string::npos) << status.message;
 
   // Restricted per-user grant: same ladder, keyed by user instead of project
   ASSERT_TRUE(ndb_insert_restricted_feature_group_access(restricted_id,

@@ -29,7 +29,11 @@
 #include <NdbMutex.h>
 #include <my_base.h>
 
+#include <string>
+#include <string_view>
+
 #include "db_operations/pk/common.hpp"
+#include "error_strings.h"
 #include "ndb_api_helper.hpp"
 #include "status.hpp"
 
@@ -69,6 +73,119 @@ TEST(NdbDictObjectMissing, ClusterFailureCodesAreNotMissing) {
   EXPECT_FALSE(ndb_dict_object_missing(284));   // Table not defined in TC
   EXPECT_FALSE(ndb_dict_object_missing(1226));  // Table is being dropped
   EXPECT_FALSE(ndb_dict_object_missing(4012));  // Request ndbd time-out
+}
+
+/*
+ * getColumn() returns nullptr for a column that the table does not have, and
+ * the reads of the Hopsworks tables used it without a check, so that a schema
+ * without the column crashed the server.
+ */
+TEST(GetColumn, MissingColumnIsAServerError) {
+  NdbDictionary::Table table("feature_view");
+  NdbDictionary::Column id("id");
+  id.setType(NdbDictionary::Column::Int);
+  ASSERT_EQ(table.addColumn(id), 0);
+
+  const NdbDictionary::Column *column = nullptr;
+  RS_Status status = get_column(&table, "id", &column);
+  EXPECT_EQ(status.http_code, SUCCESS) << status.message;
+  ASSERT_NE(column, nullptr);
+  EXPECT_STREQ(column->getName(), "id");
+
+  status = get_column(&table, "name", &column);
+  EXPECT_EQ(status.http_code, SERVER_ERROR);
+  EXPECT_EQ(column, nullptr);
+  const std::string message = status.message;
+  EXPECT_NE(message.find("feature_view"), std::string::npos) << message;
+  EXPECT_NE(message.find("name"), std::string::npos) << message;
+  // The feature store endpoints take this text for a mistake in the request
+  EXPECT_EQ(message.find(rdrsErrorMessage(ERROR_COLUMN_NOT_EXIST)),
+            std::string::npos) << message;
+  // Permanent: it must not be retried
+  EXPECT_FALSE(CanRetryOperation(status));
+}
+
+/*
+ * The primary key reads look up the columns of a request by a name that is
+ * not null-terminated. In a table with at most 5 columns, the first column
+ * that begins with the name was returned, so that a request got the values of
+ * another column.
+ */
+TEST(GetColumn, NameOfColumnMustMatchInFull) {
+  // The columns of a larger table are found through a hash table
+  for (const int num_columns : {3, 10}) {
+    NdbDictionary::Table table("people");
+    for (int i = 0; i < num_columns; i++) {
+      const std::string name = i == 0 ? "id" : i == 1 ? "age_group" :
+                               i == 2 ? "age" : "col" + std::to_string(i);
+      NdbDictionary::Column column(name.c_str());
+      column.setType(NdbDictionary::Column::Int);
+      ASSERT_EQ(table.addColumn(column), 0);
+    }
+    const NdbDictionary::Table &tab = table;
+    // Not null-terminated: more characters follow each name
+    const std::string text = "age_groups";
+    std::string_view age(text.data(), 3);
+    std::string_view age_group(text.data(), 9);
+    ASSERT_NE(tab.getColumn(age), nullptr);
+    EXPECT_STREQ(tab.getColumn(age)->getName(), "age");
+    ASSERT_NE(tab.getColumn(age_group), nullptr);
+    EXPECT_STREQ(tab.getColumn(age_group)->getName(), "age_group");
+    for (const size_t len : {0, 1, 2, 4, 10}) {
+      std::string_view name(text.data(), len);
+      EXPECT_EQ(tab.getColumn(name), nullptr)
+          << "'" << name << "' of " << num_columns << " columns";
+    }
+  }
+}
+
+/*
+ * The names in a request were checked against the size of the column in the
+ * table, but copied to a buffer of the size in rdrs_const.h, with one byte for
+ * the length. A name in a column that Hopsworks has made wider could overflow
+ * the buffer.
+ */
+TEST(VarcharFilterValue, FollowsTheColumnInTheTable) {
+  const auto short_var = NdbDictionary::Column::ArrayTypeShortVar;
+  const auto medium_var = NdbDictionary::Column::ArrayTypeMediumVar;
+  std::string value;
+
+  // VARCHAR(63), one length byte
+  ASSERT_TRUE(varchar_filter_value(short_var, 64, "abc", &value));
+  EXPECT_EQ(value, "\x03" "abc" + std::string(60, '\0'));
+  EXPECT_TRUE(varchar_filter_value(
+      short_var, 64, std::string(63, 'x').c_str(), &value));
+  EXPECT_FALSE(varchar_filter_value(
+      short_var, 64, std::string(64, 'x').c_str(), &value));
+
+  // VARCHAR(255), still one length byte
+  std::string name(200, 'x');
+  ASSERT_TRUE(varchar_filter_value(short_var, 256, name.c_str(), &value));
+  EXPECT_EQ(value, "\xC8" + name + std::string(55, '\0'));
+
+  // VARCHAR(1000), two length bytes with the low byte first
+  name.assign(300, 'x');
+  ASSERT_TRUE(varchar_filter_value(medium_var, 1002, name.c_str(), &value));
+  EXPECT_EQ(value, "\x2C\x01" + name + std::string(700, '\0'));
+  EXPECT_TRUE(varchar_filter_value(
+      medium_var, 1002, std::string(1000, 'x').c_str(), &value));
+  EXPECT_FALSE(varchar_filter_value(
+      medium_var, 1002, std::string(1001, 'x').c_str(), &value));
+}
+
+/*
+ * The other direction: a value that is read from a wider column must not be
+ * copied past the end of the buffer, and neither must its null terminator.
+ */
+TEST(CopyStringValue, LeavesRoomForTheNullTerminator) {
+  char buffer[4] = "";
+  EXPECT_TRUE(copy_string_value(buffer, sizeof(buffer), "abcdef", 3));
+  EXPECT_STREQ(buffer, "abc");
+  EXPECT_FALSE(copy_string_value(buffer, sizeof(buffer), "defghi", 4));
+  EXPECT_FALSE(copy_string_value(buffer, sizeof(buffer), "defghi", 6));
+  EXPECT_STREQ(buffer, "abc");
+  EXPECT_TRUE(copy_string_value(buffer, sizeof(buffer), "", 0));
+  EXPECT_STREQ(buffer, "");
 }
 
 /*

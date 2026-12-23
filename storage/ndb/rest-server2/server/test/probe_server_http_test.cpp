@@ -778,6 +778,37 @@ TEST(ProbeConfigTest, StartReserveOverrideBelowResponseHeaderIsRejected) {
   globalConfigs = saved;
 }
 
+/* Hopsworks reads ttl-purge without an API key and installs a configuration
+ * without this key, so reading must be open unless it is set. A server without
+ * API keys cannot require one. */
+TEST(TTLPurgeConfigTest, ReadRequiresAuth) {
+  const AllConfigs saved = globalConfigs;
+  AllConfigs c;
+  RS_Status st = JSONParser::config_parse(
+    R"({"TTLPurge": {"Enable": false}})", c);
+  EXPECT_EQ(st.http_code, 200) << st.message;
+  EXPECT_FALSE(c.ttlPurge.enable);
+  EXPECT_FALSE(c.ttlPurge.readRequiresAuth);
+  st = JSONParser::config_parse(
+    R"({"TTLPurge": {"ReadRequiresAuth": true}})", c);
+  EXPECT_EQ(st.http_code, 200) << st.message;
+  EXPECT_TRUE(c.ttlPurge.readRequiresAuth);
+
+  c = saved;
+  c.ttlPurge.readRequiresAuth = true;
+  c.security.apiKey.useHopsworksAPIKeys = true;
+  c.security.insecureAllowAll = false;
+  st = AllConfigs::set_all(c);
+  EXPECT_EQ(st.http_code, 200) << st.message;
+  c.security.apiKey.useHopsworksAPIKeys = false;
+  c.security.insecureAllowAll = true;
+  st = AllConfigs::set_all(c);
+  EXPECT_NE(st.http_code, 200);
+  EXPECT_NE(std::string(st.message).find("ReadRequiresAuth"),
+            std::string::npos) << "message was: " << st.message;
+  globalConfigs = saved;
+}
+
 /* A config key this binary does not know is warned about and ignored
  * (RONDB-1144), so a file written for another rdrs2 version still starts
  * the server; the keys it does know are still applied. rdrs2 images that

@@ -23,6 +23,8 @@
 #include <drogon/drogon.h>
 #include <drogon/HttpController.h>
 
+// With API keys enabled, every endpoint requires an admin key, see
+// requireAdmin()
 class SlowScanCtrl : public drogon::HttpController<SlowScanCtrl> {
  public:
   METHOD_LIST_BEGIN

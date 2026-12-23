@@ -18,6 +18,7 @@
  */
 
 #include "slow_scan_ctrl.hpp"
+#include "admin_auth.hpp"
 #include "scan_metrics.hpp"
 
 #include <rapidjson/document.h>
@@ -28,6 +29,10 @@ void SlowScanCtrl::getSlowScans(const drogon::HttpRequestPtr &req,
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
 
   auto resp = drogon::HttpResponse::newHttpResponse();
+
+  if (!requireAdmin(req, resp, callback)) {
+    return;
+  }
 
   if (g_slow_scan_buffer == nullptr) {
     resp->setBody("{\"error\": \"Slow scan buffer not initialized\"}");
@@ -137,6 +142,10 @@ void SlowScanCtrl::clearSlowScans(const drogon::HttpRequestPtr &req,
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
 
   auto resp = drogon::HttpResponse::newHttpResponse();
+
+  if (!requireAdmin(req, resp, callback)) {
+    return;
+  }
 
   if (g_slow_scan_buffer != nullptr) {
     g_slow_scan_buffer->clear();
