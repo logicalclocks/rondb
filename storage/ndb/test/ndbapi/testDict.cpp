@@ -6972,6 +6972,59 @@ err:
   return NDBT_FAILED;
 }
 
+// Master fails when drop index is prepared, the new master must abort it
+static int st_test_mnf_prepare_drop_index(ST_Con &c, int arg = -1) {
+  // A slave skips prepare of the last op, then the master fails
+  ST_Errins errins(ERR_INSERT_PARTIAL_PREPARE_FAIL, 0, 1);
+  int i, j;
+  int indcount = 0;
+
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    chk1(st_create_table_index(c, tab) == 0);
+    indcount += tab.indcount;
+  }
+  if (indcount == 0) {
+    g_err << "skip, no indexes" << endl;
+    chk1(st_drop_test_tables(c) == 0);
+    return NDBT_OK;
+  }
+
+  chk1(st_begin_trans(c) == 0);
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    for (j = 0; j < tab.indcount; j++) {
+      ST_Ind &ind = tab.ind(j);
+      chk1(st_drop_index(c, ind) == 0);
+    }
+  }
+  chk1(st_end_trans_aborted(c, errins, ST_CommitFlag) == 0);
+  // The indexes exist again
+  st_set_commit_all(c);
+
+  chk1(c.restarter->waitClusterStarted() == 0);
+  CHK_NDB_READY(c.ndb);
+  chk1(st_verify_all(c) == 0);
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    chk1(st_load_table(c, tab) == 0);
+  }
+
+  // Now the same indexes can be dropped
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    for (j = 0; j < tab.indcount; j++) {
+      ST_Ind &ind = tab.ind(j);
+      chk1(st_drop_index(c, ind) == 0);
+    }
+  }
+  chk1(st_verify_all(c) == 0);
+  chk1(st_drop_test_tables(c) == 0);
+  return NDBT_OK;
+err:
+  return NDBT_FAILED;
+}
+
 static int st_test_mnf_commit1(ST_Con &c, int arg = -1) {
   NdbRestarter restarter;
   // int master = restarter.getMasterNodeId();
@@ -7367,6 +7420,8 @@ static const ST_Test st_test_list[] = {
      "master node fail in start of commit phase"},
     {"x5", 2, 0, func(st_test_mnf_commit2),
      "master node fail in end of commit phase"},
+    {"x6", 2, 0, func(st_test_mnf_prepare_drop_index),
+     "master node fail in prepare phase of drop index"},
     {"y1", 2, SUCCEED_COMMIT, func(st_test_mnf_start_partial),
      "master node fail in start phase, retry will succeed"},
     {"y2", 2, FAIL_CREATE, func(st_test_mnf_parse_partial),

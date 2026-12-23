@@ -14235,8 +14235,13 @@ void Dbdict::dropIndex_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
 }
 
 void Dbdict::dropIndex_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
+  jam();
   D("dropIndex_abortPrepare" << *op_ptr.p);
-  ndbabort();
+  /**
+   * dropIndex_prepare changes nothing, so there is nothing to undo here. The
+   * sub-operations (alter index offline, drop index table) are separate
+   * operations in the schema transaction and have been aborted already.
+   */
   sendTransConf(signal, op_ptr);
 }
 

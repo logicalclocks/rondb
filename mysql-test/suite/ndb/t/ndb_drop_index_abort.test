@@ -1,0 +1,76 @@
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+--echo #
+--echo # RONDB-1192: Aborting a schema transaction after a DROP INDEX is
+--echo # prepared stops the data nodes
+--echo #
+
+# In-place DROP INDEX is a schema transaction with the drop index operations
+# first and an alter of the table last. Error insert 6131 makes the prepare of
+# the alter fail in all data nodes. The drop index operations are prepared by
+# then, and all data nodes have to abort them.
+
+# The statistics of an ordered index are deleted when the drop is prepared and
+# an abort does not bring them back. Do not depend on them below.
+SET SESSION ndb_index_stat_enable = OFF;
+
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+c INT NOT NULL,
+d INT NOT NULL,
+KEY kb (b),
+UNIQUE KEY uc (c) USING HASH,
+UNIQUE KEY ud (d)
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1,1,1,1), (2,2,2,2), (3,3,3,3), (4,4,4,4), (5,5,5,5);
+
+# Only one index can be dropped in-place by each ALTER TABLE
+let $round = 3;
+while ($round)
+{
+  if ($round == 3)
+  {
+    --echo # Ordered index
+    let $drop = DROP INDEX kb;
+  }
+  if ($round == 2)
+  {
+    --echo # Unique index
+    let $drop = DROP INDEX uc;
+  }
+  if ($round == 1)
+  {
+    --echo # Unique index and ordered index on the same column
+    let $drop = DROP INDEX ud;
+  }
+
+  --exec $NDB_MGM -e "all error 6131" > /dev/null
+  --error ER_GET_ERRMSG
+  eval ALTER TABLE t1 $drop, ALGORITHM = INPLACE;
+  --exec $NDB_MGM -e "all error 0" > /dev/null
+
+  # All indexes remain, are maintained and refuse duplicates
+  INSERT INTO t1 VALUES (6,6,6,6);
+  SELECT a FROM t1 FORCE INDEX (kb) WHERE b >= 4 ORDER BY b;
+  SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 6;
+  SELECT a FROM t1 FORCE INDEX (ud) WHERE d = 6;
+  SELECT a FROM t1 FORCE INDEX (ud) WHERE d >= 4 ORDER BY d;
+  --error ER_DUP_ENTRY,ER_DUP_UNIQUE
+  INSERT INTO t1 VALUES (7,7,6,7);
+  --error ER_DUP_ENTRY,ER_DUP_UNIQUE
+  INSERT INTO t1 VALUES (7,7,7,6);
+  DELETE FROM t1 WHERE a = 6;
+
+  dec $round;
+}
+
+--echo # Without the error the same indexes can be dropped
+ALTER TABLE t1 DROP INDEX kb, ALGORITHM = INPLACE;
+ALTER TABLE t1 DROP INDEX uc, ALGORITHM = INPLACE;
+ALTER TABLE t1 DROP INDEX ud, ALGORITHM = INPLACE;
+INSERT INTO t1 VALUES (6,5,5,5);
+SELECT * FROM t1 ORDER BY a;
+
+DROP TABLE t1;
