@@ -125,8 +125,14 @@ RS_Status find_api_key_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("prefix")->getColumnNo();
-  Uint32 col_size = (Uint32)table_dict->getColumn("prefix")->getSizeInBytes();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "prefix", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
+  Uint32 col_size = (Uint32)filter_column->getSizeInBytes();
   assert(col_size == API_KEY_PREFIX_SIZE);
   size_t prefix_len = strlen(prefix);
   if (unlikely(prefix_len >
@@ -563,7 +569,13 @@ RS_Status find_user_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("uid")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "uid", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.eq(col_id, uid) < 0 ||
@@ -574,6 +586,8 @@ RS_Status find_user_int(Ndb *ndb_object,
   }
   NdbRecAttr *email = scanOp->getValue("email");
   if (unlikely(email == nullptr)) {
+    err = scanOp->getNdbError();
+    ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
   assert(USERS_EMAIL_SIZE ==
@@ -655,9 +669,14 @@ RS_Status find_project_team_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("team_member")->getColumnNo();
-  Uint32 col_size =
-    (Uint32)table_dict->getColumn("team_member")->getSizeInBytes();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "team_member", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
+  Uint32 col_size = (Uint32)filter_column->getSizeInBytes();
   assert(col_size == PROJECT_TEAM_TEAM_MEMBER_SIZE);
 
   size_t email_len = strlen(users->email);
@@ -687,6 +706,7 @@ RS_Status find_project_team_int(
   NdbRecAttr *project_id = scanOp->getValue("project_id");
   NdbRecAttr *team_role = scanOp->getValue("team_role");
   if (unlikely(project_id == nullptr || team_role == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -771,7 +791,13 @@ RS_Status find_projects_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("id")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "id", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -793,6 +819,7 @@ RS_Status find_projects_int(
   }
   NdbRecAttr *projectname = scanOp->getValue("projectname");
   if (unlikely(projectname == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -901,7 +928,13 @@ RS_Status find_shared_feature_store_ids_int(
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -924,6 +957,7 @@ RS_Status find_shared_feature_store_ids_int(
   NdbRecAttr *feature_store_id = scanOp->getValue("feature_store");
   NdbRecAttr *shared_entirely = scanOp->getValue("shared_entirely");
   if (unlikely(feature_store_id == nullptr || shared_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1152,7 +1186,13 @@ static RS_Status find_shared_feature_groups_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -1177,6 +1217,7 @@ static RS_Status find_shared_feature_groups_int(
   NdbRecAttr *shared_entirely = scanOp->getValue("shared_entirely");
   if (unlikely(feature_group == nullptr || shared_with_project == nullptr ||
                shared_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1229,7 +1270,13 @@ static RS_Status find_shared_features_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("shared_with_project")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "shared_with_project", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::OR) < 0)) {
     err = filter.getNdbError();
@@ -1254,6 +1301,7 @@ static RS_Status find_shared_features_int(
   NdbRecAttr *feature = scanOp->getValue("feature");
   if (unlikely(feature_group == nullptr || shared_with_project == nullptr ||
                feature == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1317,7 +1365,13 @@ static RS_Status find_restricted_feature_groups_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("granted_to_user")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "granted_to_user", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.eq(col_id, (Uint32)uid) < 0 ||
@@ -1331,6 +1385,7 @@ static RS_Status find_restricted_feature_groups_int(
   NdbRecAttr *can_access_entirely = scanOp->getValue("can_access_entirely");
   if (unlikely(row_id == nullptr || feature_group == nullptr ||
                can_access_entirely == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1381,7 +1436,13 @@ static RS_Status find_restricted_features_int(
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-  int col_id = table_dict->getColumn("granted_to_user")->getColumnNo();
+  const NdbDictionary::Column *filter_column;
+  status = get_column(table_dict, "granted_to_user", &filter_column);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int col_id = filter_column->getColumnNo();
   NdbScanFilter filter(scanOp);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.eq(col_id, (Uint32)uid) < 0 ||
@@ -1393,6 +1454,7 @@ static RS_Status find_restricted_features_int(
   NdbRecAttr *rfga_id = scanOp->getValue("restricted_feature_group_access");
   NdbRecAttr *feature = scanOp->getValue("feature");
   if (unlikely(rfga_id == nullptr || feature == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
@@ -1837,7 +1899,13 @@ static RS_Status find_id_by_name_int(
     return status;
   }
   if (filter_col != nullptr) {
-    int col_id = table_dict->getColumn(filter_col)->getColumnNo();
+    const NdbDictionary::Column *filter_column;
+    status = get_column(table_dict, filter_col, &filter_column);
+    if (unlikely(status.http_code != SUCCESS)) {
+      ndb_object->closeTransaction(tx);
+      return status;
+    }
+    int col_id = filter_column->getColumnNo();
     NdbScanFilter filter(scanOp);
     if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                  filter.eq(col_id, (Uint32)filter_value) < 0 ||

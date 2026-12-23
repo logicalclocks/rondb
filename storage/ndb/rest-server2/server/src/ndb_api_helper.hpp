@@ -74,6 +74,16 @@ RS_Status get_op(Ndb *ndb_object,
                  const char *table_name,
                  NdbOperation **ndbOp);
 
+/**
+ * Look up a column that the server needs in a Hopsworks table. getColumn()
+ * returns nullptr when the table does not have it, which means that the
+ * schema is not one this server knows: a server error, like a missing table
+ * in select_table().
+ */
+RS_Status get_column(const NdbDictionary::Table *table_dict,
+                     const char *column_str,
+                     const NdbDictionary::Column **column);
+
 /* Both read the last committed version of the rows, without locking them. The
  * exception is a read of a blob, for which the NDB API takes a shared lock. */
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);

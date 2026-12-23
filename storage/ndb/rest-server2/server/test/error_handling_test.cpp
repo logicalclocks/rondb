@@ -29,7 +29,10 @@
 #include <NdbMutex.h>
 #include <my_base.h>
 
+#include <string>
+
 #include "db_operations/pk/common.hpp"
+#include "error_strings.h"
 #include "ndb_api_helper.hpp"
 #include "status.hpp"
 
@@ -69,6 +72,36 @@ TEST(NdbDictObjectMissing, ClusterFailureCodesAreNotMissing) {
   EXPECT_FALSE(ndb_dict_object_missing(284));   // Table not defined in TC
   EXPECT_FALSE(ndb_dict_object_missing(1226));  // Table is being dropped
   EXPECT_FALSE(ndb_dict_object_missing(4012));  // Request ndbd time-out
+}
+
+/*
+ * getColumn() returns nullptr for a column that the table does not have, and
+ * the reads of the Hopsworks tables used it without a check, so that a schema
+ * without the column crashed the server.
+ */
+TEST(GetColumn, MissingColumnIsAServerError) {
+  NdbDictionary::Table table("feature_view");
+  NdbDictionary::Column id("id");
+  id.setType(NdbDictionary::Column::Int);
+  ASSERT_EQ(table.addColumn(id), 0);
+
+  const NdbDictionary::Column *column = nullptr;
+  RS_Status status = get_column(&table, "id", &column);
+  EXPECT_EQ(status.http_code, SUCCESS) << status.message;
+  ASSERT_NE(column, nullptr);
+  EXPECT_STREQ(column->getName(), "id");
+
+  status = get_column(&table, "name", &column);
+  EXPECT_EQ(status.http_code, SERVER_ERROR);
+  EXPECT_EQ(column, nullptr);
+  const std::string message = status.message;
+  EXPECT_NE(message.find("feature_view"), std::string::npos) << message;
+  EXPECT_NE(message.find("name"), std::string::npos) << message;
+  // The feature store endpoints take this text for a mistake in the request
+  EXPECT_EQ(message.find(rdrsErrorMessage(ERROR_COLUMN_NOT_EXIST)),
+            std::string::npos) << message;
+  // Permanent: it must not be retried
+  EXPECT_FALSE(CanRetryOperation(status));
 }
 
 /*

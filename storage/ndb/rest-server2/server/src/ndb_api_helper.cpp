@@ -163,6 +163,22 @@ RS_Status get_scan_op(Ndb *ndb_object,
   return RS_OK;
 }
 
+RS_Status get_column(const NdbDictionary::Table *table_dict,
+                     const char *column_str,
+                     const NdbDictionary::Column **column) {
+  *column = table_dict->getColumn(column_str);
+  if (unlikely(*column == nullptr)) {
+    /* Not ERROR_COLUMN_NOT_EXIST: TranslateRonDbError() takes that text for a
+     * mistake in the request */
+    return RS_SERVER_ERROR(
+      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)) +
+      std::string(" The table has no such column. Table: ") +
+      std::string(table_dict->getName()) +
+      std::string(". Column: ") + std::string(column_str));
+  }
+  return RS_OK;
+}
+
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
   NdbError err;
   if (unlikely(scanOp->readTuples(NdbOperation::LM_CommittedRead) != 0)) {
