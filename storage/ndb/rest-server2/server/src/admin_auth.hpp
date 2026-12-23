@@ -37,7 +37,9 @@ void sendJsonError(
  * that of one project, such as ttl-purge and slow-scans, whose output names
  * the databases and tables of all projects. Their handlers must call this
  * first. A key that is merely valid (authenticate_empty) may belong to a user
- * of any single project, so it is not enough, for reading either.
+ * of any single project, so it is not enough, for reading either. The one
+ * exception is reading ttl-purge, which needs no key at all by default: see
+ * .TTLPurge.ReadRequiresAuth.
  *
  * Returns true if the caller may proceed: the request has an admin key, see
  * authenticate_admin(), or API keys are not in use. Otherwise it has answered

@@ -26,8 +26,8 @@
 #include <drogon/drogon.h>
 #include <drogon/HttpSimpleController.h>
 
-// With API keys enabled, every endpoint requires an admin key, see
-// requireAdmin()
+// With API keys enabled, PUT requires an admin key, see requireAdmin(). GET
+// does so only with .TTLPurge.ReadRequiresAuth.
 class TTLPurgeCtrl : public drogon::HttpController<TTLPurgeCtrl> {
  public:
   METHOD_LIST_BEGIN

@@ -47,6 +47,17 @@ static bool checkPurgerAvailable(
   return true;
 }
 
+// The check for the GET endpoints. They are open unless configured otherwise,
+// see .TTLPurge.ReadRequiresAuth. Returns false when it has answered the
+// request, as requireAdmin() does.
+static bool checkReadAccess(
+    const drogon::HttpRequestPtr &req,
+    const drogon::HttpResponsePtr &resp,
+    const std::function<void(const drogon::HttpResponsePtr &)> &callback) {
+  return !globalConfigs.ttlPurge.readRequiresAuth ||
+         requireAdmin(req, resp, callback);
+}
+
 const char* TTLPurgeCtrl::stateToString(TTLPurgeStatus::State state) {
   switch (state) {
     case TTLPurgeStatus::State::kStopped:
@@ -181,7 +192,7 @@ void TTLPurgeCtrl::getAll(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }
@@ -258,7 +269,7 @@ void TTLPurgeCtrl::getConfig(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }
@@ -429,7 +440,7 @@ void TTLPurgeCtrl::getStatus(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }
@@ -446,7 +457,7 @@ void TTLPurgeCtrl::getMetrics(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }
@@ -463,7 +474,7 @@ void TTLPurgeCtrl::getTables(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }
@@ -548,7 +559,7 @@ void TTLPurgeCtrl::getTable(
     const std::string &table) {
   auto resp = drogon::HttpResponse::newHttpResponse();
 
-  if (!requireAdmin(req, resp, callback) ||
+  if (!checkReadAccess(req, resp, callback) ||
       !checkPurgerAvailable(resp, callback)) {
     return;
   }

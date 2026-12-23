@@ -291,6 +291,12 @@ func (t *TLS) Validate() error {
 	return t.TestParameters.Validate()
 }
 
+// The settings of .TTLPurge that the tests need. With ReadRequiresAuth, the
+// GET endpoints of ttl-purge need an admin key, as PUT always does.
+type TTLPurge struct {
+	ReadRequiresAuth bool
+}
+
 type Security struct {
 	TLS    TLS
 	APIKey APIKey
@@ -325,6 +331,7 @@ type AllConfigs struct {
 	RonDB                RonDB
 	RonDBMetadataCluster RonDB
 	Security             Security
+	TTLPurge             TTLPurge
 	Log                  log.LogConfig
 	Testing              Testing
 }

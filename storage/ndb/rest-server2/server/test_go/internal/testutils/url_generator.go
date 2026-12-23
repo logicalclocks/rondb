@@ -219,7 +219,7 @@ func NewMetricsURL() string {
 	return url
 }
 
-// NewAdminURL is an endpoint that needs an admin key, e.g. "slow-scans" or
+// NewAdminURL is an endpoint for the administrator, e.g. "slow-scans" or
 // "ttl-purge/config".
 func NewAdminURL(path string) string {
 	conf := config.GetAll()

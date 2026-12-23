@@ -586,6 +586,13 @@ CLASS
     " Purging only runs inside the window. Empty means no window: purging"
     " runs around the clock. A valid cluster-wide window in"
     " mysql.ttl_purge_ctrl (ctrl_id 2/3) takes precedence over this setting.")
+ CM(bool, readRequiresAuth, ReadRequiresAuth, false,
+    "Set to true to require an API key with the ADMIN scope, owned by a"
+    " Hopsworks administrator, for the GET endpoints of /ttl-purge. They name"
+    " the databases and tables of all projects. false (the default) answers"
+    " them without a key, which the Hopsworks versions that read them without"
+    " one need. PUT /ttl-purge/config always requires such a key when API keys"
+    " are in use, whatever this setting is.")
  PROBLEM(value.hasActiveWindowProblem(),
          ".TTLPurge.ActiveWindow must be \"HH:MM-HH:MM\" (UTC, hours 00-23,"
          " minutes 00-59, start != end) or empty")
@@ -700,6 +707,9 @@ CLASS
  PROBLEM(security.insecureAllowAll && rest.pingRequiresAuth,
          "Combining .Security.InsecureAllowAll and"
          " .REST.PingRequiresAuth is not allowed")
+ PROBLEM(security.insecureAllowAll && ttlPurge.readRequiresAuth,
+         "Combining .Security.InsecureAllowAll and"
+         " .TTLPurge.ReadRequiresAuth is not allowed")
  /*
  The identity is derived from the request's Hopsworks API key, and every
  endpoint only computes one inside its useHopsworksAPIKeys branch. Without

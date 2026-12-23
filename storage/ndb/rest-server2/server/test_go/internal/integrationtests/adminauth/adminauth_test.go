@@ -101,6 +101,10 @@ func send(t *testing.T, apiKey, method, path, body string) (int, string) {
 // tables of all projects, so they take only a key with the ADMIN scope whose
 // owner is in the HOPS_ADMIN group. Any valid key used to be able to turn the
 // purge off, and the other endpoints took no key at all.
+//
+// Reading ttl-purge is the exception: Hopsworks does it without a key, so it
+// needs an admin key only with .TTLPurge.ReadRequiresAuth. The suite runs this
+// test against a server with the setting and one without it.
 func TestRequiresAdminKey(t *testing.T) {
 	conf := config.GetAll()
 	if !conf.REST.Enable || !conf.Security.APIKey.UseHopsworksAPIKeys {
@@ -149,11 +153,17 @@ func TestRequiresAdminKey(t *testing.T) {
 			http.StatusUnauthorized, notAdmin},
 	} {
 		for _, r := range requests {
+			wantStatus, wantMessage := key.status, key.message
+			if !conf.TTLPurge.ReadRequiresAuth && r.method == http.MethodGet &&
+				strings.HasPrefix(r.path, "ttl-purge") {
+				// Open to all, and the key is not looked at
+				wantStatus, wantMessage = r.adminStatus, ""
+			}
 			status, body := send(t, key.apiKey, r.method, r.path, r.body)
-			if status != key.status || !strings.Contains(body, key.message) {
+			if status != wantStatus || !strings.Contains(body, wantMessage) {
 				t.Errorf("%s: %s %q: status %d, want %d with %q; body: %s",
-					key.name, r.method, r.path, status, key.status,
-					key.message, body)
+					key.name, r.method, r.path, status, wantStatus,
+					wantMessage, body)
 			}
 		}
 	}
@@ -176,13 +186,13 @@ func TestRequiresAdminKey(t *testing.T) {
 	// The scope and the group are not cached: revoking either applies to the
 	// next request
 	run(t, `DELETE FROM hopsworks.user_group WHERE uid = 100000 AND gid = 1005;`)
-	if status, body := send(t, adminKey, http.MethodGet, "ttl-purge/config", ""); status != http.StatusUnauthorized {
+	if status, body := send(t, adminKey, http.MethodGet, "slow-scans", ""); status != http.StatusUnauthorized {
 		t.Errorf("owner no longer an admin: status %d, want %d; body: %s",
 			status, http.StatusUnauthorized, body)
 	}
 	run(t, `INSERT INTO hopsworks.user_group (uid, gid) VALUES (100000, 1005);`)
 	run(t, `DELETE FROM hopsworks.api_key_scope WHERE api_key = 88901 AND scope = 'ADMIN';`)
-	if status, body := send(t, adminKey, http.MethodGet, "ttl-purge/config", ""); status != http.StatusUnauthorized {
+	if status, body := send(t, adminKey, http.MethodGet, "slow-scans", ""); status != http.StatusUnauthorized {
 		t.Errorf("ADMIN scope revoked: status %d, want %d; body: %s",
 			status, http.StatusUnauthorized, body)
 	}
