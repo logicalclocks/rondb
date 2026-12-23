@@ -14235,8 +14235,13 @@ void Dbdict::dropIndex_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
 }
 
 void Dbdict::dropIndex_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
+  jam();
   D("dropIndex_abortPrepare" << *op_ptr.p);
-  ndbabort();
+  /**
+   * dropIndex_prepare changes nothing, so there is nothing to undo here. The
+   * sub-operations (alter index offline, drop index table) are separate
+   * operations in the schema transaction and have been aborted already.
+   */
   sendTransConf(signal, op_ptr);
 }
 
@@ -24669,7 +24674,13 @@ void Dbdict::dropFilegroup_prepare(Signal *signal, SchemaOpPtr op_ptr) {
 }
 
 void Dbdict::dropFilegroup_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
-  ndbabort();
+  jam();
+  /**
+   * Undo dropFilegroup_prepare: TSMAN sets the tablespace online again (LGMAN
+   * changes nothing until commit), and the undo files of a logfile group are
+   * no longer marked as dropped. The schema file entry of the filegroup itself
+   * is restored in the abort of the parse phase.
+   */
   DropFilegroupRecPtr dropFilegroupPtr;
   getOpRec(op_ptr, dropFilegroupPtr);
   DropFilegroupImplReq *impl_req = &dropFilegroupPtr.p->m_request;
@@ -24777,6 +24788,12 @@ void Dbdict::dropFilegroup_fromLocal(Signal *signal, Uint32 op_key,
   SchemaOpPtr op_ptr;
   DropFilegroupRecPtr dropFilegroupPtr;
   ndbrequire(findSchemaOp(op_ptr, dropFilegroupPtr, op_key));
+
+  if (ERROR_INSERTED(6131) && op_ptr.p->m_state == SchemaOp::OS_PREPARING) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    ret = 9131;
+  }
 
   if (ret == 0) {
     jam();

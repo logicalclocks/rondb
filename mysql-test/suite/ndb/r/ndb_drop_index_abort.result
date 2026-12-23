@@ -1,0 +1,104 @@
+#
+# RONDB-1192: Aborting a schema transaction after a DROP INDEX is
+# prepared stops the data nodes
+#
+SET SESSION ndb_index_stat_enable = OFF;
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+c INT NOT NULL,
+d INT NOT NULL,
+KEY kb (b),
+UNIQUE KEY uc (c) USING HASH,
+UNIQUE KEY ud (d)
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1,1,1,1), (2,2,2,2), (3,3,3,3), (4,4,4,4), (5,5,5,5);
+# Ordered index
+ALTER TABLE t1 DROP INDEX kb, ALGORITHM = INPLACE;
+ERROR HY000: Got error 9131 'Unknown error code' from NDBCLUSTER
+INSERT INTO t1 VALUES (6,6,6,6);
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b >= 4 ORDER BY b;
+a
+4
+5
+6
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d >= 4 ORDER BY d;
+a
+4
+5
+6
+INSERT INTO t1 VALUES (7,7,6,7);
+Got one of the listed errors
+INSERT INTO t1 VALUES (7,7,7,6);
+Got one of the listed errors
+DELETE FROM t1 WHERE a = 6;
+# Unique index
+ALTER TABLE t1 DROP INDEX uc, ALGORITHM = INPLACE;
+ERROR HY000: Got error 9131 'Unknown error code' from NDBCLUSTER
+INSERT INTO t1 VALUES (6,6,6,6);
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b >= 4 ORDER BY b;
+a
+4
+5
+6
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d >= 4 ORDER BY d;
+a
+4
+5
+6
+INSERT INTO t1 VALUES (7,7,6,7);
+Got one of the listed errors
+INSERT INTO t1 VALUES (7,7,7,6);
+Got one of the listed errors
+DELETE FROM t1 WHERE a = 6;
+# Unique index and ordered index on the same column
+ALTER TABLE t1 DROP INDEX ud, ALGORITHM = INPLACE;
+ERROR HY000: Got error 9131 'Unknown error code' from NDBCLUSTER
+INSERT INTO t1 VALUES (6,6,6,6);
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b >= 4 ORDER BY b;
+a
+4
+5
+6
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d = 6;
+a
+6
+SELECT a FROM t1 FORCE INDEX (ud) WHERE d >= 4 ORDER BY d;
+a
+4
+5
+6
+INSERT INTO t1 VALUES (7,7,6,7);
+Got one of the listed errors
+INSERT INTO t1 VALUES (7,7,7,6);
+Got one of the listed errors
+DELETE FROM t1 WHERE a = 6;
+# Without the error the same indexes can be dropped
+ALTER TABLE t1 DROP INDEX kb, ALGORITHM = INPLACE;
+ALTER TABLE t1 DROP INDEX uc, ALGORITHM = INPLACE;
+ALTER TABLE t1 DROP INDEX ud, ALGORITHM = INPLACE;
+INSERT INTO t1 VALUES (6,5,5,5);
+SELECT * FROM t1 ORDER BY a;
+a	b	c	d
+1	1	1	1
+2	2	2	2
+3	3	3	3
+4	4	4	4
+5	5	5	5
+6	5	5	5
+DROP TABLE t1;

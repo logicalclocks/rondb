@@ -2813,6 +2813,95 @@ int runDropTableSpaceLogFileGroup(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+/**
+ * Drop DEFAULT-TS or DEFAULT-LG in a schema transaction where a create table
+ * after it fails in the prepare phase. All data nodes have then prepared the
+ * drop, and have to abort it.
+ */
+static int abortPreparedFilegroupDrop(NDBT_Context *ctx, NDBT_Step *step,
+                                      bool tablespace) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  NdbRestarter restarter;
+  NdbDictionary::Table tab(*ctx->getTab());
+  tab.setFragmentType(NdbDictionary::Object::FragAllLarge);
+
+  // DBACC refuses to create a fragment, with error 1
+  CHECK3(restarter.insertErrorInNode(restarter.getMasterNodeId(), 3001) == 0,
+         "Failed to insert error 3001");
+
+  int result = NDBT_FAILED;
+  if (pDict->beginSchemaTrans() != 0) {
+    g_err << "beginSchemaTrans: " << pDict->getNdbError() << endl;
+  } else if ((tablespace ? pDict->dropTablespace(
+                               pDict->getTablespace("DEFAULT-TS"))
+                         : pDict->dropLogfileGroup(
+                               pDict->getLogfileGroup("DEFAULT-LG"))) != 0) {
+    g_err << "Drop in the schema transaction: " << pDict->getNdbError() << endl;
+  } else if (pDict->createTable(tab) != 0) {
+    g_err << "createTable in the schema transaction: " << pDict->getNdbError()
+          << endl;
+  } else if (pDict->endSchemaTrans() == 0) {
+    g_err << "The schema transaction did not fail. Error insert 3001 needs a "
+          << "build with error inserts" << endl;
+  } else if (pDict->getNdbError().code != 1) {
+    g_err << "endSchemaTrans: expected error 1, got " << pDict->getNdbError()
+          << endl;
+  } else {
+    result = NDBT_OK;
+  }
+
+  if (pDict->hasSchemaTrans())
+    (void)pDict->endSchemaTrans(NdbDictionary::Dictionary::SchemaTransAbort);
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    g_err << "Failed to clear error 3001" << endl;
+    result = NDBT_FAILED;
+  }
+  return result;
+}
+
+int runDropFilegroupAbortPrepare(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  NdbRestarter restarter;
+
+  g_info << "Abort a prepared drop of a tablespace" << endl;
+  if (abortPreparedFilegroupDrop(ctx, step, true) != NDBT_OK)
+    return NDBT_FAILED;
+
+  // TSMAN refuses a new datafile (error 1513) if the tablespace isn't online
+  NdbDictionary::Datafile df;
+  df.setPath("datafile01.dat");
+  df.setSize(1 * 1024 * 1024);
+  df.setTablespace("DEFAULT-TS");
+  CHECK3(pDict->createDatafile(df) == 0, pDict->getNdbError());
+  CHECK3(pDict->dropDatafile(pDict->getDatafile(0, "datafile01.dat")) == 0,
+         pDict->getNdbError());
+
+  // The logfile group can only be dropped when no tablespace uses it
+  CHECK3(pDict->dropTablespace(pDict->getTablespace("DEFAULT-TS")) == 0,
+         pDict->getNdbError());
+
+  g_info << "Abort a prepared drop of a logfile group" << endl;
+  if (abortPreparedFilegroupDrop(ctx, step, false) != NDBT_OK)
+    return NDBT_FAILED;
+
+  // A data node refuses to return an undo file (error 785) that is still
+  // marked as dropped by a schema transaction
+  const char *undofiles[] = {"undofile01.dat", "undofile02.dat"};
+  for (int i = 0; i < restarter.getNumDbNodes(); i++) {
+    const int nodeId = restarter.getDbNodeId(i);
+    for (const char *path : undofiles) {
+      NdbDictionary::Undofile uf = pDict->getUndofile(nodeId, path);
+      CHECK3(strcmp(uf.getPath(), path) == 0,
+             "Undo file " << path << " in node " << nodeId << ": "
+                          << pDict->getNdbError());
+    }
+  }
+
+  CHECK3(pDict->dropLogfileGroup(pDict->getLogfileGroup("DEFAULT-LG")) == 0,
+         pDict->getNdbError());
+  return NDBT_OK;
+}
+
 int runCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = GETNDB(step);
 
@@ -6972,6 +7061,59 @@ err:
   return NDBT_FAILED;
 }
 
+// Master fails when drop index is prepared, the new master must abort it
+static int st_test_mnf_prepare_drop_index(ST_Con &c, int arg = -1) {
+  // A slave skips prepare of the last op, then the master fails
+  ST_Errins errins(ERR_INSERT_PARTIAL_PREPARE_FAIL, 0, 1);
+  int i, j;
+  int indcount = 0;
+
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    chk1(st_create_table_index(c, tab) == 0);
+    indcount += tab.indcount;
+  }
+  if (indcount == 0) {
+    g_err << "skip, no indexes" << endl;
+    chk1(st_drop_test_tables(c) == 0);
+    return NDBT_OK;
+  }
+
+  chk1(st_begin_trans(c) == 0);
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    for (j = 0; j < tab.indcount; j++) {
+      ST_Ind &ind = tab.ind(j);
+      chk1(st_drop_index(c, ind) == 0);
+    }
+  }
+  chk1(st_end_trans_aborted(c, errins, ST_CommitFlag) == 0);
+  // The indexes exist again
+  st_set_commit_all(c);
+
+  chk1(c.restarter->waitClusterStarted() == 0);
+  CHK_NDB_READY(c.ndb);
+  chk1(st_verify_all(c) == 0);
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    chk1(st_load_table(c, tab) == 0);
+  }
+
+  // Now the same indexes can be dropped
+  for (i = 0; i < c.tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    for (j = 0; j < tab.indcount; j++) {
+      ST_Ind &ind = tab.ind(j);
+      chk1(st_drop_index(c, ind) == 0);
+    }
+  }
+  chk1(st_verify_all(c) == 0);
+  chk1(st_drop_test_tables(c) == 0);
+  return NDBT_OK;
+err:
+  return NDBT_FAILED;
+}
+
 static int st_test_mnf_commit1(ST_Con &c, int arg = -1) {
   NdbRestarter restarter;
   // int master = restarter.getMasterNodeId();
@@ -7367,6 +7509,8 @@ static const ST_Test st_test_list[] = {
      "master node fail in start of commit phase"},
     {"x5", 2, 0, func(st_test_mnf_commit2),
      "master node fail in end of commit phase"},
+    {"x6", 2, 0, func(st_test_mnf_prepare_drop_index),
+     "master node fail in prepare phase of drop index"},
     {"y1", 2, SUCCEED_COMMIT, func(st_test_mnf_start_partial),
      "master node fail in start phase, retry will succeed"},
     {"y2", 2, FAIL_CREATE, func(st_test_mnf_parse_partial),
@@ -11962,6 +12106,16 @@ TESTCASE("CreateTablespace",
          "Create a table space where a dict participant"
          " fails to create log buffer") {
   INITIALIZER(runCreateTablespace);
+}
+TESTCASE("DropFilegroupAbortPrepare",
+         "Abort a schema transaction after the drop of a tablespace, and of a "
+         "logfile group, has been prepared") {
+  INITIALIZER(runWaitStarted);
+  INITIALIZER(runDropDDObjects);
+  INITIALIZER(runCreateLogfileGroup);
+  INITIALIZER(runCreateLogFileGroupTableSpace);
+  STEP(runDropFilegroupAbortPrepare);
+  FINALIZER(runDropDDObjects);
 }
 TESTCASE("CreateDiskTable", "") { INITIALIZER(runCreateDiskTable); }
 TESTCASE("FailAddFragment",
