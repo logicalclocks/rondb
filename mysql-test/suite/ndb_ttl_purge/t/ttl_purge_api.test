@@ -2,12 +2,13 @@
 
 # suite/ndb_ttl_purge/t/ttl_purge_api.test
 #
-# API edge case tests (6 cases):
+# API edge case tests (7 cases):
 #   - test_pagination
 #   - test_invalid_config_values
 #   - test_nonexistent_table_lookup
 #   - test_empty_request_body
 #   - test_invalid_json_body
+#   - test_invalid_field_values
 #   - test_combined_endpoint
 
 --source suite/ndb_ttl_purge/include/ttl_purge_setup.inc
@@ -193,6 +194,37 @@ EOF
 --let $assert_text = Invalid JSON should return HTTP 400
 --let $assert_cond = $badjson_code = 400
 --source include/assert.inc
+
+--echo #
+--echo # Test: test_invalid_field_values
+--echo # PUT /config with a field of the wrong type or out of range returns 400
+--echo # and changes nothing, not even the valid fields of the same request
+--echo #
+
+--perl
+use strict;
+use warnings;
+my $url = "http://$ENV{RDRS_HOST}:$ENV{RDRS_PORT}/0.1.0/ttl-purge/config";
+my $before = `curl -s $url`;
+for my $body ('{"enabled":"false"}',
+              '{"enabled":0}',
+              '{"enabled":null}',
+              '{"min_batch_size":"5"}',
+              '{"min_batch_size":-1}',
+              '{"max_batch_size":7.5}',
+              '{"max_batch_size":4294967296}',
+              '{"sleep_interval_ms":true}',
+              '{"reconcile_interval_sec":[60]}',
+              '{"active_window":7}',
+              '{"enabled":false,"min_batch_size":"5"}') {
+  my $code = `curl -s -o /dev/null -w "%{http_code}" -X PUT -H "Content-Type: application/json" -d '$body' $url`;
+  print "$body: HTTP $code\n";
+}
+my $after = `curl -s $url`;
+print "Configuration ",
+      ($before =~ /"enabled":true/ && $before eq $after)
+        ? "unchanged" : "changed from '$before' to '$after'", "\n";
+EOF
 
 --echo #
 --echo # Test: test_combined_endpoint

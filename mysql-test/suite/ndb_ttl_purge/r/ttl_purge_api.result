@@ -65,6 +65,23 @@ include/assert.inc [Empty body should return HTTP 400]
 Invalid JSON PUT returned HTTP 400
 include/assert.inc [Invalid JSON should return HTTP 400]
 #
+# Test: test_invalid_field_values
+# PUT /config with a field of the wrong type or out of range returns 400
+# and changes nothing, not even the valid fields of the same request
+#
+{"enabled":"false"}: HTTP 400
+{"enabled":0}: HTTP 400
+{"enabled":null}: HTTP 400
+{"min_batch_size":"5"}: HTTP 400
+{"min_batch_size":-1}: HTTP 400
+{"max_batch_size":7.5}: HTTP 400
+{"max_batch_size":4294967296}: HTTP 400
+{"sleep_interval_ms":true}: HTTP 400
+{"reconcile_interval_sec":[60]}: HTTP 400
+{"active_window":7}: HTTP 400
+{"enabled":false,"min_batch_size":"5"}: HTTP 400
+Configuration unchanged
+#
 # Test: test_combined_endpoint
 # GET /ttl-purge returns config + status + metrics
 #

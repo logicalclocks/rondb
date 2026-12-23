@@ -152,6 +152,7 @@ RS_Status find_api_key_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
+  NdbRecAttr *id = scanOp->getValue("id");
   NdbRecAttr *user_id = scanOp->getValue("user_id");
   NdbRecAttr *secret = scanOp->getValue("secret");
   NdbRecAttr *salt = scanOp->getValue("salt");
@@ -178,7 +179,8 @@ RS_Status find_api_key_int(Ndb *ndb_object,
   assert(API_KEY_NAME_SIZE ==
          (Uint32)table_dict->getColumn("name")->getSizeInBytes());
 
-  if (unlikely(user_id == nullptr ||
+  if (unlikely(id == nullptr ||
+               user_id == nullptr ||
                secret == nullptr ||
                salt == nullptr ||
                name == nullptr ||
@@ -239,6 +241,7 @@ RS_Status find_api_key_int(Ndb *ndb_object,
       memcpy(api_key->salt, salt_data_start, salt_attr_bytes);
       api_key->salt[salt_attr_bytes] = '\0';
 
+      api_key->id = id->int32_value();
       api_key->user_id = user_id->int32_value();
       // No expiry column (pre-V73 schema) => key never expires.
       api_key->expiry_epoch =
@@ -1790,6 +1793,194 @@ RS_Status find_user_databases(int uid, HopsworksUserGrants *grants) {
       std::make_tuple(HOPSWORKS, RESTRICTED_FEATURE_ACCESS),
       std::make_tuple(HOPSWORKS, FEATURE_GROUP),
       std::make_tuple(HOPSWORKS, FEATURE_STORE)});
+  )
+  rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb_object, &status);
+  return status;
+}
+
+/*
+ * SELECT {id_col} FROM hopsworks.{table_name}
+ * WHERE {name_col} = '{name}' [AND {filter_col} = {filter_value}]
+ *
+ * filter_col may be nullptr. The name is compared here, byte by byte, and
+ * not in the scan filter, which would need the declared size of the column.
+ */
+static RS_Status find_id_by_name_int(
+  Ndb *ndb_object,
+  const char *table_name,
+  const char *id_col,
+  const char *name_col,
+  const char *name,
+  const char *filter_col,
+  int filter_value,
+  bool *found,
+  int *id) {
+
+  *found = false;
+  NdbError err;
+  const NdbDictionary::Table *table_dict;
+  NdbTransaction *tx;
+  NdbScanOperation *scanOp;
+  RS_Status status = open_grant_scan_int(ndb_object,
+                                         table_name,
+                                         &table_dict,
+                                         &tx,
+                                         &scanOp);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  if (filter_col != nullptr) {
+    int col_id = table_dict->getColumn(filter_col)->getColumnNo();
+    NdbScanFilter filter(scanOp);
+    if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
+                 filter.eq(col_id, (Uint32)filter_value) < 0 ||
+                 filter.end() < 0)) {
+      err = filter.getNdbError();
+      ndb_object->closeTransaction(tx);
+      return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
+    }
+  }
+  NdbRecAttr *id_attr = scanOp->getValue(id_col);
+  NdbRecAttr *name_attr = scanOp->getValue(name_col);
+  if (unlikely(id_attr == nullptr || name_attr == nullptr)) {
+    err = scanOp->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(tx->execute(NdbTransaction::NoCommit) != 0)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  const size_t name_len = strlen(name);
+  int check;
+  while ((check = scanOp->nextResult(true)) == 0) {
+    do {
+      Uint32 attr_bytes;
+      const char *attr_start = nullptr;
+      if (unlikely(GetByteArray(name_attr, &attr_start, &attr_bytes) != 0)) {
+        ndb_object->closeTransaction(tx);
+        return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+      }
+      if (attr_bytes == name_len && memcmp(attr_start, name, name_len) == 0) {
+        *found = true;
+        *id = id_attr->int32_value();
+      }
+    } while ((check = scanOp->nextResult(false)) == 0);
+  }
+  NdbError error = scanOp->getNdbError();
+  ndb_object->closeTransaction(tx);
+  if (unlikely(error.code != 4120 /*Scan already complete*/)) {
+    *found = false;
+    return RS_RONDB_SERVER_ERROR(
+      error, "Failed Reading API Key. Fn find_id_by_name_int");
+  }
+  return RS_OK;
+}
+
+/*
+ * SELECT uid FROM hopsworks.user_group WHERE uid = {uid} AND gid = {gid}
+ */
+static RS_Status find_user_in_group_int(
+  Ndb *ndb_object,
+  int uid,
+  int gid,
+  bool *found) {
+
+  *found = false;
+  NdbError err;
+  const NdbDictionary::Table *table_dict;
+  NdbTransaction *tx;
+  RS_Status status = select_table(ndb_object,
+                                  HOPSWORKS,
+                                  USER_GROUP,
+                                  &table_dict);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  status = start_transaction(ndb_object, &tx);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  NdbOperation *op = tx->getNdbOperation(table_dict);
+  if (unlikely(op == nullptr)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(op->readTuple(NdbOperation::LM_CommittedRead) != 0 ||
+               op->equal("uid", uid) != 0 ||
+               op->equal("gid", gid) != 0 ||
+               op->getValue("uid") == nullptr)) {
+    err = op->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  if (unlikely(tx->execute(NdbTransaction::Commit) != 0)) {
+    err = tx->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  // A failed committed read, also of a row that does not exist, does not fail
+  // execute(): the error is only on the operation
+  err = op->getNdbError();
+  ndb_object->closeTransaction(tx);
+  if (err.classification == NdbError::NoDataFound) {
+    return RS_OK;
+  }
+  if (unlikely(err.code != 0)) {
+    return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
+  }
+  *found = true;
+  return RS_OK;
+}
+
+static RS_Status find_api_key_is_admin_int(
+  Ndb *ndb_object,
+  const char *prefix,
+  bool *is_admin) {
+
+  *is_admin = false;
+  HopsworksAPIKey api_key;
+  RS_Status status = find_api_key_int(ndb_object, prefix, &api_key);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  bool found = false;
+  int scope_id = 0;
+  status = find_id_by_name_int(ndb_object, API_KEY_SCOPE, "id",
+                               "scope", API_KEY_ADMIN_SCOPE,
+                               "api_key", api_key.id,
+                               &found, &scope_id);
+  if (status.http_code != SUCCESS || !found) {
+    return status;
+  }
+  int admin_gid = 0;
+  status = find_id_by_name_int(ndb_object, BBC_GROUP, "gid",
+                               "group_name", HOPSWORKS_ADMIN_GROUP,
+                               nullptr, 0,
+                               &found, &admin_gid);
+  if (status.http_code != SUCCESS || !found) {
+    return status;
+  }
+  return find_user_in_group_int(ndb_object, api_key.user_id, admin_gid,
+                                is_admin);
+}
+
+RS_Status find_api_key_is_admin(const char *prefix, bool *is_admin) {
+  *is_admin = false;
+  Ndb *ndb_object = nullptr;
+  RS_Status status = rdrsRonDBConnectionPool->GetMetadataNdbObject(&ndb_object);
+  if (unlikely(status.http_code != SUCCESS)) {
+    return status;
+  }
+  METADATA_OP_RETRY_HANDLER(
+    status = find_api_key_is_admin_int(ndb_object, prefix, is_admin);
+    HandleSchemaErrors(ndb_object, status, {
+      std::make_tuple(HOPSWORKS, API_KEY),
+      std::make_tuple(HOPSWORKS, API_KEY_SCOPE),
+      std::make_tuple(HOPSWORKS, BBC_GROUP),
+      std::make_tuple(HOPSWORKS, USER_GROUP)});
   )
   rdrsRonDBConnectionPool->ReturnMetadataNdbObject(ndb_object, &status);
   return status;

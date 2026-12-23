@@ -100,10 +100,18 @@ static inline int bytes_for_ndb_str_len(int ndb_str_len) {
 #define RESTRICTED_FEATURE_ACCESS       "restricted_feature_access"
 #define FEATURE_GROUP            "feature_group"
 #define ON_DEMAND_FEATURE_GROUP  "on_demand_feature_group"
+#define API_KEY_SCOPE            "api_key_scope"
+#define BBC_GROUP                "bbc_group"
+#define USER_GROUP               "user_group"
 
 // project_team.team_role value that routes a member to the restricted_*
 // per-user grant tables instead of full member access
 #define FEATURE_STORE_RESTRICTED_ROLE "Feature store restricted"
+
+// What Hopsworks requires of an API key on its own /admin endpoints: this
+// scope on the key, and this group (bbc_group.group_name) for its owner
+#define API_KEY_ADMIN_SCOPE   "ADMIN"
+#define HOPSWORKS_ADMIN_GROUP "HOPS_ADMIN"
 
 // Update the following constants if there are changes in the hopsworks schema
 #define API_KEY_PREFIX_SIZE                45 + 1    /* +1 for ndb len or '\0'*/

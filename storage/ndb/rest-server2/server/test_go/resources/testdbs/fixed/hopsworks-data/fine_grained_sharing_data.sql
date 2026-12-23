@@ -23,7 +23,8 @@
 --                    for userm); admin key and the auto-created serving_*
 --                    keys dropped. Cleartext keys: USERA_API_KEY..
 --                    USERM_API_KEY constants in embeddings.go.
---   api_key_scope    dropped entirely - RDRS never reads it
+--   api_key_scope    dropped entirely - RDRS reads it only to recognize an
+--                    admin key (admin_auth.hpp); no key here is one
 --   schemas/subjects only the 2 usera FG avro subjects; the per-project
 --                    'inferenceschema' serving-infra rows dropped
 --   cached_feature_group  orphan rows (ids < 100000) from wiped projects dropped

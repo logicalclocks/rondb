@@ -105,9 +105,9 @@ my %groups = (
     # spillfixture and testclient are helper packages without tests. All
     # are listed so the coverage check below can stay strict.
     'ping_health_stat_smoke' => {
-        packages => [ map { "$it/$_" } qw(ping health stat bufferpool
-                                           starvation spillfixture
-                                           testclient) ],
+        packages => [ map { "$it/$_" } qw(ping health stat adminauth
+                                           bufferpool starvation
+                                           spillfixture testclient) ],
         smoke    => 1,
     },
 );
@@ -231,6 +231,7 @@ sub run_test {
 my %smoke_test = (
     "$it/ping"              => 'TestPing',
     "$it/health"            => 'TestHealth',
+    "$it/adminauth"         => 'TestRequiresAdminKey',
     "$it/pkread"            => 'TestDataTypesInt',
     "$it/batchpkread"       => 'TestBatchSimple',
     "$it/index_scan"        => 'Test_SimpleComparison',

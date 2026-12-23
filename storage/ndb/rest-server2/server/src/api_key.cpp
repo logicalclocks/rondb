@@ -232,6 +232,32 @@ RS_Status authenticate_empty(const std::string &apiKey) {
     std::vector<std::string_view>{});
 }
 
+RS_Status authenticate_admin(const std::string &apiKey) {
+  // Secret and expiry first: a caller without a valid key must not learn
+  // anything about the key's scopes or owner
+  RS_Status status = authenticate_empty(apiKey);
+  if (status.http_code != HTTP_CODE::SUCCESS) {
+    return status;
+  }
+  const std::string prefix = apiKey.substr(0, apiKey.find('.'));
+  bool is_admin = false;
+  status = find_api_key_is_admin(prefix.c_str(), &is_admin);
+  if (status.http_code == HTTP_CODE::NOT_FOUND) {
+    // Deleted, but still in the cache
+    return CRS_Status(HTTP_CODE::AUTH_ERROR, "API key not found").status;
+  }
+  if (status.http_code != HTTP_CODE::SUCCESS) {
+    return status;
+  }
+  if (!is_admin) {
+    return CRS_Status(HTTP_CODE::AUTH_ERROR,
+      "API key not authorized for cluster administration: the key needs the "
+      API_KEY_ADMIN_SCOPE " scope and its owner the " HOPSWORKS_ADMIN_GROUP
+      " role").status;
+  }
+  return CRS_Status::SUCCESS.status;
+}
+
 RS_Status authenticate(const std::string &apiKey, const std::string_view & db) {
   return apiKeyCache->validate_api_key(apiKey,
     std::vector<std::string_view>{db});
