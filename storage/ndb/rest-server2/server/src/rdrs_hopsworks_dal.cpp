@@ -469,11 +469,20 @@ static RS_Status find_api_key_by_id_int(Ndb *ndb_object,
   if (unlikely(tx->execute(NdbTransaction::Commit) != 0)) {
     err = tx->getNdbError();
     ndb_object->closeTransaction(tx);
-    if (err.code == 626) {  // Tuple did not exist
-      return RS_CLIENT_404_ERROR();
-    }
     return RS_RONDB_SERVER_ERROR(err,
       std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  }
+  // A failed committed read, also of a row that does not exist, does not fail
+  // execute(): the error is only on the operation
+  err = op->getNdbError();
+  if (err.classification == NdbError::NoDataFound) {
+    ndb_object->closeTransaction(tx);
+    return RS_CLIENT_404_ERROR();
+  }
+  if (unlikely(err.code != 0)) {
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(err,
+      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
 
   Uint32 prefix_bytes;
@@ -529,6 +538,9 @@ RS_Status find_api_key_by_id(int id, HopsworksAPIKeyEntry *entry) {
 RS_Status find_user_int(Ndb *ndb_object,
                         Uint32 uid,
                         HopsworksUsers *users) {
+  // A user that does not exist is not an error here. The empty email matches
+  // no project_team row, so such a user gets no grants.
+  users->email[0] = '\0';
   // FIX ME: Use batch PK lookups instead of Index Scan Op
   NdbError err;
   const NdbDictionary::Table *table_dict;
