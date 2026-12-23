@@ -74,6 +74,8 @@ RS_Status get_op(Ndb *ndb_object,
                  const char *table_name,
                  NdbOperation **ndbOp);
 
+/* Both read the last committed version of the rows, without locking them. The
+ * exception is a read of a blob, for which the NDB API takes a shared lock. */
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);
 
 RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp);

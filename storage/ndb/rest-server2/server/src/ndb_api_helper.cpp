@@ -165,7 +165,7 @@ RS_Status get_scan_op(Ndb *ndb_object,
 
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
   NdbError err;
-  if (unlikely(scanOp->readTuples(NdbOperation::LM_Exclusive) != 0)) {
+  if (unlikely(scanOp->readTuples(NdbOperation::LM_CommittedRead) != 0)) {
     err = ndb_object->getNdbError();
     return RS_RONDB_SERVER_ERROR(err, 
         std::string(rdrsErrorMessage(ERROR_SET_LOCK_MODE_FAILED_TUPLES)));
@@ -175,7 +175,7 @@ RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
 
 RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp) {
   NdbError err;
-  if (unlikely(ndbOp->readTuple(NdbOperation::LM_Exclusive) != 0)) {
+  if (unlikely(ndbOp->readTuple(NdbOperation::LM_CommittedRead) != 0)) {
     err = ndb_object->getNdbError();
     return RS_RONDB_SERVER_ERROR(err, 
         std::string(rdrsErrorMessage(ERROR_SET_LOCK_MODE_FAILED)));
