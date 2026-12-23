@@ -1136,6 +1136,90 @@ func Test_Sharing_UnknownFeatureViewNeedsValidKey(t *testing.T) {
 	}
 }
 
+// A caller without access gets the same answer whatever the request is wrong
+// about, so that it says nothing about the feature store. The primary keys,
+// the passed features and the scan columns used to be checked against the
+// cached metadata before the access, and a cached error was returned without
+// any check.
+func Test_Sharing_AccessCheckedFirst(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("needs API keys")
+	}
+	const noFV = "no_such_fv"
+	const noStore = "no_such_project"
+	value := []byte("1")
+	fsRequest := func(fsName, fvName, pk, passedFeature string) *api.FeatureStoreRequest {
+		return feature_store.CreateFeatureStoreRequest(fsName, fvName, 1,
+			[]string{pk}, []interface{}{value},
+			[]string{passedFeature}, []interface{}{value})
+	}
+	batchRequest := func(fsName, fvName string, passedFeatures int) *api.BatchFeatureStoreRequest {
+		passed := make([][]interface{}, passedFeatures)
+		for i := range passed {
+			passed[i] = []interface{}{value}
+		}
+		return batchfeaturestore.CreateBatchFeatureStoreRequest(fsName, fvName, 1,
+			[]string{"customer_id"}, [][]interface{}{{value}}, []string{"age"}, passed)
+	}
+	scanRequest := func(fsName, fvName string) featurestorescan.ScanRequest {
+		return featurestorescan.NewScanRequest(fsName, fvName, 1).
+			With("filters", featurestorescan.Cmp("no_such_column", "EQ", 1))
+	}
+
+	prefix, _, _ := strings.Cut(testdbs.USERA_API_KEY, ".")
+	for _, tt := range []struct {
+		name, apiKey string
+		// the answers for usera_project, and for a project that does not exist
+		message, noStoreMessage string
+		status                  int
+	}{
+		{"no key", "", "the apikey is nil", "the apikey is nil", http.StatusBadRequest},
+		{"wrong secret", prefix + ".wrong", "bad API key", "bad API key", http.StatusBadRequest},
+		{"no access", testdbs.USERF_API_KEY, denyDB, "not authorized to access " + noStore,
+			http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Have the metadata, and the error for noFV, in the cache. With
+			// access, the errors tell what is wrong with the request.
+			key := testdbs.USERA_API_KEY
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, fullFV, "no_such_key", "age"),
+				"does not belong to the set of primary keys", http.StatusBadRequest)
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, fullFV, "customer_id", "no_such_feature"),
+				"does not exist in the feature view", http.StatusBadRequest)
+			getBatchFeatureStoreResponseWithKey(t, key,
+				batchRequest(useraProject, fullFV, 2),
+				"Length of passed feature", http.StatusBadRequest)
+			featureStoreScanWithKey(t, key, scanRequest(useraProject, fullFV),
+				"not a feature of the feature view", http.StatusBadRequest)
+			getFeatureStoreResponseWithKey(t, key,
+				fsRequest(useraProject, noFV, "customer_id", "age"),
+				"Feature view does not exist", http.StatusBadRequest)
+
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, fullFV, "no_such_key", "age"), tt.message, tt.status)
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, fullFV, "customer_id", "no_such_feature"), tt.message, tt.status)
+			for _, fvName := range []string{fullFV, noFV} {
+				getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+					batchRequest(useraProject, fvName, 2), tt.message, tt.status)
+				featureStoreScanWithKey(t, tt.apiKey,
+					scanRequest(useraProject, fvName), tt.message, tt.status)
+			}
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(useraProject, noFV, "customer_id", "age"), tt.message, tt.status)
+
+			getFeatureStoreResponseWithKey(t, tt.apiKey,
+				fsRequest(noStore, noFV, "customer_id", "age"), tt.noStoreMessage, tt.status)
+			getBatchFeatureStoreResponseWithKey(t, tt.apiKey,
+				batchRequest(noStore, noFV, 2), tt.noStoreMessage, tt.status)
+			featureStoreScanWithKey(t, tt.apiKey,
+				scanRequest(noStore, noFV), tt.noStoreMessage, tt.status)
+		})
+	}
+}
+
 // createFeatureStoreRequest builds a single-entry request for the given FV.
 func createFeatureStoreRequest(fsName string, fvName string, customerID int) *api.FeatureStoreRequest {
 	return feature_store.CreateFeatureStoreRequest(fsName, fvName, 1,

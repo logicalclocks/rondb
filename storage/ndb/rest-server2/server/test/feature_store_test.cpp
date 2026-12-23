@@ -1137,6 +1137,38 @@ TEST_F(FeatureStoreTest, TestUncachedMetadataNeedsApiKey) {
   stop_api_key_cache();
 }
 
+// Without access a request gets neither the metadata nor the error that is in
+// the cache, only that the key was refused.
+TEST_F(FeatureStoreTest, TestCachedMetadataNeedsAccess) {
+  start_api_key_cache();
+  start_fs_cache();
+  ASSERT_NE(g_fs_metadata_cache, nullptr);
+
+  const std::string bad_key = "bad";
+  for (const char *fv_name : {"sample_2", "no_such_fv"}) {
+    char *cache_entry = nullptr;
+    RS_Status auth_status;
+    metadata::FeatureViewMetadataCache_Get(
+      FSDB002, fv_name, 1, nullptr, &auth_status, &cache_entry);
+    ASSERT_NE(cache_entry, nullptr);
+    fs_cache_dec_ref_count(cache_entry);
+    ASSERT_TRUE(is_cached(metadata::getFeatureViewCacheKey(FSDB002, fv_name, 1)));
+
+    auto [data, errorCode] = metadata::FeatureViewMetadataCache_Get(
+      FSDB002, fv_name, 1, &bad_key, &auth_status, &cache_entry);
+    EXPECT_EQ(auth_status.http_code, CLIENT_ERROR) << auth_status.message;
+    EXPECT_EQ(data, nullptr);
+    EXPECT_EQ(errorCode, nullptr) << "The error is that of the API key";
+    // The caller releases the entry also when the key was refused
+    ASSERT_NE(cache_entry, nullptr);
+    EXPECT_EQ(reinterpret_cast<FSCacheEntry*>(cache_entry)->m_ref_count.load(), 1);
+    fs_cache_dec_ref_count(cache_entry);
+  }
+
+  stop_fs_cache();
+  stop_api_key_cache();
+}
+
 // A read of a row that does not exist does not fail execute()
 TEST_F(FeatureStoreTest, TestReadMissingRows) {
   auto [name, status] = GetFeatureStoreName(67);

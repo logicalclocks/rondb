@@ -621,8 +621,9 @@ func Test_Errors(t *testing.T) {
 			http.StatusBadRequest, "featureViewName"},
 		{"feature view not found", NewScanRequest(fsStar, "does_not_exist", 1),
 			http.StatusNotFound, "Feature view does not exist"},
+		// Answered like a feature store that the key has no access to
 		{"feature store not found", NewScanRequest("does_not_exist", fvStar, 1),
-			http.StatusNotFound, "Feature store does not exist"},
+			http.StatusUnauthorized, "not authorized to access does_not_exist"},
 		{"bad filter op", NewScanRequest(fsStar, fvStar, fvVersion).With("filters", map[string]interface{}{"op": "XOR"}),
 			http.StatusBadRequest, ""},
 		{"index on joined fg column", NewScanRequest(fsStar, fvStar, fvVersion).With("index", map[string]interface{}{

@@ -332,12 +332,22 @@ GetFeatureViewMetadata(const std::string &featureStoreName,
                        const std::string &featureViewName,
                        int featureViewVersion);
 
-/* Metadata from the cache, or loaded from RonDB when it is not there. Only a
- * request with a valid API key makes the server load it, and add an entry to
- * the cache: *authStatus is the result of that check, and when it failed both
- * parts of the result are null. The access to the feature view is not checked
- * here, and metadata found in the cache is returned without any check. apiKey
- * is null when API keys are not used. */
+/* Metadata from the cache, or loaded from RonDB when it is not there, for a
+ * request that may read the feature view with its API key. *authStatus is the
+ * result of that check. When it failed both parts of the result are null, and
+ * the response must be that status alone: what the metadata or its error says
+ * is not for the caller to know.
+ *
+ * Metadata is returned only when the key has access to all that the feature
+ * view serves. An error, such as that the feature view does not exist, is
+ * returned only when the key has access to the feature store, and the same is
+ * needed to make the server load the metadata and add an entry to the cache.
+ * A feature store that does not exist is therefore answered like one that the
+ * key has no access to.
+ *
+ * *metadata_cache_entry must be released with fs_cache_dec_ref_count() also
+ * when the check failed, unless it is null. apiKey is null when API keys are
+ * not used, and then nothing is checked. */
 std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
 FeatureViewMetadataCache_Get(const std::string &featureStoreName,
                         const std::string &featureViewName,

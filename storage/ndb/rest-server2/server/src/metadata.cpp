@@ -738,13 +738,22 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
   FSCacheEntry *entry = nullptr;
   auto cache_metadata =
     fs_metadata_cache_get(fvCacheKey, &entry, apiKey == nullptr);
-  if (entry == nullptr && apiKey != nullptr) {
-    *authStatus = authenticate_empty(*apiKey);
+  if (cache_metadata == nullptr && apiKey != nullptr) {
+    // Not in the cache, or an error is. There is no metadata to check the
+    // access with, but the error must not tell a caller without access to the
+    // feature store what exists in it, or whether it exists.
+    TableAccessRequest storeReq;
+    storeReq.db = featureStoreName;
+    storeReq.metadata_only = true;
+    *authStatus =
+      authenticate(*apiKey, std::vector<TableAccessRequest>{storeReq});
     if (authStatus->http_code != HTTP_CODE::SUCCESS) {
-      *metadata_cache_entry = nullptr;
+      *metadata_cache_entry = (char*)entry;
       return {nullptr, nullptr};
     }
-    cache_metadata = fs_metadata_cache_get(fvCacheKey, &entry);
+    if (entry == nullptr) {
+      cache_metadata = fs_metadata_cache_get(fvCacheKey, &entry);
+    }
   }
   *metadata_cache_entry = (char*)entry;
   if (entry == nullptr) {
@@ -772,7 +781,14 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
       return {nullptr, errorCode};
     }
     fs_metadata_update_cache(metadata, entry, nullptr);
-    return {metadata, nullptr};
+    cache_metadata = metadata;
+  }
+  if (apiKey != nullptr) {
+    // Access to the feature store and to every feature group and feature
+    *authStatus = authenticate(*apiKey, *cache_metadata);
+    if (authStatus->http_code != HTTP_CODE::SUCCESS) {
+      return {nullptr, nullptr};
+    }
   }
   return {cache_metadata, nullptr};
 }
