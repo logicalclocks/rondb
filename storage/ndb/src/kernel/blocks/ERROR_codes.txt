@@ -1032,7 +1032,7 @@ CTa = create table, ATr = alter trigger, and so on
 6125: Fail parse (err=9125) in ATr
 6126: Fail parse (err=9126) in BIn
 
-6131: Fail prepare (err=9131) in CTa, DTa, ATa
+6131: Fail prepare (err=9131) in CTa, DTa, ATa, DFg (drop filegroup)
 
 # these have no natural failures in DBDICT
 # use 8033, 4003, 8034 instead

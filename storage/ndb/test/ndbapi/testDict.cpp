@@ -2813,6 +2813,95 @@ int runDropTableSpaceLogFileGroup(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+/**
+ * Drop DEFAULT-TS or DEFAULT-LG in a schema transaction where a create table
+ * after it fails in the prepare phase. All data nodes have then prepared the
+ * drop, and have to abort it.
+ */
+static int abortPreparedFilegroupDrop(NDBT_Context *ctx, NDBT_Step *step,
+                                      bool tablespace) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  NdbRestarter restarter;
+  NdbDictionary::Table tab(*ctx->getTab());
+  tab.setFragmentType(NdbDictionary::Object::FragAllLarge);
+
+  // DBACC refuses to create a fragment, with error 1
+  CHECK3(restarter.insertErrorInNode(restarter.getMasterNodeId(), 3001) == 0,
+         "Failed to insert error 3001");
+
+  int result = NDBT_FAILED;
+  if (pDict->beginSchemaTrans() != 0) {
+    g_err << "beginSchemaTrans: " << pDict->getNdbError() << endl;
+  } else if ((tablespace ? pDict->dropTablespace(
+                               pDict->getTablespace("DEFAULT-TS"))
+                         : pDict->dropLogfileGroup(
+                               pDict->getLogfileGroup("DEFAULT-LG"))) != 0) {
+    g_err << "Drop in the schema transaction: " << pDict->getNdbError() << endl;
+  } else if (pDict->createTable(tab) != 0) {
+    g_err << "createTable in the schema transaction: " << pDict->getNdbError()
+          << endl;
+  } else if (pDict->endSchemaTrans() == 0) {
+    g_err << "The schema transaction did not fail. Error insert 3001 needs a "
+          << "build with error inserts" << endl;
+  } else if (pDict->getNdbError().code != 1) {
+    g_err << "endSchemaTrans: expected error 1, got " << pDict->getNdbError()
+          << endl;
+  } else {
+    result = NDBT_OK;
+  }
+
+  if (pDict->hasSchemaTrans())
+    (void)pDict->endSchemaTrans(NdbDictionary::Dictionary::SchemaTransAbort);
+  if (restarter.insertErrorInAllNodes(0) != 0) {
+    g_err << "Failed to clear error 3001" << endl;
+    result = NDBT_FAILED;
+  }
+  return result;
+}
+
+int runDropFilegroupAbortPrepare(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  NdbRestarter restarter;
+
+  g_info << "Abort a prepared drop of a tablespace" << endl;
+  if (abortPreparedFilegroupDrop(ctx, step, true) != NDBT_OK)
+    return NDBT_FAILED;
+
+  // TSMAN refuses a new datafile (error 1513) if the tablespace isn't online
+  NdbDictionary::Datafile df;
+  df.setPath("datafile01.dat");
+  df.setSize(1 * 1024 * 1024);
+  df.setTablespace("DEFAULT-TS");
+  CHECK3(pDict->createDatafile(df) == 0, pDict->getNdbError());
+  CHECK3(pDict->dropDatafile(pDict->getDatafile(0, "datafile01.dat")) == 0,
+         pDict->getNdbError());
+
+  // The logfile group can only be dropped when no tablespace uses it
+  CHECK3(pDict->dropTablespace(pDict->getTablespace("DEFAULT-TS")) == 0,
+         pDict->getNdbError());
+
+  g_info << "Abort a prepared drop of a logfile group" << endl;
+  if (abortPreparedFilegroupDrop(ctx, step, false) != NDBT_OK)
+    return NDBT_FAILED;
+
+  // A data node refuses to return an undo file (error 785) that is still
+  // marked as dropped by a schema transaction
+  const char *undofiles[] = {"undofile01.dat", "undofile02.dat"};
+  for (int i = 0; i < restarter.getNumDbNodes(); i++) {
+    const int nodeId = restarter.getDbNodeId(i);
+    for (const char *path : undofiles) {
+      NdbDictionary::Undofile uf = pDict->getUndofile(nodeId, path);
+      CHECK3(strcmp(uf.getPath(), path) == 0,
+             "Undo file " << path << " in node " << nodeId << ": "
+                          << pDict->getNdbError());
+    }
+  }
+
+  CHECK3(pDict->dropLogfileGroup(pDict->getLogfileGroup("DEFAULT-LG")) == 0,
+         pDict->getNdbError());
+  return NDBT_OK;
+}
+
 int runCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = GETNDB(step);
 
@@ -12017,6 +12106,16 @@ TESTCASE("CreateTablespace",
          "Create a table space where a dict participant"
          " fails to create log buffer") {
   INITIALIZER(runCreateTablespace);
+}
+TESTCASE("DropFilegroupAbortPrepare",
+         "Abort a schema transaction after the drop of a tablespace, and of a "
+         "logfile group, has been prepared") {
+  INITIALIZER(runWaitStarted);
+  INITIALIZER(runDropDDObjects);
+  INITIALIZER(runCreateLogfileGroup);
+  INITIALIZER(runCreateLogFileGroupTableSpace);
+  STEP(runDropFilegroupAbortPrepare);
+  FINALIZER(runDropDDObjects);
 }
 TESTCASE("CreateDiskTable", "") { INITIALIZER(runCreateDiskTable); }
 TESTCASE("FailAddFragment",

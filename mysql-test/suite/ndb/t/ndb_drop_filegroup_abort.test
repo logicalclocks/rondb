@@ -1,0 +1,76 @@
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+--echo #
+--echo # RONDB-1192: Aborting a schema transaction after a DROP TABLESPACE or
+--echo # a DROP LOGFILE GROUP is prepared stops the data nodes
+--echo #
+
+# Error insert 6131 makes the drop fail in all data nodes at the end of its
+# prepare phase. All data nodes then have to abort a prepared drop.
+
+CREATE LOGFILE GROUP lg1
+ADD UNDOFILE 'undofile01.dat'
+INITIAL_SIZE 4M
+UNDO_BUFFER_SIZE 1M
+ENGINE NDB;
+
+ALTER LOGFILE GROUP lg1
+ADD UNDOFILE 'undofile02.dat'
+INITIAL_SIZE 4M
+ENGINE NDB;
+
+CREATE TABLESPACE ts1
+ADD DATAFILE 'datafile01.dat'
+USE LOGFILE GROUP lg1
+INITIAL_SIZE 16M
+ENGINE NDB;
+
+--echo # Tablespace
+
+# Only a tablespace without datafiles can be dropped
+ALTER TABLESPACE ts1 DROP DATAFILE 'datafile01.dat';
+
+--exec $NDB_MGM -e "all error 6131" > /dev/null
+--error ER_DROP_FILEGROUP_FAILED
+DROP TABLESPACE ts1;
+SHOW WARNINGS;
+--exec $NDB_MGM -e "all error 0" > /dev/null
+
+# The tablespace remains. A datafile can only be added if the tablespace is
+# online again in all data nodes.
+ALTER TABLESPACE ts1 ADD DATAFILE 'datafile02.dat' INITIAL_SIZE 16M;
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT NOT NULL
+) TABLESPACE ts1 STORAGE DISK ENGINE = NDB;
+INSERT INTO t1 VALUES (1,1), (2,2), (3,3);
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+# Without the error the tablespace can be dropped
+ALTER TABLESPACE ts1 DROP DATAFILE 'datafile02.dat';
+DROP TABLESPACE ts1;
+
+--echo # Logfile group
+
+--exec $NDB_MGM -e "all error 6131" > /dev/null
+--error ER_DROP_FILEGROUP_FAILED
+DROP LOGFILE GROUP lg1 ENGINE NDB;
+SHOW WARNINGS;
+--exec $NDB_MGM -e "all error 0" > /dev/null
+
+# The logfile group remains. The size of an undo file comes from the data
+# nodes, which do not return a file that is still marked as dropped.
+SELECT FILE_NAME, INITIAL_SIZE FROM INFORMATION_SCHEMA.FILES
+WHERE ENGINE = 'ndbcluster' AND FILE_TYPE = 'UNDO LOG'
+ORDER BY FILE_NAME;
+ALTER LOGFILE GROUP lg1
+ADD UNDOFILE 'undofile03.dat'
+INITIAL_SIZE 4M
+ENGINE NDB;
+
+# Without the error the logfile group can be dropped
+DROP LOGFILE GROUP lg1 ENGINE NDB;
+SELECT COUNT(*) FROM INFORMATION_SCHEMA.FILES
+WHERE ENGINE = 'ndbcluster';
