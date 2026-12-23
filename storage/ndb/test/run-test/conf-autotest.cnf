@@ -213,7 +213,7 @@ TimeBetweenWatchDogCheckInitial=60000
 [cluster_config.3node_18cpus]
 ndb_mgmd = CHOOSE_host1
 ndbd = CHOOSE_host2,CHOOSE_host3,CHOOSE_host4
-ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1
+ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1,
 
 NoOfReplicas = 3
 DataMemory = 500M
@@ -249,7 +249,7 @@ TimeBetweenWatchDogCheckInitial=60000
 [cluster_config.4node_4cpus]
 ndb_mgmd = CHOOSE_host1
 ndbd = CHOOSE_host2,CHOOSE_host3,CHOOSE_host4,CHOOSE_host5
-ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1
+ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1,
 
 NoOfReplicas = 4
 DataMemory = 400M
@@ -321,7 +321,7 @@ TimeBetweenWatchDogCheckInitial=60000
 [cluster_config.6node_2ng_4cpus]
 ndb_mgmd = CHOOSE_host1
 ndbd = CHOOSE_host2,CHOOSE_host3,CHOOSE_host4,CHOOSE_host5,CHOOSE_host6,CHOOSE_host1
-ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1
+ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1,
 
 NoOfReplicas = 3
 DataMemory = 500M
@@ -387,7 +387,7 @@ Nodegroup=2
 [cluster_config.8node_2ng_2cpus]
 ndb_mgmd = CHOOSE_host1
 ndbd = CHOOSE_host2,CHOOSE_host3,CHOOSE_host4,CHOOSE_host5,CHOOSE_host6,CHOOSE_host1,CHOOSE_host7,CHOOSE_host8
-ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1
+ndbapi= CHOOSE_host1,CHOOSE_host1,CHOOSE_host1,
 
 NoOfReplicas = 3
 DataMemory = 500M
@@ -423,7 +423,7 @@ TimeBetweenWatchDogCheckInitial=60000
 [cluster_config.2node2mgm]
 ndb_mgmd = CHOOSE_host1,CHOOSE_host6
 ndbd = CHOOSE_host2,CHOOSE_host3
-ndbapi= CHOOSE_host1,,
+ndbapi= CHOOSE_host1,,,
 
 NoOfReplicas = 2
 DataMemory = 500M
