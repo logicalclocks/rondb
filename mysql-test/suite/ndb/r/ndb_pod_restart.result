@@ -2,6 +2,8 @@
 ok
 # SIGTERM to a data node that is starting
 ok
+# SIGTERM to a data node that has just been created
+ok
 # SIGKILL to a data node in the middle of its graceful stop
 ok
 # SIGKILL to a data node while one in the other node group is stopping

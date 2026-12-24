@@ -1,0 +1,7 @@
+# SIGTERM at random times
+ok
+# Confirmed writes that are lost
+SELECT COUNT(*) AS lost FROM pod_committed c LEFT JOIN t1 ON t1.id = c.id WHERE t1.id IS NULL OR t1.v < c.v;
+lost
+0
+# ndb_assert_frag_replica_consistency: PASS for test.t1 (all fragments identical on 2 replicas)
