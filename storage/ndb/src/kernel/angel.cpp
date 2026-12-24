@@ -993,7 +993,10 @@ void angel_run(const char *progname, const Vector<BaseString> &original_args,
     if (error_exit &&  // Only check startup failure if ndbd exited uncontrolled
         child_sphase > 0 &&  // Received valid startphase info from child
         child_sphase <= STARTUP_FAILURE_SPHASE) {
-      if (++failed_startups_counter >= config_max_start_fail_retries) {
+      failed_startups_counter++;
+      // MaxStartFailRetries = 0 means that there is no limit
+      if (config_max_start_fail_retries != 0 &&
+          failed_startups_counter >= config_max_start_fail_retries) {
         g_eventLogger->alert(
             "Angel detected too many startup failures(%d), "
             "not restarting again",
