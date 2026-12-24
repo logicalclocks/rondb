@@ -822,7 +822,8 @@ void Restore::lcp_create_ctl_open(Signal *signal, FilePtr file_ptr) {
 
   FsOpenReq *req = (FsOpenReq *)signal->getDataPtrSend();
   req->userReference = reference();
-  req->fileFlags = FsOpenReq::OM_WRITEONLY | FsOpenReq::OM_CREATE;
+  /* Read-write: an existing file is opened through its header read. */
+  req->fileFlags = FsOpenReq::OM_READWRITE | FsOpenReq::OM_CREATE;
 
   req->userPointer = file_ptr.i;
 
@@ -841,6 +842,22 @@ void Restore::lcp_create_ctl_open(Signal *signal, FilePtr file_ptr) {
 }
 
 void Restore::lcp_create_ctl_done_open(Signal *signal, FilePtr file_ptr) {
+#ifdef ERROR_INSERT
+  /**
+   * Backup's error range: Restore has none. TAMPER_ORD reaches BACKUP only,
+   * never QBACKUP, which is c_backup in a query block, so read BACKUP's.
+   */
+  Backup *ldm_backup = m_is_query_block
+                           ? (Backup *)globalData.getBlock(BACKUP, 1)
+                           : c_backup;
+  if (ldm_backup != nullptr && ldm_backup->getErrorInsertValue() == 10062) {
+    g_eventLogger->info(
+        "Error insert 10062: crash between the open and the write of the"
+        " LCP control file 0 of tab(%u,%u)",
+        file_ptr.p->m_table_id, file_ptr.p->m_fragment_id);
+    progError(__LINE__, NDBD_EXIT_ERROR_INSERT, __FILE__);
+  }
+#endif
   struct BackupFormat::LCPCtlFile *lcpCtlFilePtr =
       (struct BackupFormat::LCPCtlFile *)&m_lcp_ctl_file_data[0][0];
 
@@ -1072,6 +1089,16 @@ void Restore::lcp_remove_old_file_done(Signal *signal, FilePtr file_ptr) {
         }
         lcp_remove_old_file(signal, file_ptr, file_ptr.p->m_remove_data_file_no,
                             false);
+      } else if (file_ptr.p->m_used_ctl_file_no == Uint32(~0) &&
+                 file_ptr.p->m_remove_ctl_file_no == 0 &&
+                 file_ptr.p->m_damaged_ctl_file_no != 0) {
+        /**
+         * Control file 0 is written next. Removing it first would let a
+         * crash between its create and its write leave an empty file that
+         * reads as damaged. The create writes over it in place instead.
+         */
+        jam();
+        lcp_create_ctl_open(signal, file_ptr);
       } else {
         jam();
         file_ptr.p->m_status = File::REMOVE_LCP_CTL_FILE;
@@ -1154,7 +1181,13 @@ void Restore::open_ctl_file_done_ref(Signal *signal, FilePtr file_ptr) {
        * LCP is safe yet by calling sync_lsn. In this case we can even have
        * a case where DIH thinks we have completed an LCP but we haven't
        * actually done so yet.
+       *
+       * A damaged control file kept under a DIH checkpoint means a synced
+       * checkpoint was lost: stop with the files kept rather than start
+       * the fragment empty.
        */
+      ndbrequire(!(file_ptr.p->m_damaged_ctl_file_no != Uint32(~0) &&
+                   file_ptr.p->m_dih_lcp_no != ZNIL));
       if (file_ptr.p->m_upgrade_case) {
         jam();
         DEB_RES(("(%u)Case 4 with upgrade discovered", instance()));
@@ -1402,17 +1435,15 @@ void Restore::read_ctl_file_done(Signal *signal, FilePtr file_ptr,
      * as we close it.
      */
     jam();
-    ndbassert(bytesRead == 0);
     ndbrequire(!file_ptr.p->m_found_not_restorable);
-    close_file(signal, file_ptr, true);
+    close_damaged_ctl_file(signal, file_ptr);
     return;
   }
   if (!c_backup->convert_ctl_page_to_host(lcpCtlFilePtr)) {
     /* Invalid file data */
     jam();
-    ndbassert(false);
     ndbrequire(!file_ptr.p->m_found_not_restorable);
-    close_file(signal, file_ptr, true);
+    close_damaged_ctl_file(signal, file_ptr);
     return;
   }
   if (lcpCtlFilePtr->MaxGciWritten == 0 &&
@@ -1462,7 +1493,7 @@ void Restore::read_ctl_file_done(Signal *signal, FilePtr file_ptr,
         file_ptr.p->m_table_id, file_ptr.p->m_fragment_id,
         file_ptr.p->m_ctl_file_no);
     ndbrequire(!file_ptr.p->m_found_not_restorable);
-    close_file(signal, file_ptr, true);
+    close_damaged_ctl_file(signal, file_ptr);
     return;
   }
 
@@ -1717,6 +1748,16 @@ void Restore::close_ctl_file_done(Signal *signal, FilePtr file_ptr) {
        * now.
        */
       DEB_RES(("(%u)Case 2 discovered, start_restore_lcp", instance()));
+      if (file_ptr.p->m_damaged_ctl_file_no != Uint32(~0)) {
+        jam();
+        ndbrequire(file_ptr.p->m_damaged_ctl_file_no !=
+                   file_ptr.p->m_used_ctl_file_no);
+        file_ptr.p->m_remove_ctl_file_no = file_ptr.p->m_damaged_ctl_file_no;
+        file_ptr.p->m_status = File::REMOVE_LCP_CTL_FILE;
+        lcp_remove_old_file(signal, file_ptr,
+                            file_ptr.p->m_remove_ctl_file_no, true);
+        return;
+      }
       start_restore_lcp(signal, file_ptr);
       return;
     }
@@ -1796,6 +1837,7 @@ Uint32 Restore::init_file(const RestoreLcpReq *req, FilePtr file_ptr) {
   file_ptr.p->m_found_not_restorable = false;
   file_ptr.p->m_upgrade_case = true;
   file_ptr.p->m_remove_ctl_file_no = Uint32(~0);
+  file_ptr.p->m_damaged_ctl_file_no = Uint32(~0);
   file_ptr.p->m_remove_data_file_no = Uint32(~0);
   file_ptr.p->m_num_remove_data_files = 0;
   file_ptr.p->m_old_max_files = Uint32(~0);
@@ -2534,6 +2576,29 @@ void Restore::execFSREADCONF(Signal *signal) {
       file_ptr.p->m_status &= ~(Uint32)File::FILE_THREAD_RUNNING;
     }
   }
+}
+
+/**
+ * A damaged control file (wrong length, failed convert or wrong header) is
+ * removed at once only when DIH knows no checkpoint of the fragment: every
+ * row is then in the REDO log. With a DIH checkpoint it is kept, so a start
+ * that finds no usable copy stops with the evidence on disk instead of
+ * starting the fragment empty. A usable copy in the other slot removes it
+ * before the restore starts.
+ */
+void Restore::close_damaged_ctl_file(Signal *signal, FilePtr file_ptr) {
+  g_eventLogger->info(
+      "Damaged LCP control file, tab(%u,%u), CTL file: %u, DIH LCP: %u",
+      file_ptr.p->m_table_id, file_ptr.p->m_fragment_id,
+      file_ptr.p->m_ctl_file_no, file_ptr.p->m_dih_lcp_no);
+  if (file_ptr.p->m_dih_lcp_no == ZNIL) {
+    jam();
+    close_file(signal, file_ptr, true);
+    return;
+  }
+  jam();
+  file_ptr.p->m_damaged_ctl_file_no = file_ptr.p->m_ctl_file_no;
+  close_file(signal, file_ptr);
 }
 
 void Restore::close_file(Signal *signal, FilePtr file_ptr, bool remove_flag) {

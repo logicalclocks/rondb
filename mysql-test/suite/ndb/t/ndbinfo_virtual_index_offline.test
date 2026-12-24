@@ -1,0 +1,26 @@
+--source include/have_ndb.inc
+
+# An index read of an ndbinfo virtual table crashed the server when ndbinfo
+# was offline. An offline table has no scan operation, and the index reads
+# used it. They return no rows, as a table scan does.
+#
+# Each read gives the note that ndbinfo is offline, which is not recorded.
+
+SET @@global.ndbinfo_offline = TRUE;
+
+--disable_warnings
+--echo # A read by key
+SELECT table_name FROM ndbinfo.dictionary_tables WHERE table_id = 1;
+--echo # A read of a key range
+SELECT table_name FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) WHERE table_id > 1;
+--echo # A read in key order, forwards and backwards
+SELECT table_id FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) ORDER BY table_id;
+SELECT table_id FROM ndbinfo.dictionary_tables FORCE INDEX (PRIMARY) ORDER BY table_id DESC;
+--echo # MIN() and MAX()
+SELECT MIN(table_id), MAX(table_id) FROM ndbinfo.dictionary_tables;
+--enable_warnings
+
+SET @@global.ndbinfo_offline = FALSE;
+
+--echo # Online again, a read by key returns its row
+SELECT block_name FROM ndbinfo.blocks WHERE block_number = 245;

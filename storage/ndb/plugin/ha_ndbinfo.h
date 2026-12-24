@@ -42,6 +42,7 @@ class ha_ndbinfo : public handler {
   int open(const char *name, int mode, uint test_if_locked,
            const dd::Table *table_def) override;
   int close(void) override;
+  int reset() override;
 
   int rnd_init(bool scan) override;
   int rnd_end() override;

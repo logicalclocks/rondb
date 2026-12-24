@@ -1,0 +1,44 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE = NDB;
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE = NDB;
+# Read backwards from the id of t3, inclusive
+# Access: Using where; Backward index scan
+table_name
+t3
+t2
+t1
+# Read backwards from the id of t3, exclusive
+table_name
+t2
+t1
+# Read backwards from above the largest id
+table_name
+t3
+t2
+t1
+# Read backwards between the ids of t1 and t3, the first row only
+table_name
+t3
+# MAX() with a bound
+# Access: Select tables optimized away
+at_t3
+1
+below_t3
+1
+at_largest
+1
+at_largest	at_smallest
+1	1
+# Bounds from 2^31 up
+COUNT(*)
+0
+MIN(table_id)
+NULL
+table_name
+table_name
+t3
+t2
+t1
+at_largest
+1
+DROP TABLE t1, t2, t3;

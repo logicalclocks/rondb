@@ -1,0 +1,441 @@
+SET time_zone='+00:00';
+# -------------------------------------------------------
+# DDL: column types and units per second
+# -------------------------------------------------------
+# BIGINT and BIGINT UNSIGNED with units per second
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+SHOW CREATE TABLE d1;
+Table	Create Table
+d1	CREATE TABLE `d1` (
+  `a` int NOT NULL,
+  `ts` bigint DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='NDB_TABLE=TTL=300@ts@1000'
+DROP TABLE d1;
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT UNSIGNED
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1";
+DROP TABLE d1;
+# The largest number of units per second: nanoseconds
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000000000";
+DROP TABLE d1;
+# A BIGINT column must have the units per second
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL on a BIGINT column needs 'Seconds@Column@UnitsPerSecond''
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT UNSIGNED
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL on a BIGINT column needs 'Seconds@Column@UnitsPerSecond''
+# ... from 1 to 1000000000
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@0";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL units per second must be 1 to 1000000000'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000000001";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL units per second must be 1 to 1000000000'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@99999999999999999999999999";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL units per second must be 1 to 1000000000'
+# DATETIME and TIMESTAMP columns must not have them
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts TIMESTAMP NULL
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL units per second is only for a BIGINT column'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts DATETIME
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL units per second is only for a BIGINT column'
+# No other type can be the TTL column, with or without units
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column must be DATETIME/TIMESTAMP/BIGINT'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column must be DATETIME/TIMESTAMP/BIGINT'
+# The units must be a number, and the column must exist
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@10x";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column name must match a real column'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column name must match a real column'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@nosuch@1000";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, column name must match a real column'
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+ts BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=abc@ts@1000";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'Invalid TTL format, use: 'Seconds@Column[@UnitsPerSecond]''
+# A column name can hold a '@'. The text after the first '@' is the
+# column name if the table has such a column: no units here, and a
+# TIMESTAMP column needs none
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+`ts@1000` TIMESTAMP NULL
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+DROP TABLE d1;
+# Otherwise the last '@' starts the units: column t@s, 1000 per second
+CREATE TABLE d1 (
+a INT PRIMARY KEY,
+`t@s` BIGINT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@t@s@1000";
+DROP TABLE d1;
+# -------------------------------------------------------
+# Expiry in milliseconds: BIGINT, BIGINT COLUMN_FORMAT DYNAMIC
+# and BIGINT UNSIGNED
+# -------------------------------------------------------
+CREATE TABLE t_fix (
+a INT,
+ts BIGINT NULL,
+v INT,
+PRIMARY KEY(a)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+CREATE TABLE t_dyn (
+a INT,
+ts BIGINT NULL COLUMN_FORMAT DYNAMIC,
+v INT,
+PRIMARY KEY(a)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+CREATE TABLE t_uns (
+a INT,
+ts BIGINT UNSIGNED NULL,
+v INT,
+PRIMARY KEY(a)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+SHOW CREATE TABLE t_dyn;
+Table	Create Table
+t_dyn	CREATE TABLE `t_dyn` (
+  `a` int NOT NULL,
+  `ts` bigint /*!50606 COLUMN_FORMAT DYNAMIC */ DEFAULT NULL,
+  `v` int DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='NDB_TABLE=TTL=300@ts@1000'
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO t_fix VALUES
+(1, @now_ms - 600000, 10),
+(2, @now_ms, 20),
+(3, NULL, 30),
+(4, @now_ms + 86400000, 40);
+INSERT INTO t_dyn VALUES
+(1, @now_ms - 600000, 10),
+(2, @now_ms, 20),
+(3, NULL, 30),
+(4, @now_ms + 86400000, 40);
+INSERT INTO t_uns VALUES
+(1, @now_ms - 600000, 10),
+(2, @now_ms, 20),
+(3, NULL, 30),
+(4, @now_ms + 86400000, 40);
+INSERT INTO t_fix VALUES (5, -1, 50);
+INSERT INTO t_dyn VALUES (5, -1, 50);
+INSERT INTO t_uns VALUES (5, 0, 50), (6, 18446744073709551615, 60);
+# Scan: only the live and NULL rows are visible
+SELECT a, v FROM t_fix ORDER BY a;
+a	v
+2	20
+3	30
+4	40
+SELECT a, v FROM t_dyn ORDER BY a;
+a	v
+2	20
+3	30
+4	40
+SELECT a, v FROM t_uns ORDER BY a;
+a	v
+2	20
+3	30
+4	40
+6	60
+# PK read: expired rows invisible, live and NULL rows visible
+SELECT a, v FROM t_fix WHERE a = 1;
+a	v
+SELECT a, v FROM t_dyn WHERE a = 1;
+a	v
+SELECT a, v FROM t_uns WHERE a = 1;
+a	v
+SELECT a, v FROM t_fix WHERE a = 2;
+a	v
+2	20
+SELECT a, v FROM t_dyn WHERE a = 2;
+a	v
+2	20
+SELECT a, v FROM t_uns WHERE a = 2;
+a	v
+2	20
+SELECT a, v FROM t_fix WHERE a = 3;
+a	v
+3	30
+SELECT a, v FROM t_dyn WHERE a = 3;
+a	v
+3	30
+SELECT a, v FROM t_uns WHERE a = 3;
+a	v
+3	30
+SELECT a, v FROM t_fix WHERE a = 5;
+a	v
+SELECT a, v FROM t_dyn WHERE a = 5;
+a	v
+SELECT a, v FROM t_uns WHERE a = 5;
+a	v
+SELECT a, v FROM t_uns WHERE a = 6;
+a	v
+6	60
+# UPDATE: expired row not found (0 rows), live row updated (1 row)
+UPDATE t_fix SET v = v + 1 WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t_dyn SET v = v + 1 WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t_uns SET v = v + 1 WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t_fix SET v = v + 1 WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t_dyn SET v = v + 1 WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t_uns SET v = v + 1 WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+# DELETE: expired row not found (0 rows), live row deleted (1 row)
+DELETE FROM t_fix WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+DELETE FROM t_dyn WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+DELETE FROM t_uns WHERE a = 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+DELETE FROM t_fix WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+DELETE FROM t_dyn WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+DELETE FROM t_uns WHERE a = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+SELECT a, v FROM t_fix ORDER BY a;
+a	v
+3	30
+4	40
+SELECT a, v FROM t_dyn ORDER BY a;
+a	v
+3	30
+4	40
+SELECT a, v FROM t_uns ORDER BY a;
+a	v
+3	30
+4	40
+6	60
+# INSERT over an expired row works, over a live row it is a duplicate
+INSERT INTO t_fix VALUES (1, @now_ms, 11);
+INSERT INTO t_fix VALUES (4, @now_ms, 41);
+ERROR 23000: Duplicate entry '4' for key 't_fix.PRIMARY'
+SELECT a, v FROM t_fix ORDER BY a;
+a	v
+1	11
+3	30
+4	40
+INSERT INTO t_dyn VALUES (1, @now_ms, 11);
+INSERT INTO t_dyn VALUES (4, @now_ms, 41);
+ERROR 23000: Duplicate entry '4' for key 't_dyn.PRIMARY'
+SELECT a, v FROM t_dyn ORDER BY a;
+a	v
+1	11
+3	30
+4	40
+INSERT INTO t_uns VALUES (1, @now_ms, 11);
+INSERT INTO t_uns VALUES (4, @now_ms, 41);
+ERROR 23000: Duplicate entry '4' for key 't_uns.PRIMARY'
+SELECT a, v FROM t_uns ORDER BY a;
+a	v
+1	11
+3	30
+4	40
+6	60
+DROP TABLE t_fix, t_dyn, t_uns;
+# -------------------------------------------------------
+# Other units: seconds and nanoseconds. TTL 0
+# -------------------------------------------------------
+CREATE TABLE t_sec (
+a INT PRIMARY KEY,
+ts BIGINT,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1";
+CREATE TABLE t_ns (
+a INT PRIMARY KEY,
+ts BIGINT,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000000000";
+CREATE TABLE t_zero (
+a INT PRIMARY KEY,
+expires BIGINT,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=0@expires@1000";
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+SET @now_s = @now_ms DIV 1000;
+SET @now_ns = @now_ms * 1000000;
+INSERT INTO t_sec VALUES (1, @now_s - 600, 10), (2, @now_s, 20);
+INSERT INTO t_ns VALUES
+(1, @now_ns - 600000000000, 10),
+(2, @now_ns, 20);
+INSERT INTO t_zero VALUES
+(1, @now_ms - 1, 10),
+(2, @now_ms + 86400000, 20);
+SELECT a, v FROM t_sec ORDER BY a;
+a	v
+2	20
+SELECT a, v FROM t_ns ORDER BY a;
+a	v
+2	20
+SELECT a, v FROM t_zero ORDER BY a;
+a	v
+2	20
+# -------------------------------------------------------
+# Inplace ALTER of the TTL seconds and of the units per second
+# -------------------------------------------------------
+# Row 1 of t_sec is 600 seconds old: live again with a TTL of 900
+ALTER TABLE t_sec ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=900@ts@1";
+SELECT a, v FROM t_sec ORDER BY a;
+a	v
+1	10
+2	20
+# Only the units change. The values are seconds: read as milliseconds
+# they are instants in January 1970, so both rows are expired
+ALTER TABLE t_sec ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=900@ts@1000";
+SELECT a, v FROM t_sec ORDER BY a;
+a	v
+# Back to seconds and to a TTL of 300
+ALTER TABLE t_sec ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@ts@1";
+SELECT a, v FROM t_sec ORDER BY a;
+a	v
+2	20
+DROP TABLE t_sec, t_ns, t_zero;
+# -------------------------------------------------------
+# Inplace ALTER between a BIGINT and a TIMESTAMP TTL column
+# -------------------------------------------------------
+CREATE TABLE t_sw (
+a INT PRIMARY KEY,
+ts BIGINT,
+dt TIMESTAMP NULL,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=300@ts@1000";
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO t_sw VALUES
+(1, @now_ms - 600000, NOW(), 10),
+(2, @now_ms, NOW() - INTERVAL 600 SECOND, 20);
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+# TTL on the TIMESTAMP column: no units
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@dt";
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+1	10
+# ... and back on the BIGINT column
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@ts@1000";
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+# TTL off: every row is visible
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+1	10
+2	20
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@ts@1000";
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+# The rules for the units hold for ALTER too
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@ts";
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: TTL on a BIGINT column needs 'Seconds@Column@UnitsPerSecond'. Try ALGORITHM=COPY.
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@dt@1000";
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: TTL units per second is only for a BIGINT column. Try ALGORITHM=COPY.
+ALTER TABLE t_sw ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=300@ts@0";
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: TTL units per second must be 1 to 1000000000. Try ALGORITHM=COPY.
+# Without ALGORITHM the ALTER falls back to a copy, which is refused
+# the same way
+ALTER TABLE t_sw COMMENT="NDB_TABLE=TTL=300@ts";
+ERROR HY000: Table storage engine 'ndbcluster' does not support the create option 'TTL on a BIGINT column needs 'Seconds@Column@UnitsPerSecond''
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+# -------------------------------------------------------
+# The TTL column is found in a comment that has units
+# -------------------------------------------------------
+# It cannot be dropped
+ALTER TABLE t_sw DROP COLUMN ts;
+ERROR 0A000: Dropping the TTL column is not supported. Reason: It's used as the TTL column. Try disable TTL.
+# ... nor renamed while the comment keeps the old name
+ALTER TABLE t_sw RENAME COLUMN ts TO ts_ms;
+ERROR 0A000: Renaming the TTL column without updating the TTL comment is not supported. Reason: It's used as the TTL column. Try renaming it and updating the comment in one ALTER TABLE ... COMMENT='NDB_TABLE=TTL=<seconds>@<new name>' statement.
+# Rename and comment in one statement works (a copying ALTER)
+ALTER TABLE t_sw RENAME COLUMN ts TO ts_ms,
+COMMENT="NDB_TABLE=TTL=300@ts_ms@1000";
+SHOW CREATE TABLE t_sw;
+Table	Create Table
+t_sw	CREATE TABLE `t_sw` (
+  `a` int NOT NULL,
+  `ts_ms` bigint DEFAULT NULL,
+  `dt` timestamp NULL DEFAULT NULL,
+  `v` int DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='NDB_TABLE=TTL=300@ts_ms@1000'
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+# TTL works on the renamed column
+INSERT INTO t_sw VALUES (3, @now_ms - 600000, NOW(), 30);
+INSERT INTO t_sw VALUES (4, @now_ms, NOW(), 40);
+SELECT a, v FROM t_sw ORDER BY a;
+a	v
+2	20
+4	40
+DROP TABLE t_sw;

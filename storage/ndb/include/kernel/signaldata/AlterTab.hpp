@@ -32,8 +32,25 @@
 #define JAM_FILE_ID 72
 
 struct AlterTabReq {
+  /*
+   * The first SignalLengthTransImpl words are what DBDICT sends between the
+   * nodes as part of SCHEMA_TRANS_IMPL_REQ when it parses an alter table.
+   * That signal has up to two sections and is fragmented when the table
+   * definition is large, which leaves room for exactly 12 words here (see
+   * the static_assert at AlterTableRec::g_opInfo in Dbdict.cpp). One more
+   * section does not give more room: a section takes two of the 25 words
+   * in a fragmented signal.
+   *
+   * The TTL and ring buffer words come after them. Each DBDICT sets them
+   * from the table definition it parses, which is the same in all nodes,
+   * and they are sent only within a node: the TTL seconds and column in
+   * every signal, the other words to DBLQH and DBTUP with the prepare of
+   * an alter that changes them.
+   */
+  static constexpr Uint32 SignalLengthTransImpl = 12;
   static constexpr Uint32 SignalLength = 14;
-  static constexpr Uint32 SignalLengthWithRingBuffer = 17;
+  static constexpr Uint32 SignalLengthWithRingBuffer = 18;
+  static constexpr Uint32 SignalLengthWithTTLUnits = 15;
 
   enum RequestType {
     AlterTablePrepare = 0,  // Prepare alter table
@@ -68,6 +85,8 @@ struct AlterTabReq {
 
   Uint32 ttlSec;
   Uint32 ttlColumnNo;
+
+  Uint32 ttlUnitsPerSec;  // 0 unless the TTL column is a BIGINT
 
   Uint32 ringBufferSize;
   Uint32 ringIdxColumnNo;

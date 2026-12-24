@@ -22,7 +22,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
-Next QMGR 965
+Next QMGR 966
 Next NDBCNTR 1030
 Next NDBFS 2002
 Next DBACC 3007
@@ -301,15 +301,15 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       B2.7): a closing query takes its ready CTEs out of CTE_READY, and the
       walk must stop at its next slice.  While set; cleared by the test.
 Next DBLQH 5174
-Next DBDICT 6229
+Next DBDICT 6230
 Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8325 (RonDB)
 Next TRPMAN 9007
-Next CMVMI 9993              Note: CMVMI grows downwards
+Next CMVMI 9991              Note: CMVMI grows downwards
 Next TRPMAN 9007 // Ndb numbers
 Next TRPMAN 9501 // RonDB numbers
-Next BACKUP 10074
+Next BACKUP 10076
 Next PGMAN 11010
 Next DBTUX 12011
 Next SUMA 13063
@@ -557,6 +557,11 @@ QMGR
 964:  Starting node does not send CM_NODEINFOREQ, so the president aborts
       its inclusion with CM_ADD(Abort) after 10 seconds, as for a node
       without connections to the cluster nodes
+965:  Handle the failure of the API node given as extra value two seconds
+      late, once. Each data node sees the failure of an API node on its
+      own. With this a data node handles the failure of an arbitrator
+      that exits after the ARBIT_PREPREQ that the president sends when it
+      gets ARBIT_STOPREP from that arbitrator, and not before it
 
 ERROR CODES FOR TESTING NODE FAILURE, FAILURE IN COPY FRAGMENT PROCESS:
 -----------------------------------------------------------------------
@@ -644,6 +649,16 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
 5107: Cause SimulatedBlock::allocChunks() to return chunks with gaps
 5108: Cause request to fail with error 1218 SendBuffer overload (temp error)
 5109: Delay on handling BACKUP_FRAGMENT_CONF during an ALTER table operation
+5115: As 5109, but only while the LCP is at a fragment of the table whose
+      id is the extra value ("all error 5115 <table id>"). Holds the LCP at
+      that table by delaying BACKUP_FRAGMENT_CONF, so that the commit of an
+      ALTER TABLE that adds a column to the table has to wait for the LCP
+      (Dblqh::handleLCPSurfacing). Logs "Delaying BACKUP_FRAGMENT_CONF for
+      table" and "Resumed the ALTER TABLE commit that waited for the LCP"
+      in the node log. An LQH instance clears the error when it has resumed
+      a waiting commit, the other instances keep it until "all error 0".
+      (5115 is free on 26.10 as well.)
+
 5113: Timing only: slow down the NR copy fragment scan of TTL-table
       fragments (~10 ms per copy row, armed on the LIVE node) and log
       per-fragment copy start/complete like 5714. Used to make the
@@ -947,6 +962,15 @@ TRPMAN
 
 CMVMI
 -----
+9992: The node is to get signals from other nodes to blocks that it does not
+      have. It drops them, as a build without ndbassert always does. With
+      no such error insert a build with ndbassert stops the node for such a
+      signal, as for a failed ndbassert. Read in signal_with_no_block() in
+      mt.cpp
+9993: Send ARBIT_CHOOSEREQ with one section to block API_CLUSTERMGR in the
+      node given as extra value. No data node has that block. Another data
+      node drops the signal, the node itself (its own node id or 0) stops
+      with a send signal error
 9998: Enter endless loop (trigger watchdog)
 9999: Crash system immediately
 
@@ -1105,6 +1129,8 @@ Backup Stuff:
 10058: In a participant node abort BACKUP_FRAGMENT_REQ by
        sending execBACKUP_FRAGMENT_REF to master
 10061: Enable error insert 10030 (Backup log buffer o/flow) during scanning
+10062: Restore crashes between the open and the write of LCP control
+       file 0 that it creates (Case 4 and Case 5)
 10064: As 10045, but without crash insertion, so the LCP data file
        append error takes the real error-handling path while the scan
        still owns the file
@@ -1289,6 +1315,8 @@ Dbdict:
 6222 Delay CREATE_HASH_MAP_REQ indefinitely
 6223 Only send SCHEMA_TRANS_IMPL_REQ to self preparatory to crashing
 6228 Exercise SUB_START_REQ signal handler version compatibility
+6229 Delay GET_TABINFOREQ processing indefinitely for an index by its
+     internal name (sys/def/<table id>/<index name>) only
 
 Dbtup:
 4014 - handleInsert - Out of undo buffer

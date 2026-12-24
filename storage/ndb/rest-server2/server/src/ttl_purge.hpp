@@ -97,6 +97,9 @@ struct TTLTableMetrics {
   Int32 table_id = 0;
   Uint32 ttl_sec = 0;
   Uint32 ttl_column_no = 0;
+  // Units per second of a BIGINT TTL column, which holds units since 1970.
+  // 0 when the TTL column is a DATETIME or TIMESTAMP.
+  Uint32 ttl_units_per_sec = 0;
   Uint32 current_partition = 0;
   Uint32 partition_count = 0;
   Uint32 current_batch_size = 0;
@@ -223,6 +226,9 @@ class TTLPurger {
     Int32 table_id = 0;
     Uint32 ttl_sec = 0;
     Uint32 col_no = 0;
+    // Units per second of a BIGINT TTL column, 0 for DATETIME and TIMESTAMP
+    // (NdbDictionary::Table::getTTLUnitsPerSec)
+    Uint32 units_per_sec = 0;
     Uint32 part_id = {0};                       // Only valid in local ttl cache
     Uint32 batch_size = {kDefaultMinBatchSize}; // Only valid in local ttl cache
     bool part_id_offset_applied = {false};      // Only valid in local ttl cache
@@ -353,7 +359,7 @@ class TTLPurger {
   void RemoveDBTableMetrics(const std::string& db);     // All tables in db
   // Update TTL fields in table_metrics_ (for immediate API visibility on ALTER)
   void UpdateTableMetricsTTL(const std::string& key, Uint32 ttl_sec,
-                             Uint32 ttl_col_no);
+                             Uint32 ttl_col_no, Uint32 ttl_units_per_sec);
 };
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_TTL_PURGE_HPP_

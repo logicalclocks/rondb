@@ -1,0 +1,38 @@
+#
+# ALTER TABLE with no free table object id fails with 707 and leaves the
+# data nodes running
+#
+CREATE TABLE t0 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+INSERT INTO t0 VALUES (1,1),(2,2);
+# One id left: the index takes it, and none is left to alter the table
+DROP TABLE f1;
+CREATE TABLE one (a INT, PRIMARY KEY (a) USING HASH) ENGINE=NDB;
+ALTER TABLE t0 ADD INDEX ib(b);
+ERROR HY000: Got error 707 'No more table metadata records (increase MaxNoOfTables)' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1296	Got error 707 'No more table metadata records (increase MaxNoOfTables)' from NDB
+Error	1296	Got error 707 'No more table metadata records (increase MaxNoOfTables)' from NDBCLUSTER
+# A second time, for the data node that became master if the first one died
+ALTER TABLE t0 ADD INDEX ib(b);
+ERROR HY000: Got error 707 'No more table metadata records (increase MaxNoOfTables)' from NDBCLUSTER
+# No id left
+CREATE TABLE zero (a INT, PRIMARY KEY (a) USING HASH) ENGINE=NDB;
+ALTER TABLE t0 ADD COLUMN c INT NULL COLUMN_FORMAT DYNAMIC, ALGORITHM=INPLACE;
+ERROR HY000: Got error 707 'No more table metadata records (increase MaxNoOfTables)' from NDBCLUSTER
+SELECT * FROM t0 ORDER BY a;
+a	b
+1	1
+2	2
+# With room again the same statement works
+DROP TABLE one, zero;
+ALTER TABLE t0 ADD INDEX ib(b);
+SHOW CREATE TABLE t0;
+Table	Create Table
+t0	CREATE TABLE `t0` (
+  `a` int NOT NULL,
+  `b` int DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  KEY `ib` (`b`)
+) ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE t0;

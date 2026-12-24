@@ -1,0 +1,85 @@
+# ==========================================================================
+# REDO execution of an insert over an expired row of a TTL table that has a
+# disk column and an ordered index.
+#
+# DBACC turns the insert into ZINSERT_TTL when it finds the expired row. The
+# row's disk page is not in the page cache after a restart, so DBLQH takes a
+# real-time break to load it and acquires the fragment lock again in the page
+# callback, now with the operation ZINSERT_TTL. That lock must be the one an
+# insert gets (read key, prepared for write key), since DBTUP upgrades it to
+# write key before it changes the ordered index.
+#
+# Scenario:
+#   1. INSERT row A (id=7), force an LCP so that it holds A, let A expire.
+#   2. INSERT id=7 again as B. It replaces the expired A and goes to the REDO
+#      log after the LCP.
+#   3. System restart: each node restores the LCP (A) and executes the REDO
+#      log (B over A), with A's disk page not in the cache.
+#
+# Correct: the nodes start and B is the row. With the lock taken as plain
+# read key, the data node stops in the REDO execution with error 2301 in
+# Dblqh::handle_upgrade_to_write_key_frag_access.
+# ==========================================================================
+
+--source include/have_ndb.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+
+CREATE LOGFILE GROUP lg_redo
+  ADD UNDOFILE 'lg_redo_undofile.dat'
+  INITIAL_SIZE 16M
+  UNDO_BUFFER_SIZE 1M
+  ENGINE NDB;
+
+CREATE TABLESPACE ts_redo
+  ADD DATAFILE 'ts_redo_datafile.dat'
+  USE LOGFILE GROUP lg_redo
+  INITIAL_SIZE 64M
+  ENGINE NDB;
+
+CREATE TABLE t1 (
+  id      INT PRIMARY KEY,
+  ttl_col DATETIME,
+  data    VARCHAR(20),
+  d       VARCHAR(200) STORAGE DISK
+) TABLESPACE ts_redo, ENGINE=NDB, COMMENT="NDB_TABLE=TTL=5@ttl_col";
+
+--echo # --- row A (id=7), expires 5 s from now
+INSERT INTO t1 VALUES (7, NOW(), 'A', 'disk A');
+
+--echo # --- let A's global checkpoint complete, so that the REDO log the restart
+--echo #     executes starts after A's insert
+--sleep 6
+
+--echo # --- force an LCP that holds A, and wait past A's TTL
+--exec $NDB_MGM -e "all dump 7099" > /dev/null 2>&1
+--sleep 15
+
+--echo # --- INSERT id=7 again: A is expired, so B replaces it, logged in REDO
+INSERT INTO t1 VALUES (7, NOW() + INTERVAL 1 HOUR, 'B', 'disk B');
+SELECT id, data, d FROM t1 WHERE id = 7;
+
+--echo # --- system restart: LCP (A), then REDO (B over A)
+--exec $NDB_MGM -e "all restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --not-started --timeout=90 > /dev/null 2>&1
+--exec $NDB_MGM -e "all start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=180 > /dev/null 2>&1
+
+--let $ttl_restart_table = test.t1
+--source suite/ndb_ttl/include/ttl_wait_after_system_restart.inc
+
+--echo # --- B is the row after the restart
+SELECT id, data, d FROM t1 WHERE id = 7;
+
+SELECT COUNT(*) = 2 AS all_data_nodes_started
+  FROM ndbinfo.nodes WHERE status = 'STARTED';
+
+DROP TABLE t1;
+ALTER TABLESPACE ts_redo DROP DATAFILE 'ts_redo_datafile.dat';
+DROP TABLESPACE ts_redo;
+DROP LOGFILE GROUP lg_redo ENGINE NDB;

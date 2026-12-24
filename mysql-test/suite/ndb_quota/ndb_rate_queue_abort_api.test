@@ -1,5 +1,11 @@
 --source include/have_ndb.inc
 --source include/have_ndb_debug.inc
+# NDBT uses the database TEST_DB. On a case-insensitive file system (macOS)
+# CREATE DATABASE TEST_DB and DROP DATABASE TEST_DB are stored in
+# mysql.ndb_schema under different keys ('TEST_DB' and 'test_db'). A later
+# cluster restart then makes the mysqld re-create TEST_DB, which fails the
+# check of a later test.
+--source include/have_case_sensitive_file_system.inc
 # RONDB-1152: a transaction of a rate-limited database that DBTC aborts as a
 # read rate overflow while operations of the same transaction, queued in the
 # DBTC rate queue, are being re-sent by the queue handler. DBTC lost the

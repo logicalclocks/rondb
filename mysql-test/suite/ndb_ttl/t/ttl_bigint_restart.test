@@ -1,0 +1,154 @@
+--source include/have_ndb.inc
+
+#
+# Node restart and system restart with a BIGINT TTL table.
+#
+# The units per second of a BIGINT TTL column are part of the table
+# definition (DictTabInfo::TTLUnitsPerSec). A starting data node gets the
+# definition from the DBDICT of a running node, and after a system restart
+# every node reads it from its own disk. In both cases the expiry check of
+# the node needs the units: without them it would stop the node at the
+# first row it looks at.
+#
+# Each step makes one node answer alone, or reads after all nodes read the
+# definition from disk, and checks which rows are visible. Rows 1-20 are a
+# day old (expired, the TTL is one hour) and rows 21-40 are a day ahead, so
+# the time the restarts take does not matter. COUNT(*) does not filter on
+# TTL: all checks select the rows.
+#
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+CREATE TABLE test.t1 (
+  a INT PRIMARY KEY,
+  ts BIGINT,
+  v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts@1000";
+
+--echo # 20 expired rows (1-20) and 20 live rows (21-40)
+--disable_query_log
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+DELIMITER |;
+CREATE PROCEDURE fill_rows()
+BEGIN
+  DECLARE i INT DEFAULT 1;
+  WHILE i <= 20 DO
+    INSERT INTO test.t1 VALUES (i, @now_ms - 86400000, 0);
+    INSERT INTO test.t1 VALUES (i + 20, @now_ms + 86400000, 0);
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+CALL fill_rows();
+DROP PROCEDURE fill_rows;
+--enable_query_log
+SELECT a FROM test.t1 ORDER BY a;
+
+--echo # --- restart node 2: it gets the table definition from node 1
+--exec $NDB_MGM -e "2 restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --wait-nodes=2 --not-started --timeout=120 > /dev/null 2>&1
+--exec $NDB_MGM -e "2 start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=300 > /dev/null 2>&1
+
+--echo # --- stop node 1: node 2 answers alone, with the definition it got
+--exec $NDB_MGM -e "1 restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --wait-nodes=1 --not-started --timeout=120 > /dev/null 2>&1
+--disable_query_log
+--disable_result_log
+let $mysql_errno= 1;
+let $counter= 600;
+while ($mysql_errno)
+{
+  --error 0,1296,1297,4009
+  SELECT a FROM test.t1 LIMIT 1;
+  if ($mysql_errno)
+  {
+    if (!$counter)
+    {
+      die Timed out waiting for test.t1 to become queryable;
+    }
+    dec $counter;
+    --sleep 0.1
+  }
+}
+--enable_result_log
+--enable_query_log
+SELECT a FROM test.t1 ORDER BY a;
+--echo # an expired row cannot be updated, a live one can
+UPDATE test.t1 SET v = v + 1 WHERE a = 1;
+SELECT ROW_COUNT();
+UPDATE test.t1 SET v = v + 1 WHERE a = 21;
+SELECT ROW_COUNT();
+
+--echo # --- start node 1 again: it gets the definition from node 2
+--exec $NDB_MGM -e "1 start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=300 > /dev/null 2>&1
+
+--echo # --- stop node 2: node 1 answers alone
+--exec $NDB_MGM -e "2 restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --wait-nodes=2 --not-started --timeout=120 > /dev/null 2>&1
+--disable_query_log
+--disable_result_log
+let $mysql_errno= 1;
+let $counter= 600;
+while ($mysql_errno)
+{
+  --error 0,1296,1297,4009
+  SELECT a FROM test.t1 LIMIT 1;
+  if ($mysql_errno)
+  {
+    if (!$counter)
+    {
+      die Timed out waiting for test.t1 to become queryable;
+    }
+    dec $counter;
+    --sleep 0.1
+  }
+}
+--enable_result_log
+--enable_query_log
+SELECT a FROM test.t1 ORDER BY a;
+--exec $NDB_MGM -e "2 start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=300 > /dev/null 2>&1
+
+--echo # --- system restart: every node reads the definition from disk
+--exec $NDB_MGM -e "all restart -n" > /dev/null 2>&1
+--exec $NDB_WAITER --not-started --timeout=120 > /dev/null 2>&1
+--exec $NDB_MGM -e "all start" > /dev/null 2>&1
+--exec $NDB_WAITER --timeout=300 > /dev/null 2>&1
+--source include/ndb_wait_connected.inc
+--source include/ndb_not_readonly.inc
+--disable_query_log
+--disable_result_log
+let $mysql_errno= 1;
+let $counter= 600;
+while ($mysql_errno)
+{
+  --error 0,1296,1297,4009
+  SELECT a FROM test.t1 LIMIT 1;
+  if ($mysql_errno)
+  {
+    if (!$counter)
+    {
+      die Timed out waiting for test.t1 to become queryable;
+    }
+    dec $counter;
+    --sleep 0.1
+  }
+}
+--enable_result_log
+--enable_query_log
+SELECT a FROM test.t1 ORDER BY a;
+--echo # the TTL line of ndb_desc after the system restart
+--exec $NDB_DESC -d test t1 | grep "^TTL:"
+--echo # an insert over an expired row works, over a live row it is a duplicate
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+INSERT INTO test.t1 VALUES (1, @now_ms + 86400000, 7);
+--error ER_DUP_ENTRY
+INSERT INTO test.t1 VALUES (21, @now_ms + 86400000, 7);
+SELECT a, v FROM test.t1 WHERE a IN (1, 2, 21, 22) ORDER BY a;
+
+DROP TABLE test.t1;

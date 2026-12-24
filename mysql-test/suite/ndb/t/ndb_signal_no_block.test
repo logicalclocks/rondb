@@ -1,0 +1,121 @@
+###############################################################################
+# ndb_signal_no_block
+#
+# A signal to a block, or to an instance of a block, that a data node does
+# not have.
+#
+# A data node got such a signal from itself when QMGR sent ARBIT_CHOOSEREQ
+# to its arbitrator and had none: the signal went to block API_CLUSTERMGR
+# in node 0, and node 0 in a block reference is the own node. A data node
+# can also get such a signal from another node.
+#
+# The thread of a signal is found with no check of the receiver block. The
+# thread that is to execute the signal finds that there is no block for it:
+#
+#   - A signal from another node is dropped, with a line in the node log.
+#     A data node shall not stop for what another node sends.
+#   - In a build with ndbassert, which a build with error inserts is, a
+#     signal from another node instead stops the node as a failed
+#     ndbassert does: no node shall send such a signal, so in a test run
+#     it is an error to find. A test that sends one on purpose sets error
+#     insert 9992 in the node that gets it, which then drops the signal.
+#   - A signal from a block in the node itself stops the node with the
+#     error "Send signal error".
+#
+# The error data of both errors names the signal, the sender and the block
+# number.
+#
+# Error insert 9993 in a data node sends ARBIT_CHOOSEREQ with one section
+# to block API_CLUSTERMGR in the node given as extra value.
+#
+# Node 2 gets the signal that is dropped and node 1 the two that stop the
+# node, so node 2 is never restarted and its log can be read.
+###############################################################################
+--source include/have_ndb.inc
+# The test uses error inserts
+--source include/have_ndb_debug.inc
+
+--echo #
+--echo # A signal from another data node is dropped when a test expects it
+--echo #
+--perl
+  use strict;
+  my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+  my $ndb_mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+  my $tools_output = $ENV{'NDB_TOOLS_OUTPUT'}
+    or die "NDB_TOOLS_OUTPUT not set";
+  my $log = "$vardir/mysql_cluster.1/ndbd.2/ndbd.log";
+
+  sub read_file {
+    my ($name) = @_;
+    open(my $fh, '<', $name) or return '';
+    local $/ = undef;
+    my $text = <$fh>;
+    close($fh);
+    return defined $text ? $text : '';
+  }
+
+  sub mgm {
+    my ($command) = @_;
+    system("$ndb_mgm -e \"$command\" >> $tools_output 2>&1") == 0
+      or die "ndb_mgm failed: $command";
+  }
+
+  # The lines in the log of node 2 for dropped signals of this kind. They
+  # are counted before the signal is sent, so that the test can be repeated.
+  sub dropped_signals {
+    my @lines = (read_file($log) =~ /Dropped a signal from another node, number \d+ in this thread: Signal ARBIT_CHOOSEREQ \(GSN: \d+, Length: 1, Sections: 1\) from node 1 .* to block number 4002 /g);
+    return scalar(@lines);
+  }
+
+  my $dropped = dropped_signals();
+  # Node 2 expects the signal
+  mgm("2 ERROR 9992");
+  # Node 1 sends it
+  mgm("1 ERROR 9993 2");
+
+  my $start = time();
+  while (dropped_signals() == $dropped) {
+    if (time() - $start > 60) {
+      print "Node 2 did not log that it dropped the signal\n";
+      last;
+    }
+    select(undef, undef, undef, 0.2);
+  }
+  print "Node 2 dropped the signal\n" if dropped_signals() > $dropped;
+  mgm("2 ERROR 0");
+EOF
+
+--echo # Node 2 has not stopped with an error
+--error 1
+--file_exists $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.2/ndb_2_error.log
+--exec $NDB_WAITER --timeout=60 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # A signal from another data node stops a node that does not expect it
+--echo #
+--let $nb_sender = 2
+--let $nb_message = Internal program error (failed ndbassert)
+--let $nb_what = a failed ndbassert
+--source suite/ndb/include/ndb_signal_no_block_stop.inc
+
+--echo #
+--echo # A signal from a block in the node itself stops the node
+--echo #
+--let $nb_sender = 1
+--let $nb_message = Send signal error
+--let $nb_what = a send signal error
+--source suite/ndb/include/ndb_signal_no_block_stop.inc
+
+--disable_query_log ONCE
+CALL mtr.add_suppression("cluster disconnect");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Got NDB error");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* missed heartbeat");
+--disable_query_log ONCE
+CALL mtr.add_suppression("Node .* declared dead");
+
+# The output of ndb_mgm and ndb_waiter is in the directory that
+# mysql-test-run.pl checks for files left behind after the test
+--remove_file $NDB_TOOLS_OUTPUT

@@ -65,6 +65,7 @@
 #include "storage/ndb/include/ndb_version.h"
 #include "storage/ndb/include/ndbapi/NdbApi.hpp"
 #include "storage/ndb/include/util/SparseBitmask.hpp"
+#include "storage/ndb/include/util/ttl_expiry.hpp"
 #include "storage/ndb/plugin/ha_ndb_index_stat.h"
 #include "storage/ndb/plugin/ha_ndbcluster_binlog.h"
 #include "storage/ndb/plugin/ha_ndbcluster_cond.h"
@@ -9676,7 +9677,14 @@ void ha_ndbcluster::update_comment_info(THD *thd, HA_CREATE_INFO *create_info,
       add_part_bal = true;
       table_modifiers.set("PARTITION_BALANCE", old_part_bal_str);
       DBUG_PRINT("info", ("added part_bal_str"));
-    } else if (old_part_bal != g_default_partition_balance) {
+    } else if (old_part_bal != g_default_partition_balance &&
+               old_part_bal !=
+                   NdbDictionary::Object::PartitionBalance_Specific) {
+      /*
+       * A table with a specific number of partitions is not refused here:
+       * an inplace alter keeps the number, and a copying alter takes it from
+       * PARTITIONS or MAX_ROWS, as it does when the comment is not changed.
+       */
       const char *default_part_bal_str =
           NdbDictionary::Table::getPartitionBalanceString(
               g_default_partition_balance);
@@ -9909,6 +9917,167 @@ static bool parsePartitionBalance(
     *part_bal = ret;
   }
   return true;
+}
+
+/*
+ * TTL related
+ * The TTL modifier of the table comment:
+ *   TTL=OFF
+ *   TTL=<seconds>@<column>                     DATETIME or TIMESTAMP column
+ *   TTL=<seconds>@<column>@<units per second>  BIGINT column
+ * A BIGINT TTL column holds a number of units since 1970-01-01 00:00 UTC,
+ * and the last part says how many units there are per second: 1000 for
+ * milliseconds, at most TTL_MAX_UNITS_PER_SEC for nanoseconds.
+ *
+ * The reasons below end up in failed_illegal_create_option(), which
+ * takes at most 63 characters.
+ */
+struct Ttl_modifier {
+  bool found;               // the comment has TTL=<seconds>@...
+  bool off;                 // the comment has TTL=OFF
+  Uint32 ttl_sec;
+  std::string column_spec;  // the text after the first '@'
+  std::string column;       // set by splitTTLColumnUnits()
+  Uint32 units_per_sec;     // set by splitTTLColumnUnits(), 0: not given
+};
+
+static const char *ttl_reason_format =
+    "Invalid TTL format, use: 'Seconds@Column[@UnitsPerSecond]'";
+static const char *ttl_reason_max_sec = "The maximum ttl is 4294967039 seconds";
+static const char *ttl_reason_no_column =
+    "Invalid TTL format, column name must match a real column";
+static const char *ttl_reason_disk_column =
+    "TTL column can't be an on-disk column";
+static const char *ttl_reason_units_range =
+    "TTL units per second must be 1 to 1000000000";
+static const char *ttl_reason_data_nodes =
+    "TTL on BIGINT not supported by current data node versions";
+
+/*
+ * TTL related
+ * Parse the TTL modifier up to its column part: OFF, or the seconds and
+ * the text after the first '@'. Returns false, with the reason, when the
+ * modifier is not valid.
+ */
+static bool parseTTL(const NDB_Modifier *mod_ttl, Ttl_modifier *ttl,
+                     const char **reason) {
+  ttl->found = false;
+  ttl->off = false;
+  ttl->ttl_sec = RNIL;
+  ttl->column_spec.clear();
+  ttl->column.clear();
+  ttl->units_per_sec = 0;
+
+  if (!mod_ttl->m_found) return true;
+
+  const std::string value(mod_ttl->m_val_str.str, mod_ttl->m_val_str.len);
+  const std::size_t pos = value.find('@');
+  if (pos == std::string::npos) {
+    if (my_strcasecmp(system_charset_info, value.c_str(), "off") == 0) {
+      ttl->off = true;
+      return true;
+    }
+    *reason = ttl_reason_format;
+    return false;
+  }
+  if (pos == 0) {
+    *reason = ttl_reason_format;
+    return false;
+  }
+  for (std::size_t i = 0; i < pos; i++) {
+    if (value[i] < '0' || value[i] > '9') {
+      *reason = ttl_reason_format;
+      return false;
+    }
+  }
+  // RNIL is the "no TTL" value of the dictionary, so the largest TTL is
+  // RNIL - 1. Stop at the first digit that passes it: the number can have
+  // any length.
+  Uint64 sec = 0;
+  for (std::size_t i = 0; i < pos; i++) {
+    sec = (sec * Uint64(10)) + Uint64(value[i] - '0');
+    if (sec >= Uint64(RNIL)) {
+      *reason = ttl_reason_max_sec;
+      return false;
+    }
+  }
+  ttl->found = true;
+  ttl->ttl_sec = Uint32(sec);
+  ttl->column_spec = value.substr(pos + 1);
+  return true;
+}
+
+/*
+ * TTL related
+ * Split the column part of the TTL modifier into the column name and the
+ * units per second. A column name can hold a '@' ("TTL=10@a@b" names the
+ * column a@b, and always did), so the caller says whether the whole text
+ * is the name of a column of the table. Only when it is not, a last part
+ * "@<digits>" is the units per second. Returns false, with the reason,
+ * when that number is out of range.
+ */
+static bool splitTTLColumnUnits(Ttl_modifier *ttl, bool whole_is_column,
+                                const char **reason) {
+  const std::string &spec = ttl->column_spec;
+  ttl->column = spec;
+  ttl->units_per_sec = 0;
+  if (whole_is_column) return true;
+
+  const std::size_t pos = spec.rfind('@');
+  if (pos == std::string::npos || pos == 0 || (pos + 1) == spec.size()) {
+    return true;  // no units part
+  }
+  for (std::size_t i = pos + 1; i < spec.size(); i++) {
+    if (spec[i] < '0' || spec[i] > '9') {
+      return true;  // no units part
+    }
+  }
+  Uint64 units = 0;
+  for (std::size_t i = pos + 1; i < spec.size(); i++) {
+    units = (units * Uint64(10)) + Uint64(spec[i] - '0');
+    if (units > Uint64(TTL_MAX_UNITS_PER_SEC)) {
+      *reason = ttl_reason_units_range;
+      return false;
+    }
+  }
+  if (units == 0) {
+    *reason = ttl_reason_units_range;
+    return false;
+  }
+  ttl->column = spec.substr(0, pos);
+  ttl->units_per_sec = Uint32(units);
+  return true;
+}
+
+/*
+ * TTL related
+ * Whether a column of this NDB type can be the TTL column with these
+ * units per second (0: none given). Returns nullptr if so, else the
+ * reason.
+ */
+static const char *validateTTLColumnType(Uint32 type, Uint32 units_per_sec) {
+  if (!ttl_column_type_supported(type)) {
+    return "Invalid TTL format, column must be DATETIME/TIMESTAMP/BIGINT";
+  }
+  if (ttl_column_type_is_bigint(type) && units_per_sec == 0) {
+    return "TTL on a BIGINT column needs 'Seconds@Column@UnitsPerSecond'";
+  }
+  if (ttl_column_type_is_date(type) && units_per_sec != 0) {
+    return "TTL units per second is only for a BIGINT column";
+  }
+  assert(ttl_units_per_sec_valid(type, units_per_sec));
+  return nullptr;
+}
+
+/* TTL related: whether the table has a column of this name */
+static bool ttl_table_has_field(const TABLE *table, const std::string &name) {
+  for (uint i = 0; i < table->s->fields; i++) {
+    if (my_strcasecmp(system_charset_info, table->field[i]->field_name,
+                      name.c_str()) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 struct Partition_hash_modifier {
@@ -10385,63 +10554,38 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
   const NDB_Modifier *mod_ttl = table_modifiers.get("TTL");
   bool found_ttl = false;
   uint32_t ttl_sec = RNIL;
-  int64_t ttl_sec_raw = RNIL;
   std::string ttl_column;
   uint32_t ttl_column_no = RNIL;
-  if (mod_ttl->m_found) {
-    ndb_log_info("[TTL_HANDLER_TRACE] [API]find TTL in comment while "
-                 "creating %s.%s: [%lu] %s, start parsing...",
-                  dbname, tabname, mod_ttl->m_val_str.len,
-                  mod_ttl->m_val_str.str);
-    std::string ttl_comment(mod_ttl->m_val_str.str, mod_ttl->m_val_str.len);
-    std::size_t pos = ttl_comment.find('@');
-    if (pos == std::string::npos) {
-      if (!my_strcasecmp(system_charset_info,
-          mod_ttl->m_val_str.str, "off")) {
-        ndb_log_info("[API] TTL = OFF");
-      } else {
-        return create.failed_illegal_create_option(
-            "Invalid TTL format, please use: 'Seconds@Column (uint@string)'");
+  uint32_t ttl_units_per_sec = 0;
+  {
+    Ttl_modifier ttl;
+    const char *ttl_reason = nullptr;
+    if (mod_ttl->m_found) {
+      ndb_log_info("[TTL_HANDLER_TRACE] [API]find TTL in comment while "
+                   "creating %s.%s: [%lu] %s, start parsing...",
+                    dbname, tabname, mod_ttl->m_val_str.len,
+                    mod_ttl->m_val_str.str);
+    }
+    if (!parseTTL(mod_ttl, &ttl, &ttl_reason)) {
+      return create.failed_illegal_create_option(ttl_reason);
+    }
+    if (ttl.off) {
+      ndb_log_info("[API] TTL = OFF");
+    } else if (ttl.found) {
+      if (!splitTTLColumnUnits(
+              &ttl, ttl_table_has_field(table, ttl.column_spec),
+              &ttl_reason)) {
+        return create.failed_illegal_create_option(ttl_reason);
       }
-    } else {
-      if (pos == 0) {
-        return create.failed_illegal_create_option(
-            "Invalid TTL format, please use: 'Seconds@Column (uint@string)'");
-      }
-      for (std::size_t i = 0; i < pos; i++) {
-        if (ttl_comment.at(i) < '0' || ttl_comment.at(i) > '9') {
-          return create.failed_illegal_create_option(
-              "Invalid TTL format, please use: 'Seconds@Column (uint@string)'");
-        }
-      }
-      // A value beyond LLONG_MAX makes std::stoll throw std::out_of_range;
-      // uncaught, that aborts mysqld (any CREATE/ALTER user could crash the
-      // server). The value is already validated as non-empty and all-digits,
-      // so an out-of-range value is the only parse failure to expect here --
-      // treat it as "too large" and reject with the same error as the >= RNIL
-      // check below.
-      try {
-        ttl_sec_raw = std::stoll(std::string(mod_ttl->m_val_str.str, pos));
-      } catch (const std::out_of_range &) {
-        return create.failed_illegal_create_option(
-            "The maximum ttl is 4294967039 seconds");
-      }
-      if (ttl_sec_raw >= RNIL) {
-        return create.failed_illegal_create_option(
-            "The maximum ttl is 4294967039 seconds");
-      } else {
-        ttl_sec = static_cast<uint32_t>(ttl_sec_raw);
-      }
-      ttl_column = ttl_comment.substr(pos + 1);
+      ttl_sec = ttl.ttl_sec;
+      ttl_column = ttl.column;
+      ttl_units_per_sec = ttl.units_per_sec;
+      // The type of the column is checked where the NDB column is made,
+      // see validateTTLColumnType() below.
       for (uint i = 0; i < table->s->fields; i++) {
         Field *const field = table->field[i];
         if (!my_strcasecmp(system_charset_info,
             field->field_name, ttl_column.c_str())) {
-          if (field->real_type() != MYSQL_TYPE_DATETIME2 &&
-              field->real_type() != MYSQL_TYPE_TIMESTAMP2) {
-            return create.failed_illegal_create_option(
-                "Invalid TTL format, column type must be DATETIME/TIMESTAMP");
-          }
           if (field->is_hidden() || !field->stored_in_db) {
             return create.failed_illegal_create_option(
              "Invalid TTL format, column shouldn't be hidden or vitual column");
@@ -10451,14 +10595,18 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
         }
       }
       if (!found_ttl) {
-          return create.failed_illegal_create_option(
-              "Invalid TTL format, column name must match a real column");
+        return create.failed_illegal_create_option(ttl_reason_no_column);
+      }
+      if (ttl_units_per_sec != 0 &&
+          !ndbd_ttl_bigint(ndb->getMinDbNodeVersion())) {
+        return create.failed_illegal_create_option(ttl_reason_data_nodes);
       }
     }
   }
   if (found_ttl) {
-    ndb_log_info("[API]parse TTL successfully: TTL = %u sec, TTL_COLUMN = %s",
-                  ttl_sec, ttl_column.c_str());
+    ndb_log_info("[API]parse TTL successfully: TTL = %u sec, "
+                 "TTL_COLUMN = %s, units per second = %u",
+                 ttl_sec, ttl_column.c_str(), ttl_units_per_sec);
   }
 
   /* Ring Buffer parsing */
@@ -10921,9 +11069,13 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
         if (!my_strcasecmp(system_charset_info,
             col.getName(), ttl_column.c_str())) {
           NdbDictionary::Column* ttl_col = tab.getColumn(col.getName());
+          const char *ttl_type_reason =
+              validateTTLColumnType(ttl_col->getType(), ttl_units_per_sec);
+          if (ttl_type_reason != nullptr) {
+            return create.failed_illegal_create_option(ttl_type_reason);
+          }
           if (ttl_col->getStorageType() == NDBCOL::StorageTypeDisk) {
-            return create.failed_illegal_create_option(
-                "TTL column can't be an on-disk column");
+            return create.failed_illegal_create_option(ttl_reason_disk_column);
           }
           // TTL related
           // ttl_col->getAttrId() here is always RNIL.
@@ -10951,6 +11103,7 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
     assert(ttl_sec <= RNIL && ttl_column_no <= RNIL);
     tab.setTTLSec(ttl_sec);
     tab.setTTLColumnNo(ttl_column_no);
+    tab.setTTLUnitsPerSec(ttl_units_per_sec);
     // assert(tab.isTTLEnabled());
   }
   if (found_ring_buffer) {
@@ -11105,9 +11258,14 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
      * (Wrong fragment count for fully replicated table)
      */
   }
+  // SPECIFIC does not say how many partitions, that comes from PARTITIONS or
+  // max_rows
+  const bool specific_part_bal =
+      part_bal == NdbDictionary::Object::PartitionBalance_Specific;
   if (tab.getFragmentType() == NDBTAB::HashMapPartition &&
       tab.getDefaultNoPartitionsFlag() &&
-      !mod_frags->m_found &&        // Let PARTITION_BALANCE override max_rows
+      // Let PARTITION_BALANCE override max_rows
+      (!mod_frags->m_found || specific_part_bal) &&
       !tab.getFullyReplicated() &&  // Ignore max_rows for fully replicated
       (create_info->max_rows != 0 || create_info->min_rows != 0)) {
     ulonglong rows = create_info->max_rows >= create_info->min_rows
@@ -11132,6 +11290,10 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
     /**
      * Default partitioning
      */
+    if (specific_part_bal) {
+      return create.failed_illegal_create_option(
+          "PARTITION_BALANCE=SPECIFIC needs PARTITIONS or MAX_ROWS");
+    }
     tab.setFragmentCount(0);
     tab.setFragmentData(nullptr, 0);
     tab.setPartitionBalance(part_bal);
@@ -11683,15 +11845,6 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     return HA_ERR_NO_CONNECTION;
 
   NDBDICT *dict = ndb->getDictionary();
-  NDBDICT::List index_list;
-  if (my_strcasecmp(system_charset_info, new_dbname, old_dbname)) {
-    // NOTE! This is backwards compatibility code for preserving the old
-    // index name format during a rename table.
-    // When moving tables between databases the indexes need to be
-    // recreated, save list of indexes before rename to allow
-    // them to be recreated afterwards
-    dict->listIndexes(index_list, *orig_tab);
-  }
 
   // Change current database to that of target table
   const Ndb_dbname_guard dbname_guard(ndb, new_dbname);
@@ -11947,35 +12100,6 @@ int rename_table_impl(THD *thd, Ndb *ndb,
     }
   }
 
-  for (unsigned i = 0; i < index_list.count; i++) {
-    NDBDICT::List::Element &index_el = index_list.elements[i];
-    // NOTE! This is backwards compatibility code for preserving the old
-    // index name format during a rename table, the actual table rename is done
-    // inplace and then these indexes are renamed separately.
-    // Recreate any indexes not stored in the system database
-    if (my_strcasecmp(system_charset_info, index_el.database,
-                      NDB_SYSTEM_DATABASE)) {
-      // Get old index
-      const NdbDictionary::Index *index =
-          dict->getIndexGlobal(index_el.name, *orig_tab);
-      if (!index) {
-        // Could not open the old index, push warning and then skip
-        // create new and drop old index.
-        thd_ndb->push_ndb_error_warning(dict->getNdbError());
-        thd_ndb->push_warning("Failed to move index with old name");
-        assert(false);
-      } else {
-        DBUG_PRINT("info", ("Creating index %s/%s", index_el.database,
-                            index->getName()));
-        // Create the same "old" index on new tab
-        dict->createIndex(*index, new_tab);
-        DBUG_PRINT("info", ("Dropping index %s/%s", index_el.database,
-                            index->getName()));
-        // Drop old index
-        dict->dropIndexGlobal(*index);
-      }
-    }
-  }
   return 0;
 }
 
@@ -12469,6 +12593,7 @@ static void clear_legacy_privilege_table_from_dictionary_cache(
     for (unsigned i = 0; i < index_list.count; i++) {
       const NdbDictionary::Index *index =
           dict->getIndexGlobal(index_list.elements[i].name, *tab);
+      if (index == nullptr) continue;  // RONDB-1183: nothing to remove
       dict->removeIndexGlobal(*index, 1 /*invalidate=true*/);
     }
   }
@@ -17415,12 +17540,15 @@ enum_alter_inplace_result ha_ndbcluster::check_if_supported_inplace_alter(
   const NDB_Modifier *mod_ttl = old_table_modifiers.get("TTL");
   std::string ttl_column = "";
   if (mod_ttl->m_found) {
-    std::string ttl_comment(mod_ttl->m_val_str.str, mod_ttl->m_val_str.len);
-    std::size_t pos = ttl_comment.find('@');
-    if (pos == std::string::npos) {
-      // TODO(Zhao)
-    } else {
-      ttl_column = ttl_comment.substr(pos + 1);
+    // The name of the TTL column, without the units per second that can
+    // follow it. Stays empty, and matches no column, for TTL=OFF.
+    Ttl_modifier old_ttl;
+    const char *ttl_reason = nullptr;
+    if (parseTTL(mod_ttl, &old_ttl, &ttl_reason) && old_ttl.found &&
+        splitTTLColumnUnits(&old_ttl,
+                            ttl_table_has_field(table, old_ttl.column_spec),
+                            &ttl_reason)) {
+      ttl_column = old_ttl.column;
     }
 
     Alter_info *alter_info = ha_alter_info->alter_info;
@@ -17474,20 +17602,23 @@ enum_alter_inplace_result ha_ndbcluster::check_if_supported_inplace_alter(
               // binding and is correctly rejected below.)
               comment_rebinds = true;
             } else {
-              std::string new_ttl_comment(new_mod_ttl->m_val_str.str,
-                                          new_mod_ttl->m_val_str.len);
-              std::size_t at = new_ttl_comment.find('@');
-              if (at == std::string::npos) {
-                if (!my_strcasecmp(system_charset_info,
-                                   new_mod_ttl->m_val_str.str, "off")) {
+              Ttl_modifier new_ttl;
+              const char *new_ttl_reason = nullptr;
+              if (parseTTL(new_mod_ttl, &new_ttl, &new_ttl_reason)) {
+                if (new_ttl.off) {
                   // TTL=OFF: TTL disabled in the same statement
                   comment_rebinds = true;
+                } else if (splitTTLColumnUnits(
+                               &new_ttl,
+                               ttl_table_has_field(altered_table,
+                                                   new_ttl.column_spec),
+                               &new_ttl_reason) &&
+                           !my_strcasecmp(system_charset_info,
+                                          new_ttl.column.c_str(),
+                                          new_field->field_name)) {
+                  // Comment re-bound to the column's new name
+                  comment_rebinds = true;
                 }
-              } else if (!my_strcasecmp(system_charset_info,
-                                        new_ttl_comment.substr(at + 1).c_str(),
-                                        new_field->field_name)) {
-                // Comment re-bound to the column's new name
-                comment_rebinds = true;
               }
             }
           }
@@ -17532,91 +17663,64 @@ bool ha_ndbcluster::inplace_parse_comment(NdbDictionary::Table *new_tab,
       table_modifiers.get("PARTITION_HASH");
 
   const NDB_Modifier *mod_ttl = table_modifiers.get("TTL");
-  int64_t new_ttl_sec_raw = RNIL;
-  uint32_t new_ttl_sec = RNIL;
-  std::string ttl_column;
-  uint32_t new_ttl_column_no = RNIL;
-  if (mod_ttl->m_found) {
-    ndb_log_info("[API]find TTL in comment while "
-                 "creating %s: [%lu] %s, start parsing...",
-                  new_tab->getName(),
-                  mod_ttl->m_val_str.len, mod_ttl->m_val_str.str);
-    std::string ttl_comment(mod_ttl->m_val_str.str, mod_ttl->m_val_str.len);
-    std::size_t pos = ttl_comment.find('@');
-    if (pos == std::string::npos) {
-      if (!my_strcasecmp(system_charset_info,
-          mod_ttl->m_val_str.str, "off")) {
-        ndb_log_info("Disable TTL on table: %s", old_tab->getName());
-        new_tab->setTTLSec(new_ttl_sec);
-        new_tab->setTTLColumnNo(new_ttl_column_no);
-      } else {
-        *reason = "Invalid TTL format, please use: "
-                  "'Seconds@Column (uint@string)'";
+  {
+    Ttl_modifier ttl;
+    const char *ttl_reason = nullptr;
+    if (mod_ttl->m_found) {
+      ndb_log_info("[API]find TTL in comment while "
+                   "altering %s: [%lu] %s, start parsing...",
+                   new_tab->getName(),
+                   mod_ttl->m_val_str.len, mod_ttl->m_val_str.str);
+    }
+    if (!parseTTL(mod_ttl, &ttl, &ttl_reason)) {
+      *reason = ttl_reason;
+      return true;
+    }
+    if (ttl.off) {
+      ndb_log_info("Disable TTL on table: %s", old_tab->getName());
+      new_tab->setTTLSec(RNIL);
+      new_tab->setTTLColumnNo(RNIL);
+      new_tab->setTTLUnitsPerSec(0);
+    } else if (ttl.found) {
+      if (!splitTTLColumnUnits(
+              &ttl, new_tab->getColumn(ttl.column_spec.c_str()) != nullptr,
+              &ttl_reason)) {
+        *reason = ttl_reason;
         return true;
       }
-    } else {
-      if (pos == 0) {
-         *reason = "Invalid TTL format, please use: "
-                  "'Seconds@Column (uint@string)'";
-         return true;
-      }
-      for (std::size_t i = 0; i < pos; i++) {
-        if (ttl_comment.at(i) < '0' || ttl_comment.at(i) > '9') {
-          *reason = "Invalid TTL format, please use: "
-                   "'Seconds@Column (uint@string)'";
-          return true;
-        }
-      }
-      // See ha_ndbcluster::create: a value beyond LLONG_MAX makes std::stoll
-      // throw std::out_of_range; uncaught, that aborts mysqld. The prefix is
-      // already validated as non-empty all-digits, so an out-of-range value is
-      // the only parse failure to expect here -- treat it as "too large".
-      try {
-        new_ttl_sec_raw = std::stoll(std::string(mod_ttl->m_val_str.str, pos));
-      } catch (const std::out_of_range &) {
-        *reason = "The maximum ttl is 4294967039 seconds";
-        return true;
-      }
-      if (new_ttl_sec_raw >= RNIL) {
-          *reason = "The maximum ttl is 4294967039 seconds";
-          return true;
-      } else {
-        new_ttl_sec = static_cast<uint32_t>(new_ttl_sec_raw);
-      }
-      ttl_column = ttl_comment.substr(pos + 1);
-
-      NdbDictionary::Column* ttl_col = new_tab->getColumn(ttl_column.c_str());
+      NdbDictionary::Column *ttl_col = new_tab->getColumn(ttl.column.c_str());
       if (ttl_col == nullptr) {
-        *reason = "Invalid TTL format, column name"
-                 "must match a real column";
+        *reason = ttl_reason_no_column;
         return true;
-      } else if (ttl_col->getType() != NdbDictionary::Column::Type::Datetime2 &&
-                 ttl_col->getType() != NdbDictionary::Column::Type::Timestamp2) {
-        *reason = "Invalid TTL format, column type "
-                 "must be DATETIME/TIMESTAMP";
+      }
+      ttl_reason = validateTTLColumnType(ttl_col->getType(), ttl.units_per_sec);
+      if (ttl_reason != nullptr) {
+        *reason = ttl_reason;
         return true;
-      } else if (ttl_col->getStorageType() ==
-                 NdbDictionary::Column::StorageTypeDisk) {
+      }
+      if (ttl_col->getStorageType() == NdbDictionary::Column::StorageTypeDisk) {
         // Mirror the CREATE-path rejection: checkTTL reads the TTL column
         // without attaching the disk page, so an on-disk TTL column is
-        // unusable. This inplace path validated only the column type.
-        *reason = "TTL column can't be an on-disk column";
+        // unusable.
+        *reason = ttl_reason_disk_column;
         return true;
       }
-      ndb_log_info("[API]parse TTL successfully: TTL = %u sec, "
-                   "TTL_COLUMN = %s",
-          new_ttl_sec, ttl_column.c_str());
-
+      if (ttl.units_per_sec != 0 &&
+          !ndbd_ttl_bigint(ndb->getMinDbNodeVersion())) {
+        *reason = ttl_reason_data_nodes;
+        return true;
+      }
       // TTL related
       // ttl_col->getAttrId() here is always RNIL.
-      new_ttl_column_no = ttl_col->getColumnNo();
-      int ttl_column_id = ttl_col->getAttrId();
-      ndb_log_info("[API]TTL will work on column %s, no: %u, "
-          "id: %d, type: %u",
-          ttl_col->getName(), new_ttl_column_no, ttl_column_id,
-          ttl_col->getType());
-          new_tab->setTTLSec(new_ttl_sec);
-          new_tab->setTTLColumnNo(new_ttl_column_no);
+      const uint32_t new_ttl_column_no = ttl_col->getColumnNo();
+      ndb_log_info("[API]parse TTL successfully: TTL = %u sec, "
+                   "TTL_COLUMN = %s, no: %u, type: %u, "
+                   "units per second = %u",
+                   ttl.ttl_sec, ttl_col->getName(), new_ttl_column_no,
+                   ttl_col->getType(), ttl.units_per_sec);
+      new_tab->setTTLSec(ttl.ttl_sec);
+      new_tab->setTTLColumnNo(new_ttl_column_no);
+      new_tab->setTTLUnitsPerSec(ttl.units_per_sec);
     }
   }
 
@@ -17702,6 +17806,17 @@ bool ha_ndbcluster::inplace_parse_comment(NdbDictionary::Table *new_tab,
   } else if (ndbd_support_partition_balance(ndb->getMinDbNodeVersion()) == 0) {
     *reason = "PARTITION_BALANCE not supported by current data node versions";
     return true;
+  }
+
+  if (part_bal == NdbDictionary::Object::PartitionBalance_Specific &&
+      old_tab->getPartitionBalance() ==
+          NdbDictionary::Object::PartitionBalance_Specific) {
+    /**
+     * The table has a specific number of partitions and stays that way.
+     * SPECIFIC does not say how many, so keep the fragment count and the
+     * hash map that new_tab has from old_tab.
+     */
+    mod_frags = table_modifiers.notfound();
   }
 
   Partition_hash_modifier partition_hash;

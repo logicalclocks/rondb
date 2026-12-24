@@ -104,6 +104,18 @@ MACRO(CREATE_JAR TARGET_ARG)
   # Treat all deprecation warnings as errors (nope, use finalize method now)
   SET(JAVA_ARGS ${JAVA_ARGS} -Xlint:deprecation -Xlint:-options)
 
+  # The class directory is emptied and filled again when a source file
+  # changes. Do the same when the list of source files changes, which is a
+  # change of the CMakeLists.txt calling this macro, and when a jar to merge
+  # is replaced. Otherwise the classes of a removed source file stay in the
+  # class directory and are packed into every jar created after that.
+  SET(CLASS_DIR_DEPENDS ${CMAKE_CURRENT_LIST_FILE})
+  FOREACH(_J ${ARG_MERGE_JARS})
+    GET_FILENAME_COMPONENT(P ${_J} PATH)
+    GET_FILENAME_COMPONENT(N ${_J} NAME_WE)
+    LIST(APPEND CLASS_DIR_DEPENDS ${P}/${N}-${JAVA_NDB_VERSION}.jar)
+  ENDFOREACH()
+
   # Set Java 1.8 as the target version
   SET(_JAVAC_TARGET "8")
   IF(${Java_VERSION} VERSION_LESS 9)
@@ -123,7 +135,7 @@ MACRO(CREATE_JAR TARGET_ARG)
         COMMAND echo \"${JAVA_COMPILE} ${JAVA_ARGS} -d ${TARGET_DIR} -classpath ${classpath_str} ${ARG_BROKEN_JAVAC}\"
         COMMAND ${JAVA_COMPILE} ${JAVA_ARGS} -d ${TARGET_DIR} -classpath "${classpath_str}" ${ARG_BROKEN_JAVAC}
         COMMAND ${CMAKE_COMMAND} -E touch ${MARKER}
-        DEPENDS ${JAVA_FILES}
+        DEPENDS ${JAVA_FILES} ${CLASS_DIR_DEPENDS}
         COMMENT "Building objects for ${TARGET}.jar OUTPUT ${MARKER}"
       )
     ELSE()
@@ -134,7 +146,7 @@ MACRO(CREATE_JAR TARGET_ARG)
         COMMAND echo \"${JAVA_COMPILE} ${JAVA_ARGS} -d ${TARGET_DIR} -classpath ${classpath_str} ${JAVA_FILES}\"
         COMMAND ${JAVA_COMPILE} ${JAVA_ARGS} -d ${TARGET_DIR} -classpath "${classpath_str}" ${JAVA_FILES}
         COMMAND ${CMAKE_COMMAND} -E touch ${MARKER}
-        DEPENDS ${JAVA_FILES}
+        DEPENDS ${JAVA_FILES} ${CLASS_DIR_DEPENDS}
         COMMENT "Building objects for ${TARGET}.jar OUTPUT ${MARKER}"
       )
     ENDIF()
@@ -144,7 +156,7 @@ MACRO(CREATE_JAR TARGET_ARG)
       COMMAND ${CMAKE_COMMAND} -E remove_directory ${BUILD_DIR}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CLASS_DIR}
       COMMAND ${CMAKE_COMMAND} -E touch ${MARKER}
-      DEPENDS ${JAVA_FILES}
+      DEPENDS ${JAVA_FILES} ${CLASS_DIR_DEPENDS}
       COMMENT "No files to compile for ${TARGET}.jar"
     )
   ENDIF()

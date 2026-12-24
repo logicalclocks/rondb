@@ -1,0 +1,155 @@
+# ttl_ring_buffer_bigint.test
+#
+# A ring buffer table with TTL on a BIGINT or BIGINT UNSIGNED column
+# (MAX_ROWS_PER_PK + TTL=<seconds>@<column>@<units per second>).
+#
+# The meta row (ring_idx 0) must never expire: if it does, the ring loses its
+# position. Its TTL column gets the largest value of the column type. This
+# is checked for the first insert into a ring, which inserts the meta row,
+# and for later ones, which update it, with one row and with several rows
+# per INSERT: these write the meta row in different places in the handler.
+#
+# Nothing here waits for a row to expire. With a TTL of one hour, a row from
+# two hours ago is expired and a row from now stays live.
+# ttl_ring_buffer.test has the same for TIMESTAMP and DATETIME, and the
+# other DML.
+
+--source include/have_ndb.inc
+
+SET @now_ms = CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED);
+
+--echo #
+--echo # Case 1: BIGINT in milliseconds, one row per INSERT
+--echo #
+
+CREATE TABLE test.rb_s (
+    client_id INT NOT NULL,
+    ring_idx INT NOT NULL DEFAULT 0,
+    ring_meta VARBINARY(64),
+    ts BIGINT NULL,
+    val VARCHAR(50),
+    PRIMARY KEY (client_id, ring_idx)
+) ENGINE = NDB,
+  COMMENT="NDB_TABLE=TTL=3600@ts@1000,MAX_ROWS_PER_PK=4@ring_idx@ring_meta";
+
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (1, @now_ms - 7200000, 'expired_1');
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts FROM test.rb_s WHERE ring_idx = 0;
+SET ndb_ring_buffer_show_meta = OFF;
+
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (1, @now_ms, 'live_2');
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (1, @now_ms + 86400000, 'future_3');
+SELECT client_id, ring_idx, val FROM test.rb_s WHERE client_id = 1 ORDER BY ring_idx;
+
+# Ring_meta: version 1, next_pos 4, count 3, total_inserts 3
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts, HEX(ring_meta) FROM test.rb_s WHERE client_id = 1 AND ring_idx = 0;
+SET ndb_ring_buffer_show_meta = OFF;
+
+--echo # The ring goes on and overwrites the expired slot 1
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (1, @now_ms, 'live_4');
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (1, @now_ms, 'wrap_5');
+SELECT client_id, ring_idx, val FROM test.rb_s WHERE client_id = 1 ORDER BY ring_idx;
+
+--echo #
+--echo # Case 2: BIGINT in milliseconds, several rows per INSERT
+--echo #
+
+INSERT INTO test.rb_s (client_id, ts, val) VALUES
+    (2, @now_ms - 7200000, 'expired_1'), (2, @now_ms, 'live_2'), (2, @now_ms, 'live_3');
+SELECT client_id, ring_idx, val FROM test.rb_s WHERE client_id = 2 ORDER BY ring_idx;
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts FROM test.rb_s WHERE client_id = 2 AND ring_idx = 0;
+SET ndb_ring_buffer_show_meta = OFF;
+
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (2, @now_ms, 'live_4'), (2, @now_ms, 'wrap_5');
+SELECT client_id, ring_idx, val FROM test.rb_s WHERE client_id = 2 ORDER BY ring_idx;
+
+# Both rings: next_pos 2, count 4, total_inserts 5
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts, HEX(ring_meta) FROM test.rb_s WHERE ring_idx = 0 ORDER BY client_id;
+SET ndb_ring_buffer_show_meta = OFF;
+
+--echo #
+--echo # Case 3: BIGINT UNSIGNED NOT NULL in milliseconds
+--echo #
+
+CREATE TABLE test.rb_u (
+    client_id INT NOT NULL,
+    ring_idx INT NOT NULL DEFAULT 0,
+    ring_meta VARBINARY(64),
+    ts BIGINT UNSIGNED NOT NULL,
+    val VARCHAR(50),
+    PRIMARY KEY (client_id, ring_idx)
+) ENGINE = NDB,
+  COMMENT="NDB_TABLE=TTL=3600@ts@1000,MAX_ROWS_PER_PK=3@ring_idx@ring_meta";
+
+INSERT INTO test.rb_u (client_id, ts, val) VALUES (1, @now_ms - 7200000, 'expired_1');
+INSERT INTO test.rb_u (client_id, ts, val) VALUES
+    (2, @now_ms - 7200000, 'expired_1'), (2, @now_ms, 'live_2');
+SELECT client_id, ring_idx, val FROM test.rb_u ORDER BY client_id, ring_idx;
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts FROM test.rb_u WHERE ring_idx = 0 ORDER BY client_id;
+SET ndb_ring_buffer_show_meta = OFF;
+
+INSERT INTO test.rb_u (client_id, ts, val) VALUES (1, @now_ms, 'live_2');
+INSERT INTO test.rb_u (client_id, ts, val) VALUES (1, @now_ms, 'live_3'), (1, @now_ms, 'wrap_4');
+SELECT client_id, ring_idx, val FROM test.rb_u ORDER BY client_id, ring_idx;
+
+# Ring 1: next_pos 2, count 3, total_inserts 4
+# Ring 2: next_pos 3, count 2, total_inserts 2
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts, HEX(ring_meta) FROM test.rb_u WHERE ring_idx = 0 ORDER BY client_id;
+SET ndb_ring_buffer_show_meta = OFF;
+
+--echo #
+--echo # Case 4: BIGINT in nanoseconds
+--echo #
+
+# Only the largest value of the type will do for the meta row here. The
+# DATETIME maximum stored as a number, 99991231235959, is about 28 hours
+# after 1970-01-01 in this unit, so a meta row with that value is expired.
+CREATE TABLE test.rb_ns (
+    client_id INT NOT NULL,
+    ring_idx INT NOT NULL DEFAULT 0,
+    ring_meta VARBINARY(64),
+    ts BIGINT NOT NULL,
+    val VARCHAR(50),
+    PRIMARY KEY (client_id, ring_idx)
+) ENGINE = NDB,
+  COMMENT="NDB_TABLE=TTL=3600@ts@1000000000,MAX_ROWS_PER_PK=3@ring_idx@ring_meta";
+
+SET @now_ns = CAST(UNIX_TIMESTAMP(NOW(6)) * 1000000000 AS SIGNED);
+INSERT INTO test.rb_ns (client_id, ts, val) VALUES (1, @now_ns - 7200000000000, 'expired_1');
+INSERT INTO test.rb_ns (client_id, ts, val) VALUES (1, @now_ns, 'live_2');
+INSERT INTO test.rb_ns (client_id, ts, val) VALUES (1, @now_ns, 'live_3');
+SELECT client_id, ring_idx, val FROM test.rb_ns ORDER BY client_id, ring_idx;
+
+INSERT INTO test.rb_ns (client_id, ts, val) VALUES (1, @now_ns, 'wrap_4'), (1, @now_ns, 'wrap_5');
+SELECT client_id, ring_idx, val FROM test.rb_ns ORDER BY client_id, ring_idx;
+
+# next_pos 3, count 3, total_inserts 5
+SET ndb_ring_buffer_show_meta = ON;
+SELECT client_id, ring_idx, ts, HEX(ring_meta) FROM test.rb_ns WHERE ring_idx = 0;
+SET ndb_ring_buffer_show_meta = OFF;
+DROP TABLE test.rb_ns;
+
+--echo #
+--echo # Case 5: an ordered index on the TTL column
+--echo #
+
+# The range has the index entries of all rows, also those of the meta rows
+# and of the expired rows. Neither are returned.
+INSERT INTO test.rb_s (client_id, ts, val) VALUES (3, @now_ms - 7200000, 'expired_1');
+CREATE INDEX ttl_index ON test.rb_s (ts);
+SELECT client_id, ring_idx, val FROM test.rb_s FORCE INDEX (ttl_index)
+    WHERE ts > 0 ORDER BY client_id, ring_idx;
+CREATE INDEX ttl_index ON test.rb_u (ts);
+SELECT client_id, ring_idx, val FROM test.rb_u FORCE INDEX (ttl_index)
+    WHERE ts > 0 ORDER BY client_id, ring_idx;
+
+DROP TABLE test.rb_s, test.rb_u;
+
+--echo #
+--echo # Done
+--echo #

@@ -44,7 +44,7 @@ class NdbInfoScanNodes : public NdbInfoScanOperation {
   int execute() override;
   int nextResult() override;
   void initIndex(Uint32) override {}
-  bool seek(NdbInfoScanOperation::Seek, int) override;
+  bool seek(NdbInfoScanOperation::Seek, Uint32) override;
 
   NdbInfoScanNodes(class Ndb_cluster_connection *, const NdbInfo::Table *,
                    Uint32 max_rows, Uint32 max_bytes, Uint32 max_nodes);

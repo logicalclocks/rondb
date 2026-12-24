@@ -1,0 +1,4 @@
+# The same cluster as ndb_lcp_ctl_damaged: one data node with one LDM and one
+# partition, and StopOnError=0, so the angel starts the node again after the
+# stop of test 4.
+!include ndb_lcp_ctl_damaged.cnf

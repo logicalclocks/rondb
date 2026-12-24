@@ -1,0 +1,28 @@
+# Two tables of 40 rows: T_TTL_LCP_ON without TTL, T_TTL_LCP_OFF with
+Running command
+Result of command: 0
+Test program success!
+# --- TTL turned on together with a new column, with the LCP at the table
+all data nodes: the LCP is held at the table
+Running command
+Result of command: 0
+Test program success!
+all data nodes: the ALTER TABLE commit waited for the LCP
+# Every row has expired, and an insert of each key works
+Running command
+Result of command: 0
+Test program success!
+# --- TTL turned off together with a new column, with the LCP at the table
+all data nodes: the LCP is held at the table
+Running command
+Result of command: 0
+Test program success!
+all data nodes: the ALTER TABLE commit waited for the LCP
+# An insert of an existing key is a duplicate and leaves the row as it is
+Running command
+Result of command: 0
+Test program success!
+# Drop the tables
+Running command
+Result of command: 0
+Test program success!

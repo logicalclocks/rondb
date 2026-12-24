@@ -2449,7 +2449,8 @@ NdbIndexOperation *NdbTransaction::getNdbIndexOperation(
     }
     
     if (index == nullptr) {
-      setOperationErrorCodeAbort(4243);
+      // RONDB-1187: 4243 if the index does not exist, else the lookup's error
+      setOperationErrorCodeAbort(theNdb->theDictionary->getNdbError().code);
       return nullptr;
     }
 
