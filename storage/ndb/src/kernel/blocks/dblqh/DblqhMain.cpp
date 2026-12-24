@@ -40153,26 +40153,24 @@ void Dblqh::send_restore_lcp(Signal *signal) {
         req->lcpId = fragptr.p->lcpId[fragptr.p->srChkpnr];
         req->maxGciCompleted = fragptr.p->srStartGci[0] - 1;
       }
+      /**
+       * The local sysfile has a newer GCI than DIH if an earlier node restart
+       * did not complete, since DIH doesn't count the GCIs that the node
+       * saved during that restart.
+       *
+       * It can also have an older one. DIH knows of the last GCI that this
+       * node completed, but the node can have crashed before it wrote that
+       * GCI to its own distributed sysfile. Older versions then wrote the
+       * GCI before that one into the local sysfile when the first local LCP
+       * of the node restart started. The GCI from DIH is safe to use: the
+       * node has reported the REDO log of it as synched to disk, and the
+       * Backup block already used it to decide which LCP files to keep.
+       */
       req->restoreGcpId = crestartNewestGci;
-      if (c_local_sysfile.m_max_restorable_gci > ZUNDEFINED_GCI_LIMIT) {
+      if (c_local_sysfile.m_max_restorable_gci > ZUNDEFINED_GCI_LIMIT &&
+          c_local_sysfile.m_max_restorable_gci > crestartNewestGci) {
         jam();
-        if (c_local_sysfile.m_max_restorable_gci < crestartNewestGci) {
-          g_eventLogger->info(
-              "(%u), tab(%u,%u), lcpNo: %u, "
-              "m_max_restorable_gci: %u, "
-              "crestartNewestGci: %u"
-              ", srStartGci: %u",
-              instance(), fragptr.p->tabRef, fragptr.p->fragId,
-              fragptr.p->srChkpnr, c_local_sysfile.m_max_restorable_gci,
-              crestartNewestGci, fragptr.p->srStartGci[0]);
-          ndbrequire(c_local_sysfile.m_max_restorable_gci >= crestartNewestGci);
-        }
         req->restoreGcpId = c_local_sysfile.m_max_restorable_gci;
-        ndbrequire(c_local_sysfile.m_max_restorable_gci >= crestartNewestGci);
-        if (c_local_sysfile.m_max_restorable_gci > crestartNewestGci) {
-          jam();
-          req->restoreGcpId = c_local_sysfile.m_max_restorable_gci;
-        }
       }
       /**
        * DIH could potentially send a createGci that is newer than
@@ -40885,6 +40883,26 @@ void Dblqh::execSTART_RECREQ(Signal *signal) {
      * We can come here without any START_FRAGREQ being sent.
      */
     send_restore_lcp(signal);
+  }
+  if (is_first_instance() && crestartNewestGci > ZUNDEFINED_GCI_LIMIT) {
+    jam();
+    /**
+     * Tell NDBCNTR which GCI this node is restored to. It writes a GCI into
+     * the local sysfile when the first local LCP starts, and that must not be
+     * older than this one. NDBCNTR only knows the GCI in the distributed
+     * sysfile of this node, which is older if the node crashed after it had
+     * saved the GCI, but before it had written the distributed sysfile.
+     */
+    if (c_local_sysfile.m_max_restorable_gci > ZUNDEFINED_GCI_LIMIT &&
+        c_local_sysfile.m_max_restorable_gci < crestartNewestGci) {
+      jam();
+      g_eventLogger->info(
+          "Local sysfile has GCI %u, but the master knows that this node has "
+          "completed GCI %u, using the latter",
+          c_local_sysfile.m_max_restorable_gci, crestartNewestGci);
+    }
+    signal->theData[0] = crestartNewestGci;
+    sendSignal(NDBCNTR_REF, GSN_RESTORABLE_GCI_REP, signal, 1, JBB);
   }
 }  // Dblqh::execSTART_RECREQ()
 

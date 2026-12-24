@@ -7816,6 +7816,7 @@ void Ndbcntr::execSET_LOCAL_LCP_ID_REQ(Signal *signal)
 }
 
 void Ndbcntr::write_local_sysfile_start_lcp_done(Signal *signal) {
+  CRASH_INSERTION(1030);
   ndbrequire(c_local_sysfile.m_initial_write_local_sysfile_ongoing);
   c_local_sysfile.m_initial_write_local_sysfile_ongoing = false;
   if (!m_copy_fragment_in_progress) {
@@ -7916,7 +7917,10 @@ void Ndbcntr::execWAIT_COMPLETE_LCP_CONF(Signal *signal) {
 void Ndbcntr::execRESTORABLE_GCI_REP(Signal *signal) {
   jamEntry();
   Uint32 gci = signal->theData[0];
-  m_max_completed_gci = gci;
+  if (gci > m_max_completed_gci) {
+    jam();
+    m_max_completed_gci = gci;
+  }
   DEB_LCP(("(%u)max_completed_gci: %u", instance(), gci));
   if (is_ready_to_cut_log_tail()) {
     jam();
