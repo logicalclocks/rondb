@@ -647,12 +647,14 @@ class Ndbcntr : public SimulatedBlock {
     GSS_IN_PROGRESS = 1,     // A stop is under way, whoever asked for it
     GSS_NODE_STARTING = 2,   // Master, and another data node is starting
     GSS_NODE_GROUP_LOST = 3, // The last started node of its node group
-    GSS_ONLY_REPLICA = 4     // The only node of its node group
+    GSS_ONLY_REPLICA = 4     // The only node of its node group, the
+                             // cluster can only stop as a whole
   };
   GracefulStopState get_graceful_stop_state(Signal *signal);
 
  private:
   bool node_groups_survive(Signal *signal, const NdbNodeBitmask &nodes);
+  static bool restart_after_stop(Uint32 requestInfo);
 
   /**
    * The current data-node members that do not support the restart

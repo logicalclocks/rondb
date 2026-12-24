@@ -30022,9 +30022,15 @@ void Dbdih::checkShutdownSync() {
      * boundary, lets choose the next boundary, as is done
      * for WaitGCPReq::CompleteForceStart to ensure that any
      * committed transactions are durable.
+     *
+     * No TC starts to commit a transaction any more. But if a
+     * new epoch is being prepared, transactions can be waiting
+     * for it in the DIVERIFY queues. They are going to commit
+     * in the new epoch, so it has to be saved as well.
      */
     Uint32 safeGCI = Uint32(m_micro_gcp.m_current_gci >> 32);
-    if (m_micro_gcp.m_master.m_state == MicroGcp::M_GCP_COMMIT) {
+    if (m_micro_gcp.m_master.m_state == MicroGcp::M_GCP_PREPARE ||
+        m_micro_gcp.m_master.m_state == MicroGcp::M_GCP_COMMIT) {
       safeGCI = Uint32(m_micro_gcp.m_master.m_new_gci >> 32);
     }
 

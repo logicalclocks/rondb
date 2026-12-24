@@ -4205,13 +4205,43 @@ void Qmgr::request_graceful_shutdown(Signal *signal)
         reason = "no other node of its node group is started";
         break;
       case Ndbcntr::GSS_ONLY_REPLICA:
+      {
         jam();
-        // NoOfReplicas=1, there is no node to wait for
+        if (last_state == state)
+        {
+          jam();
+          return;  // Already requested, NDBCNTR has not begun with it yet
+        }
+        /**
+         * NoOfReplicas=1, there is no node to wait for and the cluster cannot
+         * go on without this node. If this node just went away, the commits
+         * since the last global checkpoint would be lost. So stop the whole
+         * cluster, as SHUTDOWN in the management client does. That saves a
+         * last global checkpoint when no more transactions can commit.
+         *
+         * Only this node is to be stopped, so the other ones restart. They
+         * wait for this node then.
+         *
+         * No time for the applications to move to another node first, there
+         * is none that they could use.
+         */
         g_eventLogger->info("Got SIGTERM and there is no other node in the"
-                            " node group, stopping at once");
-        childReportSignal(15);
-        globalData.theRestartFlag = perform_stop;
+                            " node group, stopping the whole cluster");
+        infoEvent("Got SIGTERM and there is no other node in the node group,"
+                  " stopping the whole cluster");
+        const NdbNodeBitmask nodes = c_clusterNodes;
+        for (Uint32 nodeId = nodes.find_first();
+             nodeId != NdbNodeBitmask::NotFound;
+             nodeId = nodes.find_next(nodeId + 1))
+        {
+          jam();
+          Uint32 requestInfo = 0;
+          StopReq::setSystemStop(requestInfo, true);
+          StopReq::setPerformRestart(requestInfo, nodeId != getOwnNodeId());
+          send_stop_req(signal, nodeId, requestInfo, 0);
+        }
         return;
+      }
     }
     if (reason != nullptr)
     {
@@ -4233,16 +4263,25 @@ void Qmgr::request_graceful_shutdown(Signal *signal)
    * failed since the check above, the stop is given up before it asks for
    * permission.
    */
+  send_stop_req(signal, getOwnNodeId(), 0, 5000);
+}
+
+void Qmgr::send_stop_req(Signal *signal,
+                         NodeId nodeId,
+                         Uint32 requestInfo,
+                         Int32 apiTimeout)
+{
   StopReq* stopReq = (StopReq*)signal->getDataPtrSend();
   stopReq->senderData = 124;
   stopReq->senderRef = RNIL;
-  stopReq->requestInfo = 0;
-  stopReq->apiTimeout = 5000;
+  stopReq->requestInfo = requestInfo;
+  stopReq->apiTimeout = apiTimeout;
   stopReq->transactionTimeout = 1000;
   stopReq->readOperationTimeout = 1000;
   stopReq->operationTimeout = 1000;
   stopReq->singleuser = 0;
-  sendSignal(NDBCNTR_REF, GSN_STOP_REQ, signal, StopReq::SignalLength, JBB);
+  sendSignal(calcNdbCntrBlockRef(nodeId), GSN_STOP_REQ, signal,
+             StopReq::SignalLength, JBB);
 }
 
 /**---------------------------------------------------------------------------

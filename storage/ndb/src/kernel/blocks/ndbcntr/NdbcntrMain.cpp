@@ -4966,6 +4966,17 @@ void Ndbcntr::execRESUME_REQ(Signal *signal) {
   send_node_started_rep(signal);
 }
 
+/**
+ * Should this node start again when it has stopped? Not if it has got SIGTERM
+ * meanwhile, whoever sent that waits for this node to be gone. When all data
+ * nodes of a cluster with NoOfReplicas=1 get SIGTERM, each of them asks the
+ * others to restart, see Qmgr::request_graceful_shutdown().
+ */
+bool Ndbcntr::restart_after_stop(Uint32 requestInfo) {
+  return StopReq::getPerformRestart(requestInfo) &&
+         !globalData.theGracefulShutdownFlag;
+}
+
 void Ndbcntr::execSTOP_REQ(Signal *signal) {
   StopReq *const req = (StopReq *)&signal->theData[0];
   StopRef *const ref = (StopRef *)&signal->theData[0];
@@ -4978,8 +4989,9 @@ void Ndbcntr::execSTOP_REQ(Signal *signal) {
   bool force_flag = StopReq::getForceFlag(req->requestInfo);
 
   if (signal->getNoOfSections() >= 1) {
+    // Not req->senderRef, it is RNIL when nobody waits for an answer
     ndbrequire(ndbd_send_node_bitmask_in_section(
-        getNodeInfo(req->senderRef).m_version));
+        getNodeInfo(refToNode(signal->getSendersBlockRef())).m_version));
     SegmentedSectionPtr ptr;
     SectionHandle handle(this, signal);
     ndbrequire(handle.getSection(ptr, 0));
@@ -4999,7 +5011,7 @@ void Ndbcntr::execSTOP_REQ(Signal *signal) {
      */
     jam();
     const Uint32 reqInfo = req->requestInfo;
-    if (StopReq::getPerformRestart(reqInfo)) {
+    if (restart_after_stop(reqInfo)) {
       jam();
       StartOrd *startOrd = (StartOrd *)&signal->theData[0];
       startOrd->restartInfo = reqInfo;
@@ -5437,15 +5449,8 @@ void Ndbcntr::StopRecord::checkTcTimeout(Signal *signal) {
     jam();
     if (stopReq.getSystemStop(stopReq.requestInfo) || stopReq.singleuser) {
       jam();
-      if (stopReq.singleuser) {
+      if (!stopReq.singleuser) {
         jam();
-        AbortAllReq *req = (AbortAllReq *)&signal->theData[0];
-        req->senderRef = cntr.reference();
-        req->senderData = 12;
-        cntr.sendSignal(DBTC_REF, GSN_ABORT_ALL_REQ, signal,
-                        AbortAllReq::SignalLength, JBB);
-      } else {
-        DEB_NODE_STOP(("WAIT_GCP_REQ ShutdownSync"));
 #ifdef ERROR_INSERT
         if (cntr.ERROR_INSERT_VALUE == 1023) {
           /* Test failure of laggard */
@@ -5461,13 +5466,17 @@ void Ndbcntr::StopRecord::checkTcTimeout(Signal *signal) {
                           GSN_TAMPER_ORD, signal, 1, JBB);
         }
 #endif
-        WaitGCPReq *req = (WaitGCPReq *)&signal->theData[0];
-        req->senderRef = cntr.reference();
-        req->senderData = StopRecord::SR_CLUSTER_SHUTDOWN;
-        req->requestType = WaitGCPReq::ShutdownSync;
-        cntr.sendSignal(DBDIH_REF, GSN_WAIT_GCP_REQ, signal,
-                        WaitGCPReq::SignalLength, JBB);
       }
+      /**
+       * In a system shutdown the last global checkpoint is requested when
+       * DBTC has confirmed that no more transactions commit, see
+       * execABORT_ALL_CONF().
+       */
+      AbortAllReq *req = (AbortAllReq *)&signal->theData[0];
+      req->senderRef = cntr.reference();
+      req->senderData = 12;
+      cntr.sendSignal(DBTC_REF, GSN_ABORT_ALL_REQ, signal,
+                      AbortAllReq::SignalLength, JBB);
     } else if (m_stop_perm != SP_GRANTED) {
       jam();
       /**
@@ -5700,6 +5709,20 @@ void Ndbcntr::execABORT_ALL_CONF(Signal *signal) {
     signal->theData[1] = 1;
     signal->theData[2] = c_stopRec.stopReq.singleUserApi;
     sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 3, JBB);
+  } else if (StopReq::getSystemStop(c_stopRec.stopReq.requestInfo)) {
+    jam();
+    /**
+     * No transaction in this node starts to commit any more. Once all nodes
+     * have come here, the next global checkpoint contains every transaction
+     * that has been confirmed to an application.
+     */
+    DEB_NODE_STOP(("WAIT_GCP_REQ ShutdownSync"));
+    WaitGCPReq *req = (WaitGCPReq *)&signal->theData[0];
+    req->senderRef = reference();
+    req->senderData = StopRecord::SR_CLUSTER_SHUTDOWN;
+    req->requestType = WaitGCPReq::ShutdownSync;
+    sendSignal(DBDIH_REF, GSN_WAIT_GCP_REQ, signal, WaitGCPReq::SignalLength,
+               JBB);
   } else {
     jam();
     DEB_NODE_STOP(("Setting node state to SL_STOPPING_3"));
@@ -5920,7 +5943,7 @@ void Ndbcntr::execWAIT_GCP_CONF(Signal *signal) {
     EXECUTE_DIRECT(QMGR, GSN_NODE_STATE_REP, signal,
                    NodeStateRep::SignalLength);
 
-    if (StopReq::getPerformRestart(c_stopRec.stopReq.requestInfo)) {
+    if (restart_after_stop(c_stopRec.stopReq.requestInfo)) {
       jam();
       StartOrd *startOrd = (StartOrd *)&signal->theData[0];
       startOrd->restartInfo = c_stopRec.stopReq.requestInfo;

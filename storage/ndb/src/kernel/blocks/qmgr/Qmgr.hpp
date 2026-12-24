@@ -1104,6 +1104,7 @@ class Qmgr : public SimulatedBlock {
   void inc_get_num_multi_trps_sent(NodeId);
   void handle_graceful_shutdown(Signal*);
   void request_graceful_shutdown(Signal*);
+  void send_stop_req(Signal*, NodeId, Uint32 requestInfo, Int32 apiTimeout);
   bool check_all_nodes_support_high_node_ids(Uint32 highest_node_id);
 };
 #undef JAM_FILE_ID
