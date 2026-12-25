@@ -139,6 +139,7 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
   for (Uint32 g = 0; g < num_groups; g++) {
     m_groups[g].m_trans = nullptr;
     m_groups[g].m_num_sent = 0;
+    m_groups[g].m_user_id_known = false;
   }
   m_num_groups = num_groups;
   DEB_NDB_BE("m_key_ops: %p, sizeof(KeyOperation): %u",
@@ -704,6 +705,9 @@ RS_Status BatchKeyOperations::setup_primary_keys() {
  * during the overload backoff window setUserId itself fails with the rate
  * overflow error (mapped to HTTP 429). Transactions left open on failure
  * are closed by handle_ndb_error() -> close_transaction().
+ *
+ * Only the identity's first transaction of the request looks the name up
+ * and checks the backoff window; the later ones take the id it got.
  */
 RS_Status BatchKeyOperations::set_transaction_user_id(
   NdbTransaction *transaction, Uint32 opIdx) {
@@ -715,11 +719,19 @@ RS_Status BatchKeyOperations::set_transaction_user_id(
   if (len == 0) {
     return RS_OK;
   }
+  IdentityGroup *group = &m_groups[identity];
+  if (group->m_user_id_known) {
+    transaction->setUserId(m_identities->names[identity], len,
+                           group->m_user_id, group->m_user_id_version);
+    return RS_OK;
+  }
   if (unlikely(transaction->setUserId(m_identities->names[identity],
                                       len) != 0)) {
     return RS_RONDB_SERVER_ERROR(transaction->getNdbError(),
       std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
   }
+  transaction->getUserId(group->m_user_id, group->m_user_id_version);
+  group->m_user_id_known = true;
   return RS_OK;
 }
 

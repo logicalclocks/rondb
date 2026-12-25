@@ -110,11 +110,17 @@ class BatchKeyOperations {
   bool m_isSuccess;
   /* RONDB-1158: the identities the operations bill to; num 0 = untagged.
    * In single-transaction mode the operations of one identity share a
-   * transaction, m_groups[identity], across the loops of the batch. */
+   * transaction, m_groups[identity], across the loops of the batch.
+   * Otherwise the first transaction of an identity looks its user id up
+   * by name and the identity's later transactions reuse that id: each
+   * lookup takes the user id cache's process-wide mutex. */
   const RS_RateLimitIdentities *m_identities;
   struct IdentityGroup {
     NdbTransaction *m_trans;
     Uint32 m_num_sent;
+    bool m_user_id_known;
+    Uint32 m_user_id;
+    Uint32 m_user_id_version;
   };
   IdentityGroup *m_groups;
   Uint32 m_num_groups;

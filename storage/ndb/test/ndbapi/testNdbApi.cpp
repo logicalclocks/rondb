@@ -7747,7 +7747,8 @@ int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
   // queue re-sent after a dirty read of the transaction had completed
   // crashed DBTC. The MTR wrapper creates the USER entities rl_user_a and
   // rl_user_b. NdbTransaction::setUserId between batches makes the API send
-  // another user.
+  // another user, named or (RONDB-1158) given by the id and version
+  // getUserId returned for an earlier transaction.
   const NdbDictionary::Table *tab = ctx->getTab();
   Ndb *ndb = GETNDB(step);
   const NdbRecord *rowRec = tab->getDefaultRecord();
@@ -7827,6 +7828,51 @@ int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
     }
     g_info << "Scan of a second user: error " << code << endl;
     CHECK(code == 2207);
+    ndb->closeTransaction(trans);
+  }
+  // 6. setUserId with the id and version getUserId returned after a
+  // setUserId by name tags the transaction with that user. The ids come
+  // from transactions of their own, as RDRS reuses them.
+  Uint32 idA, versionA, idB, versionB;
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    trans->getUserId(idA, versionA);
+    ndb->closeTransaction(trans);
+    trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserB) == 0, (*trans));
+    trans->getUserId(idB, versionB);
+    ndb->closeTransaction(trans);
+    g_info << "rl_user_a id " << idA << " version " << versionA
+           << ", rl_user_b id " << idB << " version " << versionB << endl;
+    CHECK(idA != RNIL && idB != RNIL && idA != idB);
+  }
+  // 6a. By id, then by name of the same user: the transaction started
+  // with that user, not without one (3).
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    trans->setUserId(rateLimitUserA, Uint32(strlen(rateLimitUserA)), idA,
+                     versionA);
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), false) == 0, (*trans));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), true) == 0, (*trans));
+    ndb->closeTransaction(trans);
+  }
+  // 6b. By name, then another user's id: aborted (2).
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), false) == 0, (*trans));
+    trans->setUserId(rateLimitUserB, Uint32(strlen(rateLimitUserB)), idB,
+                     versionB);
+    CHECK(readRowZeroBatch(trans, rowRec, row.get(), true) == -1);
+    g_info << "Second user by id: error " << trans->getNdbError().code
+           << endl;
+    CHECK(trans->getNdbError().code == 2207);
     ndb->closeTransaction(trans);
   }
   return NDBT_OK;
@@ -8676,8 +8722,8 @@ TESTCASE("RateQueueAbortKeepsExecFlag",
 TESTCASE("RateLimitUserPerTransaction",
          "Check that every request of a transaction is accounted to the rate "
          "limit user that started it and that a request or scan naming "
-         "another user fails with 2207 (needs the USER entities rl_user_a "
-         "and rl_user_b)") {
+         "another user fails with 2207, the user set by name or by id "
+         "(needs the USER entities rl_user_a and rl_user_b)") {
   INITIALIZER(runWriteRecord);
   STEP(runRateLimitUserPerTransaction);
   FINALIZER(runClearTable);

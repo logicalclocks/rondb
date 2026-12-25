@@ -593,6 +593,20 @@ int NdbTransaction::setUserId(const char *username, Uint32 username_len) {
   DBUG_RETURN(0);
 }
 
+void NdbTransaction::setUserId(const char *username, Uint32 username_len,
+                               Uint32 user_id, Uint32 user_id_version) {
+  m_current_username = username;
+  m_current_username_len = username_len;
+  m_user_id = user_id;
+  m_user_id_version = user_id_version;
+}
+
+void NdbTransaction::getUserId(Uint32 &user_id,
+                               Uint32 &user_id_version) const {
+  user_id = m_user_id;
+  user_id_version = m_user_id_version;
+}
+
 int NdbTransaction::receiveGET_DATABASE_CONF(const NdbApiSignal *signal) {
   DBUG_ENTER("NdbTransaction::receiveGET_DATABASE_CONF");
   const GetDatabaseConf *conf = (const GetDatabaseConf*)signal->getDataPtr();
