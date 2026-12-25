@@ -434,6 +434,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
     fgFeature.featureGroupId = feature.featureGroupId;
     fgFeature.onDemandFeatureGroupID = feature.onDemandFeatureGroupID;
     fgFeature.spine = feature.spine;
+    fgFeature.computed = feature.computed;
     fgFeature.features = featureValue;
     // std::cout << "fgFeature: " << fgFeature.to_string() << std::endl;
 
@@ -474,6 +475,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
     featureIndex[featureIndexKey] = featureCount++;
   }
   bool hasSpine = false;
+  bool hasComputed = false;
   auto complexFeatures = std::unordered_map<std::string, AvroDecoder>();
   auto fgSchemaCache = std::unordered_map<int, FeatureGroupAvroSchema>();
   int projectId = 0;
@@ -488,7 +490,11 @@ newFeatureViewMetadata(const std::string &featureStoreName,
         hasSpine = true;
       }
 
-      if (feature.isComplex() && !feature.isSpine()) {
+      if (feature.computed) {
+        hasComputed = true;
+      }
+
+      if (feature.isComplex() && fgFeature.isRead()) {
         auto it = fgSchemaCache.find(feature.featureGroupId);
         if (it == fgSchemaCache.end()) {
           std::tie(projectId, status) =
@@ -568,6 +574,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
   metadata->joinKeyMap = joinKeyMap;
   metadata->complexFeatures = complexFeatures;
   metadata->hasSpine = hasSpine;
+  metadata->hasComputed = hasComputed;
   computeRootFgInfo(metadata);
   return {metadata, CRS_Status::SUCCESS.status};
 }
@@ -713,6 +720,7 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
     feature.label = tdf.label == 1;
     feature.prefix = joinIdToJoin[tdf.tdJoinID].prefix;
     feature.joinIndex = joinIdToJoin[tdf.tdJoinID].index;
+    feature.computed = joinIdToJoin[tdf.tdJoinID].computed;
     features[i] = feature;
   }
   std::vector<ServingKey> servingKeys;

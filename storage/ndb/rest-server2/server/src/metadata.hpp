@@ -52,6 +52,11 @@ struct FeatureMetadata {
   bool label;
   std::string prefix;
   int joinIndex;
+  /* The feature belongs to a collected or aggregated join (FSTORE-2059).
+   * Hopsworks computes such features from several rows of the feature group:
+   * apart from the entity key they are not columns of its online table. The
+   * client reads them with RonSQL, here they are null. */
+  bool computed = false;
 
   bool isComplex() const;
   bool isSpine() const {
@@ -81,6 +86,7 @@ struct FeatureGroupFeatures {
   int joinIndex;
   int onDemandFeatureGroupID;
   bool spine;
+  bool computed = false;  // see FeatureMetadata
   std::vector<FeatureMetadata> features;
   std::vector<ServingKey> primaryKeyMap;
   /* The learned size of a row of this feature group's table, which the
@@ -92,6 +98,10 @@ struct FeatureGroupFeatures {
 
   bool isSpine() const {
     return spine;
+  }
+  // Is a row of the online table read for each feature vector?
+  bool isRead() const {
+    return !spine && !computed;
   }
   std::string to_string() const {
     std::ostringstream oss;
@@ -225,6 +235,8 @@ struct FeatureViewMetadata {
   std::unordered_map<std::string, AvroDecoder> complexFeatures;
   // Does this FV contains spine FGs
   bool hasSpine;
+  // Does this FV contain computed FGs, see FeatureMetadata
+  bool hasComputed = false;
   // Position in featureGroupFeatures of the root feature group. The vector
   // is built from an unordered_map, so this is not necessarily 0.
   int rootFgIndex = -1;

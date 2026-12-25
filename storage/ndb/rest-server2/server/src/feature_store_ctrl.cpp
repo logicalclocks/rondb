@@ -471,7 +471,7 @@ std::vector<PKReadTemplate>
 GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata) {
   std::vector<PKReadTemplate> templates;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (fgFeature.isSpine()) {
+    if (!fgFeature.isRead()) {
       continue;
     }
     PKReadTemplate t;
@@ -561,14 +561,13 @@ GetBatchPkReadParams(
 BatchResponseJSON
 getPkReadResponseJSON(const metadata::FeatureViewMetadata &metadata) {
   auto response = BatchResponseJSON();
-  // Count non-spine feature groups
-  int nonSpineFGCount = 0;
+  int readFGCount = 0;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (!fgFeature.isSpine()) {
-      nonSpineFGCount++;
+    if (fgFeature.isRead()) {
+      readFGCount++;
     }
   }
-  response.setResult(std::vector<PKReadResponseWithCodeJSON>(nonSpineFGCount));
+  response.setResult(std::vector<PKReadResponseWithCodeJSON>(readFGCount));
   return response;
 }
 
@@ -760,6 +759,56 @@ void FeatureStoreCtrl::featureStore(
     }
     rl_identity = get_rate_limit_identity(api_key);
   }
+  auto respond = [&](
+    const std::vector<PKReadResponseWithCodeJSON> &ronDbResult) {
+    DEB_FS_CTRL("Get Feature values for  Feature Store request");
+    auto [features, status, detailedStatus, fsErr] =
+        GetFeatureValues(ronDbResult,
+                         reqStruct.entries, *metadata,
+                         reqStruct.GetOptions().includeDetailedStatus,
+                         use_compressed);
+    if (unlikely(fsErr != nullptr)) {
+      resp->setBody(fsErr->Error());
+      resp->setStatusCode(drogon::k500InternalServerError);
+      callback(resp);
+      return;
+    }
+
+    DEB_FS_CTRL("Fill Passed Feature values for  Feature Store request");
+    auto fsResp = feature_store_data_structs::FeatureStoreResponse();
+    FillPassedFeatures(features,
+                       reqStruct.passedFeatures,
+                       metadata->prefixFeaturesLookup,
+                       metadata->featureIndexLookup);
+
+    if (metadata->hasSpine) {
+      // Spine FG are external. We alway return MISSING when reading Spine FG
+      if (status == feature_store_data_structs::FeatureStatus::Complete) {
+        status = feature_store_data_structs::FeatureStatus::Missing;
+      }
+    }
+
+    fsResp.features = std::move(features);
+    fsResp.status = status;
+    if (reqStruct.metadataRequest.featureName ||
+        reqStruct.metadataRequest.featureType) {
+      fsResp.metadata = GetFeatureMetadata(metadata, reqStruct.metadataRequest);
+    }
+    if (reqStruct.GetOptions().includeDetailedStatus) {
+      fsResp.detailedStatus = detailedStatus;
+    }
+    DEB_FS_CTRL("Send response for  Feature Store request");
+    // JSON either way; use_compressed only decides whether Drogon may gzip it.
+    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+    resp->setAllowCompression(use_compressed);
+    std::string respBody = std::move(fsResp).to_string();
+#ifdef DEBUG_FS_CTRL
+    printf("JSON response: %s\n", respBody.c_str());
+#endif
+    resp->setBody(std::move(respBody));
+    resp->setStatusCode(drogon::HttpStatusCode::k200OK);
+    callback(resp);
+  };
   ArenaMalloc amalloc(64 * 1024);
   // Execute
   {
@@ -767,6 +816,10 @@ void FeatureStoreCtrl::featureStore(
     auto readParams = GetBatchPkReadParams(*metadata, reqStruct.entries);
     // Perform batch pk read
     auto noOps = readParams.size();
+    if (unlikely(noOps == 0U && metadata->hasComputed)) {
+      respond({});
+      return;
+    }
     if (unlikely(noOps == 0U)) {
       auto fsError =
         INCORRECT_PRIMARY_KEY->NewMessage("Feature store does not exist");
@@ -895,57 +948,6 @@ void FeatureStoreCtrl::featureStore(
       callback(resp);
       return;
     }
-    DEB_FS_CTRL("Get Feature values for  Feature Store request");
-    auto [features, status, detailedStatus, fsErr] =
-        GetFeatureValues(rondbResp->getResult(),
-                         reqStruct.entries, *metadata,
-                         reqStruct.GetOptions().includeDetailedStatus,
-                         use_compressed);
-    if (unlikely(fsErr != nullptr)) {
-      resp->setBody(fsErr->Error());
-      if (fsError != nullptr ){
-        resp->setStatusCode(
-          static_cast<drogon::HttpStatusCode>(fsError->GetStatus()));
-      } else {
-        resp->setStatusCode(drogon::k500InternalServerError);
-      }
-      callback(resp);
-      return;
-    }
-
-    DEB_FS_CTRL("Fill Passed Feature values for  Feature Store request");
-    auto fsResp = feature_store_data_structs::FeatureStoreResponse();
-    FillPassedFeatures(features,
-                       reqStruct.passedFeatures,
-                       metadata->prefixFeaturesLookup,
-                       metadata->featureIndexLookup);
-
-    if (metadata->hasSpine) {
-      // Spine FG are external. We alway return MISSING when reading Spine FG
-      if (status == feature_store_data_structs::FeatureStatus::Complete) {
-        status = feature_store_data_structs::FeatureStatus::Missing;
-      }
-    }
-
-    fsResp.features = std::move(features);
-    fsResp.status = status;
-    if (reqStruct.metadataRequest.featureName ||
-        reqStruct.metadataRequest.featureType) {
-      fsResp.metadata = GetFeatureMetadata(metadata, reqStruct.metadataRequest);
-    }
-    if (reqStruct.GetOptions().includeDetailedStatus) {
-      fsResp.detailedStatus = detailedStatus;
-    }
-    DEB_FS_CTRL("Send response for  Feature Store request");
-    // JSON either way; use_compressed only decides whether Drogon may gzip it.
-    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-    resp->setAllowCompression(use_compressed);
-    std::string respBody = std::move(fsResp).to_string();
-#ifdef DEBUG_FS_CTRL
-    printf("JSON response: %s\n", respBody.c_str());
-#endif
-    resp->setBody(std::move(respBody));
-    resp->setStatusCode(drogon::HttpStatusCode::k200OK);
-    callback(resp);
+    respond(rondbResp->getResult());
   }
 }
