@@ -1,0 +1,47 @@
+# As ndb_pod_restart_one_replica.test, but with two data nodes. With
+# NoOfReplicas=1 they are in different node groups, and the cluster cannot go
+# on without any of them. When one gets SIGTERM, both save a last global
+# checkpoint together. Then that one stops, and the other one restarts and
+# waits for it.
+
+--let $pod_long_transactions = 10
+--source suite/ndb/include/ndb_pod_test_begin.inc
+
+--echo # SIGTERM to the master data node
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to the master data node");
+  pod_stop($n->{master});
+  pod_wait_stopped($n->{master});
+  pod_wait_restarted($n->{other1});
+  pod_start($n->{master});
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGTERM to the data node that is not the master
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to the data node that is not the master");
+  pod_stop($n->{other1});
+  pod_wait_stopped($n->{other1});
+  pod_wait_restarted($n->{master});
+  pod_start($n->{other1});
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # SIGTERM to both data nodes
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $n = scenario_begin("SIGTERM to both data nodes");
+  # Each of them asks the other one to restart, but both have to stop
+  pod_stop($n->{master}, $n->{other1});
+  pod_wait_stopped($n->{master}, $n->{other1});
+  pod_start($n->{master}, $n->{other1});
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--let $ndb_expected_replicas = 1
+--source suite/ndb/include/ndb_pod_test_end.inc

@@ -23,7 +23,7 @@
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
 Next QMGR 966
-Next NDBCNTR 1030
+Next NDBCNTR 1031
 Next NDBFS 2002
 Next DBACC 3007
 4041: Force intermittent group eviction in join aggregation (every ~7 rows
@@ -1359,6 +1359,8 @@ NDBCNTR:
 1027 Crash insertion on secretsfile reading
 1028: Crash insertion during system restart after writing the SYSFILE
 1029: Slow down restart phase transitions
+1030: Crash insertion in a node restart when the local sysfile has been
+      written before the first local LCP
 
 SUMA:
 13036: Simulate report MISSING_DATA at node failure

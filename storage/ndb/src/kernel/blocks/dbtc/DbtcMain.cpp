@@ -8411,6 +8411,12 @@ void Dbtc::diverify010Lab(Signal *signal,
                                        ApiConnectRecord::TF_TRIGGER_PENDING)));
 
   if (regApiPtr->lqhkeyreqrec) {
+    if (unlikely(c_abortRec.refuseCommits)) {
+      jam();
+      terrorCode = ZCLUSTER_SHUTDOWN_IN_PROGRESS;
+      abortErrorLab(signal, apiConnectptr);
+      return;
+    }
     ndbrequire(regApiPtr->apiCopyRecord != RNIL);
     tc_clearbit(regApiPtr->m_flags, ApiConnectRecord::TF_TRIGGER_PENDING);
     regApiPtr->m_special_op_flags = 0;
@@ -24937,6 +24943,25 @@ void Dbtc::execABORT_ALL_REQ(Signal *signal) {
     ref->errorCode = AbortAllRef::FunctionNotImplemented;
     sendSignal(senderRef, GSN_ABORT_ALL_REF, signal, AbortAllRef::SignalLength,
                JBB);
+    return;
+  }
+
+  if (getNodeState().startLevel >= NodeState::SL_STOPPING_2 &&
+      getNodeState().stopping.systemShutdown) {
+    jam();
+    /**
+     * The whole cluster stops. New transactions are refused already. The
+     * running ones are not aborted here, those that wait for their
+     * application would not be found by the time-out check below. But none
+     * of them can commit from now on. Those that have begun to commit have
+     * got their GCI from DBDIH, or are in its queue to get one.
+     */
+    c_abortRec.refuseCommits = true;
+
+    AbortAllConf *conf = (AbortAllConf *)&signal->theData[0];
+    conf->senderData = senderData;
+    sendSignal(senderRef, GSN_ABORT_ALL_CONF, signal,
+               AbortAllConf::SignalLength, JBB);
     return;
   }
 

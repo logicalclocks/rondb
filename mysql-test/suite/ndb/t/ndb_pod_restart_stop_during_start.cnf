@@ -1,0 +1,9 @@
+!include suite/ndb/t/ndb_pod_restart.cnf
+
+# The stop has to wait for a complete node restart. Give it plenty of time,
+# so that the test does not depend on how fast the data node starts.
+[cluster_config.1]
+GracefulShutdownTimeout=110000
+
+[ENV]
+NDB_POD_GRACE_PERIOD=120

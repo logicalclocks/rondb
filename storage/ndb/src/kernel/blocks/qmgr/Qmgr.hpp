@@ -77,6 +77,11 @@
  * every other starting node asks at least once and is included.
  */
 #define ZINCLUSION_RETRY_DELAY (2 * ZREGREQ_LOOP_DELAY)
+/**
+ * A node that has got SIGTERM checks this often that its graceful stop is
+ * under way, and requests it if not, see Qmgr::request_graceful_shutdown.
+ */
+#define ZGRACEFUL_SHUTDOWN_RETRY_DELAY 1000
 
 /* Type of refuse in CM_NODEINFOREF -------------*/
 #define ZNOT_RUNNING 0
@@ -498,6 +503,13 @@ class Qmgr : public SimulatedBlock {
   Qmgr(Block_context &);
   ~Qmgr() override;
 
+  /**
+   * Is this node, as president, including a starting node in the cluster?
+   * DBDIH shares QMGR's main thread and asks before it permits a node to
+   * stop gracefully, see Dbdih::execSTOP_PERM_REQ().
+   */
+  bool is_including_node() const;
+
  private:
   BLOCK_DEFINES(Qmgr);
 
@@ -789,6 +801,7 @@ class Qmgr : public SimulatedBlock {
   void cm_add_abort_starting_node(Signal *signal);
   bool all_support_cm_add_abort(Uint32 startingNodeId) const;
   bool start_survives_disconnect(Uint32 nodeId) const;
+  NdbNodeBitmask get_leaving_nodes() const;
   bool lost_starting_node(Signal *signal, NodeRecPtr nodePtr);
   void fail_starting_nodes(Signal *signal);
   void cmRegreq010Lab(Signal *signal);
@@ -932,6 +945,17 @@ class Qmgr : public SimulatedBlock {
    */
   Uint16 c_known_president;
   /**
+   * Starting node that is not a member: the connected nodes that have
+   * answered CM_REGREQ as members of a cluster with a president, see
+   * start_survives_disconnect.
+   */
+  NdbNodeBitmask c_known_members;
+  /**
+   * President: starting nodes that wait to be included until a member has
+   * left the cluster, to log that once, see get_leaving_nodes.
+   */
+  NdbNodeBitmask c_waits_for_leaving_nodes;
+  /**
    * Member: starting nodes that disconnected during their inclusion. The
    * president decides what happens to them, with CM_ADD(Abort), with
    * CM_ADD(AddCommit) and a node failure, or with PREP_FAILREQ, see
@@ -1019,6 +1043,10 @@ class Qmgr : public SimulatedBlock {
   bool m_hb_order_config_used;
   bool m_graceful_shutdown_started;
   NDB_TICKS m_graceful_shutdown_start_time;
+  // When we last checked whether the graceful stop is under way
+  NDB_TICKS m_graceful_shutdown_check_time;
+  // What that check gave, the reason to wait is logged when it changes
+  Ndbcntr::GracefulStopState m_graceful_shutdown_state;
   // GracefulShutdownTimeout in ms, 0 = wait forever (RONDB-1096)
   Uint32 m_graceful_shutdown_timeout_ms;
 
@@ -1056,6 +1084,7 @@ class Qmgr : public SimulatedBlock {
    */
   BlockReference m_ref_set_up_multi_trp_req;
   Ndbcntr *c_ndbcntr;
+  class Dbdih *c_dbdih;
 
   Uint32 get_hb_count(Uint32 nodeId) const {
     return globalData.get_hb_count(nodeId);
@@ -1074,6 +1103,8 @@ class Qmgr : public SimulatedBlock {
   void dec_get_num_multi_trps_sent(NodeId);
   void inc_get_num_multi_trps_sent(NodeId);
   void handle_graceful_shutdown(Signal*);
+  void request_graceful_shutdown(Signal*);
+  void send_stop_req(Signal*, NodeId, Uint32 requestInfo, Int32 apiTimeout);
   bool check_all_nodes_support_high_node_ids(Uint32 highest_node_id);
 };
 #undef JAM_FILE_ID

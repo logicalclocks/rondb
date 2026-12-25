@@ -1,0 +1,7 @@
+!include suite/ndb/my_4rpl.cnf
+
+[cluster_config.1]
+# If ndb_mgmd starts the restarted node too early, that node dies during its
+# start. With the default StopOnError=1 it would stay down, and the test
+# could not bring the cluster back.
+StopOnError=0
