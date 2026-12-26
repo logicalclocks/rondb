@@ -1,0 +1,7 @@
+!include suite/ndb_quota/my.cnf
+
+[mysqld]
+# The test program keeps its table T1 for longer than the 60 s between two
+# metadata checks of a mysqld. The check would create the database TEST_DB
+# on the mysqld, and it would stay after the program drops T1.
+ndb_metadata_check = false

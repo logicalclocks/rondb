@@ -343,6 +343,7 @@ private:
   friend class ArbitMgr;
   friend class Ndb_cluster_connection;
   friend class Ndb_cluster_connection_impl;
+  friend class Ndb_internal;
 
   void propose_poll_owner();
   bool try_become_poll_owner(trp_client *clnt, Uint32 wait_time);

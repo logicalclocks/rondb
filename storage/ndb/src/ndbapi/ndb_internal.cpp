@@ -45,6 +45,17 @@ int Ndb_internal::send_dump_state_all(Ndb *ndb, Uint32 *dumpStateCodeArray,
   return ndb->theImpl->send_dump_state_all(dumpStateCodeArray, len);
 }
 
+void Ndb_internal::get_user_id_cache_state(Ndb *ndb,
+                                           User_id_cache_state &state) {
+  ClusterMgr *cm = ndb->theImpl->m_transporter_facade->theClusterMgr;
+  NdbMutex_Lock(cm->theUserIdMutex);
+  state.filled = cm->m_initialised_user_id_cache;
+  state.filling = cm->m_initialising_user_id_cache;
+  state.generation = cm->m_user_id_generation;
+  state.relisting = cm->m_user_id_relist_active;
+  NdbMutex_Unlock(cm->theUserIdMutex);
+}
+
 int Ndb_internal::set_log_timestamp_format(log_timestamp_format format) {
   switch (format) {
     case log_timestamp_format::default_format:

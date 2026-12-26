@@ -61,6 +61,7 @@ class ClusterMgr : public trp_client {
   friend class TransporterFacade;
   friend class ArbitMgr;
   friend void *runClusterMgr_C(void *me);
+  friend class Ndb_internal;
 
  public:
   ClusterMgr(class TransporterFacade &);

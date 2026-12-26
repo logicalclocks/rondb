@@ -41,6 +41,7 @@
 #include "../../src/ndbapi/NdbImpl.hpp"
 #include <cstring>
 #include "../../src/ndbapi/SignalSender.hpp"
+#include "../../src/ndbapi/ndb_internal.hpp"
 #include "util/require.h"
 
 #define MAX_NDB_OBJECTS 32678
@@ -7878,6 +7879,93 @@ int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+static const char *userIdCacheUser = "uc_user";
+static const char *userIdCacheNoUser = "uc_no_user";
+
+/* Looks user up for a transaction of its own; id is RNIL if it names no
+   user. */
+static int lookUpRateLimitUser(Ndb *ndb, const char *user, Uint32 &id) {
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    return -1;
+  }
+  const int ret = setRateLimitUser(trans, user);
+  Uint32 version;
+  trans->getUserId(id, version);
+  ndb->closeTransaction(trans);
+  return ret;
+}
+
+static void printUserIdCacheState(
+    const Ndb_internal::User_id_cache_state &state) {
+  g_info << "User id cache: filled " << state.filled << ", filling "
+         << state.filling << ", generation " << state.generation
+         << ", relisting " << state.relisting << endl;
+}
+
+/* Polls the user id cache until done(state) holds, for at most timeout_ms. */
+template <typename Done>
+static bool waitUserIdCacheState(Ndb *ndb, Uint32 timeout_ms, Done done,
+                                 Ndb_internal::User_id_cache_state &state) {
+  const NDB_TICKS start = NdbTick_getCurrentTicks();
+  for (;;) {
+    Ndb_internal::get_user_id_cache_state(ndb, state);
+    if (done(state)) {
+      return true;
+    }
+    if (NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec() >=
+        timeout_ms) {
+      printUserIdCacheState(state);
+      return false;
+    }
+    NdbSleep_MilliSleep(10);
+  }
+}
+
+int runUserIdCacheFill(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1158: the NDB API fills its user id cache with a LIST walk of all
+  // users. Before, every lookup started a walk when none was running, so a
+  // name that is no user, such as a project without a rate limit, set off
+  // one walk after another, and a lookup that found its name marked a walk
+  // as running without starting one, which kept the periodic re-LIST from
+  // running. Only the first lookup that misses starts a walk now. The MTR
+  // wrapper creates the USER entity uc_user; uc_no_user names no user.
+  Ndb *ndb = GETNDB(step);
+  Ndb_internal::User_id_cache_state state;
+  Uint32 id;
+  // 1. The first lookup misses and starts the initial fill.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheNoUser, id) == 0);
+  CHECK(id == RNIL);
+  CHECK(waitUserIdCacheState(
+      ndb, 10000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.filled && !s.filling;
+      },
+      state));
+  // 2. A miss after it starts no walk.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheNoUser, id) == 0);
+  CHECK(id == RNIL);
+  Ndb_internal::get_user_id_cache_state(ndb, state);
+  printUserIdCacheState(state);
+  CHECK(!state.filling);
+  // 3. Nor does a lookup that finds its name.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheUser, id) == 0);
+  CHECK(id != RNIL);
+  Ndb_internal::get_user_id_cache_state(ndb, state);
+  printUserIdCacheState(state);
+  CHECK(!state.filling);
+  // 4. The periodic re-LIST, one interval (60 s) after the fill, runs to
+  // its end.
+  CHECK(waitUserIdCacheState(
+      ndb, 90000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.generation >= 2 && !s.relisting;
+      },
+      state));
+  printUserIdCacheState(state);
+  return NDBT_OK;
+}
+
 int runDatabaseAndSchemaName(NDBT_Context *ctx, NDBT_Step *) {
   Ndb_cluster_connection *con = &ctx->m_cluster_connection;
 
@@ -8727,6 +8815,12 @@ TESTCASE("RateLimitUserPerTransaction",
   INITIALIZER(runWriteRecord);
   STEP(runRateLimitUserPerTransaction);
   FINALIZER(runClearTable);
+}
+TESTCASE("UserIdCacheFill",
+         "Check that only the first lookup that misses fills the user id "
+         "cache and that the periodic re-LIST runs (needs the USER entity "
+         "uc_user)") {
+  STEP(runUserIdCacheFill);
 }
 TESTCASE("DatabaseAndSchemaName",
          "Test functions depending on database and schema name") {

@@ -1551,12 +1551,6 @@ int ClusterMgr::retrieveUserId(const char *username,
     NdbMutex_Unlock(theUserIdMutex);
     DBUG_RETURN(0);
   }
-  bool start_cache_fill = false;
-  if (m_initialising_user_id_cache == false) {
-    m_initialising_user_id_cache = true;
-    /* The fill is started below, after theUserIdMutex is released */
-    start_cache_fill = true;
-  }
   Uint32 inx = calc_user_hash_index(username, username_len);
   struct UserIdHashEntry *entry = theUserIdHash[inx];
   bool first = true;
@@ -1601,8 +1595,16 @@ int ClusterMgr::retrieveUserId(const char *username,
    * Only while the cache is still being filled do we fall back to a
    * per-transaction GET_DATABASE_REQ, so warmup requests resolve correctly
    * before the initial LIST has completed.
+   *
+   * Only the first miss starts a fill, the initial one. A fill per miss
+   * would walk all users again and again for as long as unprovisioned
+   * users keep missing.
    */
   bool initialised = m_initialised_user_id_cache;
+  bool start_cache_fill = !initialised && !m_initialising_user_id_cache;
+  if (start_cache_fill) {
+    m_initialising_user_id_cache = true;
+  }
   NdbMutex_Unlock(theUserIdMutex);
   if (start_cache_fill) {
     startUserIdCacheFill(node_id);
@@ -1710,6 +1712,7 @@ int ClusterMgr::updateUserId(const char *username,
   new_entry->m_username_len = username_len;
   new_entry->m_user_id = userId;
   new_entry->m_user_id_version = userIdVersion;
+  new_entry->m_generation = m_user_id_generation;
   new_entry->m_wait_for_entry = false;
   NdbTick_Invalidate(&new_entry->m_error_time);
   std::memcpy(&new_entry->m_username[0],
