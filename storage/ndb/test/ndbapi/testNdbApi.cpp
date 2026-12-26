@@ -7966,6 +7966,63 @@ int runUserIdCacheFill(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+static const char *userIdCacheDropUser = "uc_drop";
+
+static bool userIdCached(Ndb *ndb, const char *user) {
+  Ndb_internal::lock_user_id_cache(ndb);
+  const bool cached = Ndb_internal::user_id_cached(ndb, user);
+  Ndb_internal::unlock_user_id_cache(ndb);
+  return cached;
+}
+
+int runUserIdCacheDropTakesLock(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1158: the drop of a user that DBDICT reports to the NDB API
+  // (DROP_DATABASE_REP) removed the user from the user id cache without
+  // taking the cache's mutex, so a lookup walking the same hash chain
+  // under the mutex could read the freed entry. The test holds the mutex
+  // while the user is dropped: the cache must keep the user until it is
+  // released. The MTR wrapper creates the USER entity uc_drop; the test
+  // drops it.
+  Ndb *ndb = GETNDB(step);
+  Ndb_internal::User_id_cache_state state;
+  Uint32 id;
+  // The first lookup fills the cache, then uc_drop is in it.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheDropUser, id) == 0);
+  CHECK(waitUserIdCacheState(
+      ndb, 10000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.filled && !s.filling;
+      },
+      state));
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheDropUser, id) == 0);
+  CHECK(id != RNIL);
+  CHECK(userIdCached(ndb, userIdCacheDropUser));
+
+  NdbMgmd mgmd;
+  mgmd.use_tls(opt_tls_search_path, opt_mgm_tls);
+  CHECK(mgmd.connect());
+  Ndb_internal::lock_user_id_cache(ndb);
+  const int dropped = ndb_mgm_drop_user(mgmd.handle(), userIdCacheDropUser);
+  // DBDICT sends DROP_DATABASE_REP before the drop's reply, so the API
+  // node has it long before this sleep ends.
+  NdbSleep_MilliSleep(1000);
+  const bool kept = Ndb_internal::user_id_cached(ndb, userIdCacheDropUser);
+  Ndb_internal::unlock_user_id_cache(ndb);
+  g_info << "USER DROP " << userIdCacheDropUser << ": " << dropped
+         << ", still cached while the cache was locked: " << kept << endl;
+  CHECK(dropped == 0);
+  CHECK(kept);
+
+  // Released, the drop removes the user.
+  const NDB_TICKS start = NdbTick_getCurrentTicks();
+  while (userIdCached(ndb, userIdCacheDropUser)) {
+    CHECK(NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec() <
+          10000);
+    NdbSleep_MilliSleep(10);
+  }
+  return NDBT_OK;
+}
+
 int runDatabaseAndSchemaName(NDBT_Context *ctx, NDBT_Step *) {
   Ndb_cluster_connection *con = &ctx->m_cluster_connection;
 
@@ -8821,6 +8878,12 @@ TESTCASE("UserIdCacheFill",
          "cache and that the periodic re-LIST runs (needs the USER entity "
          "uc_user)") {
   STEP(runUserIdCacheFill);
+}
+TESTCASE("UserIdCacheDropTakesLock",
+         "Check that a user's drop leaves the user id cache alone while "
+         "another thread holds its mutex (needs the USER entity uc_drop, "
+         "which it drops)") {
+  STEP(runUserIdCacheDropTakesLock);
 }
 TESTCASE("DatabaseAndSchemaName",
          "Test functions depending on database and schema name") {

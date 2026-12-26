@@ -10,3 +10,9 @@ let NDBAPITEST_NAME=testNdbApi;
 let NDBAPITEST_ARGS=-n UserIdCacheFill T1;
 --source suite/ndb/include/run_ndbapitest.inc
 --exec $NDB_MGM -e "USER DROP uc_user" > /dev/null
+
+# The drop of a user changes the user id cache only under the cache's
+# mutex. The test case drops uc_drop while it holds the mutex.
+--exec $NDB_MGM -e "USER SET uc_drop --rate-per-sec=1000000" > /dev/null
+let NDBAPITEST_ARGS=-n UserIdCacheDropTakesLock T1;
+--source suite/ndb/include/run_ndbapitest.inc

@@ -56,6 +56,30 @@ void Ndb_internal::get_user_id_cache_state(Ndb *ndb,
   NdbMutex_Unlock(cm->theUserIdMutex);
 }
 
+void Ndb_internal::lock_user_id_cache(Ndb *ndb) {
+  NdbMutex_Lock(
+      ndb->theImpl->m_transporter_facade->theClusterMgr->theUserIdMutex);
+}
+
+void Ndb_internal::unlock_user_id_cache(Ndb *ndb) {
+  NdbMutex_Unlock(
+      ndb->theImpl->m_transporter_facade->theClusterMgr->theUserIdMutex);
+}
+
+bool Ndb_internal::user_id_cached(Ndb *ndb, const char *username) {
+  ClusterMgr *cm = ndb->theImpl->m_transporter_facade->theClusterMgr;
+  const Uint32 len = Uint32(strlen(username));
+  for (const ClusterMgr::UserIdHashEntry *entry =
+           cm->theUserIdHash[cm->calc_user_hash_index(username, len)];
+       entry != nullptr; entry = entry->next_entry) {
+    if (entry->m_username_len == len &&
+        memcmp(entry->m_username, username, len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int Ndb_internal::set_log_timestamp_format(log_timestamp_format format) {
   switch (format) {
     case log_timestamp_format::default_format:

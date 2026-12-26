@@ -52,6 +52,11 @@ class Ndb_internal {
     bool relisting;     // a periodic re-LIST is running
   };
   static void get_user_id_cache_state(Ndb *, User_id_cache_state &state);
+  /* Nothing changes the user id cache between these two calls. */
+  static void lock_user_id_cache(Ndb *);
+  static void unlock_user_id_cache(Ndb *);
+  /* Whether the user id cache holds username; call it between the two. */
+  static bool user_id_cached(Ndb *, const char *username);
 
   enum class log_timestamp_format {
     default_format,      // may change by NDBAPI version

@@ -1306,6 +1306,7 @@ void ClusterMgr::execLIST_DATABASE_CONF(const Uint32 * theData,
   Uint32 databaseId = listDatabaseConf->databaseId;
   if (databaseId == RNIL) {
     /* No more users: this LIST walk is complete. */
+    NdbMutex_Lock(theUserIdMutex);
     m_initialised_user_id_cache = true;
     m_initialising_user_id_cache = false;
     if (m_user_id_relist_active) {
@@ -1315,6 +1316,7 @@ void ClusterMgr::execLIST_DATABASE_CONF(const Uint32 * theData,
       sweepStaleUserIds();
       m_user_id_relist_active = false;
     }
+    NdbMutex_Unlock(theUserIdMutex);
     DBUG_VOID_RETURN;
   }
   Uint32 databaseVersion = listDatabaseConf->databaseVersion;
@@ -1371,8 +1373,11 @@ void ClusterMgr::execCREATE_DATABASE_REP(const Uint32 * theData,
   require(databaseNameLen < ptr[0].sz * 4);
   DBUG_PRINT("info", ("Create user %s, id: %u, version: %u",
     username, databaseId, databaseVersion));
-  if (m_initialising_user_id_cache == true ||
-      m_initialised_user_id_cache == true) {
+  NdbMutex_Lock(theUserIdMutex);
+  const bool cache_in_use =
+      m_initialising_user_id_cache || m_initialised_user_id_cache;
+  NdbMutex_Unlock(theUserIdMutex);
+  if (cache_in_use) {
     if (databaseNameLen <= MAX_DB_NAME_SIZE) {
       insertUserId(username,
                    databaseNameLen,
@@ -1728,6 +1733,7 @@ void ClusterMgr::deleteUserId(const char *username,
                               Uint32 userId,
                               Uint32 userIdVersion) {
   DBUG_ENTER("ClusterMgr::deleteUserId");
+  NdbMutex_Lock(theUserIdMutex);
   if (m_num_in_user_id_cache == RNIL) {
     NdbMutex_Unlock(theUserIdMutex);
     DBUG_VOID_RETURN;
@@ -1757,7 +1763,6 @@ void ClusterMgr::deleteUserId(const char *username,
         std::free(entry);
         DBUG_VOID_RETURN;
       }
-      NdbMutex_Unlock(theUserIdMutex);
 #ifdef DEBUG_USER
       g_eventLogger->info("deleteUserId found same name, different id, "
                           "name: %s, namelen: %u, id: %u, version: %u"
@@ -1769,6 +1774,7 @@ void ClusterMgr::deleteUserId(const char *username,
                           entry->m_user_id,
                           entry->m_user_id_version);
 #endif
+      NdbMutex_Unlock(theUserIdMutex);
       DBUG_VOID_RETURN;
     }
   }
