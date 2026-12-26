@@ -445,8 +445,8 @@ TAPTEST(ndb_version) {
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(25, 10, 99)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 4, 2)));
   OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 5, 0)));
-  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 2)));
-  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 3)));
+  OK(!ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 3)));
+  OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 4)));
   OK(ndbd_support_user_alias_v2(ndbMakeVersion(26, 10, 99)));
   OK(ndbd_support_user_alias_v2(ndbMakeVersion(27, 0, 0)));
   OK(!ndbd_support_user_alias_v2(0));
