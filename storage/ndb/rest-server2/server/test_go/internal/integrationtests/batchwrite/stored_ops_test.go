@@ -38,9 +38,8 @@ type storedOp struct {
 	columns [][2]any // in the order they are sent
 }
 
-// sendStoredOps sends the operations as one batch and returns the code of
-// each operation.
-func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
+// storedOpsBody returns the body of the request for the operations as one batch.
+func storedOpsBody(t *testing.T, ops ...storedOp) string {
 	t.Helper()
 	operations := []map[string]any{}
 	for _, op := range ops {
@@ -66,7 +65,14 @@ func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, resp := testclient.SendHttpRequest(t, verb, url, string(request), "",
+	return string(request)
+}
+
+// sendStoredOps sends the operations as one batch and returns the code of
+// each operation.
+func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
+	t.Helper()
+	_, resp := testclient.SendHttpRequest(t, verb, url, storedOpsBody(t, ops...), "",
 		http.StatusOK, http.StatusBadRequest)
 	var reply struct {
 		Result []struct {

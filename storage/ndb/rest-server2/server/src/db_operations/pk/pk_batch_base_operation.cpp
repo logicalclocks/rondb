@@ -33,6 +33,7 @@
 #include "my_compiler.h"
 
 #include <algorithm>
+#include <cmath>
 #include <list>
 #include <tuple>
 #include <string>
@@ -497,6 +498,11 @@ RS_Status BaseBatchOperations::execute() {
   return RS_OK;
 }
 
+/* The pause before a retry in ms, see ExponentialDelayWithJitter() */
+static double retry_pause(Uint32 retry) {
+  return DATA_CONN_OP_RETRY_INITIAL_DELAY_IN_MS * pow(2, retry);
+}
+
 /*
  * Runs the operations of the batch in rounds of MaxOperationsPerNdbExecute.
  *
@@ -506,6 +512,12 @@ RS_Status BaseBatchOperations::execute() {
  * Only the last kind runs again, in the next round. While these are fewer
  * than half a round, the next operations of the batch join them, so a few
  * locked rows do not hold up the rest.
+ *
+ * An operation has DATA_CONN_OP_RETRY_COUNT retries. The pauses before the
+ * retries of all operations add up to no more than those of one operation
+ * that uses all its retries, however many operations the batch has. When
+ * either is used up, the request fails with the error of that operation and
+ * the rest of the batch does not run.
  */
 RS_Status BaseBatchOperations::run_operations(
   ArenaMalloc *amalloc,
@@ -520,6 +532,10 @@ RS_Status BaseBatchOperations::run_operations(
   m_next_op = 0;
   const Uint32 half_round =
     globalConfigs.internal.maxOperationsPerNdbExecute / 2;
+  double pause_left = 0;
+  for (Uint32 i = 1; i <= DATA_CONN_OP_RETRY_COUNT; i++) {
+    pause_left += retry_pause(i);
+  }
   while (m_num_round_ops > 0 || m_next_op < m_numOperations) {
     if (likely(m_num_round_ops < half_round)) {
       add_next_operations();
@@ -546,6 +562,15 @@ RS_Status BaseBatchOperations::run_operations(
     }
     const Uint32 retry = finish_operations();
     if (unlikely(retry > 0)) {
+      if (retry > DATA_CONN_OP_RETRY_COUNT ||
+          retry_pause(retry) > pause_left) {
+        /* The operations left in the round have their error, and they come
+         * before those that never ran: create_response() stops at the first
+         * of them and fails the request. */
+        m_rerun_repeats_work = true;
+        return RS_OK;
+      }
+      pause_left -= retry_pause(retry);
       usleep(ExponentialDelayWithJitter(
                retry,
                DATA_CONN_OP_RETRY_INITIAL_DELAY_IN_MS,
@@ -589,9 +614,9 @@ void BaseBatchOperations::add_next_operations() {
  * transaction. The columns that a delete returns are in m_row, which the
  * transaction does not own.
  *
- * Leaves in the round the operations that a temporary error rolled back and
- * that have retries left, in the order of the batch. Returns the highest
- * retry number among them, 0 when there are none.
+ * Leaves in the round the operations that a temporary error rolled back, in
+ * the order of the batch. Returns the highest number of times one of them
+ * has been rolled back, 0 when there are none.
  */
 Uint32 BaseBatchOperations::finish_operations() {
   /* Newest first: Ndb keeps its open transactions in a list with the newest
@@ -621,8 +646,7 @@ Uint32 BaseBatchOperations::finish_operations() {
       if (likely(error.code == 0)) {
         m_rerun_repeats_work = true;
       } else if (error.status == NdbError::TemporaryError &&
-                 trans->commitStatus() != NdbTransaction::Committed &&
-                 key_op->m_num_retries < DATA_CONN_OP_RETRY_COUNT) {
+                 trans->commitStatus() != NdbTransaction::Committed) {
         key_op->m_num_retries++;
         key_op->m_run_again = true;
       } else if (error.status != NdbError::PermanentError) {

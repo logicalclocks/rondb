@@ -217,7 +217,7 @@ if (op_error == NdbError::NoError) {
 }
 ```
 
-**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `UseSingleTransaction`. The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round; while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
+**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `UseSingleTransaction`. The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round; while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
 
 The order of two operations on the same row within a batch is not guaranteed: when the first is rolled back and runs again, it runs after the second.
 
@@ -506,6 +506,7 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchWriteNonExistentColumn` | Non-existent column error (400) |
 | `TestBatchRunsOnlyRolledBackRowsAgain` | A locked row in a batch of inserts or deletes does not repeat the other rows |
 | `TestLargeBatchRunsOnlyRolledBackRowsAgain` | The same with 1500 rows: several rounds, and more rows than an `Ndb` object has transactions |
+| `TestBatchHasOneRetryBudget` | The pauses between retries are limited per request, not per round (needs data nodes with error inserts) |
 
 ### Batchdelete Tests (`batchdelete/`)
 
