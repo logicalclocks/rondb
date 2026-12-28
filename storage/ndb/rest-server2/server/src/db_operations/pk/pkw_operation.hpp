@@ -71,6 +71,6 @@ class BatchWriteOperations : public BaseBatchOperations {
                                Uint32 rate_limit_identity_len);
    // Write-specific methods
    RS_Status setup_write_columns(ArenaMalloc *amalloc);
-   RS_Status setup_write_operations();
+   RS_Status setup_write_operations(ArenaMalloc *amalloc);
 };
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKW_OPERATION_HPP_

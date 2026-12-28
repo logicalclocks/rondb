@@ -201,7 +201,7 @@ RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc) {
  *
  * @return status
  */
-RS_Status BatchWriteOperations::setup_write_operations() {
+RS_Status BatchWriteOperations::setup_write_operations(ArenaMalloc *amalloc) {
   for (Uint32 opIdx = m_first_key; opIdx < m_last_key; opIdx++) {
     WriteKeyOperation *key_op = &m_key_ops[opIdx];
     PKRRequest *req = &key_op->m_req;
@@ -335,9 +335,14 @@ RS_Status BatchWriteOperations::setup_write_operations() {
             }
           } else {
             // BLOB column: value is base64 encoded, need to decode
-            // Allocate buffer for decoded data (decoded size is at most 3/4 of encoded)
-            size_t maxDecodedSize = (valueLen * 3) / 4 + 4;
-            char *decodedBuffer = (char*)alloca(maxDecodedSize);
+            // The buffer lives as long as the request (RONDB-1211). The decoded
+            // size is at most 3/4 of the encoded size.
+            size_t maxDecodedSize = ((size_t)valueLen * 3) / 4 + 4;
+            char *decodedBuffer = (char*)amalloc->alloc_bytes(maxDecodedSize, 8);
+            if (unlikely(decodedBuffer == nullptr)) {
+              return RS_SERVER_ERROR(
+                  std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+            }
             size_t decodedLen = 0;
 
             int result = base64_decode(valueCStr, valueLen,
@@ -430,7 +435,7 @@ RS_Status BatchWriteOperations::perform_operation(
       return status;
     }
     DEB_NDB_WRITE("setup_write_operations");
-    status = setup_write_operations();
+    status = setup_write_operations(amalloc);
     if (unlikely(status.http_code != SUCCESS)) {
       handle_ndb_error(status);
       return status;
