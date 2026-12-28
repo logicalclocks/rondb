@@ -40,14 +40,19 @@ class BaseBatchOperations {
   bool m_single_transaction;
   bool m_user_rate_limits;
   Uint32 m_num_sent_operations;
-  Uint32 m_first_key;
-  Uint32 m_last_key;
+  /* The operations of the current round, as indexes in the batch. */
+  Uint32 *m_round_ops;
+  Uint32 m_num_round_ops;
+  /* The first operation of the batch that no round has run yet. */
+  Uint32 m_next_op;
   bool m_isSuccess;
   bool m_rerun_repeats_work = false;
 
   // Virtual methods that derived classes must implement
   virtual BaseKeyOperation* get_key_op(Uint32 i) = 0;
   virtual RS_Status allocate_key_ops(ArenaMalloc*, Uint32) = 0;
+  // Defines the NDB operations of the current round on their transactions
+  virtual RS_Status setup_operations(ArenaMalloc*) = 0;
   virtual bool supports_blobs() const { return false; }
   virtual bool supports_read_all_columns() const { return false; }
   virtual NdbTransaction::ExecType get_single_transaction_exec_type() const {
@@ -68,7 +73,11 @@ class BaseBatchOperations {
   RS_Status setup_transactions(const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len);
   RS_Status execute();
-  bool reset_rolled_back_operations(Uint32 attempt);
+  RS_Status run_operations(ArenaMalloc *amalloc,
+                           const char *rate_limit_identity,
+                           Uint32 rate_limit_identity_len);
+  void add_next_operations();
+  Uint32 finish_operations();
   /* RONDB-1144: responses are placed in the caller's chain (rule 2, the
    * start reserve) and rewritten in a fresh buffer when one overflows
    * (rule 5); see buffer_chain.hpp. */

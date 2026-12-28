@@ -57,6 +57,9 @@ class BatchWriteOperations : public BaseBatchOperations {
   // Implementation of virtual methods from BaseBatchOperations
   BaseKeyOperation* get_key_op(Uint32 i) override { return &m_key_ops[i]; }
   RS_Status allocate_key_ops(ArenaMalloc* amalloc, Uint32 numOps) override;
+  RS_Status setup_operations(ArenaMalloc *amalloc) override {
+    return setup_write_operations(amalloc);
+  }
 
  public:
    BatchWriteOperations();

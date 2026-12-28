@@ -202,10 +202,11 @@ RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc) {
  * @return status
  */
 RS_Status BatchWriteOperations::setup_write_operations(ArenaMalloc *amalloc) {
-  for (Uint32 opIdx = m_first_key; opIdx < m_last_key; opIdx++) {
+  for (Uint32 n = 0; n < m_num_round_ops; n++) {
+    const Uint32 opIdx = m_round_ops[n];
     WriteKeyOperation *key_op = &m_key_ops[opIdx];
     PKRRequest *req = &key_op->m_req;
-    if (unlikely(req->IsInvalidOp()) || key_op->m_ndbOperation != nullptr) {
+    if (unlikely(req->IsInvalidOp())) {
       continue;
     }
 
@@ -412,45 +413,12 @@ RS_Status BatchWriteOperations::perform_operation(
     handle_ndb_error(status);
     return status;
   }
-  m_first_key = 0;
-  m_last_key = 0;
-  Uint32 last_key = 0;
-  static const Uint32 min_keys_for_last_loop = 50;
-  while (m_last_key < m_numOperations) {
-    Uint32 numOps = m_numOperations;
-    Uint32 start = m_first_key;
-    Uint32 max_keys = globalConfigs.internal.maxOperationsPerNdbExecute;
-    Uint32 keys_this_loop = std::min(max_keys, (numOps - start));
-    last_key += keys_this_loop;
-    Uint32 remaining_keys = numOps - last_key;
-    if (last_key < numOps && remaining_keys < min_keys_for_last_loop) {
-      last_key += remaining_keys;
-    }
-    m_last_key = last_key;
-
-    Uint32 attempt = 0;
-    do {
-      DEB_NDB_WRITE("setup_transactions");
-      status = setup_transactions(rate_limit_identity, rate_limit_identity_len);
-      if (unlikely(status.http_code != SUCCESS)) {
-        handle_ndb_error(status);
-        return status;
-      }
-      DEB_NDB_WRITE("setup_write_operations");
-      status = setup_write_operations(amalloc);
-      if (unlikely(status.http_code != SUCCESS)) {
-        handle_ndb_error(status);
-        return status;
-      }
-      DEB_NDB_WRITE("execute");
-      status = execute();
-      if (unlikely(status.http_code != SUCCESS)) {
-        handle_ndb_error(status);
-        return status;
-      }
-    } while (reset_rolled_back_operations(attempt++));
-    m_first_key = m_last_key;
-    m_num_sent_operations = 0;
+  DEB_NDB_WRITE("run_operations");
+  status = run_operations(amalloc, rate_limit_identity,
+                          rate_limit_identity_len);
+  if (unlikely(status.http_code != SUCCESS)) {
+    handle_ndb_error(status);
+    return status;
   }
   DEB_NDB_WRITE("create_response");
   status = create_response(resp_chain);
