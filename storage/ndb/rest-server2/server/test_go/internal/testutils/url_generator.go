@@ -219,6 +219,19 @@ func NewMetricsURL() string {
 	return url
 }
 
+// NewAdminURL is an endpoint for the administrator, e.g. "slow-scans" or
+// "ttl-purge/config".
+func NewAdminURL(path string) string {
+	conf := config.GetAll()
+	url := fmt.Sprintf("%s/%s/%s",
+		hostPort(conf.REST.ServerIP, conf.REST.ServerPort),
+		version.API_VERSION,
+		path,
+	)
+	appendURLProtocol(&url)
+	return url
+}
+
 func NewFeatureStoreURL() string {
 	conf := config.GetAll()
 	url := fmt.Sprintf("%s/%s/%s",

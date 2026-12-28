@@ -535,6 +535,10 @@ const (
 	// owns his own (empty) userm_project; customers_fg granted entirely.
 	// See recording_D5.json.
 	USERM_API_KEY = "9mNzTyVuQXb8Bwq3.DnSmbpHdAVbLbS1WZwJPk4m9cGrWmMAO0Gxsl3Ky8qYY87P73ZLsCwDbd1bEeZ6D"
+	// usern (uid 100013): D6 - restricted member of usera_project with a
+	// subset of transactions_fg that lacks the primary key. Written by hand,
+	// Hopsworks doesn't leave the primary key out.
+	USERN_API_KEY = "tqzoT4ikLc8ulreL.2GmnlryigJoN0YEGN90aIezGBqS8fBhpIfxCsGYZlrKITaftppDIMJMbzhlTsVZs"
 )
 
 // This is sentinel DB

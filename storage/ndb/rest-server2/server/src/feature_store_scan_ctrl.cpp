@@ -923,13 +923,13 @@ void FeatureStoreScanCtrl::featureStoreScan(
     std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
   /*
    * 1. Parse the JSON request
-   * 2. Feature view metadata from the cache
+   * 2. Feature view metadata from the cache, and the check that the API key
+   *    has access to it. No response before this may depend on the metadata
    * 3. Root feature group / star schema checks, limit
    * 4. Resolve filter and index columns to the root online table
-   * 5. Authenticate
-   * 6. Primary-key fast path, or
-   * 7. Scan the root table and fan out to the joined feature groups
-   * 8. Serialise
+   * 5. Primary-key fast path, or
+   * 6. Scan the root table and fan out to the joined feature groups
+   * 7. Serialise
    */
   bool use_compressed = globalConfigs.rest.useCompression;
   drogon::HttpResponsePtr resp = drogon::HttpResponse::newHttpResponse();
@@ -968,13 +968,29 @@ void FeatureStoreScanCtrl::featureStoreScan(
   char *metadata_cache_entry = nullptr;
   metadata::FeatureViewMetadata *metadata = nullptr;
   std::shared_ptr<RestErrorCode> err;
+  // Billed to the feature view's own project (its store), as the
+  // feature store read is, even when constituent feature groups live
+  // in shared stores.
+  RateLimitIdentity rlIdentity;
+  rlIdentity.db = reqStruct.featureStoreName;
+  RateLimitIdentities rlIdentities{&rlIdentity, 1};
   std::tie(metadata, err) =
     metadata::FeatureViewMetadataCache_Get(
       reqStruct.featureStoreName,
       reqStruct.featureViewName,
       reqStruct.featureViewVersion,
-      &metadata_cache_entry);
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &status,
+      &metadata_cache_entry,
+      &rlIdentities);
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
+  if (unlikely(status.http_code != SUCCESS)) {
+    sendError(resp, callback,
+              static_cast<drogon::HttpStatusCode>(status.http_code),
+              status.message);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     sendRestError(resp, callback, err);
     return;
@@ -1032,24 +1048,11 @@ void FeatureStoreScanCtrl::featureStoreScan(
     }
   }
 
-  // 5. Authenticate
-  RateLimitIdentity rlIdentity;
   std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    rlIdentity.db = metadata->featureStoreName;
-    RateLimitIdentities rlIdentities{&rlIdentity, 1};
-    status = authenticate(api_key, *metadata, &rlIdentities);
-    if (unlikely(status.http_code != SUCCESS)) {
-      sendError(resp, callback,
-                static_cast<drogon::HttpStatusCode>(status.http_code),
-                status.message);
-      return;
-    }
-    // Billed to the feature view's own project (its store), as the
-    // feature store read is, even when constituent feature groups live
-    // in shared stores.
-    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
+    rl_identity =
+      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE),
+                              rlIdentity);
   }
 
   fsds::ScanOptions options = reqStruct.GetOptions();
@@ -1059,7 +1062,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
   const size_t chunkSize =
     std::max<Uint32>(1, globalConfigs.internal.featureStoreScanBatchSize);
 
-  // 6. Primary-key fast path
+  // 5. Primary-key fast path
   std::vector<PkBranch> branches;
   bool fastPath = (reqStruct.scan.index == std::nullopt) &&
     feature_store_scan::TryRewriteToPkReads(reqStruct.scan.filterRoot,
@@ -1087,7 +1090,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
       }
     }
   } else {
-    // 7. Scan path
+    // 6. Scan path
     if (feature_store_scan::IsTableScan(reqStruct.scan)) {
       const Internal::TableScanPolicy policy =
         globalConfigs.internal.tableScanPolicy();
@@ -1215,7 +1218,7 @@ void FeatureStoreScanCtrl::featureStoreScan(
     }
   }
 
-  // 8. Serialise
+  // 7. Serialise
   metricsUpdater.set_rows_fetched(rows.size());
   metricsUpdater.set_key_requests(keyRequests);
   if (use_compressed) {

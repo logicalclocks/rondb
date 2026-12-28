@@ -1,0 +1,35 @@
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+# Committed read through a unique hash index locks only the hidden unique
+# index row; the base table row is read without a lock. When the base row's
+# commit has not been applied yet although its index row is committed, the
+# read reports temporary error 627 instead of "no row".
+#
+# Error insert 5160 delays the commit of the base row to get that window.
+# The tests of these reads that need no error insert are in
+# ndb_uk_committed_read.
+#
+# Covered for a READ_BACKUP table (suite default) and a non READ_BACKUP
+# table, since the base row read may choose a backup replica for the former.
+
+connect (con1,localhost,root,,);
+connect (con2,localhost,root,,);
+
+connection con1;
+create table t1 (pk int not null primary key, uk int not null, v int,
+                 unique key(uk) using hash) engine=ndb;
+create table t2 (pk int not null primary key, uk int not null, v int,
+                 unique key(uk) using hash) engine=ndb
+                 comment="NDB_TABLE=READ_BACKUP=0";
+insert into t1 values (1,1,1),(2,2,2);
+insert into t2 values (1,1,1),(2,2,2);
+
+let $tab= t1;
+--source ndb_uk_committed_read_race.inc
+let $tab= t2;
+--source ndb_uk_committed_read_race.inc
+
+connection con1;
+drop table t1, t2;
+--remove_file $NDB_TOOLS_OUTPUT

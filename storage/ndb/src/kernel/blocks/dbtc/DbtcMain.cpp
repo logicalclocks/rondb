@@ -4707,11 +4707,8 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
      * Therefore only need one nodegroup marked - after that
      * needn't bother.
      */
-    bool replica_applier = regApiPtr->m_flags &
-      ApiConnectRecord::TF_REPLICA_APPLIER;
     Uint32 abort_code;
     if (m_quotas_active &&
-        !replica_applier &&
         (abort_code = check_operation_quotas(regApiPtr,
                                              databaseRecordPtr.p,
                                              tableDbPtr.p,
@@ -6312,10 +6309,8 @@ void Dbtc::sendlqhkeyreq(Signal *signal, BlockReference TBRef,
   LqhKeyReq::setDeferredConstraints(Tdata10, (Tdeferred & m_deferred_enabled));
   LqhKeyReq::setDisableFkConstraints(Tdata10, Tdisable_fk);
   LqhKeyReq::setNoWaitFlag(Tdata10, regCachePtr->m_noWait);
-  Uint32 replica_applier = regApiPtr->m_flags |
-                           ApiConnectRecord::TF_REPLICA_APPLIER;
   LqhKeyReq::setReplicaApplierFlag(Tdata10,
-    (replica_applier == ApiConnectRecord::TF_REPLICA_APPLIER));
+    tc_testbit(regApiPtr->m_flags, ApiConnectRecord::TF_REPLICA_APPLIER));
   LqhKeyReq::setTTLIgnoreFlag(Tdata10, regCachePtr->m_ttl_ignore);
   LqhKeyReq::setTTLOnlyExpiredFlag(Tdata10, regCachePtr->m_ttl_only_expired);
 
@@ -16849,6 +16844,12 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
   const Uint32 tmpXX = scanTabReq->buddyConPtr;
   const Uint32 buddyPtr = (tmpXX == 0xFFFFFFFF ? RNIL : tmpXX);
   Uint32 passQueueingFlag = ScanTabReq::getPassQueueingFlag(ri);
+  /**
+   * A rate limit neither aborts nor delays the scans of a replica applier, see
+   * check_tckey_queueing.
+   */
+  bool is_replica_applier =
+      ScanTabReq::getReplicaApplierFlag(scanTabReq->storedProcId);
   Uint32 currSavePointId = 0;
   ApiConnectRecordPtr transOwnerPtr;
 
@@ -17010,6 +17011,12 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
       currSavePointId = buddyApiPtr.p->currSavePointId;
       buddyApiPtr.p->currSavePointId++;
       transOwnerPtr = buddyApiPtr;
+      if (tc_testbit(buddyApiPtr.p->m_flags,
+                     ApiConnectRecord::TF_REPLICA_APPLIER)) {
+        /* Scans that DBTC sends itself for foreign keys have no flag */
+        jam();
+        is_replica_applier = true;
+      }
     } else {
       jam();
 #ifdef DEBUG_RATE_QUEUE
@@ -17081,7 +17088,8 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
           /* A new database is touched, use this one */
           jam();
           ndbrequire(m_databaseRecordPool.getPtr(databaseRecordPtr));
-          if (databaseRecordPtr.p->m_is_queueing_abort_read) {
+          if (databaseRecordPtr.p->m_is_queueing_abort_read &&
+              !is_replica_applier) {
             jam();
             releaseSections(handle);
             DEB_RATE_OVERFLOW(("(%u) Read Rate Overflow db: %u, apiPtrI: %u"
@@ -17120,7 +17128,8 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
           /* Use database from buddy transaction instead of table in this */
           databaseRecordPtr.i = transOwnerPtr.p->m_queuedDatabasePtrI;
           ndbrequire(m_databaseRecordPool.getPtr(databaseRecordPtr));
-          if (databaseRecordPtr.p->m_is_queueing_abort_read) {
+          if (databaseRecordPtr.p->m_is_queueing_abort_read &&
+              !is_replica_applier) {
             jam();
             releaseSections(handle);
             DEB_RATE_OVERFLOW(("(%u) Read Rate Overflow: db: %u,"
@@ -17148,6 +17157,7 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
          * a queued signal starting up again.
          */
         if (transOwnerPtr.p->m_first_queued_req == nullptr &&
+            !is_replica_applier &&
             ((databaseRecordPtr.p->m_is_queueing_start &&
              transOwnerPtr.p->tcConnect.isEmpty()) ||
              (databaseRecordPtr.p->m_is_queueing_all))) {
@@ -17291,6 +17301,7 @@ void Dbtc::execSCAN_TABREQ(Signal *signal) {
       ScanTabReq::getDistributionKeyIntervalFlag(scanTabReq->storedProcId);
   scanptr.p->m_scan_dist_key_part_id_flag =
       ScanTabReq::getDistributionKeyPartIdFlag(scanTabReq->storedProcId);
+  scanptr.p->m_is_replica_applier = is_replica_applier;
 
   if (unlikely(scanptr.p->m_scan_dist_key_interval_flag &&
                (!scanptr.p->m_scan_dist_key_flag ||
@@ -19237,7 +19248,8 @@ void Dbtc::execSCAN_NEXTREQ(Signal *signal) {
     DatabaseRecordPtr databaseRecordPtr;
     databaseRecordPtr.i = apiConnectptr.p->m_queuedDatabasePtrI;
     ndbrequire(m_databaseRecordPool.getPtr(databaseRecordPtr));
-    if (databaseRecordPtr.p->m_is_queueing_all) {
+    if (databaseRecordPtr.p->m_is_queueing_all &&
+        !scanptr.p->m_is_replica_applier) {
       jam();
       bool succ = queue_scan_nextreq(signal,
                                      &handle,
@@ -23497,6 +23509,10 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
       regApiPtr->m_flags |= ApiConnectRecord::TF_DEFERRED_CONSTRAINTS;
     }
 
+    if (TcKeyReq::getReplicaApplierFlag(tcIndxRequestInfo)) {
+      regApiPtr->m_flags |= ApiConnectRecord::TF_REPLICA_APPLIER;
+    }
+
     if (TcKeyReq::getDisableFkConstraints(tcIndxRequestInfo)) {
       regApiPtr->m_flags |= ApiConnectRecord::TF_DISABLE_FK_CONSTRAINTS;
     }
@@ -27431,6 +27447,13 @@ Dbtc::DatabaseRecord::startNewOperation(ApiConnectRecord *regApiPtr,
   if (!m_is_quota_committed) {
     return 0;
   }
+  if (tc_testbit(regApiPtr->m_flags, ApiConnectRecord::TF_REPLICA_APPLIER)) {
+    /**
+     * A replica applier writes what was already written in the primary
+     * cluster, a quota in this cluster must not stop the replication.
+     */
+    return 0;
+  }
   if (m_max_transaction_size > 0 &&
       (regApiPtr->m_concurrent_overtakeable_operations >=
        m_max_transaction_size)) {
@@ -27499,7 +27522,12 @@ Dbtc::execDATABASE_QUOTA_REP(Signal *signal) {
   Int32 memory_change = (Int32)rep.diff_memory_usage;
   Int32 disk_change = (Int32)rep.diff_disk_space_usage;
   Uint32 added_rate_us = rep.rate_usage;
-  ndbrequire(added_rate_us < 100000000); //Check rate is reasonable
+  /**
+   * Check that the rate is reasonable. This only finds errors in the
+   * accounting, any value is handled below. Thus no reason to stop the node
+   * in a production build.
+   */
+  ndbassert(added_rate_us < 100000000);
   if ((reqInfo & 1) == 0) {
     ndbrequire((Int32)dbPtr.p->m_current_in_memory_size8k >= memory_change);
     memory_change = -memory_change;
@@ -29755,6 +29783,23 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
   Uint32 TexecFlag =
       TcKeyReq::getExecuteFlag(Treqinfo) ? ApiConnectRecord::TF_EXEC_FLAG : 0;
   Uint32 passQueueingFlag = TcKeyReq::getPassQueueingFlag(Treqinfo);
+  /**
+   * A replica applier writes what was already written in the primary cluster,
+   * a rate limit in this cluster must not stop the replication. Thus it is
+   * never aborted due to overload. It isn't delayed either, unless operations
+   * of the transaction are already queued, these must be executed first. What
+   * it uses is still charged to the database.
+   *
+   * All operations of the transaction are treated in the same way, also those
+   * without the flag. An older NDB API doesn't set it in the operations that
+   * it adds itself for blobs. In the first operation of a transaction m_flags
+   * still belongs to the previous transaction.
+   */
+  const bool is_replica_applier =
+      (handle.m_cnt != 0 && TcKeyReq::getReplicaApplierFlag(Treqinfo)) ||
+      (!is_transaction_to_start(apiConnectptr.p, TstartFlag) &&
+       tc_testbit(apiConnectptr.p->m_flags,
+                  ApiConnectRecord::TF_REPLICA_APPLIER));
   if (!passQueueingFlag) {
 #ifdef ERROR_INSERT
     if (unlikely(ERROR_INSERTED(8160)) && TstartFlag == 0) {
@@ -29804,7 +29849,8 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
       return false;
     }
 #endif
-    if (unlikely(databaseRecordPtr.p->m_is_queueing_abort)) {
+    if (unlikely(databaseRecordPtr.p->m_is_queueing_abort) &&
+        !is_replica_applier) {
       jam();
       releaseSections(handle);
       DEB_RATE_OVERFLOW(("(%u) Write Rate Overflow: db: %u, apiConnectptr.i: %u"
@@ -29820,7 +29866,8 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
                         TcKeyRef::WriteRateOverflowError);
       return false;
     }
-    if (unlikely(databaseRecordPtr.p->m_is_queueing_abort_read)) {
+    if (unlikely(databaseRecordPtr.p->m_is_queueing_abort_read) &&
+        !is_replica_applier) {
       jam();
       Uint32 op_type = TcKeyReq::getOperationType(Treqinfo);
       if (op_type != ZWRITE &&
@@ -29852,6 +29899,8 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
       }
     }
     if (unlikely(apiConnectptr.p->m_first_queued_req == nullptr &&
+                 !(is_replica_applier &&
+                   apiConnectptr.p->m_num_queued_outstanding == 0) &&
                  ((databaseRecordPtr.p->m_is_queueing_start &&
                    is_transaction_to_start(apiConnectptr.p, TstartFlag)) ||
                   databaseRecordPtr.p->m_outstanding_queries > 0 ||

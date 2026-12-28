@@ -1589,7 +1589,6 @@ class NdbOperation {
     OF_DISABLE_FK = 0x10,
     OF_NOWAIT = 0x20,
     OF_BLOB_PART_READ = 0x40,
-    OF_REPLICA_APPLIER = 0x80,
     /*
       Unique index read that was upgraded from LM_CommittedRead: the index
       row is read with a shared lock, the base table row without a lock.

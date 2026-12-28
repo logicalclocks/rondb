@@ -23,6 +23,7 @@
 #include "rdrs_dal.h"
 
 #include <NdbApi.hpp>
+#include <string>
 
 /**
  * Clear the dictionary's sticky error. Call before a getTable() whose
@@ -74,8 +75,69 @@ RS_Status get_op(Ndb *ndb_object,
                  const char *table_name,
                  NdbOperation **ndbOp);
 
+/**
+ * Look up a column that the server needs in a Hopsworks table. getColumn()
+ * returns nullptr when the table does not have it, which means that the
+ * schema is not one this server knows: a server error, like a missing table
+ * in select_table().
+ */
+RS_Status get_column(const NdbDictionary::Table *table_dict,
+                     const char *column_str,
+                     const NdbDictionary::Column **column);
+
+/**
+ * Make the value to compare a VARCHAR column with in a scan filter: the
+ * length of the string, in as many bytes as the column uses for it, and the
+ * string. The array type and the size are those of the column in the table,
+ * not the sizes in rdrs_const.h, so that a column which Hopsworks has made
+ * wider works too. Returns false if the string is too long for the column.
+ */
+bool varchar_filter_value(NdbDictionary::Column::ArrayType array_type,
+                          Uint32 column_size,
+                          const char *str,
+                          std::string *value);
+
+/**
+ * Copy a string that was read from a table to a buffer, and null-terminate it.
+ * Returns false if it does not fit, which means that the column is wider than
+ * the size in rdrs_const.h.
+ */
+bool copy_string_value(char *buffer,
+                       size_t buffer_size,
+                       const char *value,
+                       Uint32 value_len);
+
+/**
+ * Compare an integer column with a value, in a scan filter and in the key of an
+ * operation. The NDB API reads as many bytes of the value as the column in the
+ * table has, whatever the type of the value. With a 32-bit value and a column
+ * that Hopsworks has made wider, that is 4 bytes too many. 64 bits are enough
+ * for an integer column of any size, as our hosts are little-endian. Both
+ * return 0 if successful, -1 otherwise.
+ */
+int filter_eq_int(NdbScanFilter *filter, int col_id, Int64 value);
+
+int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value);
+
+/**
+ * The value of an INT column that may be NULL: 0 if it is, which is not the id
+ * of anything in the Hopsworks tables. In a scan, int32_value() is then the
+ * value of an earlier row, as the NDB API leaves that in place for a NULL.
+ */
+Int32 int32_or_zero(const NdbRecAttr *attr);
+
+/* Both read the last committed version of the rows, without locking them. The
+ * exception is a read of a blob, for which the NDB API takes a shared lock. */
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp);
 
 RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp);
+
+/**
+ * The result of a single-row read, after a successful execute(): SUCCESS,
+ * NOT_FOUND when the row does not exist, or the error. A read that fails does
+ * not fail execute(), the error is only on the operation, and the values then
+ * look like those of a row of zeros and empty strings.
+ */
+RS_Status check_read_tuple(const NdbOperation *ndbOp);
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_NDB_API_HELPER_H_

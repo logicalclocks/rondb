@@ -190,3 +190,97 @@ ALTER TABLE t1 ALGORITHM=inplace,
 ALTER TABLE t1 ALGORITHM=copy,
   COMMENT="NDB_TABLE=PARTITION_BALANCE=unknown_part_bal";
 DROP TABLE t1;
+
+--echo #
+--echo # Change the comment of a table with a specific number of partitions.
+--echo # The number stays the same, and the comment does not need to have
+--echo # PARTITION_BALANCE. TTL is a part of the comment.
+--echo #
+let $partitions_t1= SELECT COUNT(DISTINCT fragment_num) AS partitions
+  FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t1';
+
+CREATE TABLE t1 (a INT PRIMARY KEY, ts DATETIME) ENGINE=NDB
+  PARTITION BY KEY () PARTITIONS 4;
+INSERT INTO t1 VALUES (1, NULL), (2, '2000-01-01 00:00:00');
+eval $partitions_t1;
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT a FROM t1 ORDER BY a;
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT a FROM t1 ORDER BY a;
+SHOW CREATE TABLE t1;
+eval $partitions_t1;
+
+--echo # SPECIFIC is what the table has already
+ALTER TABLE t1 ALGORITHM=INPLACE,
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+eval $partitions_t1;
+
+--echo # Add partitions, then change the TTL. SPECIFIC stays in the comment
+ALTER TABLE t1 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 2;
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT a FROM t1 ORDER BY a;
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT a FROM t1 ORDER BY a;
+SELECT table_comment AS comment_of_t1 FROM information_schema.tables
+  WHERE table_schema = 'test' AND table_name = 't1';
+eval $partitions_t1;
+
+--echo # A copying alter keeps the number too
+ALTER TABLE t1 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT a FROM t1 ORDER BY a;
+eval $partitions_t1;
+
+--echo # The same for a table where MAX_ROWS gives the number of partitions
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000;
+SELECT COUNT(DISTINCT fragment_num) INTO @partitions
+  FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t2';
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t2 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT COUNT(DISTINCT fragment_num) = @partitions AS same_number
+  FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t2';
+
+--echo # The same for a table with default partitioning and added partitions
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE=NDB;
+ALTER TABLE t3 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 2;
+SELECT COUNT(DISTINCT fragment_num) INTO @partitions
+  FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t3';
+ALTER TABLE t3 ALGORITHM=INPLACE, COMMENT="A comment";
+ALTER TABLE t3 ALGORITHM=COPY, COMMENT="Another comment";
+SELECT COUNT(DISTINCT fragment_num) = @partitions AS same_number
+  FROM ndbinfo.memory_per_fragment WHERE fq_name = 'test/def/t3';
+
+DROP TABLE t1, t2, t3;
+
+--echo #
+--echo # CREATE TABLE with PARTITION_BALANCE=SPECIFIC needs a number of
+--echo # partitions, from PARTITIONS or MAX_ROWS
+--echo #
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB;
+--error ER_ILLEGAL_HA_CREATE_OPTION
+ALTER TABLE t1 ALGORITHM=COPY,
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+DROP TABLE t1;
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC"
+  PARTITION BY KEY () PARTITIONS 4;
+eval $partitions_t1;
+DROP TABLE t1;
+
+--echo # MAX_ROWS gives the same number with and without SPECIFIC, also after
+--echo # a copying alter
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB MAX_ROWS=50000000
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=SPECIFIC";
+let $same_number= SELECT COUNT(DISTINCT IF(fq_name LIKE '%t1', fragment_num, NULL)) =
+  COUNT(DISTINCT IF(fq_name LIKE '%t2', fragment_num, NULL)) AS same_number
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name IN ('test/def/t1', 'test/def/t2');
+eval $same_number;
+ALTER TABLE t2 ALGORITHM=COPY, ADD COLUMN b INT;
+eval $same_number;
+DROP TABLE t1, t2;

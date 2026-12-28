@@ -14,16 +14,18 @@
 --
 -- Cleaning rules applied to the raw dumps (cluster system rows are NOT here):
 --   users            only the test users usera..userl (uids 100000-100011)
---                    plus userm (100012, added 2026-07-17 for scenario D5);
+--                    plus userm (100012, added 2026-07-17 for scenario D5)
+--                    and usern (100013, written by hand for scenario D6);
 --                    admin/agent/srvmanager/onlinefs/airflow dropped (the
 --                    cluster admin uid 10000 collides with fixture user macho)
 --   project_team     the 12 auto-added onlinefs/serving service memberships
 --                    dropped; 6 owners + 3 restricted members kept
 --   api_key          only the user*_api_key rows (ids 100012-100023 + 100025
---                    for userm); admin key and the auto-created serving_*
---                    keys dropped. Cleartext keys: USERA_API_KEY..
---                    USERM_API_KEY constants in embeddings.go.
---   api_key_scope    dropped entirely - RDRS never reads it
+--                    for userm, 100026 for usern); admin key and the
+--                    auto-created serving_* keys dropped. Cleartext keys:
+--                    USERA_API_KEY..USERN_API_KEY constants in embeddings.go.
+--   api_key_scope    dropped entirely - RDRS reads it only to recognize an
+--                    admin key (admin_auth.hpp); no key here is one
 --   schemas/subjects only the 2 usera FG avro subjects; the per-project
 --                    'inferenceschema' serving-infra rows dropped
 --   cached_feature_group  orphan rows (ids < 100000) from wiped projects dropped
@@ -44,6 +46,10 @@
 --   userm (D5): restricted in usera_project (customers entirely) AND owner
 --               of his own empty userm_project - restricted grants do not
 --               travel to it (recording_D5.json)
+--   usern (D6): restricted in usera_project (customers entirely +
+--               transactions subset WITHOUT the primary key). NOT from a
+--               cluster: Hopsworks adds the primary key to every subset, so
+--               this is a grant that was not written completely
 
 USE hopsworks;
 
@@ -387,6 +393,32 @@ INSERT INTO `users` SET
   `tours_state` = 0,
   `salt` = 'JubtIqjB/j54LXC6LKQzXHIwvoiz0XhrgdJ3J4thO/8gSAvG8K+gNKZLYyyvCpKMFLNKkXXwMNgsVDwScQIBBQ==',
   `last_visited_at` = '2026-07-17 08:38:13';
+-- usern (D6): not from a cluster, see the population summary
+INSERT INTO `users` SET
+  `uid` = 100013,
+  `username` = 'usern000',
+  `password` = '8ac9a84381b0f8ce79bfc2e2b797becaf1faeaaad8382cf9eca3f0159acdd60f',
+  `email` = 'usern@lc.com',
+  `fname` = 'usern',
+  `lname` = 'lc',
+  `activated` = '2026-12-23 00:00:00',
+  `title` = '-',
+  `false_login` = 0,
+  `status` = 2,
+  `isonline` = 1,
+  `secret` = 'ZU3OLSI55OWQLRHH',
+  `validation_key` = '3vsW/THuh2+olht/64BlBszBVOvBZLRjOc9PedBHfivTUmxyCvc990tdOWQyi0mAzUcHIn8YYsV5ilKhkxyWhQ==',
+  `validation_key_updated` = '2026-12-23 00:00:00',
+  `validation_key_type` = 'EMAIL',
+  `mode` = 0,
+  `password_changed` = '2026-12-23 00:00:00',
+  `notes` = NULL,
+  `max_num_projects` = 10,
+  `num_active_projects` = 0,
+  `two_factor` = 0,
+  `tours_state` = 0,
+  `salt` = 'JXX0rrNQlcHXDPXHEwfGlhGTa1vfNFNvRJO3f/QAJVGhsMEzfifwBr9rrugLp+LW/+27ySWLjrOT7xawQYEaxA==',
+  `last_visited_at` = '2026-12-23 00:00:00';
 
 -- ---- project (7 rows) ----
 
@@ -534,6 +566,12 @@ INSERT INTO `project_team` SET
   `team_member` = 'userm@lc.com',
   `team_role` = 'Feature store restricted',
   `added` = '2026-07-17 08:39:10';
+-- usern (D6): restricted in usera's project
+INSERT INTO `project_team` SET
+  `project_id` = 100000,
+  `team_member` = 'usern@lc.com',
+  `team_role` = 'Feature store restricted',
+  `added` = '2026-12-23 00:00:00';
 
 -- ---- feature_store (7 rows) ----
 
@@ -1453,6 +1491,18 @@ INSERT INTO `api_key` SET
   `user_id` = 100012,
   `reserved` = 0,
   `expiry` = NULL;
+-- usern's key (D6)
+INSERT INTO `api_key` SET
+  `id` = 100026,
+  `prefix` = 'tqzoT4ikLc8ulreL',
+  `secret` = 'efc5e3717a4c849480fe5e07a50ac28a26b51ffd021b40a9bf6e4633d00e758d',
+  `salt` = 'f7K4wPmcmkM7xy3wTEc3ZDaCi3Zn67mQTS3O6Nd0N0x8N4CIXXgmyIhLwXCtHj3b+c8K8/U/fNoVig/p8IQjFQ==',
+  `created` = '2026-12-23 00:00:00',
+  `modified` = '2026-12-23 00:00:00',
+  `name` = 'usern_api_key',
+  `user_id` = 100013,
+  `reserved` = 0,
+  `expiry` = NULL;
 
 -- ---- shared_feature_store (4 rows) ----
 
@@ -1587,6 +1637,23 @@ INSERT INTO `restricted_feature_group_access` SET
   `granted_on` = '2026-07-17 00:00:00',
   `granted_to_user` = 100012,
   `can_access_entirely` = 1;
+-- usern (D6): customers entirely, and a subset of transactions
+INSERT INTO `restricted_feature_group_access` SET
+  `id` = 100005,
+  `feature_store` = 100000,
+  `feature_group` = 100000,
+  `granted_by` = 100000,
+  `granted_on` = '2026-12-23 00:00:00',
+  `granted_to_user` = 100013,
+  `can_access_entirely` = 1;
+INSERT INTO `restricted_feature_group_access` SET
+  `id` = 100006,
+  `feature_store` = 100000,
+  `feature_group` = 100001,
+  `granted_by` = 100000,
+  `granted_on` = '2026-12-23 00:00:00',
+  `granted_to_user` = 100013,
+  `can_access_entirely` = 0;
 
 -- ---- restricted_feature_access (3 rows) ----
 
@@ -1611,6 +1678,21 @@ INSERT INTO `restricted_feature_access` SET
   `granted_by` = 100000,
   `granted_on` = '2026-07-16 00:00:00',
   `granted_to_user` = 100011;
+-- usern (D6): the row for the primary key, customer_id, is left out
+INSERT INTO `restricted_feature_access` SET
+  `id` = 100003,
+  `restricted_feature_group_access` = 100006,
+  `feature` = 'num_transactions_30d',
+  `granted_by` = 100000,
+  `granted_on` = '2026-12-23 00:00:00',
+  `granted_to_user` = 100013;
+INSERT INTO `restricted_feature_access` SET
+  `id` = 100004,
+  `restricted_feature_group_access` = 100006,
+  `feature` = 'event_time',
+  `granted_by` = 100000,
+  `granted_on` = '2026-12-23 00:00:00',
+  `granted_to_user` = 100013;
 
 -- ============================================================
 -- Online feature store database of the producer project.

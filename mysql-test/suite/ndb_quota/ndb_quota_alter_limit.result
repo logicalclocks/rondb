@@ -1,0 +1,37 @@
+#
+# 1. Raise the limit of a database that has reached its quota.
+#
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+DATABASE QUOTA SET successfully executed
+quota_db1.t1: rows of size 19000 were inserted until the quota was reached
+DATABASE QUOTA ALTER successfully executed
+quota_db1.t1: all 50 rows of size 1 were inserted
+quota_db1.t1: all 50 rows of size 19000 were inserted
+DROP TABLE quota_db1.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db1;
+#
+# 2. Lower the limit below the current usage.
+#
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+DATABASE QUOTA SET successfully executed
+quota_db2.t1: all 100 rows of size 19000 were inserted
+DATABASE QUOTA ALTER successfully executed
+quota_db2.t1: the first row of size 1 was rejected
+DROP TABLE quota_db2.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db2;
+#
+# 3. Add a memory limit to a quota that had none.
+#
+CREATE DATABASE quota_db3;
+CREATE TABLE quota_db3.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+DATABASE QUOTA SET successfully executed
+quota_db3.t1: all 100 rows of size 19000 were inserted
+DATABASE QUOTA ALTER successfully executed
+quota_db3.t1: the first row of size 1 was rejected
+DROP TABLE quota_db3.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db3;

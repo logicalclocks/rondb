@@ -3350,6 +3350,11 @@ sub environment_setup {
 
     $ENV{'NDB_MGMD'} = $ENV{'NDB_MGMD_EXE'} . " --defaults-file=${path_config_file}";
 
+    # Data node, for a test that starts a data node process of its own.
+    # No process is started here for a data node that is inactive in the
+    # config, see ndbcluster_start.
+    $ENV{'NDBMTD'} = "${exe_ndbmtd} --defaults-file=${path_config_file}";
+
     my $ndbapi_examples_binary =
       my_find_bin($bindir, [ "storage/ndb/ndbapi-examples", "bin" ],
                   "ndb_ndbapi_simple", NOT_REQUIRED);
@@ -4330,6 +4335,31 @@ sub ndbd_start {
   return;
 }
 
+# A data node that is inactive in the cluster config (NodeActive=0) gets
+# no node id from the management server. A process started for it only
+# retries for a while and then exits, which fails the test. So no process
+# is started for an inactive data node. A test can still activate and
+# deactivate the node with the management client.
+sub ndbd_is_inactive ($) {
+  my $ndbd = shift;
+
+  my $active = $ndbd->if_exist('NodeActive');
+  return 0 unless defined $active;
+  return ($active =~ /^\s*(0|false|n|no|off)\s*$/i) ? 1 : 0;
+}
+
+# An inactive data node never has a process, so that it has none does not
+# say that it is stopped. It counts as running when the rest of its cluster
+# runs, nothing has to be restarted for it then. When the whole cluster is
+# stopped it counts as stopped, like the other nodes of the cluster.
+sub inactive_ndbd_is_running ($) {
+  my $server = shift;
+
+  return 0 unless grep($server eq $_, ndbds()) && ndbd_is_inactive($server);
+  return started(grep { $_->suffix() eq $server->suffix() }
+                 (ndb_mgmds(), ndbds())) ? 1 : 0;
+}
+
 sub ndbcluster_start ($) {
   my $cluster = shift;
 
@@ -4342,6 +4372,10 @@ sub ndbcluster_start ($) {
 
   foreach my $ndbd (in_cluster($cluster, ndbds())) {
     next if started($ndbd);
+    if (ndbd_is_inactive($ndbd)) {
+      mtr_verbose("Not starting inactive data node " . $ndbd->name());
+      next;
+    }
     ndbd_start($cluster, $ndbd);
   }
 
@@ -6020,7 +6054,8 @@ sub get_log_from_proc ($$) {
   foreach my $ndbd (ndbds()) {
     my $ndbd_log_path = $ndbd->value('DataDir');
 
-    my $dump_out_file = ($ndbd->{proc} eq $proc);
+    # An inactive data node has no process, see ndbcluster_start
+    my $dump_out_file = (defined $ndbd->{proc} && $ndbd->{proc} eq $proc);
     my $ndbd_log_info =
       ndb_extract_ndbd_log_info($ndbd_log_path, $dump_out_file);
     $srv_log = $srv_log . $ndbd_log_info;
@@ -7270,7 +7305,7 @@ sub server_need_restart {
     return 1;
   }
 
-  if (!started($server)) {
+  if (!started($server) && !inactive_ndbd_is_running($server)) {
     mtr_verbose_restart($server, "not started");
     return 1;
   }

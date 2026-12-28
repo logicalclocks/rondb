@@ -35,6 +35,9 @@
       "CacheRefreshIntervalMS": 5000
     }
   },
+  "TTLPurge": {
+    "ReadRequiresAuth": @TTLPurgeReadRequiresAuth
+  },
   "Log": {
     "Level": "INFO"
   },

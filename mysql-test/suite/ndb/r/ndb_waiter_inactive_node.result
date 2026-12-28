@@ -1,0 +1,62 @@
+#
+# Part 1: ndb_waiter options and an inactive node
+#
+# Only an inactive node to wait for, ndb_waiter waits until the timeout
+# With --verbose=0 nothing is printed
+#
+# Part 2: node 3 is activated, then deactivated, while ndb_waiter waits
+#
+# Restart node 2 to not started, ndb_waiter has to wait for it
+# Start ndb_waiter in the background, node 3 is inactive
+# Activate node 3, ndb_waiter notices
+# Start node 2 and wait until it has started
+# ndb_waiter still waits, node 3 is active and has not started
+# Deactivate node 3, ndb_waiter has no node left to wait for
+ndb_waiter exit code: 0
+Node 3: INACTIVE
+Node 3: ACTIVE
+Node 3: INACTIVE
+Node 1: STARTED
+Node 2: STARTED
+#
+# Part 3: node 3 is activated and started while ndb_waiter waits
+#
+# Restart node 2 to not started, ndb_waiter has to wait for it
+# Start ndb_waiter in the background, node 3 is inactive
+# Activate node 3, ndb_waiter notices
+# Start node 2 and wait until it has started
+# Start a data node process for node 3
+# ndb_waiter ends when node 3 has started
+ndb_waiter exit code: 0
+Node 3: INACTIVE
+Node 3: ACTIVE
+Node 1: STARTED
+Node 2: STARTED
+Node 3: STARTED
+# Stop node 3 and deactivate it again
+#
+# Part 4: the management server fails status requests while ndb_waiter waits
+#
+# Restart node 2 to not started, ndb_waiter has to wait for it
+# Start ndb_waiter in the background
+# The management server drops each session that asks for the status
+# ndb_waiter has not given up
+# The management server answers status requests again
+# Start node 2, ndb_waiter ends when it has started
+ndb_waiter exit code: 0
+Node 3: INACTIVE
+Node 1: STARTED
+Node 2: STARTED
+#
+# Part 5: the management server is restarted while ndb_waiter waits
+#
+# Restart node 2 to not started, ndb_waiter has to wait for it
+# Start ndb_waiter in the background
+# Restart the management server
+# Start node 2 through the new management server
+# ndb_waiter has reconnected and ends when node 2 has started
+ndb_waiter exit code: 0
+Node 3: INACTIVE
+Node 1: STARTED
+Node 2: STARTED
+# Wait for mysqld to connect to the cluster

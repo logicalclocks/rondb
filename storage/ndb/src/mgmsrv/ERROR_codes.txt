@@ -29,6 +29,7 @@ num	where		type		testing
 9	node status	sleep		end of status printing
 
 10000	events PING	no ping		don't send pings to event listeners
+10001	node status	no reply	close the session with no reply
 
 
 OTHERS

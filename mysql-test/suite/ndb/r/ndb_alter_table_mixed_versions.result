@@ -1,0 +1,416 @@
+SET time_zone = '+00:00';
+SET SESSION group_concat_max_len = 1000000;
+#
+# Both data nodes run the old version
+#
+node 1: old version
+node 2: old version
+# t1: rows 1-16 are new, rows 17-48 are expired
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+ts DATETIME,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
+INSERT INTO t1
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 48)
+SELECT n, IF(n <= 16, NOW(), NOW() - INTERVAL 1 DAY), 0 FROM seq;
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+# t2: rows 1-160 are new, rows 161-200 are expired
+CREATE TABLE t2 (
+a INT PRIMARY KEY,
+ts DATETIME,
+v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts"
+PARTITION BY KEY () PARTITIONS 4;
+INSERT INTO t2
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+SELECT n, IF(n <= 160, NOW(), NOW() - INTERVAL 1 DAY), n FROM seq;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t2' AND fixed_elem_count > 0;
+fragments_with_rows
+4
+# t3: the INT columns c1 (primary key) to c300, 4 partitions, no TTL.
+# 200 rows, column cN holds c1 + N
+n	correct
+200	200
+#
+# Phase 1: restart node 1 on the new version, node 2 becomes the master
+#
+node 1: new version
+node 2: old version, master
+# A TTL of 7 days: the rows that are one day old are not expired
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=604800@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	48	1176
+# A TTL of 1 hour: they are expired again
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+# TTL turned off
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	48	1176
+# TTL turned on
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+# Insert over 16 expired rows
+INSERT INTO t1 (a, ts, v)
+WITH RECURSIVE seq(n) AS
+(SELECT 17 UNION ALL SELECT n + 1 FROM seq WHERE n < 32)
+SELECT n, NOW(), 1 FROM seq;
+# An insert of each live row fails and changes nothing
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+# Add a column
+ALTER TABLE t1 ALGORITHM=INPLACE,
+ADD COLUMN c1 INT NULL COLUMN_FORMAT DYNAMIC;
+UPDATE t1 SET c1 = a + 1;
+SELECT COUNT(v) AS n, SUM(c1 = a + 1) AS correct FROM t1;
+n	correct
+32	32
+# Add partitions. This moves rows, live and expired ones
+ALTER TABLE t2 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t2' AND fixed_elem_count > 0;
+fragments_with_rows
+8
+# Count all rows of t2, also the expired ones
+SET SESSION ttl_expired_rows_visible_in_delete = 1;
+BEGIN;
+DELETE FROM t2 WHERE v = a;
+SELECT ROW_COUNT() AS n;
+n
+200
+ROLLBACK;
+SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# TTL turned off and on for t2
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+200	20100	200
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# Create a table with a unique index, and one with a foreign key to it
+CREATE TABLE parent1 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+UNIQUE KEY uk (b)
+) ENGINE=NDB;
+CREATE TABLE child1 (
+a INT PRIMARY KEY,
+p INT NOT NULL,
+KEY k (p),
+CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES parent1 (a)
+) ENGINE=NDB;
+# Parent rows 1-20, of which 1-10 have a child row
+INSERT INTO parent1
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20)
+SELECT n, n + 100 FROM seq;
+INSERT INTO child1 SELECT a, a FROM parent1 WHERE a <= 10;
+# The triggers of both indexes on b must see this update
+UPDATE parent1 SET b = b + 100;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT a, b FROM parent1 WHERE b = 105;
+a	b
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+# A duplicate in the unique index, a child row without a parent row and
+# a delete of a parent row that has a child row fail
+INSERT INTO parent1 VALUES (21, 205);
+INSERT INTO child1 VALUES (11, 21);
+DELETE FROM parent1 WHERE a = 5;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+#
+# Phase 2: restart node 2 on the old version, node 1 becomes the master
+#
+# Node 2 is stopped: all rows are read from node 1, the new version
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+SELECT COUNT(v) AS n, SUM(c1 = a + 1) AS correct FROM t1;
+n	correct
+32	32
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# Count all rows of t2, also the expired ones
+SET SESSION ttl_expired_rows_visible_in_delete = 1;
+BEGIN;
+DELETE FROM t2 WHERE v = a;
+SELECT ROW_COUNT() AS n;
+n
+200
+ROLLBACK;
+SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+# All columns of all rows of t3
+n	correct
+200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent1 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent1 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child1 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+node 1: new version, master
+node 2: old version
+# A TTL of 7 days: the rows that are one day old are not expired
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=604800@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	32	784
+1	16	392
+# A TTL of 1 hour: they are expired again
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+# TTL turned off
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	32	784
+1	16	392
+# TTL turned on
+ALTER TABLE t1 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+# Insert over 16 expired rows
+INSERT INTO t1 (a, ts, v)
+WITH RECURSIVE seq(n) AS
+(SELECT 33 UNION ALL SELECT n + 1 FROM seq WHERE n < 48)
+SELECT n, NOW(), 2 FROM seq;
+# An insert of each live row fails and changes nothing
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+2	16	648
+# Add a column
+ALTER TABLE t1 ALGORITHM=INPLACE,
+ADD COLUMN c2 INT NULL COLUMN_FORMAT DYNAMIC;
+UPDATE t1 SET c2 = a + 2;
+SELECT COUNT(v) AS n, SUM(c2 = a + 2) AS correct FROM t1;
+n	correct
+48	48
+# Add partitions. This moves rows, live and expired ones
+ALTER TABLE t2 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t2' AND fixed_elem_count > 0;
+fragments_with_rows
+12
+# Count all rows of t2, also the expired ones
+SET SESSION ttl_expired_rows_visible_in_delete = 1;
+BEGIN;
+DELETE FROM t2 WHERE v = a;
+SELECT ROW_COUNT() AS n;
+n
+200
+ROLLBACK;
+SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# TTL turned off and on for t2
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=OFF";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+200	20100	200
+ALTER TABLE t2 ALGORITHM=INPLACE, COMMENT="NDB_TABLE=TTL=3600@ts";
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# Create a table with a unique index, and one with a foreign key to it
+CREATE TABLE parent2 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+UNIQUE KEY uk (b)
+) ENGINE=NDB;
+CREATE TABLE child2 (
+a INT PRIMARY KEY,
+p INT NOT NULL,
+KEY k (p),
+CONSTRAINT fk2 FOREIGN KEY (p) REFERENCES parent2 (a)
+) ENGINE=NDB;
+# Parent rows 1-20, of which 1-10 have a child row
+INSERT INTO parent2
+WITH RECURSIVE seq(n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20)
+SELECT n, n + 100 FROM seq;
+INSERT INTO child2 SELECT a, a FROM parent2 WHERE a <= 10;
+# The triggers of both indexes on b must see this update
+UPDATE parent2 SET b = b + 100;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT a, b FROM parent2 WHERE b = 105;
+a	b
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+# A duplicate in the unique index, a child row without a parent row and
+# a delete of a parent row that has a child row fail
+INSERT INTO parent2 VALUES (21, 205);
+INSERT INTO child2 VALUES (11, 21);
+DELETE FROM parent2 WHERE a = 5;
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+# Add partitions to the table with 300 columns
+ALTER TABLE t3 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+# All columns of all rows of t3
+n	correct
+200	200
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+FROM ndbinfo.memory_per_fragment
+WHERE fq_name = 'test/def/t3' AND fixed_elem_count > 0;
+fragments_with_rows
+8
+#
+# Restart node 1 on the new version
+#
+# Node 1 is stopped: all rows are read from node 2, the old version
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+2	16	648
+SELECT COUNT(v) AS n, SUM(c2 = a + 2) AS correct FROM t1;
+n	correct
+48	48
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# Count all rows of t2, also the expired ones
+SET SESSION ttl_expired_rows_visible_in_delete = 1;
+BEGIN;
+DELETE FROM t2 WHERE v = a;
+SELECT ROW_COUNT() AS n;
+n
+200
+ROLLBACK;
+SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+# All columns of all rows of t3
+n	correct
+200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+#
+# Restart node 2 on the new version
+#
+node 1: new version
+node 2: new version
+SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+v	n	sum_a
+0	16	136
+1	16	392
+2	16	648
+SELECT COUNT(v) AS n, SUM(c2 = a + 2) AS correct FROM t1;
+n	correct
+48	48
+SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+n	sum_a	correct
+160	12880	160
+# Count all rows of t2, also the expired ones
+SET SESSION ttl_expired_rows_visible_in_delete = 1;
+BEGIN;
+DELETE FROM t2 WHERE v = a;
+SELECT ROW_COUNT() AS n;
+n
+200
+ROLLBACK;
+SET SESSION ttl_expired_rows_visible_in_delete = DEFAULT;
+# All columns of all rows of t3
+n	correct
+200	200
+SELECT COUNT(*) AS n, SUM(b = a + 200) AS correct
+FROM parent2 FORCE INDEX (uk) WHERE b BETWEEN 1 AND 1000;
+n	correct
+20	20
+SELECT a, b FROM parent2 WHERE b = 205;
+a	b
+5	205
+SELECT COUNT(*) AS n, SUM(p = a) AS correct
+FROM child2 FORCE INDEX (k) WHERE p BETWEEN 1 AND 1000;
+n	correct
+10	10
+DROP TABLE child1, child2, parent1, parent2;
+DROP TABLE t1, t2, t3;
+SET SESSION group_concat_max_len = DEFAULT;

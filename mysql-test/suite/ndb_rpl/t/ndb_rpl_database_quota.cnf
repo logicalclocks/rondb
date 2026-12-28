@@ -1,0 +1,14 @@
+!include suite/ndb_rpl/my.cnf
+
+# Only the replica cluster has rate limits. It has two data nodes, since a
+# quota is checked in both the primary and the backup replica of a row.
+
+[cluster_config.slave]
+NoOfReplicas=                  2
+ndbd=,
+
+[cluster_config.ndbd.1.slave]
+ActivateRateLimits=1
+
+[cluster_config.ndbd.2.slave]
+ActivateRateLimits=1

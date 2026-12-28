@@ -1,0 +1,7 @@
+# Two data nodes in one node group with NoOfReplicas=2: each row has a
+# replica on both nodes, and each node serves all rows while the other one
+# is stopped.
+#
+# A config of its own also makes mtr start a new cluster for the test, with
+# both data nodes on ndbmtd_v2.
+!include suite/ndb/my_2rpl.cnf

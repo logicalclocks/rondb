@@ -1,0 +1,72 @@
+--source include/have_ndb.inc
+
+# A database that has reached its quota must not accept data after a restart.
+#
+# DBTC doesn't store the usage of a database, it is reported from DBLQH. When a
+# data node starts, the usage of the restored tables must be reported before any
+# writes are accepted. It isn't enough to report it at the next change of the
+# usage: the rows of 1 byte used below fit in existing pages, so they don't
+# change it.
+#
+# A write is checked in all replicas. Both data nodes must have been restarted
+# to see the problem, one node that knows the usage is enough to reject a write.
+#
+# No rate limit is set. With a rate limit the memory usage is also included in
+# the rate reports, which hides the problem.
+
+CREATE DATABASE quota_db;
+CREATE TABLE quota_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db --in-memory-size=2"
+
+--echo #
+--echo # 1. Fill the database until the quota is reached.
+--echo #
+let $table = quota_db.t1;
+let $first_key = 1;
+let $num_rows = 200;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--echo #
+--echo # 2. Restart one data node at a time.
+--echo #
+let $ndb_node_id = 1;
+--source suite/ndb/include/restart_node.inc
+let $ndb_node_id = 2;
+--source suite/ndb/include/restart_node.inc
+--source include/ndb_not_readonly.inc
+
+let $first_key = 1000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--echo #
+--echo # 3. Restart the cluster.
+--echo #
+--source suite/ndb/include/restart_cluster.inc
+--source include/ndb_not_readonly.inc
+
+let $first_key = 2000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--echo #
+--echo # 4. The usage is counted only once after the restarts.
+--echo #
+# The usage is between 2.3 MByte, where the quota was reached, and 3 MByte. The
+# quota is lifted below 4.2 MByte, so not if the usage was counted twice.
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER quota_db --in-memory-size=4"
+# Each data node lifts the quota asynchronously.
+--sleep 1
+
+let $first_key = 3000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db"
+DROP DATABASE quota_db;
+--remove_file $NDB_TOOLS_OUTPUT

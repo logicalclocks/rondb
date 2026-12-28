@@ -9832,11 +9832,27 @@ void Dbdict::execDROP_TABLE_REF(Signal *signal) {
 
 // MODULE: AlterTable
 
+/*
+ * SCHEMA_TRANS_IMPL_REQ carries the first words of AlterTabReq with a table
+ * definition and, when partitions are added, a fragmentation section. When
+ * they do not fit in one signal it is sent as a fragmented signal, and each
+ * fragment then also has the number of each of its sections and a fragment
+ * id in its signal data. Signal data and sections together can not pass 25.
+ */
+static_assert(offsetof(AlterTabReq, ttlSec) ==
+              AlterTabReq::SignalLengthTransImpl * sizeof(Uint32));
+static_assert(SchemaTransImplReq::SignalLength +
+                  AlterTabReq::SignalLengthTransImpl +
+                  2 +  // section numbers
+                  1 +  // fragment id
+                  2    // sections
+              <= 25);
+
 const Dbdict::OpInfo Dbdict::AlterTableRec::g_opInfo = {
     {'A', 'T', 'a', 0},
     ~RT_DBDICT_ALTER_TABLE,
     GSN_ALTER_TAB_REQ,
-    AlterTabReq::SignalLength,
+    AlterTabReq::SignalLengthTransImpl,
     //
     &Dbdict::alterTable_seize,
     &Dbdict::alterTable_release,
@@ -10092,14 +10108,13 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
     D("alterTable_parse: obj id = " << alterTabPtr.p->m_newTable_realObjectId
                                     << " " V(*objEntry));
   }
-  impl_req->ttlSec = newTablePtr.p->ttlSec;
-  impl_req->ttlColumnNo = newTablePtr.p->ttlColumnNo;
   /*
-   * TTL related
-   * ttlUnitsPerSec is not among the words the master sends to the other
-   * nodes (see AlterTabReq): each node sets it here from the table
+   * The TTL words are not among the words the master sends to the other
+   * nodes (see AlterTabReq): each node sets them here from the table
    * definition, which is the same on all of them.
    */
+  impl_req->ttlSec = newTablePtr.p->ttlSec;
+  impl_req->ttlColumnNo = newTablePtr.p->ttlColumnNo;
   impl_req->ttlUnitsPerSec = newTablePtr.p->ttlUnitsPerSec;
   g_eventLogger->info("[DICT], alterTable_parse(), AlterTableReq on Table "
                        "%u, [%u, %u, %u]",
@@ -14353,8 +14368,13 @@ void Dbdict::dropIndex_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
 }
 
 void Dbdict::dropIndex_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
+  jam();
   D("dropIndex_abortPrepare" << *op_ptr.p);
-  ndbabort();
+  /**
+   * dropIndex_prepare changes nothing, so there is nothing to undo here. The
+   * sub-operations (alter index offline, drop index table) are separate
+   * operations in the schema transaction and have been aborted already.
+   */
   sendTransConf(signal, op_ptr);
 }
 
@@ -24790,7 +24810,13 @@ void Dbdict::dropFilegroup_prepare(Signal *signal, SchemaOpPtr op_ptr) {
 }
 
 void Dbdict::dropFilegroup_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
-  ndbabort();
+  jam();
+  /**
+   * Undo dropFilegroup_prepare: TSMAN sets the tablespace online again (LGMAN
+   * changes nothing until commit), and the undo files of a logfile group are
+   * no longer marked as dropped. The schema file entry of the filegroup itself
+   * is restored in the abort of the parse phase.
+   */
   DropFilegroupRecPtr dropFilegroupPtr;
   getOpRec(op_ptr, dropFilegroupPtr);
   DropFilegroupImplReq *impl_req = &dropFilegroupPtr.p->m_request;
@@ -24898,6 +24924,12 @@ void Dbdict::dropFilegroup_fromLocal(Signal *signal, Uint32 op_key,
   SchemaOpPtr op_ptr;
   DropFilegroupRecPtr dropFilegroupPtr;
   ndbrequire(findSchemaOp(op_ptr, dropFilegroupPtr, op_key));
+
+  if (ERROR_INSERTED(6131) && op_ptr.p->m_state == SchemaOp::OS_PREPARING) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    ret = 9131;
+  }
 
   if (ret == 0) {
     jam();
@@ -28882,6 +28914,10 @@ void Dbdict::handleClientReq(Signal *signal, SchemaOpPtr op_ptr,
   req->requestInfo = requestInfo;
   req->transId = trans_ptr.p->m_transId;
   req->parse.gsn = gsn;
+  /*
+   * A fragment has the section numbers and a fragment id after these words,
+   * see the static_assert at AlterTableRec::g_opInfo.
+   */
   sendFragmentedSignal(rg, GSN_SCHEMA_TRANS_IMPL_REQ, signal,
                        SchemaTransImplReq::SignalLength + extra_length, JBB,
                        &handle);

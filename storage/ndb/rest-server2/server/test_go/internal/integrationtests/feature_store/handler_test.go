@@ -191,7 +191,8 @@ func Test_GetFeatureVector_FsNotExist(t *testing.T) {
 			nil,
 			nil,
 		)
-		GetFeatureStoreResponseWithDetail(t, fsReq, fsmetadata.FS_NOT_EXIST.GetReason(), http.StatusBadRequest)
+		// Answered like a feature store that the key has no access to
+		GetFeatureStoreResponseWithDetail(t, fsReq, "not authorized to access NA", http.StatusUnauthorized)
 
 	}
 }

@@ -72,7 +72,7 @@ RS_Status find_project_id_int(Ndb *ndb_object,
     return status;
   }
 
-  if (ndb_op->equal("id", feature_store_id) != 0) {
+  if (equal_int(ndb_op, "id", feature_store_id) != 0) {
     ndb_error = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, 
@@ -94,9 +94,10 @@ RS_Status find_project_id_int(Ndb *ndb_object,
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
 
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   *project_id = projct_id_attr->int32_value();
@@ -151,30 +152,28 @@ RS_Status find_feature_store_id_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int name_col_id = table_dict->getColumn("name")->getColumnNo();
-  Uint32 name_col_size =
-    (Uint32)table_dict->getColumn("name")->getSizeInBytes();
-  assert(name_col_size == FEATURE_STORE_NAME_SIZE);
-
-  size_t feature_store_name_len = strlen(feature_store_name);
-  if (unlikely(feature_store_name_len >
-        (name_col_size - bytes_for_ndb_str_len(FEATURE_STORE_NAME_SIZE)))) {
+  const NdbDictionary::Column *name_col;
+  status = get_column(table_dict, "name", &name_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int name_col_id = name_col->getColumnNo();
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(name_col->getArrayType(),
+                                     (Uint32)name_col->getSizeInBytes(),
+                                     feature_store_name,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of column name");
   }
-  // Note: name is varchar column
-  char cmp_str[FEATURE_STORE_NAME_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(FEATURE_STORE_NAME_SIZE),
-         feature_store_name,
-         feature_store_name_len);
-  cmp_str[0] = static_cast<char>(strlen(feature_store_name));
 
   NdbScanFilter filter(scan_op);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           name_col_id,
-                          cmp_str,
-                          FEATURE_STORE_NAME_SIZE) < 0 ||
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0 ||
                filter.end() < 0)) {
     ndb_err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -271,59 +270,59 @@ RS_Status find_feature_view_id_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int name_col_id = table_dict->getColumn("name")->getColumnNo();
-  Uint32 name_col_size =
-    (Uint32)table_dict->getColumn("name")->getSizeInBytes();
-  assert(name_col_size == FEATURE_VIEW_NAME_SIZE);
-
-  size_t feature_view_name_len = strlen(feature_view_name);
-  // col_size include length byte(s)
-  if (unlikely(feature_view_name_len >
-      (name_col_size -
-       bytes_for_ndb_str_len(FEATURE_VIEW_NAME_SIZE)))) {
+  const NdbDictionary::Column *name_col;
+  status = get_column(table_dict, "name", &name_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int name_col_id = name_col->getColumnNo();
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(name_col->getArrayType(),
+                                     (Uint32)name_col->getSizeInBytes(),
+                                     feature_view_name,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of column name");
   }
-  // Note: name is varchar column
-  char cmp_str[FEATURE_VIEW_NAME_SIZE];
-  memcpy(cmp_str + bytes_for_ndb_str_len(FEATURE_VIEW_NAME_SIZE),
-         feature_view_name,
-         feature_view_name_len);
-  cmp_str[0] = static_cast<char>(strlen(feature_view_name));
 
   NdbScanFilter filter(scan_op);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           name_col_id,
-                          cmp_str,
-                          FEATURE_VIEW_NAME_SIZE) < 0)) {
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, 
         std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   // version
-  int version_col_id = table_dict->getColumn("version")->getColumnNo();
-  Uint32 version_col_size =
-    (Uint32)table_dict->getColumn("version")->getSizeInBytes();
-  if (unlikely(filter.cmp(NdbScanFilter::COND_EQ,
-                          version_col_id,
-                          &feature_view_version,
-                          version_col_size) < 0)) {
+  const NdbDictionary::Column *version_col;
+  status = get_column(table_dict, "version", &version_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int version_col_id = version_col->getColumnNo();
+  if (unlikely(filter_eq_int(&filter,
+                             version_col_id,
+                             feature_view_version) < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, 
         std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   // feature store id
-  int fs_id_col_id = table_dict->getColumn("feature_store_id")->getColumnNo();
-  Uint32 fs_id_col_size =
-    (Uint32)table_dict->getColumn("feature_store_id")->getSizeInBytes();
+  const NdbDictionary::Column *fs_id_col;
+  status = get_column(table_dict, "feature_store_id", &fs_id_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int fs_id_col_id = fs_id_col->getColumnNo();
 
-  if (unlikely(filter.cmp(NdbScanFilter::COND_EQ,
-                          fs_id_col_id,
-                          &feature_store_id,
-                          fs_id_col_size) < 0 ||
+  if (unlikely(filter_eq_int(&filter, fs_id_col_id, feature_store_id) < 0 ||
                filter.end() < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -433,16 +432,17 @@ RS_Status find_training_dataset_join_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int fv_id_col_id = table_dict->getColumn("feature_view_id")->getColumnNo();
-  Uint32 fv_id_col_size =
-    (Uint32)table_dict->getColumn("feature_view_id")->getSizeInBytes();
+  const NdbDictionary::Column *fv_id_col;
+  status = get_column(table_dict, "feature_view_id", &fv_id_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int fv_id_col_id = fv_id_col->getColumnNo();
 
   NdbScanFilter filter(scan_op);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.cmp(NdbScanFilter::COND_EQ,
-                          fv_id_col_id,
-                          &feature_view_id,
-                          fv_id_col_size) < 0 ||
+               filter_eq_int(&filter, fv_id_col_id, feature_view_id) < 0 ||
                filter.end() < 0)) {
     ndb_err = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -484,8 +484,11 @@ RS_Status find_training_dataset_join_data_int(Ndb *ndb_object,
           ndb_object->closeTransaction(tx);
           return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
         }
-        memcpy(tdj.prefix, prefix_data_start, prefix_attr_bytes);
-        tdj.prefix[prefix_attr_bytes] = '\0';
+        if (unlikely(!copy_string_value(tdj.prefix, sizeof(tdj.prefix),
+                                        prefix_data_start, prefix_attr_bytes))) {
+          ndb_object->closeTransaction(tx);
+          return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+        }
       }
       tdjsv.push_back(tdj);
     } while ((check = scan_op->nextResult(false)) == 0);
@@ -568,7 +571,7 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", feature_group_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", feature_group_id) != 0)) {
     ndb_error = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, 
@@ -616,9 +619,10 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
     return RS_RONDB_SERVER_ERROR(ndb_error, 
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
   if (online_enabled_attr == nullptr || online_enabled_attr->isNULL()) {
     // This is due to incompatible schema, assume online enabled.
@@ -629,11 +633,8 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
   fg->feature_store_id = feature_store_id_attr->int32_value();
   fg->version = feature_group_version_attr->int32_value();
   
-  if (on_demand_feature_group_id_attr->isNULL()) {
-    fg->on_demand_feature_group_id = 0;
-  } else {
-    fg->on_demand_feature_group_id = on_demand_feature_group_id_attr->int32_value();
-  }
+  fg->on_demand_feature_group_id =
+    int32_or_zero(on_demand_feature_group_id_attr);
 
   Uint32 name_attr_bytes;
   const char *name_attr_start = nullptr;
@@ -642,8 +643,11 @@ RS_Status find_feature_group_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  memcpy(fg->name, name_attr_start, name_attr_bytes);
-  fg->name[name_attr_bytes] = '\0';
+  if (unlikely(!copy_string_value(fg->name, sizeof(fg->name),
+                                  name_attr_start, name_attr_bytes))) {
+    ndb_object->closeTransaction(tx);
+    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+  }
   ndb_object->closeTransaction(tx);
   return RS_OK;
 }
@@ -704,16 +708,17 @@ RS_Status find_training_dataset_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int fv_id_col_id = table_dict->getColumn("feature_view_id")->getColumnNo();
-  Uint32 fv_id_col_size =
-    (Uint32)table_dict->getColumn("feature_view_id")->getSizeInBytes();
+  const NdbDictionary::Column *fv_id_col;
+  status = get_column(table_dict, "feature_view_id", &fv_id_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int fv_id_col_id = fv_id_col->getColumnNo();
 
   NdbScanFilter filter(scan_op);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.cmp(NdbScanFilter::COND_EQ,
-                         fv_id_col_id,
-                         &feature_view_id,
-                         fv_id_col_size) < 0 ||
+               filter_eq_int(&filter, fv_id_col_id, feature_view_id) < 0 ||
                filter.end() < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -763,10 +768,11 @@ RS_Status find_training_dataset_data_int(Ndb *ndb_object,
     do {
       Training_Dataset_Feature tdf;
       tdf.feature_id = feature_id_attr->int32_value();
-      tdf.training_dataset = training_dataset_attr->int32_value();
-      tdf.feature_group_id = feature_group_id_attr->int32_value();
-      tdf.td_join_id = td_join_id_attr->int32_value();
-      tdf.idx = idx_attr->int32_value();
+      // The group and the join are NULL when the feature group is deleted
+      tdf.training_dataset = int32_or_zero(training_dataset_attr);
+      tdf.feature_group_id = int32_or_zero(feature_group_id_attr);
+      tdf.td_join_id = int32_or_zero(td_join_id_attr);
+      tdf.idx = int32_or_zero(idx_attr);
       tdf.label = label_attr->int32_value();
       tdf.feature_view_id = feature_view_id_attr->int32_value();
 
@@ -778,8 +784,11 @@ RS_Status find_training_dataset_data_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      memcpy(tdf.name, name_attr_start, name_attr_bytes);
-      tdf.name[name_attr_bytes] = '\0';
+      if (unlikely(!copy_string_value(tdf.name, sizeof(tdf.name),
+                                      name_attr_start, name_attr_bytes))) {
+        ndb_object->closeTransaction(tx);
+        return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+      }
       // type
       Uint32 type_attr_bytes;
       const char *type_attr_start = nullptr;
@@ -788,8 +797,11 @@ RS_Status find_training_dataset_data_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      memcpy(tdf.data_type, type_attr_start, type_attr_bytes);
-      tdf.data_type[type_attr_bytes] = '\0';
+      if (unlikely(!copy_string_value(tdf.data_type, sizeof(tdf.data_type),
+                                      type_attr_start, type_attr_bytes))) {
+        ndb_object->closeTransaction(tx);
+        return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+      }
       tdfsv.push_back(tdf);
     } while ((check = scan_op->nextResult(false)) == 0);
   }
@@ -852,7 +864,7 @@ RS_Status find_training_dataset_data(int feature_view_id,
 
 RS_Status find_feature_store_data_int(Ndb *ndb_object,
                                       int feature_store_id,
-                                      char *name) {
+                                      char *name /*FEATURE_STORE_NAME_SIZE*/) {
   NdbError ndb_error;
   const NdbDictionary::Table *table_dict;
   NdbTransaction *tx;
@@ -879,8 +891,10 @@ RS_Status find_feature_store_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", feature_store_id) != 0)) {
-    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
+  if (unlikely(equal_int(ndb_op, "id", feature_store_id) != 0)) {
+    ndb_error = ndb_op->getNdbError();
+    ndb_object->closeTransaction(tx);
+    return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
   }
   NdbRecAttr *name_attr = ndb_op->getValue("name", nullptr);
   assert(FEATURE_STORE_NAME_SIZE ==
@@ -896,9 +910,10 @@ RS_Status find_feature_store_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
   Uint32 name_attr_bytes;
   const char *name_attr_start = nullptr;
@@ -907,8 +922,11 @@ RS_Status find_feature_store_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  memcpy(name, name_attr_start, name_attr_bytes);
-  name[name_attr_bytes] = '\0';
+  if (unlikely(!copy_string_value(name, FEATURE_STORE_NAME_SIZE,
+                                  name_attr_start, name_attr_bytes))) {
+    ndb_object->closeTransaction(tx);
+    return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+  }
   ndb_object->closeTransaction(tx);
   return RS_OK;
 }
@@ -970,16 +988,17 @@ RS_Status find_serving_key_data_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int fv_id_col_id = table_dict->getColumn("feature_view_id")->getColumnNo();
-  Uint32 fv_id_col_size =
-    (Uint32)table_dict->getColumn("feature_view_id")->getSizeInBytes();
+  const NdbDictionary::Column *fv_id_col;
+  status = get_column(table_dict, "feature_view_id", &fv_id_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int fv_id_col_id = fv_id_col->getColumnNo();
 
   NdbScanFilter filter(scan_op);
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
-               filter.cmp(NdbScanFilter::COND_EQ,
-                          fv_id_col_id,
-                          &feature_view_id,
-                          fv_id_col_size) < 0 ||
+               filter_eq_int(&filter, fv_id_col_id, feature_view_id) < 0 ||
                filter.end() < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1035,10 +1054,11 @@ RS_Status find_serving_key_data_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      memcpy(serving_key.feature_name,
-             feature_name_attr_start,
-             feature_name_attr_bytes);
-      serving_key.feature_name[feature_name_attr_bytes] = '\0';
+      if (unlikely(!copy_string_value(serving_key.feature_name, sizeof(serving_key.feature_name),
+                                      feature_name_attr_start, feature_name_attr_bytes))) {
+        ndb_object->closeTransaction(tx);
+        return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+      }
 
       // prefix
       if (prefix_attr->isNULL()) {
@@ -1053,8 +1073,11 @@ RS_Status find_serving_key_data_int(Ndb *ndb_object,
           ndb_object->closeTransaction(tx);
           return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
         }
-        memcpy(serving_key.prefix, prefix_attr_start, prefix_attr_bytes);
-        serving_key.prefix[prefix_attr_bytes] = '\0';
+        if (unlikely(!copy_string_value(serving_key.prefix, sizeof(serving_key.prefix),
+                                        prefix_attr_start, prefix_attr_bytes))) {
+          ndb_object->closeTransaction(tx);
+          return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+        }
       }
       // join on
       if (join_on_attr->isNULL()) {
@@ -1069,8 +1092,11 @@ RS_Status find_serving_key_data_int(Ndb *ndb_object,
           ndb_object->closeTransaction(tx);
           return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
         }
-        memcpy(serving_key.join_on, join_on_attr_start, join_on_attr_bytes);
-        serving_key.join_on[join_on_attr_bytes] = '\0';
+        if (unlikely(!copy_string_value(serving_key.join_on, sizeof(serving_key.join_on),
+                                        join_on_attr_start, join_on_attr_bytes))) {
+          ndb_object->closeTransaction(tx);
+          return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+        }
       }
       serving_keys_vec.push_back(serving_key);
     } while ((check = scan_op->nextResult(false)) == 0);
@@ -1162,42 +1188,42 @@ RS_Status find_feature_group_schema_id_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  int subject_col_id = table_dict->getColumn("subject")->getColumnNo();
-  Uint32 subject_col_size =
-    (Uint32)table_dict->getColumn("subject")->getSizeInBytes();
-  assert(subject_col_size == FEATURE_GROUP_SUBJECT_SIZE);
-  size_t subject_name_len = strlen(subject_name);
-  // col_size include length byte(s)
-  if (unlikely(subject_name_len >
-      (subject_col_size - bytes_for_ndb_str_len(FEATURE_GROUP_SUBJECT_SIZE)))) {
+  const NdbDictionary::Column *subject_col;
+  status = get_column(table_dict, "subject", &subject_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int subject_col_id = subject_col->getColumnNo();
+  std::string filter_value;
+  if (unlikely(!varchar_filter_value(subject_col->getArrayType(),
+                                     (Uint32)subject_col->getSizeInBytes(),
+                                     subject_name,
+                                     &filter_value))) {
     ndb_object->closeTransaction(tx);
     return RS_CLIENT_ERROR("Wrong length of column name");
   }
-  char cmp_str[FEATURE_GROUP_SUBJECT_SIZE];
-  memcpy(cmp_str + 1,
-         subject_name,
-         subject_name_len); // +1 for string size
-  cmp_str[0] = static_cast<char>(subject_name_len);
   NdbScanFilter filter(scan_op);
 
   // subject
   if (unlikely(filter.begin(NdbScanFilter::AND) < 0 ||
                filter.cmp(NdbScanFilter::COND_EQ,
                           subject_col_id,
-                          cmp_str,
-                          subject_col_size) < 0)) {
+                          filter_value.data(),
+                          (Uint32)filter_value.size()) < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_SET_FILTER_FAILED)));
   }
   // project id
-  int proj_id_col_id = table_dict->getColumn("project_id")->getColumnNo();
-  Uint32 proj_id_col_size =
-    (Uint32)table_dict->getColumn("project_id")->getSizeInBytes();
-  if (unlikely(filter.cmp(NdbScanFilter::COND_EQ,
-                          proj_id_col_id,
-                          &project_id,
-                          proj_id_col_size) < 0 ||
+  const NdbDictionary::Column *proj_id_col;
+  status = get_column(table_dict, "project_id", &proj_id_col);
+  if (unlikely(status.http_code != SUCCESS)) {
+    ndb_object->closeTransaction(tx);
+    return status;
+  }
+  int proj_id_col_id = proj_id_col->getColumnNo();
+  if (unlikely(filter_eq_int(&filter, proj_id_col_id, project_id) < 0 ||
                filter.end() < 0)) {
     ndb_error = filter.getNdbError();
     ndb_object->closeTransaction(tx);
@@ -1275,7 +1301,7 @@ RS_Status find_feature_group_schema_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return status;
   }
-  if (unlikely(ndb_op->equal("id", schema_id) != 0)) {
+  if (unlikely(equal_int(ndb_op, "id", schema_id) != 0)) {
     ndb_error = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_SET_EQUAL_FAILED)));
@@ -1293,9 +1319,10 @@ RS_Status find_feature_group_schema_int(Ndb *ndb_object,
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
-  if (unlikely(ndb_op->getNdbError().classification == NdbError::NoDataFound)) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   Uint64 length = 0;
@@ -1541,7 +1568,7 @@ RS_Status find_on_demand_feature_group_int(Ndb *ndb_object, int id, OnDemandFeat
     return status;
   }
 
-  if (ndb_op->equal("id", id) != 0) {
+  if (equal_int(ndb_op, "id", id) != 0) {
     ndb_error = ndb_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_error, 
@@ -1564,9 +1591,10 @@ RS_Status find_on_demand_feature_group_int(Ndb *ndb_object, int id, OnDemandFeat
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
   }
 
-  if (ndb_op->getNdbError().classification == NdbError::NoDataFound) {
+  status = check_read_tuple(ndb_op);
+  if (unlikely(status.http_code != SUCCESS)) {
     ndb_object->closeTransaction(tx);
-    return RS_CLIENT_404_ERROR();
+    return status;
   }
 
   odfg->spine = spine_attr->int8_value();

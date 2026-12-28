@@ -1,0 +1,129 @@
+--source include/have_ndb.inc
+
+# Quota created on a database that already uses more memory than the quota.
+#
+# The other tests in this suite create the quota first, so that all memory is
+# allocated while the quota exists. Here the tables are created and filled
+# first. The memory they already use must count towards the quota from the
+# moment the quota is created: not even the first insert may succeed.
+#
+# The first insert after creating the quota is the important one. Memory usage
+# is reported from DBLQH to DBTC as a difference to the last report, and the
+# reports are triggered by changes in the usage. If the existing usage is only
+# discovered when the next report is sent, then a number of inserts succeed
+# before the quota is enforced. So nothing is allowed to write to the database
+# between creating the quota and the first insert that is checked, and the
+# first insert is small enough to not need any new page.
+
+CREATE DATABASE quota_db;
+CREATE TABLE quota_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+CREATE TABLE quota_db.t2 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+CREATE TABLE test.t3 (a INT PRIMARY KEY, b INT) ENGINE=NDB;
+INSERT INTO quota_db.t2 VALUES (1, 1);
+INSERT INTO test.t3 VALUES (1, 1);
+
+--echo #
+--echo # 1. Fill the database while it has no quota.
+--echo #
+# Two rows of 19000 bytes don't fit in a 32 kByte page, so each row uses a page
+# of its own: 200 rows use 6.25 MByte in each data node.
+--disable_query_log
+let $i = 200;
+while ($i)
+{
+  eval INSERT INTO quota_db.t1 VALUES
+    ($i, REPEAT('a', 19000)), ($i - 1, REPEAT('a', 19000));
+  dec $i;
+  dec $i;
+}
+--enable_query_log
+SELECT COUNT(*) FROM quota_db.t1;
+
+# The quota is set to 2 MByte below and it is enforced from 115% of that.
+# Verify that each data node is above this, otherwise the test proves nothing.
+SELECT node_id, SUM(fixed_elem_alloc_bytes + var_elem_alloc_bytes) > 2.5 * 1024 * 1024 AS above_quota FROM ndbinfo.memory_per_fragment WHERE fq_name = 'quota_db/def/t1' GROUP BY node_id ORDER BY node_id;
+
+--echo #
+--echo # 2. Create a quota that is smaller than the current usage.
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db --in-memory-size=2"
+
+--echo #
+--echo # 3. No table in the database accepts any more data.
+--echo #
+--error 1297
+INSERT INTO quota_db.t1 VALUES (1000, 'x');
+--error 1297
+INSERT INTO quota_db.t1 VALUES (1001, REPEAT('x', 19000));
+--error 1297
+INSERT INTO quota_db.t2 VALUES (2, 2);
+--error 1297
+UPDATE quota_db.t1 SET b = REPEAT('b', 19000) WHERE a = 1;
+
+# Use many keys to reach all partitions, and thus DBTC in both data nodes.
+--disable_query_log
+--disable_result_log
+let $i = 50;
+while ($i)
+{
+  --error 1297
+  eval INSERT INTO quota_db.t1 VALUES (2000 + $i, 'x');
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+
+SELECT COUNT(*) FROM quota_db.t1;
+SELECT * FROM quota_db.t2;
+
+--echo #
+--echo # 4. Other databases are not affected.
+--echo #
+INSERT INTO test.t3 VALUES (2, 2);
+SELECT * FROM test.t3 ORDER BY a;
+
+--echo #
+--echo # 5. Deleting data is allowed, and it makes room for new data.
+--echo #
+# This also checks that the existing usage was counted once only: if it was
+# counted twice, the usage would never get below the quota again.
+DELETE FROM quota_db.t1;
+
+# Each data node lifts the quota asynchronously and independently of the other
+# one, so retry rejected inserts for up to 10 seconds in total. Use many keys to
+# verify that the quota is lifted in both data nodes.
+--disable_query_log
+--disable_result_log
+let $retries = 100;
+let $i = 50;
+while ($i)
+{
+  --error 0,1297
+  eval INSERT INTO quota_db.t1 VALUES (3000 + $i, 'x');
+  let $insert_errno = $mysql_errno;
+  if (!$insert_errno)
+  {
+    dec $i;
+  }
+  if ($insert_errno)
+  {
+    dec $retries;
+    if (!$retries)
+    {
+      --die Inserts are still rejected 10 seconds after deleting the data
+    }
+    --sleep 0.1
+  }
+}
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*) FROM quota_db.t1;
+
+--echo #
+--echo # Cleanup
+--echo #
+DROP TABLE quota_db.t1;
+DROP TABLE quota_db.t2;
+DROP TABLE test.t3;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db"
+DROP DATABASE quota_db;

@@ -6544,8 +6544,8 @@ int ha_ndbcluster::Copying_alter::save_commit_count(
     Thd_ndb *thd_ndb, const NdbDictionary::Table *ndbtab) {
   NdbError ndb_err;
   Uint64 commit_count;
-  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err,
-                                 &commit_count)) {
+  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err, &commit_count,
+                                 thd_ndb->get_applier() != nullptr)) {
     return ndb_to_mysql_error(&ndb_err);
   }
 
@@ -6559,8 +6559,8 @@ int ha_ndbcluster::Copying_alter::check_saved_commit_count(
     Thd_ndb *thd_ndb, const NdbDictionary::Table *ndbtab) const {
   NdbError ndb_err;
   Uint64 commit_count;
-  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err,
-                                 &commit_count)) {
+  if (ndb_get_table_commit_count(thd_ndb->ndb, ndbtab, ndb_err, &commit_count,
+                                 thd_ndb->get_applier() != nullptr)) {
     return ndb_to_mysql_error(&ndb_err);
   }
 
@@ -7791,6 +7791,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_row(
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 
@@ -7824,6 +7828,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_key(uint index_num,
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 
@@ -7856,6 +7864,10 @@ NdbTransaction *ha_ndbcluster::start_transaction(int &error) {
         return nullptr;
       }
     }
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
   ERR_SET(m_thd_ndb->ndb->getNdbError(), error);
@@ -7880,6 +7892,10 @@ NdbTransaction *ha_ndbcluster::start_transaction_part_id(Uint32 part_id,
     }
     m_thd_ndb->increment_hinted_trans_count();
     DBUG_PRINT("info", ("Delayed allocation of TC"));
+    if (m_thd_ndb->get_applier()) {
+      // Also covers reads and scans sent before the first write
+      trans->setReplicaApplier();
+    }
     return m_thd_ndb->trans = trans;
   }
 
@@ -9221,7 +9237,14 @@ void ha_ndbcluster::update_comment_info(THD *thd, HA_CREATE_INFO *create_info,
       add_part_bal = true;
       table_modifiers.set("PARTITION_BALANCE", old_part_bal_str);
       DBUG_PRINT("info", ("added part_bal_str"));
-    } else if (old_part_bal != g_default_partition_balance) {
+    } else if (old_part_bal != g_default_partition_balance &&
+               old_part_bal !=
+                   NdbDictionary::Object::PartitionBalance_Specific) {
+      /*
+       * A table with a specific number of partitions is not refused here:
+       * an inplace alter keeps the number, and a copying alter takes it from
+       * PARTITIONS or MAX_ROWS, as it does when the comment is not changed.
+       */
       const char *default_part_bal_str =
           NdbDictionary::Table::getPartitionBalanceString(
               g_default_partition_balance);
@@ -10594,9 +10617,14 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
      * (Wrong fragment count for fully replicated table)
      */
   }
+  // SPECIFIC does not say how many partitions, that comes from PARTITIONS or
+  // max_rows
+  const bool specific_part_bal =
+      part_bal == NdbDictionary::Object::PartitionBalance_Specific;
   if (tab.getFragmentType() == NDBTAB::HashMapPartition &&
       tab.getDefaultNoPartitionsFlag() &&
-      !mod_frags->m_found &&        // Let PARTITION_BALANCE override max_rows
+      // Let PARTITION_BALANCE override max_rows
+      (!mod_frags->m_found || specific_part_bal) &&
       !tab.getFullyReplicated() &&  // Ignore max_rows for fully replicated
       (create_info->max_rows != 0 || create_info->min_rows != 0)) {
     ulonglong rows = create_info->max_rows >= create_info->min_rows
@@ -10621,6 +10649,10 @@ int ha_ndbcluster::create(const char *path [[maybe_unused]],
     /**
      * Default partitioning
      */
+    if (specific_part_bal) {
+      return create.failed_illegal_create_option(
+          "PARTITION_BALANCE=SPECIFIC needs PARTITIONS or MAX_ROWS");
+    }
     tab.setFragmentCount(0);
     tab.setFragmentData(nullptr, 0);
     tab.setPartitionBalance(part_bal);
@@ -16915,6 +16947,17 @@ bool ha_ndbcluster::inplace_parse_comment(NdbDictionary::Table *new_tab,
   } else if (ndbd_support_partition_balance(ndb->getMinDbNodeVersion()) == 0) {
     *reason = "PARTITION_BALANCE not supported by current data node versions";
     return true;
+  }
+
+  if (part_bal == NdbDictionary::Object::PartitionBalance_Specific &&
+      old_tab->getPartitionBalance() ==
+          NdbDictionary::Object::PartitionBalance_Specific) {
+    /**
+     * The table has a specific number of partitions and stays that way.
+     * SPECIFIC does not say how many, so keep the fragment count and the
+     * hash map that new_tab has from old_tab.
+     */
+    mod_frags = table_modifiers.notfound();
   }
 
   Partition_hash_modifier partition_hash;

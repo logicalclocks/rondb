@@ -909,7 +909,9 @@ Dbtup::disk_page_prealloc(Signal* signal,
     else 
     {
       jam();
-      if (m_ldm_instance_used->c_lqh->is_disk_quota_exceeded(
+      /* Quotas are not checked for replica appliers, see execLQHKEYREQ */
+      if (!c_lqh->is_replica_applier_op() &&
+          m_ldm_instance_used->c_lqh->is_disk_quota_exceeded(
             fragPtrP->fragTableId, jamBuffer())) {
         jam();
         err = ZDISK_QUOTA_OVERFLOW_ERROR;

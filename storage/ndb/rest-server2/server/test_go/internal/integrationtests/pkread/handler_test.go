@@ -280,6 +280,33 @@ func TestPKERROR_012(t *testing.T) {
 		common.ERROR_012(), http.StatusNotFound)
 }
 
+// A column name must match in full. In a table with at most 5 columns, the
+// first column that begins with the name used to be read: "col" gave col0.
+func TestPKReadColumnNamePrefix(t *testing.T) {
+	if !config.GetAll().REST.Enable {
+		t.Skip("Skipping test as it requires REST and REST Interface is disabled")
+	}
+	// Columns id0, id1, col0 and col1, with id0 and id1 as the primary key
+	url := testutils.NewPKReadURL(testdbs.DB004, "int_table")
+	for _, tt := range []struct {
+		pkCol, readCol, message string
+		status                  int
+	}{
+		{"id0", "col0", "", http.StatusOK},
+		{"id0", "col", common.ERROR_012(), http.StatusNotFound},
+		{"id", "col0", common.ERROR_014(), http.StatusBadRequest},
+	} {
+		param := api.PKReadBody{
+			Filters:     testclient.NewFiltersKVs(tt.pkCol, 0, "id1", 0),
+			ReadColumns: testclient.NewReadColumn(tt.readCol),
+			OperationID: testclient.NewOperationID(64),
+		}
+		body, _ := json.MarshalIndent(param, "", "\t")
+		testclient.SendHttpRequest(t, config.PK_HTTP_VERB, url, string(body),
+			tt.message, tt.status)
+	}
+}
+
 // Primary key test.
 func TestPKERROR_013_ERROR_014(t *testing.T) {
 	if !config.GetAll().REST.Enable {

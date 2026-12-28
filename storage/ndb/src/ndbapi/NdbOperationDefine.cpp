@@ -1608,7 +1608,7 @@ int NdbOperation::handleOperationOptions(const OperationType type,
   }
 
   if (opts->optionsPresent & OperationOptions::OO_REPLICA_APPLIER) {
-    op->m_flags |= OF_REPLICA_APPLIER;
+    op->theNdbCon->m_replica_applier = true;
   }
 
   if (opts->optionsPresent & OperationOptions::OO_DISABLE_FK) {

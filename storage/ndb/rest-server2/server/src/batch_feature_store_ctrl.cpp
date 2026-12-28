@@ -326,17 +326,34 @@ void BatchFeatureStoreCtrl::batch_featureStore(
   }
   // Validate
   // Complete validation is delegated to Execute()
-  // check if requested fv and fs exist
+  // Check the access to the fv and fs, and that they exist. No response
+  // before this may depend on the metadata.
   char *metadata_cache_entry = nullptr;
+  RS_Status authStatus;
+  // Billed to the feature view's own project - see feature_store_ctrl
+  RateLimitIdentity rlIdentity;
+  rlIdentity.db = reqStruct.featureStoreName;
+  RateLimitIdentities rlIdentities{&rlIdentity, 1};
   auto [metadata, err] =
     metadata::FeatureViewMetadataCache_Get(
       reqStruct.featureStoreName,
       reqStruct.featureViewName,
       reqStruct.featureViewVersion,
-      &metadata_cache_entry);
+      globalConfigs.security.apiKey.useHopsworksAPIKeys
+        ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
+      &authStatus,
+      &metadata_cache_entry,
+      &rlIdentities);
 
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
 
+  if (unlikely(authStatus.http_code != HTTP_CODE::SUCCESS)) {
+    resp->setBody(std::string(authStatus.message));
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(authStatus.http_code));
+    callback(resp);
+    return;
+  }
   if (unlikely(err != nullptr)) {
     resp->setBody(err->Error());
     resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
@@ -363,31 +380,11 @@ void BatchFeatureStoreCtrl::batch_featureStore(
     return;
   }
 
-  // Authenticate
-  RateLimitIdentity rlIdentity;
   std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
-    const std::string &api_key = req->getHeader(API_KEY_NAME_LOWER_CASE);
-    if (unlikely(err != nullptr)) {
-      resp->setBody(err->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-      callback(resp);
-      return;
-    }
-    // Validate access to the FV's store and to every constituent feature
-    // group's table/columns (shared and restricted grants included)
-    rlIdentity.db = metadata->featureStoreName;
-    RateLimitIdentities rlIdentities{&rlIdentity, 1};
-    RS_Status status = authenticate(api_key, *metadata, &rlIdentities);
-    if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
-                   drogon::HttpStatusCode::k200OK)) {
-      resp->setBody(std::string(status.message));
-      resp->setStatusCode((drogon::HttpStatusCode)status.http_code);
-      callback(resp);
-      return;
-    }
-    // Billed to the feature view's own project - see feature_store_ctrl
-    rl_identity = get_rate_limit_identity(api_key, rlIdentity);
+    rl_identity =
+      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE),
+                              rlIdentity);
   }
 
   // Execute

@@ -22,6 +22,7 @@
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
 file(GLOB_RECURSE SRC
+        admin_auth.cpp
         api_key.cpp
         avro_json.cpp
         parallel_for.cpp

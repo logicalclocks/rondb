@@ -146,8 +146,7 @@ void NdbOperation::setRequestInfoTCKEYREQ(bool lastFlag, bool longSignal) {
                                       (m_flags & OF_QUEUEABLE) != 0);
   TcKeyReq::setDeferredConstraints(requestInfo,
                                    (m_flags & OF_DEFERRED_CONSTRAINTS) != 0);
-  TcKeyReq::setReplicaApplierFlag(requestInfo,
-                                  (m_flags & OF_REPLICA_APPLIER) != 0);
+  TcKeyReq::setReplicaApplierFlag(requestInfo, theNdbCon->m_replica_applier);
   TcKeyReq::setDisableFkConstraints(requestInfo,
                                     (m_flags & OF_DISABLE_FK) != 0);
   TcKeyReq::setDistributionKeyFlag(requestInfo, theDistrKeyIndicator_);

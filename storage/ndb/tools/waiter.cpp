@@ -57,7 +57,10 @@ static int _single_user = 0;
 static int _timeout = 120;  // Seconds
 static const char *_wait_nodes = 0;
 static const char *_nowait_nodes = 0;
-static Bitmask<(ABS_MAX_NODES + 31) / 32> nowait_nodes_bitmask;
+typedef Bitmask<(ABS_MAX_NODES + 31) / 32> WaiterNodeBitmask;
+static WaiterNodeBitmask nowait_nodes_bitmask;
+/* Data nodes that are inactive in the config, these are not waited for */
+static WaiterNodeBitmask inactive_nodes_bitmask;
 static int _verbose = 1;
 
 static TlsKeyManager tlsKeyManager;
@@ -84,11 +87,16 @@ static struct my_option my_long_options[] = {
      nullptr, GET_BOOL, NO_ARG, 0, 0, 0, nullptr, 0, nullptr},
     {"timeout", 't', "Timeout to wait in seconds", &_timeout, nullptr, nullptr,
      GET_INT, REQUIRED_ARG, 120, 0, 0, nullptr, 0, nullptr},
-    {"wait-nodes", 'w', "Node ids to wait on, e.g. '1,2-4'", &_wait_nodes,
-     nullptr, nullptr, GET_STR, REQUIRED_ARG, 0, 0, 0, nullptr, 0, nullptr},
+    {"wait-nodes", 'w',
+     "Node ids to wait on, e.g. '1,2-4' (only wait for active data nodes "
+     "among the specified)",
+     &_wait_nodes, nullptr, nullptr, GET_STR, REQUIRED_ARG, 0, 0, 0, nullptr,
+     0, nullptr},
     {"nowait-nodes", NDB_OPT_NOSHORT,
-     "Nodes that will not be waited for, e.g. '2,3,4-7'", &_nowait_nodes,
-     nullptr, nullptr, GET_STR, REQUIRED_ARG, 0, 0, 0, nullptr, 0, nullptr},
+     "Nodes that will not be waited for, e.g. '2,3,4-7' (wait for all active "
+     "data nodes not specified)",
+     &_nowait_nodes, nullptr, nullptr, GET_STR, REQUIRED_ARG, 0, 0, 0, nullptr,
+     0, nullptr},
     {"allow-partial-start", NDB_OPT_NOSHORT,
      "Wait for cluster started, allow partial start",
      &_allow_partial_start, nullptr, nullptr,
@@ -105,16 +113,28 @@ void catch_signal(int signum)
 
 #include "../src/common/util/parse_mask.hpp"
 
+/**
+ * Read the cluster config from the management server and update the set of
+ * inactive data nodes from it. Inactive nodes are not waited for.
+ *
+ * A node can be activated or deactivated while we wait, so this is called
+ * again during the wait. Only nodes that changed are reported, the first
+ * call thus reports all inactive nodes.
+ *
+ * Returns false if the config could not be read, the set is then left as it
+ * was. *changed, if given, is set to whether the set changed.
+ */
 static bool
-set_inactive_nodes_as_nowait(NdbMgmHandle mgmsrv)
+update_inactive_nodes(NdbMgmHandle mgmsrv, bool *changed)
 {
   int ret;
   ndb_mgm_configuration * conf = ndb_mgm_get_configuration(mgmsrv, NDB_VERSION);
   if (conf == 0)
   {
-    ndbout_c("Could not get configuration from MGM Server, exiting");
     return false;
   }
+  WaiterNodeBitmask data_nodes;
+  WaiterNodeBitmask inactive_nodes;
   ConfigValues::Iterator iter(conf->m_config_values);
   for (Uint32 i = 0; i < ABS_MAX_NODES; i++)
   {
@@ -124,7 +144,7 @@ set_inactive_nodes_as_nowait(NdbMgmHandle mgmsrv)
     ret = iter.get(CFG_TYPE_OF_SECTION, &check_type);
     if (ret == 0)
     {
-      ndbout_c("Failed to get type of section, exiting");
+      ndbout_c("Failed to get type of section");
       ndb_mgm_destroy_configuration(conf);
       return false;
     }
@@ -134,7 +154,7 @@ set_inactive_nodes_as_nowait(NdbMgmHandle mgmsrv)
       ret = iter.get(CFG_NODE_ID, &nodeId);
       if (ret == 0)
       {
-        ndbout_c("Failed to get node id, exiting");
+        ndbout_c("Failed to get node id");
         ndb_mgm_destroy_configuration(conf);
         return false;
       }
@@ -142,19 +162,38 @@ set_inactive_nodes_as_nowait(NdbMgmHandle mgmsrv)
       ret = iter.get(CFG_NODE_ACTIVE, &is_active);
       if (ret == 0)
       {
-        ndbout_c("Failed to node active status, exiting");
+        ndbout_c("Failed to node active status");
         ndb_mgm_destroy_configuration(conf);
         return false;
       }
+      data_nodes.set(nodeId);
       if (!is_active)
       {
-        ndbout_c("Node %u: INACTIVE", nodeId);
-        nowait_nodes_bitmask.set(nodeId);
+        inactive_nodes.set(nodeId);
       }
     }
     iter.closeSection();
   }
   ndb_mgm_destroy_configuration(conf);
+
+  bool any_change = false;
+  for (Uint32 nodeId = 1; nodeId < ABS_MAX_NODES; nodeId++)
+  {
+    const bool is_inactive = inactive_nodes.get(nodeId);
+    if (is_inactive == inactive_nodes_bitmask.get(nodeId))
+      continue;
+    any_change = true;
+    if (_verbose > 0)
+    {
+      if (is_inactive)
+        ndbout_c("Node %u: INACTIVE", nodeId);
+      else if (data_nodes.get(nodeId))
+        ndbout_c("Node %u: ACTIVE", nodeId);
+    }
+  }
+  inactive_nodes_bitmask.assign(inactive_nodes);
+  if (changed != nullptr)
+    *changed = any_change;
   return true;
 }
 
@@ -254,6 +293,9 @@ NdbMgmHandle handle = nullptr;
 
 Vector<ndb_mgm_node_state> ndbNodes;
 
+/* Pause before the next poll when a status request failed after a reconnect */
+static const int RECONNECT_PAUSE_MILLIS = 1000;
+
 int getStatus() {
   struct ndb_mgm_cluster_state *status;
 
@@ -279,10 +321,22 @@ int getStatus() {
     status = ndb_mgm_get_status(handle);
     if (status == nullptr) {
       MGMERR(handle);
-      if (ndb_mgm_get_latest_error(handle) == NDB_MGM_SERVER_NOT_READY) {
-        return -2;
+      /**
+       * The management server we reconnected to is not ready (it waits for
+       * arbitrator selection), or it is on its way down: a server that is
+       * shutting down can still accept a connection and then drop it. That
+       * is no reason to give up. Poll again. The wait is still bounded by
+       * the timeout.
+       *
+       * A server that is not ready keeps the session open and the next poll
+       * uses it. After any other error the next poll makes a new connection.
+       * Pause before that: the polls are 100 ms apart, and each of them
+       * would connect again to a server that just failed.
+       */
+      if (ndb_mgm_get_latest_error(handle) != NDB_MGM_SERVER_NOT_READY) {
+        NdbSleep_MilliSleep(RECONNECT_PAUSE_MILLIS);
       }
-      return -1;
+      return -2;
     }
   }
 
@@ -292,7 +346,9 @@ int getStatus() {
     node = &status->node_states[i];
     switch (node->node_type) {
       case NDB_MGM_NODE_TYPE_NDB:
-        if (!nowait_nodes_bitmask.get(node->node_id)) ndbNodes.push_back(*node);
+        if (!nowait_nodes_bitmask.get(node->node_id) &&
+            !inactive_nodes_bitmask.get(node->node_id))
+          ndbNodes.push_back(*node);
         break;
       case NDB_MGM_NODE_TYPE_MGM:
         /* Don't care about MGM nodes */
@@ -362,6 +418,13 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
     ndberr << "Could not create ndb_mgm handle" << endl;
     return -3;
   }
+  /**
+   * The management API prints its own error messages to stdout by default.
+   * Send them to stderr, so that stdout has the node states only. The
+   * config is read again and again during the wait, a management server
+   * that refuses it would otherwise print into the node states each time.
+   */
+  ndb_mgm_set_error_stream(handle, stderr);
 
   if (ndb_mgm_set_connectstring(handle, _addr)) {
     MGMERR(handle);
@@ -396,18 +459,26 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
     return -3;
   }
 
-  if (!set_inactive_nodes_as_nowait(handle))
+  if (!update_inactive_nodes(handle, nullptr))
   {
+    ndbout_c("Could not get configuration from MGM Server, exiting");
     MGMERR(handle);
     exit(-1);
   }
   int attempts = 0;
   int resetAttempts = 0;
   const int MAX_RESET_ATTEMPTS = 10;
+  /**
+   * Time between two reads of the config. The config read is the full
+   * config, with all its connections, so it is not read at each poll.
+   */
+  const Uint64 CONFIG_REFRESH_MILLIS = 5000;
   bool allInState = false;
 
   NDB_TICKS start = NdbTick_getCurrentTicks();
   NDB_TICKS now = start;
+  /* When the set of inactive nodes was last read, or an attempt was made */
+  NDB_TICKS config_read = start;
 
   while (allInState == false) {
     if (_timeout > 0 &&
@@ -457,6 +528,23 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
     }
 
     if (attempts > 0) NdbSleep_MilliSleep(100);
+
+    /**
+     * A node can be activated or deactivated while we wait, so read the set
+     * of inactive nodes again every 5 seconds. If that fails we go on
+     * with the set we have and try again later. If it failed because the
+     * connection to the management server was lost, getStatus() below
+     * reconnects.
+     */
+    bool config_is_fresh = (attempts == 0);
+    if (NdbTick_Elapsed(config_read, now).milliSec() >=
+        CONFIG_REFRESH_MILLIS) {
+      config_is_fresh = update_inactive_nodes(handle, nullptr);
+      if (!config_is_fresh) {
+        MGMERR(handle);
+      }
+      config_read = NdbTick_getCurrentTicks();
+    }
     int retval = getStatus();
     if (retval == -3) {
       ndberr << "Connection to "
@@ -500,6 +588,20 @@ int waitClusterStatus(const char *_addr, const ndb_mgm_node_status _status) {
         _allow_partial_start)
     {
       allInState = true;
+    }
+    if (allInState && !config_is_fresh) {
+      /**
+       * The nodes we wait for are all in the wanted state, but the set of
+       * inactive nodes can be up to 5 seconds old. Read it again and end the
+       * wait only if it is unchanged, otherwise check the nodes again.
+       */
+      bool changed = false;
+      const bool config_ok = update_inactive_nodes(handle, &changed);
+      if (!config_ok) {
+        MGMERR(handle);
+      }
+      config_read = NdbTick_getCurrentTicks();
+      if (!config_ok || changed) allInState = false;
     }
     if (_verbose > 1 && !allInState) {
       char timestamp[9];

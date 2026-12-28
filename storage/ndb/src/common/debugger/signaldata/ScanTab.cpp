@@ -45,7 +45,7 @@ bool printSCANTABREQ(FILE *output, const Uint32 *theData, Uint32 len,
           " Batch: %u LockMode: %u Keyinfo: %u Holdlock: %u "
           "RangeScan: %u Descending: %u TupScan: %u\n ReadCommitted: %u "
           "DistributionKeyFlag: %u DistributionKeyIntervalFlag: %u "
-          "DistributionKeyPartIdFlag: %u "
+          "DistributionKeyPartIdFlag: %u ReplicaApplierFlag: %u "
           "NoDisk: %u Spj: %u MultiFrag: %u\n "
           ", PassQueueFlag: %u, AggregationFlag: %u,"
           " TTLIgnoreFragFlag: %u, ParOrdScanFlag: %u",
@@ -57,6 +57,7 @@ bool printSCANTABREQ(FILE *output, const Uint32 *theData, Uint32 len,
           sig->getDistributionKeyFlag(requestInfo),
           sig->getDistributionKeyIntervalFlag(sig->storedProcId),
           sig->getDistributionKeyPartIdFlag(sig->storedProcId),
+          sig->getReplicaApplierFlag(sig->storedProcId),
           sig->getNoDiskFlag(requestInfo), sig->getViaSPJFlag(requestInfo),
           sig->getMultiFragFlag(requestInfo),
           sig->getPassQueueingFlag(requestInfo),

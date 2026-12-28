@@ -1,0 +1,251 @@
+# ==========================================================================
+# In-place ALTER TABLE and CREATE TABLE while the data nodes run different
+# versions
+# ==========================================================================
+#
+# When a table is altered in place, the master DBDICT sends the first words
+# of AlterTabReq and the new table definition to the other data nodes, in the
+# signal SCHEMA_TRANS_IMPL_REQ. Versions before 26.02.19 and 26.10.4 send 14
+# words, with the TTL seconds and the TTL column as the last two. Later
+# versions send 12 (see AlterTabReq::SignalLengthTransImpl).
+#
+# A data node copies as many words as its own version sends, and does not
+# check how many it got:
+#
+#   old master, new node   the new node leaves out the last two words
+#   new master, old node   the old node gets two words of old data from the
+#                          signal buffer as TTL seconds and TTL column
+#
+# This must not matter, since each node sets the two words from the table
+# definition. The exception is a sub-operation of ADD PARTITION, which has no
+# table definition: there the words are not set, and must not be used.
+#
+# Triggers have a similar problem. ADD PARTITION, an ordered or unique index
+# and a foreign key all create triggers, and the master sends the mask of
+# their columns to the other data nodes. The mask has 128 words from 26.10 on
+# and 16 words before, and a node refuses a mask that is longer than its own
+# with error 4247. So a 26.10 master must leave out the words that are not
+# used (see Dbdict::createTrigger_maskLength in 26.10).
+#
+# The cluster starts with both data nodes on ndbmtd_v2, the old version:
+#
+#   phase 1   node 1 new, node 2 old and master
+#   phase 2   node 1 new and master, node 2 old. Node 2 is restarted on the
+#             old version for this.
+#   end       both nodes new
+#
+# The node that has been running for the longest time is the master, so
+# phase 1 is what happens in a rolling upgrade and phase 2 in a downgrade.
+#
+# Phase 1 and 2 change the TTL of t1, turn it off and on, and add a column to
+# t1. They add partitions to t2, and turn its TTL off and on. Phase 2 also
+# adds partitions to t3, which has 300 columns. Its definition is above 7400
+# words, so the signal is sent in fragments, and 14 words do not fit. Phase 1
+# can not do that: the old master would stop, which is what the shorter
+# signal fixes.
+#
+# Both phases also create a table with a primary key and a unique index, and a
+# table with a foreign key to it. Rows are read through the indexes, and the
+# unique index and the foreign key must refuse rows.
+#
+# After each phase one node is stopped and all rows are read from the other
+# one: from the new node after phase 1, from the old node after phase 2.
+#
+# The expired rows of t2 are counted with a DELETE that sees them and is
+# rolled back. That does not alter the table, so it is also done when only
+# one node is started.
+#
+# t1 and t2 are created with TTL. Up to 26.10.3 a data node of the 26.04 and
+# 26.10 series does not handle that TTL is turned on in place for a table
+# that was created without it (see ndb_ttl.ttl_alter_on_off). An expired row
+# has a TTL column one day old and the TTL is one hour, so nothing expires
+# during the test. There is no purger in MTR.
+#
+# How to run: copy an old ndbmtd to the directory of the new ndbmtd, under the
+# name ndbmtd_v2, and start mtr with MTR_RONDB_V2=1 in the environment. The
+# test is skipped without that. The last versions that send 14 words are
+# 26.02.18 and 26.10.3. An older one can be used too, from 24.10 on, which is
+# the first version with TTL.
+# --------------------------------------------------------------------------
+
+--source include/have_ndb.inc
+--source include/have_ndbmtd_v2.inc
+
+# Skip the test if ndbmtd_v2 is not older than ndbmtd, or has no TTL
+--perl
+use strict;
+sub binary_version {
+  my ($name) = @_;
+  my $exe = $ENV{$name} or die "$name not set";
+  my $out = `"$exe" --version`;
+  $out =~ /RonDB-(\d+)\.(\d+)\.(\d+)/
+    or die "Unable to parse the version of $exe: $out";
+  return $1 * 65536 + $2 * 256 + $3;
+}
+my $old = binary_version('NDBMTD_V2_EXE');
+my $new = binary_version('NDBMTD_EXE');
+my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+open(my $include, '>', "$vardir/tmp/ndb_alter_table_mixed_versions.inc")
+  or die "$!";
+if ($old >= $new || $old < 24 * 65536 + 10 * 256) {
+  print $include "--skip Requires an ndbmtd_v2 binary from 24.10 on that is "
+    . "older than ndbmtd\n";
+}
+close($include);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/ndb_alter_table_mixed_versions.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_alter_table_mixed_versions.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+call mtr.add_suppression("Disconnecting lingering client");
+--enable_query_log
+
+SET time_zone = '+00:00';
+SET SESSION group_concat_max_len = 1000000;
+
+let $check_t1= SELECT v, COUNT(*) AS n, SUM(a) AS sum_a FROM t1 GROUP BY v ORDER BY v;
+
+# COUNT(v) and not COUNT(*), which would come from the row counts of the
+# fragments and include expired rows
+let $check_t2= SELECT COUNT(v) AS n, SUM(a) AS sum_a, SUM(v = a) AS correct FROM t2;
+
+let $fragments_t2= SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name = 'test/def/t2' AND fixed_elem_count > 0;
+
+# The statements that name all 300 columns of t3 are long: they are built
+# here, and only described in the result.
+let $create_t3= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('CREATE TABLE t3 (c1 INT NOT NULL PRIMARY KEY, ',
+                GROUP_CONCAT('c', n, ' INT' ORDER BY n SEPARATOR ', '),
+                ') ENGINE=NDB PARTITION BY KEY () PARTITIONS 4')
+  FROM seq`;
+
+let $insert_t3= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('INSERT INTO t3 WITH RECURSIVE ids(id) AS ',
+                '(SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 200) ',
+                'SELECT id, ',
+                GROUP_CONCAT('id + ', n ORDER BY n SEPARATOR ', '),
+                ' FROM ids')
+  FROM seq`;
+
+let $check_t3= `WITH RECURSIVE seq(n) AS
+    (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+  SELECT CONCAT('SELECT COUNT(c2) AS n, SUM(',
+                GROUP_CONCAT('c', n, ' = c1 + ', n
+                             ORDER BY n SEPARATOR ' AND '),
+                ') AS correct FROM t3')
+  FROM seq`;
+
+--echo #
+--echo # Both data nodes run the old version
+--echo #
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+
+--echo # t1: rows 1-16 are new, rows 17-48 are expired
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  ts DATETIME,
+  v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts";
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS
+    (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 48)
+  SELECT n, IF(n <= 16, NOW(), NOW() - INTERVAL 1 DAY), 0 FROM seq;
+eval $check_t1;
+
+--echo # t2: rows 1-160 are new, rows 161-200 are expired
+CREATE TABLE t2 (
+  a INT PRIMARY KEY,
+  ts DATETIME,
+  v INT
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=3600@ts"
+PARTITION BY KEY () PARTITIONS 4;
+INSERT INTO t2
+  WITH RECURSIVE seq(n) AS
+    (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+  SELECT n, IF(n <= 160, NOW(), NOW() - INTERVAL 1 DAY), n FROM seq;
+eval $check_t2;
+eval $fragments_t2;
+
+--echo # t3: the INT columns c1 (primary key) to c300, 4 partitions, no TTL.
+--echo # 200 rows, column cN holds c1 + N
+--disable_query_log
+eval $create_t3;
+eval $insert_t3;
+eval $check_t3;
+--enable_query_log
+
+--echo #
+--echo # Phase 1: restart node 1 on the new version, node 2 becomes the master
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+
+--let $phase= 1
+--source suite/ndb/include/ndb_alter_table_mixed_versions.inc
+
+--echo #
+--echo # Phase 2: restart node 2 on the old version, node 1 becomes the master
+--echo #
+--exec ln -sf $NDBMTD_V2_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+--echo # Node 2 is stopped: all rows are read from node 1, the new version
+--source suite/ndb/include/ndb_alter_table_mixed_versions_check.inc
+
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+
+--let $phase= 2
+--source suite/ndb/include/ndb_alter_table_mixed_versions.inc
+
+--echo # Add partitions to the table with 300 columns
+ALTER TABLE t3 ALGORITHM=INPLACE, ADD PARTITION PARTITIONS 4;
+--echo # All columns of all rows of t3
+--disable_query_log
+eval $check_t3;
+--enable_query_log
+SELECT COUNT(DISTINCT fragment_num) AS fragments_with_rows
+  FROM ndbinfo.memory_per_fragment
+  WHERE fq_name = 'test/def/t3' AND fixed_elem_count > 0;
+
+--echo #
+--echo # Restart node 1 on the new version
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+
+--echo # Node 1 is stopped: all rows are read from node 2, the old version
+--source suite/ndb/include/ndb_alter_table_mixed_versions_check.inc
+
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # Restart node 2 on the new version
+--echo #
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+--source suite/ndb/include/ndb_alter_table_mixed_versions_check.inc
+
+DROP TABLE child1, child2, parent1, parent2;
+DROP TABLE t1, t2, t3;
+SET SESSION group_concat_max_len = DEFAULT;
+
+# The data nodes run the new version now. Make mtr start a new cluster after
+# the test, also when the same test is run again.
+--source include/force_restart.inc

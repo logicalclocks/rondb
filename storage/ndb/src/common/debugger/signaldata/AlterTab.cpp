@@ -28,7 +28,8 @@
 
 bool printALTER_TAB_REQ(FILE *output, const Uint32 *theData, Uint32 len,
                         Uint16) {
-  if (len < AlterTabReq::SignalLength) {
+  /* The part of the signal in SCHEMA_TRANS_IMPL_REQ is the shortest one */
+  if (len < AlterTabReq::SignalLengthTransImpl) {
     assert(false);
     return false;
   }
