@@ -1,0 +1,57 @@
+# RONDB-1212: a key of a BINARY or VARBINARY column that is longer than the
+# column, in a request to the REST server.
+#
+# The value was decoded into the memory of the row before its length was
+# checked, and damaged the memory after it. A batch continues with the other
+# key columns and the other operations, which use that memory. The server could
+# crash.
+
+--source include/have_util_curl.inc
+
+CREATE DATABASE rdrs2_binary_key;
+USE rdrs2_binary_key;
+CREATE TABLE t_binary (a BINARY(4) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_binary VALUES ('abcd', 201, 1), ('ab', 202, 2);
+CREATE TABLE t_varbinary (a VARBINARY(4) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_varbinary VALUES ('abcd', 201, 1), ('ab', 202, 2);
+CREATE TABLE t_longvarbinary (a VARBINARY(400) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_longvarbinary VALUES (REPEAT('abcd', 100), 201, 1), ('ab', 202, 2);
+
+--let $url = http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0
+--let $post = curl -sS -X POST -H "Content-Type: application/json"
+
+let $t = 1;
+while ($t <= 3)
+{
+  let $table = `SELECT ELT($t, 't_binary', 't_varbinary', 't_longvarbinary')`;
+  let $size = `SELECT ELT($t, 4, 4, 400)`;
+
+  # TO_BASE64() adds a newline after every 76 characters.
+  let $full = `SELECT REPLACE(TO_BASE64(REPEAT('abcd', $size / 4)), CHAR(10), '')`;
+  let $short = `SELECT TO_BASE64('ab')`;
+  let $long_1 = `SELECT REPLACE(TO_BASE64(REPEAT('x', $size + 1)), CHAR(10), '')`;
+  let $long_2 = `SELECT REPLACE(TO_BASE64(REPEAT('x', $size + 2)), CHAR(10), '')`;
+  let $long_3 = `SELECT REPLACE(TO_BASE64(REPEAT('x', $size + 3)), CHAR(10), '')`;
+  let $long_251 = `SELECT REPLACE(TO_BASE64(REPEAT('x', $size + 251)), CHAR(10), '')`;
+
+  --let $op = {"method":"POST","relative-url":"rdrs2_binary_key/$table/pk-read","body":{"readColumns":[{"column":"v"}]
+  --let $op_full = $op,"operationId":"full","filters":[{"column":"a","value":"$full"},{"column":"b","value":201}]}}
+  --let $op_short = $op,"operationId":"short","filters":[{"column":"a","value":"$short"},{"column":"b","value":202}]}}
+  --let $op_long_1 = $op,"operationId":"too_long_1","filters":[{"column":"a","value":"$long_1"},{"column":"b","value":201}]}}
+  --let $op_long_2 = $op,"operationId":"too_long_2","filters":[{"column":"a","value":"$long_2"},{"column":"b","value":201}]}}
+  --let $op_long_3 = $op,"operationId":"too_long_3","filters":[{"column":"a","value":"$long_3"},{"column":"b","value":201}]}}
+  --let $op_long_251 = $op,"operationId":"too_long_251","filters":[{"column":"a","value":"$long_251"},{"column":"b","value":201}]}}
+
+  --echo ===== $table: too long keys in a batch =====
+  --exec $post --fail-with-body $url/batch -d '{"operations":[$op_long_1,$op_full,$op_long_2,$op_short,$op_long_3,$op_full,$op_long_251,$op_short]}'
+
+  --echo ===== $table: the error of a single read =====
+  --exec $post -w " (%{http_code})" $url/rdrs2_binary_key/$table/pk-read -d '{"filters":[{"column":"a","value":"$long_1"},{"column":"b","value":201}]}'
+  --echo
+  --exec $post -w " (%{http_code})" $url/rdrs2_binary_key/$table/pk-read -d '{"filters":[{"column":"a","value":"$long_251"},{"column":"b","value":201}]}'
+  --echo
+  inc $t;
+}
+
+USE test;
+DROP DATABASE rdrs2_binary_key;

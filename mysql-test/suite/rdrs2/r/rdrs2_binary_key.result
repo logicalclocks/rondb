@@ -1,0 +1,88 @@
+CREATE DATABASE rdrs2_binary_key;
+USE rdrs2_binary_key;
+CREATE TABLE t_binary (a BINARY(4) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_binary VALUES ('abcd', 201, 1), ('ab', 202, 2);
+CREATE TABLE t_varbinary (a VARBINARY(4) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_varbinary VALUES ('abcd', 201, 1), ('ab', 202, 2);
+CREATE TABLE t_longvarbinary (a VARBINARY(400) NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=ndbcluster;
+INSERT INTO t_longvarbinary VALUES (REPEAT('abcd', 100), 201, 1), ('ab', 202, 2);
+===== t_binary: too long keys in a batch =====
+{"result":[
+{"code":400,"body":{"operationId":"too_long_1","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_2","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}},
+{"code":400,"body":{"operationId":"too_long_3","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_251","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}}
+]}
+===== t_binary: the error of a single read =====
+Invalid column data. Decoded data length is greater than column length. Column: a Length: 4 (400)
+Invalid column data. Encoded data length is greater than 4/3 of maximum binary size. Column: a Maximum binary size: 4 (400)
+===== t_varbinary: too long keys in a batch =====
+{"result":[
+{"code":400,"body":{"operationId":"too_long_1","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_2","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}},
+{"code":400,"body":{"operationId":"too_long_3","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_251","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}}
+]}
+===== t_varbinary: the error of a single read =====
+Invalid column data. Decoded data length is greater than column length. Column: a Length: 4 (400)
+Invalid column data. Encoded data length is greater than 4/3 of maximum binary size. Column: a Maximum binary size: 4 (400)
+===== t_longvarbinary: too long keys in a batch =====
+{"result":[
+{"code":400,"body":{"operationId":"too_long_1","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_2","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}},
+{"code":400,"body":{"operationId":"too_long_3","data":{
+}}},
+{"code":200,"body":{"operationId":"full","data":{
+"v":1
+}}},
+{"code":400,"body":{"operationId":"too_long_251","data":{
+}}},
+{"code":200,"body":{"operationId":"short","data":{
+"v":2
+}}}
+]}
+===== t_longvarbinary: the error of a single read =====
+Invalid column data. Decoded data length is greater than column length. Column: a Length: 400 (400)
+Invalid column data. Encoded data length is greater than 4/3 of maximum binary size. Column: a Maximum binary size: 400 (400)
+USE test;
+DROP DATABASE rdrs2_binary_key;
