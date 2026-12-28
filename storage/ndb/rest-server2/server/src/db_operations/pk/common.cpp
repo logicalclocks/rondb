@@ -599,8 +599,7 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
         " [1901-2155]. Column: ") + std::string(request->PKName(colIdx)));
       break;
     }
-    Int32 *year = reinterpret_cast<Int32 *>(primaryKeyCol);
-    *year = static_cast<Int32>((parsedNumber - 1900));
+    *(Uint8 *)primaryKeyCol = static_cast<Uint8>(parsedNumber - 1900);
     break;
   }
   case NdbDictionary::Column::Timestamp: {
@@ -626,7 +625,10 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
     MYSQL_TIME lTime;
     MYSQL_TIME_STATUS status;
     bool ret = str_to_time(timeStr, timeStrLen, &lTime, &status, 0);
-    if (unlikely(ret != 0)) {
+    // str_to_time succeeds for a value out of range and returns the nearest
+    // limit, which is the key of another row.
+    if (unlikely(ret != 0 ||
+                 (status.warnings & MYSQL_TIME_WARN_OUT_OF_RANGE) != 0)) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) + std::string(" Column: ") +
         std::string(col->getName()));
