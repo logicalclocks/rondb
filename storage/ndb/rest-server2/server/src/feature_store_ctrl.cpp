@@ -748,7 +748,6 @@ void FeatureStoreCtrl::featureStore(
     callback(resp);
     return;
   }
-  DEB_FS_CTRL("Validate PK for Feature Store request");
 #ifdef DEBUG_FS_CTRL
   auto feature_stores = metadata->featureStoreNames;
   for (const auto &db : feature_stores) {
@@ -756,26 +755,8 @@ void FeatureStoreCtrl::featureStore(
                         db.data(), std::string(db).c_str());
   }
 #endif
-  auto err1 = ValidatePrimaryKey(reqStruct.entries, metadata->validPrimayKeys);
-  if (unlikely(err1 != nullptr)) {
-    resp->setBody(err1->Error());
-    resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-    callback(resp);
-    return;
-  }
-
-  if (reqStruct.GetOptions().validatePassedFeatures) {
-    DEB_FS_CTRL("Validate Passed features for Feature Store request");
-    auto err2 = ValidatePassedFeatures(reqStruct.passedFeatures,
-                                       metadata->prefixFeaturesLookup);
-    if (unlikely(err2 != nullptr)) {
-      resp->setBody(err2->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-      callback(resp);
-      return;
-    }
-  }
-  // Authenticate
+  /* Authenticate before the checks below: their errors tell which serving
+   * keys and features the view has. */
   DEB_FS_CTRL("Authenticate Feature Store request");
   std::string rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
@@ -797,6 +778,26 @@ void FeatureStoreCtrl::featureStore(
       return;
     }
     rl_identity = get_rate_limit_identity(api_key);
+  }
+  DEB_FS_CTRL("Validate PK for Feature Store request");
+  auto err1 = ValidatePrimaryKey(reqStruct.entries, metadata->validPrimayKeys);
+  if (unlikely(err1 != nullptr)) {
+    resp->setBody(err1->Error());
+    resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
+    callback(resp);
+    return;
+  }
+
+  if (reqStruct.GetOptions().validatePassedFeatures) {
+    DEB_FS_CTRL("Validate Passed features for Feature Store request");
+    auto err2 = ValidatePassedFeatures(reqStruct.passedFeatures,
+                                       metadata->prefixFeaturesLookup);
+    if (unlikely(err2 != nullptr)) {
+      resp->setBody(err2->Error());
+      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
+      callback(resp);
+      return;
+    }
   }
   // metadata is a structured binding, which [&] may capture only from C++20.
   auto respond = [&, metadata = metadata](
