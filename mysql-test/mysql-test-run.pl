@@ -4307,6 +4307,15 @@ sub ndb_mgmd_start ($$;$) {
   my $dir = $ndb_mgmd->value("DataDir");
   mkpath($dir) unless -d $dir;
 
+  # --no-wait is an option to MTR and not to ndb_mgmd: do not wait for the
+  # start, the test does that itself. The wait below also waits until no data
+  # node has contact, so it fails when the data nodes are running.
+  my $wait_started = 1;
+  if ($extra_opts) {
+    $wait_started = 0 if grep { $_ eq '--no-wait' } @$extra_opts;
+    $extra_opts = [ grep { $_ ne '--no-wait' } @$extra_opts ];
+  }
+
   # Check if extra opts include --config-file, which replaces --mycnf
   # and --defaults-file entirely (the two formats cannot be mixed).
   my $use_mycnf = 1;
@@ -4357,7 +4366,7 @@ sub ndb_mgmd_start ($$;$) {
   # Unfortunately the cluster nodes will fail to start
   # if ndb_mgmd has not started properly
   # Skip the wait when using --config-file (the test handles its own wait)
-  if ($use_mycnf) {
+  if ($use_mycnf && $wait_started) {
     if (ndb_mgmd_wait_started($cluster)) {
       mtr_warning("Failed to wait for start of ndb_mgmd");
       return 1;
@@ -6572,6 +6581,45 @@ sub check_expected_crash_and_restart($$) {
     } else {
       mtr_report("No .expect file found at: $expect_file");
     }
+  }
+
+  # Check data node processes
+  foreach my $ndbd (ndbds()) {
+    next
+      unless ($ndbd->{proc} and $ndbd->{proc} eq $proc);
+
+    # The process that MTR starts for a data node is its angel. The angel
+    # exits when the data node has been stopped, also by a SIGTERM, and with
+    # StopOnError=1 also when the data node has failed. A test that wants one
+    # of these creates the .expect file first. Its last line says what to do:
+    #   wait       keep the data node down
+    #   restart    start the data node again, with the options it had
+    my $expect_file = "$opt_vardir/tmp/" . $ndbd->name() . ".expect";
+    last unless -f $expect_file;
+
+    # Look at the file once and let the caller come back. Several data nodes
+    # can be down at the same time, and the wait loops used for mysqld and
+    # ndb_mgmd above would make a data node that is kept down delay the start
+    # of another one by up to 5 seconds.
+    my $last_line =
+      (-z $expect_file) ? "" : mtr_lastlinesfromfile($expect_file, 1);
+    if ($last_line !~ /^restart/) {
+      mtr_milli_sleep(100);
+      return 2;
+    }
+
+    foreach my $cluster (clusters()) {
+      if (grep { $_ eq $ndbd } in_cluster($cluster, ndbds())) {
+        mtr_verbose("Restarting " . $ndbd->name());
+        ndbd_start($cluster, $ndbd);
+        last;
+      }
+    }
+
+    # The test waits for the file to disappear, so remove it last
+    unlink($expect_file) or
+      mtr_warning("unlink($expect_file) failed: $!");
+    return 1;
   }
 
   if ($tinfo->{'secondary-engine'}) {

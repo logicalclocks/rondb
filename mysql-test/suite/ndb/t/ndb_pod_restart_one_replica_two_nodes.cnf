@@ -1,0 +1,11 @@
+!include suite/ndb/t/ndb_pod_restart_one_replica.cnf
+
+# Two node groups with one data node each
+[cluster_config.1]
+ndbd=,
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+[cluster_config.ndb_mgmd.1.1]
+NodeId=3

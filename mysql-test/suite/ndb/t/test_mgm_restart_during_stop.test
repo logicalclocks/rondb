@@ -1,0 +1,19 @@
+# Restart a data node while other data nodes stop gracefully
+#
+# Runs TestRestartDuringGracefulStop from the testMgm NDBT program. It
+# restarts one data node, and stops two more nodes while that node is
+# stopping. These stops are queued, and performed one at a time as soon as
+# the restarted node is down.
+#
+# ndb_mgmd must not start the restarted node again until both of the other
+# nodes have stopped. A node that starts while another one is stopping is
+# shut down when the other node goes away.
+#
+# Needs more than two data nodes. ndb.test_mgm skips the test case,
+# since it only has two.
+
+--source include/have_ndb.inc
+
+let NDBAPITEST_NAME=testMgm;
+let NDBAPITEST_ARGS=-n TestRestartDuringGracefulStop;
+--source suite/ndb/include/run_ndbapitest.inc

@@ -13353,6 +13353,54 @@ int runGCPSaveAndFileChange(NDBT_Context *ctx, NDBT_Step *step) {
   return result;
 }
 
+/**
+ * Crash a data node twice:
+ *
+ * 1) When it has saved a GCI, but before it has written that GCI to its own
+ *    distributed sysfile. The master then knows a newer completed GCI for the
+ *    node than the node itself does.
+ * 2) In the node restart that follows, when it has written the local sysfile
+ *    before its first local LCP, and before a GCP updates it.
+ *
+ * The local sysfile then got the older GCI of the node itself. The next node
+ * restart failed on that, and so did all restarts after it, until the node
+ * was started with --initial.
+ */
+int runCrashInNodeRestartAfterGcpSave(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbRestarter res;
+  if (res.getNumReplicas() < 2) {
+    g_err << "[SKIPPED] Test needs at least 2 replicas" << endl;
+    return NDBT_SKIPPED;
+  }
+  int nodeId = res.getRandomNotMasterNodeId(rand());
+  CHECK(nodeId != -1, "Failed to select a node");
+  int restartOnError[] = {DumpStateOrd::CmvmiSetRestartOnErrorInsert, 1};
+
+  ndbout_c("Crash node %d between GCP_SAVE and the write of its sysfile",
+           nodeId);
+  CHECK(res.dumpStateOneNode(nodeId, restartOnError, 2) == 0,
+        "Failed to set restart on error insert");
+  CHECK(res.insertErrorInNode(nodeId, 7008) == 0, "Failed to insert 7008");
+  CHECK(res.waitNodesNoStart(&nodeId, 1) == 0, "Node did not crash on 7008");
+
+  ndbout_c("Crash node %d in the node restart, before its first local LCP",
+           nodeId);
+  CHECK(res.dumpStateOneNode(nodeId, restartOnError, 2) == 0,
+        "Failed to set restart on error insert");
+  CHECK(res.insertErrorInNode(nodeId, 1030) == 0, "Failed to insert 1030");
+  CHECK(res.startNodes(&nodeId, 1) == 0, "Failed to start the node");
+  // It is still in the not started state just after the request to start
+  NdbSleep_SecSleep(3);
+  CHECK(res.waitNodesNoStart(&nodeId, 1) == 0, "Node did not crash on 1030");
+
+  ndbout_c("Start node %d", nodeId);
+  CHECK(res.startNodes(&nodeId, 1) == 0, "Failed to start the node");
+  CHECK(res.waitNodesStarted(&nodeId, 1) == 0,
+        "Node did not start after it had crashed in a node restart");
+  CHECK(res.waitClusterStarted() == 0, "Cluster is not started");
+  return NDBT_OK;
+}
+
 int runLcpScannedBitErrorInsert(NDBT_Context *ctx, NDBT_Step *step) {
   NdbRestarter restarter;
   const int code = (int)ctx->getProperty("LcpErrorInsert", Uint32(0));
@@ -16995,6 +17043,14 @@ TESTCASE("GCPSaveAndFileChange",
   STEP(runGciWatcher);
   STEPS(runPkUpdatesUntilStopRequested, 20);
   STEP(runGCPSaveAndFileChange);
+  FINALIZER(runClearTable);
+}
+TESTCASE("CrashInNodeRestartAfterGcpSave",
+         "Check that a node can restart when it has crashed after a "
+         "GCP_SAVE, before it wrote its sysfile, and then crashed again in "
+         "the node restart, before its first local LCP") {
+  INITIALIZER(runLoadTable);
+  INITIALIZER(runCrashInNodeRestartAfterGcpSave);
   FINALIZER(runClearTable);
 }
 NDBT_TESTSUITE_END(testNodeRestart)

@@ -1,0 +1,8 @@
+# Data nodes get SIGTERM at random times. All of them stop gracefully, so no
+# data node may go down by itself, not even one that is starting.
+#
+# See ndb_pod_restart_random.inc, also for how to repeat a failed run.
+
+--let $pod_signals = SIGTERM
+--let $pod_kill_share = 0
+--source suite/ndb/include/ndb_pod_restart_random.inc

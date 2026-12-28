@@ -554,6 +554,7 @@ class Ndbcntr : public SimulatedBlock {
       stopReq.senderRef = 0;
       m_stop_perm = SP_NONE;
       m_stop_perm_polling = false;
+      m_stop_perm_request_id = 0;
       m_stop_perm_ref_logged = false;
     }
 
@@ -581,6 +582,14 @@ class Ndbcntr : public SimulatedBlock {
      * than starting a second one.
      */
     bool m_stop_perm_polling;
+
+    /**
+     * Sent as senderData in STOP_PERM_REQ, a new one for each stop attempt.
+     * When a stop is given up, its last request may still wait in the delay
+     * queue. If a new stop begins before that one is answered, the refusal
+     * of the old request must not be taken for one of the new stop.
+     */
+    Uint32 m_stop_perm_request_id;
 
     /**
      * A refusal is retried every 100 ms, so only the first one of a stop
@@ -625,7 +634,28 @@ class Ndbcntr : public SimulatedBlock {
    */
   bool is_any_node_below_restart_barrier();
 
+  /**
+   * Can this node, which is started, begin a graceful stop right now? QMGR
+   * asks when the node has got SIGTERM, before it sends STOP_REQ, and asks
+   * again later if it cannot. STOP_REQ itself is no way to find out: it
+   * asks the master for stop permission. While that is held no other node
+   * can stop and no starting node is included in the cluster, not even the
+   * one that this node may be waiting for.
+   */
+  enum GracefulStopState {
+    GSS_POSSIBLE = 0,
+    GSS_IN_PROGRESS = 1,     // A stop is under way, whoever asked for it
+    GSS_NODE_STARTING = 2,   // Master, and another data node is starting
+    GSS_NODE_GROUP_LOST = 3, // The last started node of its node group
+    GSS_ONLY_REPLICA = 4     // The only node of its node group, the
+                             // cluster can only stop as a whole
+  };
+  GracefulStopState get_graceful_stop_state(Signal *signal);
+
  private:
+  bool node_groups_survive(Signal *signal, const NdbNodeBitmask &nodes);
+  static bool restart_after_stop(Uint32 requestInfo);
+
   /**
    * The current data-node members that do not support the restart
    * barrier protocol (RONDB-1096). Non-empty in a mixed-version

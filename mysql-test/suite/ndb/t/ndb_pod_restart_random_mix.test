@@ -1,0 +1,8 @@
+# Data nodes get SIGTERM or SIGKILL at random times. So data nodes are also
+# killed while they, or others, are stopping gracefully.
+#
+# See ndb_pod_restart_random.inc, also for how to repeat a failed run.
+
+--let $pod_signals = SIGTERM and SIGKILL
+--let $pod_kill_share = 0.4
+--source suite/ndb/include/ndb_pod_restart_random.inc

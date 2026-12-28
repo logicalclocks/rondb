@@ -692,6 +692,29 @@ extern "C" void handler_shutdown(int signum) {
   globalData.theGracefulShutdownFlag = true;
 }
 
+/**
+ * Handles SIGTERM until catchsigs() has installed handler_shutdown. The data
+ * node has not begun to execute signals then: it is not part of the cluster
+ * and has not written anything to its file system. So there is nothing to
+ * stop gracefully, and the process can exit at once. The angel sees a normal
+ * exit and does not start a new data node process.
+ *
+ * The default action of SIGTERM isn't good enough. A data node that runs in
+ * the foreground as the first process of a container would not even get the
+ * signal, and it can take long to allocate the memory of a large data node.
+ */
+extern "C" void handler_shutdown_during_init(int) {
+#ifndef _WIN32
+  static const char msg[] =
+      "Received signal to stop during initialisation. Exiting.\n";
+  // The logger can't be used in a signal handler
+  if (write(STDOUT_FILENO, msg, sizeof(msg) - 1) == -1) {
+    // Nothing to do about it
+  }
+#endif
+  _exit(NRT_Default);
+}
+
 extern NdbMutex *theShutdownMutex;
 
 extern "C" void handler_error(int signum) {
@@ -933,6 +956,9 @@ void ndbd_run(bool foreground, int report_fd, const char *connect_str,
               bool initial, bool initialstart, unsigned allocated_nodeid,
               int connect_retries, int connect_delay, size_t logbuffer_size,
               const char *tls_search_path, int mgm_tls_req) {
+  // catchsigs() replaces the handler once the blocks are loaded
+  signal(SIGTERM, handler_shutdown_during_init);
+
   log_memusage("ndbd_run");
   LogBuffer *logBuf = new LogBuffer(logbuffer_size);
   BufferedOutputStream *ndbouts_bufferedoutputstream =

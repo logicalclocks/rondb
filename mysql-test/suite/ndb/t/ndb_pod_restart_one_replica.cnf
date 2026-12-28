@@ -1,0 +1,16 @@
+!include suite/ndb/my_1rpl.cnf
+
+[cluster_config.1]
+# Required by ndb_pods.pl
+StopOnError=0
+# The default. Longer than the grace period below, so the data node does not
+# stop in time if it waits for this.
+GracefulShutdownTimeout=270000
+
+# The node id must equal the number of the data node in the section name
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[ENV]
+# terminationGracePeriodSeconds, used by ndb_pods.pl
+NDB_POD_GRACE_PERIOD=60

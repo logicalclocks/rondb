@@ -320,8 +320,12 @@ static void reportShutdown(const ndb_mgm_configuration *config, NodeId nodeid,
   }
 }
 
-static void ignore_signals(void) {
-  static const int ignore_list[] = {
+/**
+ * Set the handling of the signals that the angel ignores, either SIG_IGN or
+ * SIG_DFL.
+ */
+static void set_signal_handling(void (*handler)(int)) {
+  static const int signal_list[] = {
 #ifdef SIGBREAK
     SIGBREAK,
 #endif
@@ -375,9 +379,11 @@ static void ignore_signals(void) {
 #endif
   };
 
-  for (size_t i = 0; i < sizeof(ignore_list) / sizeof(ignore_list[0]); i++)
-    signal(ignore_list[i], SIG_IGN);
+  for (size_t i = 0; i < sizeof(signal_list) / sizeof(signal_list[0]); i++)
+    signal(signal_list[i], handler);
 }
+
+static void ignore_signals(void) { set_signal_handling(SIG_IGN); }
 
 #ifdef _WIN32
 static inline int pipe(int pipefd[2]) {
@@ -472,6 +478,13 @@ static process_waiter spawn_process(const char *progname [[maybe_unused]],
   }
 
   // Child path (pid == 0)
+
+  /**
+   * From its second data node process on, the angel ignores signals when it
+   * forks. The child must not inherit that, a SIGTERM would be lost if it
+   * comes before the data node has installed its own signal handlers.
+   */
+  set_signal_handling(SIG_DFL);
 
   if (restart_exec_path != nullptr) {
     // Load binary from the path specified by NDB_RESTART_WITH_EXEC env var,
@@ -940,6 +953,20 @@ void angel_run(const char *progname, const Vector<BaseString> &original_args,
         child_signal = WTERMSIG(status);
         g_eventLogger->info("Child process terminated by signal %u",
                             child_signal);
+        if (child_signal == SIGTERM) {
+          /**
+           * The data node handles SIGTERM as a request to stop. It has only
+           * just been started if the signal terminates it: it had not yet
+           * installed the handler. This is a request to stop as well, so do
+           * not start a new data node process, also with StopOnError = 0.
+           */
+          g_eventLogger->info(
+              "Data node was requested to stop when it had just been started, "
+              "angel shutting down");
+          reportShutdown(config.get(), nodeid, 0, 0, false, false, 0, 0,
+                         child_sphase, retriever.ssl_ctx(), mgm_tls_level);
+          angel_exit(0);
+        }
       } else {
         child_signal = 127;
         g_eventLogger->info("Unknown exit reason. Stopped.");
@@ -966,7 +993,10 @@ void angel_run(const char *progname, const Vector<BaseString> &original_args,
     if (error_exit &&  // Only check startup failure if ndbd exited uncontrolled
         child_sphase > 0 &&  // Received valid startphase info from child
         child_sphase <= STARTUP_FAILURE_SPHASE) {
-      if (++failed_startups_counter >= config_max_start_fail_retries) {
+      failed_startups_counter++;
+      // MaxStartFailRetries = 0 means that there is no limit
+      if (config_max_start_fail_retries != 0 &&
+          failed_startups_counter >= config_max_start_fail_retries) {
         g_eventLogger->alert(
             "Angel detected too many startup failures(%d), "
             "not restarting again",

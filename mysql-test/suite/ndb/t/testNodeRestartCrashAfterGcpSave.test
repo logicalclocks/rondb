@@ -1,0 +1,18 @@
+# A data node crashes in a node restart, after it had crashed between
+# GCP_SAVE and the write of its sysfile
+#
+# The first crash leaves the data node with an older GCI in its own sysfile
+# than the last one that the master knows it has completed. The node restart
+# wrote that older GCI into the local sysfile when its first local checkpoint
+# started. If the node crashed again before the next global checkpoint, it
+# failed in start phase 5 with an ndbrequire in DBLQH (error 2341) in every
+# restart, until it was started with --initial.
+#
+# Error inserts 7008 (DBDIH) and 1030 (NDBCNTR) crash it at these two points.
+
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+let NDBAPITEST_NAME=testNodeRestart;
+let NDBAPITEST_ARGS=-n CrashInNodeRestartAfterGcpSave T1;
+--source suite/ndb/include/run_ndbapitest.inc

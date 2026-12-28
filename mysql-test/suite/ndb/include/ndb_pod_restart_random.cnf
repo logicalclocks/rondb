@@ -1,0 +1,15 @@
+!include suite/ndb/t/ndb_pod_restart.cnf
+
+[cluster_config.1]
+# The default, which is made for terminationGracePeriodSeconds=300 in
+# rondb-helm. A graceful stop can have to wait for a data node in the same
+# node group to start, and for data nodes in the other one to stop and start.
+GracefulShutdownTimeout=270000
+# A data node that is starting goes down each time another one gets SIGKILL,
+# that can happen many times in a row. Kubernetes starts a failed container
+# again without a limit, and so does the angel with 0. The default is 3, then
+# the angel gives up and mysql-test-run.pl fails the test.
+MaxStartFailRetries=0
+
+[ENV]
+NDB_POD_GRACE_PERIOD=300

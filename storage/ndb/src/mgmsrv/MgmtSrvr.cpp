@@ -305,12 +305,13 @@ static constexpr unsigned MAX_MGM_API_SESSIONS = 4096;
  * notices the client hanging up -- the session is never reaped and
  * every later stop or restart command blocks behind it.
  *
- * Sized above any legitimate wait (the call waits for the node to
- * actually go down, which includes its LCP/GCP work) but below the MGM
- * client's own 300 s budget for stop and restart commands, so the
- * client gets a real error rather than its own timeout.
+ * Sized above any legitimate wait (the default GracefulShutdownTimeout of
+ * 270 s, and then the call waits for the node to actually go down, which
+ * includes its LCP/GCP work) but below the MGM client's own 480 s budget
+ * for stop and restart commands, see ndb_mgm_call_slow(), so the client
+ * gets a real error rather than its own timeout.
  */
-static constexpr Uint32 MAX_STOP_REQ_WAIT_MS = 240000;
+static constexpr Uint32 MAX_STOP_REQ_WAIT_MS = 420000;
 
 MgmtSrvr::MgmtSrvr(const MgmtOpts &opts)
     : m_opts(opts),
@@ -3008,13 +3009,37 @@ int MgmtSrvr::restartNodes(const Vector<NodeId> &node_ids, int *stopCount,
   if (nostart) return 0;
 
   /*
-    verify that no nodes are stopping before starting as this would cause
-    the starting node to shutdown
-  */
-  int retry = 600 * 10;
-  for (; is_any_node_stopping();) {
-    if (--retry) break;
-    NdbSleep_MilliSleep(100);
+   * Wait 3: Wait until no other node is stopping
+   *
+   * A node that starts while another node is stopping is shut down when
+   * the other node goes away, so do not start any node until then.
+   *
+   * Graceful stops are performed one at a time. If more of them are
+   * queued, the next node starts to stop some 100 ms after the previous
+   * one is gone, and it takes some more time until that is seen here.
+   * So once a stopping node has been seen, no node may be stopping for a
+   * full second before the wait is over.
+   */
+  constexpr unsigned int CLEAR_POLLS_REQUIRED = 10;
+  constexpr Uint64 POLL_INTERVAL_MS = 100;
+  unsigned int clear_polls_left = 0;
+  startTime = NdbTick_getCurrentTicks();
+  waitTime = 600 * 1000;
+  do {
+    if (is_any_node_stopping()) {
+      clear_polls_left = CLEAR_POLLS_REQUIRED;
+    } else if (clear_polls_left == 0) {
+      break;
+    } else {
+      clear_polls_left--;
+    }
+  } while (!isTimeUp(startTime, waitTime, POLL_INTERVAL_MS));
+
+  if (clear_polls_left != 0) {
+    g_eventLogger->warning(
+        "Restart: Other nodes are still stopping after %llu seconds, "
+        "starting the restarted nodes anyway",
+        waitTime / 1000);
   }
 
   /*

@@ -1,0 +1,69 @@
+###############################################################################
+# ndb_pod_restart_start_during_stop
+#
+# A new data node pod is created while a data node in the other node group is
+# in the middle of its graceful stop. See ndb_pod_restart for how the data
+# nodes are stopped and started, and for what is expected.
+#
+# In Kubernetes this happens when two node groups are restarted at the same
+# time, which is what a change of the pod template leads to. One data node at
+# a time gets permission to stop. The first one is gone, and its new pod
+# starts, just when the second one begins to stop.
+#
+# A data node that has joined the cluster but is not started yet goes down
+# when any other data node disconnects. So the president does not include the
+# new data node until the stopping one is gone, see Qmgr::get_leaving_nodes().
+# The president can be the one that stops. The new data node then has to
+# survive that it disconnects, and is included by the next president.
+# ndb_mgmd waits in the same way before it starts a node that it restarts, but
+# it has no part in this.
+###############################################################################
+--source suite/ndb/include/ndb_pod_test_begin.inc
+
+--echo # A data node starts while one in the other node group is stopping
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  # A graceful stop takes at least 7 seconds. If the new pod was not running well
+  # before the end of it, nothing has been tested. Then try again.
+  my $tested = 0;
+  for (my $attempt = 1; $attempt <= 3 && !$tested; $attempt++) {
+    my $n = scenario_begin("Start during a stop, attempt $attempt");
+    my ($starting, $stopping) = ($n->{other1}, $n->{partner});
+    pod_stop($starting);
+    pod_wait_stopped($starting);
+    pod_stop($stopping);
+    pod_wait_stopping($stopping);
+    pod_start($starting);
+    $tested = pod_wait_overlap($starting, $stopping, 3);
+    pod_wait_stopped($stopping);
+    pod_start($stopping);
+    $tested = 1 if scenario_wait_started();
+  }
+  problem("the new pod was always too late") unless $tested;
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # A data node starts while the master in the other node group is stopping
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $tested = 0;
+  for (my $attempt = 1; $attempt <= 3 && !$tested; $attempt++) {
+    my $n = scenario_begin("Start during a stop of the master, attempt $attempt");
+    my ($starting, $stopping) = ($n->{other1}, $n->{master});
+    pod_stop($starting);
+    pod_wait_stopped($starting);
+    pod_stop($stopping);
+    pod_wait_stopping($stopping);
+    pod_start($starting);
+    $tested = pod_wait_overlap($starting, $stopping, 3);
+    pod_wait_stopped($stopping);
+    pod_start($stopping);
+    $tested = 1 if scenario_wait_started();
+  }
+  problem("the new pod was always too late") unless $tested;
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--source suite/ndb/include/ndb_pod_test_end.inc

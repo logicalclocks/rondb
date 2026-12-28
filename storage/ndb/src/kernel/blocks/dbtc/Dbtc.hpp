@@ -3946,11 +3946,19 @@ class Dbtc : public SimulatedBlock {
 #endif
   void checkAbortAllTimeout(Signal* signal, Uint32 sleepTime);
   struct AbortAllRecord {
-    AbortAllRecord() : clientRef(0), oldTimeOutValue(0) {}
+    AbortAllRecord()
+        : clientRef(0), oldTimeOutValue(0), refuseCommits(false) {}
     Uint32 clientData;
     BlockReference clientRef;
 
     Uint32 oldTimeOutValue;
+
+    /**
+     * The whole cluster is stopping and is about to save its last global
+     * checkpoint. A transaction that commits after it would be lost, so no
+     * commit may start any more. Never reset, such a stop is not given up.
+     */
+    bool refuseCommits;
   };
   AbortAllRecord c_abortRec;
 

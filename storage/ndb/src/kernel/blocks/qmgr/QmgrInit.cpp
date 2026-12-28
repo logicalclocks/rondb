@@ -34,6 +34,7 @@
 
 void Qmgr::initData() {
   m_graceful_shutdown_started = false;
+  m_graceful_shutdown_state = Ndbcntr::GSS_POSSIBLE;
   creadyDistCom = ZFALSE;
   c_nsl_last_regref_node = 0;
   c_nsl_last_regref_code = 0;
@@ -46,6 +47,9 @@ void Qmgr::initData() {
   }
   c_inclusion_aborted_by = 0;
   c_known_president = ZNIL;
+  c_known_members.clear();
+  c_waits_for_leaving_nodes.clear();
+  c_dbdih = nullptr;
   c_lost_starting_nodes.clear();
   c_start.m_committing = false;
   m_current_switch_multi_trp_node = 0;

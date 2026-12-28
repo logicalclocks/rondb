@@ -513,7 +513,7 @@ void Qmgr::execREAD_CONFIG_REQ(Signal *signal) {
       m_ctx.m_config.getOwnConfigIterator();
   ndbrequire(p != 0);
 
-  m_graceful_shutdown_timeout_ms = 27000;
+  m_graceful_shutdown_timeout_ms = 270000;
   ndb_mgm_get_int_parameter(p, CFG_DB_GRACEFUL_SHUTDOWN_TIMEOUT,
                             &m_graceful_shutdown_timeout_ms);
 
@@ -601,7 +601,8 @@ void Qmgr::execSTART_ORD(Signal *signal) {
 static const char *get_regref_cause_string(Uint32 code) {
   switch (code) {
     case CmRegRef::ZBUSY:
-      return "president busy";
+      return "president busy, a node is leaving the cluster or our"
+             " inclusion was aborted";
     case CmRegRef::ZBUSY_PRESIDENT:
       return "president busy including another node";
     case CmRegRef::ZBUSY_TO_PRES:
@@ -729,6 +730,7 @@ void Qmgr::execSTTOR(Signal *signal) {
       initData(signal);
       g_eventLogger->info("Starting QMGR phase 1");
       c_ndbcntr = (Ndbcntr *)globalData.getBlock(NDBCNTR);
+      c_dbdih = (Dbdih *)globalData.getBlock(DBDIH);
       startphase1(signal);
       recompute_version_info(NodeInfo::DB);
       recompute_version_info(NodeInfo::API);
@@ -1283,10 +1285,19 @@ void Qmgr::execREAD_NODESREF(Signal *signal) {
  * deciding on their own could disagree whether it had joined
  * (bug#42422). A member that has not started does not exit when a node
  * that has not joined disconnects, and neither does a node that has not
- * joined either but is connected to the president
+ * joined either but is connected to the president or to another member
  * (start_survives_disconnect): it depends on the members only. A node
  * without a president is in the election, which counts the nodes it
  * hears from, and exits.
+ *
+ * A node that has joined but not started exits when a member disconnects.
+ * So the president does not include a node while a member is leaving the
+ * cluster (get_leaving_nodes): it answers CM_REGREQ with ZBUSY and the new
+ * node asks again until the member is gone. When it is the president that
+ * leaves, the new node goes on asking and the next president includes it.
+ * In return DBDIH does not permit a graceful stop while the president is
+ * including a node (is_including_node), nor while a node that has joined
+ * is below the restart barrier.
  */
 /*******************************/
 /* CM_INFOCONF                */
@@ -1669,6 +1680,26 @@ void Qmgr::execCM_REGREQ(Signal *signal) {
     sendCmRegrefLab(signal, Tblockref, CmRegRef::ZNOT_DEAD, startingVersion);
     return;
   }
+
+  const NdbNodeBitmask leavingNodes = get_leaving_nodes();
+  if (!leavingNodes.isclear()) {
+    jam();
+    /**
+     * The new node would exit when the leaving node disconnects, unless it
+     * has reached the restart barrier by then. It waits outside the
+     * cluster and asks again until the leaving node is gone.
+     */
+    if (!c_waits_for_leaving_nodes.get(addNodePtr.i)) {
+      jam();
+      c_waits_for_leaving_nodes.set(addNodePtr.i);
+      infoEvent(
+          "Node %u waits to join the cluster until node(s) %s have left it",
+          addNodePtr.i, BaseString::getPrettyText(leavingNodes).c_str());
+    }
+    sendCmRegrefLab(signal, Tblockref, CmRegRef::ZBUSY, startingVersion);
+    return;
+  }
+  c_waits_for_leaving_nodes.clear(addNodePtr.i);
 
   jam();
   /**
@@ -2251,6 +2282,7 @@ void Qmgr::execCM_REGREF(Signal *signal) {
       cpresidentAlive = ZTRUE;
       /* The sender is the president, see start_survives_disconnect */
       c_known_president = candidate;
+      c_known_members.set(TaddNodeno);
       signal->theData[3] = 0;
       break;
     case CmRegRef::ZNOT_IN_CFG:
@@ -2299,6 +2331,7 @@ void Qmgr::execCM_REGREF(Signal *signal) {
       cpresidentAlive = ZTRUE;
       /* The candidate is the president of the sender */
       c_known_president = candidate;
+      c_known_members.set(TaddNodeno);
       signal->theData[3] = 3;
       break;
     default:
@@ -2783,6 +2816,11 @@ void Qmgr::regreqTimeLimitLab(Signal *signal) {
                              "president node %u aborted our inclusion,"
                              " retrying",
                              c_inclusion_aborted_by);
+      } else if (c_known_president != ZNIL) {
+        BaseString::snprintf(state_buf, sizeof(state_buf),
+                             "president node %u has not included us yet,"
+                             " retrying",
+                             c_known_president);
       } else {
         BaseString::snprintf(state_buf, sizeof(state_buf),
                              "no president elected");
@@ -4080,16 +4118,24 @@ void Qmgr::initData(Signal *signal) {
 
 void Qmgr::handle_graceful_shutdown(Signal *signal)
 {
-  NDB_TICKS now = NdbTick_getCurrentTicks();
-  if (m_graceful_shutdown_started)
+  const NDB_TICKS now = NdbTick_getCurrentTicks();
+  if (!m_graceful_shutdown_started)
+  {
+    jam();
+    m_graceful_shutdown_started = true;
+    m_graceful_shutdown_start_time = now;
+  }
+  else
   {
     /**
      * The deadline is configurable through GracefulShutdownTimeout
      * (0 = wait forever) since a graceful stop can legitimately be
      * delayed by the cluster, e.g. while another node restart is
      * below the restart barrier in start phase 110 (RONDB-1096).
-     * The default of 27000 ms fits within the default Kubernetes
-     * terminationGracePeriodSeconds of 30 seconds.
+     * The default of 270000 ms gives several nodes that stop at the same
+     * time the time to do it one by one. It fits within the 300 seconds
+     * that rondb-helm sets as terminationGracePeriodSeconds of the data
+     * nodes. The default of Kubernetes itself is only 30 seconds.
      */
     Uint64 elapsed =
         NdbTick_Elapsed(m_graceful_shutdown_start_time, now).milliSec();
@@ -4103,22 +4149,139 @@ void Qmgr::handle_graceful_shutdown(Signal *signal)
                           m_graceful_shutdown_timeout_ms);
       childReportSignal(15);
       globalData.theRestartFlag = perform_stop;
+      return;
     }
-    return;
+    if (NdbTick_Elapsed(m_graceful_shutdown_check_time, now).milliSec() <
+        ZGRACEFUL_SHUTDOWN_RETRY_DELAY)
+    {
+      return;
+    }
   }
-  m_graceful_shutdown_started = true;
-  m_graceful_shutdown_start_time = now;
+  m_graceful_shutdown_check_time = now;
+  request_graceful_shutdown(signal);
+}
+
+/**
+ * Request the graceful stop of this node after SIGTERM, unless it is under
+ * way. NDBCNTR drops a stop that is not possible, also one it has already
+ * begun, e.g. when the other node of the node group fails meanwhile. There
+ * is nobody to report that to, whoever sent the signal just waits for this
+ * process to exit. So this is called again and again until the node stops.
+ */
+void Qmgr::request_graceful_shutdown(Signal *signal)
+{
+  if (getNodeState().startLevel >= NodeState::SL_STARTED)
+  {
+    jam();
+    const Ndbcntr::GracefulStopState last_state = m_graceful_shutdown_state;
+    const Ndbcntr::GracefulStopState state =
+        c_ndbcntr->get_graceful_stop_state(signal);
+    m_graceful_shutdown_state = state;
+
+    const char *reason = nullptr;
+    switch (state)
+    {
+      case Ndbcntr::GSS_POSSIBLE:
+        jam();
+        if (last_state == Ndbcntr::GSS_IN_PROGRESS)
+        {
+          jam();
+          /**
+           * The stop was given up. Its last delayed signals may still be
+           * on their way, let them arrive before a new stop begins.
+           */
+          return;
+        }
+        break;
+      case Ndbcntr::GSS_IN_PROGRESS:
+        jam();
+        return;
+      case Ndbcntr::GSS_NODE_STARTING:
+        jam();
+        reason = "it is the master and another node is starting";
+        break;
+      case Ndbcntr::GSS_NODE_GROUP_LOST:
+        jam();
+        reason = "no other node of its node group is started";
+        break;
+      case Ndbcntr::GSS_ONLY_REPLICA:
+      {
+        jam();
+        if (last_state == state)
+        {
+          jam();
+          return;  // Already requested, NDBCNTR has not begun with it yet
+        }
+        /**
+         * NoOfReplicas=1, there is no node to wait for and the cluster cannot
+         * go on without this node. If this node just went away, the commits
+         * since the last global checkpoint would be lost. So stop the whole
+         * cluster, as SHUTDOWN in the management client does. That saves a
+         * last global checkpoint when no more transactions can commit.
+         *
+         * Only this node is to be stopped, so the other ones restart. They
+         * wait for this node then.
+         *
+         * No time for the applications to move to another node first, there
+         * is none that they could use.
+         */
+        g_eventLogger->info("Got SIGTERM and there is no other node in the"
+                            " node group, stopping the whole cluster");
+        infoEvent("Got SIGTERM and there is no other node in the node group,"
+                  " stopping the whole cluster");
+        const NdbNodeBitmask nodes = c_clusterNodes;
+        for (Uint32 nodeId = nodes.find_first();
+             nodeId != NdbNodeBitmask::NotFound;
+             nodeId = nodes.find_next(nodeId + 1))
+        {
+          jam();
+          Uint32 requestInfo = 0;
+          StopReq::setSystemStop(requestInfo, true);
+          StopReq::setPerformRestart(requestInfo, nodeId != getOwnNodeId());
+          send_stop_req(signal, nodeId, requestInfo, 0);
+        }
+        return;
+      }
+    }
+    if (reason != nullptr)
+    {
+      jam();
+      if (state != last_state)
+      {
+        jam();
+        g_eventLogger->info("Got SIGTERM but cannot stop gracefully yet, %s."
+                            " Stopping as soon as possible"
+                            " (GracefulShutdownTimeout: %u ms)",
+                            reason, m_graceful_shutdown_timeout_ms);
+        infoEvent("Got SIGTERM but cannot stop gracefully yet, %s", reason);
+      }
+      return;
+    }
+  }
+  /**
+   * A node that is not started stops at once. No force flag: if a node has
+   * failed since the check above, the stop is given up before it asks for
+   * permission.
+   */
+  send_stop_req(signal, getOwnNodeId(), 0, 5000);
+}
+
+void Qmgr::send_stop_req(Signal *signal,
+                         NodeId nodeId,
+                         Uint32 requestInfo,
+                         Int32 apiTimeout)
+{
   StopReq* stopReq = (StopReq*)signal->getDataPtrSend();
   stopReq->senderData = 124;
   stopReq->senderRef = RNIL;
-  stopReq->requestInfo = 0;
-  StopReq::setForceFlag(stopReq->requestInfo, 1);
-  stopReq->apiTimeout = 5000;
+  stopReq->requestInfo = requestInfo;
+  stopReq->apiTimeout = apiTimeout;
   stopReq->transactionTimeout = 1000;
   stopReq->readOperationTimeout = 1000;
   stopReq->operationTimeout = 1000;
   stopReq->singleuser = 0;
-  sendSignal(NDBCNTR_REF, GSN_STOP_REQ, signal, StopReq::SignalLength, JBB);
+  sendSignal(calcNdbCntrBlockRef(nodeId), GSN_STOP_REQ, signal,
+             StopReq::SignalLength, JBB);
 }
 
 /**---------------------------------------------------------------------------
@@ -6002,6 +6165,8 @@ void Qmgr::execDISCONNECT_REP(Signal *signal) {
 
   if (nodeInfo.getType() == NodeInfo::DB) {
     c_readnodes_nodes.clear(nodeId);
+    c_known_members.clear(nodeId);
+    c_waits_for_leaving_nodes.clear(nodeId);
 
     if (ERROR_INSERTED(942)) {
       g_eventLogger->info(
@@ -6058,6 +6223,11 @@ void Qmgr::execDISCONNECT_REP(Signal *signal) {
         "Node %u disconnected before it joined the cluster, this node goes"
         " on starting",
         nodeId);
+    if (c_known_president == nodeId) {
+      jam();
+      /* The other members tell us the next one when we ask again */
+      c_known_president = ZNIL;
+    }
   }
   /**
    * A node that has reached the restart barrier in start phase 110 is
@@ -6166,6 +6336,14 @@ void Qmgr::execDISCONNECT_REP(Signal *signal) {
  * does a node that has not joined either but is connected to the
  * president: it depends on the members only. A node that knows no
  * president is in the election, which counts the nodes it hears from.
+ *
+ * A node that waits to be included also survives that the president
+ * itself disconnects, as long as it is connected to another member: that
+ * cluster gets a new president, which includes it. This is what happens
+ * when the president stops while the node waits for that, see
+ * get_leaving_nodes. Once the president has accepted it with CM_REGCONF
+ * the node goes down with the president, as the members also fail it then
+ * (fail_starting_nodes).
  */
 bool Qmgr::start_survives_disconnect(Uint32 nodeId) const {
   if (c_clusterNodes.get(nodeId)) {
@@ -6177,10 +6355,51 @@ bool Qmgr::start_survives_disconnect(Uint32 nodeId) const {
   if (myNodePtr.p->phase == ZRUNNING) {
     return true;
   }
+  if (myNodePtr.p->phase != ZSTARTING) {
+    return false;
+  }
   const Uint32 president =
       (cpresident != ZNIL) ? Uint32(cpresident) : Uint32(c_known_president);
-  return myNodePtr.p->phase == ZSTARTING && president != ZNIL &&
-         president != nodeId && c_connectedNodes.get(president);
+  if (president != ZNIL && president != nodeId &&
+      c_connectedNodes.get(president)) {
+    return true;
+  }
+  if (cpresident != ZNIL) {
+    return false;
+  }
+  NdbNodeBitmask members = c_known_members;
+  members.clear(nodeId);
+  return !members.isclear();
+}
+
+/**
+ * President: the members that are about to leave the cluster. No starting
+ * node is included until they are gone: it would exit when they
+ * disconnect. These are the nodes that DBDIH has permitted to stop
+ * gracefully, this node can be one of them, and the failed nodes whose
+ * failure is not committed yet. The latter are still in c_clusterNodes,
+ * CM_REGCONF would present them to the starting node as members although
+ * it may have seen them disconnect already.
+ *
+ * A graceful stop that a failed master had permitted is not known here,
+ * the new master does not take over that knowledge.
+ */
+NdbNodeBitmask Qmgr::get_leaving_nodes() const {
+  NdbNodeBitmask nodes = c_dbdih->get_stopping_nodes();
+  NodeRecPtr nodePtr;
+  for (nodePtr.i = 1; nodePtr.i < MAX_NDB_NODES; nodePtr.i++) {
+    if (!c_clusterNodes.get(nodePtr.i)) continue;
+    ptrAss(nodePtr, nodeRec);
+    if (nodePtr.p->phase != ZRUNNING) {
+      nodes.set(nodePtr.i);
+    }
+  }
+  return nodes;
+}
+
+bool Qmgr::is_including_node() const {
+  return cpresident == getOwnNodeId() && c_start.m_startNode != 0 &&
+         c_start.m_gsn == GSN_CM_ADD;
 }
 
 /**

@@ -4966,6 +4966,17 @@ void Ndbcntr::execRESUME_REQ(Signal *signal) {
   send_node_started_rep(signal);
 }
 
+/**
+ * Should this node start again when it has stopped? Not if it has got SIGTERM
+ * meanwhile, whoever sent that waits for this node to be gone. When all data
+ * nodes of a cluster with NoOfReplicas=1 get SIGTERM, each of them asks the
+ * others to restart, see Qmgr::request_graceful_shutdown().
+ */
+bool Ndbcntr::restart_after_stop(Uint32 requestInfo) {
+  return StopReq::getPerformRestart(requestInfo) &&
+         !globalData.theGracefulShutdownFlag;
+}
+
 void Ndbcntr::execSTOP_REQ(Signal *signal) {
   StopReq *const req = (StopReq *)&signal->theData[0];
   StopRef *const ref = (StopRef *)&signal->theData[0];
@@ -4978,8 +4989,9 @@ void Ndbcntr::execSTOP_REQ(Signal *signal) {
   bool force_flag = StopReq::getForceFlag(req->requestInfo);
 
   if (signal->getNoOfSections() >= 1) {
+    // Not req->senderRef, it is RNIL when nobody waits for an answer
     ndbrequire(ndbd_send_node_bitmask_in_section(
-        getNodeInfo(req->senderRef).m_version));
+        getNodeInfo(refToNode(signal->getSendersBlockRef())).m_version));
     SegmentedSectionPtr ptr;
     SectionHandle handle(this, signal);
     ndbrequire(handle.getSection(ptr, 0));
@@ -4999,7 +5011,7 @@ void Ndbcntr::execSTOP_REQ(Signal *signal) {
      */
     jam();
     const Uint32 reqInfo = req->requestInfo;
-    if (StopReq::getPerformRestart(reqInfo)) {
+    if (restart_after_stop(reqInfo)) {
       jam();
       StartOrd *startOrd = (StartOrd *)&signal->theData[0];
       startOrd->restartInfo = reqInfo;
@@ -5312,20 +5324,9 @@ bool Ndbcntr::StopRecord::checkNodeFail(Signal *signal) {
     ndbMask.clear(cntr.getOwnNodeId());
   }
 
-  CheckNodeGroups *sd = (CheckNodeGroups *)&signal->theData[0];
-  sd->blockRef = cntr.reference();
-  sd->requestType = CheckNodeGroups::Direct | CheckNodeGroups::ArbitCheck |
-                    CheckNodeGroups::UseBeforeFailMask;
-  sd->mask = ndbMask;
-  sd->before_fail_mask = cntr.c_startedNodeSet;
-  cntr.EXECUTE_DIRECT(DBDIH, GSN_CHECKNODEGROUPSREQ, signal,
-                      CheckNodeGroups::SignalLengthArbitCheckLong);
-  jamEntry();
-  switch (sd->output) {
-    case CheckNodeGroups::Win:
-    case CheckNodeGroups::Partitioning:
-      return true;
-      break;
+  if (cntr.node_groups_survive(signal, ndbMask)) {
+    jam();
+    return true;
   }
 
   StopRef *const ref = (StopRef *)&signal->theData[0];
@@ -5359,6 +5360,57 @@ bool Ndbcntr::StopRecord::checkNodeFail(Signal *signal) {
   cntr.sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 1, JBB);
 
   return false;
+}
+
+/**
+ * Does every node group have a started node when only these of the started
+ * nodes remain?
+ */
+bool Ndbcntr::node_groups_survive(Signal *signal, const NdbNodeBitmask &nodes) {
+  CheckNodeGroups *sd = (CheckNodeGroups *)&signal->theData[0];
+  sd->blockRef = reference();
+  sd->requestType = CheckNodeGroups::Direct | CheckNodeGroups::ArbitCheck |
+                    CheckNodeGroups::UseBeforeFailMask;
+  sd->mask = nodes;
+  sd->before_fail_mask = c_startedNodeSet;
+  EXECUTE_DIRECT(DBDIH, GSN_CHECKNODEGROUPSREQ, signal,
+                 CheckNodeGroups::SignalLengthArbitCheckLong);
+  jamEntry();
+  return sd->output == CheckNodeGroups::Win ||
+         sd->output == CheckNodeGroups::Partitioning;
+}
+
+/**
+ * The conditions are those on which execSTOP_REQ() and checkNodeFail() give
+ * up a stop. A stop that only has to wait for its permission counts as
+ * possible, execSTOP_PERM_REF() asks for that until it is granted.
+ */
+Ndbcntr::GracefulStopState Ndbcntr::get_graceful_stop_state(Signal *signal) {
+  if (c_stopRec.stopReq.senderRef != 0) {
+    jam();
+    return GSS_IN_PROGRESS;
+  }
+  if (cmasterNodeId == getOwnNodeId() && !c_start.m_starting.isclear()) {
+    jam();
+    return GSS_NODE_STARTING;
+  }
+  NdbNodeBitmask remaining;
+  remaining.assign(c_startedNodeSet);
+  remaining.clear(getOwnNodeId());
+  if (!node_groups_survive(signal, remaining)) {
+    jam();
+    /**
+     * Other nodes of the node group count also when they are not active. In
+     * Kubernetes a data node is deactivated when its pod is stopped, and
+     * activated again when the new pod starts.
+     */
+    NdbNodeBitmask others;
+    get_node_group_mask(signal, getOwnNodeId(), others);
+    others.clear(getOwnNodeId());
+    return others.isclear() ? GSS_ONLY_REPLICA : GSS_NODE_GROUP_LOST;
+  }
+  jam();
+  return GSS_POSSIBLE;
 }
 
 void Ndbcntr::StopRecord::checkApiTimeout(Signal *signal) {
@@ -5397,15 +5449,8 @@ void Ndbcntr::StopRecord::checkTcTimeout(Signal *signal) {
     jam();
     if (stopReq.getSystemStop(stopReq.requestInfo) || stopReq.singleuser) {
       jam();
-      if (stopReq.singleuser) {
+      if (!stopReq.singleuser) {
         jam();
-        AbortAllReq *req = (AbortAllReq *)&signal->theData[0];
-        req->senderRef = cntr.reference();
-        req->senderData = 12;
-        cntr.sendSignal(DBTC_REF, GSN_ABORT_ALL_REQ, signal,
-                        AbortAllReq::SignalLength, JBB);
-      } else {
-        DEB_NODE_STOP(("WAIT_GCP_REQ ShutdownSync"));
 #ifdef ERROR_INSERT
         if (cntr.ERROR_INSERT_VALUE == 1023) {
           /* Test failure of laggard */
@@ -5421,13 +5466,17 @@ void Ndbcntr::StopRecord::checkTcTimeout(Signal *signal) {
                           GSN_TAMPER_ORD, signal, 1, JBB);
         }
 #endif
-        WaitGCPReq *req = (WaitGCPReq *)&signal->theData[0];
-        req->senderRef = cntr.reference();
-        req->senderData = StopRecord::SR_CLUSTER_SHUTDOWN;
-        req->requestType = WaitGCPReq::ShutdownSync;
-        cntr.sendSignal(DBDIH_REF, GSN_WAIT_GCP_REQ, signal,
-                        WaitGCPReq::SignalLength, JBB);
       }
+      /**
+       * In a system shutdown the last global checkpoint is requested when
+       * DBTC has confirmed that no more transactions commit, see
+       * execABORT_ALL_CONF().
+       */
+      AbortAllReq *req = (AbortAllReq *)&signal->theData[0];
+      req->senderRef = cntr.reference();
+      req->senderData = 12;
+      cntr.sendSignal(DBTC_REF, GSN_ABORT_ALL_REQ, signal,
+                      AbortAllReq::SignalLength, JBB);
     } else if (m_stop_perm != SP_GRANTED) {
       jam();
       /**
@@ -5463,9 +5512,10 @@ bool Ndbcntr::use_early_stop_permission() const {
 }
 
 void Ndbcntr::request_stop_permission(Signal *signal) {
+  c_stopRec.m_stop_perm_request_id++;
   StopPermReq *req = (StopPermReq *)&signal->theData[0];
   req->senderRef = reference();
-  req->senderData = 12;
+  req->senderData = c_stopRec.m_stop_perm_request_id;
   sendSignal(DBDIH_REF, GSN_STOP_PERM_REQ, signal, StopPermReq::SignalLength,
              JBB);
   c_stopRec.m_stop_perm = StopRecord::SP_REQUESTED;
@@ -5500,9 +5550,24 @@ void Ndbcntr::execSTOP_PERM_REF(Signal *signal) {
 
   const StopPermRef *const ref = (StopPermRef *)&signal->theData[0];
   const Uint32 errorCode = ref->errorCode;
+  const Uint32 requestId = ref->senderData;
 
   if (c_stopRec.stopReq.senderRef == 0) {
     jam();
+    return;
+  }
+
+  if (c_stopRec.m_stop_perm != StopRecord::SP_REQUESTED ||
+      requestId != c_stopRec.m_stop_perm_request_id) {
+    jam();
+    /**
+     * Two requests were on their way, one of this stop and one left over
+     * from a stop that was given up just before it. Either this is the
+     * answer to the old one, or the old one was granted and DIH refuses the
+     * other since this node is already stopping. Do not retry it, and in
+     * particular keep the permission: the node would ask for it again and
+     * be refused because of itself, for ever.
+     */
     return;
   }
 
@@ -5537,7 +5602,7 @@ void Ndbcntr::execSTOP_PERM_REF(Signal *signal) {
      */
     StopPermReq *req = (StopPermReq *)&signal->theData[0];
     req->senderRef = reference();
-    req->senderData = 12;
+    req->senderData = c_stopRec.m_stop_perm_request_id;
     sendSignalWithDelay(DBDIH_REF, GSN_STOP_PERM_REQ, signal, 100,
                         StopPermReq::SignalLength);
     return;
@@ -5576,6 +5641,10 @@ void Ndbcntr::execSTOP_PERM_CONF(Signal *signal) {
     return;
   }
 
+  /**
+   * Also valid when it answers a request left over from an earlier stop,
+   * the permission is for the node. See execSTOP_PERM_REF().
+   */
   c_stopRec.m_stop_perm = StopRecord::SP_GRANTED;
 
   if (getNodeState().startLevel != NodeState::SL_STARTED) {
@@ -5640,6 +5709,20 @@ void Ndbcntr::execABORT_ALL_CONF(Signal *signal) {
     signal->theData[1] = 1;
     signal->theData[2] = c_stopRec.stopReq.singleUserApi;
     sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 3, JBB);
+  } else if (StopReq::getSystemStop(c_stopRec.stopReq.requestInfo)) {
+    jam();
+    /**
+     * No transaction in this node starts to commit any more. Once all nodes
+     * have come here, the next global checkpoint contains every transaction
+     * that has been confirmed to an application.
+     */
+    DEB_NODE_STOP(("WAIT_GCP_REQ ShutdownSync"));
+    WaitGCPReq *req = (WaitGCPReq *)&signal->theData[0];
+    req->senderRef = reference();
+    req->senderData = StopRecord::SR_CLUSTER_SHUTDOWN;
+    req->requestType = WaitGCPReq::ShutdownSync;
+    sendSignal(DBDIH_REF, GSN_WAIT_GCP_REQ, signal, WaitGCPReq::SignalLength,
+               JBB);
   } else {
     jam();
     DEB_NODE_STOP(("Setting node state to SL_STOPPING_3"));
@@ -5860,7 +5943,7 @@ void Ndbcntr::execWAIT_GCP_CONF(Signal *signal) {
     EXECUTE_DIRECT(QMGR, GSN_NODE_STATE_REP, signal,
                    NodeStateRep::SignalLength);
 
-    if (StopReq::getPerformRestart(c_stopRec.stopReq.requestInfo)) {
+    if (restart_after_stop(c_stopRec.stopReq.requestInfo)) {
       jam();
       StartOrd *startOrd = (StartOrd *)&signal->theData[0];
       startOrd->restartInfo = c_stopRec.stopReq.requestInfo;
@@ -7733,6 +7816,7 @@ void Ndbcntr::execSET_LOCAL_LCP_ID_REQ(Signal *signal)
 }
 
 void Ndbcntr::write_local_sysfile_start_lcp_done(Signal *signal) {
+  CRASH_INSERTION(1030);
   ndbrequire(c_local_sysfile.m_initial_write_local_sysfile_ongoing);
   c_local_sysfile.m_initial_write_local_sysfile_ongoing = false;
   if (!m_copy_fragment_in_progress) {
@@ -7833,7 +7917,10 @@ void Ndbcntr::execWAIT_COMPLETE_LCP_CONF(Signal *signal) {
 void Ndbcntr::execRESTORABLE_GCI_REP(Signal *signal) {
   jamEntry();
   Uint32 gci = signal->theData[0];
-  m_max_completed_gci = gci;
+  if (gci > m_max_completed_gci) {
+    jam();
+    m_max_completed_gci = gci;
+  }
   DEB_LCP(("(%u)max_completed_gci: %u", instance(), gci));
   if (is_ready_to_cut_log_tail()) {
     jam();

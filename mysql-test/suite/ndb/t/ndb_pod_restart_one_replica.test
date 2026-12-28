@@ -1,0 +1,36 @@
+# With NoOfReplicas=1 the cluster cannot go on without a data node that gets
+# SIGTERM, so there is nothing for it to wait for. It has to stop well before
+# GracefulShutdownTimeout. But it must not just go away either: it is a
+# graceful stop, so no confirmed write may be lost. The data node refuses new
+# commits, saves a last global checkpoint and then stops.
+#
+# Without that checkpoint, up to TimeBetweenGlobalCheckpoints of the last
+# writes are lost. The long transactions are there since a transaction that is
+# already running when the data node begins to stop must not be able to commit
+# after that checkpoint.
+#
+# See also ndb_pod_restart_one_replica_two_nodes.test.
+
+--let $pod_long_transactions = 10
+--source suite/ndb/include/ndb_pod_test_begin.inc
+
+# Several times, the stop begins at different points of a global checkpoint
+--let $count = 3
+while ($count)
+{
+  --echo # SIGTERM to the only data node
+  --perl
+    require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+    my $n = scenario_begin("SIGTERM to the only data node");
+    my $node = $n->{master};
+    pod_stop($node);
+    pod_wait_stopped($node);
+    pod_start($node);
+    scenario_end();
+EOF
+  --source suite/ndb/include/ndb_pod_test_check.inc
+  --dec $count
+}
+
+--let $ndb_expected_replicas = 1
+--source suite/ndb/include/ndb_pod_test_end.inc
