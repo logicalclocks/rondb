@@ -396,28 +396,27 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
     require(col->getLength() <= BINARY_MAX_SIZE_IN_BYTES);
     const char *encodedStr = request->PKValueCStr(colIdx);
     const size_t encodedStrLen = request->PKValueLen(colIdx);
-    // The buffer in out has been allocated by the caller and is at least
-    // 3/4 the size of the input.
+    const Uint32 primaryKeySize = col->getSizeInBytes();
     // Encoding takes 3 decoded bytes at a time and turns them into 4
     // encoded bytes. The encoded string is therefore always a multiple of 4.
     const size_t maxConversions =
-      BINARY_MAX_SIZE_IN_BYTES / 3 +
-        (BINARY_MAX_SIZE_IN_BYTES % 3 != 0);  // basically ceiling()
+      primaryKeySize / 3 + (primaryKeySize % 3 != 0);  // basically ceiling()
     const size_t maxEncodedSize = 4 * maxConversions;
     if (unlikely(encodedStrLen > maxEncodedSize)) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) + " " +
         "Encoded data length is greater than 4/3 of maximum binary size." +
         " Column: " + std::string(col->getName()) +
-        " Maximum binary size: " + std::to_string(BINARY_MAX_SIZE_IN_BYTES));
+        " Maximum binary size: " + std::to_string(primaryKeySize));
       break;
     }
-    Uint32 primaryKeySize = col->getSizeInBytes();
-    memset(primaryKeyCol, 0, primaryKeySize);
+    // The length check above is in units of 3 bytes: up to 2 bytes more than
+    // the column has can be decoded. Do not decode into the row.
+    char decoded[BINARY_MAX_SIZE_IN_BYTES + 2];
     size_t outlen = 0;
     int result = base64_decode(encodedStr,
                                encodedStrLen,
-                               (char *)primaryKeyCol,
+                               decoded,
                                &outlen,
                                0);
 
@@ -442,6 +441,8 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
         " Length: " + std::to_string(col->getLength()));
       break;
     }
+    memcpy(primaryKeyCol, decoded, outlen);
+    memset(primaryKeyCol + outlen, 0, primaryKeySize - outlen);
     break;
   }
   case NdbDictionary::Column::Varbinary:
@@ -453,6 +454,7 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
 
     // this includes size prefix
     size_t colDataLen = col->getLength();       // this is without size prefix
+    require(colDataLen <= KEY_MAX_SIZE_IN_BYTES);
     const char *encodedStr = request->PKValueCStr(colIdx);
     const size_t encodedStrLen = request->PKValueLen(colIdx);
     // Encoding takes 3 decoded bytes at a time and turns them into 4
@@ -472,11 +474,12 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
     if (col->getType() == NdbDictionary::Column::Longvarbinary) {
       additionalLen = 2;
     }
+    // As for BINARY: up to 2 bytes more than the column has can be decoded.
+    char decoded[KEY_MAX_SIZE_IN_BYTES + 2];
     size_t outlen = 0;
-    // leave first 1-2 bytes free for saving length bytes
     int result = base64_decode(encodedStr,
                                encodedStrLen,
-                               (char *)(primaryKeyCol + additionalLen),
+                               decoded,
                                &outlen,
                                0);
 
@@ -494,19 +497,15 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
       break;
     }
     if (unlikely(outlen > colDataLen)) {
-      // We should not get here as there is a check for it above.
-      // This check is here just in case we get here due to
-      // programming error.
-      error =
-          RS_CLIENT_ERROR(
-            std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) +
-            std::string(" Programming Error. Report Bug.") +
-            " Decoded data length is greater than column length." +
-            " Column: " + std::string(col->getName()) +
-            " Length: " + std::to_string(col->getLength()));
-      rdrs_logger::error(error.message);
+      error = RS_CLIENT_ERROR(
+        std::string(rdrsErrorMessage(ERROR_INVALID_COLUMN_DATA)) + " " +
+        "Decoded data length is greater than column length." +
+        " Column: " + std::string(col->getName()) +
+        " Length: " + std::to_string(col->getLength()));
       break;
     }
+    // leave first 1-2 bytes free for saving length bytes
+    memcpy(primaryKeyCol + additionalLen, decoded, outlen);
     // insert the length at the beginning of the array
     if (col->getType() == NdbDictionary::Column::Varbinary) {
       ((Uint8 *)primaryKeyCol)[0] = (Uint8)(outlen);
