@@ -29,7 +29,9 @@ import (
 	"testing"
 
 	"github.com/hamba/avro/v2"
+	"hopsworks.ai/rdrs2/internal/config"
 	fsmetadata "hopsworks.ai/rdrs2/internal/feature_store"
+	"hopsworks.ai/rdrs2/internal/integrationtests/testclient"
 	"hopsworks.ai/rdrs2/internal/log"
 	"hopsworks.ai/rdrs2/internal/testutils"
 	"hopsworks.ai/rdrs2/pkg/api"
@@ -882,6 +884,35 @@ func Test_GetFeatureVector_NotShared(t *testing.T) {
 		// literal fills 'reason', not 'message'), which made this assertion
 		// vacuous - pin the actual authorization denial instead.
 		GetFeatureStoreResponseWithDetail(t, fsReq, "not authorized to access fsdb_isolate", http.StatusUnauthorized)
+	}
+}
+
+// The checks of the entries and the passed features tell which serving keys and
+// features a view has, so a caller without access to the feature view must be
+// refused before them.
+func Test_GetFeatureVector_AuthenticateBeforeValidation(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("API keys are not checked")
+	}
+	for _, tc := range []struct{ name, body, message string }{
+		{"unknown primary key", `"entries":{"nope":1}`,
+			fsmetadata.INCORRECT_PRIMARY_KEY.GetReason()},
+		{"unknown passed feature", `"entries":{"id1":1},"passedFeatures":{"nope":1}`,
+			fsmetadata.FEATURE_NOT_EXIST.GetReason()},
+		{"wrong type of passed feature", `"entries":{"id1":1},"passedFeatures":{"data1":1}`,
+			fsmetadata.WRONG_DATA_TYPE.GetReason()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := fmt.Sprintf(`{"featureStoreName":%q,"featureViewName":"sample_2","featureViewVersion":1,%s}`,
+				testdbs.FSDB002, tc.body)
+			testclient.SendHttpRequest(t, config.FEATURE_STORE_HTTP_VERB,
+				testutils.NewFeatureStoreURL(), req, tc.message,
+				http.StatusBadRequest)
+			// userd has no access to fsdb002
+			testclient.SendHttpRequestWithAPIKey(t, testdbs.USERD_API_KEY,
+				config.FEATURE_STORE_HTTP_VERB, testutils.NewFeatureStoreURL(), req,
+				"not authorized to access fsdb002", http.StatusUnauthorized)
+		})
 	}
 }
 

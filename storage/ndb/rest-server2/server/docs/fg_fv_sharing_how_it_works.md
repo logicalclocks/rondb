@@ -550,7 +550,7 @@ column(s) — the MySQL 1044 / 1142 / 1143 analogues, returned as HTTP **401**.
 |---|---|---|
 | pk-read | `pk_read_ctrl.cpp` | via `authenticate(PKReadParams&)` — one `(db, table)`; columns = read columns + filter/PK columns, or `nullptr` (whole row) |
 | batch pk-read | `batch_pk_read_ctrl.cpp` | controller aggregates the sub-operations into one request per `(db, table)` (union of read+filter columns; whole-row if any op reads all), then `authenticate(vector<TableAccessRequest>)` |
-| feature-store | `feature_store_ctrl.cpp` | via `authenticate(FeatureViewMetadata&)` — FV store visibility + every constituent FG's online table and the exact served feature columns (spine FGs: metadata-only) |
+| feature-store | `feature_store_ctrl.cpp` | via `authenticate(FeatureViewMetadata&)` — FV store visibility + every constituent FG's online table and the exact served feature columns (collected or aggregated FGs: the entity key columns; spine FGs: metadata-only) |
 | batch feature-store | `batch_feature_store_ctrl.cpp` | the **same** `authenticate(FeatureViewMetadata&)` overload |
 | scan | `scan_read_ctrl.cpp` | read columns + filter columns + index key columns → one request |
 | RonSQL | `ronsql_ctrl.cpp` | parse-only pass (`RonSQLPreparer::resolve_access()`) extracts every base table read — FROM, JOIN, CTE bodies, subqueries; CTE references are not tables — and the columns read from each (SELECT/agg/WHERE/GROUP BY/ORDER BY/ON). A qualified column goes to the tables its qualifier names; an unqualified one to every table of its scope, plus enclosing scopes for a subquery → one request per table. A database qualifier other than the request's database is rejected (400) |

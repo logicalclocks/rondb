@@ -540,10 +540,17 @@ void BatchFeatureStoreCtrl::batch_featureStore(
       return;
     }
   } else {
-    auto emptyFeatures =
-      std::vector<std::vector<std::vector<char>>>(reqStruct.entries.size());
-    features = emptyFeatures;
-    noOps = 0;
+    /* Nothing to read: every entry is in error, or all feature groups are
+     * spine, collected or aggregated. The entity keys still come from the
+     * entries, and the passed features need a full-size vector per entry. */
+    features.resize(reqStruct.entries.size());
+    for (size_t i = 0; i < features.size(); i++) {
+      if (featureStatus[i] !=
+            feature_store_data_structs::FeatureStatus::Error) {
+        features[i] = std::get<0>(GetFeatureValues(
+          {}, reqStruct.entries[i], *metadata, false, use_compressed));
+      }
+    }
   }
   fillPassedFeaturesMultipleEntries(features,
                                     reqStruct.passedFeatures,
@@ -551,8 +558,8 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                                     metadata->featureIndexLookup,
                                     featureStatus);
 
-  //Set status for spine FG
-  fixSpineFGStatus(metadata, featureStatus);
+  // Set status for spine and computed FGs
+  fixUnreadFGStatus(metadata, featureStatus);
 
   fsResp.status = featureStatus;
   fsResp.features = std::move(features);
@@ -580,7 +587,8 @@ unsigned checkFeatureStatus(
   auto cnt = std::unordered_map<unsigned, bool>();
   for (unsigned i = 0; i < fsReq.entries.size(); ++i) {
     if (ValidatePrimaryKey(fsReq.entries[i],
-                           metadata.validPrimayKeys) != nullptr) {
+                           metadata.validPrimayKeys) != nullptr ||
+        ValidateComputedKeys(fsReq.entries[i], metadata) != nullptr) {
       status[i] = feature_store_data_structs::FeatureStatus::Error;
       cnt[i]    = true;
     }
@@ -632,14 +640,13 @@ BatchResponseJSON
   getPkReadResponseJson(int numEntries,
                         const metadata::FeatureViewMetadata &metadata) {
   auto response = BatchResponseJSON();
-  // Count non-spine feature groups
-  int nonSpineFGCount = 0;
+  int readFGCount = 0;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (!fgFeature.isSpine()) {
-      nonSpineFGCount++;
+    if (fgFeature.isRead()) {
+      readFGCount++;
     }
   }
-  response.Init(nonSpineFGCount * numEntries);
+  response.Init(readFGCount * numEntries);
   return response;
 }
 
@@ -661,11 +668,11 @@ void fillPassedFeaturesMultipleEntries(
   }
 }
 
-void fixSpineFGStatus(
+void fixUnreadFGStatus(
     const metadata::FeatureViewMetadata *fvMetadata,
     std::vector<feature_store_data_structs::FeatureStatus> &status) {
 
-  if (fvMetadata->hasSpine) {
+  if (fvMetadata->hasUnreadFeatureGroups()) {
     for (unsigned i = 0; i < status.size(); ++i) {
       if (status[i] != feature_store_data_structs::FeatureStatus::Error) {
         // set status to MISSING if not already set to some error

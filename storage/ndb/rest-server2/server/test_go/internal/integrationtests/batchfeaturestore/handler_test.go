@@ -34,6 +34,7 @@ import (
 	// "hopsworks.ai/rdrs2/internal/handlers/feature_store"
 	"hopsworks.ai/rdrs2/internal/integrationtests/feature_store"
 	fshelper "hopsworks.ai/rdrs2/internal/integrationtests/feature_store"
+	"hopsworks.ai/rdrs2/internal/testutils"
 	"hopsworks.ai/rdrs2/pkg/api"
 	"hopsworks.ai/rdrs2/resources/testdbs"
 )
@@ -2605,5 +2606,71 @@ func Test_GetSpineFeatureVector_WithMetadata_Missing_Spine(t *testing.T) {
 	}
 	if fsResp.Status[1] != "MISSING" {
 		t.Fatalf("Status should be MISSING")
+	}
+}
+
+// A feature view with only a spine feature group reads nothing from RonDB. A
+// passed feature was then written to an empty feature vector, out of bounds.
+// The view is fv_spine_group of fsdb004 without its two joins.
+func Test_GetSpineFeatureVector_SpineOnly_Passed_Spine(t *testing.T) {
+	const deleteView = `DELETE FROM hopsworks.serving_key WHERE feature_view_id = 200101;
+	DELETE FROM hopsworks.training_dataset_feature WHERE feature_view_id = 200101;
+	DELETE FROM hopsworks.training_dataset_join WHERE feature_view_id = 200101;
+	DELETE FROM hopsworks.feature_view WHERE id = 200101;`
+	// The feature view comes last, see cache_event_test.go in feature_store.
+	const insertView = `SET FOREIGN_KEY_CHECKS = 0;
+	INSERT INTO hopsworks.training_dataset_join
+		(id, feature_group, idx, prefix, feature_view_id) VALUES
+		(200101, 37, 0, NULL, 200101);
+	INSERT INTO hopsworks.training_dataset_feature
+		(id, feature_group, name, type, td_join, idx, feature_view_id) VALUES
+		(200101, 37, 'id', 'bigint', 200101, 0, 200101),
+		(200102, 37, 'f1', 'struct<key1:string,key2:string,key3:string>', 200101, 1, 200101);
+	INSERT INTO hopsworks.serving_key
+		(id, prefix, feature_name, join_on, join_index, feature_group_id, required, feature_view_id) VALUES
+		(200101, NULL, 'id', NULL, 0, 37, 1, 200101);
+	INSERT INTO hopsworks.feature_view
+		(id, name, feature_store_id, created, creator, version, description) VALUES
+		(200101, 'fv_spine_only', 69, Timestamp('2026-12-22 00:00:00'), 10000, 1, '');
+	SET FOREIGN_KEY_CHECKS = 1;`
+	runSQL := func(sql string) {
+		t.Helper()
+		if err := testutils.RunQueriesOnMetadataCluster(sql); err != nil {
+			t.Fatalf("SQL execution failed: %v", err)
+		}
+	}
+	runSQL(deleteView)
+	defer runSQL(deleteView)
+	runSQL(insertView)
+
+	keys := [][]interface{}{{[]byte(`1`)}, {[]byte(`2`)}}
+	for _, tc := range []struct {
+		name         string
+		passed       []string
+		passedValues [][]interface{}
+		features     string
+	}{
+		{"passed", []string{"f1"},
+			[][]interface{}{{[]byte(`{"key1":"a"}`)}, {[]byte(`{"key1":"b"}`)}},
+			`[[1,{"key1":"a"}],[2,{"key1":"b"}]]`},
+		{"not passed", nil, nil, `[[1,null],[2,null]]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsResp := GetFeatureStoreResponse(t, CreateBatchFeatureStoreRequest(
+				testdbs.FSDB004, "fv_spine_only", 1, []string{"id"}, keys,
+				tc.passed, tc.passedValues))
+			got, err := json.Marshal(fsResp.Features)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.features {
+				t.Errorf("features %s, want %s", got, tc.features)
+			}
+			for i, status := range fsResp.Status {
+				if status != "MISSING" {
+					t.Errorf("status of entry %d is %s, want MISSING", i, status)
+				}
+			}
+		})
 	}
 }

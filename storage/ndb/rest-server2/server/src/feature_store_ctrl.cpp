@@ -36,7 +36,9 @@
 #include "metrics.hpp"
 #include "parallel_for.hpp"
 
+#include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <drogon/HttpTypes.h>
 #include <iostream>
@@ -81,6 +83,43 @@ std::shared_ptr<RestErrorCode>
         *INCORRECT_PRIMARY_KEY->NewMessage(
           "Provided primary key `" + featureName +
           "` does not belong to the set of primary keys."));
+    }
+  }
+  return nullptr;
+}
+
+std::shared_ptr<RestErrorCode> ValidateComputedKeys(
+    const std::unordered_map<std::string, std::vector<char>> &entries,
+    const metadata::FeatureViewMetadata &metadata) {
+  for (const metadata::ComputedKey &key : metadata.computedKeys) {
+    auto it = entries.end();
+    for (const std::string &name : key.entryNames) {
+      it = entries.find(name);
+      if (it != entries.end()) {
+        break;
+      }
+    }
+    if (it == entries.end()) {
+      continue;
+    }
+    // As a read does it: copy_ndb_str_to_buffer, then set_col_value.
+    std::vector<char> value = it->second;
+    bool valid = true;
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+      valid = Unquote(value).http_code == SUCCESS;
+    }
+    if (valid) {
+      const std::string text(value.begin(), value.end());
+      char *parsed = nullptr;
+      errno = 0;
+      const Int64 number = strtoll(text.c_str(), &parsed, 10);
+      valid = *parsed == '\0' && errno == 0 &&
+              number >= key.min && number <= key.max;
+    }
+    if (unlikely(!valid)) {
+      return WRONG_DATA_TYPE->NewMessage(
+        "Primary key '" + key.column + "' should be in '" + key.type +
+        "' format.");
     }
   }
   return nullptr;
@@ -471,7 +510,7 @@ std::vector<PKReadTemplate>
 GetPkReadTemplates(const metadata::FeatureViewMetadata &metadata) {
   std::vector<PKReadTemplate> templates;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (fgFeature.isSpine()) {
+    if (!fgFeature.isRead()) {
       continue;
     }
     PKReadTemplate t;
@@ -561,14 +600,13 @@ GetBatchPkReadParams(
 BatchResponseJSON
 getPkReadResponseJSON(const metadata::FeatureViewMetadata &metadata) {
   auto response = BatchResponseJSON();
-  // Count non-spine feature groups
-  int nonSpineFGCount = 0;
+  int readFGCount = 0;
   for (const auto &fgFeature : metadata.featureGroupFeatures) {
-    if (!fgFeature.isSpine()) {
-      nonSpineFGCount++;
+    if (fgFeature.isRead()) {
+      readFGCount++;
     }
   }
-  response.setResult(std::vector<PKReadResponseWithCodeJSON>(nonSpineFGCount));
+  response.setResult(std::vector<PKReadResponseWithCodeJSON>(readFGCount));
   return response;
 }
 
@@ -710,7 +748,6 @@ void FeatureStoreCtrl::featureStore(
     callback(resp);
     return;
   }
-  DEB_FS_CTRL("Validate PK for Feature Store request");
 #ifdef DEBUG_FS_CTRL
   auto feature_stores = metadata->featureStoreNames;
   for (const auto &db : feature_stores) {
@@ -718,26 +755,8 @@ void FeatureStoreCtrl::featureStore(
                         db.data(), std::string(db).c_str());
   }
 #endif
-  auto err1 = ValidatePrimaryKey(reqStruct.entries, metadata->validPrimayKeys);
-  if (unlikely(err1 != nullptr)) {
-    resp->setBody(err1->Error());
-    resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-    callback(resp);
-    return;
-  }
-
-  if (reqStruct.GetOptions().validatePassedFeatures) {
-    DEB_FS_CTRL("Validate Passed features for Feature Store request");
-    auto err2 = ValidatePassedFeatures(reqStruct.passedFeatures,
-                                       metadata->prefixFeaturesLookup);
-    if (unlikely(err2 != nullptr)) {
-      resp->setBody(err2->Error());
-      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
-      callback(resp);
-      return;
-    }
-  }
-  // Authenticate
+  /* Authenticate before the checks below: their errors tell which serving
+   * keys and features the view has. */
   DEB_FS_CTRL("Authenticate Feature Store request");
   std::string rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
@@ -760,6 +779,84 @@ void FeatureStoreCtrl::featureStore(
     }
     rl_identity = get_rate_limit_identity(api_key);
   }
+  DEB_FS_CTRL("Validate PK for Feature Store request");
+  auto err1 = ValidatePrimaryKey(reqStruct.entries, metadata->validPrimayKeys);
+  if (unlikely(err1 != nullptr)) {
+    resp->setBody(err1->Error());
+    resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
+    callback(resp);
+    return;
+  }
+
+  if (reqStruct.GetOptions().validatePassedFeatures) {
+    DEB_FS_CTRL("Validate Passed features for Feature Store request");
+    auto err2 = ValidatePassedFeatures(reqStruct.passedFeatures,
+                                       metadata->prefixFeaturesLookup);
+    if (unlikely(err2 != nullptr)) {
+      resp->setBody(err2->Error());
+      resp->setStatusCode(drogon::HttpStatusCode::k400BadRequest);
+      callback(resp);
+      return;
+    }
+  }
+  // metadata is a structured binding, which [&] may capture only from C++20.
+  auto respond = [&, metadata = metadata](
+    const std::vector<PKReadResponseWithCodeJSON> &ronDbResult) {
+    DEB_FS_CTRL("Get Feature values for  Feature Store request");
+    auto [features, status, detailedStatus, fsErr] =
+        GetFeatureValues(ronDbResult,
+                         reqStruct.entries, *metadata,
+                         reqStruct.GetOptions().includeDetailedStatus,
+                         use_compressed);
+    if (unlikely(fsErr != nullptr)) {
+      resp->setBody(fsErr->Error());
+      resp->setStatusCode(drogon::k500InternalServerError);
+      callback(resp);
+      return;
+    }
+
+    DEB_FS_CTRL("Fill Passed Feature values for  Feature Store request");
+    auto fsResp = feature_store_data_structs::FeatureStoreResponse();
+    FillPassedFeatures(features,
+                       reqStruct.passedFeatures,
+                       metadata->prefixFeaturesLookup,
+                       metadata->featureIndexLookup);
+
+    if (metadata->hasUnreadFeatureGroups()) {
+      if (status == feature_store_data_structs::FeatureStatus::Complete) {
+        status = feature_store_data_structs::FeatureStatus::Missing;
+      }
+    }
+
+    fsResp.features = std::move(features);
+    fsResp.status = status;
+    if (reqStruct.metadataRequest.featureName ||
+        reqStruct.metadataRequest.featureType) {
+      fsResp.metadata = GetFeatureMetadata(metadata, reqStruct.metadataRequest);
+    }
+    if (reqStruct.GetOptions().includeDetailedStatus) {
+      fsResp.detailedStatus = detailedStatus;
+    }
+    DEB_FS_CTRL("Send response for  Feature Store request");
+    // JSON either way; use_compressed only decides whether Drogon may gzip it.
+    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+    resp->setAllowCompression(use_compressed);
+    std::string respBody = std::move(fsResp).to_string();
+#ifdef DEBUG_FS_CTRL
+    printf("JSON response: %s\n", respBody.c_str());
+#endif
+    resp->setBody(std::move(respBody));
+    resp->setStatusCode(drogon::HttpStatusCode::k200OK);
+    callback(resp);
+  };
+  auto keyErr = ValidateComputedKeys(reqStruct.entries, *metadata);
+  if (unlikely(keyErr != nullptr)) {
+    resp->setBody(keyErr->Error());
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(keyErr->GetStatus()));
+    callback(resp);
+    return;
+  }
   ArenaMalloc amalloc(64 * 1024);
   // Execute
   {
@@ -767,6 +864,10 @@ void FeatureStoreCtrl::featureStore(
     auto readParams = GetBatchPkReadParams(*metadata, reqStruct.entries);
     // Perform batch pk read
     auto noOps = readParams.size();
+    if (unlikely(noOps == 0U && metadata->hasComputed)) {
+      respond({});
+      return;
+    }
     if (unlikely(noOps == 0U)) {
       auto fsError =
         INCORRECT_PRIMARY_KEY->NewMessage("Feature store does not exist");
@@ -895,57 +996,6 @@ void FeatureStoreCtrl::featureStore(
       callback(resp);
       return;
     }
-    DEB_FS_CTRL("Get Feature values for  Feature Store request");
-    auto [features, status, detailedStatus, fsErr] =
-        GetFeatureValues(rondbResp->getResult(),
-                         reqStruct.entries, *metadata,
-                         reqStruct.GetOptions().includeDetailedStatus,
-                         use_compressed);
-    if (unlikely(fsErr != nullptr)) {
-      resp->setBody(fsErr->Error());
-      if (fsError != nullptr ){
-        resp->setStatusCode(
-          static_cast<drogon::HttpStatusCode>(fsError->GetStatus()));
-      } else {
-        resp->setStatusCode(drogon::k500InternalServerError);
-      }
-      callback(resp);
-      return;
-    }
-
-    DEB_FS_CTRL("Fill Passed Feature values for  Feature Store request");
-    auto fsResp = feature_store_data_structs::FeatureStoreResponse();
-    FillPassedFeatures(features,
-                       reqStruct.passedFeatures,
-                       metadata->prefixFeaturesLookup,
-                       metadata->featureIndexLookup);
-
-    if (metadata->hasSpine) {
-      // Spine FG are external. We alway return MISSING when reading Spine FG
-      if (status == feature_store_data_structs::FeatureStatus::Complete) {
-        status = feature_store_data_structs::FeatureStatus::Missing;
-      }
-    }
-
-    fsResp.features = std::move(features);
-    fsResp.status = status;
-    if (reqStruct.metadataRequest.featureName ||
-        reqStruct.metadataRequest.featureType) {
-      fsResp.metadata = GetFeatureMetadata(metadata, reqStruct.metadataRequest);
-    }
-    if (reqStruct.GetOptions().includeDetailedStatus) {
-      fsResp.detailedStatus = detailedStatus;
-    }
-    DEB_FS_CTRL("Send response for  Feature Store request");
-    // JSON either way; use_compressed only decides whether Drogon may gzip it.
-    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-    resp->setAllowCompression(use_compressed);
-    std::string respBody = std::move(fsResp).to_string();
-#ifdef DEBUG_FS_CTRL
-    printf("JSON response: %s\n", respBody.c_str());
-#endif
-    resp->setBody(std::move(respBody));
-    resp->setStatusCode(drogon::HttpStatusCode::k200OK);
-    callback(resp);
+    respond(rondbResp->getResult());
   }
 }
