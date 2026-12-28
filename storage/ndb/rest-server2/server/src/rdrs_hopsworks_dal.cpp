@@ -590,10 +590,10 @@ RS_Status find_user_int(Ndb *ndb_object,
          (Uint32)table_dict->getColumn("email")->getSizeInBytes());
   NdbRecAttr *username = scanOp->getValue("username");
   if (unlikely(username == nullptr)) {
+    err = scanOp->getNdbError();
+    ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
-  assert(USERS_USERNAME_SIZE ==
-         (Uint32)table_dict->getColumn("username")->getSizeInBytes());
 
   if (unlikely(tx->execute(NdbTransaction::NoCommit) != 0)) {
     err = tx->getNdbError();
@@ -623,12 +623,13 @@ RS_Status find_user_int(Ndb *ndb_object,
         ndb_object->closeTransaction(tx);
         return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
       }
-      if (unlikely(sizeof(users->username) < username_attr_bytes)) {
+      if (unlikely(!copy_string_value(users->username,
+                                      sizeof(users->username),
+                                      username_data_start,
+                                      username_attr_bytes))) {
         ndb_object->closeTransaction(tx);
-        return RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
+        return RS_SERVER_ERROR(std::string(rdrsErrorMessage(ERROR_PROGRAMMING_BUFFER_TOO_SMALL)));
       }
-      memcpy(users->username, username_data_start, username_attr_bytes);
-      users->username[username_attr_bytes] = 0;
     } while ((check = scanOp->nextResult(false)) == 0);
   }
   // check for errors happened during the reading process
@@ -841,6 +842,7 @@ RS_Status find_projects_int(
    */
   NdbRecAttr *project_id = scanOp->getValue("id");
   if (unlikely(project_id == nullptr)) {
+    err = scanOp->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
   }
