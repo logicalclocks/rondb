@@ -647,3 +647,17 @@ func Test_Errors(t *testing.T) {
 		})
 	}
 }
+
+// The checks on the root feature group name it in their errors, so a caller
+// without access to the feature view must be refused before them.
+func Test_AuthenticateBeforeRootFgChecks(t *testing.T) {
+	if !config.GetAll().Security.APIKey.UseHopsworksAPIKeys {
+		t.Skip("API keys are not checked")
+	}
+	// userd has no access to fsdb004
+	req := NewScanRequest(testdbs.FSDB004, "fv_spine_group", 1).
+		With("filters", Cmp("id", "EQ", 1))
+	testclient.SendHttpRequestWithAPIKey(t, testdbs.USERD_API_KEY,
+		config.FEATURE_STORE_HTTP_VERB, testutils.NewFeatureStoreScanURL(),
+		req.String(), "not authorized", http.StatusUnauthorized)
+}

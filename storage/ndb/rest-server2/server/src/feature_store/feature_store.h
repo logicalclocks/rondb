@@ -44,6 +44,7 @@ typedef struct Training_Dataset_Join {
   int id;
   char prefix[TRAINING_DATASET_JOIN_PREFIX_SIZE];
   int idx;
+  int computed;  // collect_n or agg_spec is set
 } Training_Dataset_Join;
 
 typedef struct Feature_Group {

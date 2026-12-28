@@ -251,7 +251,8 @@ RS_Status authenticate(const std::string &apiKey,
 Serving a feature view requires the FV's own store to be at least visible
 (members, restricted members, shared and placeholder-shared stores) and
 every constituent feature group's online table to be readable for exactly
-the features the FV serves. Spine feature groups have no online table -
+the features the FV serves. For a collected or aggregated feature group
+these are its entity key columns. Spine feature groups have no online table -
 their store only needs visibility.
 */
 RS_Status authenticate(const std::string &apiKey,
@@ -282,8 +283,16 @@ RS_Status authenticate(const std::string &apiKey,
     accessReq.table = tableNames.back();
     columnLists.emplace_back();
     columnLists.back().reserve(fgf.features.size());
-    for (const metadata::FeatureMetadata &feature : fgf.features) {
-      columnLists.back().push_back(feature.name);
+    if (fgf.computed) {
+      /* The computed features are not columns that a grant can name. RonSQL
+       * checks the columns they are computed from. */
+      for (const ServingKey &key : fgf.primaryKeyMap) {
+        columnLists.back().push_back(key.featureName);
+      }
+    } else {
+      for (const metadata::FeatureMetadata &feature : fgf.features) {
+        columnLists.back().push_back(feature.name);
+      }
     }
     accessReq.columns = &columnLists.back();
     accessReqs.push_back(accessReq);

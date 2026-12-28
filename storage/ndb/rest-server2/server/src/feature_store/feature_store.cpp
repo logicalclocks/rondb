@@ -453,9 +453,18 @@ RS_Status find_training_dataset_join_data_int(Ndb *ndb_object,
   assert(TRAINING_DATASET_JOIN_PREFIX_SIZE ==
     (Uint32)table_dict->getColumn("prefix")->getSizeInBytes());
   NdbRecAttr *idx_attr = scan_op->getValue("idx", nullptr);
+  /* Hopsworks versions without FSTORE-2059 do not have these columns. */
+  const bool has_collect_n = table_dict->getColumn("collect_n") != nullptr;
+  const bool has_agg_spec = table_dict->getColumn("agg_spec") != nullptr;
+  NdbRecAttr *collect_n_attr =
+    has_collect_n ? scan_op->getValue("collect_n", nullptr) : nullptr;
+  NdbRecAttr *agg_spec_attr =
+    has_agg_spec ? scan_op->getValue("agg_spec", nullptr) : nullptr;
   if (unlikely(td_join_id_attr == nullptr ||
                prefix_attr == nullptr ||
-               idx_attr == nullptr)) {
+               idx_attr == nullptr ||
+               (has_collect_n && collect_n_attr == nullptr) ||
+               (has_agg_spec && agg_spec_attr == nullptr))) {
     ndb_err = scan_op->getNdbError();
     ndb_object->closeTransaction(tx);
     return RS_RONDB_SERVER_ERROR(ndb_err, std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
@@ -472,6 +481,9 @@ RS_Status find_training_dataset_join_data_int(Ndb *ndb_object,
       Training_Dataset_Join tdj;
       tdj.id  = td_join_id_attr->int32_value();
       tdj.idx = idx_attr->int32_value();
+      tdj.computed =
+        (collect_n_attr != nullptr && !collect_n_attr->isNULL()) ||
+        (agg_spec_attr != nullptr && !agg_spec_attr->isNULL());
 
       if (prefix_attr->isNULL()) {
         tdj.prefix[0] = '\0';
@@ -506,6 +518,7 @@ RS_Status find_training_dataset_join_data_int(Ndb *ndb_object,
   for (Uint64 i = 0; i < tdjsv.size(); i++) {
     (*tdjs + i)->id  = tdjsv[i].id;
     (*tdjs + i)->idx = tdjsv[i].idx;
+    (*tdjs + i)->computed = tdjsv[i].computed;
     memcpy((*tdjs + i)->prefix, tdjsv[i].prefix,
            strlen(tdjsv[i].prefix) + 1);  // +1 or '\0'
   }

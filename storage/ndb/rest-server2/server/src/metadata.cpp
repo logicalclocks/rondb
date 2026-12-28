@@ -340,6 +340,9 @@ static void computeRootFgInfo(FeatureViewMetadata *md) {
       /* Spine feature groups are never read; they do not constrain the join */
       continue;
     }
+    /* A computed feature group is not read either, but it does constrain the
+     * join: the client reads it with RonSQL and needs its entity key, which
+     * a scan can only take from the root row. */
     if (fg.primaryKeyMap.empty()) {
       return;
     }
@@ -365,6 +368,43 @@ std::vector<std::string> ServingKeyEntryNames(const ServingKey &key) {
     }
   }
   return names;
+}
+
+/* Adds feature to keys if it is an integer entity key of its computed
+ * feature group. The range comes from the offline type, the only one in the
+ * metadata of the view. A read uses the type of the online column, so if that
+ * one is wider, a read accepts keys that are refused here. */
+static void addComputedKey(const FeatureGroupFeatures &fg,
+                           const FeatureMetadata &feature,
+                           std::vector<ComputedKey> &keys) {
+  ComputedKey key;
+  if (feature.type == "tinyint") {
+    key.type = "TINYINT";
+    key.min = INT8_MIN;
+    key.max = INT8_MAX;
+  } else if (feature.type == "smallint") {
+    key.type = "SMALLINT";
+    key.min = INT16_MIN;
+    key.max = INT16_MAX;
+  } else if (feature.type == "int") {
+    key.type = "INT";
+    key.min = INT32_MIN;
+    key.max = INT32_MAX;
+  } else if (feature.type == "bigint") {
+    key.type = "BIGINT";
+    key.min = INT64_MIN;
+    key.max = INT64_MAX;
+  } else {
+    return;
+  }
+  for (const ServingKey &servingKey : fg.primaryKeyMap) {
+    if (servingKey.featureName == feature.name) {
+      key.entryNames = ServingKeyEntryNames(servingKey);
+      key.column = servingKey.featureName;
+      keys.push_back(std::move(key));
+      return;
+    }
+  }
 }
 
 std::tuple<FeatureViewMetadata*, RS_Status>
@@ -434,6 +474,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
     fgFeature.featureGroupId = feature.featureGroupId;
     fgFeature.onDemandFeatureGroupID = feature.onDemandFeatureGroupID;
     fgFeature.spine = feature.spine;
+    fgFeature.computed = feature.computed;
     fgFeature.features = featureValue;
     // std::cout << "fgFeature: " << fgFeature.to_string() << std::endl;
 
@@ -474,6 +515,8 @@ newFeatureViewMetadata(const std::string &featureStoreName,
     featureIndex[featureIndexKey] = featureCount++;
   }
   bool hasSpine = false;
+  bool hasComputed = false;
+  std::vector<ComputedKey> computedKeys;
   auto complexFeatures = std::unordered_map<std::string, AvroDecoder>();
   auto fgSchemaCache = std::unordered_map<int, FeatureGroupAvroSchema>();
   int projectId = 0;
@@ -488,7 +531,12 @@ newFeatureViewMetadata(const std::string &featureStoreName,
         hasSpine = true;
       }
 
-      if (feature.isComplex() && !feature.isSpine()) {
+      if (feature.computed) {
+        hasComputed = true;
+        addComputedKey(fgFeature, feature, computedKeys);
+      }
+
+      if (feature.isComplex() && fgFeature.isRead()) {
         auto it = fgSchemaCache.find(feature.featureGroupId);
         if (it == fgSchemaCache.end()) {
           std::tie(projectId, status) =
@@ -568,6 +616,8 @@ newFeatureViewMetadata(const std::string &featureStoreName,
   metadata->joinKeyMap = joinKeyMap;
   metadata->complexFeatures = complexFeatures;
   metadata->hasSpine = hasSpine;
+  metadata->hasComputed = hasComputed;
+  metadata->computedKeys = std::move(computedKeys);
   computeRootFgInfo(metadata);
   return {metadata, CRS_Status::SUCCESS.status};
 }
@@ -713,6 +763,7 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
     feature.label = tdf.label == 1;
     feature.prefix = joinIdToJoin[tdf.tdJoinID].prefix;
     feature.joinIndex = joinIdToJoin[tdf.tdJoinID].index;
+    feature.computed = joinIdToJoin[tdf.tdJoinID].computed;
     features[i] = feature;
   }
   std::vector<ServingKey> servingKeys;
