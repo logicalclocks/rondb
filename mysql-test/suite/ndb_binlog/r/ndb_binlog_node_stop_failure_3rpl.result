@@ -1,0 +1,24 @@
+#
+# Node 3 fails before it has answered that it takes over buckets
+#
+# Wait for ndb_binlog thread...
+rows_missing_in_binlog
+0
+#
+# Node 3 fails after node 1 has handed over its buckets
+#
+# Wait for ndb_binlog thread...
+rows_missing_in_binlog
+0
+#
+# Node 3 fails just before node 1 hands over its buckets
+#
+# Wait for ndb_binlog thread...
+rows_missing_in_binlog
+0
+#
+# Node 1 is slow to resend changes when it hands over its buckets
+#
+# Wait for ndb_binlog thread...
+rows_missing_in_binlog
+0

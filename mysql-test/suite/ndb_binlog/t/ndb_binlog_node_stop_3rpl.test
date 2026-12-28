@@ -1,0 +1,78 @@
+#############################################################
+# RONDB-1210: every change reaches the binlog while a data node is
+# stopped gracefully and another node of its node group is down.
+#############################################################
+
+--source include/have_multi_ndb.inc
+--source include/have_binlog_format_row.inc
+
+connection server1;
+reset binary logs and gtids;
+
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=NDB;
+CREATE TABLE done (id INT PRIMARY KEY) ENGINE=NDB;
+
+--disable_query_log
+delimiter //;
+CREATE PROCEDURE write_until_done()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE finished INT DEFAULT 0;
+  # The transactions that a stopping data node coordinates are aborted
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE i < 1000000 AND finished = 0 DO
+    INSERT INTO t1 (v) VALUES (i);
+    DO SLEEP(0.002);
+    SET i = i + 1;
+    # Not in the WHILE condition or a SET, where an error would end the loop.
+    # When this fails, finished is not changed.
+    SELECT COUNT(*) INTO finished FROM done;
+  END WHILE;
+END//
+delimiter ;//
+--enable_query_log
+
+--echo # Take node 3 down
+--exec $NDB_MGM -e "3 restart -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=3 --not-started --timeout=60 >> $NDB_TOOLS_OUTPUT
+
+--echo # Write rows on server1 while nodes 1 and 2 restart one after the other
+--send CALL write_until_done()
+
+connection server2;
+--let $node= 1
+while ($node <= 2)
+{
+  --echo # Restart node $node
+  --exec $NDB_MGM -e "$node restart -n" >> $NDB_TOOLS_OUTPUT
+  --exec $NDB_WAITER --wait-nodes=$node --not-started --timeout=60 >> $NDB_TOOLS_OUTPUT
+  --exec $NDB_MGM -e "$node start" >> $NDB_TOOLS_OUTPUT
+  --exec $NDB_WAITER --wait-nodes=$node --timeout=120 >> $NDB_TOOLS_OUTPUT
+  --inc $node
+}
+INSERT INTO done VALUES (1);
+
+connection server1;
+--reap
+INSERT INTO t1 (v) VALUES (-1);
+--source suite/ndb/include/ndb_binlog_wait_own_changes.inc
+
+--echo # Compare the table with the binlog
+--let $MYSQLD_DATADIR= `SELECT @@datadir`
+--let $binlog_out= $MYSQLTEST_VARDIR/tmp/ndb_binlog_node_stop_3rpl.txt
+--exec $MYSQL_BINLOG --verbose $MYSQLD_DATADIR/binlog.000001 > $binlog_out
+CREATE TABLE binlog_lines (line LONGBLOB) ENGINE=MyISAM;
+--disable_query_log
+--eval LOAD DATA LOCAL INFILE '$binlog_out' INTO TABLE binlog_lines FIELDS TERMINATED BY '\n' ESCAPED BY '' (line)
+--enable_query_log
+--remove_file $binlog_out
+
+SELECT COUNT(*) > 1000 AS enough_rows FROM t1;
+SELECT (SELECT COUNT(*) FROM t1) - COUNT(*) AS rows_missing_in_binlog
+FROM binlog_lines WHERE line LIKE '### INSERT INTO `test`.`t1`%';
+
+--exec $NDB_MGM -e "3 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=120 >> $NDB_TOOLS_OUTPUT
+DROP PROCEDURE write_until_done;
+DROP TABLE t1, done, binlog_lines;
+--remove_file $NDB_TOOLS_OUTPUT

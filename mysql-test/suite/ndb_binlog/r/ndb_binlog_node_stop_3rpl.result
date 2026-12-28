@@ -1,0 +1,22 @@
+reset binary logs and gtids;
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=NDB;
+CREATE TABLE done (id INT PRIMARY KEY) ENGINE=NDB;
+# Take node 3 down
+# Write rows on server1 while nodes 1 and 2 restart one after the other
+CALL write_until_done();
+# Restart node 1
+# Restart node 2
+INSERT INTO done VALUES (1);
+INSERT INTO t1 (v) VALUES (-1);
+# Wait for ndb_binlog thread...
+# Compare the table with the binlog
+CREATE TABLE binlog_lines (line LONGBLOB) ENGINE=MyISAM;
+SELECT COUNT(*) > 1000 AS enough_rows FROM t1;
+enough_rows
+1
+SELECT (SELECT COUNT(*) FROM t1) - COUNT(*) AS rows_missing_in_binlog
+FROM binlog_lines WHERE line LIKE '### INSERT INTO `test`.`t1`%';
+rows_missing_in_binlog
+0
+DROP PROCEDURE write_until_done;
+DROP TABLE t1, done, binlog_lines;

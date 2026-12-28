@@ -1,0 +1,125 @@
+###############################################################################
+# RONDB-1210: every change reaches the binlog when another data node of the
+# node group fails while a data node is stopped gracefully.
+#
+# Node 1 is the one that stops. It hands over its event buckets to nodes 2 and
+# 3 at a global checkpoint that they agree on. In each case node 2 or 3 fails
+# at some point of that handover.
+###############################################################################
+
+--source include/have_multi_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+--source include/have_binlog_format_row.inc
+# A data node is killed with a signal
+--source include/not_windows.inc
+
+--disable_query_log
+connection server2;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+connection server1;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+reset binary logs and gtids;
+
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, v INT NOT NULL) ENGINE=NDB;
+# Not in the cluster, so that it can be read while data nodes fail
+CREATE TABLE control (stop INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO control VALUES (0);
+
+delimiter //;
+CREATE PROCEDURE write_rows()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  DECLARE stopping INT DEFAULT 0;
+  # The transactions that a stopping or failed data node coordinates are aborted
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE stopping = 0 DO
+    SET n = n + 1;
+    INSERT INTO t1 (v) VALUES (n);
+    DO SLEEP(0.002);
+    SELECT stop INTO stopping FROM control;
+  END WHILE;
+END//
+delimiter ;//
+connect (writer,127.0.0.1,root,,test,$MASTER_MYPORT,);
+connection server1;
+--enable_query_log
+
+# Each case looks for a line in the cluster log since node 1 was started
+--let $wait_log_file= $MYSQLTEST_VARDIR/mysql_cluster.1/ndb_mgmd.1/ndb_4_cluster.log
+--let $wait_log_after= Node 1: Started .RonDB
+--let $wait_log_timeout= 60
+--let $ndb_kill_data_node= 3
+
+--echo #
+--echo # Node 3 fails before it has answered that it takes over buckets
+--echo #
+# Node 2 knows of the failure only after it has answered. The buckets that node
+# 3 did not answer for, and those that node 1 takes over from node 3, are left
+# on node 1. It has to hand them over to node 2 before it stops.
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_begin.inc
+# Node 3 waits for 5 seconds before it handles the request
+--exec $NDB_MGM -e "3 error 13054" >> $NDB_TOOLS_OUTPUT
+--exec_in_background sh -c "$NDB_MGM -e '1 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $_NODE_STOP_RC" > /dev/null 2>&1
+--let $wait_log_select= Node 1: Suma: initiate handover for shutdown
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--source suite/ndb/include/ndb_kill_data_node.inc
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_end.inc
+
+--echo #
+--echo # Node 3 fails after node 1 has handed over its buckets
+--echo #
+# Node 1 is up for about a second more, but the other nodes send it no writes.
+# It must not take over buckets from node 3. Node 2 takes them over when node 1
+# is gone.
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_begin.inc
+--exec_in_background sh -c "$NDB_MGM -e '1 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $_NODE_STOP_RC" > /dev/null 2>&1
+--let $wait_log_select= Node 1: Suma: handover complete
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--source suite/ndb/include/ndb_kill_data_node.inc
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_end.inc
+
+--echo #
+--echo # Node 3 fails just before node 1 hands over its buckets
+--echo #
+# Node 1 has begun to take over a bucket from node 3 when it asks node 2 to take
+# over its buckets, but it does not serve that bucket yet. It has to finish that
+# and then hand over the bucket too.
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_begin.inc
+# Node 1 waits for a node failure before it hands over its buckets. Until then
+# it does not see that changes are acknowledged. So it has changes to resend
+# for the bucket, and does not serve it at once.
+--exec $NDB_MGM -e "1 error 13063" >> $NDB_TOOLS_OUTPUT
+--exec_in_background sh -c "$NDB_MGM -e '1 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $_NODE_STOP_RC" > /dev/null 2>&1
+--let $wait_log_select= Node 1: Suma: wait for a node failure before the handover
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+# Some more epochs that are not acknowledged
+--sleep 1
+--source suite/ndb/include/ndb_kill_data_node.inc
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_end.inc
+
+--echo #
+--echo # Node 1 is slow to resend changes when it hands over its buckets
+--echo #
+# As above, but node 1 waits for 8 seconds before it resends the changes for the
+# bucket that it takes over from node 3. It serves that bucket long before, and
+# would stop within 8 seconds if it did not wait for the resend. Node 2 would
+# not resend the changes either, since it would serve the bucket by then.
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_begin.inc
+--exec $NDB_MGM -e "1 error 13063 8" >> $NDB_TOOLS_OUTPUT
+--exec_in_background sh -c "$NDB_MGM -e '1 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $_NODE_STOP_RC" > /dev/null 2>&1
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+# Node 3 reports no more epochs as complete. So the MySQL servers can complete
+# them only when node 1 has resent them. Kill node 3 within 5 seconds, it has
+# room for 50 epochs that are not reported.
+--exec $NDB_MGM -e "3 error 13010" >> $NDB_TOOLS_OUTPUT
+--sleep 1
+--source suite/ndb/include/ndb_kill_data_node.inc
+--source suite/ndb_binlog/t/ndb_binlog_node_stop_end.inc
+
+--disable_query_log
+disconnect writer;
+connection server1;
+DROP PROCEDURE write_rows;
+DROP TABLE t1, control;
+--enable_query_log
+--remove_file $NDB_TOOLS_OUTPUT
