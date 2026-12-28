@@ -459,6 +459,19 @@ RS_Status BaseBatchOperations::setup_transactions(
   return RS_OK;
 }
 
+/* The error of an operation that fails the request */
+static RS_Status operation_error(PKRRequest *req, const NdbError &error) {
+  const std::string message = std::string("SubOperation ") +
+    std::string(req->OperationId()
+                ? req->OperationId()
+                : "(Unidentified Operation)") +
+    std::string(" failed");
+  if (error.classification == NdbError::ConstraintViolation) {
+    return RS_RONDB_CONFLICT_ERROR(error, message);
+  }
+  return RS_RONDB_SERVER_ERROR(error, message);
+}
+
 RS_Status BaseBatchOperations::execute() {
   if (unlikely(m_single_transaction)) {
     BaseKeyOperation *key_op = get_key_op(0);
@@ -475,30 +488,30 @@ RS_Status BaseBatchOperations::execute() {
      */
     if (m_num_sent_operations > 0) {
       // Use AO_IgnoreError to allow transaction to continue even if some
-      // operations fail (e.g., 626 NoDataFound). Each operation's error
-      // is checked individually in create_response().
+      // operations find no row (626 NoDataFound), which create_response()
+      // reports for each of them.
       if (unlikely(trans->execute(NdbTransaction::NoCommit,
                                   NdbOperation::AO_IgnoreError) != 0)) {
         return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
           std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
       }
       /*
-       * AO_IgnoreError also ignores the temporary errors, such as REDO log
-       * overload. Nothing is committed yet: fail the request, which rolls
-       * back the transaction, and all of it runs again. This is why the
-       * last chunk does not execute with Commit.
+       * AO_IgnoreError ignores all other errors too, such as a duplicate
+       * insert or REDO log overload. These fail the entire transaction.
+       * Nothing is committed yet, since the last chunk does not execute with
+       * Commit: fail the request, which rolls back the transaction. When the
+       * error is temporary, all of it runs again. The first error counts, as
+       * the later ones can be a consequence of it.
        */
       for (Uint32 n = 0; n < m_num_round_ops; n++) {
         BaseKeyOperation *op = get_key_op(m_round_ops[n]);
-        if (op->m_ndbOperation == nullptr ||
-            likely(op->m_ndbOperation->getNdbError().code == 0)) {
-          continue;
+        if (op->m_ndbOperation == nullptr) {
+          continue;  // Invalid operation
         }
-        RS_Status status =
-          RS_RONDB_SERVER_ERROR(op->m_ndbOperation->getNdbError(),
-            std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
-        if (CanRetryOperation(status)) {
-          return status;
+        const NdbError &error = op->m_ndbOperation->getNdbError();
+        if (unlikely(error.code != 0 &&
+                     error.classification != NdbError::NoDataFound)) {
+          return operation_error(&op->m_req, error);
         }
       }
     }
@@ -906,22 +919,12 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     // Constraint violation (e.g., duplicate key on insert)
     resp->SetStatus(CONFLICT, ndb_error->message);
     resp->Close(response_length);
-    return RS_RONDB_CONFLICT_ERROR(
-      *ndb_error, std::string("SubOperation ") +
-      std::string(req->OperationId()
-                  ? req->OperationId()
-                  : "(Unidentified Operation)") +
-      std::string(" failed"));
+    return operation_error(req, *ndb_error);
   } else {
     //  immediately fail the entire batch
     resp->SetStatus(SERVER_ERROR, ndb_error->message);
     resp->Close(response_length);
-    return RS_RONDB_SERVER_ERROR(
-      *ndb_error, std::string("SubOperation ") +
-      std::string(req->OperationId()
-                  ? req->OperationId()
-                  : "(Unidentified Operation)") +
-      std::string(" failed"));
+    return operation_error(req, *ndb_error);
   }
   if (unlikely(status.http_code != SUCCESS)) {
     return status;

@@ -256,7 +256,8 @@ CLASS
  CM(bool, useSingleTransaction, UseSingleTransaction, false,
     "Whether a batch runs in one transaction, for feature store requests and"
     " for batch requests without the field useSingleTransaction. true runs"
-    " the operations in one transaction, in the order of the request. false"
+    " the operations in one transaction, in the order of the request; an"
+    " insert of a row that exists rolls back all of them. false"
     " (the default) gives every operation its own transaction: they are"
     " independent of each other and have no order, also when two of them"
     " write the same row. The reads of a batch are then coordinated by the"

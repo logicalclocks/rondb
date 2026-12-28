@@ -225,7 +225,7 @@ if (op_error == NdbError::NoError) {
 
 With false the operations of a batch are independent of each other and have no order, also when two of them are on the same row: when the first is rolled back and runs again, it runs after the second. This is the documented behaviour, not something to guard against. A client that needs the operations to run in the order of the request sets `useSingleTransaction` to true; the data nodes keep the order of operations on the same row within a transaction.
 
-In single transaction mode the batch is one unit. The operations execute with `NoCommit` and `AO_IgnoreError`, and the commit follows only when none of them got an error that can be retried. Otherwise the transaction is rolled back and the request as a whole runs again. Other errors (404, 409) do not prevent the commit.
+In single transaction mode the batch is one unit. The operations execute with `NoCommit` and `AO_IgnoreError`, and the commit follows only when none of them got an error other than 404 (no such row). Any other error, such as a duplicate insert (409), fails the request and rolls back the transaction; when it can be retried, the request as a whole runs again.
 
 ## API Versioning
 
@@ -518,6 +518,8 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestRateLimit` | A batch write over the rate limit gets 429 |
 | `TestSingleTransactionKeepsOrder` | 400 writes of the same row with `useSingleTransaction`: the last one wins |
 | `TestSingleTransactionCommitsTogether` | With `useSingleTransaction` no row is visible while one is locked, without it the others are |
+| `TestSingleTransactionFailsTogether` | A duplicate insert (409) in the last of 400 rows rolls back all with `useSingleTransaction` or a TEXT column, and only itself otherwise |
+| `TestSingleTransactionWithoutRow` | An update that finds no row (404) does not roll back the others |
 | `TestSingleTransactionField` | The field in read, write and delete batches: accepted as a boolean, else 400 |
 
 ### Batchdelete Tests (`batchdelete/`)

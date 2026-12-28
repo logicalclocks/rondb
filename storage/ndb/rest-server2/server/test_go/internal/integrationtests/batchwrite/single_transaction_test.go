@@ -113,6 +113,60 @@ func TestSingleTransactionCommitsTogether(t *testing.T) {
 	}
 }
 
+// An insert of a row that exists fails the request. It rolls back the rest of
+// the batch in one transaction, also the rounds before it, and nothing else when
+// the operations are independent. A TEXT column always means one transaction.
+func TestSingleTransactionFailsTogether(t *testing.T) {
+	mysql, err := testutils.CreateMySQLConnectionDataCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mysql.Close()
+	const size = 400
+	for _, test := range []struct {
+		columnType string
+		value      any
+		single     bool
+		rows       int
+	}{{"INT", 7, true, 1}, {"INT", 7, false, size}, {"TEXT", "seven", false, 1}} {
+		t.Run(fmt.Sprint(test.columnType, "_", test.single), func(t *testing.T) {
+			const table = "fails_together"
+			createStored(t, table, "id INT NOT NULL PRIMARY KEY, v "+test.columnType)
+			name := testdbs.DB004 + "." + table
+			if _, err := mysql.Exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, 0)", name, size)); err != nil {
+				t.Fatal(err)
+			}
+			ops := batchOf(table, config.PK_INSERT_OPERATION, size, [][2]any{{"v", test.value}})
+			testclient.SendHttpRequest(t, config.PK_HTTP_VERB, testutils.NewBatchWriteURL(),
+				batchBody(t, singleTransaction(test.single), ops...), "code: 630", http.StatusConflict)
+			if n := countRows(t, mysql, name); n != test.rows {
+				t.Errorf("%d rows after the batch, want %d", n, test.rows)
+			}
+		})
+	}
+}
+
+// An update that finds no row does not roll back the rest of the transaction.
+func TestSingleTransactionWithoutRow(t *testing.T) {
+	const table = "without_row"
+	createStored(t, table, "id INT NOT NULL PRIMARY KEY, v INT NOT NULL")
+	mysql, err := testutils.CreateMySQLConnectionDataCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mysql.Close()
+	ops := batchOf(table, config.PK_WRITE_OPERATION, 3, [][2]any{{"v", 7}})
+	ops[1].op = config.PK_UPDATE_OPERATION
+	codes := sendBatch(t, config.PK_HTTP_VERB, testutils.NewBatchWriteURL(),
+		batchBody(t, singleTransaction(true), ops...), len(ops))
+	if codes[0] != http.StatusOK || codes[1] != http.StatusNotFound || codes[2] != http.StatusOK {
+		t.Errorf("the operations are answered with %v, want 200, 404 and 200", codes)
+	}
+	if n := countRows(t, mysql, testdbs.DB004+"."+table); n != 2 {
+		t.Errorf("%d rows after the batch, want 2", n)
+	}
+}
+
 // All three batch endpoints take the field, and only as a boolean.
 func TestSingleTransactionField(t *testing.T) {
 	const table = "single_field"
