@@ -340,6 +340,9 @@ static void computeRootFgInfo(FeatureViewMetadata *md) {
       /* Spine feature groups are never read; they do not constrain the join */
       continue;
     }
+    /* A computed feature group is not read either, but it does constrain the
+     * join: the client reads it with RonSQL and needs its entity key, which
+     * a scan can only take from the root row. */
     if (fg.primaryKeyMap.empty()) {
       return;
     }

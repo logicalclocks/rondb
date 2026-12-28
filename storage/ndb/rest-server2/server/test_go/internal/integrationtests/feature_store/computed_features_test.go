@@ -45,6 +45,7 @@ import (
 //	computed_joined  sample_1, sample_2 collected (fg2_), sample_2 aggregated (agg_)
 //	computed_root    sample_1 collected, sample_2 (fg2_)
 //	computed_only    sample_1 collected
+//	computed_on_col  sample_1, sample_2 collected (fg2_) joined on data1
 //
 // usera_project, customers (100000) and transactions (100001):
 //
@@ -65,10 +66,10 @@ const (
 		ADD COLUMN agg_spec VARCHAR(2000) DEFAULT NULL,
 		ADD COLUMN agg_window BIGINT DEFAULT NULL;`
 
-	sqlDeleteComputedViews = `DELETE FROM hopsworks.serving_key WHERE feature_view_id BETWEEN 200001 AND 200005;
-	DELETE FROM hopsworks.training_dataset_feature WHERE feature_view_id BETWEEN 200001 AND 200005;
-	DELETE FROM hopsworks.training_dataset_join WHERE feature_view_id BETWEEN 200001 AND 200005;
-	DELETE FROM hopsworks.feature_view WHERE id BETWEEN 200001 AND 200005;`
+	sqlDeleteComputedViews = `DELETE FROM hopsworks.serving_key WHERE feature_view_id BETWEEN 200001 AND 200006;
+	DELETE FROM hopsworks.training_dataset_feature WHERE feature_view_id BETWEEN 200001 AND 200006;
+	DELETE FROM hopsworks.training_dataset_join WHERE feature_view_id BETWEEN 200001 AND 200006;
+	DELETE FROM hopsworks.feature_view WHERE id BETWEEN 200001 AND 200006;`
 
 	// The feature views come last, see cache_event_test.go.
 	sqlInsertComputedViews = `SET FOREIGN_KEY_CHECKS = 0;
@@ -82,7 +83,9 @@ const (
 		(200006, 2072, 0, NULL, 200003, 5, 'ts', NULL),
 		(200007, 100000, 0, NULL, 200004, NULL, NULL, NULL),
 		(200008, 100001, 1, 'tx_', 200004, 5, 'event_time', NULL),
-		(200009, 2076, 0, NULL, 200005, 5, 'ts', NULL);
+		(200009, 2076, 0, NULL, 200005, 5, 'ts', NULL),
+		(200010, 2072, 0, NULL, 200006, NULL, NULL, NULL),
+		(200011, 2068, 1, 'fg2_', 200006, 5, 'ts', NULL);
 	INSERT INTO hopsworks.training_dataset_feature
 		(id, feature_group, name, type, td_join, idx, feature_view_id) VALUES
 		(200001, 2072, 'id1', 'bigint', 200001, 0, 200001),
@@ -100,7 +103,11 @@ const (
 		(200013, 100001, 'usera_transactions_fg_collect', '` + collectType + `', 200008, 2, 200004),
 		(200014, 2076, 'id1', 'bigint', 200009, 0, 200005),
 		(200015, 2076, 'id2', 'string', 200009, 1, 200005),
-		(200016, 2076, 'sample_3_collect', '` + collectType + `', 200009, 2, 200005);
+		(200016, 2076, 'sample_3_collect', '` + collectType + `', 200009, 2, 200005),
+		(200017, 2072, 'id1', 'bigint', 200010, 0, 200006),
+		(200018, 2072, 'data1', 'bigint', 200010, 1, 200006),
+		(200019, 2068, 'id1', 'bigint', 200011, 2, 200006),
+		(200020, 2068, 'sample_2_collect', '` + collectType + `', 200011, 3, 200006);
 	INSERT INTO hopsworks.serving_key
 		(id, prefix, feature_name, join_on, join_index, feature_group_id, required, feature_view_id) VALUES
 		(200001, NULL, 'id1', NULL, 0, 2072, 1, 200001),
@@ -112,14 +119,17 @@ const (
 		(200007, NULL, 'customer_id', NULL, 0, 100000, 1, 200004),
 		(200008, 'tx_', 'customer_id', 'customer_id', 1, 100001, 0, 200004),
 		(200009, NULL, 'id1', NULL, 0, 2076, 1, 200005),
-		(200010, NULL, 'id2', NULL, 0, 2076, 1, 200005);
+		(200010, NULL, 'id2', NULL, 0, 2076, 1, 200005),
+		(200011, NULL, 'id1', NULL, 0, 2072, 1, 200006),
+		(200012, 'fg2_', 'id1', 'data1', 1, 2068, 1, 200006);
 	INSERT INTO hopsworks.feature_view
 		(id, name, feature_store_id, created, creator, version, description) VALUES
 		(200001, 'computed_joined', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
 		(200002, 'computed_root', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
 		(200003, 'computed_only', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
 		(200004, 'computed_shared', 100000, Timestamp('2026-12-22 00:00:00'), 100000, 1, ''),
-		(200005, 'computed_two_keys', 67, Timestamp('2026-12-22 00:00:00'), 10000, 1, '');
+		(200005, 'computed_two_keys', 67, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
+		(200006, 'computed_on_col', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, '');
 	SET FOREIGN_KEY_CHECKS = 1;`
 )
 
@@ -205,6 +215,9 @@ func TestFeatureStoreComputedFeatures(t *testing.T) {
 			`[93,"id93",null]`, `"MISSING"`, `null`},
 		{"two keys, one given", single, testdbs.FSDB001, "computed_two_keys", `"entries":{"id1":93}`,
 			`[93,null,null]`, `"MISSING"`, `null`},
+		{"joined on a column", single, testdbs.FSDB002, "computed_on_col",
+			`"entries":{"id1":73,"fg2_id1":17}`,
+			`[73,17,17,null]`, `"MISSING"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
 		{"batch, joined", batch, testdbs.FSDB002, "computed_joined",
 			`"entries":[{"id1":73},{"id1":999},{"id1":12}]`,
 			`[[73,17,73,null,null],[999,null,999,null,null],[12,61,12,null,null]]`,
@@ -273,6 +286,12 @@ func TestFeatureStoreComputedFeatures(t *testing.T) {
 		computedRequest(t, key, scan, testdbs.FSDB002, "computed_root",
 			`"filters":{"op":"CMP","column":"id1","cond":"EQ","value":73}`,
 			"are collected or aggregated", http.StatusBadRequest)
+	})
+	// The scan has no entity key for the collected feature group.
+	t.Run("scan, joined on a column", func(t *testing.T) {
+		computedRequest(t, key, scan, testdbs.FSDB002, "computed_on_col",
+			`"filters":{"op":"CMP","column":"id1","cond":"EQ","value":73}`,
+			"also a collected or aggregated one", http.StatusBadRequest)
 	})
 	t.Run("metadata", func(t *testing.T) {
 		resp := computedRequest(t, key, single, testdbs.FSDB002, "computed_joined",

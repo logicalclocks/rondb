@@ -1016,7 +1016,9 @@ void FeatureStoreScanCtrl::featureStoreScan(
     return;
   }
   if (unlikely(!metadata->isStarSchema)) {
-    sendRestError(resp, callback, FEATURE_VIEW_NOT_STAR_SCHEMA);
+    sendRestError(resp, callback, FEATURE_VIEW_NOT_STAR_SCHEMA->NewMessage(
+      "Every joined feature group, also a collected or aggregated one, must be "
+      "joined on serving keys of the root feature group"));
     return;
   }
   uint64_t maxLimit = globalConfigs.internal.featureStoreScanMaxLimit;
