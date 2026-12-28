@@ -30,6 +30,7 @@ import (
 	"hopsworks.ai/rdrs2/internal/config"
 	"hopsworks.ai/rdrs2/internal/integrationtests/testclient"
 	"hopsworks.ai/rdrs2/internal/testutils"
+	"hopsworks.ai/rdrs2/resources/testdbs"
 )
 
 // whileDeletesFail runs batch while every delete in the data nodes fails with
@@ -79,4 +80,28 @@ func TestBatchHasOneRetryBudget(t *testing.T) {
 			t.Errorf("the batch gave up after %v, want 7 seconds", elapsed)
 		}
 	})
+}
+
+// A batch with a BLOB or TEXT column runs in one transaction. When a row gets
+// a temporary error, nothing is committed and the whole batch runs again.
+func TestBatchInOneTransactionRunsAgain(t *testing.T) {
+	const table = "one_transaction"
+	createStored(t, table, "id INT NOT NULL PRIMARY KEY, v TEXT")
+	mysql, err := testutils.CreateMySQLConnectionDataCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mysql.Close()
+	mustStore(t, batchOf(table, config.PK_INSERT_OPERATION, 3, [][2]any{{"v", "seven"}})...)
+	whileDeletesFail(t, 2*time.Second, func() {
+		for i, code := range sendStoredOps(t, config.BATCH_DELETE_HTTP_VERB, testutils.NewBatchDeleteURL(),
+			batchOf(table, config.PK_DELETE_OPERATION, 3, nil)...) {
+			if code != http.StatusOK {
+				t.Errorf("the delete of row %d is answered with %d", i+1, code)
+			}
+		}
+	})
+	if n := countRows(t, mysql, testdbs.DB004+"."+table); n != 0 {
+		t.Errorf("%d rows after the deletes, want 0", n)
+	}
 }

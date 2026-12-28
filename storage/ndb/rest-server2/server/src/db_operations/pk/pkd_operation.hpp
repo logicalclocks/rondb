@@ -57,7 +57,7 @@ class BatchDeleteOperations : public BaseBatchOperations {
   }
   // Delete operations don't support reading blobs in response (keeps default false)
   // but we do handle blob part deletion at table level.
-  // NdbBlob state machine runs internally during execute(Commit).
+  // NdbBlob state machine runs internally during execute().
 
  public:
    BatchDeleteOperations();

@@ -446,35 +446,50 @@ RS_Status BaseBatchOperations::execute() {
     /*
      * Batches larger than internal.maxOperationsPerNdbExecute are prepared
      * and executed in chunks (see run_operations()). All chunks share this
-     * one transaction, so intermediate chunks must execute with NoCommit
-     * and only the final chunk commits.
-     * Calling execute(Commit) again on an already committed transaction
-     * fails (with an empty NdbError).
+     * one transaction, so every chunk executes with NoCommit, and the
+     * commit follows the last one.
      */
-    bool last_chunk = (m_next_op >= m_numOperations);
-    NdbTransaction::ExecType exec_type = get_single_transaction_exec_type();
-    if (exec_type == NdbTransaction::Commit && !last_chunk) {
-      exec_type = NdbTransaction::NoCommit;
-    }
-    if (m_num_sent_operations == 0 &&
-        !(last_chunk && exec_type == NdbTransaction::Commit)) {
+    if (m_num_sent_operations > 0) {
+      // Use AO_IgnoreError to allow transaction to continue even if some
+      // operations fail (e.g., 626 NoDataFound). Each operation's error
+      // is checked individually in create_response().
+      if (unlikely(trans->execute(NdbTransaction::NoCommit,
+                                  NdbOperation::AO_IgnoreError) != 0)) {
+        return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
       /*
-       * Nothing new to execute in this chunk and no final commit needed.
-       * The final commit must run even with zero newly prepared operations
-       * (e.g. the last chunk contains only invalid operations) so that
-       * operations from earlier NoCommit chunks are committed.
+       * AO_IgnoreError also ignores the temporary errors, such as REDO log
+       * overload. Nothing is committed yet: fail the request, which rolls
+       * back the transaction, and all of it runs again. This is why the
+       * last chunk does not execute with Commit.
        */
-      return RS_OK;
+      for (Uint32 n = 0; n < m_num_round_ops; n++) {
+        BaseKeyOperation *op = get_key_op(m_round_ops[n]);
+        if (op->m_ndbOperation == nullptr ||
+            likely(op->m_ndbOperation->getNdbError().code == 0)) {
+          continue;
+        }
+        RS_Status status =
+          RS_RONDB_SERVER_ERROR(op->m_ndbOperation->getNdbError(),
+            std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+        if (CanRetryOperation(status)) {
+          return status;
+        }
+      }
     }
-    // Use AO_IgnoreError to allow transaction to continue even if some
-    // operations fail (e.g., 626 NoDataFound). Each operation's error
-    // is checked individually in create_response().
-    if (unlikely(trans->execute(exec_type,
-                                NdbOperation::AO_IgnoreError) != 0)) {
-      return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
-        std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
-    }
-    if (exec_type == NdbTransaction::Commit) {
+    /*
+     * The commit must run even when the last chunk has no operation to
+     * execute (e.g. it contains only invalid operations), so that the
+     * operations of earlier chunks are committed.
+     */
+    if (m_next_op >= m_numOperations &&
+        get_single_transaction_exec_type() == NdbTransaction::Commit) {
+      if (unlikely(trans->execute(NdbTransaction::Commit,
+                                  NdbOperation::AO_IgnoreError) != 0)) {
+        return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
       m_rerun_repeats_work = true;
     }
   } else {

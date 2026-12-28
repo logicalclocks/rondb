@@ -221,6 +221,8 @@ if (op_error == NdbError::NoError) {
 
 The order of two operations on the same row within a batch is not guaranteed: when the first is rolled back and runs again, it runs after the second.
 
+In single transaction mode the batch is one unit. The operations execute with `NoCommit` and `AO_IgnoreError`, and the commit follows only when none of them got an error that can be retried. Otherwise the transaction is rolled back and the request as a whole runs again. Other errors (404, 409) do not prevent the commit.
+
 ## API Versioning
 
 The REST API supports two versions:
@@ -403,7 +405,7 @@ Each operation is processed independently with its own operation type.
    }
    ```
 
-3. **Execution**: NdbBlob handles everything internally during `execute(Commit)`:
+3. **Execution**: NdbBlob handles everything internally during `execute()`:
    - **preExecute**: Adds read operation to get blob head (contains blob length)
    - **postExecute**: Processes blob head, queues blob part deletions
    - **handleBlobTask**: Deletes all blob parts from the blob parts table
@@ -414,7 +416,7 @@ Each operation is processed independently with its own operation type.
 - **Table-level vs readColumn-level**: Read operations check readColumns for blobs. Delete operations check ALL table columns.
 - **No blob data in response**: `supports_blobs()` returns false - BLOB columns cannot be returned in delete response (only non-blob readColumns)
 - **Automatic cleanup**: Once `getBlobHandle()` is called, NDB handles all blob part deletion automatically
-- **Use Commit**: Unlike reads (which use NoCommit for blob data fetching), deletes use Commit directly since NdbBlob handles everything internally
+- **NoCommit, then Commit**: The commit is sent separately, once no operation has a temporary error, see Retries of `batchwrite` and `batchdelete`
 
 ### DeleteKeyOperation Extra Fields
 
@@ -507,6 +509,7 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchRunsOnlyRolledBackRowsAgain` | A locked row in a batch of inserts or deletes does not repeat the other rows |
 | `TestLargeBatchRunsOnlyRolledBackRowsAgain` | The same with 1500 rows: several rounds, and more rows than an `Ndb` object has transactions |
 | `TestBatchHasOneRetryBudget` | The pauses between retries are limited per request, not per round (needs data nodes with error inserts) |
+| `TestBatchInOneTransactionRunsAgain` | A temporary error of a row with a TEXT column rolls back the batch and runs it again (needs data nodes with error inserts) |
 
 ### Batchdelete Tests (`batchdelete/`)
 
