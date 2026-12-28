@@ -17,12 +17,16 @@ delimiter //;
 CREATE PROCEDURE write_until_done()
 BEGIN
   DECLARE i INT DEFAULT 0;
+  DECLARE finished INT DEFAULT 0;
   # The transactions that a stopping data node coordinates are aborted
   DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
-  WHILE i < 1000000 AND NOT EXISTS (SELECT 1 FROM done) DO
+  WHILE i < 1000000 AND finished = 0 DO
     INSERT INTO t1 (v) VALUES (i);
     DO SLEEP(0.002);
     SET i = i + 1;
+    # Not in the WHILE condition or a SET, where an error would end the loop.
+    # When this fails, finished is not changed.
+    SELECT COUNT(*) INTO finished FROM done;
   END WHILE;
 END//
 delimiter ;//
