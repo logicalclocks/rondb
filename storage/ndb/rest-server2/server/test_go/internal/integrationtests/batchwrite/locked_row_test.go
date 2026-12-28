@@ -33,8 +33,8 @@ import (
 )
 
 // whileLocked runs batch while another transaction has executed statement, and
-// holds its row locks for longer than one lock wait timeout.
-func whileLocked(t *testing.T, mysql *sql.DB, statement string, batch func()) {
+// holds its row locks for longer than one lock wait timeout, which it returns.
+func whileLocked(t *testing.T, mysql *sql.DB, statement string, batch func()) time.Duration {
 	t.Helper()
 	conn, err := mysql.Conn(context.Background())
 	if err != nil {
@@ -62,6 +62,7 @@ func whileLocked(t *testing.T, mysql *sql.DB, statement string, batch func()) {
 	if err := <-released; err != nil {
 		t.Fatal(err)
 	}
+	return time.Duration(timeout) * time.Millisecond
 }
 
 func countRows(t *testing.T, mysql *sql.DB, name string) (count int) {

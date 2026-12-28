@@ -84,6 +84,8 @@ class BaseBatchOperations {
   // Required overrides:
   virtual BaseKeyOperation* get_key_op(Uint32 i) = 0;
   virtual RS_Status allocate_key_ops(ArenaMalloc*, Uint32) = 0;
+  virtual RS_Status setup_columns(ArenaMalloc*, Uint32 first, Uint32 last) = 0;
+  virtual RS_Status setup_operations(ArenaMalloc*) = 0;
 
   // Optional overrides (with defaults):
   virtual bool supports_blobs() const { return false; }
@@ -217,7 +219,7 @@ if (op_error == NdbError::NoError) {
 }
 ```
 
-**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `UseSingleTransaction`. The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round; while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
+**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `UseSingleTransaction`. The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round, and so do those whose transaction could not start and those whose table has changed (`reload_changed_tables()` looks it up again); while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
 
 The order of two operations on the same row within a batch is not guaranteed: when the first is rolled back and runs again, it runs after the second.
 
@@ -510,6 +512,8 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestLargeBatchRunsOnlyRolledBackRowsAgain` | The same with 1500 rows: several rounds, and more rows than an `Ndb` object has transactions |
 | `TestBatchHasOneRetryBudget` | The pauses between retries are limited per request, not per round (needs data nodes with error inserts) |
 | `TestBatchInOneTransactionRunsAgain` | A temporary error of a row with a TEXT column rolls back the batch and runs it again (needs data nodes with error inserts) |
+| `TestBatchFollowsChangedTable` | A table dropped and created again between two rounds: its rows go to the new table |
+| `TestRateLimit` | A batch write over the rate limit gets 429 |
 
 ### Batchdelete Tests (`batchdelete/`)
 

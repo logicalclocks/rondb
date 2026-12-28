@@ -96,8 +96,10 @@ RS_Status BatchWriteOperations::allocate_key_ops(ArenaMalloc* amalloc, Uint32 nu
  * Reads the write columns from the request and looks up the column dictionary objects.
  * Also detects BLOB/TEXT columns and allocates blob handle arrays.
  */
-RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc) {
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc,
+                                                    Uint32 first,
+                                                    Uint32 last) {
+  for (Uint32 i = first; i < last; i++) {
     WriteKeyOperation *key_op = &m_key_ops[i];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -248,6 +250,8 @@ RS_Status BatchWriteOperations::setup_write_operations(ArenaMalloc *amalloc) {
     if (unlikely(m_single_transaction)) {
       trans = m_key_ops[0].m_ndbTransaction;
       require(trans);
+    } else if (unlikely(trans == nullptr)) {
+      continue;  // Could not start, finish_operations() runs it again
     }
 
     DEB_NDB_WRITE("tuple op: op[%u], type: %u, num_write_columns: %u, has_blobs: %d",
@@ -402,13 +406,13 @@ RS_Status BatchWriteOperations::perform_operation(
     return status;
   }
   DEB_NDB_WRITE("setup_write_columns");
-  status = setup_write_columns(amalloc);
+  status = setup_write_columns(amalloc, 0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_WRITE("setup_primary_keys");
-  status = setup_primary_keys();
+  status = setup_primary_keys(0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;

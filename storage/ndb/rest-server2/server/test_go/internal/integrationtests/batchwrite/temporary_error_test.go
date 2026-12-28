@@ -20,10 +20,12 @@
 package batchwrite
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,4 +106,75 @@ func TestBatchInOneTransactionRunsAgain(t *testing.T) {
 	if n := countRows(t, mysql, testdbs.DB004+"."+table); n != 0 {
 		t.Errorf("%d rows after the deletes, want 0", n)
 	}
+}
+
+// When a table is dropped and created again while a batch runs, the rows of it
+// that are still to be written go to the new table. The rows of the other table
+// have committed by then, so the batch as a whole cannot run again.
+func TestBatchFollowsChangedTable(t *testing.T) {
+	// The rows of the first table are one round, those of the second are the next.
+	const first, second, firstRows, secondRows = "changed_first", "changed_second", 256, 60
+	const columns = "id INT NOT NULL PRIMARY KEY, v INT NOT NULL"
+	createStored(t, first, columns)
+	createStored(t, second, columns)
+	mysql, err := testutils.CreateMySQLConnectionDataCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mysql.Close()
+	values := [][2]any{{"v", 7}}
+	ops := append(batchOf(first, config.PK_WRITE_OPERATION, firstRows, values),
+		batchOf(second, config.PK_WRITE_OPERATION, secondRows, values)...)
+
+	var codes []int32
+	var changeTime time.Duration
+	lock := fmt.Sprintf("INSERT INTO %s.%s VALUES (2, 0)", testdbs.DB004, first)
+	lockTime := whileLocked(t, mysql, lock, func() {
+		changed := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			time.Sleep(500 * time.Millisecond) // the batch has looked up its tables
+			err := testutils.RunQueriesOnDataCluster(fmt.Sprintf(
+				"DROP TABLE %[1]s; CREATE TABLE %[1]s (%[2]s) ENGINE=ndbcluster;",
+				testdbs.DB004+"."+second, columns))
+			changeTime = time.Since(start)
+			changed <- err
+		}()
+		codes = sendStoredOps(t, config.PK_HTTP_VERB, testutils.NewBatchWriteURL(), ops...)
+		if err := <-changed; err != nil {
+			t.Fatal(err)
+		}
+	})
+	if changeTime > lockTime {
+		t.Skipf("the table was changed in %v, after the first round had ended", changeTime)
+	}
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("operation %d is answered with %d", i, code)
+		}
+	}
+	for table, want := range map[string]int{first: firstRows, second: secondRows} {
+		if n := countRows(t, mysql, testdbs.DB004+"."+table); n != want {
+			t.Errorf("%d rows in %s, want %d", n, table, want)
+		}
+	}
+}
+
+// A batch write that is over the rate limit of its user is answered with 429,
+// also while the server refuses to start transactions for the user.
+func TestRateLimit(t *testing.T) {
+	testutils.SkipIfRateLimitsDisabled(t)
+	const table = "rate_limited"
+	createStored(t, table, "id INT NOT NULL PRIMARY KEY, v INT NOT NULL")
+	url := testutils.NewBatchWriteURL()
+	var lastID atomic.Int64
+	testutils.RunEndpointRateLimitTest(t, func(client *http.Client) int {
+		ops := batchOf(table, config.PK_WRITE_OPERATION, 10, [][2]any{{"v", 7}})
+		for i := range ops { // rows of its own, so that no request waits for a lock
+			ops[i].key["id"] = lastID.Add(1)
+		}
+		code, _ := testclient.SendHttpRequestWithClient(t, client, config.PK_HTTP_VERB,
+			url, storedOpsBody(t, ops...), "", http.StatusOK, http.StatusTooManyRequests)
+		return code
+	})
 }

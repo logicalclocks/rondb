@@ -52,6 +52,10 @@ class BatchDeleteOperations : public BaseBatchOperations {
   // Implementation of virtual methods from BaseBatchOperations
   BaseKeyOperation* get_key_op(Uint32 i) override { return &m_key_ops[i]; }
   RS_Status allocate_key_ops(ArenaMalloc* amalloc, Uint32 numOps) override;
+  RS_Status setup_columns(ArenaMalloc *amalloc,
+                          Uint32 first, Uint32 last) override {
+    return setup_table_blob_handles(amalloc, first, last);
+  }
   RS_Status setup_operations(ArenaMalloc *) override {
     return setup_delete_operations();
   }
@@ -71,7 +75,8 @@ class BatchDeleteOperations : public BaseBatchOperations {
                                const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len);
    // Delete-specific methods
-   RS_Status setup_table_blob_handles(ArenaMalloc *amalloc);
+   RS_Status setup_table_blob_handles(ArenaMalloc *amalloc,
+                                      Uint32 first, Uint32 last);
    RS_Status setup_delete_operations();
 };
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKD_OPERATION_HPP_

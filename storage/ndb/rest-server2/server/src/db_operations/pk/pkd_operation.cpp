@@ -92,8 +92,10 @@ RS_Status BatchDeleteOperations::allocate_key_ops(ArenaMalloc* amalloc, Uint32 n
  * This detects BLOB/TEXT columns at the table level (not readColumns) and
  * prepares for automatic blob part deletion by NdbBlob.
  */
-RS_Status BatchDeleteOperations::setup_table_blob_handles(ArenaMalloc *amalloc) {
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+RS_Status BatchDeleteOperations::setup_table_blob_handles(ArenaMalloc *amalloc,
+                                                          Uint32 first,
+                                                          Uint32 last) {
+  for (Uint32 i = first; i < last; i++) {
     DeleteKeyOperation *key_op = &m_key_ops[i];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -167,6 +169,8 @@ RS_Status BatchDeleteOperations::setup_delete_operations() {
     if (unlikely(m_single_transaction)) {
       trans = m_key_ops[0].m_ndbTransaction;
       require(trans);
+    } else if (unlikely(trans == nullptr)) {
+      continue;  // Could not start, finish_operations() runs it again
     }
     DEB_NDB_DEL("deleteTuple: op[%u], num_read_columns: %u",
                 opIdx, key_op->m_num_read_columns);
@@ -253,13 +257,13 @@ RS_Status BatchDeleteOperations::perform_operation(
     return status;
   }
   DEB_NDB_DEL("setup_table_blob_handles");
-  status = setup_table_blob_handles(amalloc);
+  status = setup_table_blob_handles(amalloc, 0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_DEL("setup_primary_keys");
-  status = setup_primary_keys();
+  status = setup_primary_keys(0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
