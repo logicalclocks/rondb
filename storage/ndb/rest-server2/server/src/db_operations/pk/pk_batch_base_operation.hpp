@@ -43,6 +43,7 @@ class BaseBatchOperations {
   Uint32 m_first_key;
   Uint32 m_last_key;
   bool m_isSuccess;
+  bool m_rerun_repeats_work = false;
 
   // Virtual methods that derived classes must implement
   virtual BaseKeyOperation* get_key_op(Uint32 i) = 0;
@@ -67,6 +68,7 @@ class BaseBatchOperations {
   RS_Status setup_transactions(const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len);
   RS_Status execute();
+  bool reset_rolled_back_operations(Uint32 attempt);
   /* RONDB-1144: responses are placed in the caller's chain (rule 2, the
    * start reserve) and rewritten in a fresh buffer when one overflows
    * (rule 5); see buffer_chain.hpp. */
@@ -77,6 +79,9 @@ class BaseBatchOperations {
   RS_Status handle_ndb_error(RS_Status status);
 
  public:
+  /* An operation of this attempt may have committed, or has used up its own
+   * retries: the request as a whole must not run again. */
+  bool rerun_repeats_work() const { return m_rerun_repeats_work; }
   BaseBatchOperations();
   virtual ~BaseBatchOperations();
 };

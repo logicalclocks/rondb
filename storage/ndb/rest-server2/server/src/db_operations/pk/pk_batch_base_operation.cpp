@@ -28,6 +28,7 @@
 #include "src/error_strings.h"
 #include "src/rdrs_const.h"
 #include "src/rdrs_dal.h"
+#include "src/retry_handler.hpp"
 #include "src/status.hpp"
 #include "my_compiler.h"
 
@@ -84,6 +85,7 @@ BaseBatchOperations::init_batch_operations(ArenaMalloc *amalloc,
   for (Uint32 i = 0; i < numOps; i++) {
     BaseKeyOperation *key_op = get_key_op(i);
     key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
     key_op->m_blob_handles = nullptr;
     PKRRequest *req = new (&key_op->m_req) PKRRequest(&reqBuffer[i]);
     if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
@@ -402,7 +404,7 @@ RS_Status BaseBatchOperations::setup_transactions(
     for (Uint32 i = m_first_key; i < m_last_key; i++) {
       BaseKeyOperation *key_op = get_key_op(i);
       req = &key_op->m_req;
-      if (req->IsInvalidOp()) {
+      if (req->IsInvalidOp() || key_op->m_ndbTransaction != nullptr) {
         continue;
       }
       key_op->m_ndbTransaction = m_ndb_object->startTransaction(
@@ -467,16 +469,67 @@ RS_Status BaseBatchOperations::execute() {
       return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
     }
+    if (exec_type == NdbTransaction::Commit) {
+      m_rerun_repeats_work = true;
+    }
   } else if (m_num_sent_operations > 0) {
     if (m_ndb_object->sendPollNdb(
         WAITFOR_RESPONSE_TIMEOUT, m_num_sent_operations) <
           (int)m_num_sent_operations) {
+      m_rerun_repeats_work = true;
       return RS_RONDB_SERVER_ERROR(
         m_ndb_object->getNdbError(),
         std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
     }
   }
   return RS_OK;
+}
+
+/*
+ * With one transaction per operation, some of them commit while others are
+ * rolled back by a temporary error. Closes the rolled back ones of the
+ * current chunk, so that the next pass of setup, prepare and execute runs
+ * these and no others. Returns false when there is nothing to run again.
+ */
+bool BaseBatchOperations::reset_rolled_back_operations(Uint32 attempt) {
+  if (unlikely(m_single_transaction)) {
+    return false;
+  }
+  Uint32 num_reset = 0;
+  for (Uint32 i = m_first_key; i < m_last_key; i++) {
+    BaseKeyOperation *key_op = get_key_op(i);
+    if (key_op->m_ndbOperation == nullptr) {
+      continue;
+    }
+    NdbTransaction *trans = key_op->m_ndbTransaction;
+    const NdbError &op_error = key_op->m_ndbOperation->getNdbError();
+    const NdbError &trans_error = trans->getNdbError();
+    if (likely(op_error.code == 0 && trans_error.code == 0)) {
+      m_rerun_repeats_work = true;
+      continue;
+    }
+    const NdbError &error = op_error.code != 0 ? op_error : trans_error;
+    if (error.status != NdbError::TemporaryError ||
+        trans->commitStatus() == NdbTransaction::Committed ||
+        attempt >= DATA_CONN_OP_RETRY_COUNT) {
+      if (error.status != NdbError::PermanentError) {
+        m_rerun_repeats_work = true;
+      }
+      continue;
+    }
+    m_ndb_object->closeTransaction(trans);
+    key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
+    num_reset++;
+  }
+  if (likely(num_reset == 0)) {
+    return false;
+  }
+  usleep(ExponentialDelayWithJitter(attempt + 1,
+                                    DATA_CONN_OP_RETRY_INITIAL_DELAY_IN_MS,
+                                    DATA_CONN_OP_RETRY_JITTER_IN_MS) * 1000);
+  m_num_sent_operations = 0;
+  return true;
 }
 
 RS_Status BaseBatchOperations::create_response(RS_BufferChain &chain) {

@@ -217,6 +217,8 @@ if (op_error == NdbError::NoError) {
 }
 ```
 
+**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns. `reset_rolled_back_operations()` runs again only the operations that a temporary error rolled back; the ones that committed keep their result. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
+
 ## API Versioning
 
 The REST API supports two versions:
@@ -500,6 +502,7 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchWriteInvalidURLSuffix` | Invalid URL suffix error handling |
 | `TestBatchWriteNonExistentTable` | Non-existent table error (404) |
 | `TestBatchWriteNonExistentColumn` | Non-existent column error (400) |
+| `TestBatchRunsOnlyRolledBackRowsAgain` | A locked row in a batch of inserts or deletes does not repeat the other rows |
 
 ### Batchdelete Tests (`batchdelete/`)
 

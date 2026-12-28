@@ -205,7 +205,7 @@ RS_Status BatchWriteOperations::setup_write_operations() {
   for (Uint32 opIdx = m_first_key; opIdx < m_last_key; opIdx++) {
     WriteKeyOperation *key_op = &m_key_ops[opIdx];
     PKRRequest *req = &key_op->m_req;
-    if (unlikely(req->IsInvalidOp())) {
+    if (unlikely(req->IsInvalidOp()) || key_op->m_ndbOperation != nullptr) {
       continue;
     }
 
@@ -423,24 +423,27 @@ RS_Status BatchWriteOperations::perform_operation(
     }
     m_last_key = last_key;
 
-    DEB_NDB_WRITE("setup_transactions");
-    status = setup_transactions(rate_limit_identity, rate_limit_identity_len);
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_WRITE("setup_write_operations");
-    status = setup_write_operations();
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_WRITE("execute");
-    status = execute();
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
+    Uint32 attempt = 0;
+    do {
+      DEB_NDB_WRITE("setup_transactions");
+      status = setup_transactions(rate_limit_identity, rate_limit_identity_len);
+      if (unlikely(status.http_code != SUCCESS)) {
+        handle_ndb_error(status);
+        return status;
+      }
+      DEB_NDB_WRITE("setup_write_operations");
+      status = setup_write_operations();
+      if (unlikely(status.http_code != SUCCESS)) {
+        handle_ndb_error(status);
+        return status;
+      }
+      DEB_NDB_WRITE("execute");
+      status = execute();
+      if (unlikely(status.http_code != SUCCESS)) {
+        handle_ndb_error(status);
+        return status;
+      }
+    } while (reset_rolled_back_operations(attempt++));
     m_first_key = m_last_key;
     m_num_sent_operations = 0;
   }
