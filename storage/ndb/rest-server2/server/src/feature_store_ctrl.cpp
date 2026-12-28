@@ -798,7 +798,8 @@ void FeatureStoreCtrl::featureStore(
     }
     rl_identity = get_rate_limit_identity(api_key);
   }
-  auto respond = [&](
+  // metadata is a structured binding, which [&] may capture only from C++20.
+  auto respond = [&, metadata = metadata](
     const std::vector<PKReadResponseWithCodeJSON> &ronDbResult) {
     DEB_FS_CTRL("Get Feature values for  Feature Store request");
     auto [features, status, detailedStatus, fsErr] =
