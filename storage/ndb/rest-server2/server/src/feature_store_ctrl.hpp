@@ -61,8 +61,8 @@ ValidatePrimaryKey(
   const std::unordered_map<std::string, bool> &validPrimaryKeys);
 
 /* The data type check that RonDB makes for the key of a feature group it
- * reads, for the integer entity keys of the computed feature groups.
- * Returns the same error. */
+ * reads, for the integer entity keys of the computed feature groups, but with
+ * the range of the offline type, see addComputedKey. Returns the same error. */
 std::shared_ptr<RestErrorCode> ValidateComputedKeys(
   const std::unordered_map<std::string, std::vector<char>> &entries,
   const metadata::FeatureViewMetadata &metadata);

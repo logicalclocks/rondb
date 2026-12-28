@@ -371,7 +371,9 @@ std::vector<std::string> ServingKeyEntryNames(const ServingKey &key) {
 }
 
 /* Adds feature to keys if it is an integer entity key of its computed
- * feature group. */
+ * feature group. The range comes from the offline type, the only one in the
+ * metadata of the view. A read uses the type of the online column, so if that
+ * one is wider, a read accepts keys that are refused here. */
 static void addComputedKey(const FeatureGroupFeatures &fg,
                            const FeatureMetadata &feature,
                            std::vector<ComputedKey> &keys) {
