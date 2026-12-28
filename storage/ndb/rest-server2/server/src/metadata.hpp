@@ -77,6 +77,17 @@ struct FeatureMetadata {
   }
 };
 
+/* An integer entity key of a computed feature group that is also a feature
+ * of the view. Its value goes from the request into the feature vector
+ * without a read, so RonDB does not check it. */
+struct ComputedKey {
+  std::vector<std::string> entryNames;  // see ServingKeyEntryNames
+  std::string column;
+  const char *type;
+  Int64 min;
+  Int64 max;
+};
+
 struct FeatureGroupFeatures {
   std::string featureStoreName;
   int featureStoreId;
@@ -237,6 +248,12 @@ struct FeatureViewMetadata {
   bool hasSpine;
   // Does this FV contain computed FGs, see FeatureMetadata
   bool hasComputed = false;
+  std::vector<ComputedKey> computedKeys;
+  /* Spine and computed feature groups get their values outside RDRS: no
+   * vector of such a view is COMPLETE. */
+  bool hasUnreadFeatureGroups() const {
+    return hasSpine || hasComputed;
+  }
   // Position in featureGroupFeatures of the root feature group. The vector
   // is built from an unordered_map, so this is not necessarily 0.
   int rootFgIndex = -1;

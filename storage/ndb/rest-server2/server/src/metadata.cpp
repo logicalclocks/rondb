@@ -367,6 +367,41 @@ std::vector<std::string> ServingKeyEntryNames(const ServingKey &key) {
   return names;
 }
 
+/* Adds feature to keys if it is an integer entity key of its computed
+ * feature group. */
+static void addComputedKey(const FeatureGroupFeatures &fg,
+                           const FeatureMetadata &feature,
+                           std::vector<ComputedKey> &keys) {
+  ComputedKey key;
+  if (feature.type == "tinyint") {
+    key.type = "TINYINT";
+    key.min = INT8_MIN;
+    key.max = INT8_MAX;
+  } else if (feature.type == "smallint") {
+    key.type = "SMALLINT";
+    key.min = INT16_MIN;
+    key.max = INT16_MAX;
+  } else if (feature.type == "int") {
+    key.type = "INT";
+    key.min = INT32_MIN;
+    key.max = INT32_MAX;
+  } else if (feature.type == "bigint") {
+    key.type = "BIGINT";
+    key.min = INT64_MIN;
+    key.max = INT64_MAX;
+  } else {
+    return;
+  }
+  for (const ServingKey &servingKey : fg.primaryKeyMap) {
+    if (servingKey.featureName == feature.name) {
+      key.entryNames = ServingKeyEntryNames(servingKey);
+      key.column = servingKey.featureName;
+      keys.push_back(std::move(key));
+      return;
+    }
+  }
+}
+
 std::tuple<FeatureViewMetadata*, RS_Status>
 newFeatureViewMetadata(const std::string &featureStoreName,
                        int featureStoreId,
@@ -476,6 +511,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
   }
   bool hasSpine = false;
   bool hasComputed = false;
+  std::vector<ComputedKey> computedKeys;
   auto complexFeatures = std::unordered_map<std::string, AvroDecoder>();
   auto fgSchemaCache = std::unordered_map<int, FeatureGroupAvroSchema>();
   int projectId = 0;
@@ -492,6 +528,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
 
       if (feature.computed) {
         hasComputed = true;
+        addComputedKey(fgFeature, feature, computedKeys);
       }
 
       if (feature.isComplex() && fgFeature.isRead()) {
@@ -575,6 +612,7 @@ newFeatureViewMetadata(const std::string &featureStoreName,
   metadata->complexFeatures = complexFeatures;
   metadata->hasSpine = hasSpine;
   metadata->hasComputed = hasComputed;
+  metadata->computedKeys = std::move(computedKeys);
   computeRootFgInfo(metadata);
   return {metadata, CRS_Status::SUCCESS.status};
 }

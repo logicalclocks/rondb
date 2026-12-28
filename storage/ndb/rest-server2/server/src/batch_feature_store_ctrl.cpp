@@ -558,8 +558,8 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                                     metadata->featureIndexLookup,
                                     featureStatus);
 
-  //Set status for spine FG
-  fixSpineFGStatus(metadata, featureStatus);
+  // Set status for spine and computed FGs
+  fixUnreadFGStatus(metadata, featureStatus);
 
   fsResp.status = featureStatus;
   fsResp.features = std::move(features);
@@ -587,7 +587,8 @@ unsigned checkFeatureStatus(
   auto cnt = std::unordered_map<unsigned, bool>();
   for (unsigned i = 0; i < fsReq.entries.size(); ++i) {
     if (ValidatePrimaryKey(fsReq.entries[i],
-                           metadata.validPrimayKeys) != nullptr) {
+                           metadata.validPrimayKeys) != nullptr ||
+        ValidateComputedKeys(fsReq.entries[i], metadata) != nullptr) {
       status[i] = feature_store_data_structs::FeatureStatus::Error;
       cnt[i]    = true;
     }
@@ -667,11 +668,11 @@ void fillPassedFeaturesMultipleEntries(
   }
 }
 
-void fixSpineFGStatus(
+void fixUnreadFGStatus(
     const metadata::FeatureViewMetadata *fvMetadata,
     std::vector<feature_store_data_structs::FeatureStatus> &status) {
 
-  if (fvMetadata->hasSpine) {
+  if (fvMetadata->hasUnreadFeatureGroups()) {
     for (unsigned i = 0; i < status.size(); ++i) {
       if (status[i] != feature_store_data_structs::FeatureStatus::Error) {
         // set status to MISSING if not already set to some error

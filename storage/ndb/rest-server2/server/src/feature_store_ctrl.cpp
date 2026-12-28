@@ -36,7 +36,9 @@
 #include "metrics.hpp"
 #include "parallel_for.hpp"
 
+#include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <drogon/HttpTypes.h>
 #include <iostream>
@@ -81,6 +83,43 @@ std::shared_ptr<RestErrorCode>
         *INCORRECT_PRIMARY_KEY->NewMessage(
           "Provided primary key `" + featureName +
           "` does not belong to the set of primary keys."));
+    }
+  }
+  return nullptr;
+}
+
+std::shared_ptr<RestErrorCode> ValidateComputedKeys(
+    const std::unordered_map<std::string, std::vector<char>> &entries,
+    const metadata::FeatureViewMetadata &metadata) {
+  for (const metadata::ComputedKey &key : metadata.computedKeys) {
+    auto it = entries.end();
+    for (const std::string &name : key.entryNames) {
+      it = entries.find(name);
+      if (it != entries.end()) {
+        break;
+      }
+    }
+    if (it == entries.end()) {
+      continue;
+    }
+    // As a read does it: copy_ndb_str_to_buffer, then set_col_value.
+    std::vector<char> value = it->second;
+    bool valid = true;
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+      valid = Unquote(value).http_code == SUCCESS;
+    }
+    if (valid) {
+      const std::string text(value.begin(), value.end());
+      char *parsed = nullptr;
+      errno = 0;
+      const Int64 number = strtoll(text.c_str(), &parsed, 10);
+      valid = *parsed == '\0' && errno == 0 &&
+              number >= key.min && number <= key.max;
+    }
+    if (unlikely(!valid)) {
+      return WRONG_DATA_TYPE->NewMessage(
+        "Primary key '" + key.column + "' should be in '" + key.type +
+        "' format.");
     }
   }
   return nullptr;
@@ -781,8 +820,7 @@ void FeatureStoreCtrl::featureStore(
                        metadata->prefixFeaturesLookup,
                        metadata->featureIndexLookup);
 
-    if (metadata->hasSpine) {
-      // Spine FG are external. We alway return MISSING when reading Spine FG
+    if (metadata->hasUnreadFeatureGroups()) {
       if (status == feature_store_data_structs::FeatureStatus::Complete) {
         status = feature_store_data_structs::FeatureStatus::Missing;
       }
@@ -809,6 +847,14 @@ void FeatureStoreCtrl::featureStore(
     resp->setStatusCode(drogon::HttpStatusCode::k200OK);
     callback(resp);
   };
+  auto keyErr = ValidateComputedKeys(reqStruct.entries, *metadata);
+  if (unlikely(keyErr != nullptr)) {
+    resp->setBody(keyErr->Error());
+    resp->setStatusCode(
+      static_cast<drogon::HttpStatusCode>(keyErr->GetStatus()));
+    callback(resp);
+    return;
+  }
   ArenaMalloc amalloc(64 * 1024);
   // Execute
   {

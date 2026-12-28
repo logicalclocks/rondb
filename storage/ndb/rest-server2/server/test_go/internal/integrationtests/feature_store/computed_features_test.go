@@ -33,7 +33,8 @@ import (
 // RONDB-1202: feature views with collected (collect_n) or aggregated
 // (agg_spec) joins, FSTORE-2059 in Hopsworks. Their features are not columns
 // of the online table, except for the entity key: rdrs2 serves them as null
-// and does not read the feature group.
+// and does not read the feature group. A vector of such a view is MISSING, as
+// for a spine feature group.
 //
 // The fixture schema has no collect_n and agg_spec, as in older Hopsworks
 // versions, so the other tests cover a database without them. The test adds
@@ -48,6 +49,10 @@ import (
 // usera_project, customers (100000) and transactions (100001):
 //
 //	computed_shared  customers, transactions collected (tx_)
+//
+// fsdb001, feature group sample_3 (2076), key id1, id2:
+//
+//	computed_two_keys  sample_3 collected
 
 const (
 	collectType = "array<struct<ts:date,data1:string>>"
@@ -60,10 +65,10 @@ const (
 		ADD COLUMN agg_spec VARCHAR(2000) DEFAULT NULL,
 		ADD COLUMN agg_window BIGINT DEFAULT NULL;`
 
-	sqlDeleteComputedViews = `DELETE FROM hopsworks.serving_key WHERE feature_view_id BETWEEN 200001 AND 200004;
-	DELETE FROM hopsworks.training_dataset_feature WHERE feature_view_id BETWEEN 200001 AND 200004;
-	DELETE FROM hopsworks.training_dataset_join WHERE feature_view_id BETWEEN 200001 AND 200004;
-	DELETE FROM hopsworks.feature_view WHERE id BETWEEN 200001 AND 200004;`
+	sqlDeleteComputedViews = `DELETE FROM hopsworks.serving_key WHERE feature_view_id BETWEEN 200001 AND 200005;
+	DELETE FROM hopsworks.training_dataset_feature WHERE feature_view_id BETWEEN 200001 AND 200005;
+	DELETE FROM hopsworks.training_dataset_join WHERE feature_view_id BETWEEN 200001 AND 200005;
+	DELETE FROM hopsworks.feature_view WHERE id BETWEEN 200001 AND 200005;`
 
 	// The feature views come last, see cache_event_test.go.
 	sqlInsertComputedViews = `SET FOREIGN_KEY_CHECKS = 0;
@@ -76,7 +81,8 @@ const (
 		(200005, 2068, 1, 'fg2_', 200002, NULL, NULL, NULL),
 		(200006, 2072, 0, NULL, 200003, 5, 'ts', NULL),
 		(200007, 100000, 0, NULL, 200004, NULL, NULL, NULL),
-		(200008, 100001, 1, 'tx_', 200004, 5, 'event_time', NULL);
+		(200008, 100001, 1, 'tx_', 200004, 5, 'event_time', NULL),
+		(200009, 2076, 0, NULL, 200005, 5, 'ts', NULL);
 	INSERT INTO hopsworks.training_dataset_feature
 		(id, feature_group, name, type, td_join, idx, feature_view_id) VALUES
 		(200001, 2072, 'id1', 'bigint', 200001, 0, 200001),
@@ -91,7 +97,10 @@ const (
 		(200010, 2072, 'sample_1_collect', '` + collectType + `', 200006, 1, 200003),
 		(200011, 100000, 'customer_id', 'bigint', 200007, 0, 200004),
 		(200012, 100000, 'age', 'bigint', 200007, 1, 200004),
-		(200013, 100001, 'usera_transactions_fg_collect', '` + collectType + `', 200008, 2, 200004);
+		(200013, 100001, 'usera_transactions_fg_collect', '` + collectType + `', 200008, 2, 200004),
+		(200014, 2076, 'id1', 'bigint', 200009, 0, 200005),
+		(200015, 2076, 'id2', 'string', 200009, 1, 200005),
+		(200016, 2076, 'sample_3_collect', '` + collectType + `', 200009, 2, 200005);
 	INSERT INTO hopsworks.serving_key
 		(id, prefix, feature_name, join_on, join_index, feature_group_id, required, feature_view_id) VALUES
 		(200001, NULL, 'id1', NULL, 0, 2072, 1, 200001),
@@ -101,13 +110,16 @@ const (
 		(200005, 'fg2_', 'id1', 'id1', 1, 2068, 0, 200002),
 		(200006, NULL, 'id1', NULL, 0, 2072, 1, 200003),
 		(200007, NULL, 'customer_id', NULL, 0, 100000, 1, 200004),
-		(200008, 'tx_', 'customer_id', 'customer_id', 1, 100001, 0, 200004);
+		(200008, 'tx_', 'customer_id', 'customer_id', 1, 100001, 0, 200004),
+		(200009, NULL, 'id1', NULL, 0, 2076, 1, 200005),
+		(200010, NULL, 'id2', NULL, 0, 2076, 1, 200005);
 	INSERT INTO hopsworks.feature_view
 		(id, name, feature_store_id, created, creator, version, description) VALUES
 		(200001, 'computed_joined', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
 		(200002, 'computed_root', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
 		(200003, 'computed_only', 1091, Timestamp('2026-12-22 00:00:00'), 10000, 1, ''),
-		(200004, 'computed_shared', 100000, Timestamp('2026-12-22 00:00:00'), 100000, 1, '');
+		(200004, 'computed_shared', 100000, Timestamp('2026-12-22 00:00:00'), 100000, 1, ''),
+		(200005, 'computed_two_keys', 67, Timestamp('2026-12-22 00:00:00'), 10000, 1, '');
 	SET FOREIGN_KEY_CHECKS = 1;`
 )
 
@@ -169,35 +181,50 @@ func TestFeatureStoreComputedFeatures(t *testing.T) {
 
 	// Row 73 is in both tables, row 12 only in sample_1, row 999 in neither.
 	for _, tc := range []struct {
-		name, url, fv, body              string
+		name, url, fs, fv, body          string
 		features, status, detailedStatus string
 	}{
-		{"joined", single, "computed_joined", `"entries":{"id1":73}`,
-			`[73,17,73,null,null]`, `"COMPLETE"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
-		{"joined, no row in the collected feature group", single, "computed_joined", `"entries":{"id1":12}`,
-			`[12,61,12,null,null]`, `"COMPLETE"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
-		{"joined, no row", single, "computed_joined", `"entries":{"id1":999}`,
+		{"joined", single, testdbs.FSDB002, "computed_joined", `"entries":{"id1":73}`,
+			`[73,17,73,null,null]`, `"MISSING"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
+		{"joined, no row in the collected feature group", single, testdbs.FSDB002, "computed_joined",
+			`"entries":{"id1":12}`,
+			`[12,61,12,null,null]`, `"MISSING"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
+		{"joined, no row", single, testdbs.FSDB002, "computed_joined", `"entries":{"id1":999}`,
 			`[999,null,999,null,null]`, `"MISSING"`, `[{"featureGroupId":2072,"httpStatus":404}]`},
-		{"joined, passed", single, "computed_joined",
+		{"joined, passed", single, testdbs.FSDB002, "computed_joined",
 			`"entries":{"id1":73},"passedFeatures":{"agg_data1_count":4}`,
-			`[73,17,73,null,4]`, `"COMPLETE"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
-		{"root", single, "computed_root", `"entries":{"id1":73}`,
-			`[73,null,"int37"]`, `"COMPLETE"`, `[{"featureGroupId":2068,"httpStatus":200}]`},
-		{"only", single, "computed_only", `"entries":{"id1":73}`,
-			`[73,null]`, `"COMPLETE"`, `null`},
-		{"batch, joined", batch, "computed_joined", `"entries":[{"id1":73},{"id1":999},{"id1":12}]`,
+			`[73,17,73,null,4]`, `"MISSING"`, `[{"featureGroupId":2072,"httpStatus":200}]`},
+		{"root", single, testdbs.FSDB002, "computed_root", `"entries":{"id1":73}`,
+			`[73,null,"int37"]`, `"MISSING"`, `[{"featureGroupId":2068,"httpStatus":200}]`},
+		{"only", single, testdbs.FSDB002, "computed_only", `"entries":{"id1":73}`,
+			`[73,null]`, `"MISSING"`, `null`},
+		// RonDB reads an integer key in quotes as the integer.
+		{"only, key in quotes", single, testdbs.FSDB002, "computed_only", `"entries":{"id1":"73"}`,
+			`["73",null]`, `"MISSING"`, `null`},
+		{"two keys", single, testdbs.FSDB001, "computed_two_keys", `"entries":{"id1":93,"id2":"id93"}`,
+			`[93,"id93",null]`, `"MISSING"`, `null`},
+		{"two keys, one given", single, testdbs.FSDB001, "computed_two_keys", `"entries":{"id1":93}`,
+			`[93,null,null]`, `"MISSING"`, `null`},
+		{"batch, joined", batch, testdbs.FSDB002, "computed_joined",
+			`"entries":[{"id1":73},{"id1":999},{"id1":12}]`,
 			`[[73,17,73,null,null],[999,null,999,null,null],[12,61,12,null,null]]`,
-			`["COMPLETE","MISSING","COMPLETE"]`, ``},
-		{"batch, root", batch, "computed_root", `"entries":[{"id1":73},{"id1":87}]`,
-			`[[73,null,"int37"],[87,null,"int1"]]`, `["COMPLETE","COMPLETE"]`, ``},
-		{"batch, only", batch, "computed_only", `"entries":[{"id1":73},{"id1":12}]`,
-			`[[73,null],[12,null]]`, `["COMPLETE","COMPLETE"]`, ``},
-		{"scan, primary key", scan, "computed_joined",
+			`["MISSING","MISSING","MISSING"]`, ``},
+		{"batch, joined, wrong key type", batch, testdbs.FSDB002, "computed_joined",
+			`"entries":[{"id1":"abc"},{"id1":73}]`,
+			`[[],[73,17,73,null,null]]`, `["ERROR","MISSING"]`, ``},
+		{"batch, root", batch, testdbs.FSDB002, "computed_root", `"entries":[{"id1":73},{"id1":87}]`,
+			`[[73,null,"int37"],[87,null,"int1"]]`, `["MISSING","MISSING"]`, ``},
+		{"batch, only", batch, testdbs.FSDB002, "computed_only", `"entries":[{"id1":73},{"id1":12}]`,
+			`[[73,null],[12,null]]`, `["MISSING","MISSING"]`, ``},
+		{"batch, only, wrong key type", batch, testdbs.FSDB002, "computed_only",
+			`"entries":[{"id1":73},{"id1":"abc"},{"id1":"12"},{"id1":7.5}]`,
+			`[[73,null],[],["12",null],[]]`, `["MISSING","ERROR","MISSING","ERROR"]`, ``},
+		{"scan, primary key", scan, testdbs.FSDB002, "computed_joined",
 			`"filters":{"op":"CMP","column":"id1","cond":"EQ","value":73}`,
-			`[[73,17,73,null,null]]`, ``, `[[{"featureGroupId":2072,"httpStatus":200}]]`},
+			`[[73,17,73,null,null]]`, `["MISSING"]`, `[[{"featureGroupId":2072,"httpStatus":200}]]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := computedRequest(t, key, tc.url, testdbs.FSDB002, tc.fv,
+			resp := computedRequest(t, key, tc.url, tc.fs, tc.fv,
 				tc.body+","+options, "", http.StatusOK)
 			if got := compact(t, resp, "features"); got != tc.features {
 				t.Errorf("features %s, want %s", got, tc.features)
@@ -213,6 +240,24 @@ func TestFeatureStoreComputedFeatures(t *testing.T) {
 					t.Errorf("detailedStatus %v, want %v", got, want)
 				}
 			}
+		})
+	}
+
+	// The entity key of a computed feature group is not read, so rdrs2 makes
+	// the data type check of RonDB for it.
+	for _, tc := range []struct{ name, fs, fv, entries, column string }{
+		{"wrong key type", testdbs.FSDB002, "computed_only", `{"id1":"abc"}`, "id1"},
+		{"wrong key type, not an integer", testdbs.FSDB002, "computed_only", `{"id1":7.5}`, "id1"},
+		{"wrong key type, out of range", testdbs.FSDB002, "computed_only",
+			`{"id1":9223372036854775808}`, "id1"},
+		{"wrong key type, joined", testdbs.FSDB002, "computed_joined", `{"id1":"abc"}`, "id1"},
+		{"wrong key type, one of two keys given", testdbs.FSDB001, "computed_two_keys",
+			`{"id1":"abc"}`, "id1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			computedRequest(t, key, single, tc.fs, tc.fv, `"entries":`+tc.entries,
+				"Primary key '"+tc.column+"' should be in 'BIGINT' format.",
+				http.StatusUnsupportedMediaType)
 		})
 	}
 

@@ -1206,9 +1206,9 @@ void FeatureStoreScanCtrl::featureStoreScan(
     }
   }
 
-  /* Spine feature groups are external: as in /batch_feature_store every
-   * row of a view with a spine FG reports MISSING unless in error. */
-  if (metadata->hasSpine) {
+  /* As in /batch_feature_store every row of a view with a spine or computed
+   * FG reports MISSING unless in error. */
+  if (metadata->hasUnreadFeatureGroups()) {
     for (RowResult &row : rows) {
       if (row.status != fsds::FeatureStatus::Error) {
         row.status = fsds::FeatureStatus::Missing;
