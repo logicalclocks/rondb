@@ -1,7 +1,7 @@
 CREATE DATABASE rdrs2_time_values;
 USE rdrs2_time_values;
 CREATE TABLE t1 (k TIME NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
-INSERT INTO t1 VALUES ('838:59:59', 1), ('-838:59:59', 2);
+INSERT INTO t1 VALUES ('838:59:59', 1), ('-838:59:59', 2), ('10:00:00', 3);
 ===== '838:59:59' =====
 {"code":200,"operationId":"","data":{
 "v":1
@@ -23,6 +23,30 @@ Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
 ===== '2000:00:00' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== '10:00:00' =====
+{"code":200,"operationId":"","data":{
+"v":3
+}} (200)
+{"data":[{"v":3}],"rows":1} (200)
+{"data":[{"v":3}],"rows":1} (200)
+===== '10:00:00 ' =====
+{"code":200,"operationId":"","data":{
+"v":3
+}} (200)
+{"data":[{"v":3}],"rows":1} (200)
+{"data":[{"v":3}],"rows":1} (200)
+===== '10:00:00abc' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== '10:00:00:00' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== '10:00:00 x' =====
 Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)

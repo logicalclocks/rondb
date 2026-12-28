@@ -625,9 +625,11 @@ RS_Status set_operation_pk_col(const NdbDictionary::Column *col,
     MYSQL_TIME_STATUS status;
     bool ret = str_to_time(timeStr, timeStrLen, &lTime, &status, 0);
     // str_to_time succeeds for a value out of range and returns the nearest
-    // limit, which is the key of another row.
+    // limit, which is the key of another row. It also succeeds for a value
+    // followed by other characters, and ignores these.
     if (unlikely(ret != 0 ||
-                 (status.warnings & MYSQL_TIME_WARN_OUT_OF_RANGE) != 0)) {
+                 (status.warnings & (MYSQL_TIME_WARN_OUT_OF_RANGE |
+                                     MYSQL_TIME_WARN_TRUNCATED)) != 0)) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) + std::string(" Column: ") +
         std::string(col->getName()));
