@@ -558,10 +558,23 @@ struct SumaHandoverReq {
   static constexpr Uint32 SignalLength = 4;
   Uint32 gci;
   Uint32 nodeId;
+  /**
+   * Only used with RT_STOP_NODE_BUCKETS: the buckets that the receiver is to
+   * take over.
+   */
   Uint32 theBucketMask[1];
   Uint32 requestType;
 
-  enum RequestType { RT_START_NODE = 0, RT_STOP_NODE = 1 };
+  /**
+   * With RT_STOP_NODE the receiver finds out by itself which buckets of the
+   * stopping node it is to take over. With RT_STOP_NODE_BUCKETS the stopping
+   * node has decided that, see ndbd_suma_stop_node_buckets().
+   */
+  enum RequestType {
+    RT_START_NODE = 0,
+    RT_STOP_NODE = 1,
+    RT_STOP_NODE_BUCKETS = 2
+  };
 };
 
 struct SumaHandoverConf {

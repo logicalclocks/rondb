@@ -1857,7 +1857,33 @@ Suma::execNODE_FAILREP(Signal* signal)
   tmp.assign(c_alive_nodes);
   tmp.bitANDC(failed);
 
+  if (c_shutdown.m_wait_handover) {
+    jam();
+    // A failed node does not answer, see check_stop_handover()
+    c_startup.m_handover_nodes.bitANDC(failed);
+  }
+
+  // The nodes that can take over the buckets of the failed nodes
   NdbNodeBitmask takeover_nodes;
+  takeover_nodes.assign(tmp);
+  takeover_nodes.bitAND(c_nodes_in_nodegroup_mask);
+  if (c_shutdown.m_confirmed) {
+    jam();
+    /**
+     * This node gets no more writes, see check_stop_handover(). It must not
+     * take over a bucket now, since it would report epochs as complete without
+     * their changes. Nobody serves the bucket until this node is gone, so the
+     * subscribers cannot complete an epoch meanwhile. Then another node takes
+     * over the bucket and resends its changes.
+     *
+     * If no other node is left in the node group, the stop is given up.
+     */
+    takeover_nodes.clear(getOwnNodeId());
+    if (takeover_nodes.isclear()) {
+      jam();
+      takeover_nodes.set(getOwnNodeId());
+    }
+  }
 
   if (c_nodes_in_nodegroup_mask.overlaps(failed)) {
     Bucket_mask resend_buckets;
@@ -1890,7 +1916,7 @@ Suma::execNODE_FAILREP(Signal* signal)
             m_max_fully_acked_gci = c_buckets[i].m_max_acked_gci;
           }
         }
-      } else if (get_responsible_node(i, tmp) == getOwnNodeId()) {
+      } else if (get_responsible_node(i, takeover_nodes) == getOwnNodeId()) {
         // Calculate m_max_fully_acked_gci for start_resend
         resend_buckets.set(i);
         if (c_buckets[i].m_max_acked_gci < m_max_fully_acked_gci) {
@@ -1928,6 +1954,16 @@ Suma::execNODE_FAILREP(Signal* signal)
     }
   }
   c_alive_nodes.assign(tmp);
+
+  if (ERROR_INSERTED(13064)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    StopMeReq *req = CAST_PTR(StopMeReq, signal->getDataPtrSend());
+    req->senderRef = c_shutdown.m_senderRef;
+    req->senderData = c_shutdown.m_senderData;
+    sendSignal(reference(), GSN_STOP_ME_REQ, signal, StopMeReq::SignalLength,
+               JBB);
+  }
   DBUG_VOID_RETURN;
 }
 
@@ -5934,25 +5970,8 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
           c_startup.m_handover_nodes.isclear()) {
         jam();
         sendSTTORRY(signal);
-      } else if (getNodeState().startLevel >= NodeState::SL_STOPPING_1) {
-        jam();
-        if (c_shutdown.m_wait_handover) {
-          jam();
-          ndbassert(getNodeState().startLevel == NodeState::SL_STOPPING_3);
-          StopMeConf *conf = CAST_PTR(StopMeConf, signal->getDataPtrSend());
-          conf->senderData = c_shutdown.m_senderData;
-          conf->senderRef = reference();
-          sendSignal(c_shutdown.m_senderRef, GSN_STOP_ME_CONF, signal,
-                     StopMeConf::SignalLength, JBB);
-          c_shutdown.m_wait_handover = false;
-          infoEvent("Suma: handover complete");
-        }
-        /* else
-         * either we have not received GSN_STOP_ME_REQ yet
-         * or we have already sent STOP_ME_CONF, but we have completed
-         * the takeover of the peer node's buckets just now.
-         */
-      } else if (ERROR_INSERTED(13061)) {
+      } else if (getNodeState().startLevel < NodeState::SL_STOPPING_1 &&
+                 ERROR_INSERTED(13061)) {
         jam();
         g_eventLogger->info(
             "Takeover provokes OOB and cleared "
@@ -5990,6 +6009,11 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
         }
       }
     }
+  }
+
+  if (c_shutdown.m_wait_handover) {
+    jam();
+    check_stop_handover(signal);
   }
 
   if (ERROR_INSERTED(13010)) {
@@ -6454,6 +6478,10 @@ void Suma::execSUB_GCP_COMPLETE_ACK(Signal *signal) {
     jam();
 
     // Ack from other SUMA
+    if (ERROR_INSERTED(13064)) {
+      jam();
+      return;
+    }
     Uint32 nodeId = refToNode(senderRef);
     for (Uint32 i = 0; i < c_no_of_buckets; i++) {
       if (m_active_buckets.get(i) ||
@@ -7045,6 +7073,9 @@ void Suma::execSUMA_HANDOVER_REQ(Signal *signal) {
   Uint32 requestType = req->requestType;
 
   Uint32 start_gci = (gci > new_gci ? gci : new_gci);
+  // The buckets that a stopping node wants this node to take over
+  Bucket_mask requested;
+  requested.assign(BUCKET_MASK_SIZE, req->theBucketMask);
   // mark all active buckets really belonging to restarting SUMA
 
   Bucket_mask tmp;
@@ -7070,7 +7101,8 @@ void Suma::execSUMA_HANDOVER_REQ(Signal *signal) {
         }
       }
     }
-  } else if (requestType == SumaHandoverReq::RT_STOP_NODE) {
+  } else if (requestType == SumaHandoverReq::RT_STOP_NODE ||
+             requestType == SumaHandoverReq::RT_STOP_NODE_BUCKETS) {
     jam();
 
     // A node that is down or deactivated cannot take over a bucket. If it was
@@ -7080,8 +7112,18 @@ void Suma::execSUMA_HANDOVER_REQ(Signal *signal) {
     nodegroup.clear(nodeId);
 
     for (Uint32 i = 0; i < c_no_of_buckets; i++) {
-      if (get_responsible_node(i) == nodeId &&
-          get_responsible_node(i, nodegroup) == getOwnNodeId()) {
+      bool take_over;
+      if (requestType == SumaHandoverReq::RT_STOP_NODE_BUCKETS) {
+        jam();
+        // The stopping node asks again for a bucket that is left out here
+        take_over = requested.get(i) && !m_active_buckets.get(i) &&
+                    !m_switchover_buckets.get(i);
+      } else {
+        jam();
+        take_over = get_responsible_node(i) == nodeId &&
+                    get_responsible_node(i, nodegroup) == getOwnNodeId();
+      }
+      if (take_over) {
         // I will be running this bucket when nodeId shutdown
         jam();
         tmp.set(i);
@@ -7174,10 +7216,13 @@ void Suma::execSUMA_HANDOVER_CONF(Signal *signal) {
     ndbrequire(c_startup.m_handover_nodes.get(nodeId));
     c_startup.m_handover_nodes.clear(nodeId);
     DBUG_VOID_RETURN;
-  } else if (requestType == SumaHandoverReq::RT_STOP_NODE) {
+  } else if (requestType == SumaHandoverReq::RT_STOP_NODE ||
+             requestType == SumaHandoverReq::RT_STOP_NODE_BUCKETS) {
     jam();
     for (Uint32 i = 0; i < c_no_of_buckets; i++) {
       if (tmp.get(i)) {
+        // Only buckets that this node serves are handed over, and each of them
+        // to one node, see send_stop_handover_req()
         ndbrequire(m_active_buckets.get(i));
         // We should run this bucket, but _nodeId_ is
         c_buckets[i].m_switchover_node = getOwnNodeId();
@@ -7201,13 +7246,168 @@ void Suma::execSTOP_ME_REQ(Signal *signal) {
   jam();
   StopMeReq req = *CAST_CONSTPTR(StopMeReq, signal->getDataPtr());
 
+  if (ERROR_INSERTED(13063)) {
+    jam();
+    // execNODE_FAILREP() sends the request again
+    [[maybe_unused]] const Uint32 resend_delay = ERROR_INSERT_EXTRA;
+    SET_ERROR_INSERT_VALUE2(13064, resend_delay);
+    c_shutdown.m_senderRef = req.senderRef;
+    c_shutdown.m_senderData = req.senderData;
+    infoEvent("Suma: wait for a node failure before the handover");
+    return;
+  }
+
   ndbrequire(refToNode(req.senderRef) == getOwnNodeId());
   ndbrequire(c_shutdown.m_wait_handover == false);
   c_shutdown.m_wait_handover = true;
   NdbTick_Invalidate(&c_startup.m_wait_handover_expire);
   c_shutdown.m_senderRef = req.senderRef;
   c_shutdown.m_senderData = req.senderData;
-  send_handover_req(signal, SumaHandoverReq::RT_STOP_NODE);
+  send_stop_handover_req(signal, true);
+}
+
+/**
+ * Get the live nodes that can take over the buckets of this node when it
+ * stops. The nodes that do not know RT_STOP_NODE_BUCKETS are returned in
+ * old_nodes, the others in nodes.
+ */
+void Suma::get_stop_handover_nodes(NdbNodeBitmask &nodes,
+                                   NdbNodeBitmask &old_nodes) const {
+  nodes.assign(c_alive_nodes);
+  nodes.bitAND(c_nodes_in_nodegroup_mask);
+  nodes.clear(getOwnNodeId());
+  old_nodes.clear();
+  for (Uint32 node = nodes.find(0); node != NdbNodeBitmask::NotFound;
+       node = nodes.find(node + 1)) {
+    if (!ndbd_suma_stop_node_buckets(getNodeInfo(node).m_version)) {
+      jam();
+      old_nodes.set(node);
+    }
+  }
+  nodes.bitANDC(old_nodes);
+}
+
+/**
+ * This node is stopping. Ask the live nodes of the node group to take over the
+ * buckets that it serves. It decides here which node gets which bucket. If the
+ * nodes chose by themselves, they could disagree while a node failure is being
+ * handled. A bucket could then be taken over by nobody or by two nodes, or
+ * before this node serves it.
+ *
+ * An old node chooses by itself, always among all the configured nodes. So it
+ * only takes over buckets that this node is the first and the old node the
+ * second one for, whatever nodes are alive. Those are left to it here. It can
+ * only be asked once.
+ */
+void Suma::send_stop_handover_req(Signal *signal, bool first_request) {
+  jam();
+  NdbNodeBitmask nodes;
+  NdbNodeBitmask old_nodes;
+  get_stop_handover_nodes(nodes, old_nodes);
+
+  NdbNodeBitmask ask_nodes(nodes);
+  if (first_request) {
+    jam();
+    ask_nodes.bitOR(old_nodes);
+  }
+  NdbNodeBitmask nodegroup(c_nodes_in_nodegroup_mask);
+  nodegroup.clear(getOwnNodeId());
+
+  c_startup.m_handover_nodes.clear();
+  const Uint32 gci = Uint32(m_last_complete_gci >> 32) + 3;
+  for (Uint32 node = ask_nodes.find(0); node != NdbNodeBitmask::NotFound;
+       node = ask_nodes.find(node + 1)) {
+    jam();
+    Bucket_mask buckets;
+    for (Uint32 i = 0; i < c_no_of_buckets; i++) {
+      if (!m_active_buckets.get(i)) {
+        continue;
+      }
+      if (c_buckets[i].m_state & Bucket::BUCKET_RESEND) {
+        jam();
+        /**
+         * This node has taken over the bucket from a failed node and still
+         * resends its changes. The new node would not resend the rest of them.
+         * So the bucket is handed over when all of them have been resent, see
+         * check_stop_handover().
+         */
+        continue;
+      }
+      Uint32 new_node = get_responsible_node(i, nodegroup);
+      if (!first_request || !old_nodes.get(new_node) ||
+          get_responsible_node(i) != getOwnNodeId()) {
+        new_node = get_responsible_node(i, nodes);
+      }
+      if (new_node == node) {
+        buckets.set(i);
+      }
+    }
+    if (buckets.isclear()) {
+      jam();
+      continue;
+    }
+    jamData(node);
+    c_startup.m_handover_nodes.set(node);
+
+    char buf[255];
+    buckets.getText(buf);
+    infoEvent(
+        "Suma: initiate handover for shutdown with node %u GCI: %u"
+        " buckets: %s (%u)",
+        node, gci, buf, c_no_of_buckets);
+
+    SumaHandoverReq *req = (SumaHandoverReq *)signal->getDataPtrSend();
+    req->gci = gci;
+    req->nodeId = getOwnNodeId();
+    buckets.copyto(BUCKET_MASK_SIZE, req->theBucketMask);
+    req->requestType = old_nodes.get(node)
+                           ? SumaHandoverReq::RT_STOP_NODE
+                           : SumaHandoverReq::RT_STOP_NODE_BUCKETS;
+    sendSignal(calcSumaBlockRef(node), GSN_SUMA_HANDOVER_REQ, signal,
+               SumaHandoverReq::SignalLength, JBB);
+  }
+}
+
+/**
+ * Called for each completed epoch while this node hands over its buckets
+ * before it stops.
+ *
+ * After STOP_ME_CONF the other nodes no longer send any writes to this node,
+ * but it goes on to report each epoch as complete for the buckets that it
+ * serves. The subscribers would then acknowledge epochs whose changes they
+ * have not got, and the changes would be lost. So STOP_ME_CONF is not sent
+ * while this node serves a bucket that another node can take over. That
+ * happens when a node fails before it has answered SUMA_HANDOVER_REQ, or when
+ * this node has taken over a bucket from the failed node. In the latter case
+ * nothing is asked for until the changes of the bucket have been resent. After
+ * STOP_ME_CONF this node takes over no more buckets, see execNODE_FAILREP().
+ */
+void Suma::check_stop_handover(Signal *signal) {
+  if (!c_startup.m_handover_nodes.isclear() ||
+      !m_switchover_buckets.isclear()) {
+    jam();
+    return;
+  }
+
+  NdbNodeBitmask nodes;
+  NdbNodeBitmask old_nodes;
+  get_stop_handover_nodes(nodes, old_nodes);
+  if (!nodes.isclear() && !m_active_buckets.isclear()) {
+    jam();
+    send_stop_handover_req(signal, false);
+    return;
+  }
+
+  jam();
+  ndbassert(getNodeState().startLevel == NodeState::SL_STOPPING_3);
+  StopMeConf *conf = CAST_PTR(StopMeConf, signal->getDataPtrSend());
+  conf->senderData = c_shutdown.m_senderData;
+  conf->senderRef = reference();
+  sendSignal(c_shutdown.m_senderRef, GSN_STOP_ME_CONF, signal,
+             StopMeConf::SignalLength, JBB);
+  c_shutdown.m_wait_handover = false;
+  c_shutdown.m_confirmed = true;
+  infoEvent("Suma: handover complete");
 }
 
 #ifdef NOT_USED
@@ -8215,7 +8415,14 @@ void Suma::start_resend(Signal *signal, Uint32 buck) {
   signal->theData[4] = 0;
   signal->theData[5] = (Uint32)(resend_start_gci & 0xFFFFFFFF);
   signal->theData[6] = 0;
-  sendSignal(reference(), GSN_CONTINUEB, signal, 7, JBB);
+  if (ERROR_INSERTED(13064) && ERROR_INSERT_EXTRA != 0) {
+    jam();
+    sendSignalWithDelay(reference(), GSN_CONTINUEB, signal,
+                        ERROR_INSERT_EXTRA * 1000, 7);
+  } else {
+    jam();
+    sendSignal(reference(), GSN_CONTINUEB, signal, 7, JBB);
+  }
 
   ndbrequire(m_max_seen_gci >= resend_start_gci);
 }

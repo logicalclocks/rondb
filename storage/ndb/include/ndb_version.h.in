@@ -2003,4 +2003,30 @@ ndbd_ttl_bigint(Uint32 x) {
   }
   return false;
 }
+
+/**
+ * SUMA_HANDOVER_REQ with RT_STOP_NODE_BUCKETS (RONDB-1210).
+ *
+ * A data node that stops gracefully tells each node of its node group which
+ * event buckets to take over, and asks again for the buckets that it still
+ * serves when a node has failed meanwhile. An older data node only knows
+ * RT_STOP_NODE, where every node chooses by itself, and cannot be asked twice.
+ * The stopping node sends the new request to the nodes that pass this check.
+ *
+ * Any other 26 series than 26.10 is treated as not supporting.
+ */
+#define NDBD_SUMA_STOP_NODE_BUCKETS_2610 NDB_MAKE_VERSION(26,10,4)
+static inline
+bool
+ndbd_suma_stop_node_buckets(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+  if (major > 26) {
+    return true;
+  }
+  if (major == 26 && minor == 10) {
+    return x >= NDBD_SUMA_STOP_NODE_BUCKETS_2610;
+  }
+  return false;
+}
 #endif

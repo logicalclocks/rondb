@@ -658,6 +658,7 @@ class Suma : public SimulatedBlock {
    */
   struct Shutdown {
     bool m_wait_handover;
+    bool m_confirmed;  // STOP_ME_CONF has been sent
     Uint32 m_senderRef;
     Uint32 m_senderData;
   } c_shutdown;
@@ -693,6 +694,10 @@ class Suma : public SimulatedBlock {
   void check_wait_handover_timeout(Signal *signal);
   void check_wait_handover_message(NDB_TICKS now);
   void send_handover_req(Signal *signal, Uint32 type);
+  void get_stop_handover_nodes(NdbNodeBitmask &nodes,
+                               NdbNodeBitmask &old_nodes) const;
+  void send_stop_handover_req(Signal *signal, bool first_request);
+  void check_stop_handover(Signal *signal);
 
   void calculate_sub_data_stream(Uint16 bucket, Uint16 buckets,
                                  Uint16 replicas);

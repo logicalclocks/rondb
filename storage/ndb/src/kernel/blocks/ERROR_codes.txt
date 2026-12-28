@@ -312,7 +312,7 @@ Next TRPMAN 9501 // RonDB numbers
 Next BACKUP 10076
 Next PGMAN 11010
 Next DBTUX 12011
-Next SUMA 13063
+Next SUMA 13065
 Next LGMAN 15002
 Next TSMAN 16002
 Next DBSPJ 17550 (17530-17549 RonDB)
@@ -1388,6 +1388,11 @@ SUMA:
        Also 13061 and 13062 shows that event-API flushes all
        incomplete buckets having epochs <= MISSING_DATA-epoch,
        including the non-sent-epoch at node crash.
+13063: In a node that is stopped gracefully, wait until a node has failed
+       before the event buckets are handed over. The extra value, if any, is
+       the number of seconds until the changes of the failed node are resent.
+13064: Part of 13063, set while waiting. Ignore SUB_GCP_COMPLETE_ACK from other
+       SUMAs, so that there are changes to resend after the node failure.
 
 LGMAN:
 -----

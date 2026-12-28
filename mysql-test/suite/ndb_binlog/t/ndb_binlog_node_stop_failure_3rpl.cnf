@@ -1,0 +1,14 @@
+# One node group with nodes 1, 2 and 3
+!include suite/ndb_binlog/t/ndb_binlog_node_stop_3rpl.cnf
+
+[cluster_config.1]
+# A data node that is killed is started again by its angel
+StopOnError=0
+# A handover takes three global checkpoints
+TimeBetweenGlobalCheckpoints=1000
+# One of the cases completes no epoch for about 10 seconds
+MaxBufferedEpochs=500
+
+# The name of the cluster log has the node id of the management server
+[cluster_config.ndb_mgmd.1.1]
+NodeId=4
