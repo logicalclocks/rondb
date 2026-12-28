@@ -219,9 +219,11 @@ if (op_error == NdbError::NoError) {
 }
 ```
 
-**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `UseSingleTransaction`. The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round, and so do those whose transaction could not start and those whose table has changed (`reload_changed_tables()` looks it up again); while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
+**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `useSingleTransaction` (see below). The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round, and so do those whose transaction could not start and those whose table has changed (`reload_changed_tables()` looks it up again); while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
 
-The order of two operations on the same row within a batch is not guaranteed: when the first is rolled back and runs again, it runs after the second.
+**`useSingleTransaction`:** an optional boolean next to `operations` in the body of `batch`, `batchwrite` and `batchdelete`. Without it, `REST.UseSingleTransaction` applies (default false).
+
+With false the operations of a batch are independent of each other and have no order, also when two of them are on the same row: when the first is rolled back and runs again, it runs after the second. This is the documented behaviour, not something to guard against. A client that needs the operations to run in the order of the request sets `useSingleTransaction` to true; the data nodes keep the order of operations on the same row within a transaction.
 
 In single transaction mode the batch is one unit. The operations execute with `NoCommit` and `AO_IgnoreError`, and the commit follows only when none of them got an error that can be retried. Otherwise the transaction is rolled back and the request as a whole runs again. Other errors (404, 409) do not prevent the commit.
 
@@ -514,6 +516,9 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchInOneTransactionRunsAgain` | A temporary error of a row with a TEXT column rolls back the batch and runs it again (needs data nodes with error inserts) |
 | `TestBatchFollowsChangedTable` | A table dropped and created again between two rounds: its rows go to the new table |
 | `TestRateLimit` | A batch write over the rate limit gets 429 |
+| `TestSingleTransactionKeepsOrder` | 400 writes of the same row with `useSingleTransaction`: the last one wins |
+| `TestSingleTransactionCommitsTogether` | With `useSingleTransaction` no row is visible while one is locked, without it the others are |
+| `TestSingleTransactionField` | The field in read, write and delete batches: accepted as a boolean, else 400 |
 
 ### Batchdelete Tests (`batchdelete/`)
 

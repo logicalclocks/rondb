@@ -75,7 +75,8 @@ class BatchWriteOperations : public BaseBatchOperations {
                                RS_BufferChain &resp_chain,
                                Ndb *ndb_object,
                                const char *rate_limit_identity,
-                               Uint32 rate_limit_identity_len);
+                               Uint32 rate_limit_identity_len,
+                               bool use_single_transaction);
    // Write-specific methods
    RS_Status setup_write_columns(ArenaMalloc *amalloc,
                                  Uint32 first, Uint32 last);

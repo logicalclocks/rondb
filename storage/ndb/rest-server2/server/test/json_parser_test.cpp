@@ -65,7 +65,8 @@ const std::vector<std::pair<const char *, Parse>> kEntryPoints = {
    }},
   {"batch_parse", [](JSONParser &p, simdjson::padded_string_view body) {
      std::vector<PKReadParams> req;
-     return p.batch_parse(body, req);
+     bool useSingleTransaction = false;
+     return p.batch_parse(body, req, useSingleTransaction);
    }},
   {"scan_parse", [](JSONParser &p, simdjson::padded_string_view body) {
      ScanReadParams req("db", "table");
@@ -111,6 +112,70 @@ TEST(JSONParser, IterateErrorOnFreshParserIsAClientError) {
       RS_Status status = parse(parser, entry, body);
       EXPECT_EQ(status.http_code, CLIENT_ERROR)
           << name << " on '" << body << "': " << status.message;
+    }
+  }
+}
+
+TEST(JSONParser, UseSingleTransactionOfABatch) {
+  using Batch = std::function<RS_Status(JSONParser &,
+                                        simdjson::padded_string_view, bool &)>;
+  const std::vector<std::pair<std::string, Batch>> batches = {
+    {"pk-read", [](JSONParser &p, simdjson::padded_string_view body, bool &v) {
+       std::vector<PKReadParams> req;
+       return p.batch_parse(body, req, v);
+     }},
+    {"pk-delete",
+     [](JSONParser &p, simdjson::padded_string_view body, bool &v) {
+       std::vector<PKReadParams> req;
+       return p.batch_parse_delete(body, req, v);
+     }},
+    {"pk-write",
+     [](JSONParser &p, simdjson::padded_string_view body, bool &v) {
+       std::vector<PKReadParams> req;
+       return p.batch_parse_write(body, req, v);
+     }},
+  };
+  struct Case {
+    std::string before;  // the fields before and after the operations
+    std::string after;
+    bool default_value;
+    HTTP_CODE code;
+    bool value;
+  };
+  const std::string field = R"("useSingleTransaction":)";
+  const std::vector<Case> cases = {
+    {"", "", false, SUCCESS, false},
+    {"", "", true, SUCCESS, true},
+    {"", "," + field + "true", false, SUCCESS, true},
+    {"", "," + field + "false", true, SUCCESS, false},
+    {field + "true,", "", false, SUCCESS, true},
+    {field + "false,", "", true, SUCCESS, false},
+    {"", "," + field + "null", true, SUCCESS, true},
+    {"", "," + field + "\"true\"", false, CLIENT_ERROR, false},
+    {field + "1,", "", false, CLIENT_ERROR, false},
+  };
+  for (const auto &entry : batches) {
+    const std::string &kind = entry.first;
+    const Batch &batch = entry.second;
+    const std::string columns =
+      kind == "pk-write" ? R"(,"writeColumns":[{"column":"v","value":1}])" : "";
+    const std::string operation =
+      R"({"method":"POST","relative-url":"db/table/)" + kind +
+      R"(","body":{"filters":[{"column":"id","value":1}])" + columns + "}}";
+    for (const Case &c : cases) {
+      const std::string body = "{" + c.before + R"("operations":[)" +
+                               operation + "," + operation + "]" + c.after +
+                               "}";
+      JSONParser parser;
+      bool value = c.default_value;
+      RS_Status status = parse(
+        parser,
+        [&](JSONParser &p, simdjson::padded_string_view view) {
+          return batch(p, view, value);
+        },
+        body);
+      EXPECT_EQ(status.http_code, c.code) << body << ": " << status.message;
+      EXPECT_EQ(value, c.value) << body;
     }
   }
 }

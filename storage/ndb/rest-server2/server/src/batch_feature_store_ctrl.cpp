@@ -516,6 +516,7 @@ void BatchFeatureStoreCtrl::batch_featureStore(
                            currentThreadIndex,
                            rl_identity.empty() ? nullptr : rl_identity.c_str(),
                            (unsigned int)rl_identity.size(),
+                           globalConfigs.rest.useSingleTransaction,
                            nullptr,
                            &decoder,
                            rowSizeHints.data());

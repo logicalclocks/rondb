@@ -149,6 +149,7 @@ class BatchKeyOperations {
                                Ndb *ndb_object,
                                const char *rate_limit_identity,
                                Uint32 rate_limit_identity_len,
+                               bool use_single_transaction,
                                const void *op_filters = nullptr,
                                RS_BatchProgress *progress = nullptr,
                                RS_RowSizeHint *const *op_hints = nullptr);
@@ -156,7 +157,8 @@ class BatchKeyOperations {
                                    Uint32,
                                    bool is_batch,
                                    RS_Buffer *reqBuffer,
-                                   Ndb *ndb_object);
+                                   Ndb *ndb_object,
+                                   bool use_single_transaction);
    RS_Status set_transaction_user_id(NdbTransaction *transaction);
    RS_Status setup_primary_keys();
    RS_Status setup_transactions();

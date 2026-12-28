@@ -243,7 +243,8 @@ RS_Status BatchDeleteOperations::perform_operation(
   RS_BufferChain &resp_chain,
   Ndb *ndb_object,
   const char *rate_limit_identity,
-  Uint32 rate_limit_identity_len) {
+  Uint32 rate_limit_identity_len,
+  bool use_single_transaction) {
 
   DEB_NDB_DEL("init_batch_operations");
   RS_Status status = init_batch_operations(
@@ -251,7 +252,8 @@ RS_Status BatchDeleteOperations::perform_operation(
     numOperations,
     is_batch,
     reqBuffer,
-    ndb_object);
+    ndb_object,
+    use_single_transaction);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;

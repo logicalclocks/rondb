@@ -109,7 +109,8 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
                                           Uint32 numOps,
                                           bool is_batch,
                                           RS_Buffer *reqBuffer,
-                                          Ndb *ndb_object) {
+                                          Ndb *ndb_object,
+                                          bool use_single_transaction) {
   RS_Status status = RS_OK;
   m_isSuccess = false;
   m_isBatch = is_batch;
@@ -119,7 +120,7 @@ BatchKeyOperations::init_batch_operations(ArenaMalloc *amalloc,
    * error return must not make it touch unconstructed entries. */
   m_numOperations = 0;
   m_num_sent_operations = 0;
-  m_single_transaction = globalConfigs.rest.useSingleTransaction;
+  m_single_transaction = use_single_transaction;
   m_key_ops = amalloc->alloc<KeyOperation>(numOps);
   if (unlikely(m_key_ops == nullptr)) {
     RS_Status error = RS_SERVER_ERROR(
@@ -1848,6 +1849,7 @@ RS_Status BatchKeyOperations::perform_operation(
   Ndb *ndb_object,
   const char *rate_limit_identity,
   Uint32 rate_limit_identity_len,
+  bool use_single_transaction,
   const void *op_filters,
   RS_BatchProgress *progress,
   RS_RowSizeHint *const *op_hints) {
@@ -1870,7 +1872,8 @@ RS_Status BatchKeyOperations::perform_operation(
     numOperations,
     is_batch,
     reqBuffer,
-    ndb_object);
+    ndb_object,
+    use_single_transaction);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;

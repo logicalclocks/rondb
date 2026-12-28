@@ -27,6 +27,8 @@ import (
 // Request
 type BatchOpRequest struct {
 	Operations *[]BatchSubOp `json:"operations" binding:"required,min=1,max=512,unique,dive"`
+	// Without it, REST.UseSingleTransaction of the server applies.
+	UseSingleTransaction *bool `json:"useSingleTransaction,omitempty"`
 }
 
 type BatchSubOp struct {
@@ -125,6 +127,8 @@ type BatchOperationTestInfo struct {
 // Batch Write Request
 type BatchWriteOpRequest struct {
 	Operations *[]BatchWriteSubOp `json:"operations" binding:"required,min=1,max=4096,unique,dive"`
+	// Without it, REST.UseSingleTransaction of the server applies.
+	UseSingleTransaction *bool `json:"useSingleTransaction,omitempty"`
 }
 
 type BatchWriteSubOp struct {
@@ -150,6 +154,8 @@ type BatchWriteOperationTestInfo struct {
 // Batch Delete Request - uses same body structure as read (filters only, no readColumns)
 type BatchDeleteOpRequest struct {
 	Operations *[]BatchDeleteSubOp `json:"operations" binding:"required,min=1,max=4096,unique,dive"`
+	// Without it, REST.UseSingleTransaction of the server applies.
+	UseSingleTransaction *bool `json:"useSingleTransaction,omitempty"`
 }
 
 type BatchDeleteSubOp struct {

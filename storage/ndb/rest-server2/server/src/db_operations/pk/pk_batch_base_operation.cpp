@@ -68,14 +68,15 @@ BaseBatchOperations::init_batch_operations(ArenaMalloc *amalloc,
                                            Uint32 numOps,
                                            bool is_batch,
                                            RS_Buffer *reqBuffer,
-                                           Ndb *ndb_object) {
+                                           Ndb *ndb_object,
+                                           bool use_single_transaction) {
   m_isSuccess = false;
   m_isBatch = is_batch;
   m_ndb_object = ndb_object;
   m_reqBuffer = reqBuffer;
   m_numOperations = numOps;
   m_num_sent_operations = 0;
-  m_single_transaction = globalConfigs.rest.useSingleTransaction;
+  m_single_transaction = use_single_transaction;
   m_user_rate_limits = globalConfigs.rateLimit.enable;
 
   // Allocate key operations array (derived class handles the type)
@@ -878,7 +879,7 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     }
   }
   found = true;
-  /* With one transaction per operation (UseSingleTransaction false, the
+  /* With one transaction per operation (useSingleTransaction false, the
    * default) finish_operations() kept the outcome. In single transaction
    * mode with AO_IgnoreError the error of each operation is set. */
   const NdbError *ndb_error = likely(!m_single_transaction)

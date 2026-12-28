@@ -207,6 +207,7 @@ RS_Status pk_batch_read(void *amalloc_void,
                         unsigned int threadIndex,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
+                        bool use_single_transaction,
                         const void *op_filters,
                         RS_BatchProgress *progress,
                         RS_RowSizeHint *const *row_size_hints) {
@@ -235,6 +236,7 @@ RS_Status pk_batch_read(void *amalloc_void,
                                       ndb_object,
                                       rate_limit_identity,
                                       rate_limit_identity_len,
+                                      use_single_transaction,
                                       op_filters,
                                       progress,
                                       row_size_hints);
@@ -252,7 +254,8 @@ RS_Status pk_batch_delete(void *amalloc_void,
                           struct RS_BufferChain *resp_chain,
                           unsigned int threadIndex,
                           const char *rate_limit_identity,
-                          unsigned int rate_limit_identity_len) {
+                          unsigned int rate_limit_identity_len,
+                          bool use_single_transaction) {
   ArenaMalloc *amalloc = (ArenaMalloc*)amalloc_void;
   Ndb *ndb_object  = nullptr;
   RS_Status status = rdrsRonDBConnectionPool->GetNdbObject(&ndb_object,
@@ -269,7 +272,8 @@ RS_Status pk_batch_delete(void *amalloc_void,
                                         *resp_chain,
                                         ndb_object,
                                         rate_limit_identity,
-                                        rate_limit_identity_len);
+                                        rate_limit_identity_len,
+                                        use_single_transaction);
     if (pkdelete.rerun_repeats_work()) {
       orc = DATA_CONN_OP_RETRY_COUNT;
     }
@@ -287,7 +291,8 @@ RS_Status pk_batch_write(void *amalloc_void,
                          struct RS_BufferChain *resp_chain,
                          unsigned int threadIndex,
                          const char *rate_limit_identity,
-                         unsigned int rate_limit_identity_len) {
+                         unsigned int rate_limit_identity_len,
+                         bool use_single_transaction) {
   ArenaMalloc *amalloc = (ArenaMalloc*)amalloc_void;
   Ndb *ndb_object  = nullptr;
   RS_Status status = rdrsRonDBConnectionPool->GetNdbObject(&ndb_object,
@@ -304,7 +309,8 @@ RS_Status pk_batch_write(void *amalloc_void,
                                        *resp_chain,
                                        ndb_object,
                                        rate_limit_identity,
-                                       rate_limit_identity_len);
+                                       rate_limit_identity_len,
+                                       use_single_transaction);
     if (pkwrite.rerun_repeats_work()) {
       orc = DATA_CONN_OP_RETRY_COUNT;
     }

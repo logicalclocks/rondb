@@ -69,7 +69,8 @@ class BaseBatchOperations {
                                   Uint32 numOps,
                                   bool is_batch,
                                   RS_Buffer *reqBuffer,
-                                  Ndb *ndb_object);
+                                  Ndb *ndb_object,
+                                  bool use_single_transaction);
 
   RS_Status init_operations(ArenaMalloc *amalloc, Uint32 first, Uint32 last);
   RS_Status setup_primary_keys(Uint32 first, Uint32 last);

@@ -73,7 +73,8 @@ class BatchDeleteOperations : public BaseBatchOperations {
                                RS_BufferChain &resp_chain,
                                Ndb *ndb_object,
                                const char *rate_limit_identity,
-                               Uint32 rate_limit_identity_len);
+                               Uint32 rate_limit_identity_len,
+                               bool use_single_transaction);
    // Delete-specific methods
    RS_Status setup_table_blob_handles(ArenaMalloc *amalloc,
                                       Uint32 first, Uint32 last);
