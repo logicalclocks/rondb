@@ -1,0 +1,30 @@
+CREATE DATABASE rdrs2_time_values;
+USE rdrs2_time_values;
+CREATE TABLE t1 (k TIME NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES ('838:59:59', 1), ('-838:59:59', 2);
+===== '838:59:59' =====
+{"code":200,"operationId":"","data":{
+"v":1
+}} (200)
+{"data":[{"v":1}],"rows":1} (200)
+{"data":[{"v":1}],"rows":1} (200)
+===== '-838:59:59' =====
+{"code":200,"operationId":"","data":{
+"v":2
+}} (200)
+{"data":[{"v":2}],"rows":1} (200)
+{"data":[{"v":2}],"rows":1} (200)
+===== '839:00:00' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== '-839:00:00' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== '2000:00:00' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+USE test;
+DROP DATABASE rdrs2_time_values;
