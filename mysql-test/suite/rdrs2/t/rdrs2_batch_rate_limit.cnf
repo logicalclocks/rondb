@@ -1,0 +1,12 @@
+# The server with API keys applies the rate limits of the users, and the data
+# nodes enforce them.
+!include suite/rdrs2/my.cnf
+
+[cluster_config.ndbd.1.1]
+ActivateRateLimits=1
+
+[cluster_config.ndbd.2.1]
+ActivateRateLimits=1
+
+[rdrs.2.1]
+RateLimitEnable=true

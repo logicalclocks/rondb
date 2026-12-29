@@ -1,0 +1,82 @@
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_text (id INT NOT NULL PRIMARY KEY, v TEXT) ENGINE=ndbcluster;
+===== The operations on a row run in order, also over several rounds =====
+HTTP 200, operations: 400 x 200
+SELECT * FROM t1;
+id	v
+1	399
+DELETE FROM t1;
+===== Rows committed while row 2 is locked, useSingleTransaction false =====
+BEGIN;
+INSERT INTO t1 VALUES (2, 0);
+CALL count_and_rollback();
+HTTP 200, operations: 3 x 200
+committed
+2
+SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+COUNT(*)	MIN(v)	MAX(v)
+3	7	7
+DELETE FROM t1;
+===== Rows committed while row 2 is locked, useSingleTransaction true =====
+BEGIN;
+INSERT INTO t1 VALUES (2, 0);
+CALL count_and_rollback();
+HTTP 200, operations: 3 x 200
+committed
+0
+SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+COUNT(*)	MIN(v)	MAX(v)
+3	7	7
+DELETE FROM t1;
+===== The last of 400 inserts is a duplicate, useSingleTransaction true =====
+INSERT INTO t1 VALUES (400, 0);
+HTTP 409, NDB error 630
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+===== The last of 400 inserts is a duplicate, useSingleTransaction false =====
+HTTP 409, NDB error 630
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+400
+DELETE FROM t1;
+===== The last of 400 inserts is a duplicate, TEXT column =====
+INSERT INTO t_text VALUES (400, 'zero');
+HTTP 409, NDB error 630
+SELECT COUNT(*) FROM t_text;
+COUNT(*)
+1
+===== An update that finds no row does not roll back the others =====
+HTTP 200, operations: 1 x 200, 1 x 404, 1 x 200
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	7
+3	7
+DELETE FROM t1;
+===== Nor does an operation that is rejected before it runs =====
+HTTP 200, operations: 1 x 200, 1 x 400, 1 x 200
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	7
+3	7
+DELETE FROM t1;
+===== All batch endpoints take the field, and only as a boolean =====
+batchwrite with "true", 1 and true
+HTTP 400
+HTTP 400
+HTTP 200, operations: 3 x 200
+batch with "true", 1 and true
+HTTP 400
+HTTP 400
+HTTP 200, operations: 3 x 200
+batchdelete with "true", 1 and true
+HTTP 400
+HTTP 400
+HTTP 200, operations: 3 x 200
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+USE test;
+DROP DATABASE rdrs2_batch;

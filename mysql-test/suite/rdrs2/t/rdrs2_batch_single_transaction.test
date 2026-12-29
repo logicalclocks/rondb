@@ -1,0 +1,136 @@
+# RONDB-1205: useSingleTransaction in batch requests.
+#
+# With false, the default, the operations of a batch are independent of each
+# other. With true, or when a BLOB or TEXT column is written, they are one
+# transaction: they run in the order of the request, and an error other than a
+# missing row (404) rolls back all of them. An operation that is rejected
+# before it runs (400) does not.
+
+--source include/have_ndb.inc
+
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_text (id INT NOT NULL PRIMARY KEY, v TEXT) ENGINE=ndbcluster;
+
+--echo ===== The operations on a row run in order, also over several rounds =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite',
+      [ops('rdrs2_batch/t1', 'pk-insert', [1], 0),
+       map { ops('rdrs2_batch/t1', 'pk-update', [1], $_) } 1 .. 399],
+      useSingleTransaction => JSON::PP::true());
+EOF
+SELECT * FROM t1;
+DELETE FROM t1;
+
+# While the batch waits for the lock on row 2, the connection that has it
+# counts the rows of the batch that have committed. It then keeps the lock
+# until the operation has timed out (3 seconds in MTR).
+--disable_query_log
+delimiter |;
+CREATE PROCEDURE count_and_rollback()
+BEGIN
+  DO SLEEP(2);
+  SELECT COUNT(*) AS committed FROM t1 WHERE v = 7;
+  DO SLEEP(3);
+  ROLLBACK;
+END|
+delimiter ;|
+--enable_query_log
+--connect (locker,localhost,root,,rdrs2_batch)
+
+let $n = 1;
+while ($n <= 2)
+{
+  let $single = `SELECT ELT($n, 'false', 'true')`;
+  # A name without a dollar sign is an environment variable, for perl
+  let SINGLE_TRANSACTION = $single;
+  --echo ===== Rows committed while row 2 is locked, useSingleTransaction $single =====
+  --connection locker
+  BEGIN;
+  INSERT INTO t1 VALUES (2, 0);
+  send CALL count_and_rollback();
+  --connection default
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite', [ops('rdrs2_batch/t1', 'pk-insert', [1 .. 3], 7)],
+      useSingleTransaction => $ENV{SINGLE_TRANSACTION} eq 'true'
+                                ? JSON::PP::true() : JSON::PP::false());
+EOF
+  --connection locker
+  --reap
+  --connection default
+  SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+  DELETE FROM t1;
+  inc $n;
+}
+--disconnect locker
+
+--echo ===== The last of 400 inserts is a duplicate, useSingleTransaction true =====
+INSERT INTO t1 VALUES (400, 0);
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite', [ops('rdrs2_batch/t1', 'pk-insert', [1 .. 400], 7)],
+      useSingleTransaction => JSON::PP::true());
+EOF
+SELECT COUNT(*) FROM t1;
+
+--echo ===== The last of 400 inserts is a duplicate, useSingleTransaction false =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite', [ops('rdrs2_batch/t1', 'pk-insert', [1 .. 400], 7)],
+      useSingleTransaction => JSON::PP::false());
+EOF
+SELECT COUNT(*) FROM t1;
+DELETE FROM t1;
+
+--echo ===== The last of 400 inserts is a duplicate, TEXT column =====
+INSERT INTO t_text VALUES (400, 'zero');
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite', [ops('rdrs2_batch/t_text', 'pk-insert', [1 .. 400], 'seven')],
+      useSingleTransaction => JSON::PP::false());
+EOF
+SELECT COUNT(*) FROM t_text;
+
+--echo ===== An update that finds no row does not roll back the others =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite',
+      [ops('rdrs2_batch/t1', 'pk-write', [1], 7),
+       ops('rdrs2_batch/t1', 'pk-update', [2], 7),
+       ops('rdrs2_batch/t1', 'pk-write', [3], 7)],
+      useSingleTransaction => JSON::PP::true());
+EOF
+SELECT * FROM t1 ORDER BY id;
+DELETE FROM t1;
+
+--echo ===== Nor does an operation that is rejected before it runs =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+my @ops = ops('rdrs2_batch/t1', 'pk-write', [1 .. 3], 7);
+$ops[1]{body}{filters}[0]{column} = 'no_such_column';
+batch('batchwrite', \@ops, useSingleTransaction => JSON::PP::true());
+EOF
+SELECT * FROM t1 ORDER BY id;
+DELETE FROM t1;
+
+--echo ===== All batch endpoints take the field, and only as a boolean =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+foreach my $case ([ 'batchwrite', 'pk-write', 7 ],
+                  [ 'batch', 'pk-read' ],
+                  [ 'batchdelete', 'pk-delete' ]) {
+  my ($endpoint, $kind, $v) = @$case;
+  my $ops = [ops('rdrs2_batch/t1', $kind, [1 .. 3], $v)];
+  print "$endpoint with \"true\", 1 and true\n";
+  batch($endpoint, $ops, useSingleTransaction => 'true');
+  batch($endpoint, $ops, useSingleTransaction => 1);
+  batch($endpoint, $ops, useSingleTransaction => JSON::PP::true());
+}
+EOF
+SELECT COUNT(*) FROM t1;
+
+USE test;
+DROP DATABASE rdrs2_batch;

@@ -1,0 +1,37 @@
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+===== 3 inserts, row 2 is locked =====
+BEGIN;
+INSERT INTO t1 VALUES (2, 0);
+CALL rollback_later();
+HTTP 200, operations: 3 x 200
+SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+COUNT(*)	MIN(v)	MAX(v)
+3	7	7
+===== 3 deletes, row 2 is locked =====
+BEGIN;
+UPDATE t1 SET v = 8 WHERE id = 2;
+CALL rollback_later();
+HTTP 200, operations: 3 x 200
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+===== 1500 inserts, row 2 is locked =====
+BEGIN;
+INSERT INTO t1 VALUES (2, 0);
+CALL rollback_later();
+HTTP 200, operations: 1500 x 200
+SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+COUNT(*)	MIN(v)	MAX(v)
+1500	7	7
+===== 1500 deletes, row 2 is locked =====
+BEGIN;
+UPDATE t1 SET v = 8 WHERE id = 2;
+CALL rollback_later();
+HTTP 200, operations: 1500 x 200
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+USE test;
+DROP DATABASE rdrs2_batch;

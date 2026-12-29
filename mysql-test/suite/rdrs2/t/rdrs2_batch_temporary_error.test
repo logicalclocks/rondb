@@ -1,0 +1,46 @@
+# RONDB-1205: temporary errors in a batch delete. Error insert 5103 makes
+# every delete in the data nodes fail with 1218, send buffers overloaded.
+
+--source include/have_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_text (id INT NOT NULL PRIMARY KEY, v TEXT) ENGINE=ndbcluster;
+
+--echo ===== The error does not go away: one retry budget for the request =====
+# The pauses between the retries are 1 + 2 + 4 seconds for the request, and
+# not for each of its three rounds of 256 operations.
+--exec $NDB_MGM -e "all error 5103" > /dev/null
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+my $start = time;
+batch('batchdelete', [ops('rdrs2_batch/t1', 'pk-delete', [1 .. 600])]);
+my $seconds = time - $start;
+print $seconds < 14 ? "Gave up after one retry budget\n"
+                    : "Gave up after $seconds seconds, want 7\n";
+EOF
+--exec $NDB_MGM -e "all error 0" > /dev/null
+
+--echo ===== The error goes away: a batch in one transaction runs again =====
+# A table with a TEXT column means one transaction. Nothing has committed, so
+# the whole batch can run again.
+INSERT INTO t_text VALUES (1, 'one'), (2, 'two'), (3, 'three');
+--exec $NDB_MGM -e "all error 5103" > /dev/null
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+my $pid = fork();
+die "fork: $!\n" unless defined $pid;
+if ($pid == 0) {
+  sleep 2;
+  exec("$ENV{NDB_MGM} -e 'all error 0' > /dev/null 2>&1");
+  die "exec: $!\n";
+}
+batch('batchdelete', [ops('rdrs2_batch/t_text', 'pk-delete', [1 .. 3])]);
+waitpid($pid, 0);
+EOF
+SELECT COUNT(*) FROM t_text;
+
+USE test;
+DROP DATABASE rdrs2_batch;

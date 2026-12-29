@@ -522,6 +522,16 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestSingleTransactionWithoutRow` | An update that finds no row (404) does not roll back the others |
 | `TestSingleTransactionField` | The field in read, write and delete batches: accepted as a boolean, else 400 |
 
+The MTR suite `rdrs2` tests the same behaviour without Go (`./mtr --suite=rdrs2 <test>`). The tests send batches with `include/batch_request.pl`:
+
+| Test | Description |
+|------|-------------|
+| `rdrs2_batch_locked_row` | As `TestBatchRunsOnlyRolledBackRowsAgain` and `TestLargeBatchRunsOnlyRolledBackRowsAgain` |
+| `rdrs2_batch_single_transaction` | As the `TestSingleTransaction...` tests, and that an operation rejected with 400 before it runs does not roll back the others |
+| `rdrs2_batch_changed_table` | As `TestBatchFollowsChangedTable`, but the lock is held until the table is changed, so it does not depend on how long that takes |
+| `rdrs2_batch_temporary_error` | As `TestBatchHasOneRetryBudget` and `TestBatchInOneTransactionRunsAgain` (skipped without error inserts) |
+| `rdrs2_batch_rate_limit` | As `TestRateLimit` |
+
 ### Batchdelete Tests (`batchdelete/`)
 
 Tests for the `/0.1.0/batchdelete` endpoint. These tests follow a write-verify-delete-verify pattern to ensure proper deletion.
