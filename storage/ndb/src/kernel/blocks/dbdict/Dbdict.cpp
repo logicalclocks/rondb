@@ -16995,8 +16995,17 @@ void Dbdict::copyData_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
   D("copyData_parse");
 
   /**
-   * Nothing here...
+   * Each node copies only the fragments it is primary for, so a node that
+   * fails before commit leaves its share of the rows uncopied. Committing the
+   * new hash map would then make those rows unreachable by primary key.
+   * Roll back instead: the old fragments still hold every row until the
+   * delete phase, which runs after commit.
+   *
+   * Set at parse, on every node, to cover the whole prepare phase and a
+   * later master takeover.
    */
+  SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
+  trans_ptr.p->m_abort_on_node_fail_pre_commit = true;
 }
 
 bool Dbdict::copyData_subOps(Signal *signal, SchemaOpPtr op_ptr) {
