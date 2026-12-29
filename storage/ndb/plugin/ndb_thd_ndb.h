@@ -324,6 +324,10 @@ class Thd_ndb {
   uint global_schema_lock_count;
   uint global_schema_lock_error;
   uint schema_locks_count;  // Number of global schema locks taken by thread
+  // The GSL held by this thread was (also) taken for an exclusive MDL on a
+  // schema or tablespace and is recorded in the global Ndb_gsl_for_mdl_guard.
+  // Cleared when the GSL is finally released, whichever call releases it.
+  bool global_schema_lock_recorded{false};
   bool has_required_global_schema_lock(const char *func) const;
 
   /**
