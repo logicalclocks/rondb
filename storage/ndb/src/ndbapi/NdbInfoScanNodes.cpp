@@ -27,6 +27,9 @@
 #include "NdbInfoScanNodes.hpp"
 #include <kernel/GlobalSignalNumbers.h>
 #include <AttributeHeader.hpp>
+#include <DebuggerNames.hpp>
+#include <EventLogger.hpp>
+#include <RefConvert.hpp>
 #include <signaldata/DbinfoScan.hpp>
 #include <signaldata/NodeFailRep.hpp>
 #include <signaldata/TransIdAI.hpp>
@@ -305,10 +308,22 @@ int NdbInfoScanNodes::receive(void) {
         // ignore
         break;
 
-      default:
-        DBUG_PRINT("error", ("Got unexpected signal: %d", sig_number));
-        assert(false);
+      default: {
+        /**
+         * Not a signal of this scan. The block number of a client is reused
+         * by the next one that opens, so it can be a late signal to the
+         * previous client. It does not affect the scan: log what it was and
+         * who sent it, and continue waiting.
+         */
+        const Uint32 sender = sig->header.theSendersBlockRef;
+        g_eventLogger->warning(
+            "NdbInfo: ignored unexpected signal %d (%s), length %u, from "
+            "block %s (0x%x) in node %u, in the scan of table %u in node %u",
+            sig_number, getSignalName(sig_number), sig->getLength(),
+            getBlockName(refToMain(sender), "API"), refToBlock(sender),
+            refToNode(sender), m_table->getTableId(), m_node_id);
         break;
+      }
     }
   }
   assert(false);  // Should never come here
