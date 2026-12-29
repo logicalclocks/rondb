@@ -255,6 +255,19 @@ func NewBatchReadURLV2() string {
 	return url
 }
 
+// NewAdminURL is an endpoint for the administrator, e.g. "slow-scans" or
+// "ttl-purge/config".
+func NewAdminURL(path string) string {
+	conf := config.GetAll()
+	url := fmt.Sprintf("%s/%s/%s",
+		HostPort(conf.REST.ServerIP, conf.REST.ServerPort),
+		version.API_VERSION,
+		path,
+	)
+	appendURLProtocol(&url)
+	return url
+}
+
 func NewBatchWriteURL() string {
 	conf := config.GetAll()
 	url := fmt.Sprintf("%s/%s/%s",

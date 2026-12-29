@@ -76,7 +76,16 @@ namespace metadata {
 struct FeatureViewMetadata;
 }
 
+// Accepts ANY valid key, whatever its scopes and whoever owns it
 RS_Status authenticate_empty(const std::string &apiKey);
+/*
+Accepts only a valid key that may administer the cluster: it has the ADMIN
+scope and its owner is in the HOPS_ADMIN group, as Hopsworks requires on its
+own /admin endpoints. For endpoints whose effect or output is not limited to
+one project. Reads the scope and the group from RonDB on every call, so a
+revoked scope or role applies at once; not for the data path.
+*/
+RS_Status authenticate_admin(const std::string &apiKey);
 RS_Status authenticate(const std::string &apiKey, PKReadParams &params);
 RS_Status authenticate(const std::string &apiKey, const std::string_view & db);
 RS_Status authenticate(const std::string &apiKey,

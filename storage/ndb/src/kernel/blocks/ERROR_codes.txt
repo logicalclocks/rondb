@@ -300,7 +300,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       N x 100 ms.  For the close check of K3 (ronsql_release_plan.md
       B2.7): a closing query takes its ready CTEs out of CTE_READY, and the
       walk must stop at its next slice.  While set; cleared by the test.
-Next DBLQH 5174
+Next DBLQH 5175
 Next DBDICT 6230
 Next DBDIH 7251
 Next DBTC 8135
@@ -681,6 +681,12 @@ Error insertions used to test ACCKEYCONF/ABORT interleaving
       (ndb.ndb_query_thread_read_miss, RONDB-1178). Set in the LDM
       blocks, read by the query blocks through m_curr_lqh. Stays set
       until cleared with error 0. (5155-5172 are used in 26.10.)
+
+5174: Charge 4 seconds of rate usage for each operation and scanned row,
+      instead of a few microseconds (update_rate_usage). Used to reach
+      the rate usage of hours of traffic with a few hundred operations
+      (ndb_quota.ndb_quota_rate_accumulation). Needs ActivateRateLimits.
+      Stays set until cleared with error 0.
 
 5118: Escalate a replica-rowid-mismatch rejection (error 1245, TTL error 899
       hardening) to ndbabort on the detecting replica (autotest hard stop
@@ -1223,7 +1229,7 @@ CTa = create table, ATr = alter trigger, and so on
 6125: Fail parse (err=9125) in ATr
 6126: Fail parse (err=9126) in BIn
 
-6131: Fail prepare (err=9131) in CTa, DTa, ATa
+6131: Fail prepare (err=9131) in CTa, DTa, ATa, DFg (drop filegroup)
 
 # these have no natural failures in DBDICT
 # use 8033, 4003, 8034 instead

@@ -29,6 +29,7 @@ extern "C" {
 
 // API Key table
 typedef struct HopsworksAPIKey {
+  int id;
   char secret[API_KEY_SECRET_SIZE];
   char salt[API_KEY_SALT_SIZE];
   char name[API_KEY_NAME_SIZE];
@@ -57,6 +58,13 @@ typedef struct HopsworksProject {
  * Find api key row for given secret
  */
 RS_Status find_api_key(const char *prefix, HopsworksAPIKey *api_key);
+
+/**
+ * Whether the api key with this prefix may administer the cluster: the key
+ * has the ADMIN scope and its owner is in the HOPS_ADMIN group. Always read
+ * from the database. Does NOT verify the secret or the expiry of the key.
+ */
+RS_Status find_api_key_is_admin(const char *prefix, bool *is_admin);
 
 #ifdef __cplusplus
 }  // extern "C"

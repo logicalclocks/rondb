@@ -1,0 +1,71 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# Rate usage must not accumulate in a database that has no rate limit.
+#
+# DBLQH charges each operation to the quota of its database, and the sum is
+# cleared when it is reported to DBTC. Without a rate limit it is not reported
+# regularly, so it kept growing until something else caused a report: a changed
+# memory usage, a new table in the database or a changed quota. DBTC stopped the
+# node if that report had 100 seconds of usage or more.
+#
+# Error insert 5174 charges 4 seconds for each operation. Writes are charged in
+# all replicas, so 400 rows are about 100 rows and 400 seconds in each of the 4
+# LDM threads of both data nodes. The suite sets ActivateRateLimits, without it
+# nothing is charged.
+#
+# The quotas in part 1 and 2 have no memory limit, to not get any reports of
+# changed memory usage while the rows are inserted.
+
+--echo #
+--echo # 1. Create a table after a lot of traffic without a rate limit.
+--echo #
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db1 --max-transaction-size=1000"
+--exec $NDB_MGM -e "ALL ERROR 5174" > /dev/null
+
+INSERT INTO quota_db1.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT n, 'x' FROM seq;
+
+# A table that is connected to a quota always causes a report in all data nodes.
+CREATE TABLE quota_db1.t2 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+SELECT COUNT(*) FROM quota_db1.t1;
+
+--echo #
+--echo # 2. Add a rate limit after a lot of traffic without a rate limit.
+--echo #
+INSERT INTO quota_db1.t2 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT n, 'x' FROM seq;
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER quota_db1 --rate-per-sec=100000"
+
+# The database must not be throttled for what it used before.
+let $table = quota_db1.t2;
+let $first_key = 1000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db1.t1;
+DROP TABLE quota_db1.t2;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db1"
+DROP DATABASE quota_db1;
+
+--echo #
+--echo # 3. Verify that the error insert works, using a rate limit.
+--echo #
+# Part 1 and 2 pass also if nothing is charged at all. Here one operation uses
+# far more than the rate limit allows, so the inserts are soon rejected.
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(100)) ENGINE=NDB;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db2 --rate-per-sec=1000"
+--exec $NDB_MGM -e "ALL ERROR 5174" > /dev/null
+
+let $table = quota_db2.t1;
+let $first_key = 1;
+let $num_rows = 200;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--exec $NDB_MGM -e "ALL ERROR 0" > /dev/null
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db2"
+DROP DATABASE quota_db2;

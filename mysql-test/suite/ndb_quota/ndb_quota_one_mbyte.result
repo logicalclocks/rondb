@@ -1,0 +1,21 @@
+#
+# 1. The quota is created on a database with a small table.
+#
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+quota_db1.t1: all 100 rows of size 1 were inserted
+DATABASE QUOTA SET successfully executed
+quota_db1.t1: rows of size 19000 were inserted until the quota was reached
+DROP TABLE quota_db1.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db1;
+#
+# 2. The quota is created before the database.
+#
+DATABASE QUOTA SET successfully executed
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+quota_db2.t1: rows of size 19000 were inserted until the quota was reached
+DROP TABLE quota_db2.t1;
+DATABASE QUOTA DROP successfully executed
+DROP DATABASE quota_db2;

@@ -38,17 +38,6 @@ select * from t1 where uk = 1;
 pk	uk	v
 1	1	1
 rollback;
-# t1: the unique index row of an insert commits before the base
-# row (error insert 5160 delays COMMIT of user table operations).
-# Reading in that window gives a temporary error, not "no row".
-begin;
-insert into t1 values (3,3,3);
-commit;
-select * from t1 where uk = 3;
-ERROR HY000: Got temporary error 627 'Unique index base row read raced with its commit, retry the transaction' from NDBCLUSTER
-select * from t1 where uk = 3;
-pk	uk	v
-3	3	3
 # t1: a committed delete is a plain "no row", not a temporary error
 delete from t1 where pk = 2;
 select * from t1 where uk = 2;
@@ -86,17 +75,6 @@ select * from t2 where uk = 1;
 pk	uk	v
 1	1	1
 rollback;
-# t2: the unique index row of an insert commits before the base
-# row (error insert 5160 delays COMMIT of user table operations).
-# Reading in that window gives a temporary error, not "no row".
-begin;
-insert into t2 values (3,3,3);
-commit;
-select * from t2 where uk = 3;
-ERROR HY000: Got temporary error 627 'Unique index base row read raced with its commit, retry the transaction' from NDBCLUSTER
-select * from t2 where uk = 3;
-pk	uk	v
-3	3	3
 # t2: a committed delete is a plain "no row", not a temporary error
 delete from t2 where pk = 2;
 select * from t2 where uk = 2;

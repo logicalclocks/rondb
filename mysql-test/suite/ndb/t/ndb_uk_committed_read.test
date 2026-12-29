@@ -8,6 +8,7 @@
 #
 # When the base row's commit has not been applied yet although its index row
 # is committed, the read reports temporary error 627 instead of "no row".
+# That needs an error insert and is tested in ndb_uk_committed_read_race.
 #
 # Covered for a READ_BACKUP table (suite default) and a non READ_BACKUP
 # table, since the base row read may choose a backup replica for the former.
@@ -42,4 +43,3 @@ select pk, uk from t3 where uk = 2;
 
 connection con1;
 drop table t1, t2, t3;
---remove_file $NDB_TOOLS_OUTPUT
