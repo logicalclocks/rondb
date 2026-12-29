@@ -667,6 +667,14 @@ bool Ndb_global_schema_lock_guard::unlock() {
     thd_ndb->global_schema_lock_trans = nullptr;
     thd_ndb->global_schema_lock_count = 0;
 
+    // The GSL is released here and not by ndbcluster_global_schema_unlock(), so
+    // clear the record of a schema or tablespace MDL taken while holding it
+    // (the metadata sync does that) in the same way.
+    if (thd_ndb->global_schema_lock_recorded) {
+      ndb_gsl_for_mdl_guard.gsl_released();
+      thd_ndb->global_schema_lock_recorded = false;
+    }
+
     NdbError ndb_error;
     if (!gsl_unlock_ext(ndb, trans, ndb_error)) {
       ndb_log_warning("Failed to release global schema lock, error: (%d)%s",
