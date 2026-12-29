@@ -302,7 +302,7 @@ TEST_F(ReconnectTest, ContendedConnectionMutexStaysHealthy) {
  */
 TEST_F(ReconnectTest, StopReconnectingStopsConnectInProgress) {
   RDRSRonDBConnection *connection =
-    new RDRSRonDBConnection("localhost:1", 0, 60, 1);
+    new RDRSRonDBConnection("localhost:1", 0, 60, 1, "", false);
   std::atomic<bool> done{false};
   RS_Status status = RS_OK;
   std::thread connector([&]() {
