@@ -121,7 +121,9 @@ RS_Status add_data_connection(const char *connection_string,
                               unsigned int *node_ids,
                               unsigned int node_ids_len,
                               unsigned int connection_retries,
-                              unsigned int connection_retry_delay_in_sec);
+                              unsigned int connection_retry_delay_in_sec,
+                              const char *tls_search_path,
+                              bool mgm_tls_strict);
 
 /**
  * Connect to RonDB Cluster containing metadata
@@ -131,7 +133,9 @@ RS_Status add_metadata_connection(const char *connection_string,
                                   unsigned int *node_ids,
                                   unsigned int node_ids_len,
                                   unsigned int connection_retries,
-                                  unsigned int connection_retry_delay_in_sec);
+                                  unsigned int connection_retry_delay_in_sec,
+                                  const char *tls_search_path,
+                                  bool mgm_tls_strict);
 
 /**
  * Set operation retry properties

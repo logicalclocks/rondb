@@ -147,6 +147,9 @@ class RDRSRonDBConnectionPool {
    *   in case of failure.
    * @param connection_retry_delay_in_sec The delay in seconds between
    *   connection retry attempts.
+   * @param tls_search_path Directories with the TLS key and certificate, or
+   *   an empty string to connect without TLS.
+   * @param mgm_tls_strict Fail if the management server connection has no TLS.
    *
    * @return RS_Status A struct representing the status of the operation:
    *
@@ -157,7 +160,9 @@ class RDRSRonDBConnectionPool {
                            Uint32 *node_ids,
                            Uint32 node_ids_len,
                            Uint32 connection_retries,
-                           Uint32 connection_retry_delay_in_sec);
+                           Uint32 connection_retry_delay_in_sec,
+                           const char *tls_search_path,
+                           bool mgm_tls_strict);
 
   /**
    * @brief Adds a connection to the RonDB Cluster.
@@ -177,6 +182,9 @@ class RDRSRonDBConnectionPool {
    *   case of failure.
    * @param connection_retry_delay_in_sec The delay in seconds between
    *   connection retry attempts.
+   * @param tls_search_path Directories with the TLS key and certificate, or
+   *   an empty string to connect without TLS.
+   * @param mgm_tls_strict Fail if the management server connection has no TLS.
    *
    * @return RS_Status A struct representing the status of the operation:
    *
@@ -187,7 +195,9 @@ class RDRSRonDBConnectionPool {
                                 Uint32 *node_ids,
                                 Uint32 node_ids_len,
                                 Uint32 connection_retries,
-                                Uint32 connection_retry_delay_in_sec);
+                                Uint32 connection_retry_delay_in_sec,
+                                const char *tls_search_path,
+                                bool mgm_tls_strict);
   /**
    * @brief Get ndb object for data operation
    *

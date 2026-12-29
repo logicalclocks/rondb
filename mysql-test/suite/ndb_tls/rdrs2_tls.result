@@ -1,0 +1,11 @@
+# Without a TLS search path the management server turns it away
+Pattern "TLS Required" found
+# Neither does a directory without a certificate help, and the error names it
+Pattern "SSL CTX required. TLSSearchPath: .*/tmp" found
+# MgmTLS strict without a search path is a mistake in the config
+Pattern "MgmTLS strict needs a TLSSearchPath" found
+# With the certificate it starts, and all its links are encrypted
+SELECT COUNT(*) AS not_encrypted
+FROM ndbinfo.transporters WHERE status = 'CONNECTED' AND encrypted = 0;
+not_encrypted
+0
