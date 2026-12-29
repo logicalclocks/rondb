@@ -1,0 +1,17 @@
+# Bug#58277: an ordered index is dropped while it is used by scans
+#
+# Runs testDict -n Bug58277. Four threads scan through an index and update or
+# delete the rows, while another one drops the index. That is done five times.
+# The data nodes must not crash or leak resources, and the threads must not get
+# any unexpected errors.
+#
+# The scan threads look up the index again before each scan. If that happens
+# while the drop of the index is not committed yet, getIndex() fails with error
+# 785, else with 4243 (index not found).
+
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n Bug58277 T1;
+--source suite/ndb/include/run_ndbapitest.inc

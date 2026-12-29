@@ -1,0 +1,8 @@
+!include suite/ndb/my.cnf
+
+[mysqld]
+# The test program creates its table in TEST_DB with the NDB API. The metadata
+# check could find it, create the database TEST_DB in the MySQL server and
+# create an event for the table. Nothing drops the database, and the test
+# program checks that no schema resources are left in the data nodes.
+ndb_metadata_check = false

@@ -8781,6 +8781,7 @@ static int runBug58277scanop(NDBT_Context *ctx, NDBT_Step *step,
     const NdbDictionary::Index *pInd = 0;
     {
       int x[] = {
+          785,  // Schema object is busy, the drop of the index is not committed
           4243  // Index not found
       };
       pDic->invalidateIndex(indname, tabname);
