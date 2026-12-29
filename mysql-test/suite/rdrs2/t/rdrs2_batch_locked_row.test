@@ -1,0 +1,72 @@
+# RONDB-1205: one row of a batch write or delete is locked, and its operation
+# times out. Only that operation runs again: the other rows have committed,
+# and an insert or delete of them a second time would fail.
+#
+# The batch of 1500 rows runs in several rounds of MaxOperationsPerNdbExecute
+# (256), and has more rows than an Ndb object can have transactions (1024).
+# The locked row runs again together with the next rows.
+
+--source include/have_ndb.inc
+
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+
+# Keeps the row locks of the connection for longer than an operation waits
+# for one: TransactionDeadlockDetectionTimeout, 3 seconds in MTR.
+--disable_query_log
+delimiter |;
+CREATE PROCEDURE rollback_later()
+BEGIN
+  DO SLEEP(5);
+  ROLLBACK;
+END|
+delimiter ;|
+--enable_query_log
+
+--connect (locker,localhost,root,,rdrs2_batch)
+
+let $n = 1;
+while ($n <= 2)
+{
+  let $size = `SELECT ELT($n, 3, 1500)`;
+  # A name without a dollar sign is an environment variable, for perl
+  let BATCH_SIZE = $size;
+
+  --echo ===== $size inserts, row 2 is locked =====
+  --connection locker
+  BEGIN;
+  INSERT INTO t1 VALUES (2, 0);
+  send CALL rollback_later();
+  --connection default
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite',
+      [ops('rdrs2_batch/t1', 'pk-insert', [1 .. $ENV{BATCH_SIZE}], 7)]);
+EOF
+  --connection locker
+  --reap
+  --connection default
+  SELECT COUNT(*), MIN(v), MAX(v) FROM t1;
+
+  --echo ===== $size deletes, row 2 is locked =====
+  --connection locker
+  BEGIN;
+  UPDATE t1 SET v = 8 WHERE id = 2;
+  send CALL rollback_later();
+  --connection default
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchdelete',
+      [ops('rdrs2_batch/t1', 'pk-delete', [1 .. $ENV{BATCH_SIZE}])]);
+EOF
+  --connection locker
+  --reap
+  --connection default
+  SELECT COUNT(*) FROM t1;
+  inc $n;
+}
+
+--disconnect locker
+USE test;
+DROP DATABASE rdrs2_batch;

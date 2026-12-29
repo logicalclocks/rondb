@@ -96,8 +96,10 @@ RS_Status BatchWriteOperations::allocate_key_ops(ArenaMalloc* amalloc, Uint32 nu
  * Reads the write columns from the request and looks up the column dictionary objects.
  * Also detects BLOB/TEXT columns and allocates blob handle arrays.
  */
-RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc) {
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc,
+                                                    Uint32 first,
+                                                    Uint32 last) {
+  for (Uint32 i = first; i < last; i++) {
     WriteKeyOperation *key_op = &m_key_ops[i];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -202,7 +204,8 @@ RS_Status BatchWriteOperations::setup_write_columns(ArenaMalloc *amalloc) {
  * @return status
  */
 RS_Status BatchWriteOperations::setup_write_operations(ArenaMalloc *amalloc) {
-  for (Uint32 opIdx = m_first_key; opIdx < m_last_key; opIdx++) {
+  for (Uint32 n = 0; n < m_num_round_ops; n++) {
+    const Uint32 opIdx = m_round_ops[n];
     WriteKeyOperation *key_op = &m_key_ops[opIdx];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -247,6 +250,8 @@ RS_Status BatchWriteOperations::setup_write_operations(ArenaMalloc *amalloc) {
     if (unlikely(m_single_transaction)) {
       trans = m_key_ops[0].m_ndbTransaction;
       require(trans);
+    } else if (unlikely(trans == nullptr)) {
+      continue;  // Could not start, finish_operations() runs it again
     }
 
     DEB_NDB_WRITE("tuple op: op[%u], type: %u, num_write_columns: %u, has_blobs: %d",
@@ -387,7 +392,8 @@ RS_Status BatchWriteOperations::perform_operation(
   RS_BufferChain &resp_chain,
   Ndb *ndb_object,
   const char *rate_limit_identity,
-  Uint32 rate_limit_identity_len) {
+  Uint32 rate_limit_identity_len,
+  bool use_single_transaction) {
 
   DEB_NDB_WRITE("init_batch_operations");
   RS_Status status = init_batch_operations(
@@ -395,59 +401,30 @@ RS_Status BatchWriteOperations::perform_operation(
     numOperations,
     is_batch,
     reqBuffer,
-    ndb_object);
+    ndb_object,
+    use_single_transaction);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_WRITE("setup_write_columns");
-  status = setup_write_columns(amalloc);
+  status = setup_write_columns(amalloc, 0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_WRITE("setup_primary_keys");
-  status = setup_primary_keys();
+  status = setup_primary_keys(0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
-  m_first_key = 0;
-  m_last_key = 0;
-  Uint32 last_key = 0;
-  static const Uint32 min_keys_for_last_loop = 50;
-  while (m_last_key < m_numOperations) {
-    Uint32 numOps = m_numOperations;
-    Uint32 start = m_first_key;
-    Uint32 max_keys = globalConfigs.internal.maxOperationsPerNdbExecute;
-    Uint32 keys_this_loop = std::min(max_keys, (numOps - start));
-    last_key += keys_this_loop;
-    Uint32 remaining_keys = numOps - last_key;
-    if (last_key < numOps && remaining_keys < min_keys_for_last_loop) {
-      last_key += remaining_keys;
-    }
-    m_last_key = last_key;
-
-    DEB_NDB_WRITE("setup_transactions");
-    status = setup_transactions(rate_limit_identity, rate_limit_identity_len);
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_WRITE("setup_write_operations");
-    status = setup_write_operations(amalloc);
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_WRITE("execute");
-    status = execute();
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    m_first_key = m_last_key;
-    m_num_sent_operations = 0;
+  DEB_NDB_WRITE("run_operations");
+  status = run_operations(amalloc, rate_limit_identity,
+                          rate_limit_identity_len);
+  if (unlikely(status.http_code != SUCCESS)) {
+    handle_ndb_error(status);
+    return status;
   }
   DEB_NDB_WRITE("create_response");
   status = create_response(resp_chain);

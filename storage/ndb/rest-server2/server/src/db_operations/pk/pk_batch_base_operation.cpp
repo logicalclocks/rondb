@@ -28,9 +28,12 @@
 #include "src/error_strings.h"
 #include "src/rdrs_const.h"
 #include "src/rdrs_dal.h"
+#include "src/retry_handler.hpp"
 #include "src/status.hpp"
 #include "my_compiler.h"
 
+#include <algorithm>
+#include <cmath>
 #include <list>
 #include <tuple>
 #include <string>
@@ -65,25 +68,45 @@ BaseBatchOperations::init_batch_operations(ArenaMalloc *amalloc,
                                            Uint32 numOps,
                                            bool is_batch,
                                            RS_Buffer *reqBuffer,
-                                           Ndb *ndb_object) {
-  RS_Status status = RS_OK;
+                                           Ndb *ndb_object,
+                                           bool use_single_transaction) {
   m_isSuccess = false;
   m_isBatch = is_batch;
   m_ndb_object = ndb_object;
+  m_reqBuffer = reqBuffer;
   m_numOperations = numOps;
   m_num_sent_operations = 0;
-  m_single_transaction = globalConfigs.rest.useSingleTransaction;
+  m_single_transaction = use_single_transaction;
   m_user_rate_limits = globalConfigs.rateLimit.enable;
 
   // Allocate key operations array (derived class handles the type)
-  status = allocate_key_ops(amalloc, numOps);
+  RS_Status status = allocate_key_ops(amalloc, numOps);
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
   }
-
   for (Uint32 i = 0; i < numOps; i++) {
+    get_key_op(i)->m_num_retries = 0;
+  }
+  return init_operations(amalloc, 0, numOps);
+}
+
+/*
+ * Looks up the tables and columns of the operations from first up to, not
+ * including, last. Runs again for an operation whose table has changed, see
+ * reload_changed_tables().
+ */
+RS_Status BaseBatchOperations::init_operations(ArenaMalloc *amalloc,
+                                               Uint32 first,
+                                               Uint32 last) {
+  RS_Status status = RS_OK;
+  RS_Buffer *reqBuffer = m_reqBuffer;
+  Ndb *ndb_object = m_ndb_object;
+  for (Uint32 i = first; i < last; i++) {
     BaseKeyOperation *key_op = get_key_op(i);
     key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
+    new (&key_op->m_op_error) NdbError();
+    key_op->m_run_again = false;
     key_op->m_blob_handles = nullptr;
     PKRRequest *req = new (&key_op->m_req) PKRRequest(&reqBuffer[i]);
     if (unlikely(ndb_object->setCatalogName(req->DB()) != 0)) {
@@ -312,8 +335,8 @@ BaseBatchOperations::init_batch_operations(ArenaMalloc *amalloc,
   return status;
 }
 
-RS_Status BaseBatchOperations::setup_primary_keys() {
-  for (Uint32 opIdx = 0; opIdx < m_numOperations; opIdx++) {
+RS_Status BaseBatchOperations::setup_primary_keys(Uint32 first, Uint32 last) {
+  for (Uint32 opIdx = first; opIdx < last; opIdx++) {
     BaseKeyOperation *key_op = get_key_op(opIdx);
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -341,21 +364,27 @@ RS_Status BaseBatchOperations::setup_primary_keys() {
   return RS_OK;
 }
 
-RS_Status BaseBatchOperations::set_user_id(BaseKeyOperation *key_op,
-                                           const char *rate_limit_identity,
-                                           Uint32 rate_limit_identity_len) {
+/* When it fails, the transaction is closed and its error is in m_op_error. */
+bool BaseBatchOperations::set_user_id(BaseKeyOperation *key_op,
+                                      const char *rate_limit_identity,
+                                      Uint32 rate_limit_identity_len) {
+  if (!m_user_rate_limits || rate_limit_identity == nullptr) {
+    return true;
+  }
   /**
    * RONDB-978: the rate limit identity is already the complete
    * {project}_{username} string resolved from the API key cache.
    */
-  if (key_op->m_ndbTransaction->setUserId(rate_limit_identity,
-                                          rate_limit_identity_len) != 0) {
-    m_ndb_object->closeTransaction(key_op->m_ndbTransaction);
-    key_op->m_ndbTransaction = nullptr;
-    return RS_RONDB_SERVER_ERROR(m_ndb_object->getNdbError(), 
-      std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
+  NdbTransaction *trans = key_op->m_ndbTransaction;
+  if (likely(trans->setUserId(rate_limit_identity,
+                              rate_limit_identity_len) == 0)) {
+    return true;
   }
-  return RS_OK;
+  /* The error is set in the transaction, not in the Ndb object */
+  key_op->m_op_error = trans->getNdbError();
+  m_ndb_object->closeTransaction(trans);
+  key_op->m_ndbTransaction = nullptr;
+  return false;
 }
 
 RS_Status BaseBatchOperations::setup_transactions(
@@ -371,8 +400,8 @@ RS_Status BaseBatchOperations::setup_transactions(
       return RS_OK;
     }
     BaseKeyOperation *first_key_op = nullptr;
-    for (Uint32 i = m_first_key; i < m_last_key; i++) {
-      first_key_op = get_key_op(i);
+    for (Uint32 n = 0; n < m_num_round_ops; n++) {
+      first_key_op = get_key_op(m_round_ops[n]);
       req = &first_key_op->m_req;
       if (req->IsInvalidOp()) {
         first_key_op = nullptr;
@@ -391,16 +420,15 @@ RS_Status BaseBatchOperations::setup_transactions(
         return RS_RONDB_SERVER_ERROR(m_ndb_object->getNdbError(),
           std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
       }
-      if (m_user_rate_limits && rate_limit_identity != nullptr) {
-        RS_Status status = set_user_id(key_op, rate_limit_identity, rate_limit_identity_len);
-        if (unlikely(status.http_code != SUCCESS)) {
-          return status;
-        }
+      if (unlikely(!set_user_id(key_op, rate_limit_identity,
+                                rate_limit_identity_len))) {
+        return RS_RONDB_SERVER_ERROR(key_op->m_op_error,
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
       }
     }
   } else {
-    for (Uint32 i = m_first_key; i < m_last_key; i++) {
-      BaseKeyOperation *key_op = get_key_op(i);
+    for (Uint32 n = 0; n < m_num_round_ops; n++) {
+      BaseKeyOperation *key_op = get_key_op(m_round_ops[n]);
       req = &key_op->m_req;
       if (req->IsInvalidOp()) {
         continue;
@@ -411,21 +439,37 @@ RS_Status BaseBatchOperations::setup_transactions(
         buf,
         sizeof(tmp));
       if (unlikely(key_op->m_ndbTransaction == nullptr)) {
-        return RS_RONDB_SERVER_ERROR(m_ndb_object->getNdbError(),
-            std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
+        key_op->m_op_error = m_ndb_object->getNdbError();
+      } else if (likely(set_user_id(key_op, rate_limit_identity,
+                                    rate_limit_identity_len))) {
+        continue;
       }
-      if (m_user_rate_limits && rate_limit_identity != nullptr) {
-        /**
-         * We need to concatenate database name and username here
-         */
-        RS_Status status = set_user_id(key_op, rate_limit_identity, rate_limit_identity_len);
-        if (unlikely(status.http_code != SUCCESS)) {
-          return status;
-        }
+      if (key_op->m_op_error.status != NdbError::TemporaryError) {
+        return RS_RONDB_SERVER_ERROR(key_op->m_op_error,
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_START_FAILED)));
       }
+      /* The operations that have a transaction run now. The others of the
+       * round have this error, and run again in the next one. */
+      for (Uint32 k = n + 1; k < m_num_round_ops; k++) {
+        get_key_op(m_round_ops[k])->m_op_error = key_op->m_op_error;
+      }
+      return RS_OK;
     }
   }
   return RS_OK;
+}
+
+/* The error of an operation that fails the request */
+static RS_Status operation_error(PKRRequest *req, const NdbError &error) {
+  const std::string message = std::string("SubOperation ") +
+    std::string(req->OperationId()
+                ? req->OperationId()
+                : "(Unidentified Operation)") +
+    std::string(" failed");
+  if (error.classification == NdbError::ConstraintViolation) {
+    return RS_RONDB_CONFLICT_ERROR(error, message);
+  }
+  return RS_RONDB_SERVER_ERROR(error, message);
 }
 
 RS_Status BaseBatchOperations::execute() {
@@ -438,45 +482,329 @@ RS_Status BaseBatchOperations::execute() {
     }
     /*
      * Batches larger than internal.maxOperationsPerNdbExecute are prepared
-     * and executed in chunks (see the perform_operation loop in the derived
-     * classes). All chunks share this one transaction, so intermediate
-     * chunks must execute with NoCommit and only the final chunk commits.
-     * Calling execute(Commit) again on an already committed transaction
-     * fails (with an empty NdbError).
+     * and executed in chunks (see run_operations()). All chunks share this
+     * one transaction, so every chunk executes with NoCommit, and the
+     * commit follows the last one.
      */
-    bool last_chunk = (m_last_key >= m_numOperations);
-    NdbTransaction::ExecType exec_type = get_single_transaction_exec_type();
-    if (exec_type == NdbTransaction::Commit && !last_chunk) {
-      exec_type = NdbTransaction::NoCommit;
-    }
-    if (m_num_sent_operations == 0 &&
-        !(last_chunk && exec_type == NdbTransaction::Commit)) {
+    if (m_num_sent_operations > 0) {
+      // Use AO_IgnoreError to allow transaction to continue even if some
+      // operations find no row (626 NoDataFound), which create_response()
+      // reports for each of them.
+      if (unlikely(trans->execute(NdbTransaction::NoCommit,
+                                  NdbOperation::AO_IgnoreError) != 0)) {
+        return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
       /*
-       * Nothing new to execute in this chunk and no final commit needed.
-       * The final commit must run even with zero newly prepared operations
-       * (e.g. the last chunk contains only invalid operations) so that
-       * operations from earlier NoCommit chunks are committed.
+       * AO_IgnoreError ignores all other errors too, such as a duplicate
+       * insert or REDO log overload. These fail the entire transaction.
+       * Nothing is committed yet, since the last chunk does not execute with
+       * Commit: fail the request, which rolls back the transaction. When the
+       * error is temporary, all of it runs again. The first error counts, as
+       * the later ones can be a consequence of it.
        */
-      return RS_OK;
+      for (Uint32 n = 0; n < m_num_round_ops; n++) {
+        BaseKeyOperation *op = get_key_op(m_round_ops[n]);
+        if (op->m_ndbOperation == nullptr) {
+          continue;  // Invalid operation
+        }
+        const NdbError &error = op->m_ndbOperation->getNdbError();
+        if (unlikely(error.code != 0 &&
+                     error.classification != NdbError::NoDataFound)) {
+          return operation_error(&op->m_req, error);
+        }
+      }
     }
-    // Use AO_IgnoreError to allow transaction to continue even if some
-    // operations fail (e.g., 626 NoDataFound). Each operation's error
-    // is checked individually in create_response().
-    if (unlikely(trans->execute(exec_type,
-                                NdbOperation::AO_IgnoreError) != 0)) {
-      return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
-        std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+    /*
+     * The commit must run even when the last chunk has no operation to
+     * execute (e.g. it contains only invalid operations), so that the
+     * operations of earlier chunks are committed.
+     */
+    if (m_next_op >= m_numOperations &&
+        get_single_transaction_exec_type() == NdbTransaction::Commit) {
+      if (unlikely(trans->execute(NdbTransaction::Commit,
+                                  NdbOperation::AO_IgnoreError) != 0)) {
+        return RS_RONDB_SERVER_ERROR(trans->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
+      m_rerun_repeats_work = true;
     }
-  } else if (m_num_sent_operations > 0) {
-    if (m_ndb_object->sendPollNdb(
-        WAITFOR_RESPONSE_TIMEOUT, m_num_sent_operations) <
-          (int)m_num_sent_operations) {
-      return RS_RONDB_SERVER_ERROR(
-        m_ndb_object->getNdbError(),
-        std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+  } else {
+    /* The first poll sends the operations. It returns fewer than all of them
+     * when some complete without being sent, because their data node is
+     * stopping: poll again for the rest. Only a poll that times out with
+     * nothing done is an error. */
+    Uint32 outstanding = m_num_sent_operations;
+    while (outstanding > 0) {
+      const int completed = m_ndb_object->sendPollNdb(
+        WAITFOR_RESPONSE_TIMEOUT, (int)outstanding);
+      if (unlikely(completed <= 0)) {
+        m_rerun_repeats_work = true;
+        return RS_RONDB_SERVER_ERROR(
+          m_ndb_object->getNdbError(),
+          std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+      }
+      outstanding -= std::min(outstanding, (Uint32)completed);
     }
   }
   return RS_OK;
+}
+
+static RS_Status execute_error(const NdbError &error) {
+  return RS_RONDB_SERVER_ERROR(error,
+    std::string(rdrsErrorMessage(ERROR_TRANSACTION_EXEC_FAILED)));
+}
+
+/* The pause before a retry in ms, see ExponentialDelayWithJitter() */
+static double retry_pause(Uint32 retry) {
+  return DATA_CONN_OP_RETRY_INITIAL_DELAY_IN_MS * pow(2, retry);
+}
+
+/*
+ * Runs the operations of the batch in rounds of MaxOperationsPerNdbExecute.
+ *
+ * In single transaction mode all rounds share one transaction. Otherwise the
+ * batch is a set of independent operations with a transaction each: some
+ * commit, some fail for good and some are rolled back by a temporary error.
+ * Only the last kind runs again, in the next round. The same goes for an
+ * operation whose transaction could not start and for one whose table has
+ * changed since the batch started. While these are fewer than half a round,
+ * the next operations of the batch join them, so a few locked rows do not
+ * hold up the rest.
+ *
+ * An operation has DATA_CONN_OP_RETRY_COUNT retries. The pauses before the
+ * retries of all operations add up to no more than those of one operation
+ * that uses all its retries, however many operations the batch has. When
+ * either is used up, the request fails with the error of that operation and
+ * the rest of the batch does not run.
+ */
+RS_Status BaseBatchOperations::run_operations(
+  ArenaMalloc *amalloc,
+  const char *rate_limit_identity,
+  Uint32 rate_limit_identity_len) {
+  m_round_ops = amalloc->alloc<Uint32>(m_numOperations);
+  if (unlikely(m_round_ops == nullptr)) {
+    return RS_SERVER_ERROR(
+      std::string(rdrsErrorMessage(ERROR_MEMORY_ALLOCATION_FAILURE)));
+  }
+  m_num_round_ops = 0;
+  m_next_op = 0;
+  const Uint32 half_round =
+    globalConfigs.internal.maxOperationsPerNdbExecute / 2;
+  double pause_left = 0;
+  for (Uint32 i = 1; i <= DATA_CONN_OP_RETRY_COUNT; i++) {
+    pause_left += retry_pause(i);
+  }
+  while (m_num_round_ops > 0 || m_next_op < m_numOperations) {
+    if (likely(m_num_round_ops < half_round)) {
+      add_next_operations();
+    }
+    m_num_sent_operations = 0;
+    DEB_BATCH_BASE("Round of %u operations, next: %u",
+                   m_num_round_ops, m_next_op);
+    RS_Status status = setup_transactions(rate_limit_identity,
+                                          rate_limit_identity_len);
+    if (unlikely(status.http_code != SUCCESS)) {
+      return status;
+    }
+    status = setup_operations(amalloc);
+    if (unlikely(status.http_code != SUCCESS)) {
+      if (!m_single_transaction && m_num_sent_operations > 0) {
+        /* The operations before the failed one are prepared. The Ndb object
+         * sends them with its next poll, so they must complete before their
+         * transactions are closed. */
+        m_rerun_repeats_work = true;
+        execute();
+      }
+      return status;
+    }
+    status = execute();
+    if (unlikely(status.http_code != SUCCESS)) {
+      return status;
+    }
+    if (unlikely(m_single_transaction)) {
+      m_num_round_ops = 0;
+      continue;
+    }
+    const Uint32 retry = finish_operations();
+    if (unlikely(retry > 0)) {
+      if (retry > DATA_CONN_OP_RETRY_COUNT ||
+          retry_pause(retry) > pause_left) {
+        /* The operations left in the round have their error, and they come
+         * before those that never ran: create_response() stops at the first
+         * of them and fails the request. */
+        m_rerun_repeats_work = true;
+        return RS_OK;
+      }
+      pause_left -= retry_pause(retry);
+      usleep(ExponentialDelayWithJitter(
+               retry,
+               DATA_CONN_OP_RETRY_INITIAL_DELAY_IN_MS,
+               DATA_CONN_OP_RETRY_JITTER_IN_MS) * 1000);
+      status = reload_changed_tables(amalloc);
+      if (unlikely(status.http_code != SUCCESS)) {
+        return status;
+      }
+    }
+  }
+  return RS_OK;
+}
+
+/*
+ * An operation of the round can have failed because its table was altered,
+ * or dropped and created again, after the lookup at the start of the batch.
+ * Looks up that table again for all operations on it that are still to run.
+ *
+ * The operations that are done keep the old definition for their response.
+ * invalidateTableGlobal() leaves this Ndb object's reference to it in place,
+ * unlike the invalidateTable() of HandleSchemaErrors().
+ */
+RS_Status BaseBatchOperations::reload_changed_tables(ArenaMalloc *amalloc) {
+  for (Uint32 n = 0; n < m_num_round_ops; n++) {
+    BaseKeyOperation *key_op = get_key_op(m_round_ops[n]);
+    if (key_op->m_op_error.code == 0) {
+      /* Its table was looked up again for an operation before it, which
+       * cleared the error. Such an error has no message. */
+      continue;
+    }
+    const RS_Status error = execute_error(key_op->m_op_error);
+    if (likely(key_op->m_req.IsInvalidOp() || !UnloadSchema(error))) {
+      continue;
+    }
+    const NdbDictionary::Table *changed = key_op->m_tableDict;
+    /* It is marked already when the data nodes have reported the change */
+    if (changed->getObjectStatus() == NdbDictionary::Object::Retrieved) {
+      m_ndb_object->getDictionary()->invalidateTableGlobal(
+        key_op->m_req.DB(),
+        m_ndb_object->getDatabaseSchemaName(),
+        key_op->m_req.Table());
+    }
+    const Uint32 num_waiting = m_numOperations - m_next_op;
+    for (Uint32 k = 0; k < m_num_round_ops + num_waiting; k++) {
+      const Uint32 i = k < m_num_round_ops
+                         ? m_round_ops[k]
+                         : m_next_op + (k - m_num_round_ops);
+      BaseKeyOperation *op = get_key_op(i);
+      if (op->m_req.IsInvalidOp() || op->m_tableDict != changed) {
+        continue;
+      }
+      RS_Status status = init_operations(amalloc, i, i + 1);
+      if (likely(status.http_code == SUCCESS)) {
+        status = setup_columns(amalloc, i, i + 1);
+      }
+      if (likely(status.http_code == SUCCESS)) {
+        status = setup_primary_keys(i, i + 1);
+      }
+      if (unlikely(status.http_code != SUCCESS)) {
+        return status;
+      }
+    }
+    if (unlikely(m_single_transaction)) {
+      /* The table now has BLOB or TEXT columns, which need one transaction
+       * for the whole batch. Only a new attempt at the request can do that,
+       * and it is allowed when nothing has committed. */
+      m_single_transaction = false;
+      return error;
+    }
+  }
+  return RS_OK;
+}
+
+/**
+ * Adds the next operations of the batch to the round.
+ * 1. Use MaxOperationsPerNdbExecute as a suggested maximum batch size
+ *    although not a hard limit.
+ * 2. We are allowed to add up to 50 operations to this batch size for the
+ *    last round. The reason for this is to avoid a weird situation where we
+ *    have MaxOperationsPerNdbExecute 128 and need to send 129 operations. In
+ *    this case it is preferrable to run all operations in one round to avoid
+ *    that the second round only runs one operation.
+ * 3. NDB API can handle at most 1024 transactions in parallel. With the
+ *    operations to run again a round has fewer than
+ *    1.5 * MaxOperationsPerNdbExecute + 50, and that setting is at most 512.
+ *    A batch can have more than 1024 operations, so finish_operations()
+ *    closes the transactions of a round before the next one starts.
+ */
+void BaseBatchOperations::add_next_operations() {
+  static const Uint32 min_ops_for_last_round = 50;
+  Uint32 last = m_next_op +
+    std::min(globalConfigs.internal.maxOperationsPerNdbExecute,
+             m_numOperations - m_next_op);
+  if (m_numOperations - last < min_ops_for_last_round) {
+    last = m_numOperations;
+  }
+  while (m_next_op < last) {
+    m_round_ops[m_num_round_ops++] = m_next_op++;
+  }
+}
+
+/*
+ * With one transaction per operation: keeps the outcome of each operation of
+ * the round for its response, which is written at the end, and closes its
+ * transaction. The columns that a delete returns are in m_row, which the
+ * transaction does not own.
+ *
+ * Leaves in the round the operations to run again, in the order of the batch:
+ * those that a temporary error or a changed table definition rolled back, and
+ * those that got no transaction. Returns the highest number of times one of
+ * them has failed, 0 when there are none.
+ */
+Uint32 BaseBatchOperations::finish_operations() {
+  /* Newest first: Ndb keeps its open transactions in a list with the newest
+   * at the head, and closeTransaction() searches that list from the head. */
+  for (Uint32 n = m_num_round_ops; n-- > 0;) {
+    BaseKeyOperation *key_op = get_key_op(m_round_ops[n]);
+    NdbTransaction *trans = key_op->m_ndbTransaction;
+    key_op->m_run_again = false;
+    if (unlikely(trans == nullptr)) {
+      if (!key_op->m_req.IsInvalidOp()) {
+        /* Its transaction could not start, see setup_transactions() */
+        key_op->m_num_retries++;
+        key_op->m_run_again = true;
+      }
+      continue;
+    }
+    if (likely(key_op->m_ndbOperation != nullptr)) {
+      /*
+       * A write or delete is executed with the default abort option,
+       * AbortOnError. When it fails, DBTC aborts its transaction and reports
+       * the error with TCROLLBACKREP, which sets the error of the
+       * transaction only: the operation shows no error. The transaction
+       * holds only this operation, so its error is the operation's: a
+       * duplicate insert (630, 409), a row not found (626, 404), or a
+       * deadlock or timeout that rolled the write back.
+       */
+      key_op->m_op_error = key_op->m_ndbOperation->getNdbError();
+      if (key_op->m_op_error.code == 0) {
+        key_op->m_op_error = trans->getNdbError();
+      }
+      const NdbError &error = key_op->m_op_error;
+      if (likely(error.code == 0)) {
+        m_rerun_repeats_work = true;
+      } else if (trans->commitStatus() != NdbTransaction::Committed &&
+                 CanRetryOperation(execute_error(error))) {
+        key_op->m_num_retries++;
+        key_op->m_run_again = true;
+      } else if (error.status != NdbError::PermanentError) {
+        m_rerun_repeats_work = true;
+      }
+    }
+    m_ndb_object->closeTransaction(trans);
+    key_op->m_ndbTransaction = nullptr;
+    key_op->m_ndbOperation = nullptr;
+  }
+  Uint32 num_again = 0;
+  Uint32 retry = 0;
+  for (Uint32 n = 0; n < m_num_round_ops; n++) {
+    const Uint32 i = m_round_ops[n];
+    const BaseKeyOperation *key_op = get_key_op(i);
+    if (unlikely(key_op->m_run_again)) {
+      m_round_ops[num_again++] = i;
+      retry = std::max(retry, key_op->m_num_retries);
+    }
+  }
+  m_num_round_ops = num_again;
+  return retry;
 }
 
 RS_Status BaseBatchOperations::create_response(RS_BufferChain &chain) {
@@ -532,7 +860,6 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
                                               Uint32 &response_length) {
   BaseKeyOperation *key_op = get_key_op(i);
   PKRRequest *req = &key_op->m_req;
-  const NdbOperation *op = key_op->m_ndbOperation;
   RS_Status status = resp->SetOperationID(req->OperationId());
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
@@ -570,25 +897,12 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     }
   }
   found = true;
-  /*
-   * With one transaction per operation (UseSingleTransaction false, the
-   * default) a write or delete is executed with the default abort option,
-   * AbortOnError. When it fails, DBTC aborts its transaction and reports
-   * the error with TCROLLBACKREP, which sets the error of the transaction
-   * only: the operation shows no error. The transaction holds only this
-   * operation, so its error is the operation's: a duplicate insert (630,
-   * 409), a row not found (626, 404), or a deadlock or timeout that rolled
-   * the write back. In single transaction mode with AO_IgnoreError the
-   * error of each operation is set.
-   */
-  const NdbError *ndb_error = &op->getNdbError();
-  if (unlikely(!m_single_transaction &&
-               ndb_error->classification == NdbError::NoError)) {
-    NdbTransaction *trans = key_op->m_ndbTransaction;
-    if (trans->getNdbError().code != 0) {
-      ndb_error = &trans->getNdbError();
-    }
-  }
+  /* With one transaction per operation (useSingleTransaction false, the
+   * default) finish_operations() kept the outcome. In single transaction
+   * mode with AO_IgnoreError the error of each operation is set. */
+  const NdbError *ndb_error = likely(!m_single_transaction)
+                                ? &key_op->m_op_error
+                                : &key_op->m_ndbOperation->getNdbError();
   const NdbError::Classification op_error = ndb_error->classification;
   if (likely(op_error == NdbError::NoError)) {
     /* A BLOB or TEXT value above MaxBlobTextValueBytes fails this
@@ -610,22 +924,12 @@ RS_Status BaseBatchOperations::write_response(Uint32 i, PKRResponse *resp,
     // Constraint violation (e.g., duplicate key on insert)
     resp->SetStatus(CONFLICT, ndb_error->message);
     resp->Close(response_length);
-    return RS_RONDB_CONFLICT_ERROR(
-      *ndb_error, std::string("SubOperation ") +
-      std::string(req->OperationId()
-                  ? req->OperationId()
-                  : "(Unidentified Operation)") +
-      std::string(" failed"));
+    return operation_error(req, *ndb_error);
   } else {
     //  immediately fail the entire batch
     resp->SetStatus(SERVER_ERROR, ndb_error->message);
     resp->Close(response_length);
-    return RS_RONDB_SERVER_ERROR(
-      *ndb_error, std::string("SubOperation ") +
-      std::string(req->OperationId()
-                  ? req->OperationId()
-                  : "(Unidentified Operation)") +
-      std::string(" failed"));
+    return operation_error(req, *ndb_error);
   }
   if (unlikely(status.http_code != SUCCESS)) {
     return status;

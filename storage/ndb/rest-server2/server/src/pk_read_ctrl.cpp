@@ -171,7 +171,8 @@ void PKReadCtrl::pkRead(const drogon::HttpRequestPtr &req,
                            &resp_chain,
                            currentThreadIndex,
                            rl_identity.empty() ? nullptr : rl_identity.c_str(),
-                           (unsigned int)rl_identity.size());
+                           (unsigned int)rl_identity.size(),
+                           globalConfigs.rest.useSingleTransaction);
 
     resp->setStatusCode(static_cast<drogon::HttpStatusCode>(status.http_code));
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=

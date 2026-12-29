@@ -40,6 +40,11 @@ struct BaseKeyOperation {
   Uint8 *m_row;
   NdbTransaction *m_ndbTransaction;
   const NdbOperation *m_ndbOperation;
+  /* With one transaction per operation: the outcome of the operation, kept
+   * when its transaction is closed; m_ndbOperation is then nullptr. */
+  NdbError m_op_error;
+  Uint32 m_num_retries;
+  bool m_run_again;
   const NdbDictionary::Table *m_tableDict;
   const NdbDictionary::Column **m_pkColumns;
   const NdbDictionary::Column **m_readColumns;

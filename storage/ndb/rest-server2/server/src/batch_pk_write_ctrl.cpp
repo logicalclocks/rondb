@@ -84,12 +84,14 @@ void BatchPKWriteCtrl::batchPKWrite(
   jsonParser.copy_request(json_str, length);
 
   std::vector<PKReadParams> reqStructs;
+  bool use_single_transaction = globalConfigs.rest.useSingleTransaction;
 
   RS_Status status = jsonParser.batch_parse_write(
       simdjson::padded_string_view(jsonParser.get_buffer().get(), length,
                                    globalConfigs.internal.maxHttpReqSize +
                                    simdjson::SIMDJSON_PADDING),
-      reqStructs);
+      reqStructs,
+      use_single_transaction);
 
   if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
       drogon::HttpStatusCode::k200OK)) {
@@ -249,7 +251,8 @@ void BatchPKWriteCtrl::batchPKWrite(
                             &resp_chain,
                             currentThreadIndex,
                             rl_identity.empty() ? nullptr : rl_identity.c_str(),
-                             (unsigned int)rl_identity.size());
+                            (unsigned int)rl_identity.size(),
+                            use_single_transaction);
 
     if (unlikely(static_cast<drogon::HttpStatusCode>(status.http_code) !=
         drogon::HttpStatusCode::k200OK)) {

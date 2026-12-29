@@ -1,0 +1,25 @@
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t_first (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_second (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+INSERT INTO t_first
+WITH RECURSIVE ids (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 150)
+SELECT id, 0 FROM ids;
+SELECT GET_LOCK('rdrs2_batch_change', 0);
+GET_LOCK('rdrs2_batch_change', 0)
+1
+BEGIN;
+UPDATE t_first SET v = 1;
+CALL rollback_after_change();
+CALL recreate_second();
+HTTP 200, operations: 316 x 200
+batch_waits_for_lock
+yes
+SELECT COUNT(*), MIN(v), MAX(v) FROM t_first;
+COUNT(*)	MIN(v)	MAX(v)
+256	7	7
+SELECT COUNT(*), MIN(v), MAX(v) FROM t_second;
+COUNT(*)	MIN(v)	MAX(v)
+60	7	7
+USE test;
+DROP DATABASE rdrs2_batch;

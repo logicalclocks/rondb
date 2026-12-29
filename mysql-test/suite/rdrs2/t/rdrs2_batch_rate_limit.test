@@ -1,0 +1,79 @@
+# RONDB-1205: a batch write of a user over the rate limit is answered with
+# HTTP 429, also while the server refuses to start transactions for the user.
+# It was answered with 500 then.
+
+--source include/have_ndb.inc
+
+# The test API key has access to db1
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+--disable_query_log
+--disable_warnings
+--source suite/ronsql/include/setup_hopsworks_api_keys.inc
+USE test;
+--enable_warnings
+--enable_query_log
+let RDRS_API_KEY = $HOPSWORKS_TEST_API_KEY;
+
+--echo ===== High rate limit =====
+# The part of the API key before the dot is the user
+--exec $NDB_MGM -e "USER SET bkYjEz6OTZyevbqt --rate-per-sec=1000000" > /dev/null
+--sleep 3
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+print_answer(send_batch('WITHKEY', { 'X-API-KEY' => $ENV{RDRS_API_KEY} },
+                        'batchwrite', [ops('db1/t1', 'pk-write', [1 .. 10], 7)]));
+EOF
+
+--echo ===== Rate limit 1 =====
+--exec $NDB_MGM -e "USER ALTER bkYjEz6OTZyevbqt --rate-per-sec=1" > /dev/null
+--sleep 3
+# The data nodes delay the user at first, and refuse operations when the delay
+# has grown enough. So 32 clients write until each has got three refusals, or
+# for 30 seconds. All rows are different, so that no client waits for a lock.
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+my $deadline = time + 30;
+my @clients;
+foreach my $client (1 .. 32) {
+  my $pid = fork();
+  die "fork: $!\n" unless defined $pid;
+  if ($pid != 0) {
+    push @clients, $pid;
+    next;
+  }
+  my ($id, $refused) = ($client * 1000000, 0);
+  while ($refused < 3 && time < $deadline) {
+    my ($status) = send_batch(
+      'WITHKEY', { 'X-API-KEY' => $ENV{RDRS_API_KEY} },
+      'batchwrite', [ops('db1/t1', 'pk-write', [$id .. $id + 9], 7)]);
+    $id += 10;
+    if ($status == 429) {
+      $refused++;
+    } elsif ($status != 200) {
+      print "HTTP $status, want 200 or 429\n";
+      exit 1;
+    }
+  }
+  exit($refused > 0 ? 0 : 1);
+}
+my $refused_clients = 0;
+foreach my $pid (@clients) {
+  waitpid($pid, 0);
+  $refused_clients++ if $? == 0;
+}
+print $refused_clients > 0 ? "HTTP 429\n" : "No HTTP 429 in 30 seconds\n";
+EOF
+
+--echo ===== High rate limit again =====
+--exec $NDB_MGM -e "USER ALTER bkYjEz6OTZyevbqt --rate-per-sec=1000000" > /dev/null
+--sleep 3
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+print_answer(send_batch('WITHKEY', { 'X-API-KEY' => $ENV{RDRS_API_KEY} },
+                        'batchwrite', [ops('db1/t1', 'pk-write', [1 .. 10], 7)]));
+EOF
+
+--exec $NDB_MGM -e "USER DROP bkYjEz6OTZyevbqt" > /dev/null
+DROP DATABASE db1;
+DROP DATABASE hopsworks;

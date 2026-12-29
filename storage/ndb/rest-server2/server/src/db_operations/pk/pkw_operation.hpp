@@ -57,6 +57,13 @@ class BatchWriteOperations : public BaseBatchOperations {
   // Implementation of virtual methods from BaseBatchOperations
   BaseKeyOperation* get_key_op(Uint32 i) override { return &m_key_ops[i]; }
   RS_Status allocate_key_ops(ArenaMalloc* amalloc, Uint32 numOps) override;
+  RS_Status setup_columns(ArenaMalloc *amalloc,
+                          Uint32 first, Uint32 last) override {
+    return setup_write_columns(amalloc, first, last);
+  }
+  RS_Status setup_operations(ArenaMalloc *amalloc) override {
+    return setup_write_operations(amalloc);
+  }
 
  public:
    BatchWriteOperations();
@@ -68,9 +75,11 @@ class BatchWriteOperations : public BaseBatchOperations {
                                RS_BufferChain &resp_chain,
                                Ndb *ndb_object,
                                const char *rate_limit_identity,
-                               Uint32 rate_limit_identity_len);
+                               Uint32 rate_limit_identity_len,
+                               bool use_single_transaction);
    // Write-specific methods
-   RS_Status setup_write_columns(ArenaMalloc *amalloc);
+   RS_Status setup_write_columns(ArenaMalloc *amalloc,
+                                 Uint32 first, Uint32 last);
    RS_Status setup_write_operations(ArenaMalloc *amalloc);
 };
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_DB_OPERATIONS_PK_PKW_OPERATION_HPP_

@@ -84,6 +84,8 @@ class BaseBatchOperations {
   // Required overrides:
   virtual BaseKeyOperation* get_key_op(Uint32 i) = 0;
   virtual RS_Status allocate_key_ops(ArenaMalloc*, Uint32) = 0;
+  virtual RS_Status setup_columns(ArenaMalloc*, Uint32 first, Uint32 last) = 0;
+  virtual RS_Status setup_operations(ArenaMalloc*) = 0;
 
   // Optional overrides (with defaults):
   virtual bool supports_blobs() const { return false; }
@@ -216,6 +218,14 @@ if (op_error == NdbError::NoError) {
   return RS_RONDB_SERVER_ERROR(...);
 }
 ```
+
+**Retries of `batchwrite` and `batchdelete`:** every operation has a transaction of its own, except in a request with BLOB or TEXT columns or with `useSingleTransaction` (see below). The batch is then a set of independent operations, which `run_operations()` runs in rounds of `MaxOperationsPerNdbExecute`. After each round `finish_operations()` keeps the outcome of every operation in `m_op_error` and closes its transaction (an `Ndb` object has at most 1024). The operations that a temporary error rolled back run again in the next round, and so do those whose transaction could not start and those whose table has changed (`reload_changed_tables()` looks it up again); while they are fewer than half a round, the next operations of the batch join them. The ones that committed keep their result. Each operation has `OpRetryOnTransientErrorsCount` retries (3), and the pauses of the request add up to at most what one operation with that many retries needs (7 seconds); when either is used up, the rest of the batch does not run and the request fails. The request as a whole is run again (`DATA_OP_RETRY_HANDLER`) only while `rerun_repeats_work()` is false.
+
+**`useSingleTransaction`:** an optional boolean next to `operations` in the body of `batch`, `batchwrite` and `batchdelete`. Without it, `REST.UseSingleTransaction` applies (default false).
+
+With false the operations of a batch are independent of each other and have no order, also when two of them are on the same row: when the first is rolled back and runs again, it runs after the second. This is the documented behaviour, not something to guard against. A client that needs the operations to run in the order of the request sets `useSingleTransaction` to true; the data nodes keep the order of operations on the same row within a transaction.
+
+In single transaction mode the batch is one unit. The operations execute with `NoCommit` and `AO_IgnoreError`, and the commit follows only when none of them got an error other than 404 (no such row). Any other error, such as a duplicate insert (409), fails the request and rolls back the transaction; when it can be retried, the request as a whole runs again.
 
 ## API Versioning
 
@@ -399,7 +409,7 @@ Each operation is processed independently with its own operation type.
    }
    ```
 
-3. **Execution**: NdbBlob handles everything internally during `execute(Commit)`:
+3. **Execution**: NdbBlob handles everything internally during `execute()`:
    - **preExecute**: Adds read operation to get blob head (contains blob length)
    - **postExecute**: Processes blob head, queues blob part deletions
    - **handleBlobTask**: Deletes all blob parts from the blob parts table
@@ -410,7 +420,7 @@ Each operation is processed independently with its own operation type.
 - **Table-level vs readColumn-level**: Read operations check readColumns for blobs. Delete operations check ALL table columns.
 - **No blob data in response**: `supports_blobs()` returns false - BLOB columns cannot be returned in delete response (only non-blob readColumns)
 - **Automatic cleanup**: Once `getBlobHandle()` is called, NDB handles all blob part deletion automatically
-- **Use Commit**: Unlike reads (which use NoCommit for blob data fetching), deletes use Commit directly since NdbBlob handles everything internally
+- **NoCommit, then Commit**: The commit is sent separately, once no operation has a temporary error, see Retries of `batchwrite` and `batchdelete`
 
 ### DeleteKeyOperation Extra Fields
 
@@ -500,6 +510,27 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchWriteInvalidURLSuffix` | Invalid URL suffix error handling |
 | `TestBatchWriteNonExistentTable` | Non-existent table error (404) |
 | `TestBatchWriteNonExistentColumn` | Non-existent column error (400) |
+| `TestBatchRunsOnlyRolledBackRowsAgain` | A locked row in a batch of inserts or deletes does not repeat the other rows |
+| `TestLargeBatchRunsOnlyRolledBackRowsAgain` | The same with 1500 rows: several rounds, and more rows than an `Ndb` object has transactions |
+| `TestBatchHasOneRetryBudget` | The pauses between retries are limited per request, not per round (needs data nodes with error inserts) |
+| `TestBatchInOneTransactionRunsAgain` | A temporary error of a row with a TEXT column rolls back the batch and runs it again (needs data nodes with error inserts) |
+| `TestBatchFollowsChangedTable` | A table dropped and created again between two rounds: its rows go to the new table |
+| `TestRateLimit` | A batch write over the rate limit gets 429 |
+| `TestSingleTransactionKeepsOrder` | 400 writes of the same row with `useSingleTransaction`: the last one wins |
+| `TestSingleTransactionCommitsTogether` | With `useSingleTransaction` no row is visible while one is locked, without it the others are |
+| `TestSingleTransactionFailsTogether` | A duplicate insert (409) in the last of 400 rows rolls back all with `useSingleTransaction` or a TEXT column, and only itself otherwise |
+| `TestSingleTransactionWithoutRow` | An update that finds no row (404) does not roll back the others |
+| `TestSingleTransactionField` | The field in read, write and delete batches: accepted as a boolean, else 400 |
+
+The MTR suite `rdrs2` tests the same behaviour without Go (`./mtr --suite=rdrs2 <test>`). The tests send batches with `include/batch_request.pl`:
+
+| Test | Description |
+|------|-------------|
+| `rdrs2_batch_locked_row` | As `TestBatchRunsOnlyRolledBackRowsAgain` and `TestLargeBatchRunsOnlyRolledBackRowsAgain` |
+| `rdrs2_batch_single_transaction` | As the `TestSingleTransaction...` tests, and that an operation rejected with 400 before it runs does not roll back the others |
+| `rdrs2_batch_changed_table` | As `TestBatchFollowsChangedTable`, but the lock is held until the table is changed, so it does not depend on how long that takes |
+| `rdrs2_batch_temporary_error` | As `TestBatchHasOneRetryBudget` and `TestBatchInOneTransactionRunsAgain` (skipped without error inserts) |
+| `rdrs2_batch_rate_limit` | As `TestRateLimit` |
 
 ### Batchdelete Tests (`batchdelete/`)
 

@@ -53,6 +53,7 @@ class JSONParser {
   // Common implementation for batch_parse and batch_parse_delete
   RS_Status batch_parse_impl(simdjson::padded_string_view,
                              std::vector<PKReadParams> &,
+                             bool &useSingleTransaction,
                              const char *expected_request_type);
 
  public:
@@ -62,9 +63,17 @@ class JSONParser {
   // buffer and NUL-terminates it.
   void copy_request(const char *body, size_t length);
   RS_Status pk_parse(simdjson::padded_string_view, PKReadParams &);
-  RS_Status batch_parse(simdjson::padded_string_view, std::vector<PKReadParams> &);
-  RS_Status batch_parse_delete(simdjson::padded_string_view, std::vector<PKReadParams> &);
-  RS_Status batch_parse_write(simdjson::padded_string_view, std::vector<PKReadParams> &);
+  // The caller sets useSingleTransaction to the default for a request that does
+  // not have the field, REST.UseSingleTransaction.
+  RS_Status batch_parse(simdjson::padded_string_view,
+                        std::vector<PKReadParams> &,
+                        bool &useSingleTransaction);
+  RS_Status batch_parse_delete(simdjson::padded_string_view,
+                               std::vector<PKReadParams> &,
+                               bool &useSingleTransaction);
+  RS_Status batch_parse_write(simdjson::padded_string_view,
+                              std::vector<PKReadParams> &,
+                              bool &useSingleTransaction);
   RS_Status scan_parse(simdjson::padded_string_view, ScanReadParams&);
   // The config file can specify the number of threads, which is necessary to
   // initialize global jsonParsers variable. Therefore, we'd rather use a static

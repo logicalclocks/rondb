@@ -38,9 +38,14 @@ type storedOp struct {
 	columns [][2]any // in the order they are sent
 }
 
-// sendStoredOps sends the operations as one batch and returns the code of
-// each operation.
-func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
+// storedOpsBody returns the body of the request for the operations as one batch.
+func storedOpsBody(t *testing.T, ops ...storedOp) string {
+	t.Helper()
+	return batchBody(t, map[string]any{}, ops...)
+}
+
+// batchBody is storedOpsBody with other fields next to the operations.
+func batchBody(t *testing.T, fields map[string]any, ops ...storedOp) string {
 	t.Helper()
 	operations := []map[string]any{}
 	for _, op := range ops {
@@ -62,19 +67,33 @@ func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
 			"body":         body,
 		})
 	}
-	request, err := json.Marshal(map[string]any{"operations": operations})
+	fields["operations"] = operations
+	request, err := json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, resp := testclient.SendHttpRequest(t, verb, url, string(request), "",
+	return string(request)
+}
+
+// sendStoredOps sends the operations as one batch and returns the code of
+// each operation.
+func sendStoredOps(t *testing.T, verb, url string, ops ...storedOp) []int32 {
+	t.Helper()
+	return sendBatch(t, verb, url, storedOpsBody(t, ops...), len(ops))
+}
+
+// sendBatch sends a batch of size operations and returns the code of each.
+func sendBatch(t *testing.T, verb, url, body string, size int) []int32 {
+	t.Helper()
+	_, resp := testclient.SendHttpRequest(t, verb, url, body, "",
 		http.StatusOK, http.StatusBadRequest)
 	var reply struct {
 		Result []struct {
 			Code int32 `json:"code"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(resp, &reply); err != nil || len(reply.Result) != len(ops) {
-		t.Fatalf("a batch of %d operations is answered with %.300s (%v)", len(ops), resp, err)
+	if err := json.Unmarshal(resp, &reply); err != nil || len(reply.Result) != size {
+		t.Fatalf("a batch of %d operations is answered with %.300s (%v)", size, resp, err)
 	}
 	codes := []int32{}
 	for _, r := range reply.Result {

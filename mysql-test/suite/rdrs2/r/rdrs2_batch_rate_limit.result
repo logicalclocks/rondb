@@ -1,0 +1,10 @@
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+===== High rate limit =====
+HTTP 200, operations: 10 x 200
+===== Rate limit 1 =====
+HTTP 429
+===== High rate limit again =====
+HTTP 200, operations: 10 x 200
+DROP DATABASE db1;
+DROP DATABASE hopsworks;

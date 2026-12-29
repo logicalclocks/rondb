@@ -219,6 +219,7 @@ RS_Status pk_batch_read(void *amalloc,
                         unsigned int threadIndex,
                         const char *rate_limit_identity,
                         unsigned int rate_limit_identity_len,
+                        bool use_single_transaction,
                         const void *op_filters = nullptr,
                         struct RS_BatchProgress *progress = nullptr,
                         struct RS_RowSizeHint *const *row_size_hints =
@@ -235,7 +236,8 @@ RS_Status pk_batch_delete(void *amalloc,
                           struct RS_BufferChain *resp_chain,
                           unsigned int threadIndex,
                           const char *rate_limit_identity,
-                          unsigned int rate_limit_identity_len);
+                          unsigned int rate_limit_identity_len,
+                          bool use_single_transaction);
 
 /**
  * Batched primary key write operation
@@ -248,7 +250,8 @@ RS_Status pk_batch_write(void *amalloc,
                          struct RS_BufferChain *resp_chain,
                          unsigned int threadIndex,
                          const char *rate_limit_identity,
-                         unsigned int rate_limit_identity_len);
+                         unsigned int rate_limit_identity_len,
+                         bool use_single_transaction);
 
 /**
  * RonSQL query

@@ -1,0 +1,80 @@
+# RONDB-1205: a table is dropped and created again while a batch write runs.
+# The rows of it that are still to be written go to the new table. The rows of
+# the other table have committed by then, so the batch as a whole cannot run
+# again.
+#
+# The server crashed here when two or more operations of a round were on the
+# changed table.
+#
+# The 256 rows of t_first are the first round (MaxOperationsPerNdbExecute),
+# and the 60 of t_second the next. 150 rows of t_first are locked until
+# t_second is changed. As they are more than half a round, the server runs
+# them again on their own, and starts with t_second when they are done. The
+# change can take about 12 seconds before the retries are used up.
+
+--source include/have_ndb.inc
+
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t_first (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_second (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+INSERT INTO t_first
+WITH RECURSIVE ids (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 150)
+SELECT id, 0 FROM ids;
+
+--disable_query_log
+delimiter |;
+# Changes t_second when an operation waits for a row lock. The batch has then
+# looked up both tables.
+CREATE PROCEDURE recreate_second()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  WHILE n < 100 AND
+        (SELECT COUNT(*) FROM ndbinfo.cluster_locks WHERE state = 'W') = 0 DO
+    DO SLEEP(0.1);
+    SET n = n + 1;
+  END WHILE;
+  SELECT IF(n < 100, 'yes', 'no') AS batch_waits_for_lock;
+  DROP TABLE t_second;
+  CREATE TABLE t_second (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+  DO RELEASE_LOCK('rdrs2_batch_change');
+END|
+# Keeps the row locks of the connection until t_second is changed
+CREATE PROCEDURE rollback_after_change()
+BEGIN
+  DO GET_LOCK('rdrs2_batch_change', 60);
+  ROLLBACK;
+  DO RELEASE_LOCK('rdrs2_batch_change');
+END|
+delimiter ;|
+--enable_query_log
+
+--connect (changer,localhost,root,,rdrs2_batch)
+SELECT GET_LOCK('rdrs2_batch_change', 0);
+--connect (locker,localhost,root,,rdrs2_batch)
+BEGIN;
+UPDATE t_first SET v = 1;
+send CALL rollback_after_change();
+--connection changer
+send CALL recreate_second();
+
+--connection default
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+batch('batchwrite',
+      [ops('rdrs2_batch/t_first', 'pk-write', [1 .. 256], 7),
+       ops('rdrs2_batch/t_second', 'pk-write', [1 .. 60], 7)]);
+EOF
+
+--connection changer
+--reap
+--connection locker
+--reap
+--connection default
+--disconnect changer
+--disconnect locker
+SELECT COUNT(*), MIN(v), MAX(v) FROM t_first;
+SELECT COUNT(*), MIN(v), MAX(v) FROM t_second;
+
+USE test;
+DROP DATABASE rdrs2_batch;

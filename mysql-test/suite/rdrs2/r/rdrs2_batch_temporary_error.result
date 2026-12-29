@@ -1,0 +1,15 @@
+CREATE DATABASE rdrs2_batch;
+USE rdrs2_batch;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=ndbcluster;
+CREATE TABLE t_text (id INT NOT NULL PRIMARY KEY, v TEXT) ENGINE=ndbcluster;
+===== The error does not go away: one retry budget for the request =====
+HTTP 500, NDB error 1218
+Gave up after one retry budget
+===== The error goes away: a batch in one transaction runs again =====
+INSERT INTO t_text VALUES (1, 'one'), (2, 'two'), (3, 'three');
+HTTP 200, operations: 3 x 200
+SELECT COUNT(*) FROM t_text;
+COUNT(*)
+0
+USE test;
+DROP DATABASE rdrs2_batch;

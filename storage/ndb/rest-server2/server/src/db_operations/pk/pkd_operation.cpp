@@ -92,8 +92,10 @@ RS_Status BatchDeleteOperations::allocate_key_ops(ArenaMalloc* amalloc, Uint32 n
  * This detects BLOB/TEXT columns at the table level (not readColumns) and
  * prepares for automatic blob part deletion by NdbBlob.
  */
-RS_Status BatchDeleteOperations::setup_table_blob_handles(ArenaMalloc *amalloc) {
-  for (Uint32 i = 0; i < m_numOperations; i++) {
+RS_Status BatchDeleteOperations::setup_table_blob_handles(ArenaMalloc *amalloc,
+                                                          Uint32 first,
+                                                          Uint32 last) {
+  for (Uint32 i = first; i < last; i++) {
     DeleteKeyOperation *key_op = &m_key_ops[i];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -156,7 +158,8 @@ RS_Status BatchDeleteOperations::setup_table_blob_handles(ArenaMalloc *amalloc) 
  * @return status
  */
 RS_Status BatchDeleteOperations::setup_delete_operations() {
-  for (Uint32 opIdx = m_first_key; opIdx < m_last_key; opIdx++) {
+  for (Uint32 n = 0; n < m_num_round_ops; n++) {
+    const Uint32 opIdx = m_round_ops[n];
     DeleteKeyOperation *key_op = &m_key_ops[opIdx];
     PKRRequest *req = &key_op->m_req;
     if (unlikely(req->IsInvalidOp())) {
@@ -166,6 +169,8 @@ RS_Status BatchDeleteOperations::setup_delete_operations() {
     if (unlikely(m_single_transaction)) {
       trans = m_key_ops[0].m_ndbTransaction;
       require(trans);
+    } else if (unlikely(trans == nullptr)) {
+      continue;  // Could not start, finish_operations() runs it again
     }
     DEB_NDB_DEL("deleteTuple: op[%u], num_read_columns: %u",
                 opIdx, key_op->m_num_read_columns);
@@ -238,7 +243,8 @@ RS_Status BatchDeleteOperations::perform_operation(
   RS_BufferChain &resp_chain,
   Ndb *ndb_object,
   const char *rate_limit_identity,
-  Uint32 rate_limit_identity_len) {
+  Uint32 rate_limit_identity_len,
+  bool use_single_transaction) {
 
   DEB_NDB_DEL("init_batch_operations");
   RS_Status status = init_batch_operations(
@@ -246,77 +252,30 @@ RS_Status BatchDeleteOperations::perform_operation(
     numOperations,
     is_batch,
     reqBuffer,
-    ndb_object);
+    ndb_object,
+    use_single_transaction);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_DEL("setup_table_blob_handles");
-  status = setup_table_blob_handles(amalloc);
+  status = setup_table_blob_handles(amalloc, 0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
   DEB_NDB_DEL("setup_primary_keys");
-  status = setup_primary_keys();
+  status = setup_primary_keys(0, m_numOperations);
   if (unlikely(status.http_code != SUCCESS)) {
     handle_ndb_error(status);
     return status;
   }
-  m_first_key = 0;
-  m_last_key = 0;
-  Uint32 last_key = 0;
-  static const Uint32 min_keys_for_last_loop = 50;
-  while (m_last_key < m_numOperations) {
-    /**
-     * Handle loop of operations.
-     * 1. Use MaxOperationsPerNdbExecute as a suggested maximum batch size
-     *    although not
-     *    a hard limit. Preferrably this should be e.g. 128 and is configurable
-     * 2. We are allowed to add up to 50 operations to this batch size for the
-     *    last loop. The reason for this is to avoid a weird situation where we
-     *    have MaxOperationsPerNdbExecute and need to send 129 operations. In this case it is
-     *    preferrable to run all operations in one loop to avoid that the second
-     *    loop only runs one operation. We set the minimum operations to handle
-     *    in one loop to 50 as a hard coded constant here.
-     * 3. NDB API can handle at most 1024 transactions in parallel and this is
-     *    already way too much, we will set the maximum MaxOperationsPerNdbExecute to e.g.
-     *    512 to avoid even coming close to this. Experiments have shown that
-     *    optimal batch size is around 100 operations. Thus we set the default
-     *    to 128.
-     */
-    Uint32 numOps = m_numOperations;
-    Uint32 start = m_first_key;
-    Uint32 max_keys = globalConfigs.internal.maxOperationsPerNdbExecute;
-    Uint32 keys_this_loop = std::min(max_keys, (numOps - start));
-    last_key += keys_this_loop;
-    Uint32 remaining_keys = numOps - last_key;
-    if (last_key < numOps &&
-        remaining_keys < min_keys_for_last_loop) {
-      last_key += remaining_keys;
-    }
-    m_last_key = last_key;
-
-    DEB_NDB_DEL("setup_transactions");
-    status = setup_transactions(rate_limit_identity, rate_limit_identity_len);
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_DEL("setup_delete_operations");
-    status = setup_delete_operations();
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    DEB_NDB_DEL("execute");
-    status = execute();
-    if (unlikely(status.http_code != SUCCESS)) {
-      handle_ndb_error(status);
-      return status;
-    }
-    m_first_key = m_last_key;
-    m_num_sent_operations = 0;
+  DEB_NDB_DEL("run_operations");
+  status = run_operations(amalloc, rate_limit_identity,
+                          rate_limit_identity_len);
+  if (unlikely(status.http_code != SUCCESS)) {
+    handle_ndb_error(status);
+    return status;
   }
   DEB_NDB_DEL("create_response");
   status = create_response(resp_chain);

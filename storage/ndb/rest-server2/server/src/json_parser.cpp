@@ -418,11 +418,37 @@ RS_Status JSONParser::pk_parse(simdjson::padded_string_view reqBody,
   return CRS_Status::SUCCESS.status;
 }
 
+// The optional field useSingleTransaction of a batch request. When the request
+// does not have it, or has null, useSingleTransaction is left as it is.
+static RS_Status parse_use_single_transaction(
+  simdjson::ondemand::object &reqObject,
+  simdjson::ondemand::document &doc,
+  bool &useSingleTransaction) {
+  const char *currentLocation = nullptr;
+  auto val = reqObject[USE_SINGLE_TRANSACTION];
+  simdjson::error_code error = val.error();
+  if (likely(error == simdjson::error_code::NO_SUCH_FIELD)) {
+    return CRS_Status::SUCCESS.status;
+  }
+  bool isNull = false;
+  if (likely(error == simdjson::SUCCESS)) {
+    error = val.is_null().get(isNull);
+  }
+  if (likely(error == simdjson::SUCCESS && !isNull)) {
+    error = val.get_bool().get(useSingleTransaction);
+  }
+  if (unlikely(error != simdjson::SUCCESS)) {
+    return handle_simdjson_error(error, doc, currentLocation);
+  }
+  return CRS_Status::SUCCESS.status;
+}
+
 // Common implementation for batch parsing of pk-read and pk-delete operations.
 // The expected_request_type parameter specifies what URL suffix to expect
 // (PKREAD for "pk-read" or PKDELETE for "pk-delete").
 RS_Status JSONParser::batch_parse_impl(simdjson::padded_string_view reqBody,
                                        std::vector<PKReadParams> &reqStructs,
+                                       bool &useSingleTransaction,
                                        const char *expected_request_type) {
   const char *currentLocation = nullptr;
 
@@ -699,27 +725,30 @@ RS_Status JSONParser::batch_parse_impl(simdjson::padded_string_view reqBody,
     reqStruct.operationId = operationId;
     reqStructs.push_back(reqStruct);
   }
-  return CRS_Status::SUCCESS.status;
+  return parse_use_single_transaction(reqObject, doc, useSingleTransaction);
 }
 
 // This is used to perform batched primary key read operations.
 // The body here is a list of arbitrary pk-reads under the key operations:
 RS_Status JSONParser::batch_parse(simdjson::padded_string_view reqBody,
-                                  std::vector<PKReadParams> &reqStructs) {
-  return batch_parse_impl(reqBody, reqStructs, PKREAD);
+                                  std::vector<PKReadParams> &reqStructs,
+                                  bool &useSingleTransaction) {
+  return batch_parse_impl(reqBody, reqStructs, useSingleTransaction, PKREAD);
 }
 
 // This is used to perform batched primary key delete operations.
 // The body here is a list of arbitrary pk-deletes under the key operations:
 RS_Status JSONParser::batch_parse_delete(simdjson::padded_string_view reqBody,
-                                         std::vector<PKReadParams> &reqStructs) {
-  return batch_parse_impl(reqBody, reqStructs, PKDELETE);
+                                         std::vector<PKReadParams> &reqStructs,
+                                         bool &useSingleTransaction) {
+  return batch_parse_impl(reqBody, reqStructs, useSingleTransaction, PKDELETE);
 }
 
 // This is used to perform batched primary key write operations.
 // The body parses writeColumns (column+value pairs) instead of readColumns.
 RS_Status JSONParser::batch_parse_write(simdjson::padded_string_view reqBody,
-                                        std::vector<PKReadParams> &reqStructs) {
+                                        std::vector<PKReadParams> &reqStructs,
+                                        bool &useSingleTransaction) {
   const char *currentLocation = nullptr;
 
   simdjson::error_code error = parser.iterate(reqBody).get(doc);
@@ -990,7 +1019,7 @@ RS_Status JSONParser::batch_parse_write(simdjson::padded_string_view reqBody,
     reqStruct.operationId = operationId;
     reqStructs.push_back(reqStruct);
   }
-  return CRS_Status::SUCCESS.status;
+  return parse_use_single_transaction(reqObject, doc, useSingleTransaction);
 }
 
 /*
