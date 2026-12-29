@@ -1,0 +1,7 @@
+!include suite/ndb/my.cnf
+
+[mysqld]
+# The test program creates its table in TEST_DB with the NDB API. The metadata
+# check could find it and create the database TEST_DB in the MySQL server,
+# where nothing drops it.
+ndb_metadata_check = false
