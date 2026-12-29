@@ -662,6 +662,11 @@ RS_Status BaseBatchOperations::run_operations(
 RS_Status BaseBatchOperations::reload_changed_tables(ArenaMalloc *amalloc) {
   for (Uint32 n = 0; n < m_num_round_ops; n++) {
     BaseKeyOperation *key_op = get_key_op(m_round_ops[n]);
+    if (key_op->m_op_error.code == 0) {
+      /* Its table was looked up again for an operation before it, which
+       * cleared the error. Such an error has no message. */
+      continue;
+    }
     const RS_Status error = execute_error(key_op->m_op_error);
     if (likely(key_op->m_req.IsInvalidOp() || !UnloadSchema(error))) {
       continue;
