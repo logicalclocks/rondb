@@ -21,6 +21,7 @@
 #include "error_strings.h"
 #include "status.hpp"
 #include <my_compiler.h>
+#include <cstring>
 
 #include <iostream>
 #include <string>
@@ -163,9 +164,69 @@ RS_Status get_scan_op(Ndb *ndb_object,
   return RS_OK;
 }
 
+RS_Status get_column(const NdbDictionary::Table *table_dict,
+                     const char *column_str,
+                     const NdbDictionary::Column **column) {
+  *column = table_dict->getColumn(column_str);
+  if (unlikely(*column == nullptr)) {
+    /* Not ERROR_COLUMN_NOT_EXIST: TranslateRonDbError() takes that text for a
+     * mistake in the request */
+    return RS_SERVER_ERROR(
+      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)) +
+      std::string(" The table has no such column. Table: ") +
+      std::string(table_dict->getName()) +
+      std::string(". Column: ") + std::string(column_str));
+  }
+  return RS_OK;
+}
+
+bool varchar_filter_value(NdbDictionary::Column::ArrayType array_type,
+                          Uint32 column_size,
+                          const char *str,
+                          std::string *value) {
+  const size_t str_len = strlen(str);
+  const Uint32 length_bytes =
+    array_type == NdbDictionary::Column::ArrayTypeMediumVar ? 2 : 1;
+  if (unlikely(str_len + length_bytes > column_size)) {
+    return false;
+  }
+  // The size of the column, as that is the most that the NDB API reads
+  value->assign(column_size, '\0');
+  (*value)[0] = static_cast<char>(str_len & 0xFF);
+  if (length_bytes == 2) {
+    (*value)[1] = static_cast<char>(str_len >> 8);
+  }
+  value->replace(length_bytes, str_len, str, str_len);
+  return true;
+}
+
+bool copy_string_value(char *buffer,
+                       size_t buffer_size,
+                       const char *value,
+                       Uint32 value_len) {
+  if (unlikely(value_len >= buffer_size)) {
+    return false;
+  }
+  memcpy(buffer, value, value_len);
+  buffer[value_len] = '\0';
+  return true;
+}
+
+int filter_eq_int(NdbScanFilter *filter, int col_id, Int64 value) {
+  return filter->cmp(NdbScanFilter::COND_EQ, col_id, &value, sizeof(value));
+}
+
+int equal_int(NdbOperation *ndbOp, const char *column_str, Int64 value) {
+  return ndbOp->equal(column_str, value);
+}
+
+Int32 int32_or_zero(const NdbRecAttr *attr) {
+  return attr->isNULL() ? 0 : attr->int32_value();
+}
+
 RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
   NdbError err;
-  if (unlikely(scanOp->readTuples(NdbOperation::LM_Exclusive) != 0)) {
+  if (unlikely(scanOp->readTuples(NdbOperation::LM_CommittedRead) != 0)) {
     err = ndb_object->getNdbError();
     return RS_RONDB_SERVER_ERROR(err, 
         std::string(rdrsErrorMessage(ERROR_SET_LOCK_MODE_FAILED_TUPLES)));
@@ -175,12 +236,24 @@ RS_Status read_tuples(Ndb *ndb_object, NdbScanOperation *scanOp) {
 
 RS_Status read_tuple(Ndb *ndb_object, NdbOperation *ndbOp) {
   NdbError err;
-  if (unlikely(ndbOp->readTuple(NdbOperation::LM_Exclusive) != 0)) {
+  if (unlikely(ndbOp->readTuple(NdbOperation::LM_CommittedRead) != 0)) {
     err = ndb_object->getNdbError();
     return RS_RONDB_SERVER_ERROR(err, 
         std::string(rdrsErrorMessage(ERROR_SET_LOCK_MODE_FAILED)));
   }
   return RS_OK;
+}
+
+RS_Status check_read_tuple(const NdbOperation *ndbOp) {
+  const NdbError &err = ndbOp->getNdbError();
+  if (likely(err.code == 0)) {
+    return RS_OK;
+  }
+  if (err.classification == NdbError::NoDataFound) {
+    return RS_CLIENT_404_ERROR();
+  }
+  return RS_RONDB_SERVER_ERROR(err,
+      std::string(rdrsErrorMessage(ERROR_UNABLE_TO_READ_DATA)));
 }
 
 RS_Status get_op(Ndb *ndb_object, NdbTransaction *tx, const char *table_name,

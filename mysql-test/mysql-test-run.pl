@@ -315,6 +315,7 @@ our @RONDB_SUITES = qw(
   rdrs2-ronsqltpch
   ronsql
   ronsql_jit
+  ronsql_ng2r2
   ronsql_cte
   ronsql_cte_jit
   ronsql_large

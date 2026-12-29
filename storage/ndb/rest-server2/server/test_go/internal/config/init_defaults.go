@@ -110,6 +110,9 @@ func newWithDefaults() AllConfigs {
 				PreloadThreads:         3,
 			},
 		},
+		TTLPurge: TTLPurge{
+			ReadRequiresAuth: false,
+		},
 		Log: log.LogConfig{
 			Level:      "warn",
 			FilePath:   "",

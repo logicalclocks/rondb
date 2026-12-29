@@ -1,0 +1,94 @@
+--source include/have_ndb.inc
+
+# DATABASE QUOTA ALTER must apply the new memory limit to the current usage.
+#
+# DBTC compares the usage with the limit when DBLQH reports a changed usage. A
+# changed limit must have the same effect, it can't wait for the next report:
+# - After raising the limit of a database that has reached its quota there is no
+#   next report, since rejected writes don't change the usage. The database
+#   stays blocked until data is deleted.
+# - After lowering the limit below the usage, writes are accepted until one of
+#   them allocates a page. The rows of 1 byte used below fit in existing pages.
+#
+# No rate limit is set. With a rate limit the memory usage is also included in
+# the rate reports, which hides the problem.
+#
+# Rows of 19000 bytes use a 32 kByte page each, so 100 rows are 3.1 MByte in
+# each data node.
+
+--echo #
+--echo # 1. Raise the limit of a database that has reached its quota.
+--echo #
+CREATE DATABASE quota_db1;
+CREATE TABLE quota_db1.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db1 --in-memory-size=2"
+let $table = quota_db1.t1;
+let $first_key = 1;
+let $num_rows = 200;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER quota_db1 --in-memory-size=10"
+# Each data node lifts the quota asynchronously.
+--sleep 1
+
+let $first_key = 1000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+let $first_key = 2000;
+let $num_rows = 50;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db1.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db1"
+DROP DATABASE quota_db1;
+
+--echo #
+--echo # 2. Lower the limit below the current usage.
+--echo #
+CREATE DATABASE quota_db2;
+CREATE TABLE quota_db2.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db2 --in-memory-size=10"
+let $table = quota_db2.t1;
+let $first_key = 1;
+let $num_rows = 100;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER quota_db2 --in-memory-size=2"
+
+let $first_key = 1000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db2.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db2"
+DROP DATABASE quota_db2;
+
+--echo #
+--echo # 3. Add a memory limit to a quota that had none.
+--echo #
+# DBLQH doesn't report memory usage while there is no memory limit, so here DBTC
+# doesn't know the current usage when the limit is added.
+CREATE DATABASE quota_db3;
+CREATE TABLE quota_db3.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE=NDB CHARACTER SET latin1;
+--exec $NDB_MGM -e "DATABASE QUOTA SET quota_db3 --max-transaction-size=1000"
+let $table = quota_db3.t1;
+let $first_key = 1;
+let $num_rows = 100;
+let $row_size = 19000;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER quota_db3 --in-memory-size=2"
+
+let $first_key = 1000;
+let $num_rows = 50;
+let $row_size = 1;
+--source suite/ndb_quota/ndb_quota_insert_rows.inc
+
+DROP TABLE quota_db3.t1;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP quota_db3"
+DROP DATABASE quota_db3;

@@ -1,0 +1,37 @@
+# RONDB-1212: a TIME value in a request to the REST server, as the key of a
+# primary key read, in the filter of a scan and in the bounds of an index scan.
+#
+# A value out of range is refused. Changed to the nearest limit, it would match
+# the row at the limit.
+#
+# A value followed by other characters is refused too. Without these, it would
+# match a row. Spaces are allowed.
+
+--source include/have_util_curl.inc
+
+CREATE DATABASE rdrs2_time_values;
+USE rdrs2_time_values;
+CREATE TABLE t1 (k TIME NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES ('838:59:59', 1), ('-838:59:59', 2), ('10:00:00', 3);
+
+--let $url = http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/rdrs2_time_values/t1
+--let $post = curl -sS -X POST -H "Content-Type: application/json" -w " (%{http_code})"
+
+let $i = 1;
+while ($i <= 10)
+{
+  let $value = `SELECT ELT($i,
+    '838:59:59', '-838:59:59', '839:00:00', '-839:00:00', '2000:00:00',
+    '10:00:00', '10:00:00 ', '10:00:00abc', '10:00:00:00', '10:00:00 x')`;
+  --echo ===== '$value' =====
+  --exec $post $url/pk-read -d '{"filters":[{"column":"k","value":"$value"}],"readColumns":[{"column":"v"}]}'
+  --echo
+  --exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"filters":{"op":"CMP","column":"k","cond":"EQ","value":"$value"}}'
+  --echo
+  --exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"index":{"name":"PRIMARY","key_columns":["k"],"ranges":[{"lower":{"values":["$value"],"inclusive":true},"upper":{"values":["$value"],"inclusive":true}}]}}'
+  --echo
+  inc $i;
+}
+
+USE test;
+DROP DATABASE rdrs2_time_values;

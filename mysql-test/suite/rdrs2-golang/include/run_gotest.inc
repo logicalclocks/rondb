@@ -131,7 +131,7 @@ my %groups = (
     # the compression_off test runs it against a server with it off.
     'ping_health_stat_jsonerrors_smoke' => {
         packages => [ map { "$it/$_" } qw(ping health stat jsonerrors
-                                           compression
+                                           compression adminauth
                                            bufferpool starvation mtls
                                            spillfixture testclient) ],
         smoke    => 1,
@@ -263,6 +263,7 @@ sub run_test {
 my %smoke_test = (
     "$it/ping"              => 'TestPing',
     "$it/health"            => 'TestHealth',
+    "$it/adminauth"         => 'TestRequiresAdminKey',
     "$it/pkread"            => 'TestDataTypesInt',
     "$it/batchpkread"       => 'TestBatchSimple',
     "$it/index_scan"        => 'Test_SimpleComparison',

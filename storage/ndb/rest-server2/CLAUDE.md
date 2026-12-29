@@ -744,7 +744,7 @@ BATCH operations (via RDRS) require API key authentication when `UseHopsworksAPI
 
 ## Hopsworks Schema Requirements
 
-The hopsworks database tables used for API key authentication **must use `latin1` charset**. The RDRS code validates column sizes which depend on the charset.
+The hopsworks database tables used for API key authentication **must use `latin1` charset**. A debug build asserts the sizes of the string columns that it reads, and these depend on the charset.
 
 ### Required Charset
 
@@ -760,28 +760,29 @@ CREATE TABLE `project_team` (
 ) ENGINE=ndbcluster DEFAULT CHARSET=latin1;
 ```
 
-If tables use `utf8mb4` (default in MySQL 8), the column sizes are 4x larger and RDRS validation fails.
+If tables use `utf8mb4` (default in MySQL 8), the column sizes are 4x larger and a debug build of RDRS stops on an assert.
 
 ### Error Handling Pattern
 
 **Prefer error returns over asserts** for schema validation. Asserts crash RDRS; error returns allow graceful failure with diagnostic messages.
 
 ```cpp
-// Bad - crashes RDRS on schema mismatch
-assert(col_size == API_KEY_PREFIX_SIZE);
+// Bad - crashes RDRS if the table has no such column
+int col_id = table_dict->getColumn("prefix")->getColumnNo();
 
-// Good - returns error with helpful message
-if (unlikely(col_size != API_KEY_PREFIX_SIZE)) {
+// Good - returns a server error that names the table and the column
+const NdbDictionary::Column *column;
+status = get_column(table_dict, "prefix", &column);
+if (unlikely(status.http_code != SUCCESS)) {
   ndb_object->closeTransaction(tx);
-  return RS_SERVER_ERROR(
-    "hopsworks.api_key table has wrong schema: prefix column size mismatch "
-    "(expected latin1 charset)");
+  return status;
 }
 ```
 
-Key validation points in `rdrs_hopsworks_dal.cpp`:
-- Line ~89: `api_key.prefix` column size check
-- Line ~386: `project_team.team_member` column size check
+Hopsworks can make a column wider, so use the size of the column in the table and not the one in `rdrs_const.h`. The helpers are in `ndb_api_helper.hpp`:
+- `varchar_filter_value()`: the value to compare a VARCHAR column with in a scan filter
+- `copy_string_value()`: copies a string that was read to a buffer, and fails if it does not fit
+- `filter_eq_int()`, `equal_int()`: compare an integer column of any size
 
 ### MTR Test Setup
 

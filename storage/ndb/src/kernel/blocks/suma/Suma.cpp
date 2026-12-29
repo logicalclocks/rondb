@@ -8067,7 +8067,7 @@ Suma::find_trigger_pages(Ptr<LdmTriggerPageRecord> ldmTriggerPagePtr,
       }
       else
       {
-        jam();
+        thrjam(jambuf);
         found = 0;
         first_free_page = i + 1;
       }
