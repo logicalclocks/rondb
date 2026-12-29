@@ -57,8 +57,9 @@ static void failed_rondb_connect(RS_Status status) {
   g_eventLogger->error(
     "Failed to start, failed connect to RonDB, status.code: %u, message: %s",
     status.code, status.message);
+  /* Writes out what the log thread still has, which abort() would lose */
+  g_eventLogger->stopAsync();
   require(false);
-   
 }
 
 ThreadContext::ThreadContext() {
@@ -259,7 +260,9 @@ RS_Status RDRSRonDBConnectionPool::AddConnections(
   Uint32 *node_ids,
   Uint32 node_ids_len,
   Uint32 connection_retries,
-  Uint32 connection_retry_delay_in_sec) {
+  Uint32 connection_retry_delay_in_sec,
+  const char *tls_search_path,
+  bool mgm_tls_strict) {
 
   if (connection_pool_size == 0) {
     g_eventLogger->error("At least one RonDB data connection is required, "
@@ -275,7 +278,9 @@ RS_Status RDRSRonDBConnectionPool::AddConnections(
     dataConnections[i] = new RDRSRonDBConnection(connection_string,
                                                  node_id,
                                                  connection_retries,
-                                                 connection_retry_delay_in_sec);
+                                                 connection_retry_delay_in_sec,
+                                                 tls_search_path,
+                                                 mgm_tls_strict);
   }
   for (Uint32 i = 0; i < connection_pool_size; i++) {
     RS_Status status = dataConnections[i]->Connect();
@@ -293,7 +298,9 @@ RS_Status RDRSRonDBConnectionPool::AddMetaConnections(
   Uint32 *node_ids,
   Uint32 node_ids_len,
   Uint32 connection_retries,
-  Uint32 connection_retry_delay_in_sec) {
+  Uint32 connection_retry_delay_in_sec,
+  const char *tls_search_path,
+  bool mgm_tls_strict) {
 
   if (connection_pool_size == 0) {
     g_eventLogger->info(
@@ -312,7 +319,9 @@ RS_Status RDRSRonDBConnectionPool::AddMetaConnections(
   metadataConnection = new RDRSRonDBConnection(connection_string,
                                                node_id,
                                                connection_retries,
-                                               connection_retry_delay_in_sec);
+                                               connection_retry_delay_in_sec,
+                                               tls_search_path,
+                                               mgm_tls_strict);
   RS_Status status   = metadataConnection->Connect();
   if (unlikely(status.http_code != SUCCESS)) {
     failed_rondb_connect(status);

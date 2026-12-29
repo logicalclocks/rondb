@@ -489,6 +489,16 @@ CLASS
  CM(Uint32, connectionRetryDelayInSec, ConnectionRetryDelayInSec, 5,
     "After a failed connection attempt, wait this number of seconds before"
     " trying again.")
+ CM(std::string, tlsSearchPath, TLSSearchPath, "",
+    "List of directories, separated by ':', with the TLS key and certificate of"
+    " this server for its connections to the management server and the data"
+    " nodes. Corresponds to --ndb-tls-search-path of the other NDB programs."
+    " If empty, the connection to the management server never uses TLS.")
+ CM(std::string, mgmTLS, MgmTLS, "relaxed",
+    "Whether the connection to the management server has to use TLS."
+    " relaxed = use TLS if both sides have a certificate;"
+    " strict = fail without TLS. Corresponds to --ndb-mgm-tls. Needs"
+    " TLSSearchPath.")
  CM(Uint32, opRetryOnTransientErrorsCount, OpRetryOnTransientErrorsCount, 3,
     "Transient error retry count.")
  CM(Uint32, opRetryInitialDelayInMS, OpRetryInitialDelayInMS, 500,
@@ -502,6 +512,10 @@ CLASS
  PROBLEM(connectionPoolSize > 8,
          "wrong connection pool size. Currently at most 8 RonDB connections for"
          " data are supported.")
+ PROBLEM(mgmTLS != "relaxed" && mgmTLS != "strict",
+         "MgmTLS has to be relaxed or strict")
+ PROBLEM(mgmTLS == "strict" && tlsSearchPath.empty(),
+         "MgmTLS strict needs a TLSSearchPath")
  PROBLEM(nodeIDs.size() != connectionPoolSize && nodeIDs.size() != 0,
          "wrong number of NodeIDs. The number of node ids must match the"
          " connection pool size or be 0 (in which case the node ids are"
@@ -530,6 +544,16 @@ CLASS
  CM(Uint32, connectionRetryDelayInSec, ConnectionRetryDelayInSec, 5,
     "After a failed connection attempt, wait this number of seconds before"
     " trying again.")
+ CM(std::string, tlsSearchPath, TLSSearchPath, "",
+    "List of directories, separated by ':', with the TLS key and certificate of"
+    " this server for its connections to the management server and the data"
+    " nodes. Corresponds to --ndb-tls-search-path of the other NDB programs."
+    " If empty, the connection to the management server never uses TLS.")
+ CM(std::string, mgmTLS, MgmTLS, "relaxed",
+    "Whether the connection to the management server has to use TLS."
+    " relaxed = use TLS if both sides have a certificate;"
+    " strict = fail without TLS. Corresponds to --ndb-mgm-tls. Needs"
+    " TLSSearchPath.")
  CM(Uint32, opRetryOnTransientErrorsCount, OpRetryOnTransientErrorsCount, 3,
     "Transient error retry count.")
  CM(Uint32, opRetryInitialDelayInMS, OpRetryInitialDelayInMS, 500,
@@ -543,6 +567,10 @@ CLASS
  PROBLEM(connectionPoolSize > 1,
          "wrong connection pool size. Currently only 0 or 1 RonDB connections"
          " for metadata are supported")
+ PROBLEM(mgmTLS != "relaxed" && mgmTLS != "strict",
+         "MgmTLS has to be relaxed or strict")
+ PROBLEM(mgmTLS == "strict" && tlsSearchPath.empty(),
+         "MgmTLS strict needs a TLSSearchPath")
  PROBLEM(nodeIDs.size() != connectionPoolSize && nodeIDs.size() != 0,
          "wrong number of NodeIDs. The number of node ids must match the"
          " connection pool size or be 0 (in which case the node ids are"

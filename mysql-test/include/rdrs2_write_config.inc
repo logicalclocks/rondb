@@ -80,7 +80,7 @@
   my $config = qq({
   "PIDFile": "$pid_file",
   "REST": {
-    "ServerIP": "localhost",
+    "ServerIP": "127.0.0.1",
     "ServerPort": $rest_port,
     "ProbePort": $probe_port
   },

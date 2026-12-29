@@ -25,6 +25,7 @@
 #include <atomic>
 #include <list>
 #include <mutex>
+#include <string>
 #include <NdbApi.hpp>
 #include <NdbMutex.h>
 #include <util/require.h>
@@ -96,6 +97,8 @@ class RDRSRonDBConnection {
   Uint32 m_connect_count_last_healthy;
   char *connection_string;
   Uint32 m_node_id;
+  std::string m_tls_search_path;
+  bool m_mgm_tls_strict;
   Uint32 connection_retries;
   Uint32 connection_retry_delay_in_sec;
   struct NdbThread *reconnectionThread;
@@ -138,7 +141,9 @@ class RDRSRonDBConnection {
   RDRSRonDBConnection(const char *connection_string,
                       Uint32 node_id,
                       Uint32 connection_retries,
-                      Uint32 connection_retry_delay_in_sec);
+                      Uint32 connection_retry_delay_in_sec,
+                      const char *tls_search_path,
+                      bool mgm_tls_strict);
   ~RDRSRonDBConnection();
 
   /**

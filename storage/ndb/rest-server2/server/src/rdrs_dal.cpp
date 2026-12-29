@@ -117,7 +117,9 @@ RS_Status add_data_connection(const char *connection_string,
                               unsigned int *node_ids,
                               unsigned int node_ids_len,
                               unsigned int connection_retries,
-                              unsigned int connection_retry_delay_in_sec) {
+                              unsigned int connection_retry_delay_in_sec,
+                              const char *tls_search_path,
+                              bool mgm_tls_strict) {
 
   RS_Status status = rdrsRonDBConnectionPool->AddConnections(
     connection_string,
@@ -125,7 +127,9 @@ RS_Status add_data_connection(const char *connection_string,
     node_ids,
     node_ids_len,
     connection_retries,
-    connection_retry_delay_in_sec);
+    connection_retry_delay_in_sec,
+    tls_search_path,
+    mgm_tls_strict);
 
   if (unlikely(status.http_code != SUCCESS)) {
     return status;
@@ -138,7 +142,9 @@ RS_Status add_metadata_connection(const char *connection_string,
                                   unsigned int *node_ids,
                                   unsigned int node_ids_len,
                                   unsigned int connection_retries,
-                                  unsigned int connection_retry_delay_in_sec) {
+                                  unsigned int connection_retry_delay_in_sec,
+                                  const char *tls_search_path,
+                                  bool mgm_tls_strict) {
 
   RS_Status status = rdrsRonDBConnectionPool->AddMetaConnections(
     connection_string,
@@ -146,7 +152,9 @@ RS_Status add_metadata_connection(const char *connection_string,
     node_ids,
     node_ids_len,
     connection_retries,
-    connection_retry_delay_in_sec);
+    connection_retry_delay_in_sec,
+    tls_search_path,
+    mgm_tls_strict);
 
   if (unlikely(status.http_code != SUCCESS)) {
     return status;

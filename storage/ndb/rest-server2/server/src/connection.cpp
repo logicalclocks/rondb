@@ -51,7 +51,9 @@ RS_Status RonDBConnection::init_rondb_connection(RonDB &rondbDataCluster,
                             dataClusterNodeIDsMem.get(),
                             rondbDataCluster.nodeIDs.size(),
                             rondbDataCluster.connectionRetries,
-                            rondbDataCluster.connectionRetryDelayInSec);
+                            rondbDataCluster.connectionRetryDelayInSec,
+                            rondbDataCluster.tlsSearchPath.c_str(),
+                            rondbDataCluster.mgmTLS == "strict");
 
   if (static_cast<drogon::HttpStatusCode>(ret.http_code) !=
         drogon::HttpStatusCode::k200OK) {
@@ -79,7 +81,9 @@ RS_Status RonDBConnection::init_rondb_connection(RonDB &rondbDataCluster,
                                 metaClusterNodeIDsMem.get(),
                                 rondbMetaDataCluster.nodeIDs.size(),
                                 rondbMetaDataCluster.connectionRetries,
-                                rondbMetaDataCluster.connectionRetryDelayInSec);
+                                rondbMetaDataCluster.connectionRetryDelayInSec,
+                                rondbMetaDataCluster.tlsSearchPath.c_str(),
+                                rondbMetaDataCluster.mgmTLS == "strict");
 
   if (static_cast<drogon::HttpStatusCode>(ret.http_code) !=
         drogon::HttpStatusCode::k200OK) {

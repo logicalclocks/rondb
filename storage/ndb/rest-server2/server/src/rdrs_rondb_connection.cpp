@@ -32,13 +32,17 @@
 #include <NdbThread.h>
 #include <NdbTick.h>
 #include <NdbSleep.h>
+#include <mgmapi_config_parameters.h>
 #include <ndb_global.h>
 #include <util/require.h>
 
 RDRSRonDBConnection::RDRSRonDBConnection(const char *connection_string,
                                          Uint32 node_id,
                                          Uint32 connection_retries,
-                                         Uint32 connection_retry_delay_in_sec) {
+                                         Uint32 connection_retry_delay_in_sec,
+                                         const char *tls_search_path,
+                                         bool mgm_tls_strict)
+    : m_tls_search_path(tls_search_path), m_mgm_tls_strict(mgm_tls_strict) {
   require(magic == 0);
 
   connectionMutex = NdbMutex_Create();
@@ -98,6 +102,13 @@ RS_Status RDRSRonDBConnection::Connect() {
     int retCode = 0;
     bool stopped = false;
     ndbConnection = new Ndb_cluster_connection(connection_string, m_node_id);
+    if (!m_tls_search_path.empty()) {
+      /* Without this call the connection to the management server never asks
+       * for TLS, whatever certificates there are. */
+      ndbConnection->configure_tls(
+        m_tls_search_path.c_str(),
+        m_mgm_tls_strict ? CLIENT_TLS_STRICT : CLIENT_TLS_RELAXED);
+    }
     /* Baseline for IsStranded(), taken before anything can move it: after
      * wait_until_ready() returns, the ClusterMgr thread may already have
      * lost the last data node and bumped the counter, and a baseline read
@@ -115,10 +126,26 @@ RS_Status RDRSRonDBConnection::Connect() {
         std::string(rdrsErrorMessage(ERROR_RONDB_SHUTDOWN_IN_PROGRESS)));
     }
     if (unlikely(retCode != 0)) {
-      NdbMutex_Unlock(connectionMutex);
-      return RS_SERVER_ERROR(
+      RS_Status status = RS_SERVER_ERROR(
         std::string(rdrsErrorMessage(ERROR_RONDB_MGM_CONNECT_FAILED))
-        + std::string(" RetCode: ") + std::to_string(retCode));
+        + std::string(" RetCode: ") + std::to_string(retCode)
+        + std::string(" Latest Error Msg: ")
+        + std::string(ndbConnection->get_latest_error_msg())
+        + (m_tls_search_path.empty() ? std::string() :
+           std::string(". TLSSearchPath: ") + m_tls_search_path));
+      NdbMutex_Unlock(connectionMutex);
+      return status;
+    }
+    if (!m_tls_search_path.empty()) {
+      const char *certificate = ndbConnection->get_tls_certificate_path();
+      if (certificate != nullptr) {
+        rdrs_logger::info(std::string("TLS certificate for the connections to"
+                                      " RonDB: ") + certificate);
+      } else {
+        rdrs_logger::warn(std::string("No usable TLS certificate for the"
+                                      " connections to RonDB in ") +
+                          m_tls_search_path);
+      }
     }
     retCode = WaitUntilReady(&stopped);
     if (unlikely(stopped)) {
