@@ -1139,7 +1139,8 @@ static bool is_cached(const std::string &cacheKey) {
 }
 
 // An error is cached for 5 seconds, not until the feature view is created or
-// RDRS restarts. An entry that a request is using is kept until it is done.
+// RDRS restarts. An entry that a request is using leaves the cache as well: the
+// request keeps it until it is done, and the next request loads the view again.
 TEST_F(FeatureStoreTest, TestCachedErrorExpires) {
   start_fs_cache();
   ASSERT_NE(g_fs_metadata_cache, nullptr);
@@ -1165,13 +1166,28 @@ TEST_F(FeatureStoreTest, TestCachedErrorExpires) {
   // 5 seconds, and up to one more until the cache thread looks
   NdbSleep_MilliSleep(8000);
   EXPECT_FALSE(is_cached(key)) << "The error should have expired";
-  EXPECT_TRUE(is_cached(used_key)) << "An entry in use must not be removed";
-  EXPECT_EQ(used_entry->m_state, FSCacheEntry::IS_INVALID);
-
-  fs_cache_dec_ref_count(reinterpret_cast<char*>(used_entry));
-  NdbSleep_MilliSleep(3000);
   EXPECT_FALSE(is_cached(used_key))
-      << "The entry should be removed when it is no longer in use";
+      << "The error should have expired although its entry is in use";
+
+  // The request that uses the entry still has the error
+  EXPECT_TRUE(used_entry->m_unlinked);
+  EXPECT_EQ(used_entry->m_state, FSCacheEntry::IS_INVALID);
+  ASSERT_NE(used_entry->m_errorCode, nullptr);
+  EXPECT_EQ(used_entry->m_errorCode->GetReason(), FV_READ_FAIL->GetReason());
+
+  // The next request gets an entry of its own to fill
+  FSCacheEntry *new_entry = nullptr;
+  fs_metadata_cache_get(used_key, &new_entry);
+  ASSERT_NE(new_entry, nullptr);
+  EXPECT_NE(new_entry, used_entry);
+  fs_metadata_update_cache(nullptr, new_entry,
+    FV_READ_FAIL->NewMessage("temporary error"));
+  fs_cache_dec_ref_count(reinterpret_cast<char*>(new_entry));
+
+  // The release of the old entry deletes it and leaves the new one
+  fs_cache_dec_ref_count(reinterpret_cast<char*>(used_entry));
+  EXPECT_TRUE(is_cached(used_key))
+      << "The new entry should stay when the old one is released";
 
   stop_fs_cache();
 }
