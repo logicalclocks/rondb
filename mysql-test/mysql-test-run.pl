@@ -310,6 +310,7 @@ our @RONDB_SUITES = qw(
   json_ndb
   rondis
   rondb-cli
+  rdrs2
   rdrs2-golang
   rdrs2-ronsqltpch
   ronsql
