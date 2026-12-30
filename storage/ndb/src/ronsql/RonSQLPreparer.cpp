@@ -20977,6 +20977,26 @@ RonSQLPreparer::emit_cte_scalar_comparison(NdbInterpretedCode& code,
   require_prm(rc == 0, "CTE scalar filter: failed to emit the branch.");
 }
 
+// The size in bytes of a CHAR, VARCHAR or LONGVARCHAR column with its length
+// prefix, which getLength() leaves out.  It is the column size of the compare
+// instructions that carry the type of the column: DBTUP reads no more of the
+// value than this, and fails the program when the value is longer.
+static Uint32
+string_column_size(const NdbDictionary::Column* col)
+{
+  const Uint32 length = (Uint32)col->getLength();
+  switch (col->getType()) {
+  case NdbDictionary::Column::Char:
+    return length;
+  case NdbDictionary::Column::Varchar:
+    return 1 + length;
+  case NdbDictionary::Column::Longvarchar:
+    return 2 + length;
+  default:
+    ronsql_bug("string_column_size: the column is not a string.");
+  }
+}
+
 // Compile a main-query WHERE filter on a CTE_LOOKUP child into an
 // NdbInterpretedCode program of branch_linked_* instructions.  The
 // filter evaluates against DBLQH's linked-attr buffer for the CTE
@@ -21283,12 +21303,12 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
       // String col-vs-col (cte_output_string_colvscol_plan.md S3):
       // same-type same-charset CHAR / VARCHAR / LONGVARCHAR pairs emit
       // one BRANCH_LINKED_OP_LINKED comparing the two buffer entries
-      // directly with the charset-aware kernel compare.  Sizes follow
-      // the const-vs-col inline path's convention (getLength() on the
-      // descriptor); the kernel additionally clamps each side to the
-      // entry's actual payload.  NULL guards below apply to both arms,
-      // so the branch never sees a NULL entry (raw NdbInterpretedCode
-      // defaults to NULL_CMP_EQUAL, not SQL semantics).
+      // directly with the charset-aware kernel compare.  The sizes
+      // include the length prefix (string_column_size()); the kernel
+      // additionally clamps each side to the entry's actual payload.
+      // NULL guards below apply to both arms, so the branch never sees
+      // a NULL entry (raw NdbInterpretedCode defaults to
+      // NULL_CMP_EQUAL, not SQL semantics).
       auto is_string_t = [](NdbDictionary::Column::Type t) {
         return t == NdbDictionary::Column::Char ||
                t == NdbDictionary::Column::Varchar ||
@@ -21311,8 +21331,8 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
         require_prm(cs_l == cs_r && cs_l != 0,
                     "CTE_LOOKUP filter col-vs-col: string operands "
                     "must share one character set.");
-        const Uint32 size_l = (Uint32)col_l->getLength();
-        const Uint32 size_r = (Uint32)col_r->getLength();
+        const Uint32 size_l = string_column_size(col_l);
+        const Uint32 size_r = string_column_size(col_r);
 
         require_prm(code.branch_linked_isnull(pos_l, fail_label) == 0,
                     "CTE_LOOKUP filter col-vs-col: failed to emit left "
@@ -21831,7 +21851,7 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
       if (vt == NdbDictionary::Column::Char ||
           vt == NdbDictionary::Column::Varchar ||
           vt == NdbDictionary::Column::Longvarchar) {
-        inline_columnSize = (Uint32)vtcol->getLength();
+        inline_columnSize = string_column_size(vtcol);
         // getCharsetNumber dereferences the impl charset; use the
         // public accessor so RonSQLPreparer.cpp doesn't need the
         // full CHARSET_INFO definition.
@@ -27389,6 +27409,14 @@ RonSQLPreparer::generate_embedded_condition(
         // BRANCH_MEM_OP_ARG_INLINE_TYPE.
         programAggregator_do_or_fail(aggregator->EmitEmbeddedWord(
             Interpreter::READ_LINKED_TO_MEM | (lhs.linked_position << 16)));
+        // A literal of another type has the size of the column, but a
+        // string literal can be shorter than the value it is compared to.
+        Uint32 column_size = info.rhs.byte_len;
+        const NdbDictionary::Column::Type lhs_type = lhs.col->getType();
+        if (lhs_type == NdbDictionary::Column::Char ||
+            lhs_type == NdbDictionary::Column::Varchar ||
+            lhs_type == NdbDictionary::Column::Longvarchar)
+          column_size = string_column_size(lhs.col);
         Uint32 csNumber = 0;
         if (lhs.col->getCharset() != NULL)
           csNumber = (Uint32)lhs.col->getCharsetNumber();
@@ -27400,7 +27428,7 @@ RonSQLPreparer::generate_embedded_condition(
             Interpreter::BranchMem_2((Uint32)lhs.col->getType(),
                                      info.rhs.byte_len)));
         programAggregator_do_or_fail(aggregator->EmitEmbeddedWord(
-            (info.rhs.byte_len << 16) | csNumber));
+            (column_size << 16) | csNumber));
       } else if (lhs.kind == SideKind::LinkedParent ||
                  lhs.kind == SideKind::LinkedCteCol) {
         // Stage the linked column into heap[0] then compare with
