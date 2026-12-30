@@ -97,17 +97,22 @@ static bool has_offset_sign(std::string_view value) {
 
 bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
   const auto is_digit = [](unsigned char c) { return std::isdigit(c) != 0; };
-  while (length > 0 &&
-         std::isspace(static_cast<unsigned char>(text[length - 1]))) {
-    length--;
-  }
-  if (length > 0 && (text[length - 1] == 'Z' || text[length - 1] == 'z')) {
-    length--;
+  std::string_view value(text, length);
+  const auto remove_trailing_spaces = [&value] {
+    while (!value.empty() &&
+           std::isspace(static_cast<unsigned char>(value.back()))) {
+      value.remove_suffix(1);
+    }
+  };
+  remove_trailing_spaces();
+  if (!value.empty() && (value.back() == 'Z' || value.back() == 'z')) {
+    value.remove_suffix(1);
+    remove_trailing_spaces();
   }
   MYSQL_TIME_STATUS status;
   // str_to_datetime() returns false for a value with an offset, which it
   // leaves to the caller, and for a value followed by other characters.
-  if (str_to_datetime(text, length, to, 0, &status) ||
+  if (str_to_datetime(value.data(), value.size(), to, 0, &status) ||
       (status.warnings & MYSQL_TIME_WARN_TRUNCATED) != 0 ||
       to->time_zone_displacement != 0) {
     return true;
@@ -116,7 +121,6 @@ bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
   // It looks for an offset only after the seconds. In a value without seconds
   // it takes the sign for a delimiter and the offset for the time of day:
   // "2026-01-02+05:30" is 05:30:00.
-  const std::string_view value(text, length);
   if (has_offset_sign(value)) return true;
   if (status.fractional_digits == 6) {
     // It takes the digits of " 0530" for more digits of the fraction.

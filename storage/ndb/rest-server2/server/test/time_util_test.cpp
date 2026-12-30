@@ -239,6 +239,11 @@ TEST(TextToDatetimeTest, ValuesInUtc) {
             "2026-01-02 10:20:30.123456");
   EXPECT_EQ(read_datetime("2026.01.02 10.20.30.123456"),
             "2026-01-02 10:20:30.123456");
+  for (const char *text :
+       {"2026-01-02 10:20:30.123456 Z", "2026-01-02 10:20:30.123456  Z ",
+        "2026-01-02 10:20:30.123456789 Z"}) {
+    EXPECT_EQ(read_datetime(text), "2026-01-02 10:20:30.123456") << text;
+  }
 }
 
 TEST(TextToDatetimeTest, RefusedValues) {
