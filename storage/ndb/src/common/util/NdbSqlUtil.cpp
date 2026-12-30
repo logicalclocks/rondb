@@ -246,6 +246,22 @@ int NdbSqlUtil::cmpBigunsigned(const void *info [[maybe_unused]],
   return 0;
 }
 
+/*
+ * The order of FLOAT and DOUBLE values.  DBTUX needs a fixed order of all
+ * values that a column can hold, and NaN is one of them: the MySQL server
+ * does not store it, but an NDB API program can, or send it in a bound.
+ * NaN is equal to NaN, whatever the sign and the other bits are, and
+ * greater than all other values, infinity included.
+ */
+template <typename T>
+static inline int cmpFloatingPoint(T v1, T v2) {
+  if (v1 < v2) return -1;
+  if (v1 > v2) return +1;
+  if (likely(v1 == v2)) return 0;
+  // At least one of them is NaN
+  return static_cast<int>(std::isnan(v1)) - static_cast<int>(std::isnan(v2));
+}
+
 int NdbSqlUtil::cmpFloat(const void *info [[maybe_unused]], const void *p1,
                          unsigned n1 [[maybe_unused]], const void *p2,
                          unsigned n2 [[maybe_unused]]) {
@@ -253,10 +269,7 @@ int NdbSqlUtil::cmpFloat(const void *info [[maybe_unused]], const void *p1,
   float v1, v2;
   memcpy(&v1, p1, 4);
   memcpy(&v2, p2, 4);
-  require(!std::isnan(v1) && !std::isnan(v2));
-  if (v1 < v2) return -1;
-  if (v1 > v2) return +1;
-  return 0;
+  return cmpFloatingPoint(v1, v2);
 }
 
 int NdbSqlUtil::cmpDouble(const void *info [[maybe_unused]], const void *p1,
@@ -266,10 +279,7 @@ int NdbSqlUtil::cmpDouble(const void *info [[maybe_unused]], const void *p1,
   double v1, v2;
   memcpy(&v1, p1, 8);
   memcpy(&v2, p2, 8);
-  require(!std::isnan(v1) && !std::isnan(v2));
-  if (v1 < v2) return -1;
-  if (v1 > v2) return +1;
-  return 0;
+  return cmpFloatingPoint(v1, v2);
 }
 
 int NdbSqlUtil::cmpOlddecimal(const void *info [[maybe_unused]], const void *p1,
@@ -1416,6 +1426,7 @@ void NdbSqlUtil::pack_timestamp2(const Timestamp2 &s, uchar *d, uint prec) {
 #include <ndb_rand.h>
 #include <NdbOut.hpp>
 #include <util/NdbTap.hpp>
+#include <limits>
 
 #define chk1(x)                                          \
   do {                                                   \
@@ -1755,6 +1766,42 @@ static void looptimestamp2() {
   }
 }
 
+/*
+ * cmpFloat and cmpDouble: one order of all values, NaN included, as an
+ * ordered index needs it.
+ */
+template <typename T>
+static void testfloatingpoint(Uint32 typeId) {
+  typedef std::numeric_limits<T> Limits;
+  NdbSqlUtil::Cmp *const cmp = NdbSqlUtil::getType(typeId).m_cmp;
+  const T qnan = Limits::quiet_NaN();
+  /* In ascending order.  The values of one rank are equal. */
+  const struct {
+    int rank;
+    T value;
+  } v[] = {{0, -Limits::infinity()},
+           {1, Limits::lowest()},
+           {2, T(-1.5)},
+           {3, -Limits::denorm_min()},
+           {4, T(-0.0)},
+           {4, T(0.0)},
+           {5, Limits::denorm_min()},
+           {6, T(1.5)},
+           {7, Limits::max()},
+           {8, Limits::infinity()},
+           {9, qnan},
+           {9, std::copysign(qnan, T(-1))},
+           {9, Limits::signaling_NaN()}};
+  for (const auto &a : v) {
+    for (const auto &b : v) {
+      const int res =
+          (*cmp)(nullptr, &a.value, sizeof(T), &b.value, sizeof(T));
+      chk1((res < 0) == (a.rank < b.rank));
+      chk1((res > 0) == (a.rank > b.rank));
+    }
+  }
+}
+
 static void testrun() {
   loopyear();
   loopdate();
@@ -1764,6 +1811,8 @@ static void testrun() {
   looptime2();
   loopdatetime2();
   looptimestamp2();
+  testfloatingpoint<float>(NdbSqlUtil::Type::Float);
+  testfloatingpoint<double>(NdbSqlUtil::Type::Double);
 }
 
 static int testmain() {
