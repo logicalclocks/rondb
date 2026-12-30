@@ -1,0 +1,123 @@
+# String values that fill their column, in a condition on an output of a CTE.
+#
+# The instructions that compare an output of a CTE carry the size of the column,
+# which includes the length prefix of a VARCHAR.  RonSQL sent the size without
+# the prefix for a condition in WHERE, so a value of the length of the column
+# failed the query with error 1268 (CTE lookup filter execution error).  For a
+# condition in CASE it sent the size of the literal, so a value longer than the
+# literal failed the query.
+#
+# Compared with mysqld (ronsql_check.inc); g = 1 has the values '0123456789' and
+# 'abcdefghij', g = 2 only 'abc' and g = 3 only 'zyxwvutsrq':
+#   cz-1   VARCHAR(10) output = literal of 10 characters
+#   cz-2   VARCHAR(10) output >= literal of 10 characters
+#   cz-3   VARCHAR(300) output < literal (2 bytes for the length)
+#   cz-4   VARCHAR(10) output < output
+#   cz-5   VARCHAR(10) output = output
+#   cz-6   VARCHAR(300) output < output
+#   cz-7   VARCHAR(10) column of the table > output
+#   cz-8   CASE: VARCHAR(10) output against a shorter literal
+#   cz-9   CASE: VARCHAR(300) output against a shorter literal
+
+--source include/have_ndb.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE cz_t (
+  id INT NOT NULL PRIMARY KEY,
+  g INT NOT NULL,
+  v VARCHAR(10) CHARACTER SET latin1 NOT NULL,
+  lv VARCHAR(300) CHARACTER SET latin1 NOT NULL
+) ENGINE=NDB;
+INSERT INTO cz_t VALUES
+  (1, 1, '0123456789', REPEAT('a', 300)),
+  (2, 1, 'abcdefghij', REPEAT('b', 300)),
+  (3, 2, 'abc', 'abc'),
+  (4, 2, 'abc', 'abc'),
+  (5, 3, 'zyxwvutsrq', REPEAT('z', 300));
+--enable_warnings
+--enable_query_log
+
+--let $QUERY=
+
+--echo
+--echo === cz-1: VARCHAR(10) output = literal ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn = '0123456789';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-2: VARCHAR(10) output >= literal ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mx >= 'abcdefghij';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-3: VARCHAR(300) output < literal ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(lv) AS mn, MAX(lv) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < 'b';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-4: VARCHAR(10) output < output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < c.mx;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-5: VARCHAR(10) output = output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn = c.mx;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-6: VARCHAR(300) output < output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(lv) AS mn, MAX(lv) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < c.mx;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-7: VARCHAR(10) column of the table > output ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE t.v > c.mn;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-8: CASE, VARCHAR(10) output against a shorter literal ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT v, COUNT(*) AS n FROM cz_t GROUP BY v) SELECT SUM(CASE WHEN c.v = 'abc' THEN c.n ELSE 0 END) AS s_eq, SUM(CASE WHEN c.v < 'abc' THEN c.n ELSE 0 END) AS s_lt, SUM(CASE WHEN c.v > 'abc' THEN c.n ELSE 0 END) AS s_gt FROM cz_t AS t JOIN c ON c.v = t.v;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === cz-9: CASE, VARCHAR(300) output against a shorter literal ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_cz.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT lv, COUNT(*) AS n FROM cz_t GROUP BY lv) SELECT SUM(CASE WHEN c.lv = 'abc' THEN c.n ELSE 0 END) AS s_eq, SUM(CASE WHEN c.lv < 'abc' THEN c.n ELSE 0 END) AS s_lt, SUM(CASE WHEN c.lv > 'abc' THEN c.n ELSE 0 END) AS s_gt FROM cz_t AS t JOIN c ON c.lv = t.lv;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--disable_query_log
+--disable_warnings
+DROP TABLE cz_t;
+--enable_warnings
+--enable_query_log

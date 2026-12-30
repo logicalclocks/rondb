@@ -1,0 +1,137 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== cz-1: VARCHAR(10) output = literal ===
+== Query ==
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn = '0123456789';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+2	2
+
+=== cz-2: VARCHAR(10) output >= literal ===
+== Query ==
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mx >= 'abcdefghij';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+3	5
+
+=== cz-3: VARCHAR(300) output < literal ===
+== Query ==
+WITH c AS (SELECT g, MIN(lv) AS mn, MAX(lv) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < 'b';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+4	6
+
+=== cz-4: VARCHAR(10) output < output ===
+== Query ==
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < c.mx;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+2	2
+
+=== cz-5: VARCHAR(10) output = output ===
+== Query ==
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn = c.mx;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+3	7
+
+=== cz-6: VARCHAR(300) output < output ===
+== Query ==
+WITH c AS (SELECT g, MIN(lv) AS mn, MAX(lv) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE c.mn < c.mx;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+2	2
+
+=== cz-7: VARCHAR(10) column of the table > output ===
+== Query ==
+WITH c AS (SELECT g, MIN(v) AS mn, MAX(v) AS mx FROM cz_t GROUP BY g) SELECT COUNT(*) AS n, SUM(c.g) AS s FROM cz_t AS t JOIN c ON c.g = t.g WHERE t.v > c.mn;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+1	1
+
+=== cz-8: CASE, VARCHAR(10) output against a shorter literal ===
+== Query ==
+WITH c AS (SELECT v, COUNT(*) AS n FROM cz_t GROUP BY v) SELECT SUM(CASE WHEN c.v = 'abc' THEN c.n ELSE 0 END) AS s_eq, SUM(CASE WHEN c.v < 'abc' THEN c.n ELSE 0 END) AS s_lt, SUM(CASE WHEN c.v > 'abc' THEN c.n ELSE 0 END) AS s_gt FROM cz_t AS t JOIN c ON c.v = t.v;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+s_eq	s_lt	s_gt
+4	1	2
+
+=== cz-9: CASE, VARCHAR(300) output against a shorter literal ===
+== Query ==
+WITH c AS (SELECT lv, COUNT(*) AS n FROM cz_t GROUP BY lv) SELECT SUM(CASE WHEN c.lv = 'abc' THEN c.n ELSE 0 END) AS s_eq, SUM(CASE WHEN c.lv < 'abc' THEN c.n ELSE 0 END) AS s_lt, SUM(CASE WHEN c.lv > 'abc' THEN c.n ELSE 0 END) AS s_gt FROM cz_t AS t JOIN c ON c.lv = t.lv;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+s_eq	s_lt	s_gt
+4	1	2

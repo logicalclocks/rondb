@@ -1,0 +1,192 @@
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+
+=== sl-1: as long as the column, key lookup ===
+== Query ==
+SELECT n FROM sl_k WHERE v = '0123456789';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n
+1
+
+=== sl-2: as long as the column, key lookup with a residual condition ===
+== Query ==
+SELECT n FROM sl_k WHERE v = '0123456789' AND w = 'abcdefghij';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n
+1
+
+=== sl-3: as long as the column, aggregating key lookups ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_k WHERE v IN ('0123456789', '012345678', 'abcdefghij');
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	3
+
+=== sl-4: as long as the column, index bound ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_i WHERE v >= '0123456789';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+2	5
+
+=== sl-5: 150 characters for a VARCHAR(100) of 400 bytes ===
+== Query ==
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_l WHERE v IN ('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+c	s
+1	1
+
+=== sl-6: longer than the column, CASE condition ===
+== Query ==
+SELECT SUM(CASE WHEN v = '0123456789X' THEN n ELSE 0 END) AS s_eq, SUM(CASE WHEN v < '0123456789X' THEN n ELSE 0 END) AS s_lt, SUM(CASE WHEN v > '0123456789X' THEN n ELSE 0 END) AS s_gt FROM sl_i;
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+s_eq	s_lt	s_gt
+0	3	4
+
+=== sl-7: longer than the column, condition on an output of a CTE ===
+== Query ==
+WITH c AS (SELECT id, MIN(v) AS mv FROM sl_i GROUP BY id) SELECT COUNT(*) AS n, SUM(c.id) AS s FROM sl_i AS p JOIN c ON c.id = p.id WHERE c.mv < '0123456789X';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n	s
+2	3
+
+=== sl-e1: key lookup, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e2: key lookup with a residual condition, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e3: the residual condition of a key lookup, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e4: aggregating key lookups, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e5: index bound, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e6: a column without an index, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e7: the key of the root of a join, 11 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e1: key lookup, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e2: key lookup with a residual condition, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e3: the residual condition of a key lookup, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e4: aggregating key lookups, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e5: index bound, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e6: a column without an index, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e7: the key of the root of a join, 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e8: key lookup, VARCHAR(100) of utf8mb4, 401 and 10000 bytes ===
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+Error handling: RPE
+ronsql_cli caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e9: key lookup through RDRS, 10000 bytes ===
+HTTP 400
+[semantic] Caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-e9: key lookup through RDRS, 100000 bytes ===
+HTTP 400
+[semantic] Caught exception: VARCHAR column compared to a string literal that is too long.
+
+=== sl-8: RDRS and ronsql_cli answer the next query ===
+== Query ==
+SELECT n FROM sl_k WHERE v = '012345678';
+
+Number of output lines, including header: 2
+
+== Diff ==
+==========
+
+
+
+== Expected result ==
+n
+2

@@ -53,6 +53,15 @@ public:
   {
     return preparer.encode_constant(ce, col);
   }
+
+  // As encode_constant is called for a value that is only compared.
+  static raw_value encode_compared(RonSQLPreparer& preparer,
+                                   ConditionalExpression* ce,
+                                   const NdbDictionary::Column* col)
+  {
+    return preparer.encode_constant(ce, col,
+                                    RonSQLPreparer::LiteralLimit::COMPARED);
+  }
 };
 
 static int g_failures = 0;
@@ -231,6 +240,40 @@ check_permanent(int line, ConditionalExpression ce,
 #define CHECK_PERMANENT(ce, col, cls) \
   check_permanent(__LINE__, (ce), (col), (cls))
 
+/*
+ * A string of `length` characters for a value that is only compared: it
+ * encodes with a length prefix of `prefix` bytes, or is refused when `fits`
+ * is false.
+ */
+static void
+check_compared_length(int line, size_t length,
+                      const NdbDictionary::Column& col, size_t prefix,
+                      bool fits)
+{
+  const std::string text(length, 'c');
+  ConditionalExpression ce = string_ce(text);
+  try
+  {
+    const raw_value rv =
+        RonSQLPreparerTestAccess::encode_compared(*g_preparer, &ce, &col);
+    if (!fits || rv.len != prefix + length)
+    {
+      fprintf(stderr, "FAIL line %d: %zu bytes\n", line,
+              static_cast<size_t>(rv.len));
+      g_failures++;
+    }
+  }
+  catch (const RonSQLPermanentError& e)
+  {
+    if (fits || e.error_class() != RonSQLErrorClass::SEMANTIC)
+    {
+      fprintf(stderr, "FAIL line %d: class %s: %s\n", line,
+              e.error_class_name(), e.what());
+      g_failures++;
+    }
+  }
+}
+
 typedef NdbDictionary::Column C;
 static const RonSQLErrorClass kSemantic = RonSQLErrorClass::SEMANTIC;
 static const RonSQLErrorClass kUnsupported = RonSQLErrorClass::UNSUPPORTED;
@@ -363,8 +406,18 @@ test_strings()
   CHECK_BYTES(string_ce("abc"), vc, "\x03" "abc");
   CHECK_BYTES(string_ce(""), vc, "\x00");
   CHECK_BYTES(string_ce("\xc3\xa9"), vc, "\x01\xe9");
+  // As long as the column, which is 10 bytes: the length counts in the
+  // column's character set.  A longer literal would not fit in a key row.
+  CHECK_BYTES(string_ce("abcdefghij"), vc, "\x0a" "abcdefghij");
+  CHECK_BYTES(string_ce("abcdefghi\xc3\xa9"), vc, "\x0a" "abcdefghi\xe9");
+  CHECK_PERMANENT(string_ce("abcdefghijk"), vc, kSemantic);
+  CHECK_PERMANENT(string_ce("abcdefghij\xc3\xa9"), vc, kSemantic);
   const std::string too_long(256, 'x');
   CHECK_PERMANENT(string_ce(too_long), vc, kSemantic);
+  // A value that is only compared can be as long as its prefix can say.
+  check_compared_length(__LINE__, 11, vc, 1, true);
+  check_compared_length(__LINE__, 255, vc, 1, true);
+  check_compared_length(__LINE__, 256, vc, 1, false);
 
   C lvc = column("lvc", C::Longvarchar);
   lvc.setLength(1000);
@@ -374,6 +427,15 @@ test_strings()
   const std::string expected = std::string("\x2c\x01") + value;
   check_bytes(__LINE__, string_ce(value), lvc, expected.data(),
               expected.size());
+  const std::string longest(1000, 'z');
+  const std::string expected_longest = std::string("\xe8\x03") + longest;
+  check_bytes(__LINE__, string_ce(longest), lvc, expected_longest.data(),
+              expected_longest.size());
+  CHECK_PERMANENT(string_ce(longest + "z"), lvc, kSemantic);
+  // The compare instructions have 16 bits for the value with its prefix.
+  check_compared_length(__LINE__, 1001, lvc, 2, true);
+  check_compared_length(__LINE__, 65533, lvc, 2, true);
+  check_compared_length(__LINE__, 65534, lvc, 2, false);
 }
 
 // DATE, DATETIME and TIMESTAMP: the column's stored bytes, at its

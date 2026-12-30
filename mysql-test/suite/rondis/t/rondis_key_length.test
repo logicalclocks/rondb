@@ -1,0 +1,185 @@
+--source include/have_ndb.inc
+--source suite/rondis/include/create_rondis_tables.inc
+
+#
+# Keys, hash names and hash fields are stored in VARBINARY(3000) columns.
+# A longer one must be refused with an error by every command that takes
+# one. Commands such as GET, EXISTS, EXPIRE and HSET copied it to a key row
+# of that size without looking at its length, and wrote past the row.
+#
+#   - 3000 bytes is accepted.
+#   - 3001 and 100000 bytes are refused, by each command and in each place
+#     of a command where a key can be.
+#   - A command with one key that is too long does nothing with its other
+#     keys.
+#   - The limit is for keys only, a value can be longer.
+#   - The number of arguments is checked first.
+#
+# The commands are sent on a socket, so that the replies do not depend on
+# the version of redis-cli.
+#
+
+perl;
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+$| = 1;
+my $sock = IO::Socket::INET->new(PeerAddr => $ENV{RONDIS_HOST},
+                                 PeerPort => $ENV{RONDIS_PORT},
+                                 Proto => 'tcp')
+  or die "Cannot connect to Rondis: $!\n";
+binmode($sock);
+
+sub reply {
+  my $line = <$sock>;
+  die "Rondis closed the connection\n" unless defined($line);
+  $line =~ s/\r\n$//;
+  my $type = substr($line, 0, 1);
+  my $rest = substr($line, 1);
+  if ($type eq '$') {
+    return '(nil)' if $rest < 0;
+    my $data = '';
+    while (length($data) < $rest + 2) {
+      read($sock, $data, $rest + 2 - length($data), length($data))
+        or die "Rondis closed the connection\n";
+    }
+    return substr($data, 0, $rest);
+  }
+  if ($type eq '*') {
+    return '[' . join(', ', map { reply() } 1 .. $rest) . ']';
+  }
+  return $rest;
+}
+
+sub command {
+  my @args = @_;
+  print $sock '*' . @args . "\r\n",
+              map { '$' . length($_) . "\r\n$_\r\n" } @args;
+  $sock->flush();
+  return reply();
+}
+
+# LONG stands for the long key in the commands below.
+sub show {
+  my ($long, @args) = @_;
+  my $answer = command(map { $_ eq 'LONG' ? $long : $_ } @args);
+  print join(' ', @args), ": $answer\n";
+}
+
+print "#\n# A key of 3000 bytes\n#\n";
+my $max = 'k' x 3000;
+show($max, 'SET', 'LONG', 'v1');
+show($max, 'GET', 'LONG');
+show($max, 'MSET', 'other', 'v2', 'LONG', 'v3');
+show($max, 'MGET', 'other', 'LONG');
+show($max, 'STRLEN', 'LONG');
+show($max, 'GETRANGE', 'LONG', 1, 1);
+show($max, 'EXISTS', 'other', 'LONG');
+show($max, 'TYPE', 'LONG');
+show($max, 'EXPIRE', 'LONG', 1000);
+print "TTL LONG is set: ", (command('TTL', $max) > 0 ? 1 : 0), "\n";
+show($max, 'PERSIST', 'LONG');
+show($max, 'TTL', 'LONG');
+show($max, 'DEL', 'other', 'LONG');
+show($max, 'EXISTS', 'LONG');
+show($max, 'INCRBY', 'LONG', 5);
+show($max, 'DEL', 'LONG');
+
+print "#\n# A hash name and a field of 3000 bytes\n#\n";
+show($max, 'HSET', 'LONG', 'f', 'v1', 'LONG', 'v2');
+show($max, 'HGET', 'LONG', 'LONG');
+show($max, 'HMGET', 'LONG', 'f', 'LONG');
+show($max, 'TYPE', 'LONG');
+show($max, 'HDEL', 'LONG', 'LONG');
+show($max, 'HINCRBY', 'LONG', 'LONG', 7);
+show($max, 'HGET', 'LONG', 'LONG');
+show($max, 'DEL', 'LONG');
+show($max, 'EXISTS', 'LONG');
+
+show('', 'SET', 'k', 'before');
+show('', 'HSET', 'h', 'f', 'before');
+
+my @refused = (
+  ['GET', 'LONG'],
+  ['MGET', 'LONG'],
+  ['MGET', 'k', 'LONG'],
+  ['SET', 'LONG', 'after'],
+  ['MSET', 'LONG', 'after'],
+  ['MSET', 'k', 'after', 'LONG', 'after'],
+  ['DEL', 'LONG'],
+  ['DEL', 'k', 'LONG'],
+  ['EXISTS', 'LONG'],
+  ['EXISTS', 'k', 'LONG'],
+  ['TYPE', 'LONG'],
+  ['TTL', 'LONG'],
+  ['PTTL', 'LONG'],
+  ['EXPIRE', 'LONG', 1000],
+  ['PEXPIRE', 'LONG', 1000000],
+  ['EXPIREAT', 'LONG', 2000000000],
+  ['PEXPIREAT', 'LONG', 2000000000000],
+  ['PERSIST', 'LONG'],
+  ['INCR', 'LONG'],
+  ['INCRBY', 'LONG', 1],
+  ['DECR', 'LONG'],
+  ['DECRBY', 'LONG', 1],
+  ['STRLEN', 'LONG'],
+  ['GETRANGE', 'LONG', 0, 1],
+  ['SETRANGE', 'LONG', 0, 'after'],
+  ['HSET', 'LONG', 'f', 'after'],
+  ['HSET', 'h', 'LONG', 'after'],
+  ['HSET', 'h', 'f', 'after', 'LONG', 'after'],
+  ['HMSET', 'LONG', 'f', 'after'],
+  ['HMSET', 'h', 'LONG', 'after'],
+  ['HMSET', 'h', 'f', 'after', 'LONG', 'after'],
+  ['HGET', 'LONG', 'f'],
+  ['HGET', 'h', 'LONG'],
+  ['HMGET', 'LONG', 'f'],
+  ['HMGET', 'h', 'LONG'],
+  ['HMGET', 'h', 'f', 'LONG'],
+  ['HDEL', 'LONG', 'f'],
+  ['HDEL', 'h', 'LONG'],
+  ['HDEL', 'h', 'f', 'LONG'],
+  ['HINCR', 'LONG', 'n'],
+  ['HINCR', 'h', 'LONG'],
+  ['HINCRBY', 'LONG', 'n', 1],
+  ['HINCRBY', 'h', 'LONG', 1],
+  ['HDECR', 'LONG', 'n'],
+  ['HDECR', 'h', 'LONG'],
+  ['HDECRBY', 'LONG', 'n', 1],
+  ['HDECRBY', 'h', 'LONG', 1],
+);
+foreach my $length (3001, 100000) {
+  print "#\n# LONG is $length bytes: refused\n#\n";
+  my $long = 'x' x $length;
+  foreach my $args (@refused) {
+    show($long, @$args);
+  }
+  print "#\n# The other keys of these commands are as before\n#\n";
+  show('', 'GET', 'k');
+  show('', 'HMGET', 'h', 'f', 'n');
+}
+
+print "#\n# A value of 3500 bytes is not a key\n#\n";
+my $value = 'v' x 3500;
+show($value, 'MSET', 'k', 'LONG', 'k2', 'LONG');
+show('', 'STRLEN', 'k');
+show('', 'STRLEN', 'k2');
+show($value, 'HSET', 'h', 'f', 'LONG', 'f2', 'LONG');
+print "HGET h f2 is the value: ",
+      (command('HGET', 'h', 'f2') eq $value ? 1 : 0), "\n";
+
+print "#\n# The number of arguments is checked first\n#\n";
+my $long = 'x' x 3001;
+show($long, 'GET', 'LONG', 'LONG');
+show($long, 'MSET', 'LONG');
+show($long, 'HSET', 'LONG', 'LONG');
+
+print "#\n# The server still answers\n#\n";
+show('', 'PING');
+close($sock);
+EOF
+
+--disable_query_log
+DROP DATABASE IF EXISTS redis_0;
+--enable_query_log

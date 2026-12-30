@@ -1,0 +1,161 @@
+#
+# A key of 3000 bytes
+#
+SET LONG v1: OK
+GET LONG: v1
+MSET other v2 LONG v3: OK
+MGET other LONG: [v2, v3]
+STRLEN LONG: 2
+GETRANGE LONG 1 1: 3
+EXISTS other LONG: 2
+TYPE LONG: string
+EXPIRE LONG 1000: 1
+TTL LONG is set: 1
+PERSIST LONG: 1
+TTL LONG: -1
+DEL other LONG: 2
+EXISTS LONG: 0
+INCRBY LONG 5: 5
+DEL LONG: 1
+#
+# A hash name and a field of 3000 bytes
+#
+HSET LONG f v1 LONG v2: 2
+HGET LONG LONG: v2
+HMGET LONG f LONG: [v1, v2]
+TYPE LONG: hash
+HDEL LONG LONG: 1
+HINCRBY LONG LONG 7: 7
+HGET LONG LONG: 7
+DEL LONG: 1
+EXISTS LONG: 0
+SET k before: OK
+HSET h f before: 1
+#
+# LONG is 3001 bytes: refused
+#
+GET LONG: ERR key too large
+MGET LONG: ERR key too large
+MGET k LONG: ERR key too large
+SET LONG after: ERR key too large
+MSET LONG after: ERR key too large
+MSET k after LONG after: ERR key too large
+DEL LONG: ERR key too large
+DEL k LONG: ERR key too large
+EXISTS LONG: ERR key too large
+EXISTS k LONG: ERR key too large
+TYPE LONG: ERR key too large
+TTL LONG: ERR key too large
+PTTL LONG: ERR key too large
+EXPIRE LONG 1000: ERR key too large
+PEXPIRE LONG 1000000: ERR key too large
+EXPIREAT LONG 2000000000: ERR key too large
+PEXPIREAT LONG 2000000000000: ERR key too large
+PERSIST LONG: ERR key too large
+INCR LONG: ERR key too large
+INCRBY LONG 1: ERR key too large
+DECR LONG: ERR key too large
+DECRBY LONG 1: ERR key too large
+STRLEN LONG: ERR key too large
+GETRANGE LONG 0 1: ERR key too large
+SETRANGE LONG 0 after: ERR key too large
+HSET LONG f after: ERR key too large
+HSET h LONG after: ERR key too large
+HSET h f after LONG after: ERR key too large
+HMSET LONG f after: ERR key too large
+HMSET h LONG after: ERR key too large
+HMSET h f after LONG after: ERR key too large
+HGET LONG f: ERR key too large
+HGET h LONG: ERR key too large
+HMGET LONG f: ERR key too large
+HMGET h LONG: ERR key too large
+HMGET h f LONG: ERR key too large
+HDEL LONG f: ERR key too large
+HDEL h LONG: ERR key too large
+HDEL h f LONG: ERR key too large
+HINCR LONG n: ERR key too large
+HINCR h LONG: ERR key too large
+HINCRBY LONG n 1: ERR key too large
+HINCRBY h LONG 1: ERR key too large
+HDECR LONG n: ERR key too large
+HDECR h LONG: ERR key too large
+HDECRBY LONG n 1: ERR key too large
+HDECRBY h LONG 1: ERR key too large
+#
+# The other keys of these commands are as before
+#
+GET k: before
+HMGET h f n: [before, (nil)]
+#
+# LONG is 100000 bytes: refused
+#
+GET LONG: ERR key too large
+MGET LONG: ERR key too large
+MGET k LONG: ERR key too large
+SET LONG after: ERR key too large
+MSET LONG after: ERR key too large
+MSET k after LONG after: ERR key too large
+DEL LONG: ERR key too large
+DEL k LONG: ERR key too large
+EXISTS LONG: ERR key too large
+EXISTS k LONG: ERR key too large
+TYPE LONG: ERR key too large
+TTL LONG: ERR key too large
+PTTL LONG: ERR key too large
+EXPIRE LONG 1000: ERR key too large
+PEXPIRE LONG 1000000: ERR key too large
+EXPIREAT LONG 2000000000: ERR key too large
+PEXPIREAT LONG 2000000000000: ERR key too large
+PERSIST LONG: ERR key too large
+INCR LONG: ERR key too large
+INCRBY LONG 1: ERR key too large
+DECR LONG: ERR key too large
+DECRBY LONG 1: ERR key too large
+STRLEN LONG: ERR key too large
+GETRANGE LONG 0 1: ERR key too large
+SETRANGE LONG 0 after: ERR key too large
+HSET LONG f after: ERR key too large
+HSET h LONG after: ERR key too large
+HSET h f after LONG after: ERR key too large
+HMSET LONG f after: ERR key too large
+HMSET h LONG after: ERR key too large
+HMSET h f after LONG after: ERR key too large
+HGET LONG f: ERR key too large
+HGET h LONG: ERR key too large
+HMGET LONG f: ERR key too large
+HMGET h LONG: ERR key too large
+HMGET h f LONG: ERR key too large
+HDEL LONG f: ERR key too large
+HDEL h LONG: ERR key too large
+HDEL h f LONG: ERR key too large
+HINCR LONG n: ERR key too large
+HINCR h LONG: ERR key too large
+HINCRBY LONG n 1: ERR key too large
+HINCRBY h LONG 1: ERR key too large
+HDECR LONG n: ERR key too large
+HDECR h LONG: ERR key too large
+HDECRBY LONG n 1: ERR key too large
+HDECRBY h LONG 1: ERR key too large
+#
+# The other keys of these commands are as before
+#
+GET k: before
+HMGET h f n: [before, (nil)]
+#
+# A value of 3500 bytes is not a key
+#
+MSET k LONG k2 LONG: OK
+STRLEN k: 3500
+STRLEN k2: 3500
+HSET h f LONG f2 LONG: 1
+HGET h f2 is the value: 1
+#
+# The number of arguments is checked first
+#
+GET LONG LONG: ERR wrong number of arguments for 'GET' command
+MSET LONG: ERR wrong number of arguments for 'MSET' command
+HSET LONG LONG: ERR wrong number of arguments for 'HSET' command
+#
+# The server still answers
+#
+PING: PONG

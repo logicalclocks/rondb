@@ -1,0 +1,221 @@
+# A string literal that is longer than the VARCHAR column it is compared to.
+#
+# A key lookup copies the literal into a key row that has the size of the
+# columns.  RonSQL took a literal of up to 255 bytes for a VARCHAR with a
+# length of 1 byte and up to 65535 bytes for the others, whatever the length
+# of the column, so a longer literal overwrote the memory after the row in
+# RDRS and in ronsql_cli.  It is refused now, as for CHAR
+# (RonSQLPreparer::encode_constant), in every place that needs a value of the
+# column.  Where the data nodes only compare the value, a longer literal is a
+# valid comparison.
+#
+# Compared with mysqld (ronsql_check.inc):
+#   sl-1   a literal as long as the column: key lookup
+#   sl-2   the same with a residual condition
+#   sl-3   the same in an IN list of aggregating key lookups
+#   sl-4   the same as a bound of an index
+#   sl-5   VARCHAR(100) of utf8mb4 has 400 bytes, so a literal of 150
+#          characters is taken: MySQL too finds no row
+#   sl-6   a longer literal in a CASE condition
+#   sl-7   a longer literal in a condition on an output of a CTE
+# Refused through ronsql_cli, first with one byte too many and then with
+# 10000 bytes:
+#   sl-e1  key lookup
+#   sl-e2  key lookup with a residual condition
+#   sl-e3  the residual condition of a key lookup
+#   sl-e4  IN list of aggregating key lookups
+#   sl-e5  the bound of an index
+#   sl-e6  a column without an index
+#   sl-e7  the key of the root of a join
+#   sl-e8  key lookup, VARCHAR(100) of utf8mb4
+# Refused through RDRS, which must keep running:
+#   sl-e9  key lookup with 10000 and with 100000 bytes
+#   sl-8   RDRS and ronsql_cli answer the next query
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+--disable_warnings
+call mtr.add_suppression("Schema dist coordinator detected timeout");
+call mtr.add_suppression("Participant timeout");
+--enable_warnings
+
+--disable_query_log
+--disable_warnings
+CREATE TABLE sl_k (
+  v VARCHAR(10) CHARACTER SET latin1 NOT NULL PRIMARY KEY,
+  w VARCHAR(10) CHARACTER SET latin1 NULL,
+  n INT NOT NULL
+) ENGINE=NDB;
+INSERT INTO sl_k VALUES
+  ('0123456789', 'abcdefghij', 1), ('012345678', 'abc', 2), ('a', NULL, 4);
+CREATE TABLE sl_i (
+  id INT NOT NULL PRIMARY KEY,
+  v VARCHAR(10) CHARACTER SET latin1 NOT NULL,
+  n INT NOT NULL,
+  KEY sl_i_v (v)
+) ENGINE=NDB;
+INSERT INTO sl_i VALUES
+  (1, '0123456789', 1), (2, '012345678', 2), (3, 'a', 4);
+CREATE TABLE sl_l (
+  v VARCHAR(100) CHARACTER SET utf8mb4 NOT NULL PRIMARY KEY,
+  n INT NOT NULL
+) ENGINE=NDB;
+INSERT INTO sl_l VALUES (REPEAT('x', 100), 1), (REPEAT('x', 99), 2);
+--enable_warnings
+--enable_query_log
+
+--let $QUERY=
+
+--echo
+--echo === sl-1: as long as the column, key lookup ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT n FROM sl_k WHERE v = '0123456789';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-2: as long as the column, key lookup with a residual condition ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT n FROM sl_k WHERE v = '0123456789' AND w = 'abcdefghij';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-3: as long as the column, aggregating key lookups ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_k WHERE v IN ('0123456789', '012345678', 'abcdefghij');
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-4: as long as the column, index bound ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_i WHERE v >= '0123456789';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-5: 150 characters for a VARCHAR(100) of 400 bytes ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT COUNT(*) AS c, SUM(n) AS s FROM sl_l WHERE v IN ('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-6: longer than the column, CASE condition ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT SUM(CASE WHEN v = '0123456789X' THEN n ELSE 0 END) AS s_eq, SUM(CASE WHEN v < '0123456789X' THEN n ELSE 0 END) AS s_lt, SUM(CASE WHEN v > '0123456789X' THEN n ELSE 0 END) AS s_gt FROM sl_i;
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--echo
+--echo === sl-7: longer than the column, condition on an output of a CTE ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+WITH c AS (SELECT id, MIN(v) AS mv FROM sl_i GROUP BY id) SELECT COUNT(*) AS n, SUM(c.id) AS s FROM sl_i AS p JOIN c ON c.id = p.id WHERE c.mv < '0123456789X';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--let $literal = 0123456789X
+--let $bytes = 11
+--let $round = 2
+while ($round)
+{
+--echo
+--echo === sl-e1: key lookup, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT n FROM sl_k WHERE v = '$literal';" 2>&1
+
+--echo
+--echo === sl-e2: key lookup with a residual condition, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT n FROM sl_k WHERE v = '$literal' AND n > 0;" 2>&1
+
+--echo
+--echo === sl-e3: the residual condition of a key lookup, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT n FROM sl_k WHERE v = 'a' AND w = '$literal';" 2>&1
+
+--echo
+--echo === sl-e4: aggregating key lookups, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(n) AS s FROM sl_k WHERE v IN ('a', '$literal');" 2>&1
+
+--echo
+--echo === sl-e5: index bound, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(n) AS s FROM sl_i WHERE v >= '$literal';" 2>&1
+
+--echo
+--echo === sl-e6: a column without an index, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(n) AS s FROM sl_k WHERE w = '$literal';" 2>&1
+
+--echo
+--echo === sl-e7: the key of the root of a join, $bytes bytes ===
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT SUM(i.n) AS s FROM sl_k AS k JOIN sl_i AS i ON i.id = k.n WHERE k.v = '$literal';" 2>&1
+
+--let $literal = `SELECT REPEAT('x', 10000)`
+--let $bytes = 10000
+--dec $round
+}
+
+--echo
+--echo === sl-e8: key lookup, VARCHAR(100) of utf8mb4, 401 and 10000 bytes ===
+--let $literal = `SELECT REPEAT('x', 401)`
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT n FROM sl_l WHERE v = '$literal';" 2>&1
+--let $literal = `SELECT REPEAT('x', 10000)`
+--error 1
+--exec $RONSQL_CLI_EXE --connect-string $NDB_CONNECTSTRING -D test -e "SELECT n FROM sl_l WHERE v = '$literal';" 2>&1
+--let $literal =
+
+# The requests are too long for a command line, so perl writes them.
+--perl
+use strict;
+use warnings;
+foreach my $length (10000, 100000) {
+  my $file = "$ENV{MYSQL_TMP_DIR}/ronsql_sl_$length.json";
+  open(my $out, '>', $file) or die "$file: $!\n";
+  print $out '{"query":"SELECT n FROM sl_k WHERE v = \'', 'x' x $length,
+             '\';","database":"test","outputFormat":"TEXT"}';
+  close($out) or die "$file: $!\n";
+}
+EOF
+
+--echo
+--echo === sl-e9: key lookup through RDRS, 10000 bytes ===
+--exec curl -s -w 'HTTP %{http_code}\n' -o $MYSQL_TMP_DIR/ronsql_sl.out -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$MYSQL_TMP_DIR/ronsql_sl_10000.json
+--exec grep -oF '[semantic] Caught exception: VARCHAR column compared to a string literal that is too long.' $MYSQL_TMP_DIR/ronsql_sl.out
+--remove_file $MYSQL_TMP_DIR/ronsql_sl.out
+--remove_file $MYSQL_TMP_DIR/ronsql_sl_10000.json
+
+--echo
+--echo === sl-e9: key lookup through RDRS, 100000 bytes ===
+--exec curl -s -w 'HTTP %{http_code}\n' -o $MYSQL_TMP_DIR/ronsql_sl.out -X POST -H "Content-Type: application/json" http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/ronsql --data-binary @$MYSQL_TMP_DIR/ronsql_sl_100000.json
+--exec grep -oF '[semantic] Caught exception: VARCHAR column compared to a string literal that is too long.' $MYSQL_TMP_DIR/ronsql_sl.out
+--remove_file $MYSQL_TMP_DIR/ronsql_sl.out
+--remove_file $MYSQL_TMP_DIR/ronsql_sl_100000.json
+
+--echo
+--echo === sl-8: RDRS and ronsql_cli answer the next query ===
+--let $QUERY_FILE=$MYSQL_TMP_DIR/ronsql_sl.sql
+--write_file $QUERY_FILE
+SELECT n FROM sl_k WHERE v = '012345678';
+EOF
+--source suite/ronsql/include/ronsql_check.inc
+
+--disable_query_log
+--disable_warnings
+DROP TABLE sl_l;
+DROP TABLE sl_i;
+DROP TABLE sl_k;
+--enable_warnings
+--enable_query_log

@@ -688,8 +688,28 @@ static bool rondb_temp_error_retryable(Ndb *ndb,
          NdbError::TemporaryError;
 }
 
+// True when argv[first], argv[first + step], ... up to argv[last] all fit
+// in the redis_key column; otherwise the error reply is set. They are key
+// names, hash names and hash fields: all of them are stored in a
+// VARBINARY(MAX_KEY_VALUE_LEN) column, and are copied into key rows with
+// room for just that. Most commands do not check the length themselves.
+static bool keys_fit(const pink::RedisCmdArgsType &argv,
+                     std::string *response,
+                     size_t first,
+                     size_t last,
+                     size_t step = 1) {
+  for (size_t i = first; i <= last; i += step) {
+    if (argv[i].size() > MAX_KEY_VALUE_LEN) {
+      assign_generic_err_to_response(response, REDIS_KEY_TOO_LARGE);
+      return false;
+    }
+  }
+  return true;
+}
+
 // One attempt at an NDB data command. Extracted from rondb_redis_handler
 // so the dispatcher can re-run it unchanged on a temporary NDB error.
+// Every command checks the length of its keys here, before it runs.
 static void dispatch_ndb_data_command(Ndb *ndb,
                                       const char *command,
                                       const pink::RedisCmdArgsType &argv,
@@ -697,210 +717,272 @@ static void dispatch_ndb_data_command(Ndb *ndb,
                                       int worker_id) {
   if (strcasecmp(command, "GET") == 0) {
     if (argv.size() == 2) {
-      rondb_get_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_get_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "MGET") == 0) {
     if (argv.size() >= 2) {
-      rondb_mget_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 1)) {
+        rondb_mget_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "SET") == 0) {
     if (argv.size() >= 3) {
-      rondb_set_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_set_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "MSET") == 0) {
     if (argv.size() >= 3 && (argv.size() % 2) == 1) {
-      rondb_mset_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 2, 2)) {
+        rondb_mset_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HGET") == 0) {
     if (argv.size() == 3) {
-      rondb_hget_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 2)) {
+        rondb_hget_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HMGET") == 0) {
     if (argv.size() >= 3) {
-      rondb_hmget_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 1)) {
+        rondb_hmget_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HSET") == 0) {
     if (argv.size() >= 4 && (argv.size() % 2) == 0) {
-      rondb_hset_command(ndb, argv, response, false, worker_id);
+      if (keys_fit(argv, response, 1, 1) &&
+          keys_fit(argv, response, 2, argv.size() - 2, 2)) {
+        rondb_hset_command(ndb, argv, response, false, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HMSET") == 0) {
     if (argv.size() >= 4 && (argv.size() % 2) == 0) {
-      rondb_hset_command(ndb, argv, response, true, worker_id);
+      if (keys_fit(argv, response, 1, 1) &&
+          keys_fit(argv, response, 2, argv.size() - 2, 2)) {
+        rondb_hset_command(ndb, argv, response, true, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "DEL") == 0) {
     if (argv.size() >= 2) {
-      rondb_del_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 1)) {
+        rondb_del_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "EXISTS") == 0) {
     if (argv.size() >= 2) {
-      rondb_exists_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 1)) {
+        rondb_exists_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "TYPE") == 0) {
     if (argv.size() == 2) {
-      rondb_type_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_type_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "TTL") == 0) {
     if (argv.size() == 2) {
-      rondb_ttl_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_ttl_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "PTTL") == 0) {
     if (argv.size() == 2) {
-      rondb_pttl_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_pttl_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "EXPIRE") == 0) {
     if (argv.size() == 3) {
-      rondb_expire_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_expire_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "PEXPIRE") == 0) {
     if (argv.size() == 3) {
-      rondb_pexpire_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_pexpire_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "EXPIREAT") == 0) {
     if (argv.size() == 3) {
-      rondb_expireat_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_expireat_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "PEXPIREAT") == 0) {
     if (argv.size() == 3) {
-      rondb_pexpireat_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_pexpireat_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "PERSIST") == 0) {
     if (argv.size() == 2) {
-      rondb_persist_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_persist_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HDEL") == 0) {
     if (argv.size() >= 3) {
-      rondb_hdel_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, argv.size() - 1)) {
+        rondb_hdel_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "INCR") == 0) {
     if (argv.size() == 2) {
-      rondb_incr_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_incr_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "INCRBY") == 0) {
     if (argv.size() == 3) {
-      rondb_incrby_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_incrby_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "DECR") == 0) {
     if (argv.size() == 2) {
-      rondb_decr_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_decr_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "DECRBY") == 0) {
     if (argv.size() == 3) {
-      rondb_decrby_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_decrby_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HINCR") == 0) {
     if (argv.size() == 3) {
-      rondb_hincr_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 2)) {
+        rondb_hincr_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HINCRBY") == 0) {
     if (argv.size() == 4) {
-      rondb_hincrby_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 2)) {
+        rondb_hincrby_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HDECR") == 0) {
     if (argv.size() == 3) {
-      rondb_hdecr_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 2)) {
+        rondb_hdecr_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "HDECRBY") == 0) {
     if (argv.size() == 4) {
-      rondb_hdecrby_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 2)) {
+        rondb_hdecrby_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "STRLEN") == 0) {
     if (argv.size() == 2) {
-      rondb_strlen_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_strlen_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "GETRANGE") == 0) {
     if (argv.size() == 4) {
-      rondb_getrange_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_getrange_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
     }
   } else if (strcasecmp(command, "SETRANGE") == 0) {
     if (argv.size() == 4) {
-      rondb_setrange_command(ndb, argv, response, worker_id);
+      if (keys_fit(argv, response, 1, 1)) {
+        rondb_setrange_command(ndb, argv, response, worker_id);
+      }
     } else {
       wrong_number_of_arguments(argv, response);
       return;
