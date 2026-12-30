@@ -50,5 +50,19 @@ Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
 Invalid Date/Time. Column: k (400)
+===== '10:00:00+05:30' =====
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
+===== '2026-01-02 10:00:00' =====
+{"code":200,"operationId":"","data":{
+"v":3
+}} (200)
+{"data":[{"v":3}],"rows":1} (200)
+{"data":[{"v":3}],"rows":1} (200)
+===== '2026-01-02 10:00:00+05:30' =====
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported. Column: k (400)
 USE test;
 DROP DATABASE rdrs2_time_values;

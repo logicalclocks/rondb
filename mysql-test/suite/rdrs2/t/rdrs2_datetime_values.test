@@ -1,0 +1,111 @@
+# RONDB-1215: values that the REST server cannot store as they are written: a
+# DATE, DATETIME, TIMESTAMP or TIME with an offset from UTC or followed by other
+# text, and an ENUM or SET, of which NDB does not know the names of the members.
+#
+# The offset and the text were ignored. In a value without seconds the offset was
+# read as the time of day: '2026-01-02+05:30' was 05:30:00, the key of row 2 in
+# t1, and '2026-01-02T10:20+05' was 10:20:05, the key of row 3. All of these are
+# refused, as the key of a primary key read, in the filter of a scan, in the
+# bounds of an index scan and in a write. The values of UTC that end with Z or
+# +00:00 are allowed.
+
+--source include/have_ndb.inc
+--source include/have_util_curl.inc
+
+CREATE DATABASE rdrs2_datetimes;
+USE rdrs2_datetimes;
+SET time_zone = '+00:00';
+CREATE TABLE t1 (k DATETIME(6) NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES ('2026-01-02 10:20:30.123456', 1),
+  ('2026-01-02 05:30:00', 2), ('2026-01-02 10:20:05', 3);
+CREATE TABLE t2 (k ENUM('a', 'b') NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t2 VALUES ('a', 1);
+CREATE TABLE t3 (
+  id INT NOT NULL PRIMARY KEY,
+  c_datetime DATETIME(6),
+  c_timestamp TIMESTAMP(6) NULL,
+  c_date DATE,
+  c_time TIME(6),
+  c_enum ENUM('a', 'b'),
+  c_set SET('a', 'b'),
+  v INT
+) ENGINE=ndbcluster;
+INSERT INTO t3 (id, c_enum, c_set) VALUES (1, 'b', 'b'), (2, 'b', 'b');
+
+--let $post = curl -sS -X POST -H "Content-Type: application/json" -w " (%{http_code})"
+
+--echo ===== DATETIME: a key, the filter of a scan and the bounds of an index scan =====
+--let $url = http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/rdrs2_datetimes/t1
+let $i = 1;
+while ($i <= 8)
+{
+  let $value = `SELECT ELT($i,
+    '2026-01-02T10:20:30.123456Z', '2026-01-02 10:20:30.123456 Z',
+    '2026-01-02T10:20:30.123456+00:00', '2026-01-02T10:20:30.123456+05:30',
+    '2026-01-02 10:20:30.123456 +00:00', '2026-01-02+05:30',
+    '2026-01-02T10:20+05', '2026-01-02 10:20:30.123456 CET')`;
+  --echo ===== '$value' =====
+  --exec $post $url/pk-read -d '{"filters":[{"column":"k","value":"$value"}],"readColumns":[{"column":"v"}]}'
+  --echo
+  --exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"filters":{"op":"CMP","column":"k","cond":"EQ","value":"$value"}}'
+  --echo
+  --exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"index":{"name":"PRIMARY","key_columns":["k"],"ranges":[{"lower":{"values":["$value"],"inclusive":true},"upper":{"values":["$value"],"inclusive":true}}]}}'
+  --echo
+  inc $i;
+}
+
+--echo ===== ENUM: a key, the filter of a scan and the bounds of an index scan =====
+--let $url = http://$RDRS_NOKEY_HOST:$RDRS_NOKEY_PORT/0.1.0/rdrs2_datetimes/t2
+--let $value = a
+--exec $post $url/pk-read -d '{"filters":[{"column":"k","value":"$value"}],"readColumns":[{"column":"v"}]}'
+--echo
+--exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"filters":{"op":"CMP","column":"k","cond":"EQ","value":"$value"}}'
+--echo
+--exec $post $url/scan -d '{"limit":10,"readColumns":[{"column":"v"}],"index":{"name":"PRIMARY","key_columns":["k"],"ranges":[{"lower":{"values":["$value"],"inclusive":true},"upper":{"values":["$value"],"inclusive":true}}]}}'
+--echo
+
+--echo ===== Writes to each column: refused values, a value that is stored (not for ENUM and SET), and row 2 =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+my %values = (
+  c_datetime => ['2026-01-02T10:20:30.123456+05:30',
+    '2026-01-02 10:20:30.123456 +0530',
+    '2026-01-02+05:30',
+    '2026-01-02T10:20-08',
+    '2026-01-02 10:20:30 CET',
+    '2026-01-02T10:20:30.123456Z'],
+  c_timestamp => ['2026-01-02T10:20:30.123456+05:30',
+    '2026-01-02 10:20:30.123456 +0530',
+    '2026-01-02+05:30',
+    '2026-01-02T10:20-08',
+    '2026-01-02 10:20:30 CET',
+    '2026-01-02T10:20:30.123456+00:00'],
+  c_date => ['2026-01-02 x',
+    '2026-01-02T00:00:00+05:30',
+    '2026-01-02+05:30',
+    '2026-01-02+00:00',
+    '2026-01-02T00:00:00Z'],
+  c_time => ['10:20:30+05:30',
+    '2026-01-02 10:20:30+05:30',
+    '2026-01-02 10:20+05',
+    '2026-01-02 10:20:30.123456 +0530',
+    '2026-01-02 10:20:30.123456'],
+  c_enum => ['a'],
+  c_set => ['a',
+    'a,b'],
+);
+foreach my $column (sort keys %values) {
+  my @ops;
+  foreach my $value (@{ $values{$column} }) {
+    push @ops, ops('rdrs2_datetimes/t3', 'pk-update', [1], $value);
+    $ops[-1]{body}{writeColumns}[0]{column} = $column;
+  }
+  push @ops, ops('rdrs2_datetimes/t3', 'pk-update', [2], 7);
+  print "$column: ";
+  batch('batchwrite', \@ops);
+}
+EOF
+SELECT * FROM t3 ORDER BY id;
+
+USE test;
+DROP DATABASE rdrs2_datetimes;
