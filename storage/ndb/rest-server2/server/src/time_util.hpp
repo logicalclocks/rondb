@@ -48,10 +48,16 @@ int timestamp2_to_str(const unsigned char *data, unsigned int precision,
 /*
  * Reads a DATE, DATETIME or TIMESTAMP value of a request, in the formats of
  * MySQL's str_to_datetime(). The REST server converts no time zones: it takes
- * and returns a TIMESTAMP in UTC and a DATETIME as it is written. A value may
- * end with "Z" or an offset of zero. Returns true for a value that is refused:
- * one that str_to_datetime() cannot read, one with another offset, and one
- * followed by other characters than spaces.
+ * and returns a TIMESTAMP in UTC and a DATETIME as it is written.
+ *
+ * A value may end with "Z", also after a space or without a time. "+00:00" is
+ * allowed only directly after the seconds or their decimals, and no other way
+ * to write an offset of zero is: not " +00:00", "+0000", "+00", "-00:00" or
+ * "UTC".
+ *
+ * Returns true for a value that is refused: one that str_to_datetime() cannot
+ * read, one with another offset, and one followed by other characters than
+ * spaces.
  */
 bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to);
 
