@@ -113,7 +113,7 @@ std::shared_ptr<RestErrorCode> ValidateComputedKeys(
       char *parsed = nullptr;
       errno = 0;
       const Int64 number = strtoll(text.c_str(), &parsed, 10);
-      valid = *parsed == '\0' && errno == 0 &&
+      valid = parsed != text.c_str() && *parsed == '\0' && errno == 0 &&
               number >= key.min && number <= key.max;
     }
     if (unlikely(!valid)) {
