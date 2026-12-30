@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <ctime>
+#include <string_view>
 
 /*
  * UTC epoch seconds -> broken-down MYSQL_TIME, field-for-field equivalent to
@@ -44,6 +45,14 @@ void utc_sec_to_TIME(time_t t, MYSQL_TIME *out);
  */
 int timestamp2_to_str(const unsigned char *data, unsigned int precision,
                       char *to);
+
+/*
+ * Whether the value has a sign where an offset from UTC can start: any '+',
+ * or a '-' after the day. The '-' before it are delimiters of the date, and so
+ * is a sign between the day and a time with seconds, which an offset does not
+ * have: "2026-01-02 -10:20:30" is 10:20:30, as in MySQL.
+ */
+bool has_offset_sign(std::string_view value);
 
 /*
  * Reads a DATE, DATETIME or TIMESTAMP value of a request, in the formats of

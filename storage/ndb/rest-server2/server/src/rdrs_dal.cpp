@@ -826,9 +826,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
         MYSQL_TIME lTime;
         if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
                                       &lTime))) {
-          status = RS_CLIENT_ERROR(
-            std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-            std::string(" Column: ") + std::string(node.col->getName()));
+          status = refused_date_time(node.col, node.value.s.data(),
+                                     node.value.s.length());
           break;
         }
         time_t epoch = 0;
@@ -942,9 +941,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       MYSQL_TIME lTime;
       if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
                                     &lTime))) {
-        status = RS_CLIENT_ERROR(
-            std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-            std::string(" Column: ") + std::string(node.col->getName()));
+        status = refused_date_time(node.col, node.value.s.data(),
+                                   node.value.s.length());
         break;
       }
       // Date should not have time components
@@ -968,9 +966,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       MYSQL_TIME lTime;
       if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
                                     &lTime))) {
-        status = RS_CLIENT_ERROR(
-            std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-            std::string(" Column: ") + std::string(node.col->getName()));
+        status = refused_date_time(node.col, node.value.s.data(),
+                                   node.value.s.length());
         break;
       }
       uint32_t precision = node.col->getPrecision();
@@ -1000,9 +997,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       MYSQL_TIME lTime;
       if (unlikely(text_to_time(node.value.s.data(), node.value.s.length(),
                                 &lTime))) {
-        status = RS_CLIENT_ERROR(
-            std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-            std::string(" Column: ") + std::string(node.col->getName()));
+        status = refused_date_time(node.col, node.value.s.data(),
+                                   node.value.s.length());
         break;
       }
       uint32_t precision = node.col->getPrecision();

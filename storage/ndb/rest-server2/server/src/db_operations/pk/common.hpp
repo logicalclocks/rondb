@@ -39,6 +39,13 @@
 bool is_enum_or_set_column(const NdbDictionary::Column *col);
 
 /**
+ * The error for a value that text_to_datetime() or text_to_time() refuses. It
+ * says that offsets are not supported when the value has one.
+ */
+RS_Status refused_date_time(const NdbDictionary::Column *col, const char *text,
+                            size_t length);
+
+/**
  * Set column value in the row buffer.
  * Common function used by both PK column and write column setters.
  *

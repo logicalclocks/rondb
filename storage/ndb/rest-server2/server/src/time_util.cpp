@@ -72,13 +72,7 @@ static bool starts_with_seconds(std::string_view text) {
          std::isdigit(static_cast<unsigned char>(text.front())) != 0;
 }
 
-/*
- * Whether the value has a sign where an offset from UTC can start: any '+',
- * or a '-' after the day. The '-' before it are delimiters of the date, and so
- * is a sign between the day and a time with seconds, which an offset does not
- * have: "2026-01-02 -10:20:30" is 10:20:30, as in MySQL.
- */
-static bool has_offset_sign(std::string_view value) {
+bool has_offset_sign(std::string_view value) {
   int numbers = 0;
   bool in_number = false;
   for (size_t i = 0; i < value.size(); i++) {
