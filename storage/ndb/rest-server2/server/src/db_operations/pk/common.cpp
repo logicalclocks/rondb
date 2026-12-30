@@ -33,6 +33,7 @@
 #include <decimal_utils.hpp>
 #include <NdbError.hpp>
 #include <my_time.h>
+#include <cmath>
 #include <ctime>
 #include <sql_string.h>
 #include <ndb_limits.h>
@@ -297,7 +298,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     errno = 0;
     float parsedNumber = strtof(valueCStr, &parsed);
     memcpy(colBuf, &parsedNumber, sizeof(float));
-    if (unlikely(*parsed != '\0' || errno != 0)) {
+    if (unlikely(*parsed != '\0' || errno != 0 ||
+                 !std::isfinite(parsedNumber))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
         std::string(" Expecting FLOAT. Column: ") + std::string(colName));
@@ -316,7 +318,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     errno = 0;
     double parsedNumber = strtod(valueCStr, &parsed);
     memcpy(colBuf, &parsedNumber, sizeof(double));
-    if (unlikely(*parsed != '\0' || errno != 0)) {
+    if (unlikely(*parsed != '\0' || errno != 0 ||
+                 !std::isfinite(parsedNumber))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
         std::string(" Expecting DOUBLE. Column: ") + std::string(colName));
