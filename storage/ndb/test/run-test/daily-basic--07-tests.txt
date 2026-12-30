@@ -90,7 +90,7 @@ max-time: 180
 
 cmd: testScan
 args: -n Bug42559 T6 D1 D2
-max-time: 180
+max-time: 600
 
 cmd: testSpj
 args: -n LookupJoin

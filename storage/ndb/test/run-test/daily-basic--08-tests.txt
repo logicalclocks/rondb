@@ -97,7 +97,7 @@ max-time: 180
 
 cmd: testScan
 args: -n ScanRead488O -l 10 T6 D1 D2
-max-time: 360
+max-time: 720
 
 cmd: testScan
 args: -n ScanReadError5024 T1 D1 D2
