@@ -824,9 +824,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       if (node.value.kind == Node::ParsedValue::Kind::STRING) {
         uint32_t precision = node.col->getPrecision();
         MYSQL_TIME lTime;
-        MYSQL_TIME_STATUS time_status;
-        bool ret = str_to_datetime(node.value.s.data(), node.value.s.length(), &lTime, 0, &time_status);
-        if (unlikely(ret != 0)) {
+        if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
+                                      &lTime))) {
           status = RS_CLIENT_ERROR(
             std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
             std::string(" Column: ") + std::string(node.col->getName()));
@@ -941,10 +940,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
         break;
       }
       MYSQL_TIME lTime;
-      MYSQL_TIME_STATUS time_status;
-      bool ret = str_to_datetime(node.value.s.data(), node.value.s.length(),
-                                 &lTime, 0, &time_status);
-      if (unlikely(ret != 0)) {
+      if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
+                                    &lTime))) {
         status = RS_CLIENT_ERROR(
             std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
             std::string(" Column: ") + std::string(node.col->getName()));
@@ -969,10 +966,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
         break;
       }
       MYSQL_TIME lTime;
-      MYSQL_TIME_STATUS time_status;
-      bool ret = str_to_datetime(node.value.s.data(), node.value.s.length(),
-                                 &lTime, 0, &time_status);
-      if (unlikely(ret != 0)) {
+      if (unlikely(text_to_datetime(node.value.s.data(), node.value.s.length(),
+                                    &lTime))) {
         status = RS_CLIENT_ERROR(
             std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
             std::string(" Column: ") + std::string(node.col->getName()));
@@ -1074,6 +1069,12 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       break;
     }
     case NdbDictionary::Column::Char: {
+      if (is_enum_or_set_column(node.col)) {
+        status = RS_CLIENT_ERROR(std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
+            " ENUM and SET columns are not supported. Column: " +
+            std::string(node.col->getName()));
+        break;
+      }
       // Fixed-length character string, filled with spaces as the MySQL
       // server stores it.  Matches set_col_value() in common.cpp, which
       // says why a fill of NUL bytes is another value.

@@ -308,6 +308,9 @@ components:
         value:
           description: |
             Comparison value. Required for CMP.
+            A `DATE`, `DATETIME2` or `TIMESTAMP2` value may end with `Z` or an
+            offset of zero, and is refused with another offset. `ENUM` and
+            `SET` columns are not supported.
             The type must match the target column data type.
           oneOf:
             - type: integer

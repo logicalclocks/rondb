@@ -22,6 +22,7 @@
 
 #include <mysql_time.h>
 
+#include <cstddef>
 #include <ctime>
 
 /*
@@ -43,5 +44,15 @@ void utc_sec_to_TIME(time_t t, MYSQL_TIME *out);
  */
 int timestamp2_to_str(const unsigned char *data, unsigned int precision,
                       char *to);
+
+/*
+ * Reads a DATE, DATETIME or TIMESTAMP value of a request, in the formats of
+ * MySQL's str_to_datetime(). The REST server converts no time zones: it takes
+ * and returns a TIMESTAMP in UTC and a DATETIME as it is written. A value may
+ * end with "Z" or an offset of zero. Returns true for a value that is refused:
+ * one that str_to_datetime() cannot read, one with another offset, and one
+ * followed by other characters than spaces.
+ */
+bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to);
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_TIME_UTIL_HPP_

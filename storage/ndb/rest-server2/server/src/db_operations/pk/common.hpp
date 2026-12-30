@@ -30,6 +30,15 @@
 #include <list>
 
 /**
+ * Whether the column is an ENUM or a SET, of which NDB stores the index of
+ * the member or the bitmap of the members and does not know the names.
+ *
+ * NDB has them as Char with the binary character set. A CHAR has its own
+ * character set, and one with CHARACTER SET binary is Binary in NDB.
+ */
+bool is_enum_or_set_column(const NdbDictionary::Column *col);
+
+/**
  * Set column value in the row buffer.
  * Common function used by both PK column and write column setters.
  *
