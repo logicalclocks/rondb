@@ -1,0 +1,64 @@
+SET SESSION ndb_index_stat_enable = OFF;
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT NOT NULL,
+c INT NOT NULL,
+KEY kb (b),
+UNIQUE KEY uc (c) USING HASH
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1,1,1), (2,2,2), (3,3,3);
+# Ordered index
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b = 2;
+a
+2
+# Hold the ALTER TABLE before it commits in NDB
+SET DEBUG_SYNC = 'ndb.before_inplace_alter_commit SIGNAL alter_waiting WAIT_FOR alter_go';
+ALTER TABLE t1 DROP INDEX kb, ALGORITHM = INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR alter_waiting';
+# The other MySQL server opens the table
+FLUSH TABLES t1;
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+1	1	1
+2	2	2
+3	3	3
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b = 2;
+ERROR HY000: Incorrect key file for table 't1'; try to repair it
+# Let the ALTER TABLE commit
+SET DEBUG_SYNC = 'now SIGNAL alter_go';
+SET DEBUG_SYNC = 'RESET';
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+1	1	1
+2	2	2
+3	3	3
+SELECT a FROM t1 FORCE INDEX (kb) WHERE b = 2;
+ERROR 42000: Key 'kb' doesn't exist in table 't1'
+# Unique index
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 2;
+a
+2
+# Hold the ALTER TABLE before it commits in NDB
+SET DEBUG_SYNC = 'ndb.before_inplace_alter_commit SIGNAL alter_waiting WAIT_FOR alter_go';
+ALTER TABLE t1 DROP INDEX uc, ALGORITHM = INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR alter_waiting';
+# The other MySQL server opens the table
+FLUSH TABLES t1;
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+1	1	1
+2	2	2
+3	3	3
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 2;
+ERROR HY000: Incorrect key file for table 't1'; try to repair it
+# Let the ALTER TABLE commit
+SET DEBUG_SYNC = 'now SIGNAL alter_go';
+SET DEBUG_SYNC = 'RESET';
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+1	1	1
+2	2	2
+3	3	3
+SELECT a FROM t1 FORCE INDEX (uc) WHERE c = 2;
+ERROR 42000: Key 'uc' doesn't exist in table 't1'
+DROP TABLE t1;

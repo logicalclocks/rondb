@@ -2277,6 +2277,22 @@ static void ndb_protect_char(const char *from, char *to, uint to_length,
   to[tpos] = '\0';
 }
 
+/**
+  Check if NDB failed to open an index since the index is gone or is about to
+  be. The table can then be opened with that index unavailable.
+
+  Error 785 comes from an index that is dropped by a schema transaction that has
+  not committed yet. An inplace ALTER TABLE in another MySQL Server does that
+  before it tells this MySQL Server about the ALTER.
+
+  @param err The error from getIndexGlobal()
+  @return true if the index is unavailable, false if it is any other error
+*/
+static bool index_is_unavailable(const NdbError &err) {
+  return err.code == 4243 ||  // Index not found
+         err.code == 785;     // Dropped by an uncommitted schema trans
+}
+
 int ha_ndbcluster::open_index(NdbDictionary::Dictionary *dict,
                               const KEY *key_info, const char *key_name,
                               uint index_no) {
@@ -2300,8 +2316,8 @@ int ha_ndbcluster::open_index(NdbDictionary::Dictionary *dict,
       index_data.index = index;
     } else {
       const NdbError &err = dict->getNdbError();
-      if (err.code != 4243) ERR_RETURN(err);
-      // Index Not Found. Proceed with this index unavailable.
+      if (!index_is_unavailable(err)) ERR_RETURN(err);
+      // Proceed with this index unavailable.
       // Mark table as invalid to avoid caching the table definition.
       table->invalidate_dict();
     }
@@ -2326,8 +2342,8 @@ int ha_ndbcluster::open_index(NdbDictionary::Dictionary *dict,
       index_data.create_attrid_map(key_info, index);
     } else {
       const NdbError &err = dict->getNdbError();
-      if (err.code != 4243) ERR_RETURN(err);
-      // Index Not Found. Proceed with this index unavailable.
+      if (!index_is_unavailable(err)) ERR_RETURN(err);
+      // Proceed with this index unavailable.
       // Mark table as invalid to avoid caching the table definition.
       table->invalidate_dict();
     }
@@ -18329,6 +18345,7 @@ bool ha_ndbcluster::inplace_alter_table(TABLE *,
   error = inplace__set_sdi_and_alter_in_ndb(thd, alter_data, new_table_def,
                                             table->s->db.str);
   if (!error) {
+    DEBUG_SYNC(thd, "ndb.before_inplace_alter_commit");
     /*
      * Alter successful, commit schema transaction
      */

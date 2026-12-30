@@ -1,0 +1,85 @@
+# A MySQL server opens a table while another one drops an index of it
+#
+# An inplace ALTER TABLE drops the index in a schema transaction in NDB. The
+# other MySQL servers are told about the ALTER when that has committed. Until
+# the commit, NDB answers error 785 (schema object is busy with another schema
+# transaction) when another MySQL server opens the index. It has to open the
+# table without the index then, and not fail all statements on the table.
+
+--source include/have_multi_ndb.inc
+--source include/have_debug_sync.inc
+
+connect (server1con2,127.0.0.1,root,,test,$MASTER_MYPORT,);
+
+--connection server2
+# The queries that use an unavailable index write this to the server log
+--disable_query_log
+call mtr.add_suppression("Got error 126 when reading table '.*t1'");
+--enable_query_log
+# The statistics of the index are not what is tested here
+SET SESSION ndb_index_stat_enable = OFF;
+
+--connection server1
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  b INT NOT NULL,
+  c INT NOT NULL,
+  KEY kb (b),
+  UNIQUE KEY uc (c) USING HASH
+) ENGINE = NDB;
+INSERT INTO t1 VALUES (1,1,1), (2,2,2), (3,3,3);
+
+let $round = 2;
+while ($round)
+{
+  if ($round == 2)
+  {
+    --echo # Ordered index
+    let $index = kb;
+    let $column = b;
+  }
+  if ($round == 1)
+  {
+    --echo # Unique index
+    let $index = uc;
+    let $column = c;
+  }
+
+  --connection server2
+  eval SELECT a FROM t1 FORCE INDEX ($index) WHERE $column = 2;
+
+  --echo # Hold the ALTER TABLE before it commits in NDB
+  --connection server1
+  SET DEBUG_SYNC = 'ndb.before_inplace_alter_commit SIGNAL alter_waiting WAIT_FOR alter_go';
+  --send_eval ALTER TABLE t1 DROP INDEX $index, ALGORITHM = INPLACE
+
+  --connection server1con2
+  SET DEBUG_SYNC = 'now WAIT_FOR alter_waiting';
+
+  --echo # The other MySQL server opens the table
+  --connection server2
+  # This also removes the table and its indexes from the cache of the NDB API
+  FLUSH TABLES t1;
+  SELECT * FROM t1 ORDER BY a;
+  # The error shows that the index was not found in a cache
+  --error ER_NOT_KEYFILE
+  eval SELECT a FROM t1 FORCE INDEX ($index) WHERE $column = 2;
+
+  --echo # Let the ALTER TABLE commit
+  --connection server1con2
+  SET DEBUG_SYNC = 'now SIGNAL alter_go';
+  --connection server1
+  --reap
+  SET DEBUG_SYNC = 'RESET';
+
+  --connection server2
+  SELECT * FROM t1 ORDER BY a;
+  --error ER_KEY_DOES_NOT_EXITS
+  eval SELECT a FROM t1 FORCE INDEX ($index) WHERE $column = 2;
+
+  dec $round;
+}
+
+--connection server1
+DROP TABLE t1;
+--disconnect server1con2
