@@ -1936,8 +1936,21 @@ private:
                          struct ConditionalExpression* right);
   void apply_filter_isnull(NdbScanFilter* filter, QueryScope& scope,
                            struct ConditionalExpression* ce);
+  // The longest string literal encode_constant takes for a VARCHAR column.
+  enum class LiteralLimit
+  {
+    // The length of the column.  For a value that goes to a place of the
+    // column's size (a key row), or to an NDB API call that refuses a
+    // longer one (a bound, a key operand, a scan filter).
+    COLUMN,
+    // What the length prefix of the column's type can say.  For a value that
+    // the data nodes only compare with the column, by its own length: a
+    // longer one is a valid comparison there.
+    COMPARED
+  };
   raw_value encode_constant(struct ConditionalExpression *ce,
-                            const NdbDictionary::Column* col);
+                            const NdbDictionary::Column* col,
+                            LiteralLimit limit = LiteralLimit::COLUMN);
   // A string literal (UTF-8) converted to the character set of `col`.
   LexString literal_in_column_charset(LexString lit,
                                       const NdbDictionary::Column* col);

@@ -15002,6 +15002,18 @@ RonSQLPreparer::execute()
   }
 }
 
+// Writes a value from encode_constant to the place of its column in a key
+// row.  The value has the column's size at most; a longer one would overwrite
+// the columns after it, or the memory after the row.
+static inline void
+copy_to_key_row(char* dst, const raw_value& rv,
+                const NdbDictionary::Column* col)
+{
+  ronsql_require_bug(rv.len <= static_cast<size_t>(col->getSizeInBytes()),
+                     "A key value is longer than its column.");
+  memcpy(dst, rv.val, rv.len);
+}
+
 /*
  * WP-F F1b (m3_wpf_plan.md §2.3): an aggregate whose WHERE binds every
  * primary-key column, one of them with an IN list, as N committed key
@@ -15090,7 +15102,7 @@ RonSQLPreparer::execute_pk_lookup_aggregate(NdbAggregator* aggregator)
       char* dst = NdbDictionary::getValuePtr(rec, key_row,
                                              pk_col->getAttrId());
       require_run(dst != NULL, "Failed to locate key column in record.");
-      memcpy(dst, rv.val, rv.len);
+      copy_to_key_row(dst, rv, pk_col);
     }
     ops[n] = DBG(m_trans->readTuple(rec, key_row, rec, result_row,
                                     NdbOperation::LM_CommittedRead,
@@ -16161,7 +16173,7 @@ RonSQLPreparer::execute_single_table_passthrough(ApiRowAggregation* api_rows)
           char* dst = NdbDictionary::getValuePtr(rec, key_row,
                                                  pk_col->getAttrId());
           require_run(dst != NULL, "Failed to locate key column in record.");
-          memcpy(dst, rv.val, rv.len);
+          copy_to_key_row(dst, rv, pk_col);
         }
         NdbOperation::GetValueSpec* gets =
             m_amalloc->alloc_exc<NdbOperation::GetValueSpec>(num_cols);
@@ -16510,7 +16522,7 @@ RonSQLPreparer::start_pk_hinted(Ndb* ndb)
     raw_value rv = encode_constant(key, pk_col);
     char* dst = NdbDictionary::getValuePtr(rec, key_row, pk_col->getAttrId());
     if (dst == NULL) return ndb->startTransaction();
-    memcpy(dst, rv.val, rv.len);
+    copy_to_key_row(dst, rv, pk_col);
   }
   // As RDRS pk-read: room for the key normalized by its character sets.
   Uint32 xfrm_buf[MAX_KEY_SIZE_IN_WORDS * MAX_XFRM_MULTIPLY];
@@ -21511,7 +21523,8 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
                   "CTE_LOOKUP filter: ancestor op has no physical "
                   "table.");
       Uint32 anc_attrId = (Uint32)col_ref.dict_column->getColumnNo();
-      raw_value anc_rv = encode_constant(const_side, col_ref.dict_column);
+      raw_value anc_rv = encode_constant(const_side, col_ref.dict_column,
+                                         LiteralLimit::COMPARED);
       require_prm(code.branch_linked_isnull(anc_position, fail_label) == 0,
                   "CTE_LOOKUP filter: failed to emit ancestor NULL "
                   "guard.");
@@ -21775,7 +21788,7 @@ RonSQLPreparer::emit_cte_lookup_filter(NdbInterpretedCode& code,
                   "CTE_LOOKUP filter: unsupported CTE output kind.");
     }
 
-    raw_value rv = encode_constant(const_side, vtcol);
+    raw_value rv = encode_constant(const_side, vtcol, LiteralLimit::COMPARED);
 
     require_prm(code.branch_linked_isnull(position, fail_label) == 0,
                 "CTE_LOOKUP filter: failed to emit comparison NULL "
@@ -24175,7 +24188,8 @@ RonSQLPreparer::scalar_cte_dummy_key(NdbQueryBuilder* qb,
  */
 raw_value
 RonSQLPreparer::encode_constant(struct ConditionalExpression *ce,
-                                const NdbDictionary::Column* col) {
+                                const NdbDictionary::Column* col,
+                                LiteralLimit limit) {
   static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
                 "RonSQLPreparer::encode_constant assumes little endian architecture.");
   TokenKind op = ce->op;
@@ -24221,9 +24235,16 @@ RonSQLPreparer::encode_constant(struct ConditionalExpression *ce,
   case NdbDictionary::Column::Type::Char:
     tk = STR; maxlen = col->getLength(); lenbytes = 0; break;
   case NdbDictionary::Column::Type::Varchar:
-    tk = STR; maxlen = 255; lenbytes = 1; break;
+    tk = STR; lenbytes = 1;
+    maxlen = (limit == LiteralLimit::COLUMN) ? col->getLength() : 255;
+    break;
   case NdbDictionary::Column::Type::Longvarchar:
-    tk = STR; maxlen = 65535; lenbytes = 2; break;
+    // The compare instructions have 16 bits for the length of the value with
+    // its prefix.
+    tk = STR; lenbytes = 2;
+    maxlen = (limit == LiteralLimit::COLUMN) ? col->getLength()
+                                             : 65535 - lenbytes;
+    break;
   case NdbDictionary::Column::Type::Date:
     // NDB DATE is 3 bytes (uint3korr); my_date_to_binary writes exactly 3
     // (int3store, same packing as NDB pack_date).  binlen must be 3 — the
@@ -24425,10 +24446,7 @@ RonSQLPreparer::encode_constant(struct ConditionalExpression *ce,
     }
     if (lit.len > static_cast<size_t>(maxlen)) {
       throw RonSQLPermanentError("VARCHAR column compared to a string literal"
-                                 " that is too long. Note that if the column"
-                                 " length is less than 256, then the length"
-                                 " of the string literal must also be less"
-                                 " than 256.");
+                                 " that is too long.");
     }
     Uint8* val = m_amalloc->alloc_exc<Uint8>(lenbytes + lit.len);
     memcpy(val, &lit.len, lenbytes);
@@ -27153,7 +27171,8 @@ RonSQLPreparer::generate_embedded_condition(
           atoms[a] = atom;
           rhs_simplified = bound;
         }
-        info.rhs.rv = encode_constant(rhs_simplified, info.lhs.col);
+        info.rhs.rv = encode_constant(rhs_simplified, info.lhs.col,
+                                      LiteralLimit::COMPARED);
         info.rhs.byte_len = info.rhs.rv.len;
         info.rhs.data_words = (info.rhs.byte_len + 3) / 4;
         // BRANCH_ATTR_OP_ARG       : 2 words + data
