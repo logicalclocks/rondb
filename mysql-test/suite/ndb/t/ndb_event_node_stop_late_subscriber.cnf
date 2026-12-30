@@ -1,0 +1,16 @@
+!include suite/ndb/my.cnf
+
+[cluster_config.1]
+# A stopping node hands over its event buckets after three global checkpoints
+TimeBetweenGlobalCheckpoints=1000
+# A MySQL server that has not acknowledged this many epochs is disconnected.
+# That takes about 50 seconds, so that it only happens where the test wants it.
+MaxBufferedEpochs=500
+
+# The name of the cluster log has the node id of the management server
+[cluster_config.ndb_mgmd.1.1]
+NodeId=3
+
+[mysqld]
+# If a MySQL server gets no events, see that sooner than after 120 seconds
+ndb-schema-dist-timeout=30

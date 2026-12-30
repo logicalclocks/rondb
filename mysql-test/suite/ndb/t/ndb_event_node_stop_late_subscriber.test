@@ -1,0 +1,117 @@
+###############################################################################
+# A data node that is stopped gracefully must not leave before its event
+# subscribers have got the last epochs that it reported.
+#
+# Node 2 hands over its event buckets to node 1 at a global checkpoint. Node 2
+# reports the epochs before that, node 1 the ones after it. Here the signals
+# from node 2 to the second MySQL server are held back, so it has not got the
+# last epochs from node 2 when the buckets are handed over.
+#
+# If node 2 stopped then, the signals would be lost. Node 1 already serves the
+# buckets, so it does not resend anything when node 2 is gone. The first of the
+# lost epochs would never complete in the second MySQL server, and all later
+# epochs would wait for it ("out of order GCP complete" in its error log). It
+# would get no more events, also after node 2 has started again, and every
+# schema change would end in a timeout.
+###############################################################################
+
+--source include/have_multi_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+--source include/not_windows.inc
+
+--disable_query_log
+connection server2;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+CALL mtr.add_suppression("cluster disconnect An incident event has been written");
+connection server1;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+--enable_query_log
+
+# Node id of the connection that the second MySQL server gets its events on, see
+# suite/ndb/my.cnf
+--let $subscriber= 1600
+--let $ndb_restart_bg_node= 2
+--let $ndb_restart_bg_rc= $MYSQLTEST_VARDIR/tmp/ndb_event_node_stop.rc
+
+# Look for lines in the cluster log since node 2 was started
+--let $cluster_log= $MYSQLTEST_VARDIR/mysql_cluster.1/ndb_mgmd.1/ndb_3_cluster.log
+--let $node_started= Node 2: Started .RonDB
+--let $wait_log_file= $cluster_log
+--let $wait_log_after= $node_started
+--let $wait_log_timeout= 60
+
+--echo # Both MySQL servers take part in schema distribution
+connection server1;
+CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+connection server2;
+INSERT INTO t1 VALUES (1);
+
+--echo #
+--echo # The second MySQL server gets the signals from node 2 late
+--echo #
+
+--echo # Hold back the signals from node 2 to the second MySQL server
+--exec $NDB_MGM -e "2 dump 9988 $subscriber" >> $NDB_TOOLS_OUTPUT
+
+--echo # Stop node 2 gracefully, it waits after it has handed over its buckets
+--exec_in_background sh -c "$NDB_MGM -e '2 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $ndb_restart_bg_rc" > /dev/null 2>&1
+--let $wait_log_select= Node 2: Suma: wait for subscribers $subscriber to acknowledge
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+
+# It would be gone about a second after the handover if it did not wait
+--sleep 3
+--let $assert_text= Node 2 still waits
+--let $assert_file= $cluster_log
+--let $assert_select= Node 2: Suma: handover complete
+--let $assert_only_after= $node_started
+--let $assert_count= 0
+--source include/assert_grep.inc
+
+--echo # Let the signals through, then node 2 stops
+--exec $NDB_MGM -e "2 dump 9989 $subscriber" >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_restart_bg_wait.inc
+
+--echo # The second MySQL server still gets events: no warning about a timeout
+connection server1;
+CREATE TABLE t2 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+connection server2;
+INSERT INTO t2 VALUES (1);
+
+--echo # The same when node 2 has started again
+--exec $NDB_MGM -e "2 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+connection server1;
+DROP TABLE t2;
+
+--echo #
+--echo # The second MySQL server never gets the signals from node 2
+--echo #
+
+--echo # Hold back the signals from node 2 to the second MySQL server
+--exec $NDB_MGM -e "2 dump 9988 $subscriber" >> $NDB_TOOLS_OUTPUT
+
+--echo # Stop node 2 gracefully, it waits until MaxBufferedEpochs is exceeded
+--exec_in_background sh -c "$NDB_MGM -e '2 restart -n' >> $NDB_TOOLS_OUTPUT 2>&1; echo \$? > $ndb_restart_bg_rc" > /dev/null 2>&1
+--source suite/ndb/include/ndb_restart_bg_wait.inc
+
+--let $assert_text= Node 2 has disconnected the second MySQL server
+--let $assert_file= $cluster_log
+--let $assert_select= Node 2: Disconnecting node $subscriber because it has exceeded MaxBufferedEpochs
+--let $assert_only_after= $node_started
+--let $assert_count=
+--let $assert_count_condition= >=1
+--source include/assert_grep.inc
+
+--echo # The second MySQL server connects again and gets events
+--exec $NDB_MGM -e "2 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+connection server2;
+--source include/ndb_not_readonly.inc
+connection server1;
+CREATE TABLE t2 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+connection server2;
+INSERT INTO t2 VALUES (1);
+connection server1;
+DROP TABLE t1, t2;
+
+--remove_file $NDB_TOOLS_OUTPUT

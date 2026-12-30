@@ -146,6 +146,9 @@ Suma::Suma(Block_context &ctx)
   c_startup.m_restart_server_node_id = RNIL; // Server for my NR
   c_shutdown.m_wait_handover = false;
   c_shutdown.m_confirmed = false;
+  c_shutdown.m_wait_ack = false;
+  c_shutdown.m_handover_gci = 0;
+  c_shutdown.m_wait_ack_epochs = 0;
   m_next_subAutoIncrement = 0;
 
 #ifdef VM_TRACE

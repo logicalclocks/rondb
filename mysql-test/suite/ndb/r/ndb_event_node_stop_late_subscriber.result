@@ -1,0 +1,25 @@
+# Both MySQL servers take part in schema distribution
+CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+INSERT INTO t1 VALUES (1);
+#
+# The second MySQL server gets the signals from node 2 late
+#
+# Hold back the signals from node 2 to the second MySQL server
+# Stop node 2 gracefully, it waits after it has handed over its buckets
+include/assert_grep.inc [Node 2 still waits]
+# Let the signals through, then node 2 stops
+# The second MySQL server still gets events: no warning about a timeout
+CREATE TABLE t2 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+INSERT INTO t2 VALUES (1);
+# The same when node 2 has started again
+DROP TABLE t2;
+#
+# The second MySQL server never gets the signals from node 2
+#
+# Hold back the signals from node 2 to the second MySQL server
+# Stop node 2 gracefully, it waits until MaxBufferedEpochs is exceeded
+include/assert_grep.inc [Node 2 has disconnected the second MySQL server]
+# The second MySQL server connects again and gets events
+CREATE TABLE t2 (a INT NOT NULL PRIMARY KEY) ENGINE=NDB;
+INSERT INTO t2 VALUES (1);
+DROP TABLE t1, t2;

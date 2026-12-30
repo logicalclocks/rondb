@@ -5613,6 +5613,13 @@ void Suma::checkMaxBufferedEpochs(Signal *signal) {
     return;
   }
   c_gcp_list.first(gcp);
+  Uint32 lag_epochs = c_gcp_list.getCount();
+  if (gcp.p->m_gci <= c_shutdown.m_handover_gci) {
+    jam();
+    // This node does not stop until the epoch is acknowledged, but it adds no
+    // records for later epochs, see check_stop_handover()
+    lag_epochs += c_shutdown.m_wait_ack_epochs;
+  }
   if (ERROR_INSERTED(13037)) {
     jam();
     CLEAR_ERROR_INSERT_VALUE;
@@ -5620,7 +5627,7 @@ void Suma::checkMaxBufferedEpochs(Signal *signal) {
         "Simulating exceeding the MaxBufferedEpochs %u(%llu,%llu,%llu)",
         c_maxBufferedEpochs, m_max_seen_gci, m_last_complete_gci, gcp.p->m_gci);
   }
-  else if (c_gcp_list.getCount() < c_maxBufferedEpochs)
+  else if (lag_epochs < c_maxBufferedEpochs)
   {
     jam();
     return;
@@ -5650,7 +5657,7 @@ void Suma::checkMaxBufferedEpochs(Signal *signal) {
       signal->theData[2] = nodeId;
       signal->theData[3] = (Uint32)gcp.p->m_gci;
       signal->theData[4] = (Uint32)(gcp.p->m_gci >> 32);
-      signal->theData[5] = (Uint32)c_gcp_list.getCount();
+      signal->theData[5] = lag_epochs;
       signal->theData[6] = c_maxBufferedEpochs;
       sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 8, JBB);
 
@@ -5934,6 +5941,10 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
           ndbrequire(nodeId == getOwnNodeId());
           m_active_buckets.clear(i);
           m_gcp_complete_rep_count--;
+          if (c_buckets[i].m_switchover_gci > c_shutdown.m_handover_gci) {
+            jam();
+            c_shutdown.m_handover_gci = c_buckets[i].m_switchover_gci;
+          }
           g_eventLogger->info("shutdown handover");
           c_buckets[i].m_state &= ~(Uint32)Bucket::BUCKET_SHUTDOWN;
         } else if (state & Bucket::BUCKET_SHUTDOWN_TO) {
@@ -7369,6 +7380,43 @@ void Suma::send_stop_handover_req(Signal *signal, bool first_request) {
 }
 
 /**
+ * Check that all subscribers have acknowledged the epochs that this node has
+ * reported for the buckets that it has handed over.
+ *
+ * An epoch that a subscriber has not acknowledged can still be in the send
+ * buffer here, or not yet be read by the subscriber. It is lost if this node
+ * stops then. The new node does not resend it, since it serves the buckets
+ * already when it hears that this node has failed. The epoch would never
+ * complete in the subscriber, and it would get no more events.
+ *
+ * A subscriber that fails is removed from the records of the epochs. One that
+ * lags by MaxBufferedEpochs is disconnected as usual, so the wait is limited,
+ * see checkMaxBufferedEpochs().
+ */
+bool Suma::check_stop_handover_acks() {
+  Ptr<Gcp_record> gcp;
+  if (!c_gcp_list.first(gcp) || gcp.p->m_gci > c_shutdown.m_handover_gci) {
+    jam();
+    return true;
+  }
+  if (m_gcp_complete_rep_count == 0) {
+    jam();
+    // No record is added for the current epoch
+    c_shutdown.m_wait_ack_epochs++;
+  }
+  if (!c_shutdown.m_wait_ack) {
+    jam();
+    c_shutdown.m_wait_ack = true;
+    infoEvent(
+        "Suma: wait for subscribers %s to acknowledge epoch %u/%u and later"
+        " before the stop",
+        BaseString::getPrettyTextShort(gcp.p->m_subscribers).c_str(),
+        Uint32(gcp.p->m_gci >> 32), Uint32(gcp.p->m_gci));
+  }
+  return false;
+}
+
+/**
  * Called for each completed epoch while this node hands over its buckets
  * before it stops.
  *
@@ -7381,6 +7429,9 @@ void Suma::send_stop_handover_req(Signal *signal, bool first_request) {
  * this node has taken over a bucket from the failed node. In the latter case
  * nothing is asked for until the changes of the bucket have been resent. After
  * STOP_ME_CONF this node takes over no more buckets, see execNODE_FAILREP().
+ *
+ * STOP_ME_CONF is not sent either before the subscribers have got what this
+ * node has sent for its buckets, see check_stop_handover_acks().
  */
 void Suma::check_stop_handover(Signal *signal) {
   if (!c_startup.m_handover_nodes.isclear() ||
@@ -7395,6 +7446,11 @@ void Suma::check_stop_handover(Signal *signal) {
   if (!nodes.isclear() && !m_active_buckets.isclear()) {
     jam();
     send_stop_handover_req(signal, false);
+    return;
+  }
+
+  if (!check_stop_handover_acks()) {
+    jam();
     return;
   }
 
