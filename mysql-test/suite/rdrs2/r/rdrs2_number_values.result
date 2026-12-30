@@ -1,0 +1,58 @@
+CREATE DATABASE rdrs2_numbers;
+USE rdrs2_numbers;
+CREATE TABLE t1 (
+  id INT NOT NULL PRIMARY KEY,
+  c_tinyint TINYINT,
+  c_tinyint_u TINYINT UNSIGNED,
+  c_smallint SMALLINT,
+  c_smallint_u SMALLINT UNSIGNED,
+  c_mediumint MEDIUMINT,
+  c_mediumint_u MEDIUMINT UNSIGNED,
+  c_int INT,
+  c_int_u INT UNSIGNED,
+  c_bigint BIGINT,
+  c_bigint_u BIGINT UNSIGNED,
+  c_float FLOAT,
+  c_double DOUBLE,
+  c_decimal DECIMAL(10,2),
+  c_year YEAR,
+  INDEX (c_float),
+  INDEX (c_double)
+) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES (0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 2007);
+===== Write to each of the 14 columns, and at the end a number =====
+'': HTTP 200, operations: 14 x 400, 1 x 200
+' ': HTTP 200, operations: 14 x 400, 1 x 200
+'nan': HTTP 200, operations: 14 x 400, 1 x 200
+'inf': HTTP 200, operations: 14 x 400, 1 x 200
+SELECT * FROM t1;
+id	c_tinyint	c_tinyint_u	c_smallint	c_smallint_u	c_mediumint	c_mediumint_u	c_int	c_int_u	c_bigint	c_bigint_u	c_float	c_double	c_decimal	c_year
+0	7	7	7	7	7	7	7	7	7	7	7	7	7.00	2007
+===== Key of a read, a write and a delete, each followed by a number =====
+'', read: HTTP 200, operations: 1 x 400, 1 x 200
+'', write: HTTP 200, operations: 1 x 400, 1 x 200
+'', delete: HTTP 200, operations: 1 x 400, 1 x 404
+' ', read: HTTP 200, operations: 1 x 400, 1 x 200
+' ', write: HTTP 200, operations: 1 x 400, 1 x 200
+' ', delete: HTTP 200, operations: 1 x 400, 1 x 404
+SELECT id, c_int FROM t1;
+id	c_int
+0	7
+===== Filter of a scan: a number, '', ' ', 'nan', 'inf' =====
+id: 200 400 400 400 400
+c_tinyint: 200 400 400 400 400
+c_tinyint_u: 200 400 400 400 400
+c_smallint: 200 400 400 400 400
+c_smallint_u: 200 400 400 400 400
+c_mediumint: 200 400 400 400 400
+c_mediumint_u: 200 400 400 400 400
+c_int: 200 400 400 400 400
+c_int_u: 200 400 400 400 400
+c_bigint: 200 400 400 400 400
+c_bigint_u: 200 400 400 400 400
+c_float: 200 400 400 400 400
+c_double: 200 400 400 400 400
+c_decimal: 200 400 400 400 400
+c_year: 200 400 400 400 400
+USE test;
+DROP DATABASE rdrs2_numbers;

@@ -531,6 +531,7 @@ The MTR suite `rdrs2` tests the same behaviour without Go (`./mtr --suite=rdrs2 
 | `rdrs2_batch_changed_table` | As `TestBatchFollowsChangedTable`, but the lock is held until the table is changed, so it does not depend on how long that takes |
 | `rdrs2_batch_temporary_error` | As `TestBatchHasOneRetryBudget` and `TestBatchInOneTransactionRunsAgain` (skipped without error inserts) |
 | `rdrs2_batch_rate_limit` | As `TestRateLimit` |
+| `rdrs2_number_values` | Text that is not a number (`""`, `" "`, `"nan"`, `"inf"`) is refused with 400 for every number type, in a write, a key and a scan filter |
 
 ### Batchdelete Tests (`batchdelete/`)
 

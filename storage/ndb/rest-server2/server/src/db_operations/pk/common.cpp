@@ -99,6 +99,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
   Uint8* colBuf = row + offset;
   DEB_NDB_BE("Column %s is at offset %u", col->getName(), offset);
 
+  // For a text without a number, strtoll() and its siblings return 0 and set
+  // parsed to its start. An empty text is refused only by the check of that.
   switch (col->getType()) {
   case NdbDictionary::Column::Undefined: {
     ///< 4 bytes + 0-3 fraction
@@ -114,7 +116,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Int64 parsedNumber = strtoll(valueCStr, &parsed, 10);
     Int8 i = (Int8)parsedNumber;
     memcpy(colBuf, &i, sizeof(Int8));
-    if (unlikely(*parsed != '\0' || errno != 0 ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' || errno != 0 ||
                  !(parsedNumber >= -128 && parsedNumber <= 127))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
@@ -131,7 +133,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Uint64 parsedNumber = strtoull(valueCStr, &parsed, 10);
     Uint8 u = (Uint8)parsedNumber;
     memcpy(colBuf, &u, sizeof(Uint8));
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber <= 255))) {
       error = RS_CLIENT_ERROR(
@@ -149,7 +151,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Int64 parsedNumber = strtoll(valueCStr, &parsed, 10);
     Int16 i = (Int16)parsedNumber;
     memcpy(colBuf, &i, sizeof(Int16));
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber >= -32768 && parsedNumber <= 32767))) {
       error = RS_CLIENT_ERROR(
@@ -168,7 +170,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Uint64 parsedNumber = strtoull(valueCStr, &parsed, 10);
     Uint16 u = (Uint16)parsedNumber;
     memcpy(colBuf, &u, sizeof(Uint16));
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber <= 65535))) {
       error = RS_CLIENT_ERROR(
@@ -187,7 +189,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Int64 parsedNumber = strtoll(valueCStr, &parsed, 10);
     Int32 i = (Int32)parsedNumber;
     int3store(colBuf, (uint)i);
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber >= -8388608 && parsedNumber <= 8388607))) {
       error = RS_CLIENT_ERROR(
@@ -206,7 +208,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Uint64 parsedNumber = strtoull(valueCStr, &parsed, 10);
     Uint32 u = (Uint32)parsedNumber;
     int3store(colBuf, (uint)u);
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber <= 16777215))) {
       error = RS_CLIENT_ERROR(
@@ -224,7 +226,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Int64 parsedNumber = strtoll(valueCStr, &parsed, 10);
     Int32 i = (Int32)parsedNumber;
     memcpy(colBuf, &i, sizeof(Int32));
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber >= -2147483648 &&
                    parsedNumber <= 2147483647))) {
@@ -243,7 +245,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Uint64 parsedNumber = strtoull(valueCStr, &parsed, 10);
     Uint32 u = (Uint32)parsedNumber;
     memcpy(colBuf, &u, sizeof(Uint32));
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  !(parsedNumber <= 4294967295))) {
       error = RS_CLIENT_ERROR(
@@ -260,7 +262,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     errno = 0;
     Int64 parsedNumber = strtoll(valueCStr, &parsed, 10);
     memcpy(colBuf, &parsedNumber, sizeof(Int64));
-    if (unlikely(*parsed != '\0' || errno != 0)) {
+    if (unlikely(parsed == valueCStr || *parsed != '\0' || errno != 0)) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
         std::string(" Expecting BIGINT. Column: ") +
@@ -276,7 +278,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     Uint64 parsedNumber = strtoull(valueCStr, &parsed, 10);
     memcpy(colBuf, &parsedNumber, sizeof(Uint64));
     const std::string numStr = std::string(valueCStr);
-    if (unlikely(*parsed != '\0' ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' ||
                  errno != 0 ||
                  numStr.find('-') != std::string::npos)) {
       error = RS_CLIENT_ERROR(
@@ -298,7 +300,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     errno = 0;
     float parsedNumber = strtof(valueCStr, &parsed);
     memcpy(colBuf, &parsedNumber, sizeof(float));
-    if (unlikely(*parsed != '\0' || errno != 0 ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' || errno != 0 ||
                  !std::isfinite(parsedNumber))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
@@ -318,7 +320,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     errno = 0;
     double parsedNumber = strtod(valueCStr, &parsed);
     memcpy(colBuf, &parsedNumber, sizeof(double));
-    if (unlikely(*parsed != '\0' || errno != 0 ||
+    if (unlikely(parsed == valueCStr || *parsed != '\0' || errno != 0 ||
                  !std::isfinite(parsedNumber))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +

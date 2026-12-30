@@ -261,6 +261,7 @@ func TestFeatureStoreComputedFeatures(t *testing.T) {
 	for _, tc := range []struct{ name, fs, fv, entries, column string }{
 		{"wrong key type", testdbs.FSDB002, "computed_only", `{"id1":"abc"}`, "id1"},
 		{"wrong key type, not an integer", testdbs.FSDB002, "computed_only", `{"id1":7.5}`, "id1"},
+		{"wrong key type, empty", testdbs.FSDB002, "computed_only", `{"id1":""}`, "id1"},
 		{"wrong key type, out of range", testdbs.FSDB002, "computed_only",
 			`{"id1":9223372036854775808}`, "id1"},
 		{"wrong key type, joined", testdbs.FSDB002, "computed_joined", `{"id1":"abc"}`, "id1"},

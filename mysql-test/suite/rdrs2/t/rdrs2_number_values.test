@@ -1,0 +1,101 @@
+# RONDB-1214: text that is not a number, in a request to the REST server, as the
+# value of a number column in a write, as a key and in the filter of a scan.
+#
+# An empty text was the number 0: it was stored as 0, matched the row with key 0
+# and, for a YEAR in a scan, the year 0. NaN and infinity were stored in FLOAT
+# and DOUBLE columns. All of these are refused.
+
+--source include/have_ndb.inc
+
+CREATE DATABASE rdrs2_numbers;
+USE rdrs2_numbers;
+CREATE TABLE t1 (
+  id INT NOT NULL PRIMARY KEY,
+  c_tinyint TINYINT,
+  c_tinyint_u TINYINT UNSIGNED,
+  c_smallint SMALLINT,
+  c_smallint_u SMALLINT UNSIGNED,
+  c_mediumint MEDIUMINT,
+  c_mediumint_u MEDIUMINT UNSIGNED,
+  c_int INT,
+  c_int_u INT UNSIGNED,
+  c_bigint BIGINT,
+  c_bigint_u BIGINT UNSIGNED,
+  c_float FLOAT,
+  c_double DOUBLE,
+  c_decimal DECIMAL(10,2),
+  c_year YEAR,
+  INDEX (c_float),
+  INDEX (c_double)
+) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES (0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 2007);
+
+# A name without a dollar sign is an environment variable, for perl
+let COLUMNS = c_tinyint c_tinyint_u c_smallint c_smallint_u c_mediumint c_mediumint_u c_int
+  c_int_u c_bigint c_bigint_u c_float c_double c_decimal c_year;
+
+--echo ===== Write to each of the 14 columns, and at the end a number =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+foreach my $value ('', ' ', 'nan', 'inf') {
+  my @ops;
+  foreach my $column (split(' ', $ENV{COLUMNS})) {
+    push @ops, ops('rdrs2_numbers/t1', 'pk-update', [0], $value);
+    $ops[-1]{body}{writeColumns}[0]{column} = $column;
+  }
+  push @ops, ops('rdrs2_numbers/t1', 'pk-update', [0], 7);
+  $ops[-1]{body}{writeColumns}[0]{column} = 'c_int';
+  print "'$value': ";
+  batch('batchwrite', \@ops);
+}
+EOF
+SELECT * FROM t1;
+
+--echo ===== Key of a read, a write and a delete, each followed by a number =====
+perl;
+require "$ENV{MYSQL_TEST_DIR}/suite/rdrs2/include/batch_request.pl";
+foreach my $value ('', ' ') {
+  my @read = ops('rdrs2_numbers/t1', 'pk-read', [0, 0]);
+  my @write = (ops('rdrs2_numbers/t1', 'pk-write', [0], 8),
+               ops('rdrs2_numbers/t1', 'pk-write', [0], 7));
+  $_->{body}{writeColumns}[0]{column} = 'c_int' foreach @write;
+  # There is no row 1
+  my @delete = ops('rdrs2_numbers/t1', 'pk-delete', [0, 1]);
+  $_->{body}{filters}[0]{value} = $value foreach ($read[0], $write[0], $delete[0]);
+  print "'$value', read: ";
+  batch('batch', \@read);
+  print "'$value', write: ";
+  batch('batchwrite', \@write);
+  print "'$value', delete: ";
+  batch('batchdelete', \@delete);
+}
+EOF
+SELECT id, c_int FROM t1;
+
+--echo ===== Filter of a scan: a number, '', ' ', 'nan', 'inf' =====
+perl;
+require HTTP::Tiny;
+require JSON::PP;
+my $http = HTTP::Tiny->new(timeout => 120);
+my $url = "http://$ENV{RDRS_NOKEY_HOST}:$ENV{RDRS_NOKEY_PORT}" .
+          "/0.1.0/rdrs2_numbers/t1/scan";
+foreach my $column ('id', split(' ', $ENV{COLUMNS})) {
+  my $number = $column eq 'id' ? 0 : $column eq 'c_year' ? 2007 : 7;
+  my @codes;
+  foreach my $value ($number, '', ' ', 'nan', 'inf') {
+    my %scan = (limit => 10,
+                readColumns => [ { column => 'id' } ],
+                filters => { op => 'CMP', column => $column, cond => 'EQ',
+                             value => $value });
+    my $response = $http->request('POST', $url, {
+      headers => { 'Content-Type' => 'application/json' },
+      content => JSON::PP->new->utf8->canonical->encode(\%scan),
+    });
+    push @codes, $response->{status};
+  }
+  print "$column: @codes\n";
+}
+EOF
+
+USE test;
+DROP DATABASE rdrs2_numbers;

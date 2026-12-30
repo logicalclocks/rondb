@@ -1047,7 +1047,8 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
         char *endptr = nullptr;
         errno = 0;
         yearValue = strtoll(node.value.s.data(), &endptr, 10);
-        if (errno != 0 || endptr != node.value.s.data() + node.value.s.length()) {
+        if (errno != 0 || endptr == node.value.s.data() ||
+            endptr != node.value.s.data() + node.value.s.length()) {
           status = RS_CLIENT_ERROR("Invalid year value. Column: " +
               std::string(node.col->getName()));
           break;
