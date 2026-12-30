@@ -1,23 +1,23 @@
 CREATE DATABASE rdrs2_numbers;
 USE rdrs2_numbers;
 CREATE TABLE t1 (
-  id INT NOT NULL PRIMARY KEY,
-  c_tinyint TINYINT,
-  c_tinyint_u TINYINT UNSIGNED,
-  c_smallint SMALLINT,
-  c_smallint_u SMALLINT UNSIGNED,
-  c_mediumint MEDIUMINT,
-  c_mediumint_u MEDIUMINT UNSIGNED,
-  c_int INT,
-  c_int_u INT UNSIGNED,
-  c_bigint BIGINT,
-  c_bigint_u BIGINT UNSIGNED,
-  c_float FLOAT,
-  c_double DOUBLE,
-  c_decimal DECIMAL(10,2),
-  c_year YEAR,
-  INDEX (c_float),
-  INDEX (c_double)
+id INT NOT NULL PRIMARY KEY,
+c_tinyint TINYINT,
+c_tinyint_u TINYINT UNSIGNED,
+c_smallint SMALLINT,
+c_smallint_u SMALLINT UNSIGNED,
+c_mediumint MEDIUMINT,
+c_mediumint_u MEDIUMINT UNSIGNED,
+c_int INT,
+c_int_u INT UNSIGNED,
+c_bigint BIGINT,
+c_bigint_u BIGINT UNSIGNED,
+c_float FLOAT,
+c_double DOUBLE,
+c_decimal DECIMAL(10,2),
+c_year YEAR,
+INDEX (c_float),
+INDEX (c_double)
 ) ENGINE=ndbcluster;
 INSERT INTO t1 VALUES (0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 2007);
 ===== Write to each of the 14 columns, and at the end a number =====
