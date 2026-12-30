@@ -59,6 +59,42 @@ int timestamp2_to_str(const unsigned char *data, unsigned int precision,
   return my_TIME_to_str(lTime, to, precision);
 }
 
+/* Whether the text starts with hours, minutes and seconds: "10:20:30". */
+static bool starts_with_seconds(std::string_view text) {
+  for (int i = 0; i < 2; i++) {
+    const size_t colon = text.find_first_not_of("0123456789");
+    if (colon == 0 || colon == std::string_view::npos || text[colon] != ':') {
+      return false;
+    }
+    text.remove_prefix(colon + 1);
+  }
+  return !text.empty() &&
+         std::isdigit(static_cast<unsigned char>(text.front())) != 0;
+}
+
+/*
+ * Whether the value has a sign where an offset from UTC can start: any '+',
+ * or a '-' after the day. The '-' before it are delimiters of the date, and so
+ * is a sign between the day and a time with seconds, which an offset does not
+ * have: "2026-01-02 -10:20:30" is 10:20:30, as in MySQL.
+ */
+static bool has_offset_sign(std::string_view value) {
+  int numbers = 0;
+  bool in_number = false;
+  for (size_t i = 0; i < value.size(); i++) {
+    const unsigned char c = value[i];
+    if (std::isdigit(c)) {
+      numbers += in_number ? 0 : 1;
+      in_number = true;
+      continue;
+    }
+    in_number = false;
+    if (c != '+' && (c != '-' || numbers < 3)) continue;
+    if (numbers != 3 || !starts_with_seconds(value.substr(i + 1))) return true;
+  }
+  return false;
+}
+
 bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
   const auto is_digit = [](unsigned char c) { return std::isdigit(c) != 0; };
   while (length > 0 &&
@@ -76,10 +112,14 @@ bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
       to->time_zone_displacement != 0) {
     return true;
   }
-  if (status.fractional_digits == 6 &&
-      to->time_type != MYSQL_TIMESTAMP_DATETIME_TZ) {
-    // It takes the digits of " +0530" for more digits of the fraction.
-    const std::string_view value(text, length);
+  if (to->time_type == MYSQL_TIMESTAMP_DATETIME_TZ) return false;
+  // It looks for an offset only after the seconds. In a value without seconds
+  // it takes the sign for a delimiter and the offset for the time of day:
+  // "2026-01-02+05:30" is 05:30:00.
+  const std::string_view value(text, length);
+  if (has_offset_sign(value)) return true;
+  if (status.fractional_digits == 6) {
+    // It takes the digits of " 0530" for more digits of the fraction.
     const std::string_view fraction = value.substr(value.rfind('.') + 1);
     return !std::all_of(fraction.begin(), fraction.end(), is_digit);
   }
