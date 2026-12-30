@@ -30,9 +30,12 @@ import (
 )
 
 // A FLOAT and a DOUBLE column take finite numbers. (RONDB-1214)
+//
+// The columns have ordered indexes, in which the data nodes compare the new
+// value of a row with the one it replaces.
 func TestBatchWriteFiniteNumbers(t *testing.T) {
 	const table = "finite_numbers"
-	createStored(t, table, "id INT NOT NULL PRIMARY KEY, f FLOAT, d DOUBLE")
+	createStored(t, table, "id INT NOT NULL PRIMARY KEY, f FLOAT, d DOUBLE, INDEX (f), INDEX (d)")
 	mysql, err := testutils.CreateMySQLConnectionDataCluster()
 	if err != nil {
 		t.Fatal(err)
