@@ -1,0 +1,75 @@
+CREATE DATABASE rdrs2_datetimes;
+USE rdrs2_datetimes;
+SET time_zone = '+00:00';
+CREATE TABLE t1 (k DATETIME(6) NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t1 VALUES ('2026-01-02 10:20:30.123456', 1),
+('2026-01-02 05:30:00', 2), ('2026-01-02 10:20:05', 3);
+CREATE TABLE t2 (k ENUM('a', 'b') NOT NULL PRIMARY KEY, v INT) ENGINE=ndbcluster;
+INSERT INTO t2 VALUES ('a', 1);
+CREATE TABLE t3 (
+id INT NOT NULL PRIMARY KEY,
+c_datetime DATETIME(6),
+c_timestamp TIMESTAMP(6) NULL,
+c_date DATE,
+c_time TIME(6),
+c_enum ENUM('a', 'b'),
+c_set SET('a', 'b'),
+v INT
+) ENGINE=ndbcluster;
+INSERT INTO t3 (id, c_enum, c_set) VALUES (1, 'b', 'b'), (2, 'b', 'b');
+===== DATETIME: a key, the filter of a scan and the bounds of an index scan =====
+===== '2026-01-02T10:20:30.123456Z' =====
+{"code":200,"operationId":"","data":{
+"v":1
+}} (200)
+{"data":[{"v":1}],"rows":1} (200)
+{"data":[{"v":1}],"rows":1} (200)
+===== '2026-01-02 10:20:30.123456 Z' =====
+{"code":200,"operationId":"","data":{
+"v":1
+}} (200)
+{"data":[{"v":1}],"rows":1} (200)
+{"data":[{"v":1}],"rows":1} (200)
+===== '2026-01-02T10:20:30.123456+00:00' =====
+{"code":200,"operationId":"","data":{
+"v":1
+}} (200)
+{"data":[{"v":1}],"rows":1} (200)
+{"data":[{"v":1}],"rows":1} (200)
+===== '2026-01-02T10:20:30.123456+05:30' =====
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+===== '2026-01-02 10:20:30.123456 +00:00' =====
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+===== '2026-01-02+05:30' =====
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+===== '2026-01-02T10:20+05' =====
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+Invalid Date/Time. Time zone offsets are not supported, except Z and +00:00 directly after the seconds. Column: k (400)
+===== '2026-01-02 10:20:30.123456 CET' =====
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+Invalid Date/Time. Column: k (400)
+===== ENUM: a key, the filter of a scan and the bounds of an index scan =====
+Wrong data type. ENUM and SET columns are not supported. Column: k (400)
+Wrong data type. ENUM and SET columns are not supported. Column: k (400)
+Wrong data type. ENUM and SET columns are not supported. Column: k (400)
+===== Writes to each column: refused values, a value that is stored (not for ENUM and SET), and row 2 =====
+c_date: HTTP 200, operations: 4 x 400, 2 x 200
+c_datetime: HTTP 200, operations: 5 x 400, 2 x 200
+c_enum: HTTP 200, operations: 1 x 400, 1 x 200
+c_set: HTTP 200, operations: 2 x 400, 1 x 200
+c_time: HTTP 200, operations: 4 x 400, 2 x 200
+c_timestamp: HTTP 200, operations: 5 x 400, 2 x 200
+SELECT * FROM t3 ORDER BY id;
+id	c_datetime	c_timestamp	c_date	c_time	c_enum	c_set	v
+1	2026-01-02 10:20:30.123456	2026-01-02 10:20:30.123456	2026-01-02	10:20:30.123456	b	b	NULL
+2	NULL	NULL	NULL	NULL	b	b	7
+USE test;
+DROP DATABASE rdrs2_datetimes;

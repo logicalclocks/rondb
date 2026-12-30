@@ -515,6 +515,8 @@ Tests for the `/0.1.0/batchwrite` endpoint supporting pk-write, pk-update, pk-in
 | `TestBatchHasOneRetryBudget` | The pauses between retries are limited per request, not per round (needs data nodes with error inserts) |
 | `TestBatchInOneTransactionRunsAgain` | A temporary error of a row with a TEXT column rolls back the batch and runs it again (needs data nodes with error inserts) |
 | `TestBatchFollowsChangedTable` | A table dropped and created again between two rounds: its rows go to the new table |
+| `TestBatchWriteRefusedValues` | A date or time with an offset from UTC or followed by other text, and a value of an ENUM or SET column, get 400 and leave the row as it is |
+| `TestReadRefusedValues` | The same values as a key and in the filter of a scan |
 | `TestRateLimit` | A batch write over the rate limit gets 429 |
 | `TestSingleTransactionKeepsOrder` | 400 writes of the same row with `useSingleTransaction`: the last one wins |
 | `TestSingleTransactionCommitsTogether` | With `useSingleTransaction` no row is visible while one is locked, without it the others are |
@@ -529,6 +531,7 @@ The MTR suite `rdrs2` tests the same behaviour without Go (`./mtr --suite=rdrs2 
 | `rdrs2_batch_locked_row` | As `TestBatchRunsOnlyRolledBackRowsAgain` and `TestLargeBatchRunsOnlyRolledBackRowsAgain` |
 | `rdrs2_batch_single_transaction` | As the `TestSingleTransaction...` tests, and that an operation rejected with 400 before it runs does not roll back the others |
 | `rdrs2_batch_changed_table` | As `TestBatchFollowsChangedTable`, but the lock is held until the table is changed, so it does not depend on how long that takes |
+| `rdrs2_datetime_values` | An offset from UTC or other text after a DATE, DATETIME, TIMESTAMP or TIME value, and a value of an ENUM or SET column, are refused with 400 in a key, a scan filter, the bounds of an index scan and a write |
 | `rdrs2_batch_temporary_error` | As `TestBatchHasOneRetryBudget` and `TestBatchInOneTransactionRunsAgain` (skipped without error inserts) |
 | `rdrs2_batch_rate_limit` | As `TestRateLimit` |
 | `rdrs2_number_values` | Text that is not a number (`""`, `" "`, `"nan"`, `"inf"`) is refused with 400 for every number type, in a write, a key and a scan filter |

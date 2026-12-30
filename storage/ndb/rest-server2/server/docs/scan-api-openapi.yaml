@@ -308,6 +308,13 @@ components:
         value:
           description: |
             Comparison value. Required for CMP.
+            Time zones are not converted: a `TIMESTAMP2` value is in UTC and a
+            `DATETIME2` value is compared as it is written. A `DATE`,
+            `DATETIME2` or `TIMESTAMP2` value may end with `Z`, or with
+            `+00:00` directly after the seconds or their decimals. Any other
+            offset is refused, also other ways to write zero, such as `+0000`
+            or `UTC`. A `TIME2` value has no offset. `ENUM` and `SET` columns
+            are not supported.
             The type must match the target column data type.
           oneOf:
             - type: integer

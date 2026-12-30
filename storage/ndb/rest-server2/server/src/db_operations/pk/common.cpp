@@ -29,6 +29,7 @@
 #include "src/mystring.hpp"
 #include "src/rdrs_const.h"
 #include "src/logger.hpp"
+#include "src/time_util.hpp"
 
 #include <decimal_utils.hpp>
 #include <NdbError.hpp>
@@ -39,6 +40,7 @@
 #include <ndb_limits.h>
 #include <libbase64.h>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <memory>
 #include <new>
@@ -82,6 +84,24 @@ inline void my_unpack_date(MYSQL_TIME *l_time, const void *d) {
   w >>= 4;
   l_time->year = w;
   l_time->time_type = MYSQL_TIMESTAMP_DATE;
+}
+
+bool is_enum_or_set_column(const NdbDictionary::Column *col) {
+  const CHARSET_INFO *cs = col->getCharset();
+  return col->getType() == NdbDictionary::Column::Char && cs != nullptr &&
+         my_charset_same(cs, &my_charset_bin);
+}
+
+RS_Status refused_date_time(const NdbDictionary::Column *col, const char *text,
+                            size_t length) {
+  std::string message = rdrsErrorMessage(ERROR_INVALID_DATE_TIME);
+  if (has_offset_sign(std::string_view(text, length))) {
+    message += " Time zone offsets are not supported";
+    message += col->getType() == NdbDictionary::Column::Time2
+                   ? "."
+                   : ", except Z and +00:00 directly after the seconds.";
+  }
+  return RS_CLIENT_ERROR(message + " Column: " + col->getName());
 }
 
 RS_Status set_col_value(const NdbDictionary::Column *col,
@@ -377,6 +397,13 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
   case NdbDictionary::Column::Char: {
     /// A fix sized array of characters
     /// size of a character depends on encoding scheme
+    if (unlikely(is_enum_or_set_column(col))) {
+      error = RS_CLIENT_ERROR(
+        std::string(rdrsErrorMessage(ERROR_WRONG_DATA_TYPE)) +
+        std::string(" ENUM and SET columns are not supported. Column: ") +
+        std::string(col->getName()));
+      break;
+    }
     const int colMaxLen = col->getSizeInBytes();
     if (unlikely((int)valueLen > colMaxLen)) {
       error = RS_CLIENT_ERROR(
@@ -589,13 +616,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
   case NdbDictionary::Column::Date: {
     ///< Precision down to 1 day(sizeof(Date) == 4 bytes )
     MYSQL_TIME lTime;
-    MYSQL_TIME_STATUS status;
-    bool ret_val = str_to_datetime(valueCStr, valueLen, &lTime, 0, &status);
-    if (unlikely(ret_val != 0)) {
-      error = RS_CLIENT_ERROR(
-        std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-        std::string(" Column: ") +
-        std::string(col->getName()));
+    if (unlikely(text_to_datetime(valueCStr, valueLen, &lTime))) {
+      error = refused_date_time(col, valueCStr, valueLen);
       break;
     }
     if (unlikely(lTime.hour != 0 ||
@@ -678,17 +700,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     ///< 3 bytes + 0-3 fraction
     require(col->getSizeInBytes() <= TIME2_MAX_SIZE_IN_BYTES);
     MYSQL_TIME lTime;
-    MYSQL_TIME_STATUS status;
-    bool ret_val = str_to_time(valueCStr, valueLen, &lTime, &status, 0);
-    // str_to_time succeeds for a value out of range and returns the nearest
-    // limit, which is the key of another row. It also succeeds for a value
-    // followed by other characters, and ignores these.
-    if (unlikely(ret_val != 0 ||
-                 (status.warnings & (MYSQL_TIME_WARN_OUT_OF_RANGE |
-                                     MYSQL_TIME_WARN_TRUNCATED)) != 0)) {
-      error = RS_CLIENT_ERROR(
-        std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) + std::string(" Column: ") +
-        std::string(col->getName()));
+    if (unlikely(text_to_time(valueCStr, valueLen, &lTime))) {
+      error = refused_date_time(col, valueCStr, valueLen);
       break;
     }
     int precision = col->getPrecision();
@@ -710,13 +723,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     ///< 5 bytes plus 0-3 fraction
     require(col->getSizeInBytes() <= DATETIME_MAX_SIZE_IN_BYTES);
     MYSQL_TIME lTime;
-    MYSQL_TIME_STATUS status;
-    bool ret_val = str_to_datetime(valueCStr, valueLen, &lTime, 0, &status);
-    if (unlikely(ret_val != 0)) {
-      error = RS_CLIENT_ERROR(
-        std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-        std::string(" Column: ") +
-        std::string(col->getName()));
+    if (unlikely(text_to_datetime(valueCStr, valueLen, &lTime))) {
+      error = refused_date_time(col, valueCStr, valueLen);
       break;
     }
     int precision = col->getPrecision();
@@ -740,12 +748,8 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     require(col->getSizeInBytes() <= TIMESTAMP2_MAX_SIZE_IN_BYTES);
     uint precision = col->getPrecision();
     MYSQL_TIME lTime;
-    MYSQL_TIME_STATUS status;
-    bool ret_val = str_to_datetime(valueCStr, valueLen, &lTime, 0, &status);
-    if (unlikely(ret_val != 0)) {
-      error = RS_CLIENT_ERROR(
-        std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
-        std::string(" Column: ") + std::string(col->getName()));
+    if (unlikely(text_to_datetime(valueCStr, valueLen, &lTime))) {
+      error = refused_date_time(col, valueCStr, valueLen);
       break;
     }
     time_t epoch = 0;
