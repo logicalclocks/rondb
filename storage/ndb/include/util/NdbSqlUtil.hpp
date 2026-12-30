@@ -46,10 +46,15 @@ class NdbSqlUtil {
   /**
    * Compare attribute values.  Returns negative, zero, positive for
    * less, equal, greater.  We trust DBTUP to validate all data and
-   * mysql upgrade to not invalidate them.  Bad values (such as NaN)
-   * causing undefined results crash here always (require, not assert)
-   * since they are likely to cause a more obscure crash in DBTUX.
+   * mysql upgrade to not invalidate them.  Bad values (such as a VARCHAR
+   * longer than its bytes) causing undefined results crash here always
+   * (require, not assert) since they are likely to cause a more obscure
+   * crash in DBTUX.
    * wl4163_todo: API probably should not crash.
+   *
+   * A NaN in a FLOAT or DOUBLE is not such a value: DBTUP does not refuse
+   * it, and any NDB API program can send it.  It has a place in the order,
+   * see cmpFloatingPoint.
    *
    * Parameters are pointers to values (no alignment requirements) and
    * their lengths in bytes.  First parameter is a pointer to type
