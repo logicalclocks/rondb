@@ -1,0 +1,74 @@
+--source include/have_ndb.inc
+# RONDB-1158: the USER an open transaction runs on is dropped between its
+# statements. A transaction resolves its alias to the alias's USER when it
+# starts and runs on that USER. Its committed reads release the reference
+# that would hold back a USER DROP when they complete (releaseDirtyRead),
+# so the alias and then its USER can be dropped between two statements,
+# and the freed ids go to the next USERs created (the lowest free id
+# first). The transaction's next read must succeed and the data node stay
+# up: a USER that is gone, or whose id another object now holds, charges
+# the table's database instead, as for any user id that does not resolve.
+
+CREATE DATABASE lifetime;
+CREATE TABLE lifetime.t (a INT PRIMARY KEY, c INT NOT NULL) ENGINE ndb;
+INSERT INTO lifetime.t VALUES (1,1),(2,2),(3,3);
+CREATE USER 'lena'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON lifetime.* TO 'lena'@'%';
+
+--disable_result_log
+--exec $NDB_MGM -e "USER SET lena_rl --rate-per-sec=1000"
+--exec $NDB_MGM -e "USER ALIAS SET lena --target=lena_rl"
+--exec $NDB_MGM -e "USER GET lena_rl" > $MYSQLTEST_VARDIR/tmp/lena_rl.txt
+--exec $NDB_MGM -e "USER ALIAS GET lena" > $MYSQLTEST_VARDIR/tmp/lena_alias.txt
+--enable_result_log
+
+connect (lena, 127.0.0.1, lena, pw, lifetime, $MASTER_MYPORT);
+
+--echo # A transaction tagged with the alias lena reads by primary key.
+connection lena;
+BEGIN;
+SELECT c FROM lifetime.t WHERE a = 1;
+
+--echo # The alias and its USER are dropped, and two new USERs take the
+--echo # freed ids.
+connection default;
+--disable_result_log
+--exec $NDB_MGM -e "USER ALIAS DROP lena"
+--exec $NDB_MGM -e "USER DROP lena_rl"
+--exec $NDB_MGM -e "USER SET lena_x1 --rate-per-sec=1000"
+--exec $NDB_MGM -e "USER SET lena_x2 --rate-per-sec=1000"
+--exec $NDB_MGM -e "USER GET lena_x1" > $MYSQLTEST_VARDIR/tmp/lena_x1.txt
+--exec $NDB_MGM -e "USER GET lena_x2" > $MYSQLTEST_VARDIR/tmp/lena_x2.txt
+--enable_result_log
+--perl
+use strict;
+my $tmp = "$ENV{MYSQLTEST_VARDIR}/tmp";
+sub field {
+  my ($file, $name) = @_;
+  open(my $f, '<', "$tmp/$file") or die "$file: $!";
+  while (<$f>) { return $1 if /^\s*$name = (\d+)/; }
+  die "no $name in $file";
+}
+my %old = (field('lena_rl.txt', 'userId') => "lena_rl's",
+           field('lena_alias.txt', 'aliasId') => "the alias lena's");
+for my $user ('lena_x1', 'lena_x2') {
+  my $id = field("$user.txt", 'userId');
+  print "$user takes ", (exists $old{$id} ? $old{$id} : "a new"), " id\n";
+}
+EOF
+
+--echo # The open transaction reads again and commits.
+connection lena;
+SELECT c FROM lifetime.t WHERE a = 2;
+COMMIT;
+
+--echo # Cleanup
+connection default;
+disconnect lena;
+--disable_result_log
+--exec $NDB_MGM -e "USER DROP lena_x1"
+--exec $NDB_MGM -e "USER DROP lena_x2"
+--enable_result_log
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp lena_*.txt
+DROP USER 'lena'@'%';
+DROP DATABASE lifetime;

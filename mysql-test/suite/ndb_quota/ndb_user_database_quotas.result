@@ -1,0 +1,159 @@
+CREATE LOGFILE GROUP dq_lg ADD UNDOFILE 'dq_undo.dat'
+  INITIAL_SIZE 16M UNDO_BUFFER_SIZE 1M ENGINE ndb;
+CREATE TABLESPACE dq_ts ADD DATAFILE 'dq_data.dat' USE LOGFILE GROUP dq_lg
+EXTENT_SIZE 400M INITIAL_SIZE 2800M ENGINE ndb;
+CREATE USER 'proj'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'member'@'%' IDENTIFIED BY 'pw';
+#
+# 1. Project level.
+#
+CREATE DATABASE dq_proj_size;
+CREATE DATABASE dq_proj_par;
+CREATE DATABASE dq_proj_mem;
+CREATE DATABASE dq_proj_disk;
+CREATE TABLE dq_proj_size.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+CREATE TABLE dq_proj_par.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+CREATE TABLE dq_proj_mem.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+CHARACTER SET latin1;
+CREATE TABLE dq_proj_disk.t1 (a INT PRIMARY KEY, b INT STORAGE DISK)
+TABLESPACE dq_ts ENGINE ndb
+COMMENT="NDB_TABLE=PARTITION_BALANCE=FOR_RA_BY_NODE";
+CREATE TABLE dq_proj_disk.t2 LIKE dq_proj_disk.t1;
+CREATE TABLE dq_proj_disk.t3 LIKE dq_proj_disk.t1;
+GRANT ALL PRIVILEGES ON dq_proj_size.* TO 'proj'@'%';
+GRANT ALL PRIVILEGES ON dq_proj_par.* TO 'proj'@'%';
+GRANT ALL PRIVILEGES ON dq_proj_mem.* TO 'proj'@'%';
+GRANT ALL PRIVILEGES ON dq_proj_disk.* TO 'proj'@'%';
+# Max transaction size 4: four rows pass, five are refused.
+INSERT INTO dq_proj_size.t1 VALUES (1,0),(2,0),(3,0),(4,0);
+INSERT INTO dq_proj_size.t1 VALUES (5,0),(6,0),(7,0),(8,0),(9,0);
+ERROR HY000: Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDB
+Error	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+Error	1180	Got error 247 - 'Unknown error: 247' during COMMIT
+# Max parallel transactions 2: a third is refused until one commits.
+BEGIN;
+INSERT INTO dq_proj_par.t1 VALUES (1,0);
+BEGIN;
+INSERT INTO dq_proj_par.t1 VALUES (2,0);
+BEGIN;
+INSERT INTO dq_proj_par.t1 VALUES (3,0);
+ERROR HY000: Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 248 'Too many concurrent transactions in database' from NDB
+Error	1297	Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+ROLLBACK;
+COMMIT;
+COMMIT;
+INSERT INTO dq_proj_par.t1 VALUES (3,0);
+# A drop of the quota waits for the transaction counted on it.
+BEGIN;
+INSERT INTO dq_proj_par.t1 VALUES (4,0);
+COMMIT;
+# Memory 2 MB: rows of 19000 bytes until one is refused.
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDB
+Error	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+INSERT INTO dq_proj_mem.t1 VALUES (0, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+# Disk 1 GB: three extents of 400 MB are 117% of it, so a write to a
+# disk table is refused once the usage is reported.
+INSERT INTO dq_proj_disk.t1 VALUES (1,0);
+INSERT INTO dq_proj_disk.t2 VALUES (1,0);
+INSERT INTO dq_proj_disk.t3 VALUES (1,0);
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDB
+Error	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+#
+# 2. Groups.
+#
+CREATE DATABASE dq_grp_size;
+CREATE DATABASE dq_grp_par;
+CREATE DATABASE dq_grp_mem;
+CREATE DATABASE dq_grp_disk;
+CREATE TABLE dq_grp_size.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+CREATE TABLE dq_grp_par.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+CREATE TABLE dq_grp_mem.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+CHARACTER SET latin1;
+CREATE TABLE dq_grp_disk.t1 (a INT PRIMARY KEY, b INT STORAGE DISK)
+TABLESPACE dq_ts ENGINE ndb
+COMMENT="NDB_TABLE=PARTITION_BALANCE=FOR_RA_BY_NODE";
+CREATE TABLE dq_grp_disk.t2 LIKE dq_grp_disk.t1;
+CREATE TABLE dq_grp_disk.t3 LIKE dq_grp_disk.t1;
+GRANT ALL PRIVILEGES ON dq_grp_size.* TO 'member'@'%';
+GRANT ALL PRIVILEGES ON dq_grp_par.* TO 'member'@'%';
+GRANT ALL PRIVILEGES ON dq_grp_mem.* TO 'member'@'%';
+GRANT ALL PRIVILEGES ON dq_grp_disk.* TO 'member'@'%';
+# Max transaction size 4: four rows pass, five are refused.
+INSERT INTO dq_grp_size.t1 VALUES (1,0),(2,0),(3,0),(4,0);
+INSERT INTO dq_grp_size.t1 VALUES (5,0),(6,0),(7,0),(8,0),(9,0);
+ERROR HY000: Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDB
+Error	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+Error	1180	Got error 247 - 'Unknown error: 247' during COMMIT
+# Max parallel transactions 2: a third is refused until one commits.
+BEGIN;
+INSERT INTO dq_grp_par.t1 VALUES (1,0);
+BEGIN;
+INSERT INTO dq_grp_par.t1 VALUES (2,0);
+BEGIN;
+INSERT INTO dq_grp_par.t1 VALUES (3,0);
+ERROR HY000: Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 248 'Too many concurrent transactions in database' from NDB
+Error	1297	Got temporary error 248 'Too many concurrent transactions in database' from NDBCLUSTER
+ROLLBACK;
+COMMIT;
+COMMIT;
+INSERT INTO dq_grp_par.t1 VALUES (3,0);
+# A drop of the quota waits for the transaction counted on it.
+BEGIN;
+INSERT INTO dq_grp_par.t1 VALUES (4,0);
+COMMIT;
+# Memory 2 MB: rows of 19000 bytes until one is refused.
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDB
+Error	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+INSERT INTO dq_grp_mem.t1 VALUES (0, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+# Disk 1 GB: three extents of 400 MB are 117% of it, so a write to a
+# disk table is refused once the usage is reported.
+INSERT INTO dq_grp_disk.t1 VALUES (1,0);
+INSERT INTO dq_grp_disk.t2 VALUES (1,0);
+INSERT INTO dq_grp_disk.t3 VALUES (1,0);
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDB
+Error	1297	Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+#
+# 3. member's transactions run on grp, with its own limits.
+#
+INSERT INTO dq_grp_par.t1 VALUES (11,0),(12,0),(13,0);
+ERROR HY000: Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDB
+Error	1297	Got temporary error 247 'Too many operations in a transaction in database' from NDBCLUSTER
+Error	1180	Got error 247 - 'Unknown error: 247' during COMMIT
+DROP DATABASE dq_proj_size;
+DROP DATABASE dq_proj_par;
+DROP DATABASE dq_proj_mem;
+DROP DATABASE dq_proj_disk;
+DROP DATABASE dq_grp_size;
+DROP DATABASE dq_grp_par;
+DROP DATABASE dq_grp_mem;
+DROP DATABASE dq_grp_disk;
+DROP USER 'proj'@'%';
+DROP USER 'member'@'%';
+ALTER TABLESPACE dq_ts DROP DATAFILE 'dq_data.dat';
+DROP TABLESPACE dq_ts;
+DROP LOGFILE GROUP dq_lg ENGINE ndb;

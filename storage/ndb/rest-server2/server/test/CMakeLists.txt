@@ -34,6 +34,15 @@ NDB_ADD_EXECUTABLE(
   STATIC_NDBCLIENT
 )
 
+# RONDB-1158: how a batch read groups its databases and identities.
+# Cluster-free.
+NDB_ADD_EXECUTABLE(name_groups_test name_groups_test.cpp
+                   STATIC_NDBCLIENT)
+
+# RONDB-1158: the per-identity transaction limit of a batch read.
+NDB_ADD_EXECUTABLE(batch_identity_limit_test batch_identity_limit_test.cpp
+                   STATIC_NDBCLIENT)
+
 # Probe-listener tests. probe_server_http_test is cluster-free (pure HTTP
 # conformance of the dedicated probe port); probe_server_cluster_test needs
 # a running cluster like the other tests here.
@@ -196,6 +205,20 @@ TARGET_LINK_LIBRARIES(
   pthread
 )
 
+TARGET_LINK_LIBRARIES(
+  name_groups_test
+  gtest_main
+  ${GTEST_LIBRARIES}
+  pthread
+)
+
+TARGET_LINK_LIBRARIES(
+  batch_identity_limit_test
+  rdrs2_lib
+  ${GTEST_LIBRARIES}
+  pthread
+)
+
 # Both probe tests define their own main() (they need setup before gtest
 # runs), so they link gtest only, not gtest_main.
 TARGET_LINK_LIBRARIES(
@@ -235,6 +258,8 @@ add_test(NAME pk_value_unescape_test COMMAND pk_value_unescape_test)
 add_test(NAME pkr_append_test COMMAND pkr_append_test)
 add_test(NAME api_key_test COMMAND api_key_test)
 add_test(NAME feature_store_test COMMAND feature_store_test)
+add_test(NAME name_groups_test COMMAND name_groups_test)
+add_test(NAME batch_identity_limit_test COMMAND batch_identity_limit_test)
 add_test(NAME feature_store_scan_test COMMAND feature_store_scan_test)
 add_test(NAME error_handling_test COMMAND error_handling_test)
 add_test(NAME reconnect_test COMMAND reconnect_test)

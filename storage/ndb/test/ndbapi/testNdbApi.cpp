@@ -41,6 +41,7 @@
 #include "../../src/ndbapi/NdbImpl.hpp"
 #include <cstring>
 #include "../../src/ndbapi/SignalSender.hpp"
+#include "../../src/ndbapi/ndb_internal.hpp"
 #include "util/require.h"
 
 #define MAX_NDB_OBJECTS 32678
@@ -7747,7 +7748,8 @@ int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
   // queue re-sent after a dirty read of the transaction had completed
   // crashed DBTC. The MTR wrapper creates the USER entities rl_user_a and
   // rl_user_b. NdbTransaction::setUserId between batches makes the API send
-  // another user.
+  // another user, named or (RONDB-1158) given by the id and version
+  // getUserId returned for an earlier transaction.
   const NdbDictionary::Table *tab = ctx->getTab();
   Ndb *ndb = GETNDB(step);
   const NdbRecord *rowRec = tab->getDefaultRecord();
@@ -7828,6 +7830,195 @@ int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
     g_info << "Scan of a second user: error " << code << endl;
     CHECK(code == 2207);
     ndb->closeTransaction(trans);
+  }
+  // 6. setUserId with the id and version getUserId returned after a
+  // setUserId by name tags the transaction with that user. The ids come
+  // from transactions of their own, as RDRS reuses them.
+  Uint32 idA, versionA, idB, versionB;
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    trans->getUserId(idA, versionA);
+    ndb->closeTransaction(trans);
+    trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserB) == 0, (*trans));
+    trans->getUserId(idB, versionB);
+    ndb->closeTransaction(trans);
+    g_info << "rl_user_a id " << idA << " version " << versionA
+           << ", rl_user_b id " << idB << " version " << versionB << endl;
+    CHECK(idA != RNIL && idB != RNIL && idA != idB);
+  }
+  // 6a. By id, then by name of the same user: the transaction started
+  // with that user, not without one (3).
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    trans->setUserId(rateLimitUserA, Uint32(strlen(rateLimitUserA)), idA,
+                     versionA);
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), false) == 0, (*trans));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), true) == 0, (*trans));
+    ndb->closeTransaction(trans);
+  }
+  // 6b. By name, then another user's id: aborted (2).
+  {
+    NdbTransaction *trans = ndb->startTransaction();
+    CHECKE(trans != nullptr, (*ndb));
+    CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+    CHECKE(readRowZeroBatch(trans, rowRec, row.get(), false) == 0, (*trans));
+    trans->setUserId(rateLimitUserB, Uint32(strlen(rateLimitUserB)), idB,
+                     versionB);
+    CHECK(readRowZeroBatch(trans, rowRec, row.get(), true) == -1);
+    g_info << "Second user by id: error " << trans->getNdbError().code
+           << endl;
+    CHECK(trans->getNdbError().code == 2207);
+    ndb->closeTransaction(trans);
+  }
+  return NDBT_OK;
+}
+
+static const char *userIdCacheUser = "uc_user";
+static const char *userIdCacheNoUser = "uc_no_user";
+
+/* Looks user up for a transaction of its own; id is RNIL if it names no
+   user. */
+static int lookUpRateLimitUser(Ndb *ndb, const char *user, Uint32 &id) {
+  NdbTransaction *trans = ndb->startTransaction();
+  if (trans == nullptr) {
+    return -1;
+  }
+  const int ret = setRateLimitUser(trans, user);
+  Uint32 version;
+  trans->getUserId(id, version);
+  ndb->closeTransaction(trans);
+  return ret;
+}
+
+static void printUserIdCacheState(
+    const Ndb_internal::User_id_cache_state &state) {
+  g_info << "User id cache: filled " << state.filled << ", filling "
+         << state.filling << ", generation " << state.generation
+         << ", relisting " << state.relisting << endl;
+}
+
+/* Polls the user id cache until done(state) holds, for at most timeout_ms. */
+template <typename Done>
+static bool waitUserIdCacheState(Ndb *ndb, Uint32 timeout_ms, Done done,
+                                 Ndb_internal::User_id_cache_state &state) {
+  const NDB_TICKS start = NdbTick_getCurrentTicks();
+  for (;;) {
+    Ndb_internal::get_user_id_cache_state(ndb, state);
+    if (done(state)) {
+      return true;
+    }
+    if (NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec() >=
+        timeout_ms) {
+      printUserIdCacheState(state);
+      return false;
+    }
+    NdbSleep_MilliSleep(10);
+  }
+}
+
+int runUserIdCacheFill(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1158: the NDB API fills its user id cache with a LIST walk of all
+  // users. Before, every lookup started a walk when none was running, so a
+  // name that is no user, such as a project without a rate limit, set off
+  // one walk after another, and a lookup that found its name marked a walk
+  // as running without starting one, which kept the periodic re-LIST from
+  // running. Only the first lookup that misses starts a walk now. The MTR
+  // wrapper creates the USER entity uc_user; uc_no_user names no user.
+  Ndb *ndb = GETNDB(step);
+  Ndb_internal::User_id_cache_state state;
+  Uint32 id;
+  // 1. The first lookup misses and starts the initial fill.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheNoUser, id) == 0);
+  CHECK(id == RNIL);
+  CHECK(waitUserIdCacheState(
+      ndb, 10000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.filled && !s.filling;
+      },
+      state));
+  // 2. A miss after it starts no walk.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheNoUser, id) == 0);
+  CHECK(id == RNIL);
+  Ndb_internal::get_user_id_cache_state(ndb, state);
+  printUserIdCacheState(state);
+  CHECK(!state.filling);
+  // 3. Nor does a lookup that finds its name.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheUser, id) == 0);
+  CHECK(id != RNIL);
+  Ndb_internal::get_user_id_cache_state(ndb, state);
+  printUserIdCacheState(state);
+  CHECK(!state.filling);
+  // 4. The periodic re-LIST, one interval (60 s) after the fill, runs to
+  // its end.
+  CHECK(waitUserIdCacheState(
+      ndb, 90000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.generation >= 2 && !s.relisting;
+      },
+      state));
+  printUserIdCacheState(state);
+  return NDBT_OK;
+}
+
+static const char *userIdCacheDropUser = "uc_drop";
+
+static bool userIdCached(Ndb *ndb, const char *user) {
+  Ndb_internal::lock_user_id_cache(ndb);
+  const bool cached = Ndb_internal::user_id_cached(ndb, user);
+  Ndb_internal::unlock_user_id_cache(ndb);
+  return cached;
+}
+
+int runUserIdCacheDropTakesLock(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1158: the drop of a user that DBDICT reports to the NDB API
+  // (DROP_DATABASE_REP) removed the user from the user id cache without
+  // taking the cache's mutex, so a lookup walking the same hash chain
+  // under the mutex could read the freed entry. The test holds the mutex
+  // while the user is dropped: the cache must keep the user until it is
+  // released. The MTR wrapper creates the USER entity uc_drop; the test
+  // drops it.
+  Ndb *ndb = GETNDB(step);
+  Ndb_internal::User_id_cache_state state;
+  Uint32 id;
+  // The first lookup fills the cache, then uc_drop is in it.
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheDropUser, id) == 0);
+  CHECK(waitUserIdCacheState(
+      ndb, 10000,
+      [](const Ndb_internal::User_id_cache_state &s) {
+        return s.filled && !s.filling;
+      },
+      state));
+  CHECK(lookUpRateLimitUser(ndb, userIdCacheDropUser, id) == 0);
+  CHECK(id != RNIL);
+  CHECK(userIdCached(ndb, userIdCacheDropUser));
+
+  NdbMgmd mgmd;
+  mgmd.use_tls(opt_tls_search_path, opt_mgm_tls);
+  CHECK(mgmd.connect());
+  Ndb_internal::lock_user_id_cache(ndb);
+  const int dropped = ndb_mgm_drop_user(mgmd.handle(), userIdCacheDropUser);
+  // DBDICT sends DROP_DATABASE_REP before the drop's reply, so the API
+  // node has it long before this sleep ends.
+  NdbSleep_MilliSleep(1000);
+  const bool kept = Ndb_internal::user_id_cached(ndb, userIdCacheDropUser);
+  Ndb_internal::unlock_user_id_cache(ndb);
+  g_info << "USER DROP " << userIdCacheDropUser << ": " << dropped
+         << ", still cached while the cache was locked: " << kept << endl;
+  CHECK(dropped == 0);
+  CHECK(kept);
+
+  // Released, the drop removes the user.
+  const NDB_TICKS start = NdbTick_getCurrentTicks();
+  while (userIdCached(ndb, userIdCacheDropUser)) {
+    CHECK(NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec() <
+          10000);
+    NdbSleep_MilliSleep(10);
   }
   return NDBT_OK;
 }
@@ -8676,11 +8867,23 @@ TESTCASE("RateQueueAbortKeepsExecFlag",
 TESTCASE("RateLimitUserPerTransaction",
          "Check that every request of a transaction is accounted to the rate "
          "limit user that started it and that a request or scan naming "
-         "another user fails with 2207 (needs the USER entities rl_user_a "
-         "and rl_user_b)") {
+         "another user fails with 2207, the user set by name or by id "
+         "(needs the USER entities rl_user_a and rl_user_b)") {
   INITIALIZER(runWriteRecord);
   STEP(runRateLimitUserPerTransaction);
   FINALIZER(runClearTable);
+}
+TESTCASE("UserIdCacheFill",
+         "Check that only the first lookup that misses fills the user id "
+         "cache and that the periodic re-LIST runs (needs the USER entity "
+         "uc_user)") {
+  STEP(runUserIdCacheFill);
+}
+TESTCASE("UserIdCacheDropTakesLock",
+         "Check that a user's drop leaves the user id cache alone while "
+         "another thread holds its mutex (needs the USER entity uc_drop, "
+         "which it drops)") {
+  STEP(runUserIdCacheDropTakesLock);
 }
 TESTCASE("DatabaseAndSchemaName",
          "Test functions depending on database and schema name") {

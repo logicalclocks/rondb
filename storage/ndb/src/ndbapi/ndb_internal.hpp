@@ -44,6 +44,20 @@ class Ndb_internal {
   static void set_TC_COMMIT_ACK_immediate(Ndb *, bool flag);
   static int send_dump_state_all(Ndb *, Uint32 *dumpStateCodeArray, Uint32 len);
 
+  /* The user id cache of the Ndb's cluster connection. */
+  struct User_id_cache_state {
+    bool filled;        // a LIST walk of all users has completed
+    bool filling;       // the initial LIST walk is running
+    Uint32 generation;  // 1, plus one per periodic re-LIST started
+    bool relisting;     // a periodic re-LIST is running
+  };
+  static void get_user_id_cache_state(Ndb *, User_id_cache_state &state);
+  /* Nothing changes the user id cache between these two calls. */
+  static void lock_user_id_cache(Ndb *);
+  static void unlock_user_id_cache(Ndb *);
+  /* Whether the user id cache holds username; call it between the two. */
+  static bool user_id_cached(Ndb *, const char *username);
+
   enum class log_timestamp_format {
     default_format,      // may change by NDBAPI version
     legacy_format,       // 2025-05-15 11:49:29" in system time zone

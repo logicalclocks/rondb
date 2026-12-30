@@ -1,0 +1,33 @@
+# A private one-node cluster.
+# 4 CPUs: the objects fill the cap exactly.
+USER SET rc_a --rate-per-sec=1000000: ok
+USER SET rc_b --rate-per-sec=600000: ok
+DATABASE QUOTA SET rc_db --rate-per-sec=400000: ok
+USER ALIAS SET rc_x --target=rc_a: ok
+Capacity: 4 threads, cap 50%, allocated 2000000
+# 2 CPUs: the cap halves under the objects.
+Restarted onto 2 CPUs: started
+Capacity: 2 threads, cap 50%, allocated 2000000
+USERs: rc_a 1000000, rc_b 600000; quotas: rc_db 400000; aliases: rc_x -> rc_a
+USER SET rc_c --rate-per-sec=1: refused, 1235
+USER ALTER rc_b --rate-per-sec=600001: refused, 1236
+# A lower rate that stays over the cap, a repeated alias SET.
+USER ALTER rc_b --rate-per-sec=500000: ok
+USER ALIAS SET rc_x --target=rc_a: ok
+# RateLimitBudgetPercent=25: the cap halves again.
+Restarted with RateLimitBudgetPercent=25: started
+Capacity: 2 threads, cap 25%, allocated 1900000
+USERs: rc_a 1000000, rc_b 500000; quotas: rc_db 400000; aliases: rc_x -> rc_a
+USER SET rc_c --rate-per-sec=1: refused, 1235
+USER ALTER rc_a --rate-per-sec=1000001: refused, 1236
+# What does not grow the total brings it under the cap.
+USER ALTER rc_a --rate-per-sec=300000: ok
+USER ALIAS SET rc_x --target=rc_a: ok
+USER DROP rc_b: ok
+DATABASE QUOTA DROP rc_db: ok
+Capacity: 2 threads, cap 25%, allocated 300000
+# Under the cap, growth works again up to it.
+USER SET rc_c --rate-per-sec=200000: ok
+USER SET rc_d --rate-per-sec=1: refused, 1235
+Capacity: 2 threads, cap 25%, allocated 500000
+USERs: rc_a 300000, rc_c 200000; quotas: ; aliases: rc_x -> rc_a

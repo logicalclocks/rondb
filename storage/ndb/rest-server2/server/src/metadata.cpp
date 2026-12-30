@@ -729,7 +729,8 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
                                int featureViewVersion,
                                const std::string *apiKey,
                                RS_Status *authStatus,
-                               char **metadata_cache_entry) {
+                               char **metadata_cache_entry,
+                               RateLimitIdentities *rlIdentities) {
   std::string fvCacheKey =
       getFeatureViewCacheKey(featureStoreName,
                              featureViewName,
@@ -786,7 +787,7 @@ std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
   if (apiKey != nullptr) {
     // Access to the feature store, and to the features and the primary key of
     // every feature group
-    *authStatus = authenticate(*apiKey, *cache_metadata);
+    *authStatus = authenticate(*apiKey, *cache_metadata, rlIdentities);
     if (authStatus->http_code != HTTP_CODE::SUCCESS) {
       return {nullptr, nullptr};
     }

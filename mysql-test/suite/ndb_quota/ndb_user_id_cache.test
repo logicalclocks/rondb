@@ -1,0 +1,18 @@
+--source include/have_ndb.inc
+# RONDB-1158: the NDB API fills its user id cache with a LIST walk of all
+# users. Only the first lookup that misses starts a walk. Before, every
+# lookup started one when none was running, so a name that is no user set
+# off one walk after another, and a lookup that found its name kept the
+# periodic re-LIST from running. The test case waits for one re-LIST, about
+# 60 s.
+--exec $NDB_MGM -e "USER SET uc_user --rate-per-sec=1000000" > /dev/null
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n UserIdCacheFill T1;
+--source suite/ndb/include/run_ndbapitest.inc
+--exec $NDB_MGM -e "USER DROP uc_user" > /dev/null
+
+# The drop of a user changes the user id cache only under the cache's
+# mutex. The test case drops uc_drop while it holds the mutex.
+--exec $NDB_MGM -e "USER SET uc_drop --rate-per-sec=1000000" > /dev/null
+let NDBAPITEST_ARGS=-n UserIdCacheDropTakesLock T1;
+--source suite/ndb/include/run_ndbapitest.inc

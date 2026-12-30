@@ -1,0 +1,45 @@
+CREATE DATABASE qr_db;
+CREATE TABLE qr_db.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+CHARACTER SET latin1;
+INSERT INTO qr_db.t1 VALUES (0, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+data node 1 got the saved value while not started
+>>> set quotas active
+>>> active: 0
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+SELECT node_id, config_value FROM ndbinfo.config_values
+WHERE config_param = 715 ORDER BY node_id;
+node_id	config_value
+1	0
+2	0
+>>> get quotas active
+<<< get quotas active reply
+<<< result: Ok
+<<< active: 0
+<<< 
+DBTC on data node 1 after the restart: ActivateQuotas 0
+INSERT INTO qr_db.t1 VALUES (0, REPEAT('a', 19000));
+>>> set quotas active
+>>> active: 1
+<<< set quotas active reply
+<<< result: Ok
+<<< saved: 1
+<<< applied: 1
+<<< 
+INSERT INTO qr_db.t1 VALUES (-1, REPEAT('a', 19000));
+ERROR HY000: Got temporary error 239 'Memory quota reached for database, delete data before write again' from NDBCLUSTER
+SELECT a FROM qr_db.t1 WHERE a IN (-1, 0) ORDER BY a;
+a
+0
+DROP DATABASE qr_db;

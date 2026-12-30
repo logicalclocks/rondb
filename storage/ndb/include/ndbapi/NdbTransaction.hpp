@@ -579,6 +579,23 @@ class NdbTransaction {
   int setUserId(const char *username, Uint32 username_len);
 
   /**
+   * Set User Id of this transaction to the id and version getUserId()
+   * returned for an earlier transaction that setUserId(username,
+   * username_len) tagged, without looking the name up again. username
+   * must be the name looked up, and stay valid until the transaction is
+   * closed: a rate overflow is reported by name. A pair whose user has
+   * been dropped since names no user, and the transaction runs untagged.
+   */
+  void setUserId(const char *username, Uint32 username_len,
+                 Uint32 user_id, Uint32 user_id_version);
+
+  /**
+   * The user id and version setUserId() tagged this transaction with,
+   * user_id RNIL if it runs untagged.
+   */
+  void getUserId(Uint32 &user_id, Uint32 &user_id_version) const;
+
+  /**
    * The query got an rate overflow error, can be used to stop even
    * attempting new transactions for that user for a while.
    */
@@ -1247,6 +1264,8 @@ class NdbTransaction {
   NdbLockHandle *getLockHandle();
 
   friend class HugoOperations;
+  /* testNdbApi: reads the rate limit name of a released transaction */
+  friend struct ReleasedTransactionRateLimitName;
   friend struct Ndb_free_list_t<NdbTransaction>;
 
   NdbTransaction(const NdbTransaction &);  // Not impl.

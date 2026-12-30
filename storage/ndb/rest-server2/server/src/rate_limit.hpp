@@ -21,8 +21,12 @@
 #define STORAGE_NDB_REST_SERVER2_SERVER_SRC_RATE_LIMIT_HPP_
 
 #include "config_structs.hpp"
+#include "api_key.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <string>
+#include <string_view>
 
 /**
  * RONDB-978: Compute the rate limit identity for a request. The identity
@@ -32,22 +36,55 @@
  * an identity without a matching entity runs without rate limits.
  *
  * An empty result means rate limit tagging is disabled for this request.
- * By default the identity is the API key prefix (the part before the '.'),
- * NEVER the secret; the full key is only used when .RateLimit.FullAPIKey is
- * configured.
+ *
+ * .RateLimit.Identity selects what the identity is:
+ * - "apikey": the API key prefix (the part before the '.'), NEVER the
+ *   secret; the full key only when .RateLimit.FullAPIKey is configured.
+ * - "username": the Hopsworks project-user of the key's owner acting in
+ *   the project that owns target_db, using the online-FS MySQL account
+ *   convention clip31(ProjectName + "_" + username) so REST and MySQL
+ *   traffic of the same (project, member) share one bucket. authenticate()
+ *   fills identity for the database the request is billed to - the URL
+ *   database or the feature view's own feature store name, which are both
+ *   the lowercased project name. A db the key's user reaches only through
+ *   a store share is billed to the user's own project that received the
+ *   share, the same account Hopsworks grants the share to in MySQL. A db
+ *   reached by neither membership nor share (system dbs) yields an empty
+ *   identity: unmetered.
+ *
+ * The result points into identity or api_key, so both must outlive the
+ * transactions it tags; nothing is allocated.
  */
-inline std::string get_rate_limit_identity(const std::string &api_key) {
+/**
+ * Report that a database the API key can reach has no rate limit identity, so
+ * requests to it run unmetered. This is the one rate limit misconfiguration
+ * the server can see for itself: every other way of getting it wrong (an
+ * unprovisioned USER entity, a wrong-case project name) is indistinguishable
+ * from "no limit configured".
+ *
+ * Called from the api key cache load, NEVER from request handling - the
+ * detection is a set difference over data the cache already has, so it costs
+ * a request nothing. Logged once per database per process.
+ */
+void report_unmetered_database(const std::string &db);
+
+inline std::string_view get_rate_limit_identity(
+  const std::string &api_key,
+  const RateLimitIdentity &identity) {
   if (!globalConfigs.rateLimit.enable || api_key.empty()) {
     return {};
+  }
+  if (globalConfigs.rateLimit.identity == "username") {
+    // len 0 is unmetered. Deliberately silent: this is the request hot path
+    // and the condition is reported once at cache load instead
+    // (report_unmetered_database).
+    return std::string_view(identity.name, identity.len);
   }
   if (globalConfigs.rateLimit.fullApiKey) {
     return api_key;
   }
-  size_t dot_pos = api_key.find('.');
-  if (dot_pos == std::string::npos) {
-    return api_key;
-  }
-  return api_key.substr(0, dot_pos);
+  // The whole key when it has no '.', as substr(0, npos) gives.
+  return std::string_view(api_key).substr(0, api_key.find('.'));
 }
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_RATE_LIMIT_HPP_

@@ -1,0 +1,36 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: RateLimitBudgetPercent above 100 oversubscribes a data node's
+# rate pool. At 200 the USERs and database quotas of a node may together
+# allocate twice its pool: a USER takes the whole pool, a database quota
+# and a second USER the other 100%, and one unit more is refused for a
+# create (1235) and for an alter (1236). USER CAPACITY reports the 200%
+# cap and the total over the pool. See ndb_rate_cap.test for the default.
+
+let $threads = `SELECT MIN(n) FROM (SELECT node_id, COUNT(*) AS n FROM ndbinfo.threads WHERE thread_name <> 'send' GROUP BY node_id) AS t`;
+let $pool = `SELECT $threads * 1000000`;
+let $cap = `SELECT $threads * 2000000`;
+let $quarter = `SELECT $pool DIV 4`;
+let $rest = `SELECT $pool - $quarter`;
+let $rest_plus = `SELECT $rest + 1`;
+
+--echo # The whole pool, then the other 100% of the cap.
+--exec $NDB_MGM -e "USER SET rl_pool --rate-per-sec=$pool"
+--exec $NDB_MGM -e "DATABASE QUOTA SET rl_db200 --rate-per-sec=$quarter"
+--exec $NDB_MGM -e "USER SET rl_rest --rate-per-sec=$rest"
+--echo # One unit past the cap: a create and an alter are refused.
+--error 255,65280
+--exec $NDB_MGM -e "USER SET rl_one --rate-per-sec=1"
+--error 255,65280
+--exec $NDB_MGM -e "USER ALTER rl_rest --rate-per-sec=$rest_plus"
+--echo # The node holds twice its pool.
+--replace_result $cap <cap-filled>
+--replace_regex /NumThreads = [0-9]+/NumThreads = <threads>/
+--exec $NDB_MGM -e "USER CAPACITY"
+
+--echo # Cleanup
+--disable_result_log
+--exec $NDB_MGM -e "USER DROP rl_rest"
+--exec $NDB_MGM -e "DATABASE QUOTA DROP rl_db200"
+--exec $NDB_MGM -e "USER DROP rl_pool"
+--enable_result_log

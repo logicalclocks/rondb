@@ -1,0 +1,28 @@
+!include suite/ndb_quota/my.cnf
+
+# RONDB-1158: a second mgmd, as suite/ndb/t/ndb_multi_mgmd.cnf runs it, so
+# that the test can stop one. The reads are tagged with the account name,
+# so the server must tag transactions; the sysvar is PLUGIN_VAR_READONLY
+# and can only be turned on at startup. ActivateRateLimits comes from
+# my.cnf.
+[cluster_config.1]
+ndb_mgmd=,
+
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+[cluster_config.ndb_mgmd.1.1]
+NodeId=3
+
+[cluster_config.ndb_mgmd.2.1]
+NodeId=4
+
+[mysqld.1.1]
+ndb-user-rate-limits=ON
+
+[ENV]
+NDB_MGMD1_NODEID=              @cluster_config.ndb_mgmd.1.1.NodeId
+NDB_MGMD2_NODEID=              @cluster_config.ndb_mgmd.2.1.NodeId

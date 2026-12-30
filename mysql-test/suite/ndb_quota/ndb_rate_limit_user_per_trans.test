@@ -8,7 +8,8 @@
 # id that the rate queue re-sent after a dirty read of its transaction had
 # completed had no database record, and DBTC crashed. The NDB API test case
 # switches the user of transactions with NdbTransaction::setUserId between
-# batches, through NdbRecord and NdbOperation operations and a scan.
+# batches, through NdbRecord and NdbOperation operations and a scan, the
+# user named or (RONDB-1158) given by the id another transaction got.
 --exec $NDB_MGM -e "USER SET rl_user_a --rate-per-sec=1000000" > /dev/null
 --exec $NDB_MGM -e "USER SET rl_user_b --rate-per-sec=1000000" > /dev/null
 let NDBAPITEST_NAME=testNdbApi;

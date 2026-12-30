@@ -1,0 +1,93 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: the quotas of a database (max transaction size, max parallel
+# transactions, memory and disk) refuse a transaction alike whether it runs
+# on the database or on a USER, as a project's account does in Hopsworks'
+# project level rate mode and in its groups mode. A USER holds a rate only,
+# so DBTC checks them on the table's database for a transaction charged to
+# a USER.
+#
+# 1. Project level: the account proj, the databases with a rate of their
+#    own.
+# 2. Groups: the account member, aliased to the USER grp, the databases
+#    without a rate.
+# 3. member's transactions run on grp and are held to its own limits too:
+#    a max transaction size of grp refuses them in a database without a
+#    quota, and with grp at 1/s their reads are refused.
+
+CREATE LOGFILE GROUP dq_lg ADD UNDOFILE 'dq_undo.dat'
+  INITIAL_SIZE 16M UNDO_BUFFER_SIZE 1M ENGINE ndb;
+# Extents of 400 MB; the datafile's first pages are its header, so 2800 MB
+# holds six, three for each part.
+CREATE TABLESPACE dq_ts ADD DATAFILE 'dq_data.dat' USE LOGFILE GROUP dq_lg
+  EXTENT_SIZE 400M INITIAL_SIZE 2800M ENGINE ndb;
+CREATE USER 'proj'@'%' IDENTIFIED BY 'pw';
+CREATE USER 'member'@'%' IDENTIFIED BY 'pw';
+
+--echo #
+--echo # 1. Project level.
+--echo #
+let $acct = proj;
+let $size_db = dq_proj_size;
+let $par_db = dq_proj_par;
+let $mem_db = dq_proj_mem;
+let $disk_db = dq_proj_disk;
+let $rate_opt = --rate-per-sec=10000;
+--source suite/ndb_quota/include/database_quotas.inc
+
+--echo #
+--echo # 2. Groups.
+--echo #
+--exec $NDB_MGM -e "USER SET grp --rate-per-sec=10000" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER ALIAS SET member --target=grp" >> $NDB_TOOLS_OUTPUT
+let $acct = member;
+let $size_db = dq_grp_size;
+let $par_db = dq_grp_par;
+let $mem_db = dq_grp_mem;
+let $disk_db = dq_grp_disk;
+let $rate_opt = ;
+--source suite/ndb_quota/include/database_quotas.inc
+
+--echo #
+--echo # 3. member's transactions run on grp, with its own limits.
+--echo #
+# dq_grp_par lost its quota to the drop above.
+--exec $NDB_MGM -e "USER ALTER grp --max-transaction-size=2" >> $NDB_TOOLS_OUTPUT
+connect (m1, 127.0.0.1, member, pw, dq_grp_par, $MASTER_MYPORT);
+--error 1297
+INSERT INTO dq_grp_par.t1 VALUES (11,0),(12,0),(13,0);
+SHOW WARNINGS;
+--exec $NDB_MGM -e "USER ALTER grp --rate-per-sec=1" >> $NDB_TOOLS_OUTPUT
+let $throttle_count = 300;
+let $throttle_stmt = SELECT b FROM dq_grp_size.t1 WHERE a = 1;
+--source suite/ndb_quota/include/user_throttle_count.inc
+if (!$throttled)
+{
+  --die No read of member was refused at grp's rate of 1/s
+}
+connection default;
+disconnect m1;
+
+# Cleanup. A datafile cannot be dropped while a database has a disk quota.
+DROP DATABASE dq_proj_size;
+DROP DATABASE dq_proj_par;
+DROP DATABASE dq_proj_mem;
+DROP DATABASE dq_proj_disk;
+DROP DATABASE dq_grp_size;
+DROP DATABASE dq_grp_par;
+DROP DATABASE dq_grp_mem;
+DROP DATABASE dq_grp_disk;
+DROP USER 'proj'@'%';
+DROP USER 'member'@'%';
+--exec $NDB_MGM -e "USER ALIAS DROP member" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER DROP grp" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_proj_size" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_proj_mem" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_proj_disk" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_grp_size" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_grp_mem" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dq_grp_disk" >> $NDB_TOOLS_OUTPUT
+ALTER TABLESPACE dq_ts DROP DATAFILE 'dq_data.dat';
+DROP TABLESPACE dq_ts;
+DROP LOGFILE GROUP dq_lg ENGINE ndb;
+--remove_file $NDB_TOOLS_OUTPUT

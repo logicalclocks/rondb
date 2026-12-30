@@ -1,0 +1,6 @@
+--source include/have_ndb.inc
+# RONDB-1158: the alias of an open transaction is dropped and its id taken
+# by a new USER; the transaction's next key read (TCKEYREQ) must succeed.
+# See include/alias_lifetime.inc.
+let $second_read = SELECT c FROM lifetime.t WHERE a = 2;
+--source suite/ndb_quota/include/alias_lifetime.inc

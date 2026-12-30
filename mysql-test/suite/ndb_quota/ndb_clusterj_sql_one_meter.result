@@ -1,0 +1,22 @@
+Looking for a suitable Java...
+Found Java
+Found clusterj.jar
+Found clusterj_test jar
+Found ndbclient library
+CREATE TABLE rl_cj (id INT PRIMARY KEY, val INT) ENGINE ndb;
+INSERT INTO rl_cj WITH RECURSIVE seq (n) AS
+(SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 999)
+SELECT n, n FROM seq;
+CREATE USER 'rl_one_acct'@'%' IDENTIFIED BY 'pw';
+GRANT ALL PRIVILEGES ON test.* TO 'rl_one_acct'@'%';
+# SQL as rl_one_acct drains rl_one_user.
+rl_one_acct refused by its rate limit
+# ClusterJ as rl_one_acct is refused at once, as rl_fresh_acct not.
+# The tests that ran and the verdict, so that a run of none cannot pass.
+testsuite.clusterj.ClearSmokeTest.test
+testsuite.clusterj.RateLimitOneMeterTest.testDrainedAccountIsRefusedAtOnce
+testsuite.clusterj.RateLimitOneMeterTest.testFreshAccountIsNotRefused
+All tests succeeded.
+# Cleanup
+DROP USER 'rl_one_acct'@'%';
+DROP TABLE rl_cj;

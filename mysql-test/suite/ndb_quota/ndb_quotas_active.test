@@ -1,0 +1,206 @@
+--source include/have_ndb.inc
+
+# RONDB-1158: the switch of every database quota. "set quotas active"
+# saves ActivateQuotas in the configuration of every mgmd and applies it to
+# the running data nodes; "get quotas active" reads the saved value. While
+# it is 0 no request is refused for a quota, and the usage is still
+# counted, so with it on again a database over its quota is refused at
+# once. Each quota has its own database:
+#
+# 1. qa_size: max transaction size, 247 from DBTC.
+# 2. qa_par: max parallel transactions, 248 from DBTC. The transactions
+#    started while the switch is off are counted, so with it on again the
+#    next one is refused, and their commits leave the count at 0.
+# 3. qa_mem: memory, 239 from DBTC, and from DBLQH for a write that DBTC
+#    let through.
+# 4. qa_disk: disk, 239 from DBTC for a write to a disk table, and 929 from
+#    DBTUP for an extent allocated while the database is over its quota.
+#    The disk quota is set in GB, so the tablespace has extents of 400 MB:
+#    three of them are 117% of 1 GB, and the switch is off when a fourth
+#    is allocated.
+
+--let QUOTAS_ACTIVE = get
+--source suite/ndb_quota/include/quotas_active.inc
+
+--echo #
+--echo # 1. Max transaction size.
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET qa_size --max-transaction-size=4" >> $NDB_TOOLS_OUTPUT
+CREATE DATABASE qa_size;
+CREATE TABLE qa_size.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+--error 1297
+INSERT INTO qa_size.t1 VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+INSERT INTO qa_size.t1 VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+--let QUOTAS_ACTIVE = get
+--source suite/ndb_quota/include/quotas_active.inc
+--let QUOTAS_ACTIVE = 1
+--source suite/ndb_quota/include/quotas_active.inc
+--error 1297
+INSERT INTO qa_size.t1 VALUES (6,0),(7,0),(8,0),(9,0),(10,0);
+SELECT COUNT(*) FROM qa_size.t1;
+
+--echo #
+--echo # 2. Max parallel transactions.
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET qa_par --max-parallel-transactions=3" >> $NDB_TOOLS_OUTPUT
+CREATE DATABASE qa_par;
+CREATE TABLE qa_par.t1 (a INT PRIMARY KEY, b INT) ENGINE ndb;
+connect (p1, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connect (p2, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connect (p3, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connect (p4, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connect (p5, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connect (p6, 127.0.0.1, root, , qa_par, $MASTER_MYPORT);
+connection p1;
+BEGIN;
+INSERT INTO t1 VALUES (1,0);
+connection p2;
+BEGIN;
+INSERT INTO t1 VALUES (2,0);
+connection p3;
+BEGIN;
+INSERT INTO t1 VALUES (3,0);
+connection p4;
+BEGIN;
+--error 1297
+INSERT INTO t1 VALUES (4,0);
+ROLLBACK;
+connection default;
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+connection p4;
+BEGIN;
+INSERT INTO t1 VALUES (4,0);
+connection p5;
+BEGIN;
+INSERT INTO t1 VALUES (5,0);
+connection default;
+--let QUOTAS_ACTIVE = 1
+--source suite/ndb_quota/include/quotas_active.inc
+connection p6;
+BEGIN;
+--error 1297
+INSERT INTO t1 VALUES (6,0);
+ROLLBACK;
+connection p1;
+COMMIT;
+connection p2;
+COMMIT;
+connection p3;
+COMMIT;
+connection p4;
+COMMIT;
+connection p5;
+COMMIT;
+connection p6;
+INSERT INTO t1 VALUES (6,0);
+connection default;
+disconnect p1;
+disconnect p2;
+disconnect p3;
+disconnect p4;
+disconnect p5;
+disconnect p6;
+SELECT a FROM qa_par.t1 ORDER BY a;
+
+--echo #
+--echo # 3. Memory: rows of 19000 bytes until the database is over 115% of
+--echo #    its 2 MB.
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET qa_mem --in-memory-size=2" >> $NDB_TOOLS_OUTPUT
+CREATE DATABASE qa_mem;
+CREATE TABLE qa_mem.t1 (a INT PRIMARY KEY, b VARCHAR(20000)) ENGINE ndb
+  CHARACTER SET latin1;
+--disable_query_log
+let $i = 0;
+let $refused = 0;
+while (!$refused)
+{
+  inc $i;
+  if ($i > 1000)
+  {
+    --die The memory quota of qa_mem refused no insert
+  }
+  --error 0,1297
+  eval INSERT INTO qa_mem.t1 VALUES ($i, REPEAT('a', 19000));
+  let $refused = $mysql_errno;
+}
+--enable_query_log
+--error 1297
+INSERT INTO qa_mem.t1 VALUES (0, REPEAT('a', 19000));
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+--disable_query_log
+let $j = 20;
+while ($j)
+{
+  inc $i;
+  eval INSERT INTO qa_mem.t1 VALUES ($i, REPEAT('a', 19000));
+  dec $j;
+}
+--enable_query_log
+INSERT INTO qa_mem.t1 VALUES (0, REPEAT('a', 19000));
+UPDATE qa_mem.t1 SET b = REPEAT('b', 19000) WHERE a = 1;
+--let QUOTAS_ACTIVE = 1
+--source suite/ndb_quota/include/quotas_active.inc
+--error 1297
+INSERT INTO qa_mem.t1 VALUES (-1, REPEAT('a', 19000));
+--error 1297
+UPDATE qa_mem.t1 SET b = REPEAT('c', 19000) WHERE a = 1;
+SELECT a, LEFT(b, 1) FROM qa_mem.t1 WHERE a IN (-1, 0, 1) ORDER BY a;
+
+--echo #
+--echo # 4. Disk: one extent of 400 MB for each table, of one fragment. The
+--echo #    datafile's first pages are its header, so 2000 MB holds four.
+--echo #
+CREATE LOGFILE GROUP qa_lg ADD UNDOFILE 'qa_undo.dat'
+  INITIAL_SIZE 16M UNDO_BUFFER_SIZE 1M ENGINE ndb;
+CREATE TABLESPACE qa_ts ADD DATAFILE 'qa_data.dat' USE LOGFILE GROUP qa_lg
+  EXTENT_SIZE 400M INITIAL_SIZE 2000M ENGINE ndb;
+--exec $NDB_MGM -e "DATABASE QUOTA SET qa_disk --on-disk-size=1" >> $NDB_TOOLS_OUTPUT
+CREATE DATABASE qa_disk;
+CREATE TABLE qa_disk.t1 (a INT PRIMARY KEY, b INT STORAGE DISK)
+  TABLESPACE qa_ts ENGINE ndb
+  COMMENT="NDB_TABLE=PARTITION_BALANCE=FOR_RA_BY_NODE";
+CREATE TABLE qa_disk.t2 LIKE qa_disk.t1;
+CREATE TABLE qa_disk.t3 LIKE qa_disk.t1;
+CREATE TABLE qa_disk.t4 LIKE qa_disk.t1;
+INSERT INTO qa_disk.t1 VALUES (1,0);
+INSERT INTO qa_disk.t2 VALUES (1,0);
+INSERT INTO qa_disk.t3 VALUES (1,0);
+SELECT TOTAL_EXTENTS, TOTAL_EXTENTS - FREE_EXTENTS AS used_extents
+  FROM INFORMATION_SCHEMA.FILES
+  WHERE FILE_TYPE = 'DATAFILE' AND FILE_NAME LIKE '%qa_data.dat';
+--error 1297
+INSERT INTO qa_disk.t1 VALUES (2,0);
+--let QUOTAS_ACTIVE = 0
+--source suite/ndb_quota/include/quotas_active.inc
+INSERT INTO qa_disk.t1 VALUES (2,0);
+INSERT INTO qa_disk.t4 VALUES (1,0);
+SELECT TOTAL_EXTENTS, TOTAL_EXTENTS - FREE_EXTENTS AS used_extents
+  FROM INFORMATION_SCHEMA.FILES
+  WHERE FILE_TYPE = 'DATAFILE' AND FILE_NAME LIKE '%qa_data.dat';
+--let QUOTAS_ACTIVE = 1
+--source suite/ndb_quota/include/quotas_active.inc
+--error 1297
+INSERT INTO qa_disk.t1 VALUES (3,0);
+--error 1297
+INSERT INTO qa_disk.t4 VALUES (2,0);
+--let QUOTAS_ACTIVE = get
+--source suite/ndb_quota/include/quotas_active.inc
+
+# Cleanup. A datafile cannot be dropped while a database has a disk quota.
+DROP DATABASE qa_disk;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP qa_disk" >> $NDB_TOOLS_OUTPUT
+ALTER TABLESPACE qa_ts DROP DATAFILE 'qa_data.dat';
+DROP TABLESPACE qa_ts;
+DROP LOGFILE GROUP qa_lg ENGINE ndb;
+DROP DATABASE qa_mem;
+DROP DATABASE qa_par;
+DROP DATABASE qa_size;
+--exec $NDB_MGM -e "DATABASE QUOTA DROP qa_mem" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP qa_par" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP qa_size" >> $NDB_TOOLS_OUTPUT
+--remove_file $NDB_TOOLS_OUTPUT

@@ -35,6 +35,8 @@
 #include <optional>
 #include <avro.h>
 
+struct RateLimitIdentities;
+
 namespace metadata {
 
 struct FeatureMetadata {
@@ -347,14 +349,19 @@ GetFeatureViewMetadata(const std::string &featureStoreName,
  *
  * *metadata_cache_entry must be released with fs_cache_dec_ref_count() also
  * when the check failed, unless it is null. apiKey is null when API keys are
- * not used, and then nothing is checked. */
+ * not used, and then nothing is checked.
+ *
+ * rlIdentities goes to the check of the access to the feature view, which
+ * fills in the rate limit identity of each of its databases
+ * (RateLimitIdentity in api_key.hpp). */
 std::tuple<FeatureViewMetadata*, std::shared_ptr<RestErrorCode>>
 FeatureViewMetadataCache_Get(const std::string &featureStoreName,
                         const std::string &featureViewName,
                         int featureViewVersion,
                         const std::string *apiKey,
                         RS_Status *authStatus,
-                        char** metadata_cache_entry);
+                        char** metadata_cache_entry,
+                        RateLimitIdentities *rlIdentities = nullptr);
 }  // namespace metadata
 
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_METADATA_HPP_

@@ -697,6 +697,13 @@ void FeatureStoreCtrl::featureStore(
   char *metadata_cache_entry = nullptr;
   DEB_FS_CTRL("Get metadata for Feature Store request");
   RS_Status authStatus;
+  // Billed to the feature view's own project (its store), even when
+  // constituent feature groups live in shared stores: the caller acts
+  // in the FV's project, matching MySQL's attribution when a project
+  // account selects from a shared database.
+  RateLimitIdentity rlIdentity;
+  rlIdentity.db = reqStruct.featureStoreName;
+  RateLimitIdentities rlIdentities{&rlIdentity, 1};
   auto [metadata, err] =
     metadata::FeatureViewMetadataCache_Get(
       reqStruct.featureStoreName,
@@ -705,7 +712,8 @@ void FeatureStoreCtrl::featureStore(
       globalConfigs.security.apiKey.useHopsworksAPIKeys
         ? &req->getHeader(API_KEY_NAME_LOWER_CASE) : nullptr,
       &authStatus,
-      &metadata_cache_entry);
+      &metadata_cache_entry,
+      &rlIdentities);
 
   CacheEntryRefCounter cache_entry_ref_counter(metadata_cache_entry);
 
@@ -749,10 +757,11 @@ void FeatureStoreCtrl::featureStore(
       return;
     }
   }
-  std::string rl_identity;
+  std::string_view rl_identity;
   if (likely(globalConfigs.security.apiKey.useHopsworksAPIKeys)) {
     rl_identity =
-      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE));
+      get_rate_limit_identity(req->getHeader(API_KEY_NAME_LOWER_CASE),
+                              rlIdentity);
   }
   ArenaMalloc amalloc(64 * 1024);
   // Execute
@@ -835,14 +844,14 @@ void FeatureStoreCtrl::featureStore(
       DEB_FS_CTRL("Perform Batch PK Read for Feature Store request");
       const std::vector<RS_RowSizeHint *> rowSizeHints =
         GetRowSizeHints(readParams);
-      RS_Status status = pk_batch_read((void*)&amalloc,
+      RS_Status status = pk_batch_read_one_identity((void*)&amalloc,
                                        noOps,
                                        true,
                                        req_chain.views(),
                                        &resp_chain,
                                        currentThreadIndex,
                                        rl_identity.empty() ? nullptr
-                                                           : rl_identity.c_str(),
+                                                           : rl_identity.data(),
                                        (unsigned int)rl_identity.size(),
                                        nullptr,
                                        nullptr,
