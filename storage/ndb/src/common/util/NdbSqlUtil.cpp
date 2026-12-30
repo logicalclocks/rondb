@@ -157,7 +157,7 @@ bool NdbSqlUtil::check_compare_values(Uint32 typeId, const void *p1,
       size = 8;
       break;
     case Type::Float: {
-      /* cmpFloat requires values that are not NaN */
+      /* NaN is not a value in SQL, though cmpFloat can order it */
       if (n1 != 4 || n2 != 4) return false;
       float v1, v2;
       memcpy(&v1, p1, 4);
