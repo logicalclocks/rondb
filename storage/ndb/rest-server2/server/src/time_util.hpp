@@ -55,4 +55,13 @@ int timestamp2_to_str(const unsigned char *data, unsigned int precision,
  */
 bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to);
 
+/*
+ * Reads a TIME value of a request, in the formats of MySQL's str_to_time().
+ * That includes a date and a time, of which only the time is used. Returns true
+ * for a value that is refused: one that str_to_time() cannot read, one out of
+ * range, one with an offset from UTC other than zero, and one followed by other
+ * characters than spaces.
+ */
+bool text_to_time(const char *text, size_t length, MYSQL_TIME *to);
+
 #endif  // STORAGE_NDB_REST_SERVER2_SERVER_SRC_TIME_UTIL_HPP_

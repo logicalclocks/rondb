@@ -690,14 +690,7 @@ RS_Status set_col_value(const NdbDictionary::Column *col,
     ///< 3 bytes + 0-3 fraction
     require(col->getSizeInBytes() <= TIME2_MAX_SIZE_IN_BYTES);
     MYSQL_TIME lTime;
-    MYSQL_TIME_STATUS status;
-    bool ret_val = str_to_time(valueCStr, valueLen, &lTime, &status, 0);
-    // str_to_time succeeds for a value out of range and returns the nearest
-    // limit, which is the key of another row. It also succeeds for a value
-    // followed by other characters, and ignores these.
-    if (unlikely(ret_val != 0 ||
-                 (status.warnings & (MYSQL_TIME_WARN_OUT_OF_RANGE |
-                                     MYSQL_TIME_WARN_TRUNCATED)) != 0)) {
+    if (unlikely(text_to_time(valueCStr, valueLen, &lTime))) {
       error = RS_CLIENT_ERROR(
         std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) + std::string(" Column: ") +
         std::string(col->getName()));

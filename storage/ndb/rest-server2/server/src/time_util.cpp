@@ -95,29 +95,15 @@ static bool has_offset_sign(std::string_view value) {
   return false;
 }
 
-bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
-  const auto is_digit = [](unsigned char c) { return std::isdigit(c) != 0; };
-  std::string_view value(text, length);
-  const auto remove_trailing_spaces = [&value] {
-    while (!value.empty() &&
-           std::isspace(static_cast<unsigned char>(value.back()))) {
-      value.remove_suffix(1);
-    }
-  };
-  remove_trailing_spaces();
-  if (!value.empty() && (value.back() == 'Z' || value.back() == 'z')) {
-    value.remove_suffix(1);
-    remove_trailing_spaces();
+/*
+ * Whether str_to_datetime() read an offset other than zero, which it leaves to
+ * the caller, or took an offset or other text for a part of the value.
+ */
+static bool is_misread(std::string_view value, const MYSQL_TIME &parsed,
+                       const MYSQL_TIME_STATUS &status) {
+  if (parsed.time_type == MYSQL_TIMESTAMP_DATETIME_TZ) {
+    return parsed.time_zone_displacement != 0;
   }
-  MYSQL_TIME_STATUS status;
-  // str_to_datetime() returns false for a value with an offset, which it
-  // leaves to the caller, and for a value followed by other characters.
-  if (str_to_datetime(value.data(), value.size(), to, 0, &status) ||
-      (status.warnings & MYSQL_TIME_WARN_TRUNCATED) != 0 ||
-      to->time_zone_displacement != 0) {
-    return true;
-  }
-  if (to->time_type == MYSQL_TIMESTAMP_DATETIME_TZ) return false;
   // It looks for an offset only after the seconds. In a value without seconds
   // it takes the sign for a delimiter and the offset for the time of day:
   // "2026-01-02+05:30" is 05:30:00.
@@ -125,7 +111,44 @@ bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
   if (status.fractional_digits == 6) {
     // It takes the digits of " 0530" for more digits of the fraction.
     const std::string_view fraction = value.substr(value.rfind('.') + 1);
-    return !std::all_of(fraction.begin(), fraction.end(), is_digit);
+    return !std::all_of(fraction.begin(), fraction.end(), [](unsigned char c) {
+      return std::isdigit(c) != 0;
+    });
   }
   return false;
+}
+
+static void remove_trailing_spaces(std::string_view *value) {
+  while (!value->empty() &&
+         std::isspace(static_cast<unsigned char>(value->back()))) {
+    value->remove_suffix(1);
+  }
+}
+
+bool text_to_datetime(const char *text, size_t length, MYSQL_TIME *to) {
+  std::string_view value(text, length);
+  remove_trailing_spaces(&value);
+  if (!value.empty() && (value.back() == 'Z' || value.back() == 'z')) {
+    value.remove_suffix(1);
+    remove_trailing_spaces(&value);
+  }
+  MYSQL_TIME_STATUS status;
+  // str_to_datetime() returns false for a value followed by other characters.
+  return str_to_datetime(value.data(), value.size(), to, 0, &status) ||
+         (status.warnings & MYSQL_TIME_WARN_TRUNCATED) != 0 ||
+         is_misread(value, *to, status);
+}
+
+bool text_to_time(const char *text, size_t length, MYSQL_TIME *to) {
+  std::string_view value(text, length);
+  remove_trailing_spaces(&value);
+  MYSQL_TIME_STATUS status;
+  // str_to_time() returns false for a value out of range, which it changes to
+  // the nearest limit, and for a value followed by other characters. It reads
+  // a value with a date with str_to_datetime().
+  return str_to_time(value.data(), value.size(), to, &status, 0) ||
+         (status.warnings & (MYSQL_TIME_WARN_OUT_OF_RANGE |
+                             MYSQL_TIME_WARN_TRUNCATED)) != 0 ||
+         (to->time_type != MYSQL_TIMESTAMP_TIME &&
+          is_misread(value, *to, status));
 }

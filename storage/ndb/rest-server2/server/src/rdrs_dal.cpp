@@ -991,24 +991,15 @@ RS_Status GenerateBinary(Node& node, std::vector<uint8_t>& bin) {
       break;
     }
     case NdbDictionary::Column::Time2: {
-      // Uses str_to_time() + TIME_to_longlong_time_packed() + my_time_packed_to_binary() from MySQL
+      // Uses text_to_time() + TIME_to_longlong_time_packed() + my_time_packed_to_binary() from MySQL
       if (node.value.kind != Node::ParsedValue::Kind::STRING) {
         status = RS_CLIENT_ERROR("Time2 column requires string value. Column: " +
             std::string(node.col->getName()));
         break;
       }
       MYSQL_TIME lTime;
-      MYSQL_TIME_STATUS time_status;
-      // Use str_to_time() for TIME values (not str_to_datetime)
-      bool ret = str_to_time(node.value.s.data(), node.value.s.length(),
-                             &lTime, &time_status, 0);
-      // str_to_time succeeds for a value out of range and returns the nearest
-      // limit. Comparing with the limit is wrong for a row that is at it. It
-      // also succeeds for a value followed by other characters, and ignores
-      // these.
-      if (unlikely(ret != 0 ||
-                   (time_status.warnings & (MYSQL_TIME_WARN_OUT_OF_RANGE |
-                                            MYSQL_TIME_WARN_TRUNCATED)) != 0)) {
+      if (unlikely(text_to_time(node.value.s.data(), node.value.s.length(),
+                                &lTime))) {
         status = RS_CLIENT_ERROR(
             std::string(rdrsErrorMessage(ERROR_INVALID_DATE_TIME)) +
             std::string(" Column: ") + std::string(node.col->getName()));

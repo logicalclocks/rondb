@@ -267,3 +267,39 @@ TEST(TextToDatetimeTest, RefusedValues) {
     EXPECT_EQ(read_datetime(text), "refused") << text;
   }
 }
+
+/* The text of the value, or "refused". */
+static std::string read_time(const std::string &text) {
+  MYSQL_TIME t;
+  if (text_to_time(text.data(), text.size(), &t)) return "refused";
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%s%02u:%02u:%02u.%06lu", t.neg ? "-" : "", t.hour,
+           t.minute, t.second, t.second_part);
+  return buf;
+}
+
+TEST(TextToTimeTest, Values) {
+  for (const char *text :
+       {"10:20:30", "10:20:30 ", "102030", "2026-01-02 10:20:30",
+        "2026-01-02 10:20:30 ", "2026-01-02 10:20:30+00:00"}) {
+    EXPECT_EQ(read_time(text), "10:20:30.000000") << text;
+  }
+  for (const char *text :
+       {"10:20:30.123456", "10:20:30.123456789", "2026-01-02 10:20:30.123456",
+        "2026-01-02 10:20:30.123456 "}) {
+    EXPECT_EQ(read_time(text), "10:20:30.123456") << text;
+  }
+  EXPECT_EQ(read_time("-838:59:59"), "-838:59:59.000000");
+  EXPECT_EQ(read_time("1 10:20:30"), "34:20:30.000000");
+}
+
+TEST(TextToTimeTest, RefusedValues) {
+  for (const char *text :
+       {"", "x", "839:00:00", "-839:00:00", "10:20:30x", "10:20:30Z",
+        "10:20:30+05:30", "10:20:30-08:00", "10:20+05",
+        "2026-01-02 10:20:30+05:30", "2026-01-02 10:20:30.123456-08:00",
+        "2026-01-02 10:20:30.123456 +0530", "2026-01-02 10:20+05",
+        "2026-01-02 10+05:30", "2026-01-02 +05:30"}) {
+    EXPECT_EQ(read_time(text), "refused") << text;
+  }
+}
