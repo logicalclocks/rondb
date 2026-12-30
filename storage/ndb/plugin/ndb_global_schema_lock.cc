@@ -375,7 +375,10 @@ static int ndbcluster_global_schema_lock(THD *thd,
 
   if (thd_ndb->global_schema_lock_count) {
     // Remember that GSL was locked if requested
-    if (record_gsl) ndb_gsl_for_mdl_guard.gsl_acquired();
+    if (record_gsl) {
+      ndb_gsl_for_mdl_guard.gsl_acquired();
+      thd_ndb->global_schema_lock_recorded = true;
+    }
 
     if (thd_ndb->global_schema_lock_trans)
       thd_ndb->global_schema_lock_trans->refresh();
@@ -414,7 +417,10 @@ static int ndbcluster_global_schema_lock(THD *thd,
     DBUG_PRINT("info", ("schema_locks_count: %d", thd_ndb->schema_locks_count));
 
     // Remember that GSL was locked if requested
-    if (record_gsl) ndb_gsl_for_mdl_guard.gsl_acquired();
+    if (record_gsl) {
+      ndb_gsl_for_mdl_guard.gsl_acquired();
+      thd_ndb->global_schema_lock_recorded = true;
+    }
 
     // Sync point used when testing global schema lock concurrency
     DEBUG_SYNC(thd, "ndb_global_schema_lock_acquired");
@@ -452,7 +458,7 @@ static int ndbcluster_global_schema_lock(THD *thd,
   return -1;
 }
 
-static int ndbcluster_global_schema_unlock(THD *thd, bool record_gsl) {
+static int ndbcluster_global_schema_unlock(THD *thd) {
   Thd_ndb *thd_ndb = get_thd_ndb(thd);
   if (unlikely(thd_ndb == nullptr)) {
     return 0;
@@ -495,11 +501,21 @@ static int ndbcluster_global_schema_unlock(THD *thd, bool record_gsl) {
   }
   thd_ndb->global_schema_lock_error = 0;
 
+  /*
+    Clear the record of a GSL taken for a schema or tablespace MDL when the
+    GSL is finally released. This can't depend on 'record_gsl' of this call:
+    the GSL may have been taken first for something else (e.g. by the
+    metadata sync thread) and the schema/tablespace MDL nested inside it.
+    The inner unlock then returns early above, and the final unlock here
+    comes with record_gsl == false, which would leave the flag set forever.
+  */
+  if (thd_ndb->global_schema_lock_recorded) {
+    ndb_gsl_for_mdl_guard.gsl_released();
+    thd_ndb->global_schema_lock_recorded = false;
+  }
+
   if (trans) {
     thd_ndb->global_schema_lock_trans = nullptr;
-
-    // Remember that GSL has been released
-    if (record_gsl) ndb_gsl_for_mdl_guard.gsl_released();
 
     NdbError ndb_error;
     if (!gsl_unlock_ext(ndb, trans, ndb_error)) {
@@ -527,7 +543,7 @@ bool ndb_gsl_lock(THD *thd, bool lock, bool record_gsl, bool *victimized) {
   }
 
   *victimized = false;
-  if (ndbcluster_global_schema_unlock(thd, record_gsl) != 0) {
+  if (ndbcluster_global_schema_unlock(thd) != 0) {
     DBUG_PRINT("error", ("Failed to unlock global schema lock"));
     return true;  // Error
   }
@@ -568,7 +584,7 @@ Ndb_global_schema_lock_guard::~Ndb_global_schema_lock_guard() {
   if (m_try_locked)
     unlock();
   else if (m_locked)
-    ndbcluster_global_schema_unlock(m_thd, false /* record_gsl */);
+    ndbcluster_global_schema_unlock(m_thd);
 }
 
 /**
@@ -654,6 +670,14 @@ bool Ndb_global_schema_lock_guard::unlock() {
   if (trans != nullptr) {
     thd_ndb->global_schema_lock_trans = nullptr;
     thd_ndb->global_schema_lock_count = 0;
+
+    // The GSL is released here and not by ndbcluster_global_schema_unlock(), so
+    // clear the record of a schema or tablespace MDL taken while holding it
+    // (the metadata sync does that) in the same way.
+    if (thd_ndb->global_schema_lock_recorded) {
+      ndb_gsl_for_mdl_guard.gsl_released();
+      thd_ndb->global_schema_lock_recorded = false;
+    }
 
     NdbError ndb_error;
     if (!gsl_unlock_ext(ndb, trans, ndb_error)) {

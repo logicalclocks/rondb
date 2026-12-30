@@ -4591,7 +4591,7 @@ bool MDL_context::has_locks_waited_for() const {
       const bool has_waiters = !lock->m_waiting.is_empty();
       mysql_prlock_unlock(&lock->m_rwlock);
 
-      if (!has_waiters) return true;
+      if (has_waiters) return true;
     }
   }
   return false;
