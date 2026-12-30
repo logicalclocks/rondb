@@ -46,10 +46,15 @@ class NdbSqlUtil {
   /**
    * Compare attribute values.  Returns negative, zero, positive for
    * less, equal, greater.  We trust DBTUP to validate all data and
-   * mysql upgrade to not invalidate them.  Bad values (such as NaN)
-   * causing undefined results crash here always (require, not assert)
-   * since they are likely to cause a more obscure crash in DBTUX.
+   * mysql upgrade to not invalidate them.  Bad values (such as a VARCHAR
+   * longer than its bytes) causing undefined results crash here always
+   * (require, not assert) since they are likely to cause a more obscure
+   * crash in DBTUX.
    * wl4163_todo: API probably should not crash.
+   *
+   * A NaN in a FLOAT or DOUBLE is not such a value: DBTUP does not refuse
+   * it, and any NDB API program can send it.  It has a place in the order,
+   * see cmpFloatingPoint.
    *
    * Parameters are pointers to values (no alignment requirements) and
    * their lengths in bytes.  First parameter is a pointer to type
@@ -141,14 +146,15 @@ class NdbSqlUtil {
    * bytes and p2 of n2 bytes, which came in a request (an operand of an
    * interpreted program, an entry of a linked attribute buffer) and are
    * not NULL.  The compare functions only assert or require what they
-   * need: a type of fixed size needs both values of that size, and
-   * FLOAT and DOUBLE values that are not NaN; BINARY, DECIMAL and the
-   * fractional-second temporal types need one length; VARCHAR,
-   * VARBINARY and their long forms need each length prefix inside its
-   * value; BIT needs two values of at least one byte.  CHAR takes any
-   * lengths (cmpCharAnyLength).  A type without a compare function
-   * (BLOB, TEXT, an unknown id) takes none.  The collation is checked
-   * by get_compare_collation.
+   * need: a type of fixed size needs both values of that size; BINARY,
+   * DECIMAL and the fractional-second temporal types need one length;
+   * VARCHAR, VARBINARY and their long forms need each length prefix
+   * inside its value; BIT needs two values of at least one byte.  CHAR
+   * takes any lengths (cmpCharAnyLength).  A type without a compare
+   * function (BLOB, TEXT, an unknown id) takes none.  A NaN is refused
+   * too: cmpFloat and cmpDouble have a place for it in the order of an
+   * index, but it is not a value in SQL.  The collation is checked by
+   * get_compare_collation.
    */
   static bool check_compare_values(Uint32 typeId, const void *p1,
                                    unsigned n1, const void *p2, unsigned n2);
