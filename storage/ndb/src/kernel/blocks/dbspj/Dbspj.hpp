@@ -34,6 +34,7 @@
 #include <IntrusiveList.hpp>
 #include <SimulatedBlock.hpp>
 #include <signaldata/DbspjErr.hpp>
+#include <signaldata/DihScanTab.hpp>
 #include <signaldata/LqhKey.hpp>
 #include <signaldata/ScanFrag.hpp>
 #include <stat_utils.hpp>
@@ -734,6 +735,11 @@ class Dbspj : public SimulatedBlock {
     Uint32 m_rows_received;   // #execTRANSID_AI
     Uint32 m_rows_expecting;  // Sum(ScanFragConf)
     Uint32 m_batch_chunks;    // #SCAN_FRAGREQ + #SCAN_NEXTREQ to retrieve batch
+    /**
+     * Cookie from DIH_SCAN_TAB_CONF. Not DihScanTabConf::InvalidCookie if
+     * and only if DBDIH counts this scan and it has not been returned yet,
+     * see scanFrag_complete().
+     */
     Uint32 m_scanCookie;
     Uint32 m_schema_version_scanCookie;
     Uint32 m_fragCount;
@@ -804,7 +810,8 @@ class Dbspj : public SimulatedBlock {
           m_rows_received(0),
           m_rows_expecting(0),
           m_batch_chunks(0),
-          m_scanCookie(0),
+          m_scanCookie(DihScanTabConf::InvalidCookie),
+          m_schema_version_scanCookie(DihScanTabConf::InvalidCookie),
           m_fragCount(0),
           m_parallelism(0),
           m_corrIdStart(0),
