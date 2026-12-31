@@ -9119,6 +9119,11 @@ int NdbDictInterface::create_filegroup(const NdbFilegroupImpl &group,
       if (group.m_logfile_group_version != ~(Uint32)0) {
         fg.TS_LogfileGroupId = group.m_logfile_group_id;
         fg.TS_LogfileGroupVersion = group.m_logfile_group_version;
+      } else if (group.m_logfile_group_name.empty()) {
+        /* No logfile group given, the name can be a null pointer */
+        DBUG_PRINT("info", ("No logfile group given for Tablespace"));
+        m_error.code = 789; /* Logfile group not found */
+        DBUG_RETURN(-1);
       } else {
         NdbLogfileGroupImpl tmp;
         if (get_filegroup(tmp, NdbDictionary::Object::LogfileGroup,
