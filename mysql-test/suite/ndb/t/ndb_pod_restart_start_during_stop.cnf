@@ -1,1 +1,7 @@
 !include suite/ndb/t/ndb_pod_restart.cnf
+
+[cluster_config.1]
+# Only matters when the test fails. If a data node goes down each time it
+# starts, its angel gives up after 3 times by default, and then
+# mysql-test-run.pl ends the test before it can tell what was wrong.
+MaxStartFailRetries=0

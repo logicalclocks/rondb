@@ -211,6 +211,22 @@ sub wait_started {
   }
 }
 
+# The data node that becomes the master if the master fails. That is the one
+# of the others that joined the cluster first.
+sub next_master {
+  my $mysql = $ENV{'MYSQL'} or die "MYSQL not set";
+  my $query = "SELECT successor FROM ndbinfo.membership " .
+              "WHERE node_id = president";
+  my ($out, $node);
+  wait_until(60, sub {
+    $out = `$mysql --skip-column-names -e "$query" 2>&1`;
+    ($node) = $out =~ /^(\d+)$/m;
+    return defined $node && defined $role{$node};
+  }) or die "Cannot find the next master: $out";
+  trace(node_name($node) . " is the next master");
+  return $node;
+}
+
 #
 # Data node pods
 #
@@ -365,6 +381,19 @@ sub pod_wait_overlap {
                 "and had %sjoined the cluster", node_name($starting),
                 $overlap, node_name($stopping), $joined ? "" : "not "));
   return $overlap >= $seconds;
+}
+
+# Call it when $stopping is gone, after it was the master. Returns true if it
+# told the new pod of $starting to wait with joining the cluster until then.
+sub pod_had_to_wait {
+  my ($starting, $stopping) = @_;
+  my $log = read_from(cluster_log(), $stop{$stopping}->{cluster_offset});
+  my ($until) =
+    $log =~ /Node $stopping: Node $starting waits to join .* until (.*)/;
+  my $waited = defined $until && $until =~ /\b$stopping\b/;
+  trace(node_name($starting) . " was " . ($waited ? "" : "not ") .
+        "told to wait until " . node_name($stopping) . " was gone");
+  return $waited;
 }
 
 #

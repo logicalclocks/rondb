@@ -15,6 +15,13 @@
 # new data node until the stopping one is gone, see Qmgr::get_leaving_nodes().
 # The president can be the one that stops. The new data node then has to
 # survive that it disconnects, and is included by the next president.
+#
+# Only the president knows which data nodes it has permitted to stop. If it is
+# killed, the next one does not know that. But when the next one is itself the
+# data node that stops, it must keep a new data node out all the same. NDBCNTR
+# refuses the start on a stopping master, so the new data node would go down
+# with error 6101, again and again until the stopping one is gone.
+#
 # ndb_mgmd waits in the same way before it starts a node that it restarts, but
 # it has no part in this.
 ###############################################################################
@@ -62,6 +69,38 @@ EOF
     $tested = 1 if scenario_wait_started();
   }
   problem("the new pod was always too late") unless $tested;
+  scenario_end();
+EOF
+--source suite/ndb/include/ndb_pod_test_check.inc
+
+--echo # The master is killed while the next one is stopping, and starts again
+--perl
+  require "$ENV{MYSQL_TEST_DIR}/suite/ndb/include/ndb_pods.pl";
+  my $tested = 0;
+  for (my $attempt = 1; $attempt <= 3 && !$tested; $attempt++) {
+    my $n = scenario_begin("Kill of the master during a stop, " .
+                           "attempt $attempt");
+    # The next master has to be in the other node group. The partner of the
+    # master could not stop when the master is gone. It is not the next master
+    # any more when it has been restarted.
+    if (next_master() == $n->{partner}) {
+      pod_stop($n->{partner});
+      pod_wait_stopped($n->{partner});
+      pod_start($n->{partner});
+      scenario_wait_started();
+    }
+    my ($starting, $stopping) = ($n->{master}, next_master());
+    pod_stop($stopping);
+    pod_wait_stopping($stopping);
+    pod_crash($starting);
+    pod_start($starting);
+    pod_wait_stopped($stopping);
+    $tested = pod_had_to_wait($starting, $stopping);
+    pod_start($stopping);
+    $tested = 1 if scenario_wait_started();
+  }
+  problem("the new pod never had to wait for the stopping master")
+    unless $tested;
   scenario_end();
 EOF
 --source suite/ndb/include/ndb_pod_test_check.inc

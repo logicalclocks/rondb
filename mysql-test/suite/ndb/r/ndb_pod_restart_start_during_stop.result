@@ -2,6 +2,8 @@
 ok
 # A data node starts while the master in the other node group is stopping
 ok
+# The master is killed while the next one is stopping, and starts again
+ok
 # Confirmed writes that are lost
 SELECT COUNT(*) AS lost FROM pod_committed c LEFT JOIN t1 ON t1.id = c.id WHERE t1.id IS NULL OR t1.v < c.v;
 lost
