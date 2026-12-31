@@ -6381,11 +6381,19 @@ bool Qmgr::start_survives_disconnect(Uint32 nodeId) const {
  * CM_REGCONF would present them to the starting node as members although
  * it may have seen them disconnect already.
  *
- * A graceful stop that a failed master had permitted is not known here,
- * the new master does not take over that knowledge.
+ * A graceful stop that a failed master had permitted is not known in DBDIH
+ * here, the new master does not take over that knowledge. If it is this node
+ * that stops, its own node state tells. NDBCNTR would refuse the start of a
+ * node that was included now (CntrStartRef::StopInProgress), and that node
+ * would exit.
  */
 NdbNodeBitmask Qmgr::get_leaving_nodes() const {
   NdbNodeBitmask nodes = c_dbdih->get_stopping_nodes();
+  const NodeState &state = getNodeState();
+  if (state.startLevel >= NodeState::SL_STOPPING_1 &&
+      !state.stopping.systemShutdown) {
+    nodes.set(getOwnNodeId());
+  }
   NodeRecPtr nodePtr;
   for (nodePtr.i = 1; nodePtr.i < MAX_NDB_NODES; nodePtr.i++) {
     if (!c_clusterNodes.get(nodePtr.i)) continue;

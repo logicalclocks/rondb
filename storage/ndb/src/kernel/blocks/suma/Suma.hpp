@@ -659,6 +659,11 @@ class Suma : public SimulatedBlock {
   struct Shutdown {
     bool m_wait_handover;
     bool m_confirmed;  // STOP_ME_CONF has been sent
+    bool m_wait_ack;   // The wait for subscribers has been logged
+    // The last epoch that this node reports for a bucket it has handed over
+    Uint64 m_handover_gci;
+    // Epochs that this node has no Gcp_record for, completed during that wait
+    Uint32 m_wait_ack_epochs;
     Uint32 m_senderRef;
     Uint32 m_senderData;
   } c_shutdown;
@@ -697,6 +702,7 @@ class Suma : public SimulatedBlock {
   void get_stop_handover_nodes(NdbNodeBitmask &nodes,
                                NdbNodeBitmask &old_nodes) const;
   void send_stop_handover_req(Signal *signal, bool first_request);
+  bool check_stop_handover_acks();
   void check_stop_handover(Signal *signal);
 
   void calculate_sub_data_stream(Uint16 bucket, Uint16 buckets,
