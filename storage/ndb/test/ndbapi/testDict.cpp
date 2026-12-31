@@ -2909,6 +2909,68 @@ int runDropFilegroupAbortPrepare(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+/**
+ * Try to create a tablespace with a default logfile group that does not exist
+ * or is something else. DBDICT must refuse it with error 767.
+ */
+static int createTablespaceRefused(NDBT_Step *step,
+                                   const NdbDictionary::LogfileGroup &lg) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  NdbDictionary::Tablespace ts;
+  ts.setName("BAD-TS");
+  ts.setExtentSize(1024 * 1024);
+  ts.setDefaultLogfileGroup(lg);
+
+  // Repeated, since DBDICT releases the object that it had seized each time
+  for (int i = 0; i < 10; i++) {
+    CHECK3(pDict->createTablespace(ts) != 0,
+           "Created a tablespace with object " << lg.getObjectId()
+                                               << " as logfile group");
+    CHECK3(pDict->getNdbError().code == 767,
+           "createTablespace: expected error 767, got "
+               << pDict->getNdbError());
+  }
+
+  (void)pDict->getTablespace("BAD-TS");
+  CHECK3(pDict->getNdbError().code == 723,
+         "getTablespace: expected error 723, got " << pDict->getNdbError());
+  return NDBT_OK;
+}
+
+int runCreateTablespaceBadLogfileGroup(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+
+  g_info << "Default logfile group is a tablespace" << endl;
+  // getLogfileGroup() fails for the name of a tablespace, but the object that
+  // it returns has the id and the version of the tablespace.
+  const NdbDictionary::LogfileGroup notLg =
+      pDict->getLogfileGroup("DEFAULT-TS");
+  CHECK3(pDict->getNdbError().code == 723,
+         "getLogfileGroup: expected error 723, got " << pDict->getNdbError());
+  const NdbDictionary::Tablespace ts = pDict->getTablespace("DEFAULT-TS");
+  CHECK3(pDict->getNdbError().code == 0, pDict->getNdbError());
+  CHECK3(notLg.getObjectId() == ts.getObjectId() &&
+             notLg.getObjectVersion() == ts.getObjectVersion(),
+         "getLogfileGroup did not return the id and version of DEFAULT-TS");
+  if (createTablespaceRefused(step, notLg) != NDBT_OK) return NDBT_FAILED;
+
+  g_info << "Default logfile group is dropped" << endl;
+  const NdbDictionary::LogfileGroup lg = pDict->getLogfileGroup("DEFAULT-LG");
+  CHECK3(pDict->getNdbError().code == 0, pDict->getNdbError());
+  CHECK3(pDict->dropTablespace(ts) == 0, pDict->getNdbError());
+  CHECK3(pDict->dropLogfileGroup(lg) == 0, pDict->getNdbError());
+  if (createTablespaceRefused(step, lg) != NDBT_OK) return NDBT_FAILED;
+
+  // The refused creates must not have damaged the dictionary
+  if (runCreateLogfileGroup(ctx, step) != NDBT_OK) return NDBT_FAILED;
+  NdbDictionary::Tablespace newTs;
+  newTs.setName("BAD-TS");
+  newTs.setExtentSize(1024 * 1024);
+  newTs.setDefaultLogfileGroup("DEFAULT-LG");
+  CHECK3(pDict->createTablespace(newTs) == 0, pDict->getNdbError());
+  return NDBT_OK;
+}
+
 int runCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
   Ndb *pNdb = GETNDB(step);
 
@@ -2927,6 +2989,73 @@ int runCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
     return NDBT_FAILED;
   }
 
+  return NDBT_OK;
+}
+
+/**
+ * Abort schema transactions that have created a disk table. DBDICT must then
+ * give back the reference that the table had on its tablespace, otherwise the
+ * tablespace cannot be dropped.
+ */
+int runAbortCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+
+  for (int i = 0; i < 3; i++) {
+    CHECK3(pDict->beginSchemaTrans() == 0, pDict->getNdbError());
+    const int result = runCreateDiskTable(ctx, step);
+    CHECK3(pDict->endSchemaTrans(
+               NdbDictionary::Dictionary::SchemaTransAbort) == 0,
+           pDict->getNdbError());
+    if (result != NDBT_OK) return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+/**
+ * Send table definitions with a lot of metadata that DBDICT refuses, before
+ * and after it has seized a table record. The MTR test that runs this checks
+ * that the data nodes don't keep any memory or table records for them.
+ */
+int runRefusedTableDefinition(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  const int loops = 200;
+
+  // Random data, since the metadata is compressed
+  Uint32 data[TEST_FRM_DATA_SIZE / 4];
+  for (Uint32 &word : data) word = myRandom48(INT32_MAX);
+
+  NdbDictionary::Table tab(*ctx->getTab());
+  tab.setFragmentType(NdbDictionary::Object::HashMapPartition);
+  CHECK3(tab.setExtraMetadata(1, data, sizeof(data)) == 0,
+         "setExtraMetadata failed");
+  (void)pDict->dropTable(tab.getName());
+  CHECK3(pDict->createTable(tab) == 0, pDict->getNdbError());
+
+  g_info << "Create a table that exists" << endl;
+  for (int i = 0; i < loops; i++) {
+    CHECK3(pDict->createTable(tab) != 0, "Created a table that exists");
+    CHECK3(pDict->getNdbError().code == 721,
+           "createTable: expected error 721, got " << pDict->getNdbError());
+  }
+
+  g_info << "Alter a table to a hash map version that does not exist" << endl;
+  const NdbDictionary::Table *oldTab = pDict->getTable(tab.getName());
+  CHECK3(oldTab != nullptr, pDict->getNdbError());
+  NdbDictionary::HashMap hashMap;
+  CHECK3(pDict->getHashMap(hashMap, oldTab) == 0, pDict->getNdbError());
+  NdbHashMapImpl::getImpl(hashMap).m_version++;
+  NdbDictionary::Table newTab(*oldTab);
+  newTab.setHashMap(hashMap);
+  // The NDB API only sends a new hash map together with new partitions
+  newTab.setFragmentCount(oldTab->getFragmentCount() + 1);
+  for (int i = 0; i < loops; i++) {
+    CHECK3(pDict->alterTable(*oldTab, newTab) != 0,
+           "Altered a table to a hash map version that does not exist");
+    CHECK3(pDict->getNdbError().code == 790,
+           "alterTable: expected error 790, got " << pDict->getNdbError());
+  }
+
+  CHECK3(pDict->dropTable(tab.getName()) == 0, pDict->getNdbError());
   return NDBT_OK;
 }
 
@@ -12124,6 +12253,32 @@ TESTCASE("DropFilegroupAbortPrepare",
   INITIALIZER(runCreateLogFileGroupTableSpace);
   STEP(runDropFilegroupAbortPrepare);
   FINALIZER(runDropDDObjects);
+}
+TESTCASE("CreateTablespaceBadLogfileGroup",
+         "Create a tablespace where the default logfile group is a tablespace "
+         "or has been dropped") {
+  INITIALIZER(runWaitStarted);
+  INITIALIZER(runDropDDObjects);
+  INITIALIZER(runCreateLogfileGroup);
+  INITIALIZER(runCreateLogFileGroupTableSpace);
+  STEP(runCreateTablespaceBadLogfileGroup);
+  FINALIZER(runDropDDObjects);
+}
+TESTCASE("AbortCreateDiskTable",
+         "Drop a tablespace after schema transactions that created a table in "
+         "it have been aborted") {
+  INITIALIZER(runWaitStarted);
+  INITIALIZER(runDropDDObjects);
+  INITIALIZER(runCreateLogfileGroup);
+  INITIALIZER(runCreateTablespace);
+  STEP(runAbortCreateDiskTable);
+  VERIFIER(runDropTableSpaceLogFileGroup);
+  FINALIZER(runDropDDObjects);
+}
+TESTCASE("RefusedTableDefinition",
+         "Create and alter a table with definitions that DBDICT refuses") {
+  INITIALIZER(runWaitStarted);
+  STEP(runRefusedTableDefinition);
 }
 TESTCASE("CreateDiskTable", "") { INITIALIZER(runCreateDiskTable); }
 TESTCASE("FailAddFragment",

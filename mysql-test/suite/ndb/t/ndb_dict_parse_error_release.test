@@ -1,0 +1,32 @@
+--source include/have_ndb.inc
+
+# A data node must release everything that it allocated for a schema operation
+# that it refuses, or that is aborted before the prepare phase.
+
+# A tablespace could not be dropped (error 768) after a schema transaction that
+# created a table in it had been aborted.
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n AbortCreateDiskTable T1;
+--source suite/ndb/include/run_ndbapitest.inc
+
+# A refused table definition left its metadata in SchemaMemory, and for ALTER
+# TABLE also a table record. The test program sends 200 definitions of 14000
+# bytes in CREATE TABLE, and as many in ALTER TABLE. If they are not released
+# that is more than 150 pages of 32 kB, and 200 table records. Allow for some
+# other use, since the memory is shared with the rest of the data node.
+SELECT SUM(used) INTO @table_records FROM ndbinfo.ndb$pools
+  WHERE block_number = 250 AND pool_name = 'Table Record';
+SELECT SUM(used) INTO @schema_pages FROM ndbinfo.resources
+  WHERE resource_name = 'SCHEMA_MEMORY';
+
+let NDBAPITEST_ARGS=-n RefusedTableDefinition T1;
+--source suite/ndb/include/run_ndbapitest.inc
+
+SELECT IF(SUM(used) - @table_records < 50, 'released',
+          SUM(used) - @table_records) AS table_records
+  FROM ndbinfo.ndb$pools
+  WHERE block_number = 250 AND pool_name = 'Table Record';
+SELECT IF(SUM(used) - @schema_pages < 50, 'released',
+          SUM(used) - @schema_pages) AS schema_pages
+  FROM ndbinfo.resources
+  WHERE resource_name = 'SCHEMA_MEMORY';
