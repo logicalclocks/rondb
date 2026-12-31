@@ -7735,6 +7735,126 @@ static int readRowZeroBatch(NdbTransaction *trans, const NdbRecord *rowRec,
                                : NdbTransaction::NoCommit);
 }
 
+/**
+ * Sends a batch of 'reads' (1 to 3) committed reads of row 0 through
+ * 'keyRec' in a transaction of rl_user_a. DBTC error insert 8160 makes DBTC
+ * reject the batch as a read rate overflow. With 'secondBatch' the
+ * transaction has first got the reply to a batch with a locked read. Checks
+ * that the reply to the rejected batch arrives, with the error of the
+ * rejection, and that it took at least 'minMs'.
+ */
+static int checkRejectedBatchReply(Ndb *ndb, const NdbDictionary::Table *tab,
+                                   const NdbRecord *keyRec, bool secondBatch,
+                                   int reads, Uint64 minMs) {
+  const NdbRecord *rowRec = tab->getDefaultRecord();
+  const Uint32 len = NdbDictionary::getRecordRowLength(rowRec);
+  HugoCalculator calc(*tab);
+  std::unique_ptr<Uint8[]> rows[4];
+  for (auto &row : rows) {
+    row.reset(new Uint8[len]());
+    calc.equalForRow(row.get(), rowRec, 0);
+  }
+
+  NdbTransaction *trans = ndb->startTransaction();
+  CHECKE(trans != nullptr, (*ndb));
+  CHECKE(setRateLimitUser(trans, rateLimitUserA) == 0, (*trans));
+  if (secondBatch) {
+    CHECKE(trans->readTuple(keyRec, (const char *)rows[3].get(), rowRec,
+                            (char *)rows[3].get(),
+                            NdbOperation::LM_Read) != nullptr,
+           (*trans));
+    CHECKE(trans->execute(NdbTransaction::NoCommit) == 0, (*trans));
+  }
+  for (int i = 0; i < reads; i++) {
+    CHECKE(trans->readTuple(keyRec, (const char *)rows[i].get(), rowRec,
+                            (char *)rows[i].get(),
+                            NdbOperation::LM_CommittedRead) != nullptr,
+           (*trans));
+  }
+  trans->executeAsynchPrepare(NdbTransaction::Commit, nullptr, nullptr);
+  ndb->sendPreparedTransactions();
+  const NDB_TICKS start = NdbTick_getCurrentTicks();
+  const int completed = ndb->pollNdb(20000, 1);
+  const Uint64 ms = NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).milliSec();
+  if (completed != 1) {
+    g_err << "No reply from DBTC within " << ms << " ms" << endl;
+    ndb->closeTransaction(trans);
+    return NDBT_FAILED;
+  }
+  const NdbError err = trans->getNdbError();
+  g_info << "Batch rejected after " << ms << " ms with error " << err.code
+         << endl;
+  // 2203: Read Rate limit reached and queues are overloaded for database
+  CHECK(err.code == 2203);
+  CHECK(ms >= minMs);
+  ndb->closeTransaction(trans);
+  return NDBT_OK;
+}
+
+int runRateQueueAbortReply(NDBT_Context *ctx, NDBT_Step *step) {
+  // RONDB-1152: a batch that DBTC rejects as a rate overflow must always get
+  // its reply, TCROLLBACKREP with the id of the transaction. It got none, and
+  // the API waited until its 4012 timeout, or the data node stopped, when
+  // the request that starts the transaction had not been executed yet: it
+  // was in the rate queue or on its way back from it. It got none either
+  // when the transaction had got the reply of an earlier batch and no
+  // request of the rejected batch came further than the rate limit check.
+  // The extra value of error insert 8160 selects the ordering, see
+  // Dbtc::check_tckey_queueing. The primary key reads are TCKEYREQ, the reads
+  // through the unique index are TCINDXREQ. The MTR wrapper creates the USER
+  // entity rl_user_a.
+  static const struct {
+    int extra;
+    bool secondBatch;
+    int reads;
+    Uint64 minMs;
+    const char *desc;
+  } cases[] = {
+      {0, true, 1, 0, "only request of the second batch rejected"},
+      {1, false, 3, 1500, "start request in the rate queue"},
+      {2, false, 3, 4000, "start request re-sent from the rate queue"},
+      // The abort waits for the re-sent start request when the request with
+      // the execute flag arrives.
+      {3, false, 3, 4000, "execute flag arrives during the abort"},
+  };
+  const NdbDictionary::Table *tab = ctx->getTab();
+  Ndb *ndb = GETNDB(step);
+  NdbDictionary::Dictionary *dict = ndb->getDictionary();
+  const NdbDictionary::Index *idx =
+      dict->getIndex(ukOnPkIdxName, tab->getName());
+  CHECKE(idx != nullptr, (*dict));
+  const NdbRecord *keyRecs[] = {tab->getDefaultRecord(),
+                                idx->getDefaultRecord()};
+  NdbRestarter restarter;
+
+  for (const auto &c : cases) {
+    CHECK(restarter.insertError2InAllNodes(8160, c.extra) == 0);
+    for (const NdbRecord *keyRec : keyRecs) {
+      const char *key = (keyRec == keyRecs[0]) ? "primary key" : "unique index";
+      g_info << key << ": " << c.desc << endl;
+      if (checkRejectedBatchReply(ndb, tab, keyRec, c.secondBatch, c.reads,
+                                  c.minMs) != NDBT_OK) {
+        g_err << "Failed for " << key << ": " << c.desc << endl;
+        return NDBT_FAILED;
+      }
+    }
+  }
+
+  // The API is still connected and its connection records can be used.
+  CHECK(restarter.insertErrorInAllNodes(0) == 0);
+  for (const NdbRecord *keyRec : keyRecs) {
+    const Uint32 len = NdbDictionary::getRecordRowLength(keyRecs[0]);
+    std::unique_ptr<Uint8[]> row(new Uint8[len]());
+    NdbError err;
+    if (readRowByRecord(ndb, tab, keyRec, 0, NdbOperation::LM_Read, row.get(),
+                        err) != 0) {
+      g_err << "Read after the rejected batches failed: " << err << endl;
+      return NDBT_FAILED;
+    }
+  }
+  return NDBT_OK;
+}
+
 int runRateLimitUserPerTransaction(NDBT_Context *ctx, NDBT_Step *step) {
   // RONDB-1124: DBTC accounts every request of a transaction to the rate
   // limit user that the request starting the transaction named, or to none,
@@ -8672,6 +8792,18 @@ TESTCASE("RateQueueAbortKeepsExecFlag",
   STEP(runRateQueueAbortKeepsExecFlag);
   FINALIZER(runClearErrorInsert);
   FINALIZER(runClearTable);
+}
+TESTCASE("RateQueueAbortReply",
+         "Check that a batch rejected as a read rate overflow gets its reply "
+         "also when the request that starts the transaction has not been "
+         "executed yet, and when an earlier batch has been answered (needs "
+         "the USER entity rl_user_a)") {
+  INITIALIZER(createUkOnPk);
+  INITIALIZER(runWriteRecord);
+  STEP(runRateQueueAbortReply);
+  FINALIZER(runClearErrorInsert);
+  FINALIZER(runClearTable);
+  FINALIZER(dropUkOnPk);
 }
 TESTCASE("RateLimitUserPerTransaction",
          "Check that every request of a transaction is accounted to the rate "

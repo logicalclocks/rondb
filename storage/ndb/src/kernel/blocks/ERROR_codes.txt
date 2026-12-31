@@ -760,6 +760,21 @@ DBTC node failure take over testing
       during node failure handling (upstream 8130)
 
 
+DBTC rate queue testing (RonDB)
+-------------------------------
+8160: Reject the last request of a batch, for a transaction that a rate
+      limit accounts, with read rate overflow (2203), see
+      Dbtc::check_tckey_queueing. The extra value of the error insert:
+      0: The transaction has been started. Its other requests are queued
+         and held for 5 s when they are re-sent.
+      1: The request that starts the transaction is queued too, and the
+         queued requests stay in the queue.
+      2: As 1, but the queued requests are re-sent and held for 5 s.
+      3: As 2, but the requests before the last one are rejected, and the
+         last one arrives while the abort waits for the start request.
+      testNdbApi -n RateQueueAbortKeepsExecFlag, RateQueueAbortReply
+
+
 DBTC node failure take over testing (RonDB)
 -------------------------------------------
 8308: Crash the take over master shortly after broadcasting
