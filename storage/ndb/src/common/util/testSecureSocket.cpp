@@ -1020,6 +1020,11 @@ class BlockedWriteTest {
 
   static constexpr size_t WriteBytes = 20000;
 
+  /* A socket must have room for at least one TLS record. By default a socket
+     pair has only 8 KB on macOS.
+  */
+  static constexpr int SocketBufferBytes = 128 * 1024;
+
  private:
   struct End {
     NdbSocket socket;
@@ -1047,6 +1052,11 @@ static char stream_byte(size_t position) { return char(position % 251); }
 BlockedWriteTest::BlockedWriteTest() : m_client_ctx(SSL_CTX_new(TLS_method())) {
   ndb_socket_t pair[2];
   require(ndb_socketpair(pair) == 0);
+  for (const ndb_socket_t &s : pair) {
+    const int size = SocketBufferBytes;
+    require(ndb_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size) == 0);
+    require(ndb_setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size) == 0);
+  }
   NdbSocket &client = m_client.socket, &server = m_server.socket;
   client = NdbSocket(pair[0]);
   server = NdbSocket(pair[1]);
