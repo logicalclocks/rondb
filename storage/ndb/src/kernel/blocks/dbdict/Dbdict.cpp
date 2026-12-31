@@ -5796,6 +5796,16 @@ void Dbdict::release_object(Uint32 obj_ptr_i, DictObject *obj_ptr_p) {
                       c_obj_pool);
 }
 
+void Dbdict::release_unhashed_object(DictObjectPtr ptr) {
+  jam();
+  {
+    LcLocalRope name(ptr.p->m_name);
+    name.erase();
+  }
+  c_obj_pool.release(ptr);
+  checkPoolShrinkNeed(DBDICT_OBJECT_RECORD_TRANSIENT_POOL_INDEX, c_obj_pool);
+}
+
 void
 Dbdict::increase_ref_count(Uint32 obj_ptr_i)
 {
@@ -23290,7 +23300,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -23725,6 +23736,10 @@ void Dbdict::createFilegroup_parse(Signal *signal, bool master,
       setError(error, CreateFilegroupRef::InvalidUndoBufferSize, __LINE__);
       return;
     }
+  } else {
+    jam();
+    setError(error, CreateFilegroupRef::InvalidFormat, __LINE__);
+    return;
   }
 
   Uint32 len = Uint32(strnlen(fg.FilegroupName, MAX_TAB_NAME_SIZE) + 1);
@@ -23785,6 +23800,13 @@ void Dbdict::createFilegroup_parse(Signal *signal, bool master,
 
       FilegroupPtr lg_ptr;
       if (!find_object(lg_ptr, fg.TS_LogfileGroupId)) {
+        jam();
+        setError(error, CreateFilegroupRef::NoSuchLogfileGroup, __LINE__);
+        goto error;
+      }
+
+      // find_object() also finds a tablespace
+      if (lg_ptr.p->m_type != DictTabInfo::LogfileGroup) {
         jam();
         setError(error, CreateFilegroupRef::NoSuchLogfileGroup, __LINE__);
         goto error;
@@ -23911,7 +23933,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -26295,7 +26318,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -33460,7 +33484,8 @@ error:
   }
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 

@@ -60,6 +60,10 @@ cmd: testDict
 args: -n DropFilegroupAbortPrepare T1
 max-time: 180
 
+cmd: testDict
+args: -n CreateTablespaceBadLogfileGroup T1
+max-time: 180
+
 cmd: testBasic
 args: -n Bug20535
 max-time: 180

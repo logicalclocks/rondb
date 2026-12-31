@@ -1,0 +1,13 @@
+--source include/have_ndb.inc
+
+# A data node must refuse to create a tablespace when the default logfile
+# group is another tablespace, or has been dropped. The first was accepted,
+# and the second could stop the master data node, or damage its hash tables
+# of dictionary objects, when it cleaned up after the error.
+#
+# Runs testDict -n CreateTablespaceBadLogfileGroup, since SQL gives the
+# logfile group by name and cannot send either of them.
+
+let NDBAPITEST_NAME=testDict;
+let NDBAPITEST_ARGS=-n CreateTablespaceBadLogfileGroup T1;
+--source suite/ndb/include/run_ndbapitest.inc

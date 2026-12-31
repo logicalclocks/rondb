@@ -982,6 +982,13 @@ class Dbdict : public SimulatedBlock {
 
   void release_object(Uint32 obj_ptr_i, DictObject *obj_ptr_p);
 
+  /**
+   * Release an object that has not been added to the hash tables by name and
+   * by id. release_object() removes the object from them, and the links that
+   * it follows to do that are not set until the object is added.
+   */
+  void release_unhashed_object(DictObjectPtr ptr);
+
   void increase_ref_count(Uint32 obj_ptr_i);
   void decrease_ref_count(Uint32 obj_ptr_i);
 
