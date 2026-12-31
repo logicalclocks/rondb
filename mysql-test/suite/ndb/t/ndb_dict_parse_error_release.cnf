@@ -1,0 +1,7 @@
+!include suite/ndb/my.cnf
+
+[mysqld]
+# The test program creates a logfile group, a tablespace and tables with the
+# NDB API. The metadata check could find them and add them to the data
+# dictionary of the MySQL server.
+ndb_metadata_check = false

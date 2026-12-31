@@ -1,0 +1,22 @@
+Running command
+Result of command: 0
+Test program success!
+SELECT SUM(used) INTO @table_records FROM ndbinfo.ndb$pools
+WHERE block_number = 250 AND pool_name = 'Table Record';
+SELECT SUM(used) INTO @schema_pages FROM ndbinfo.resources
+WHERE resource_name = 'SCHEMA_MEMORY';
+Running command
+Result of command: 0
+Test program success!
+SELECT IF(SUM(used) - @table_records < 50, 'released',
+SUM(used) - @table_records) AS table_records
+FROM ndbinfo.ndb$pools
+WHERE block_number = 250 AND pool_name = 'Table Record';
+table_records
+released
+SELECT IF(SUM(used) - @schema_pages < 50, 'released',
+SUM(used) - @schema_pages) AS schema_pages
+FROM ndbinfo.resources
+WHERE resource_name = 'SCHEMA_MEMORY';
+schema_pages
+released

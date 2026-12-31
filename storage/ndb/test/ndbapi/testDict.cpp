@@ -2985,6 +2985,73 @@ int runCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
   return NDBT_OK;
 }
 
+/**
+ * Abort schema transactions that have created a disk table. DBDICT must then
+ * give back the reference that the table had on its tablespace, otherwise the
+ * tablespace cannot be dropped.
+ */
+int runAbortCreateDiskTable(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+
+  for (int i = 0; i < 3; i++) {
+    CHECK3(pDict->beginSchemaTrans() == 0, pDict->getNdbError());
+    const int result = runCreateDiskTable(ctx, step);
+    CHECK3(pDict->endSchemaTrans(
+               NdbDictionary::Dictionary::SchemaTransAbort) == 0,
+           pDict->getNdbError());
+    if (result != NDBT_OK) return NDBT_FAILED;
+  }
+  return NDBT_OK;
+}
+
+/**
+ * Send table definitions with a lot of metadata that DBDICT refuses, before
+ * and after it has seized a table record. The MTR test that runs this checks
+ * that the data nodes don't keep any memory or table records for them.
+ */
+int runRefusedTableDefinition(NDBT_Context *ctx, NDBT_Step *step) {
+  NdbDictionary::Dictionary *pDict = GETNDB(step)->getDictionary();
+  const int loops = 200;
+
+  // Random data, since the metadata is compressed
+  Uint32 data[TEST_FRM_DATA_SIZE / 4];
+  for (Uint32 &word : data) word = myRandom48(INT32_MAX);
+
+  NdbDictionary::Table tab(*ctx->getTab());
+  tab.setFragmentType(NdbDictionary::Object::HashMapPartition);
+  CHECK3(tab.setExtraMetadata(1, data, sizeof(data)) == 0,
+         "setExtraMetadata failed");
+  (void)pDict->dropTable(tab.getName());
+  CHECK3(pDict->createTable(tab) == 0, pDict->getNdbError());
+
+  g_info << "Create a table that exists" << endl;
+  for (int i = 0; i < loops; i++) {
+    CHECK3(pDict->createTable(tab) != 0, "Created a table that exists");
+    CHECK3(pDict->getNdbError().code == 721,
+           "createTable: expected error 721, got " << pDict->getNdbError());
+  }
+
+  g_info << "Alter a table to a hash map version that does not exist" << endl;
+  const NdbDictionary::Table *oldTab = pDict->getTable(tab.getName());
+  CHECK3(oldTab != nullptr, pDict->getNdbError());
+  NdbDictionary::HashMap hashMap;
+  CHECK3(pDict->getHashMap(hashMap, oldTab) == 0, pDict->getNdbError());
+  NdbHashMapImpl::getImpl(hashMap).m_version++;
+  NdbDictionary::Table newTab(*oldTab);
+  newTab.setHashMap(hashMap);
+  // The NDB API only sends a new hash map together with new partitions
+  newTab.setFragmentCount(oldTab->getFragmentCount() + 1);
+  for (int i = 0; i < loops; i++) {
+    CHECK3(pDict->alterTable(*oldTab, newTab) != 0,
+           "Altered a table to a hash map version that does not exist");
+    CHECK3(pDict->getNdbError().code == 790,
+           "alterTable: expected error 790, got " << pDict->getNdbError());
+  }
+
+  CHECK3(pDict->dropTable(tab.getName()) == 0, pDict->getNdbError());
+  return NDBT_OK;
+}
+
 int getColumnMaxLength(const NdbDictionary::Column *c) {
   int length = c->getLength();
   if (c->getArrayType() == NDB_ARRAYTYPE_FIXED) {
@@ -12188,6 +12255,22 @@ TESTCASE("CreateTablespaceBadLogfileGroup",
   INITIALIZER(runCreateLogFileGroupTableSpace);
   STEP(runCreateTablespaceBadLogfileGroup);
   FINALIZER(runDropDDObjects);
+}
+TESTCASE("AbortCreateDiskTable",
+         "Drop a tablespace after schema transactions that created a table in "
+         "it have been aborted") {
+  INITIALIZER(runWaitStarted);
+  INITIALIZER(runDropDDObjects);
+  INITIALIZER(runCreateLogfileGroup);
+  INITIALIZER(runCreateTablespace);
+  STEP(runAbortCreateDiskTable);
+  VERIFIER(runDropTableSpaceLogFileGroup);
+  FINALIZER(runDropDDObjects);
+}
+TESTCASE("RefusedTableDefinition",
+         "Create and alter a table with definitions that DBDICT refuses") {
+  INITIALIZER(runWaitStarted);
+  STEP(runRefusedTableDefinition);
 }
 TESTCASE("CreateDiskTable", "") { INITIALIZER(runCreateDiskTable); }
 TESTCASE("FailAddFragment",
