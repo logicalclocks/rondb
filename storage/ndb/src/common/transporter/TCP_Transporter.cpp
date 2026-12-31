@@ -302,14 +302,19 @@ bool TCP_Transporter::doSend(bool need_wakeup [[maybe_unused]]) {
         require(false);
       }
     }
+    if (unlikely(m_key_update_due) && !m_write_blocked &&
+        theSocket.has_tls()) {
+      // Send no more until the socket has room for the key update, as if it were
+      // full. Otherwise a busy connection could put the update off for ever.
+      if (!send_is_possible(0)) break;
+      theSocket.update_keys();
+      m_key_update_due = false;
+    }
     errno = 0;
     int nBytesSent = (int)theSocket.writev(iov + pos, iovcnt);
     assert(nBytesSent <= (int)remain);
 
-    if (unlikely(m_key_update_due) && nBytesSent > 0) {
-      // Only here is it certain that no blocked write waits for its retry
-      m_key_update_due = theSocket.has_tls() && !theSocket.update_keys();
-    }
+    m_write_blocked = (nBytesSent == TLS_BUSY_TRY_AGAIN);
 
     if (checksumUsed && check_send_checksum) {
       /* Add + check sent into current state */
