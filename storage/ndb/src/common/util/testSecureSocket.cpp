@@ -1161,7 +1161,8 @@ bool BlockedWriteTest::run_queued_error() {
 static void run_blocked_write_tests() {
   static constexpr size_t first_buffers[][2] = {
       {10000, 10000}, {10000, 13000}, {10000, 18000}, {13000, 18000},
-      {10000, 20000}, {20000, 20000}, {20000, 10000}, {18000, 13000}};
+      {13000, 10000}, {10000, 20000}, {20000, 20000}, {20000, 10000},
+      {18000, 13000}};
   for (const auto &t : first_buffers)
     ok(BlockedWriteTest().run(t[0], t[1]),
        "TLS writev() blocked with first buffer of %zu bytes, retried with %zu",

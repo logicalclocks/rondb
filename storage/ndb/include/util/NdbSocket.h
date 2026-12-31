@@ -200,6 +200,13 @@ class NdbSocket {
   NdbMutex *mutex{nullptr};  // Protects ssl
   struct ssl_st *ssl{nullptr};
   ndb_socket_t s{INVALID_SOCKET};
+  /**
+   * The number of bytes in the TLS write that OpenSSL has begun but could not
+   * finish, since the socket was full. 0 if there is no such write. The next
+   * ssl_writev() finishes it. Set with the mutex held. Only the thread that
+   * writes to the socket reads it.
+   */
+  mutable size_t m_blocked_len{0};
 };
 
 /*
@@ -216,6 +223,7 @@ inline NdbSocket::NdbSocket(NdbSocket &&oth) {
   std::swap(ssl, oth.ssl);
   std::swap(mutex, oth.mutex);
   std::swap(s, oth.s);
+  std::swap(m_blocked_len, oth.m_blocked_len);
 }
 
 /*
@@ -232,6 +240,7 @@ inline NdbSocket &NdbSocket::operator=(NdbSocket &&oth) {
   std::swap(ssl, oth.ssl);
   std::swap(mutex, oth.mutex);
   std::swap(s, oth.s);
+  std::swap(m_blocked_len, oth.m_blocked_len);
   return *this;
 }
 

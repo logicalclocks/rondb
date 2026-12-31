@@ -222,6 +222,7 @@ void NdbSocket::ssl_close() {
   }
   SSL_free(ssl);
   ssl = nullptr;
+  m_blocked_len = 0;
 }
 
 bool NdbSocket::update_keys(bool req_peer) const {
@@ -337,10 +338,12 @@ ssize_t NdbSocket::ssl_send(const char *buf, size_t len) const {
     }
     ERR_clear_error();
     if (SSL_write_ex(ssl, buf, len, &nwrite)) {
+      m_blocked_len = 0;
       NdbMutex_Unlock(mutex);
       return nwrite;
     }
     err = SSL_get_error(ssl, 0);
+    m_blocked_len = (err == SSL_ERROR_WANT_WRITE) ? len : 0;
     NdbMutex_Unlock(mutex);
   }
 
@@ -365,36 +368,53 @@ int NdbSocket::ssl_shutdown() const { return -1; }
  * writev()
  */
 
-/* MaxTlsRecord is set to some small amount less than 16KB.
+/* MaxTlsRecord is the most data that fits into one TLS record. A write of more
+   than that sends just one record, see SSL_MODE_ENABLE_PARTIAL_WRITE.
 
-   OpenSSL requires that a write which returned TLS_BUSY_TRY_AGAIN is tried
-   again with at least as many bytes. The caller may divide the same bytes into
-   other buffers before the retry, so every write offers MaxTlsRecord bytes, or
-   all there are.
+   MaxPackedRecord is the size of a record packed from several buffers. It is
+   set to some small amount less than 16KB.
+
+   MaxSingleBuffer is set to some size point where a record is so large that
+   it is not worth the cost of the in-memory copy to 'pack' it.
+   12KB here is just a guess.
 */
-static constexpr size_t MaxTlsRecord = 16000;
+static constexpr size_t MaxTlsRecord = 16 * 1024;
+static constexpr size_t MaxPackedRecord = 16000;
+static constexpr size_t MaxSingleBuffer = 12 * 1024;
 
+/* OpenSSL requires that a write which returned TLS_BUSY_TRY_AGAIN is tried
+   again with at least as many bytes. The caller still has all these bytes, but
+   may have divided them into other buffers before the retry. The size of a new
+   write depends on the first buffer, so a retry could become too short. Thus a
+   retry offers exactly as many bytes as the write that was blocked.
+*/
 ssize_t NdbSocket::ssl_writev(const struct iovec *vec, int nvec) const {
   if (unlikely(nvec <= 0)) return 0;
 
-  if (nvec == 1 || vec[0].iov_len >= MaxTlsRecord) {
+  const size_t first_len = vec[0].iov_len;
+  size_t write_len;
+  if (unlikely(m_blocked_len > 0))
+    write_len = std::min(m_blocked_len, MaxTlsRecord);
+  else if (first_len > MaxSingleBuffer)
+    write_len = std::min(first_len, MaxTlsRecord);
+  else
+    write_len = MaxPackedRecord;
+
+  if (nvec == 1 || first_len >= write_len) {
     return ssl_send((const char *)vec[0].iov_base,
-                    std::min(size_t(vec[0].iov_len), MaxTlsRecord));
+                    std::min(first_len, write_len));
   } else {
     // Pack iovec's into buff[], first iovec will always fit.
     char buff[MaxTlsRecord];
-    size_t buff_len = vec[0].iov_len;
+    size_t buff_len = first_len;
     memcpy(buff, vec[0].iov_base, buff_len);
 
     // Pack more iovec's into remaining buff[] space
-    for (int i = 1; i < nvec && buff_len < MaxTlsRecord; i++) {
-      const struct iovec &v = vec[i];
-      size_t cpy_len = v.iov_len;
-      if (buff_len + cpy_len > MaxTlsRecord) {
-        // Do a partial copy of last iovec[]
-        cpy_len = MaxTlsRecord - buff_len;
-      }
-      memcpy(buff + buff_len, v.iov_base, cpy_len);
+    for (int i = 1; i < nvec && buff_len < write_len; i++) {
+      // Do a partial copy of last iovec[]
+      const size_t cpy_len =
+          std::min(size_t(vec[i].iov_len), write_len - buff_len);
+      memcpy(buff + buff_len, vec[i].iov_base, cpy_len);
       buff_len += cpy_len;
     }
     return ssl_send(buff, buff_len);
