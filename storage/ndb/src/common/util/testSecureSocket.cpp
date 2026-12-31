@@ -38,6 +38,7 @@
 #include "portlib/NdbTCP.h"
 #include "portlib/NdbTick.h"
 #include "portlib/ndb_sockaddr.h"
+#include "portlib/ndb_socket.h"
 #include "unittest/mytap/tap.h"
 #include "util/NdbSocket.h"
 #include "util/SocketClient.hpp"
@@ -47,7 +48,8 @@
 #include "util/require.h"
 
 /* This can be run with no args as a TAP test. It will start echo servers on
-   ports 3400 and 3401 and run the first 12 tests.
+   ports 3400 and 3401 and run the first 12 tests, after tests of blocked
+   writes on a socket pair, which need no server.
 
    With the -s option it will run the TCP and TLS echo servers.
 
@@ -196,6 +198,7 @@ class TlsService : public SocketServer::Service {
   EchoSession *newSession(NdbSocket &&s) override {
     return new EchoSession(std::move(s), m_sink, m_ssl_ctx);
   }
+  SSL *newServerSsl() const { return NdbSocket::get_server_ssl(m_ssl_ctx); }
   static int on_ssl_verify(int, X509_STORE_CTX *);
 
  private:
@@ -561,14 +564,11 @@ int SendRecvTest::retry_send(size_t ndata) {
   size_t nsent = 0;
 
   while (nsent < ndata) {
-    if (m_update_keys == 2) {
+    int r = send(nsent, ndata);
+    if (m_update_keys == 2 && r > 0 && m_socket.update_keys()) {
       printf("[size %d] UPDATING KEYS ", m_buff_size);
-      bool ok = m_socket.update_keys();
-      require(ok);
       m_update_keys = 0;
     }
-
-    int r = send(nsent, ndata);
     if (verbose())
       printf("SEND    .. %d .. %llu \n", r,
                          m_bytes_sent + nsent + (r > 0 ? r : 0));
@@ -610,6 +610,7 @@ int SendRecvTest::testSend() {
 
   fclose(infp);
   assert(!m_socket.key_update_pending());
+  require(m_update_keys != 2 || opt_tls12);
   return (r > 0) ? 0 : r;
 }
 
@@ -986,6 +987,192 @@ int run_client(const char *server_host) {
   return rft;
 }
 
+/* Writes that return TLS_BUSY_TRY_AGAIN and are tried again
+
+   The caller may divide the same bytes into other buffers before it tries
+   again. OpenSSL fails the retry if it has fewer bytes than the first try.
+*/
+class BlockedWriteTest {
+ public:
+  BlockedWriteTest();
+  ~BlockedWriteTest();
+
+  /* Each returns true if no read or write failed and all bytes were received
+     in order.
+  */
+
+  /* Block a write whose first buffer has <blocked> bytes and try it again with
+     a first buffer of <retried> bytes.
+  */
+  bool run(size_t blocked, size_t retried);
+
+  /* Update the keys of both ends, first when neither has room in its socket and
+     no write is waiting, then with room. <writes> is the number of writes that
+     fit into a socket.
+  */
+  bool run_key_updates(int writes);
+
+  /* Block a write and a read with an error in the queue of the thread */
+  bool run_queued_error();
+
+  /* Write until the socket is full. Returns the number of writes, or -1 */
+  int fill(size_t first_buffer);
+
+  static constexpr size_t WriteBytes = 20000;
+
+ private:
+  struct End {
+    NdbSocket socket;
+    size_t sent{0}, received{0};
+  };
+
+  static ssize_t write(End &from, size_t first_buffer);
+  static bool receive(End &to, int timeout);
+  static bool retry(End &from, End &to, size_t first_buffer);
+  static bool receive_all(const End &from, End &to);
+
+  TlsService m_service{false};
+  SSL_CTX *m_client_ctx;
+  End m_client, m_server;
+};
+
+static void *run_server_handshake(void *socket) {
+  static_cast<NdbSocket *>(socket)->do_tls_handshake();
+  return nullptr;
+}
+
+/* The byte at a position of the stream */
+static char stream_byte(size_t position) { return char(position % 251); }
+
+BlockedWriteTest::BlockedWriteTest() : m_client_ctx(SSL_CTX_new(TLS_method())) {
+  ndb_socket_t pair[2];
+  require(ndb_socketpair(pair) == 0);
+  NdbSocket &client = m_client.socket, &server = m_server.socket;
+  client = NdbSocket(pair[0]);
+  server = NdbSocket(pair[1]);
+  SSL *client_ssl = NdbSocket::get_client_ssl(m_client_ctx);
+  SSL *server_ssl = m_service.newServerSsl();
+  require(client.associate(client_ssl) && server.associate(server_ssl));
+  /* The end closed last would write its closing message to a closed socket */
+  SSL_set_quiet_shutdown(client_ssl, 1);
+  SSL_set_quiet_shutdown(server_ssl, 1);
+
+  my_thread_handle thread;
+  require(my_thread_create(&thread, nullptr, run_server_handshake, &server) ==
+          0);
+  const bool connected = client.do_tls_handshake();
+  my_thread_join(&thread, nullptr);
+  require(connected && server.is_valid());
+
+  require(client.set_nonblocking(true) == 0);
+  require(server.set_nonblocking(true) == 0);
+}
+
+BlockedWriteTest::~BlockedWriteTest() {
+  m_client.socket.close();
+  m_server.socket.close();
+  SSL_CTX_free(m_client_ctx);
+}
+
+ssize_t BlockedWriteTest::write(End &from, size_t first_buffer) {
+  char data[WriteBytes];
+  for (size_t i = 0; i < WriteBytes; i++) data[i] = stream_byte(from.sent + i);
+  struct iovec iov[2];
+  iov[0].iov_base = data;
+  iov[0].iov_len = first_buffer;
+  iov[1].iov_base = data + first_buffer;
+  iov[1].iov_len = WriteBytes - first_buffer;
+  const ssize_t r = from.socket.writev(iov, first_buffer < WriteBytes ? 2 : 1);
+  if (r > 0) from.sent += r;
+  return r;
+}
+
+int BlockedWriteTest::fill(size_t first_buffer) {
+  ssize_t r;
+  int writes = 0;
+  while ((r = write(m_client, first_buffer)) > 0) writes++;
+  return r == TLS_BUSY_TRY_AGAIN ? writes : -1;
+}
+
+/* Receive until nothing arrives within the timeout. False if a read fails */
+bool BlockedWriteTest::receive(End &to, int timeout) {
+  char data[32 * 1024];
+  for (int i = 0; i < 1000 && to.socket.poll_readable(timeout) > 0; i++) {
+    const ssize_t r = to.socket.recv(data, sizeof(data));
+    if (r == TLS_BUSY_TRY_AGAIN) continue;  // Part of a record, or new keys
+    if (r <= 0) return false;
+    for (ssize_t n = 0; n < r; n++)
+      if (data[n] != stream_byte(to.received + n)) return false;
+    to.received += r;
+  }
+  return true;
+}
+
+/* Make room in the socket until a write succeeds */
+bool BlockedWriteTest::retry(End &from, End &to, size_t first_buffer) {
+  for (int i = 0; i < 1000; i++) {
+    if (!receive(to, 1)) return false;
+    const ssize_t r = write(from, first_buffer);
+    if (r != TLS_BUSY_TRY_AGAIN) return r > 0;
+  }
+  return false;
+}
+
+bool BlockedWriteTest::receive_all(const End &from, End &to) {
+  for (int i = 0; i < 100 && to.received < from.sent; i++)
+    if (!receive(to, 1)) return false;
+  return to.received == from.sent;
+}
+
+bool BlockedWriteTest::run(size_t blocked, size_t retried) {
+  return fill(blocked) > 0 && retry(m_client, m_server, retried) &&
+         receive_all(m_client, m_server);
+}
+
+bool BlockedWriteTest::run_key_updates(int writes) {
+  for (int i = 0; i < writes; i++)
+    if (write(m_client, WriteBytes) <= 0 || write(m_server, WriteBytes) <= 0)
+      return false;
+  /* Refused or not, each end can still read what the other one has sent */
+  m_client.socket.update_keys();
+  m_server.socket.update_keys();
+  if (!receive_all(m_client, m_server) || !receive_all(m_server, m_client))
+    return false;
+  /* With room in the sockets the keys are updated, and all goes on */
+  if (!m_client.socket.update_keys() || !m_server.socket.update_keys())
+    return false;
+  return fill(WriteBytes) > 0 && retry(m_client, m_server, WriteBytes) &&
+         write(m_server, WriteBytes) > 0 && receive_all(m_client, m_server) &&
+         receive_all(m_server, m_client);
+}
+
+bool BlockedWriteTest::run_queued_error() {
+  const auto queue_error = [this] {
+    SSL_CTX_set_cipher_list(m_client_ctx, "NO-SUCH-CIPHER");
+    require(ERR_peek_error() != 0);
+  };
+  queue_error();
+  if (!run(WriteBytes, WriteBytes)) return false;
+  queue_error();
+  char data[1];
+  return m_server.socket.recv(data, sizeof(data)) == TLS_BUSY_TRY_AGAIN;
+}
+
+static void run_blocked_write_tests() {
+  static constexpr size_t first_buffers[][2] = {
+      {10000, 10000}, {10000, 13000}, {10000, 18000}, {13000, 18000},
+      {10000, 20000}, {20000, 20000}, {20000, 10000}, {18000, 13000}};
+  for (const auto &t : first_buffers)
+    ok(BlockedWriteTest().run(t[0], t[1]),
+       "TLS writev() blocked with first buffer of %zu bytes, retried with %zu",
+       t[0], t[1]);
+  const int writes = BlockedWriteTest().fill(BlockedWriteTest::WriteBytes);
+  ok(BlockedWriteTest().run_key_updates(writes),
+     "TLS key updates of both ends without room in the sockets");
+  ok(BlockedWriteTest().run_queued_error(),
+     "TLS writev() and recv() blocked with an error in the queue");
+}
+
 /* Server */
 void run_server(bool standalone = false) {
   SocketServer server;
@@ -1067,10 +1254,11 @@ int main(int argc, char **argv) {
 
     if (!(opt_start_test_number || opt_test_number)) opt_end_test_number = 12;
 
+    run_blocked_write_tests();
     run_server(true);
   }
 
-  return 0;
+  return exit_status();
 }
 
 #endif  /* OPENSSL_VERSION_NUMBER < x */

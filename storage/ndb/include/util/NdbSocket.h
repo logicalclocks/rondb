@@ -96,6 +96,11 @@ class NdbSocket {
   /* Update keys (TLS 1.3).
    * If request_peer_update is set to true, request the peer to also update.
    * Returns true on success. If TLS 1.3 is not in use, returns false.
+   * Also returns false, and leaves the keys as they are, if the socket is not
+   * writable. The next read or write sends the update, and nothing can be read
+   * before it is sent: two ends without room would wait for each other.
+   * Must not be called between a write that returned TLS_BUSY_TRY_AGAIN and
+   * its retry.
    */
   bool update_keys(bool request_peer_update = false) const;
 

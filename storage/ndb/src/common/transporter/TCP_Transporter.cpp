@@ -306,6 +306,11 @@ bool TCP_Transporter::doSend(bool need_wakeup [[maybe_unused]]) {
     int nBytesSent = (int)theSocket.writev(iov + pos, iovcnt);
     assert(nBytesSent <= (int)remain);
 
+    if (unlikely(m_key_update_due) && nBytesSent > 0) {
+      // Only here is it certain that no blocked write waits for its retry
+      m_key_update_due = theSocket.has_tls() && !theSocket.update_keys();
+    }
+
     if (checksumUsed && check_send_checksum) {
       /* Add + check sent into current state */
       if (nBytesSent > 0) {
@@ -392,9 +397,7 @@ bool TCP_Transporter::doSend(bool need_wakeup [[maybe_unused]]) {
   m_bytes_sent += sum_sent;
   bool rotateBitPost = ((m_bytes_sent & keyRotateBit) == keyRotateBit);
 
-  if (rotateBitPost != rotateBitPre) {
-    theSocket.update_keys();
-  }
+  if (rotateBitPost != rotateBitPre) m_key_update_due = true;
 
   if (sendCount >= reportFreq) {
     get_callback_obj()->reportSendLen(remoteNodeId, sendCount, sendSize);
