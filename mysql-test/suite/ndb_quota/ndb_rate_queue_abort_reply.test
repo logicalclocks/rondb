@@ -1,0 +1,16 @@
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+# RONDB-1152: a batch that DBTC rejects as a rate overflow always gets its
+# reply. It got none, and the API waited until its 4012 timeout, when the
+# request that starts the transaction was still in the DBTC rate queue or on
+# its way back from it, and when an earlier batch of the transaction had been
+# answered and the whole batch was rejected. With unique index reads the data
+# node could stop. The NDB API test case forces the orderings with DBTC error
+# insert 8160 and its extra value, for primary key and unique index reads.
+# The test uses a rate limit user: a transaction that names it goes through
+# the rate limit checks whatever the database is.
+--exec $NDB_MGM -e "USER SET rl_user_a --rate-per-sec=1000000" > /dev/null
+let NDBAPITEST_NAME=testNdbApi;
+let NDBAPITEST_ARGS=-n RateQueueAbortReply T1;
+--source suite/ndb/include/run_ndbapitest.inc
+--exec $NDB_MGM -e "USER DROP rl_user_a" > /dev/null
