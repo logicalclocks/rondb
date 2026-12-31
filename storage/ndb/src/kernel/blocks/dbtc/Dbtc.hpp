@@ -3919,6 +3919,8 @@ class Dbtc : public SimulatedBlock {
   bool check_quota_exceeded(Signal*, DatabaseRecord*);
   void set_queueing_environment(Signal*, DatabaseRecord*, bool&);
   void sendQUOTA_OVERLOAD_REP(Signal*, DatabaseRecord*, bool);
+  void set_api_reply_owed(ApiConnectRecordPtr);
+  void check_dropped_queue_record(ApiConnectRecordPtr, const QueueRecord *);
   void db_abort_handling(Signal*,
                          ApiConnectRecordPtr,
                          Uint32,
