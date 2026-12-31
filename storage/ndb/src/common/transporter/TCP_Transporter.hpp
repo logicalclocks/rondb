@@ -154,6 +154,11 @@ class TCP_Transporter : public Transporter {
 
   ReceiveBuffer receiveBuffer;
 
+  // Only used by doSend(). What is left from an earlier connection does no
+  // harm: at most the new one updates its keys once more than needed.
+  bool m_key_update_due{false};
+  bool m_write_blocked{false};  // The last write has to be tried again
+
   bool send_limit_reached(int bufsize) override {
     return bufsize > TCP_SEND_LIMIT;
   }
