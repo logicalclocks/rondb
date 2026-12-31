@@ -1,0 +1,15 @@
+--source include/have_ndb.inc
+
+#
+# An NDB tablespace needs a logfile group, but the USE LOGFILE GROUP clause
+# is optional in the grammar. Leaving it out must give an error, it must not
+# crash the MySQL Server.
+#
+
+--error ER_CREATE_FILEGROUP_FAILED
+CREATE TABLESPACE ts1 ADD DATAFILE 'ts1.dat' ENGINE=NDBCLUSTER;
+SHOW WARNINGS;
+
+# The failed statement must not leave the tablespace in the data dictionary
+--error ER_TABLESPACE_MISSING_WITH_NAME
+DROP TABLESPACE ts1;

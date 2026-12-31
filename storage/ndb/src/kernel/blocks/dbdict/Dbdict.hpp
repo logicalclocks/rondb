@@ -982,8 +982,21 @@ class Dbdict : public SimulatedBlock {
 
   void release_object(Uint32 obj_ptr_i, DictObject *obj_ptr_p);
 
+  /**
+   * Release an object that has not been added to the hash tables by name and
+   * by id. release_object() removes the object from them, and the links that
+   * it follows to do that are not set until the object is added.
+   */
+  void release_unhashed_object(DictObjectPtr ptr);
+
   void increase_ref_count(Uint32 obj_ptr_i);
   void decrease_ref_count(Uint32 obj_ptr_i);
+
+  /**
+   * Give back the reference that handleTabInfoInit() took on the tablespace
+   * of a new table.
+   */
+  void decrease_tablespace_ref_count(TableRecordPtr tablePtr);
 
  public:
   Dbdict(Block_context &ctx);
@@ -4641,8 +4654,20 @@ class Dbdict : public SimulatedBlock {
   /* ------------------------------------------------------------ */
   // Receive Table Handling
   /* ------------------------------------------------------------ */
+  /**
+   * Parse a table definition into a new table record. On success the record
+   * is in parseP->tablePtr. On failure parseP->errorCode is set, everything
+   * that was allocated has been released, and parseP->tablePtr is null.
+   */
   void handleTabInfoInit(Signal *, SchemaTransPtr &, SimpleProperties::Reader &,
                          ParseDictTabInfoRecord *, bool checkExist = true);
+  /**
+   * The parsing for handleTabInfoInit(), which releases what this leaves
+   * behind when it fails: parseP->tablePtr if set, otherwise frmData.
+   */
+  void parseTabInfoInit(Signal *, SchemaTransPtr &, SimpleProperties::Reader &,
+                        ParseDictTabInfoRecord *, bool checkExist,
+                        LcRopeHandle &frmData);
   void handleTabInfo(SimpleProperties::Reader &it, ParseDictTabInfoRecord *,
                      DictTabInfo::Table &tableDesc);
 
