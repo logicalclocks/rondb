@@ -38264,6 +38264,38 @@ void Dblqh::get_redo_stats(Uint64 &usage_in_mbytes,
   }
 }
 
+/**
+ * The ndbinfo scans of frag_operations, table_mem_use and frag_mem_use walk
+ * the fragment arrays of tables that are in use and follow each fragment's
+ * references into DBTUP and DBACC.
+ *
+ * A fragment record is entered in the array of its table before DBACC and
+ * DBTUP have created their parts of the fragment (execLQHFRAGREQ), and it
+ * stays there until both have released them again (execDROP_FRAG_CONF).
+ * Both take several signals, and an ndbinfo scan can be executed in
+ * between. On a table that is in use this happens when ALTER TABLE adds
+ * fragments, and when those fragments are removed after the ALTER was
+ * aborted. The references are RNIL64 then, and following one stops the
+ * node.
+ *
+ * The scans run in the thread that creates and drops the fragments of this
+ * block instance, so a reference cannot change while one scan signal is
+ * executed.
+ *
+ * @param tupFragPtrI  Fragrecord::tupFragptr of the fragment
+ * @param accFragPtrI  Fragrecord::accFragptr of the fragment
+ * @param tableType    type of the table the fragment belongs to
+ * @return true if the DBTUP part of the fragment exists and, unless the
+ *         table is an ordered index (those have no DBACC part), the DBACC
+ *         part exists as well
+ */
+static inline bool ndbinfo_frag_parts_exist(Uint64 tupFragPtrI,
+                                            Uint64 accFragPtrI,
+                                            Uint32 tableType) {
+  return tupFragPtrI != RNIL64 &&
+         (accFragPtrI != RNIL64 || DictTabInfo::isOrderedIndex(tableType));
+}
+
 void Dblqh::execDBINFO_SCANREQ(Signal *signal) {
   DbinfoScanReq req = *(DbinfoScanReq *)signal->theData;
   const Ndbinfo::ScanCursor *cursor =
@@ -38438,6 +38470,13 @@ void Dblqh::execDBINFO_SCANREQ(Signal *signal) {
               Fragrecord *const frag =
                   c_fragment_pool.getPtr(tabPtr.p->fragrec[f]);
 
+              if (unlikely(!ndbinfo_frag_parts_exist(
+                      frag->tupFragptr, frag->accFragptr,
+                      tabPtr.p->tableType))) {
+                jam();
+                continue;
+              }
+
               /* Get fragment's stats from TUP */
               const Dbtup::FragStats fs =
                   c_tup->get_frag_stats(frag->tupFragptr);
@@ -38540,6 +38579,13 @@ void Dblqh::execDBINFO_SCANREQ(Signal *signal) {
           {
             jam();
             ndbrequire(c_fragment_pool.getPtr(myFragPtr));
+            if (unlikely(!ndbinfo_frag_parts_exist(myFragPtr.p->tupFragptr,
+                                                   myFragPtr.p->accFragptr,
+                                                   tabPtr.p->tableType)))
+            {
+              jam();
+              continue;
+            }
             Uint32 fragId = myFragPtr.p->fragId;
             Uint64 mem_bytes = 0;
             Uint64 disk_bytes = 0;
@@ -38572,12 +38618,26 @@ void Dblqh::execDBINFO_SCANREQ(Signal *signal) {
                     break;
                   }
                 }
-                ndbrequire(indexFragPtr.p != nullptr);
-                c_tup->get_frag_memory(indexFragPtr.p->tupFragptr,
-                                       mem_bytes,
-                                       free_mem_bytes,
-                                       disk_bytes,
-                                       free_disk_bytes);
+                /**
+                 * ALTER TABLE adds a fragment to the table before it adds
+                 * the fragment with the same id to each of its indexes, and
+                 * an aborted ALTER removes them one after the other. Until
+                 * the index has its fragment, the row of this fragment is
+                 * reported without the memory of that index.
+                 */
+                if (likely(indexFragPtr.p != nullptr &&
+                           ndbinfo_frag_parts_exist(
+                               indexFragPtr.p->tupFragptr,
+                               indexFragPtr.p->accFragptr,
+                               indexTabPtr.p->tableType)))
+                {
+                  jam();
+                  c_tup->get_frag_memory(indexFragPtr.p->tupFragptr,
+                                         mem_bytes,
+                                         free_mem_bytes,
+                                         disk_bytes,
+                                         free_disk_bytes);
+                }
               }
               table_id_index = indexTabPtr.p->m_next_index_table;
             }
@@ -38630,6 +38690,13 @@ void Dblqh::execDBINFO_SCANREQ(Signal *signal) {
             {
               jam();
               ndbrequire(c_fragment_pool.getPtr(myFragPtr));
+
+              if (unlikely(!ndbinfo_frag_parts_exist(
+                      myFragPtr.p->tupFragptr, myFragPtr.p->accFragptr,
+                      tabPtr.p->tableType))) {
+                jam();
+                continue;
+              }
 
               /* Get fragment's stats from TUP */
               const Dbtup::FragStats fs =
