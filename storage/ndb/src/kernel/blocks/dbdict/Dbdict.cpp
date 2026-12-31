@@ -212,6 +212,32 @@ static Uint32 create_obj_inc_schema_version(Uint32 old) {
 
 static const Uint32 SuspectGETTABINFOREQMillis = 5000;
 
+/**
+ * Read the TableVersion stored in a packed table definition.
+ *
+ * @param src      first word of the DictTabInfo properties (after the page
+ *                 header)
+ * @param len      number of words that belong to the definition
+ * @param version  set if and only if the function returns true
+ * @return true if the definition contains a TableVersion property
+ *
+ * Reads at most len words from src. The reader checks every access against
+ * len, so a damaged or truncated definition ends the search and cannot make
+ * it read outside the buffer.
+ */
+static bool getPackedTableVersion(const Uint32 *src, Uint32 len,
+                                  Uint32 *version) {
+  SimplePropertiesLinearReader it(src, len);
+  for (bool more = it.first(); more; more = it.next()) {
+    if (it.getKey() == DictTabInfo::TableVersion &&
+        it.getValueType() == SimpleProperties::Uint32Value) {
+      *version = it.getUint32();
+      return true;
+    }
+  }
+  return false;
+}
+
 /* **************************************************************** */
 /* ---------------------------------------------------------------- */
 /* MODULE:          GENERAL MODULE -------------------------------- */
@@ -5261,6 +5287,71 @@ void Dbdict::restartCreateObj_readConf(Signal *signal, Uint32 callbackData,
   c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
 
   Uint32 sz = c_readTableRecord.no_of_words;
+
+  /**
+   * INVARIANT: a table file may be used only if it holds the version of
+   * the table that the schema file names.
+   *
+   * ALTER TABLE writes the new definition to the table file in its prepare
+   * phase. An abort puts the schema file entry back to the old version but
+   * leaves the table file as it is, so the file can hold a definition that
+   * was never committed. Our entry and the master's entry can still be
+   * equal (a table reorg changes no size), and then checkSchemaStatus()
+   * sends us here. Parsing such a file gives this node a table definition
+   * that no other node has, for example the hash map of a table reorg that
+   * was rolled back, used with the fragments from before it.
+   *
+   * A node that is not the DICT master gets the definition from the master
+   * instead, exactly as it does for a table that changed while the node
+   * was down. That path also rewrites the table file and the schema file
+   * entry. If this node fails before its restart is complete, it starts
+   * over from the same files and takes the same decision.
+   *
+   * The DICT master of a system restart has no other node to ask. It keeps
+   * the behaviour from before this check and uses the file, but says so.
+   */
+  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
+  if (DictTabInfo::isTable(entry.m_tableType) ||
+      DictTabInfo::isIndex(entry.m_tableType)) {
+    jam();
+    Uint32 fileVersion = 0;
+    const bool found = getPackedTableVersion(
+        pageRecPtr.p->word + ZPAGE_HEADER_SIZE, sz, &fileVersion);
+    if (unlikely(!found || fileVersion != entry.m_tableVersion)) {
+      jam();
+      const Uint32 tableId = callbackData;
+      char fileVersionText[16];
+      if (found) {
+        BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "0x%x",
+                             fileVersion);
+      } else {
+        BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "none");
+      }
+      char msg[256];
+      if (c_masterNodeId != getOwnNodeId()) {
+        jam();
+        BaseString::snprintf(
+            msg, sizeof(msg),
+            "DICT: definition of object %u on disk has version %s, schema"
+            " file has version 0x%x: not using the file, fetching the"
+            " definition from node %u",
+            tableId, fileVersionText, entry.m_tableVersion, c_masterNodeId);
+        g_eventLogger->warning("%s", msg);
+        warningEvent("%s", msg);
+        restartCreateObj(signal, tableId, &entry, false);
+        return;
+      }
+      jam();
+      BaseString::snprintf(
+          msg, sizeof(msg),
+          "DICT: definition of object %u on disk has version %s, schema file"
+          " has version 0x%x: no other copy exists in a system restart,"
+          " using the file",
+          tableId, fileVersionText, entry.m_tableVersion);
+      g_eventLogger->warning("%s", msg);
+      warningEvent("%s", msg);
+    }
+  }
 
   Ptr<SectionSegment> ptr;
   ndbrequire(import(ptr, pageRecPtr.p->word + ZPAGE_HEADER_SIZE, sz));
