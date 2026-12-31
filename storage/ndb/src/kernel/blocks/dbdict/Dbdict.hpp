@@ -132,6 +132,7 @@
 #define ZDICT_CONNECT_LOOP 12
 #define ZDICT_DISCONNECT_LOOP 13
 #define ZNSL_FK_REPORT 14
+#define ZREORG_DELETE_REPEAT 15
 
 
 /*--------------------------------------------------------------*/
@@ -2476,6 +2477,27 @@ class Dbdict : public SimulatedBlock {
     bool m_wait_gcp_on_commit;
     bool m_abort_on_node_fail_pre_commit;
 
+    /**
+     * State of the delete pass of a table reorg, which is the complete step
+     * of a CopyData operation. Used by the DICT master only, see
+     * trans_complete_recv_reply().
+     *
+     * m_reorg_delete_retries: how many times in a row the pass was repeated
+     * because a node reported an error.
+     *
+     * m_complete_node_failed: a node failed while the current complete step
+     * was outstanding to it. Cleared when a complete step is sent. It is
+     * also set in the other phases of a transaction, where nothing reads
+     * it.
+     *
+     * m_reorg_delete_after_takeover: this node took the transaction over
+     * from a failed master and runs the pass, see
+     * trans_recover_reorg_delete().
+     */
+    Uint32 m_reorg_delete_retries;
+    bool m_complete_node_failed;
+    bool m_reorg_delete_after_takeover;
+
     // magic is on when record is seized
     enum { DICT_MAGIC = ~RT_DBDICT_SCHEMA_TRANSACTION };
     Uint32 m_magic;
@@ -2501,6 +2523,9 @@ class Dbdict : public SimulatedBlock {
       m_flush_end = false;
       m_wait_gcp_on_commit = true;
       m_abort_on_node_fail_pre_commit = false;
+      m_reorg_delete_retries = 0;
+      m_complete_node_failed = false;
+      m_reorg_delete_after_takeover = false;
     }
 
     SchemaTrans(Uint32 the_trans_key) { trans_key = the_trans_key; }
@@ -2572,6 +2597,7 @@ class Dbdict : public SimulatedBlock {
   void trans_complete_first(Signal *signal, SchemaTransPtr);
   void trans_complete_next(Signal *, SchemaTransPtr, SchemaOpPtr);
   void trans_complete_recv_reply(Signal *, SchemaTransPtr);
+  void trans_complete_repeat_reorg_delete(Signal *, SchemaTransPtr);
   void trans_complete_done(Signal *, SchemaTransPtr);
 
   void trans_end_start(Signal *signal, SchemaTransPtr);
@@ -2587,6 +2613,7 @@ class Dbdict : public SimulatedBlock {
   void handle_master_takeover(Signal *);
   void check_takeover_replies(Signal *);
   void trans_recover(Signal *, SchemaTransPtr);
+  void trans_recover_reorg_delete(SchemaTransPtr, SchemaOpPtr &);
   void check_partial_trans_abort_prepare_next(SchemaTransPtr, NdbNodeBitmask &,
                                               SchemaOpPtr);
   void check_partial_trans_abort_parse_next(SchemaTransPtr, NdbNodeBitmask &,

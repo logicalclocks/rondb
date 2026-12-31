@@ -1021,6 +1021,28 @@ void Dbdict::execCONTINUEB(Signal *signal) {
                           c_nsl_fk_timer.next_tick_delay_ms(freq), 1);
       return;
     }
+    case ZREORG_DELETE_REPEAT: {
+      jam();
+      /**
+       * Sent by trans_complete_repeat_reorg_delete() on the DICT master.
+       *
+       * PRECONDITION: the transaction is where the timer left it. All
+       * participants had replied before the timer was set and no request
+       * is outstanding, so only this signal moves the transaction on. A
+       * failed API client does not: its takeover waits for the end of a
+       * transaction that is past commit. A node failure only shrinks
+       * c_aliveNodes, which trans_complete_next() applies.
+       */
+      SchemaTransPtr trans_ptr;
+      ndbrequire(findSchemaTrans(trans_ptr, signal->theData[1]));
+      ndbrequire(trans_ptr.p->m_isMaster);
+      ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_COMPLETING);
+      SchemaOpPtr op_ptr;
+      ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
+      ndbrequire(&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo);
+      trans_complete_next(signal, trans_ptr, op_ptr);
+      return;
+    }
     default:
       ndbabort();
   }  // switch
@@ -17391,6 +17413,14 @@ void Dbdict::copyData_commit(Signal *signal, SchemaOpPtr op_ptr) {
 void Dbdict::copyData_complete(Signal *signal, SchemaOpPtr op_ptr) {
   jam();
 
+  /**
+   * The DICT master repeats this step after an error or a node failure
+   * (see trans_complete_recv_reply), so it can run more than once for one
+   * operation. Every pass reports its own outcome: forget the error of an
+   * earlier pass, or a later failure would be reported with its code.
+   */
+  resetError(op_ptr);
+
   CopyDataRecPtr copyDataPtr;
   getOpRec(op_ptr, copyDataPtr);
   const CopyDataImplReq *impl_req = &copyDataPtr.p->m_request;
@@ -29033,6 +29063,12 @@ void Dbdict::execSCHEMA_TRANS_IMPL_REF(Signal *signal) {
     jam();
     // trans_ptr.p->m_nodes.clear(nodeId);
     // No need to clear, will be cleared when next REQ is set
+    /**
+     * The node failed while the current step was outstanding to it. Its
+     * real reply, had it sent one, would have taken it off the counter
+     * and we would not get here. See trans_complete_recv_reply().
+     */
+    trans_ptr.p->m_complete_node_failed = true;
     if (!trans_ptr.p->m_abort_on_node_fail_pre_commit) {
       jam();
       ref->errorCode = 0;
@@ -30497,6 +30533,7 @@ void Dbdict::trans_complete_next(Signal *signal, SchemaTransPtr trans_ptr,
                                  SchemaOpPtr op_ptr) {
   op_ptr.p->m_state = SchemaOp::OS_COMPLETING;
   trans_ptr.p->m_curr_op_ptr_i = op_ptr.i;
+  trans_ptr.p->m_complete_node_failed = false;
 
   trans_ptr.p->m_nodes.bitAND(c_aliveNodes);
   NdbNodeBitmask nodes = trans_ptr.p->m_nodes;
@@ -30544,17 +30581,163 @@ void Dbdict::trans_complete_next(Signal *signal, SchemaTransPtr trans_ptr,
   }
 }
 
+/**
+ * Repeating the delete pass of a table reorg, see
+ * trans_complete_recv_reply().
+ *
+ * The delay gives a failed row delete time to become possible again (the
+ * memory shortage behind error 921 passes, the takeover of a failed node's
+ * transactions completes) and lets every node handle a node failure before
+ * it builds the fragment list of the next pass.
+ *
+ * The bound is on passes in a row that end with an error. When it is
+ * reached, a master that started the transaction stops, as it did before
+ * repeating existed. A master that took the transaction over gives the
+ * pass up and completes the transaction, see trans_complete_recv_reply().
+ */
+static const Uint32 ReorgDeleteRepeatDelayMillis = 5000;
+static const Uint32 ReorgDeleteMaxErrorRepeats = 12;
+
+/**
+ * Repeat the complete step of the current operation, which is the delete
+ * pass of a table reorg, after ReorgDeleteRepeatDelayMillis.
+ *
+ * PRECONDITION: DICT master, transaction in TS_COMPLETING, every node the
+ * step was sent to has replied or has failed, no error set on the
+ * transaction.
+ */
+void Dbdict::trans_complete_repeat_reorg_delete(Signal *signal,
+                                                SchemaTransPtr trans_ptr) {
+  jam();
+  ndbrequire(trans_ptr.p->m_isMaster);
+  ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_COMPLETING);
+  ndbrequire(!hasError(trans_ptr.p->m_error));
+
+  signal->theData[0] = ZREORG_DELETE_REPEAT;
+  signal->theData[1] = trans_ptr.p->trans_key;
+  sendSignalWithDelay(reference(), GSN_CONTINUEB, signal,
+                      ReorgDeleteRepeatDelayMillis, 2);
+}
+
 void Dbdict::trans_complete_recv_reply(Signal *signal,
                                        SchemaTransPtr trans_ptr) {
-  if (hasError(trans_ptr.p->m_error)) {
-    jam();
-    // kill nodes that failed COMMIT
-    ndbabort();
-    return;
-  }
-
   SchemaOpPtr op_ptr;
   ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
+
+  /**
+   * The complete step of a CopyData operation is the delete pass of a
+   * table reorg: every node removes the rows that were moved away from the
+   * fragments it is primary for. The transaction is committed at this
+   * point, the table already uses its new distribution, so the pass can
+   * only go forward. Two things can keep it from finishing:
+   *
+   * 1) A node reports an error. One failed row delete is enough, e.g.
+   *    error 921 or a delete that was aborted because another node failed.
+   * 2) A node fails while the pass is outstanding to it. Nobody deletes in
+   *    the fragments it was primary for, since the surviving nodes took
+   *    their fragment lists before the failure. The moved rows stay there,
+   *    a second copy of each row. We learn of it from the reply that is
+   *    made up for a failed node (execSCHEMA_TRANS_IMPL_REF). A node that
+   *    replied before it failed had finished its pass and causes no such
+   *    reply.
+   *
+   * Both are handled by running the pass again on all live nodes. That is
+   * safe because the pass is idempotent: it scans for rows that are still
+   * marked as moved and deletes them, so a repeat only does what is left.
+   * In a repeat the surviving nodes take new fragment lists, which include
+   * the fragments they became primary for.
+   *
+   * INVARIANT: passes never overlap on a node. All nodes of a round have
+   * replied (or failed) before we get here, and the next round starts from
+   * the timer set below.
+   *
+   * ORDERING: a node must have handled a node failure in DBDIH before it
+   * takes the fragment list of the repeated pass. QMGR, NDBCNTR, DBDIH,
+   * DBDICT, TRIX and DBUTIL run in the same thread, DBDIH passes
+   * NODE_FAILREP on to DBDICT from its own handler, and the list is taken
+   * several signals after RT_COMPLETE arrives. The delay before a repeat
+   * makes this hold with a wide margin.
+   *
+   * TERMINATION: a repeat for 2) needs another node failure. Repeats for
+   * 1) are bounded by ReorgDeleteMaxErrorRepeats in a row. After that a
+   * master that started the transaction stops this node as before. A
+   * master that took the transaction over from a failed master gives the
+   * pass up and completes the transaction instead: one master after the
+   * other stopping over the same error would take the cluster down, and
+   * before this pass was repeated a new master did not run it at all.
+   *
+   * A failure of the DICT master itself is handled by the node that takes
+   * over, see trans_recover_reorg_delete().
+   */
+  const bool reorg_delete = (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo);
+  bool reorg_delete_given_up = false;
+
+  if (hasError(trans_ptr.p->m_error)) {
+    jam();
+    if (reorg_delete &&
+        trans_ptr.p->m_reorg_delete_retries < ReorgDeleteMaxErrorRepeats) {
+      jam();
+      trans_ptr.p->m_reorg_delete_retries++;
+      CopyDataRecPtr copyDataPtr;
+      getOpRec(op_ptr, copyDataPtr);
+      char msg[256];
+      BaseString::snprintf(
+          msg, sizeof(msg),
+          "DICT: reorg delete pass of table %u failed on node %u with error"
+          " %u, repeating it in %u ms (repeat %u of at most %u)",
+          copyDataPtr.p->m_request.srcTableId,
+          trans_ptr.p->m_error.errorNodeId, trans_ptr.p->m_error.errorCode,
+          ReorgDeleteRepeatDelayMillis, trans_ptr.p->m_reorg_delete_retries,
+          ReorgDeleteMaxErrorRepeats);
+      g_eventLogger->warning("%s", msg);
+      warningEvent("%s", msg);
+      resetError(trans_ptr.p->m_error);
+      trans_complete_repeat_reorg_delete(signal, trans_ptr);
+      return;
+    }
+    if (!(reorg_delete && trans_ptr.p->m_reorg_delete_after_takeover)) {
+      jam();
+      // kill nodes that failed COMMIT
+      ndbabort();
+      return;
+    }
+    jam();
+    CopyDataRecPtr copyDataPtr;
+    getOpRec(op_ptr, copyDataPtr);
+    char msg[256];
+    BaseString::snprintf(
+        msg, sizeof(msg),
+        "DICT: giving up the reorg delete pass of table %u after %u failed"
+        " repeats (last: node %u, error %u). Rows that were moved and not"
+        " deleted now exist twice in this table",
+        copyDataPtr.p->m_request.srcTableId,
+        trans_ptr.p->m_reorg_delete_retries, trans_ptr.p->m_error.errorNodeId,
+        trans_ptr.p->m_error.errorCode);
+    g_eventLogger->error("%s", msg);
+    warningEvent("%s", msg);
+    resetError(trans_ptr.p->m_error);
+    reorg_delete_given_up = true;
+  }
+
+  if (reorg_delete && !reorg_delete_given_up) {
+    jam();
+    if (trans_ptr.p->m_complete_node_failed) {
+      jam();
+      CopyDataRecPtr copyDataPtr;
+      getOpRec(op_ptr, copyDataPtr);
+      char msg[256];
+      BaseString::snprintf(
+          msg, sizeof(msg),
+          "DICT: node failure during the reorg delete pass of table %u,"
+          " repeating it in %u ms on the surviving nodes",
+          copyDataPtr.p->m_request.srcTableId, ReorgDeleteRepeatDelayMillis);
+      g_eventLogger->warning("%s", msg);
+      warningEvent("%s", msg);
+      trans_complete_repeat_reorg_delete(signal, trans_ptr);
+      return;
+    }
+    trans_ptr.p->m_reorg_delete_retries = 0;
+  }
 
   bool next = false;
   {
@@ -30641,6 +30824,95 @@ void Dbdict::trans_end_recv_reply(Signal *signal, SchemaTransPtr trans_ptr) {
 
   sendTransClientReply(signal, trans_ptr);
   releaseSchemaTrans(trans_ptr);
+}
+
+/**
+ * Master takeover of a schema transaction that is completing: decide
+ * whether the delete pass of a table reorg has to be run again.
+ *
+ * op_ptr is the operation the roll forward resumes at, the first one that
+ * not every surviving node has completed. If the operation before it is a
+ * CopyData operation, the complete step of that operation, the delete pass
+ * (see trans_complete_recv_reply), is the last thing the failed master ran
+ * or was running. What the survivors report does not tell how it ended:
+ *
+ * - the failed master deleted in the fragments it was primary for, and
+ *   nobody else has, so the moved rows are still there unless its own pass
+ *   had finished;
+ * - a surviving node whose pass failed sent its error to the failed
+ *   master, or to this node while replies are ignored during the takeover.
+ *
+ * A master asks the nodes to complete op_ptr only after a pass that every
+ * node finished without error. So if one survivor has started on op_ptr,
+ * the pass is known to be done. Otherwise it is run again. That is safe
+ * because the pass is idempotent, and it costs one scan of the old
+ * fragments.
+ *
+ * PRECONDITION: called from trans_recover() on the new master for a
+ * transaction in TS_COMPLETING. No survivor is executing an operation: the
+ * takeover waits for that (execDICT_TAKEOVER_REQ), so two passes cannot
+ * overlap on a node. NodeRecord::takeOverConf of the nodes in m_nodes holds
+ * their reports for this transaction.
+ *
+ * POSTCONDITION: op_ptr is the operation to resume at. If that is a
+ * CopyData operation, m_reorg_delete_after_takeover is set.
+ */
+void Dbdict::trans_recover_reorg_delete(SchemaTransPtr trans_ptr,
+                                        SchemaOpPtr &op_ptr) {
+  jam();
+  if (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo) {
+    jam();
+    /* Not every survivor has run the pass. It is run now, from this node. */
+    trans_ptr.p->m_reorg_delete_after_takeover = true;
+    return;
+  }
+
+  SchemaOpPtr prev_ptr = op_ptr;
+  {
+    LocalSchemaOp_list list(c_schemaOpPool, trans_ptr.p->m_op_list);
+    if (!list.prev(prev_ptr)) {
+      jam();
+      return;
+    }
+  }
+  if (&getOpInfo(prev_ptr) != &CopyDataRec::g_opInfo) {
+    jam();
+    return;
+  }
+
+  for (Uint32 nodeId = trans_ptr.p->m_nodes.find_first();
+       nodeId != BitmaskImpl::NotFound;
+       nodeId = trans_ptr.p->m_nodes.find_next(nodeId + 1)) {
+    NodeRecordPtr nodePtr;
+    c_nodes.getPtr(nodePtr, nodeId);
+    const DictTakeoverConf &conf = nodePtr.p->takeOverConf;
+    if (conf.trans_key != trans_ptr.p->trans_key ||
+        conf.rollforward_op != op_ptr.p->op_key ||
+        SchemaOp::weight(conf.rollforward_op_state) >=
+            SchemaOp::weight(SchemaOp::OS_COMPLETING)) {
+      jam();
+      /**
+       * This node has started on op_ptr or is past it (a node that has
+       * completed all operations reports the first one), or its report is
+       * not about this transaction. Resume at op_ptr as before.
+       */
+      return;
+    }
+  }
+
+  CopyDataRecPtr copyDataPtr;
+  getOpRec(prev_ptr, copyDataPtr);
+  char msg[256];
+  BaseString::snprintf(
+      msg, sizeof(msg),
+      "DICT: master failed during the reorg delete pass of table %u,"
+      " running the pass again on the surviving nodes",
+      copyDataPtr.p->m_request.srcTableId);
+  g_eventLogger->warning("%s", msg);
+  warningEvent("%s", msg);
+
+  trans_ptr.p->m_reorg_delete_after_takeover = true;
+  op_ptr = prev_ptr;
 }
 
 void Dbdict::trans_recover(Signal *signal, SchemaTransPtr trans_ptr) {
@@ -30792,6 +31064,7 @@ void Dbdict::trans_recover(Signal *signal, SchemaTransPtr trans_ptr) {
       ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
       if (op_ptr.p->m_state < SchemaOp::OS_COMPLETED) {
         jam();
+        trans_recover_reorg_delete(trans_ptr, op_ptr);
         trans_complete_next(signal, trans_ptr, op_ptr);
         return;
       }
