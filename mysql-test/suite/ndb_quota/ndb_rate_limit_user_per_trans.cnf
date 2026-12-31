@@ -1,0 +1,7 @@
+!include suite/ndb_quota/my.cnf
+
+[mysqld]
+# The test program creates its table in TEST_DB with the NDB API. The metadata
+# check, which runs every 60 seconds, could find it and create the database
+# TEST_DB in the MySQL servers, where nothing drops it.
+ndb_metadata_check = false

@@ -4111,7 +4111,10 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
        * we can avoid handling timeouts before completing the abort.
        *
        * Receiving a start flag when the previous transaction isn't
-       * completed is a protocol error.
+       * completed is a protocol error. The exception is a request that the
+       * rate queue handler has re-sent (passQueueingFlag): it started the
+       * transaction that is now aborting, see db_abort_handling. It is
+       * dropped like the other requests of that transaction.
        */
       if (likely(regApiPtr->abortState == AS_IDLE)) {
         if (likely(TstartFlag == 1)) {
@@ -4157,7 +4160,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
         //----------------------------------------------------------------------
         jam();
         releaseSections(handle);
-        if (TstartFlag == 1) {
+        if (TstartFlag == 1 && !passQueueingFlag) {
           //--------------------------------------------------------------------
           // If a new transaction tries to start while the old is
           // still aborting, we will report this to the starting API.
@@ -4179,7 +4182,7 @@ void Dbtc::execTCKEYREQ(Signal *signal) {
     case CS_RELEASE:
     {
       releaseSections(handle);
-      if (TstartFlag == 1) {
+      if (TstartFlag == 1 && !passQueueingFlag) {
         TCKEY_abort(signal, 2, apiConnectptr);
         return;
       } else if (TexecFlag) {
@@ -23238,16 +23241,27 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
   transPtr.i = TapiIndex;
   if (unlikely(!c_apiConnectRecordPool.getValidPtr(transPtr))) {
     jam();
-    ndbrequire(!passQueueingFlag);
+    ndbrequire(!(passQueueingFlag && isLongTcIndxReq));
     warningHandlerLab(signal, __LINE__);
     releaseSections(handle);
     return;
   }//if
   ApiConnectRecord * const regApiPtr = transPtr.p;
-  if (unlikely(regApiPtr->apiConnectstate == CS_RELEASE))
+  if (unlikely(regApiPtr->apiConnectstate == CS_RELEASE) &&
+      !(passQueueingFlag && isLongTcIndxReq))
   {
     jam();
-    ndbrequire(!passQueueingFlag);
+    /**
+     * RONDB-1152: The transaction is aborting. As in execTCKEYREQ, the
+     * execute flag means that the API is owed the reply that completes the
+     * abort. A request that the rate queue handler has re-sent is dropped
+     * below, after it has been taken off the counts of re-sent requests
+     * that the abort waits for.
+     */
+    if (TcKeyReq::getExecuteFlag(tcIndxRequestInfo)) {
+      jam();
+      set_api_reply_owed(transPtr);
+    }
     warningHandlerLab(signal, __LINE__);
     releaseSections(handle);
     return;
@@ -23269,7 +23283,7 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
   localTabptr.i = TtabIndex;
   localTabptr.p = &tableRecord[TtabIndex];
   if (unlikely(TtabIndex > TtabMaxIndex)) {
-    ndbrequire(!passQueueingFlag);
+    ndbrequire(!(passQueueingFlag && isLongTcIndxReq));
     releaseSections(handle);
     warningHandlerLab(signal, __LINE__);
     if (!is_transaction_to_start(regApiPtr, startFlag)) {
@@ -23355,6 +23369,20 @@ void Dbtc::execTCINDXREQ(Signal *signal) {
                     databaseRecordPtr.p->m_outstanding_queries,
                     transPtr.i,
                     transPtr.p->m_num_queued_outstanding));
+    if (unlikely(regApiPtr->apiConnectstate == CS_RELEASE)) {
+      jam();
+      /**
+       * RONDB-1152: The transaction was aborted while this request was on
+       * its way back from the rate queue. Before, the data node stopped in
+       * the check of CS_RELEASE above.
+       */
+      if (TcKeyReq::getExecuteFlag(tcIndxRequestInfo)) {
+        jam();
+        set_api_reply_owed(transPtr);
+      }
+      releaseSections(handle);
+      return;
+    }
   } else if (unlikely(regApiPtr->m_first_queued_req != nullptr)) {
     jam();
     handle_queue_tckeyreq(signal,
@@ -27961,6 +27989,7 @@ Dbtc::handleBackgroundRateQueues(Signal *signal, Uint32 databaseId) {
       DEB_RATE_QUEUE(("(%u): Skip queued record due to CS_RELEASE state"
                       ", apiPtrI: %u",
         instance(), transPtr.i));
+      check_dropped_queue_record(transPtr, queue_record);
     }
     release_queue_record(queue_record);
     if (!cont) {
@@ -28922,27 +28951,80 @@ void Dbtc::release_count_parallel_transactions(ApiConnectRecord *regApiPtr) {
   ptr->closeAllowedTransaction();
 }
 
+/**
+ * RONDB-1152: The API waits for a reply to a batch from when it has sent the
+ * request with the execute flag. When DBTC drops or rejects that request
+ * the reply is the TCROLLBACKREP that completes the abort, which
+ * releaseAbortResources sends only with TF_EXEC_FLAG set and
+ * TF_NOT_OUTSTANDING_FLAG cleared. The latter is set when the previous
+ * batch of the transaction was answered. execTCKEYREQ clears it, but a
+ * request that is rejected in the rate limit checks or dropped in the rate
+ * queue, and a TCINDXREQ dropped in CS_RELEASE, do not get that far.
+ * Without the reply the API waits until its timeout (error 4012 after 360
+ * seconds).
+ */
+void Dbtc::set_api_reply_owed(ApiConnectRecordPtr apiConnectptr) {
+  tc_clearbit(apiConnectptr.p->m_flags,
+              ApiConnectRecord::TF_NOT_OUTSTANDING_FLAG);
+  apiConnectptr.p->m_flags |= ApiConnectRecord::TF_EXEC_FLAG;
+  DEB_TRACK_EXEC_FLAG(("(%u) Set TF_EXEC_FLAG, apiPtrI: %u, line: %u",
+    instance(), apiConnectptr.i, __LINE__));
+}
+
+/**
+ * A request in the rate queue is dropped since its transaction is aborting.
+ */
+void Dbtc::check_dropped_queue_record(ApiConnectRecordPtr transPtr,
+                                      const QueueRecord *queue_record) {
+  if (queue_record->m_gsn != GSN_TCKEYREQ &&
+      queue_record->m_gsn != GSN_TCINDXREQ) {
+    jam();
+    return;
+  }
+  const char *signal_area =
+      ((const char *)queue_record) + sizeof(QueueRecord);
+  const TcKeyReq *const tcKeyReq = (const TcKeyReq *)signal_area;
+  if (TcKeyReq::getExecuteFlag(tcKeyReq->requestInfo)) {
+    jam();
+    set_api_reply_owed(transPtr);
+  }
+}
+
+/**
+ * A TCKEYREQ or TCINDXREQ is rejected before it is executed, and the
+ * transaction is aborted.
+ *
+ * RONDB-1152: The request that starts the transaction can still be in the
+ * rate queue, or on its way back from it, when a later request of the
+ * transaction is rejected here. The transaction record is set up when the
+ * start request is executed, so until then it holds the previous
+ * transaction: its id, its flags and its return code. The TCROLLBACKREP of
+ * the abort then carried the id of the previous transaction, and the API
+ * ignored it and got no other reply. So the record is set up here also for
+ * a request without the start flag, when the record could start a
+ * transaction and the request belongs to another transaction than the
+ * record does. The queued requests stay linked to the record, and the abort
+ * releases them. A start request on its way back is dropped when it
+ * arrives, before the abort completes (m_num_queued_outstanding).
+ */
 void Dbtc::db_abort_handling(Signal *signal,
                              ApiConnectRecordPtr apiConnectptr,
                              Uint32 startFlag,
                              Uint32 execFlag,
                              int errorCode) {
-  if (is_transaction_to_start(apiConnectptr.p, startFlag)) {
+  const TcKeyReq *const tcKeyReq = (TcKeyReq *)&signal->theData[0];
+  const bool start_req_pending =
+      is_transaction_to_start(apiConnectptr.p, 1) &&
+      (apiConnectptr.p->transid[0] != tcKeyReq->transId1 ||
+       apiConnectptr.p->transid[1] != tcKeyReq->transId2);
+  if (is_transaction_to_start(apiConnectptr.p, startFlag) ||
+      start_req_pending) {
     jam();
     initApiConnectRec(signal, apiConnectptr.p, true);
-    if (execFlag) {
-      jam();
-      apiConnectptr.p->m_flags |= ApiConnectRecord::TF_EXEC_FLAG;
-      DEB_TRACK_EXEC_FLAG(("(%u) Set  TF_EXEC_FLAG, apiPtrI: %u, line: %u",
-        instance(), apiConnectptr.i, __LINE__));
-    }
-  } else {
-    if (execFlag) {
-      jam();
-      apiConnectptr.p->m_flags |= ApiConnectRecord::TF_EXEC_FLAG;
-      DEB_TRACK_EXEC_FLAG(("(%u) Set  TF_EXEC_FLAG, apiPtrI: %u, line: %u",
-        instance(), apiConnectptr.i, __LINE__));
-    }
+  }
+  if (execFlag) {
+    jam();
+    set_api_reply_owed(apiConnectptr);
   }
   terrorCode = errorCode;
   abortErrorLab(signal, apiConnectptr);
@@ -29030,6 +29112,13 @@ bool Dbtc::get_next_queue_record(DatabaseRecordPtr dbPtr,
     jam();
     return false;
   }
+#ifdef ERROR_INSERT
+  if (unlikely(ERROR_INSERTED(8160)) && ERROR_INSERT_EXTRA == 1) {
+    /* RONDB-1152 test: requests stay queued, see check_tckey_queueing. */
+    jam();
+    return true;
+  }
+#endif
   QueueRecord *queue_record = dbPtr.p->m_first_queued_req;
   NDB_TICKS queued_ticks = queue_record->m_queued_ticks;
   Uint64 elapsed_us = NdbTick_Elapsed(queued_ticks, now).microSec();
@@ -29154,16 +29243,7 @@ void Dbtc::release_queue_record_tc(Signal *signal,
       transPtr.p->m_first_queued_req = queue_record;
       return;
     }
-    char *signal_area = ((char*)queue_record) + sizeof(QueueRecord);
-    TcKeyReq *const tcKeyReq = (TcKeyReq *)signal_area;
-    Uint32 requestInfo = tcKeyReq->requestInfo;
-    Uint32 TexecFlag = TcKeyReq::getExecuteFlag(requestInfo) ?
-      ApiConnectRecord::TF_EXEC_FLAG : 0;
-    if (TexecFlag) {
-      transPtr.p->m_flags |= ApiConnectRecord::TF_EXEC_FLAG;
-      DEB_TRACK_EXEC_FLAG(("(%u) Set TF_EXEC_FLAG, apiPtrI: %u, line: %u",
-        instance(), transPtr.i, __LINE__));
-    }
+    check_dropped_queue_record(transPtr, queue_record);
     ndbrequire(transPtr.p->m_num_queued > 0);
     transPtr.p->m_num_queued--;
     QueueRecord *rel_queue_record = queue_record;
@@ -29583,6 +29663,46 @@ bool Dbtc::check_tckey_queueing(Signal *signal,
                   ApiConnectRecord::TF_REPLICA_APPLIER));
   if (!passQueueingFlag) {
 #ifdef ERROR_INSERT
+    if (unlikely(ERROR_INSERTED(8160)) && ERROR_INSERT_EXTRA != 0 &&
+        handle.m_cnt > 0) {
+      /**
+       * RONDB-1152 test (testNdbApi RateQueueAbortReply): the request
+       * that starts the transaction is queued too, and a later request of
+       * the batch is rejected as a read rate overflow before the start
+       * request has been executed. The extra value of the error insert:
+       * 1: The queued requests stay in the queue (get_next_queue_record).
+       *    The execute-flagged request is rejected after 2 s.
+       * 2: The queued requests are re-sent and held for 5 s
+       *    (send_queued_query). The execute-flagged request is rejected
+       *    after 2 s.
+       * 3: As 2, but the requests with neither flag are rejected, after
+       *    1 s, and the execute-flagged one arrives after 2 s, when the
+       *    abort waits for the re-sent start request.
+       * A request that is held comes back with this block as sender.
+       * execTCKEYREQ has already held an execute-flagged TCKEYREQ.
+       */
+      jam();
+      const bool reject_exec = (ERROR_INSERT_EXTRA != 3);
+      if (TstartFlag == 0 && (TexecFlag != 0 || !reject_exec) &&
+          signal->getSendersBlockRef() != reference()) {
+        jam();
+        sendSignalWithDelay(reference(), signal->gsn(), signal,
+                            TexecFlag != 0 ? 2000 : 1000,
+                            signal->getLength(), &handle);
+        return false;
+      }
+      if (TstartFlag == 0 && (TexecFlag != 0) == reject_exec) {
+        jam();
+        releaseSections(handle);
+        db_abort_handling(signal, apiConnectptr, TstartFlag, TexecFlag,
+                          TcKeyRef::ReadRateOverflowError);
+        return false;
+      }
+      ndbrequire(queue_tckeyreq(signal, &handle, databaseRecordPtr,
+                                apiConnectptr));
+      releaseSections(handle);
+      return false;
+    }
     if (unlikely(ERROR_INSERTED(8160)) && TstartFlag == 0) {
       /**
        * RONDB-1152 test: operations of a started transaction are queued as
