@@ -93,23 +93,33 @@ NdbScanOperation::~NdbScanOperation() {
  * processing code, in which case the error should be set on
  * 'm_kernel_error_code' member variable only.
  *
+ * These do what the NdbOperation methods do, but on 'm_transConnection'.
+ * They must not call those methods with 'theNdbCon' pointing to
+ * 'm_transConnection' for the duration of the call: the application thread
+ * gets here without the client lock while batches of the scan are still
+ * arriving, and the receiving thread finds the scan transaction through
+ * 'theNdbCon' (NdbReceiver::getTransaction()). It would get the user's
+ * transaction, which has the same transaction id but no theScanningOp.
+ *
  *****************************************************************************/
 void NdbScanOperation::setErrorCode(int aErrorCode) const {
   NdbScanOperation *pnonConstThis = const_cast<NdbScanOperation *>(this);
 
-  NdbTransaction *tmp = theNdbCon;
-  pnonConstThis->theNdbCon = m_transConnection;
-  NdbOperation::setErrorCode(aErrorCode);
-  pnonConstThis->theNdbCon = tmp;
+  pnonConstThis->theError.code = aErrorCode;
+  m_transConnection->theErrorLine = theErrorLine;
+  m_transConnection->theErrorOperation = pnonConstThis;
+  if (!(m_abortOption == AO_IgnoreError && m_noErrorPropagation))
+    m_transConnection->setOperationErrorCode(aErrorCode);
 }
 
 void NdbScanOperation::setErrorCodeAbort(int aErrorCode) const {
   NdbScanOperation *pnonConstThis = const_cast<NdbScanOperation *>(this);
 
-  NdbTransaction *tmp = theNdbCon;
-  pnonConstThis->theNdbCon = m_transConnection;
-  NdbOperation::setErrorCodeAbort(aErrorCode);
-  pnonConstThis->theNdbCon = tmp;
+  pnonConstThis->theError.code = aErrorCode;
+  m_transConnection->theErrorLine = theErrorLine;
+  m_transConnection->theErrorOperation = pnonConstThis;
+  // ignore m_noErrorPropagation
+  m_transConnection->setOperationErrorCodeAbort(aErrorCode);
 }
 
 /*****************************************************************************
