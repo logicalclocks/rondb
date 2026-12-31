@@ -5863,6 +5863,16 @@ void Dbdict::release_object(Uint32 obj_ptr_i, DictObject *obj_ptr_p) {
                       c_obj_pool);
 }
 
+void Dbdict::release_unhashed_object(DictObjectPtr ptr) {
+  jam();
+  {
+    LcLocalRope name(ptr.p->m_name);
+    name.erase();
+  }
+  c_obj_pool.release(ptr);
+  checkPoolShrinkNeed(DBDICT_OBJECT_RECORD_TRANSIENT_POOL_INDEX, c_obj_pool);
+}
+
 void
 Dbdict::increase_ref_count(Uint32 obj_ptr_i)
 {
@@ -5880,6 +5890,15 @@ Dbdict::decrease_ref_count(Uint32 obj_ptr_i)
   ndbrequire(c_obj_pool.getValidPtr(ptr));
   ndbrequire(ptr.p->m_ref_count);
   ptr.p->m_ref_count--;
+}
+
+void Dbdict::decrease_tablespace_ref_count(TableRecordPtr tablePtr) {
+  if (tablePtr.p->m_tablespace_id != RNIL) {
+    jam();
+    FilegroupPtr ptr;
+    ndbrequire(find_object(ptr, tablePtr.p->m_tablespace_id));
+    decrease_ref_count(ptr.p->m_obj_ptr_i);
+  }
 }
 
 /* TabInfoLongData provides temporary storage to unpack the data
@@ -5915,6 +5934,35 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
                                SimpleProperties::Reader &it,
                                ParseDictTabInfoRecord *parseP,
                                bool checkExist) {
+  LcRopeHandle frmData;
+  parseTabInfoInit(signal, trans_ptr, it, parseP, checkExist, frmData);
+  if (parseP->errorCode == 0) {
+    jam();
+    return;
+  }
+
+  if (parseP->tablePtr.isNull()) {
+    jam();
+    // No table record took over the frm data
+    LcLocalRope frm(frmData);
+    frm.erase();
+    return;
+  }
+
+  jam();
+  /**
+   * The record has no object, and is in no hash table, if it is the temporary
+   * record of an ALTER TABLE or if there was no memory for the table name.
+   */
+  const bool hasObject = (parseP->tablePtr.p->m_obj_ptr_i != RNIL);
+  releaseTableObject(parseP->tablePtr.i, hasObject);
+  parseP->tablePtr.setNull();
+}
+
+void Dbdict::parseTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
+                              SimpleProperties::Reader &it,
+                              ParseDictTabInfoRecord *parseP, bool checkExist,
+                              LcRopeHandle &frmData) {
   /* ---------------------------------------------------------------- */
   // We always start by handling table name since this must be the first
   // item in the list. Through the table name we can derive if it is a
@@ -5923,7 +5971,6 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
 
   it.first();
 
-  LcRopeHandle frmData;
   c_tableDesc.init();
 
   /* Create a scope over the LcLocalRope in TabInfoLongData */
@@ -6098,6 +6145,10 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
       ndbabort();
   }  // switch
 
+  // From here on handleTabInfoInit releases the table record on errors
+  tablePtr.p->frmData = frmData;
+  parseP->tablePtr = tablePtr;
+
   {
     LcLocalRope name(tablePtr.p->tableName);
     tabRequire(name.assign(c_tableDesc.TableName, tableNameLength),
@@ -6202,8 +6253,6 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
      */
     jam();
   }
-
-  parseP->tablePtr = tablePtr;
 
   // Disallow logging of a temporary table.
   tabRequire(!(c_tableDesc.TableTemporaryFlag && c_tableDesc.TableLoggedFlag),
@@ -6387,7 +6436,6 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
       tablePtr.p->partitionCount = mapptr.p->m_fragments;
     }
   }
-  tablePtr.p->frmData = frmData;
   {
     LcLocalRope range(tablePtr.p->rangeData);
     tabRequire(range.assign((const char*)c_tableDesc.RangeListData,
@@ -6671,11 +6719,7 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
     << getPartitionBalanceString(tablePtr.p->partitionBalance));
 
   if (parseP->errorCode != 0) {
-    /**
-     * Release table
-     */
-    releaseTableObject(tablePtr.i, checkExist);
-    parseP->tablePtr.setNull();
+    jam();
     return;
   }
 
@@ -6687,7 +6731,7 @@ void Dbdict::handleTabInfoInit(Signal *signal, SchemaTransPtr &trans_ptr,
     ndbrequire(find_object(ptr, tablePtr.p->m_tablespace_id));
     increase_ref_count(ptr.p->m_obj_ptr_i);
   }
-}  // handleTabInfoInit()
+}  // parseTabInfoInit()
 
 void Dbdict::upgrade_seizeTrigger(TableRecordPtr tabPtr, Uint32 insertTriggerId,
                                   Uint32 updateTriggerId,
@@ -7610,6 +7654,8 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
       jam();
       if (!parseRecord.tablePtr.isNull()) {
         jam();
+        // The parse succeeded, the error was inserted above
+        decrease_tablespace_ref_count(parseRecord.tablePtr);
         releaseTableObject(parseRecord.tablePtr.i, true);
       }
       setError(error, parseRecord);
@@ -7752,8 +7798,21 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
       return;
     }
     // tablePtr is only set when the parse succeeded.
+    TableRecordPtr tabPtr = parseRecord.tablePtr;
+
+    /**
+     * Link operation to object seized in handleTabInfoInit. From here on
+     * createTable_abortParse releases the table on errors.
+     */
+    {
+      DictObjectPtr obj_ptr;
+      Uint32 obj_ptr_i = tabPtr.p->m_obj_ptr_i;
+      bool ok = findDictObject(op_ptr, obj_ptr, obj_ptr_i);
+      ndbrequire(ok);
+    }
+
     Uint32 replicaLenBytes = 2 + 2 * ((1 + cnoReplicas) *
-                                     parseRecord.tablePtr.p->fragmentCount);
+                                     tabPtr.p->fragmentCount);
     Uint32 replicaLenWords = replicaLenBytes / 4;
     propSize += replicaLenWords;
     if (propSize >= MAX_WORDS_META_FILE)
@@ -7766,17 +7825,7 @@ void Dbdict::createTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
                            "%s", c_tableDesc.TableName);
       return;
     }
-
-    TableRecordPtr tabPtr = parseRecord.tablePtr;
     ndbrequire(tabPtr.p->partitionCount != 0);
-
-    // link operation to object seized in handleTabInfoInit
-    {
-      DictObjectPtr obj_ptr;
-      Uint32 obj_ptr_i = tabPtr.p->m_obj_ptr_i;
-      bool ok = findDictObject(op_ptr, obj_ptr, obj_ptr_i);
-      ndbrequire(ok);
-    }
   }
 
   {
@@ -9091,6 +9140,7 @@ void Dbdict::createTable_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
       unlinkDictObject(op_ptr);
       if (ok) {
         jam();
+        decrease_tablespace_ref_count(tabPtr);
         releaseTableObject(tabPtr.i, true);
       }
     }
@@ -9144,11 +9194,7 @@ void Dbdict::createTable_abortPrepare(Signal *signal, SchemaOpPtr op_ptr) {
   // invoke the "complete" phase of drop table
   dropTable_complete_nextStep(signal, oplnk_ptr);
 
-  if (tabPtr.p->m_tablespace_id != RNIL) {
-    FilegroupPtr ptr;
-    ndbrequire(find_object(ptr, tabPtr.p->m_tablespace_id));
-    decrease_ref_count(ptr.p->m_obj_ptr_i);
-  }
+  decrease_tablespace_ref_count(tabPtr);
 }
 
 void Dbdict::createTable_abortLocalConf(Signal *signal, Uint32 oplnk_key,
@@ -9639,11 +9685,7 @@ void Dbdict::dropTable_commit(Signal *signal, SchemaOpPtr op_ptr) {
   bool ok = find_object(tablePtr, dropTabPtr.p->m_request.tableId);
   ndbrequire(ok);
 
-  if (tablePtr.p->m_tablespace_id != RNIL) {
-    FilegroupPtr ptr;
-    ndbrequire(find_object(ptr, tablePtr.p->m_tablespace_id));
-    decrease_ref_count(ptr.p->m_obj_ptr_i);
-  }
+  decrease_tablespace_ref_count(tablePtr);
 
   if (g_trace)
   // from a newer execDROP_TAB_REQ version
@@ -10248,6 +10290,8 @@ void Dbdict::alterTable_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
       setError(error, parseRecord);
       BaseString::snprintf(error.errorObjectName, sizeof(error.errorObjectName),
                            "%s", c_tableDesc.TableName);
+      // alterTable_abortParse does not know about the record yet
+      releaseTableObject(parseRecord.tablePtr.i, false);
       return;
     }
 
@@ -21131,6 +21175,15 @@ void Dbdict::createTrigger_parse(Signal *signal, bool master,
     return;
   }
 
+  // check the attribute mask
+  SegmentedSectionPtr mask_ptr;
+  if (!handle.getSection(mask_ptr, CreateTrigReq::ATTRIBUTE_MASK_SECTION) ||
+      mask_ptr.sz > AttributeMask::Size) {
+    jam();
+    setError(error, CreateTrigRef::BadRequestType, __LINE__);
+    return;
+  }
+
   TriggerRecordPtr triggerPtr;
   if (master) {
     jam();
@@ -21192,28 +21245,11 @@ void Dbdict::createTrigger_parse(Signal *signal, bool master,
   triggerPtr.p->receiverRef = impl_req->receiverRef;
   triggerPtr.p->triggerState = TriggerRecord::TS_DEFINING;
 
-  // TODO:msundell on failure below, leak of TriggerRecord
-  if (handle.m_cnt >= 2) {
+  ::copy(triggerPtr.p->attributeMask.rep.data, mask_ptr);
+  if (mask_ptr.sz < triggerPtr.p->attributeMask.getSizeInWords()) {
     jam();
-    SegmentedSectionPtr mask_ptr;
-    ndbrequire(
-        handle.getSection(mask_ptr, CreateTrigReq::ATTRIBUTE_MASK_SECTION));
-    if (mask_ptr.sz > triggerPtr.p->attributeMask.getSizeInWords()) {
-      jam();
-      setError(error, CreateTrigRef::BadRequestType, __LINE__);
-      return;
-    }
-    ::copy(triggerPtr.p->attributeMask.rep.data, mask_ptr);
-    if (mask_ptr.sz < triggerPtr.p->attributeMask.getSizeInWords()) {
-      jam();
-      Uint32 len = triggerPtr.p->attributeMask.getSizeInWords() - mask_ptr.sz;
-      std::memset(triggerPtr.p->attributeMask.rep.data + mask_ptr.sz, 0,
-                  4 * len);
-    }
-  } else {
-    jam();
-    setError(error, CreateTrigRef::BadRequestType, __LINE__);
-    return;
+    Uint32 len = triggerPtr.p->attributeMask.getSizeInWords() - mask_ptr.sz;
+    std::memset(triggerPtr.p->attributeMask.rep.data + mask_ptr.sz, 0, 4 * len);
   }
 
   {
@@ -21222,6 +21258,10 @@ void Dbdict::createTrigger_parse(Signal *signal, bool master,
     {
       jam();
       setError(error, CreateTrigRef::OutOfStringBuffer, __LINE__);
+      // createTrigger_abortParse only finds a trigger with a DictObject
+      c_triggerRecordPool_.release(triggerPtr);
+      checkPoolShrinkNeed(DBDICT_TRIGGER_RECORD_TRANSIENT_POOL_INDEX,
+                          c_triggerRecordPool_);
       return;
     }
   }
@@ -21702,7 +21742,11 @@ void Dbdict::createTrigger_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
   CreateTrigImplReq *impl_req = &createTriggerPtr.p->m_request;
   Uint32 triggerId = impl_req->triggerId;
 
-  if (createTriggerPtr.p->m_main_op) {
+  /**
+   * Without a DictObject this operation did not create a trigger. A trigger
+   * with the requested id then belongs to someone else (TriggerExists).
+   */
+  if (createTriggerPtr.p->m_main_op && hasDictObject(op_ptr)) {
     jam();
 
     TriggerRecordPtr triggerPtr;
@@ -21732,10 +21776,7 @@ void Dbdict::createTrigger_abortParse(Signal *signal, SchemaOpPtr op_ptr) {
 
     // ignore Feedback for now (referencing object will be dropped too)
 
-    if (hasDictObject(op_ptr)) {
-      jam();
-      releaseDictObject(op_ptr);
-    }
+    releaseDictObject(op_ptr);
   }
 
 done:
@@ -24444,7 +24485,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -24900,6 +24942,10 @@ void Dbdict::createFilegroup_parse(Signal *signal, bool master,
       setError(error, CreateFilegroupRef::InvalidUndoBufferSize, __LINE__);
       return;
     }
+  } else {
+    jam();
+    setError(error, CreateFilegroupRef::InvalidFormat, __LINE__);
+    return;
   }
 
   Uint32 len = Uint32(strnlen(fg.FilegroupName, MAX_TAB_NAME_SIZE) + 1);
@@ -24960,6 +25006,13 @@ void Dbdict::createFilegroup_parse(Signal *signal, bool master,
 
       FilegroupPtr lg_ptr;
       if (!find_object(lg_ptr, fg.TS_LogfileGroupId)) {
+        jam();
+        setError(error, CreateFilegroupRef::NoSuchLogfileGroup, __LINE__);
+        goto error;
+      }
+
+      // find_object() also finds a tablespace
+      if (lg_ptr.p->m_type != DictTabInfo::LogfileGroup) {
         jam();
         setError(error, CreateFilegroupRef::NoSuchLogfileGroup, __LINE__);
         goto error;
@@ -25086,7 +25139,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -27477,7 +27531,8 @@ error:
 
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 
@@ -34642,7 +34697,8 @@ error:
   }
   if (!obj_ptr.isNull()) {
     jam();
-    release_object(obj_ptr.i, obj_ptr.p);
+    // All errors are found before the object is added to the hash tables
+    release_unhashed_object(obj_ptr);
   }
 }
 

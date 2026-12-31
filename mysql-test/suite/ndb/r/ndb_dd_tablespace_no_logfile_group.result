@@ -1,0 +1,9 @@
+CREATE TABLESPACE ts1 ADD DATAFILE 'ts1.dat' ENGINE=NDBCLUSTER;
+ERROR HY000: Failed to create TABLESPACE
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1296	Got error 789 'Logfile group not found' from NDB
+Warning	1296	Failed to create tablespace 'ts1' in NDB
+Error	1528	Failed to create TABLESPACE
+DROP TABLESPACE ts1;
+ERROR HY000: Tablespace ts1 doesn't exist.
