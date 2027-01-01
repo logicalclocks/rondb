@@ -1039,7 +1039,9 @@ CTa = create table, ATr = alter trigger, and so on
 6126: Fail parse (err=9126) in BIn
 
 6131: Fail prepare (err=9131) in CTa, DTa, ATa, DFg (drop filegroup),
-      ADa (alter database, when the pending file is written)
+      ADa (alter database, when the pending file is written),
+      CDa (create database, when it exists in DBLQH and DBTC),
+      DDa (drop database)
 
 # these have no natural failures in DBDICT
 # use 8033, 4003, 8034 instead

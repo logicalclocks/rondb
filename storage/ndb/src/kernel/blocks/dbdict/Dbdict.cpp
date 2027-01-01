@@ -34626,10 +34626,10 @@ Dbdict::createDb_localComplete(Signal* signal,
   CreateDatabaseRecPtr createDbPtr;
   ndbrequire(findSchemaOp(op_ptr, createDbPtr, op_key));
 
-  if (ERROR_INSERTED(9999)) {
+  if (ERROR_INSERTED(6131)) {
     jam();
     CLEAR_ERROR_INSERT_VALUE;
-    setError(op_ptr.p->m_error, 9131, __LINE__);
+    setError(op_ptr, 9131, __LINE__);
   }
 
   if (!hasError(op_ptr.p->m_error)) {
@@ -34793,47 +34793,64 @@ Dbdict::createDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr) {
   D("createDatabase_abortParse" << V(databaseId) << *op_ptr.p);
   DEB_QUOTAS(("createDb_abortParse"));
 
-  do {
-    if (createDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no table allocated");
-      break;
-    }
-
+  /**
+   * A failed parse has released what it seized. After a successful one the
+   * object and its name exist in DICT. The quotas and rates are not counted
+   * as allocated until the commit, so there is nothing to give back.
+   */
+  if (createDbPtr.p->m_parsed) {
+    jam();
     DatabasePtr db_ptr;
     bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
-  } while (0);
+    ndbrequire(ok);
+    release_object(db_ptr.p->m_obj_ptr_i);
+    c_database_pool.release(db_ptr);
+    createDbPtr.p->m_parsed = false;
+  }
   sendTransConf(signal, op_ptr);
 }
 
+/**
+ * Prepare creates the database in DBLQH and DBTC and connects the tables to
+ * it. Undo that with the steps that DROP DATABASE QUOTA performs in its
+ * commit. The prepare can have failed halfway, the drop ignores what does
+ * not exist. The object in DICT is released in createDatabase_abortParse().
+ */
 void
 Dbdict::createDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  //TODO, more work is needed on abort handling of Create Database
   CreateDatabaseRecPtr createDbPtr;
   getOpRec(op_ptr, createDbPtr);
   const CreateDatabaseReq* impl_req = &createDbPtr.p->m_request;
   D("createDatabase_abortPrepare" << *op_ptr.p);
   DEB_QUOTAS(("createDb_abortPrepare"));
 
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
+  SchemaOpPtr oplnk_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  bool ok = seizeLinkedSchemaOp(op_ptr, oplnk_ptr, dropDbPtr);
   ndbrequire(ok);
+
+  DropDatabaseReq* aux_impl_req = &dropDbPtr.p->m_request;
+  aux_impl_req->databaseId = impl_req->databaseId;
+  aux_impl_req->databaseVersion = impl_req->databaseVersion;
+
+  Callback c;
+  c.m_callbackData = oplnk_ptr.p->op_key;
+  c.m_callbackFunction = safe_cast(&Dbdict::createDatabase_abortLocalConf);
+  dropDb_start(signal, oplnk_ptr, c);
+}
+
+void
+Dbdict::createDatabase_abortLocalConf(Signal* signal,
+                                      Uint32 oplnk_key,
+                                      Uint32 ret) {
+  jam();
+  D("createDatabase_abortLocalConf" << V(oplnk_key));
+
+  SchemaOpPtr oplnk_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  ndbrequire(findSchemaOp(oplnk_ptr, dropDbPtr, oplnk_key));
+  sendTransConf(signal, oplnk_ptr.p->m_opbck_ptr);
 }
 
 // MODULE: Drop Database
@@ -35090,14 +35107,42 @@ void Dbdict::dropDatabase_prepare(Signal* signal, SchemaOpPtr op_ptr) {
   bool ok = find_object(db_ptr, databaseId);
   ndbrequire(ok);
 
+  if (ERROR_INSERTED(6131)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    setError(op_ptr, 9131, __LINE__);
+    sendTransRef(signal, op_ptr);
+    return;
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
+  D("dropDatabase_commit" << *op_ptr.p);
+
+  Callback c;
+  c.m_callbackData = op_ptr.p->op_key;
+  c.m_callbackFunction = safe_cast(&Dbdict::dropDb_alterComplete);
+  dropDb_start(signal, op_ptr, c);
+}
+
+/**
+ * Drop a database in DBLQH and DBTC:
+ *
+ * 1) Disconnect the tables from it in DBLQH and DBTC (not for a user)
+ * 2) PREPARE_DROP in DBTC, waits until no operation uses the database
+ * 3) COMMIT_DROP in DBLQH
+ * 4) COMMIT_DROP in DBTC
+ *
+ * What does not exist in a block is ignored. c is called when all is done.
+ */
+void Dbdict::dropDb_start(Signal* signal,
+                          SchemaOpPtr op_ptr,
+                          const Callback& c) {
+  jam();
   DropDatabaseRecPtr dropDbPtr;
   getOpRec(op_ptr, dropDbPtr);
-  D("dropDatabase_commit" << *op_ptr.p);
 
   Uint32 databaseId = dropDbPtr.p->m_request.databaseId;
   DatabasePtr db_ptr;
@@ -35110,10 +35155,8 @@ void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
    * must therefore be armed for both, otherwise the user path invokes a null
    * callback and the node aborts (failed ndbrequire in SimulatedBlock).
    */
-  Callback c;
-  c.m_callbackData = op_ptr.p->op_key;
-  c.m_callbackFunction = safe_cast(&Dbdict::dropDb_alterComplete);
   dropDbPtr.p->m_callback = c;
+  dropDbPtr.p->m_prepareDropDone = false;
 
   if (!db_ptr.p->m_is_user) {
     jam();
@@ -35277,17 +35320,7 @@ void Dbdict::execDROP_DB_CONF(Signal *signal) {
 
   D("execDROP_DB_CONF");
   DropDbConf* conf = (DropDbConf*)signal->getDataPtr();
-
-  if (conf->requestType == DropDbReq::PREPARE_DROP) {
-    jam();
-
-    SchemaOpPtr op_ptr;
-    DropDatabaseRecPtr dropDbPtr;
-    ndbrequire(findSchemaOp(op_ptr, dropDbPtr, conf->senderData));
-    dropDb_local(signal, op_ptr);
-  } else {
-    dropDb_completeBlock(signal, conf->senderData);
-  }
+  dropDb_blockReply(signal, conf->senderData);
 }
 
 void Dbdict::execDROP_DB_REF(Signal *signal) {
@@ -35296,7 +35329,28 @@ void Dbdict::execDROP_DB_REF(Signal *signal) {
   D("execDROP_DB_REF");
   /* Database already dropped, ignore error */
   ndbrequire(ref->errorCode == DropTableRef::NoSuchTable);
-  dropDb_completeBlock(signal, ref->senderData);
+  dropDb_blockReply(signal, ref->senderData);
+}
+
+/**
+ * Go on with the next step of dropDb_start(). The first reply is the one to
+ * PREPARE_DROP. That DBTC does not have the database says nothing about
+ * DBLQH: a CREATE that failed in DBTC has already created it in DBLQH.
+ */
+void Dbdict::dropDb_blockReply(Signal *signal, Uint32 senderData) {
+  SchemaOpPtr op_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  ndbrequire(findSchemaOp(op_ptr, dropDbPtr, senderData));
+
+  if (!dropDbPtr.p->m_prepareDropDone) {
+    jam();
+    ndbrequire(refToBlock(signal->getSendersBlockRef()) == DBTC);
+    dropDbPtr.p->m_prepareDropDone = true;
+    dropDb_local(signal, op_ptr);
+    return;
+  }
+  jam();
+  dropDb_completeBlock(signal, senderData);
 }
 
 void Dbdict::dropDb_completeBlock(Signal *signal, Uint32 senderData) {
@@ -35405,50 +35459,20 @@ void Dbdict::dropDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
 
 void Dbdict::dropDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  DropDatabaseRecPtr dropDbPtr;
-  getOpRec(op_ptr, dropDbPtr);
-  const DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
-  const Uint32 databaseId = impl_req->databaseId;
-  D("dropDatabase_abortParse" << V(databaseId) << *op_ptr.p);
+  D("dropDatabase_abortParse" << *op_ptr.p);
 
-  do {
-    if (dropDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no database allocated");
-      break;
-    }
-
-    DatabasePtr db_ptr;
-    bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
-  } while (0);
+  if (hasDictObject(op_ptr)) {
+    jam();
+    unlinkDictObject(op_ptr);
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::dropDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  DropDatabaseRecPtr dropDbPtr;
-  getOpRec(op_ptr, dropDbPtr);
-  const DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
   D("dropDatabase_abortPrepare" << *op_ptr.p);
-
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
-  ndbrequire(ok);
+  // Prepare has changed nothing, the database is dropped in the commit
+  sendTransConf(signal, op_ptr);
 }
 
 // MODULE: Alter Database

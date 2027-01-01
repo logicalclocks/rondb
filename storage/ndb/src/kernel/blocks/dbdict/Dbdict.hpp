@@ -2927,9 +2927,6 @@ class Dbdict : public SimulatedBlock {
     // who is using local create tab
     Callback m_callback;
 
-    // flag if this op has been aborted in RT_PREPARE phase
-    bool m_abortPrepareDone;
-
     // Table has been modified by subOps
     bool m_modified_by_subOps;
 
@@ -2964,6 +2961,7 @@ class Dbdict : public SimulatedBlock {
   //
   void createDatabase_abortParse(Signal*, SchemaOpPtr);
   void createDatabase_abortPrepare(Signal*, SchemaOpPtr);
+  void createDatabase_abortLocalConf(Signal*, Uint32 oplnk_key, Uint32 ret);
 
   // MODULE: DropTable
 
@@ -2983,13 +2981,15 @@ class Dbdict : public SimulatedBlock {
     Callback m_callback;
 
     bool m_prepared;
-    bool m_abortPrepareDone;
+
+    // DBTC has answered PREPARE_DROP, see dropDb_blockReply()
+    bool m_prepareDropDone;
 
     DropDatabaseRec() :
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
-      m_abortPrepareDone = false;
+      m_prepareDropDone = false;
     }
 
 #if defined(VM_TRACE)
@@ -3018,7 +3018,9 @@ class Dbdict : public SimulatedBlock {
   void dropDatabase_prepare(Signal*, SchemaOpPtr);
   void dropDatabase_commit(Signal*, SchemaOpPtr);
 
+  void dropDb_start(Signal*, SchemaOpPtr, const Callback&);
   void dropDb_disconnectBlock(Signal*, Uint32);
+  void dropDb_blockReply(Signal*, Uint32);
   void dropDb_local(Signal*, SchemaOpPtr);
   void dropDb_completeBlock(Signal*, Uint32);
   void dropDb_alterComplete(Signal* signal,
