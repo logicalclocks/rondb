@@ -7185,6 +7185,13 @@ Suma::get_buffer_ptr(Signal* signal,
     /* Already verified in seize_page */
     page= c_page_pool.getPtr(pos.m_page_id);
     page->m_next_page= RNIL;
+    /**
+     * The fill level of the last page is in m_buffer_head. m_words_used is set
+     * when the page is full or the takeover is done. Clear the value from an
+     * earlier use of the page, so that code that reads it too early always
+     * fails, and not only when the page is used for the first time.
+     */
+    page->m_words_used = 0;
     ptr= page->m_data;
     goto loop; //
   }
