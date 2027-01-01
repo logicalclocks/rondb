@@ -1,0 +1,8 @@
+# Schema transactions, part 3 of testDict -n SchemaTrans
+#
+# The master DBDICT crashes when the other data node has not done the last
+# step, for each step of a schema transaction (error inserts 6140 to 6150).
+# The other node becomes master and has to do that step itself, or abort.
+
+--let $schema_trans_testcase = SchemaTransMasterFailPartial
+--source suite/ndb/include/ndb_schema_trans.inc

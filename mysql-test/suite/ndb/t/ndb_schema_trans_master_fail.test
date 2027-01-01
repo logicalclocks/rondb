@@ -1,0 +1,10 @@
+# Schema transactions, part 2 of testDict -n SchemaTrans
+#
+# The data node with the master DBDICT restarts in the parse phase, or crashes
+# in the prepare phase or at the start or the end of the commit phase (error
+# inserts 6013 to 6015). The new master has to abort or commit the
+# transaction. Also for a transaction that runs in the background, and for
+# drop of indexes.
+
+--let $schema_trans_testcase = SchemaTransMasterFail
+--source suite/ndb/include/ndb_schema_trans.inc

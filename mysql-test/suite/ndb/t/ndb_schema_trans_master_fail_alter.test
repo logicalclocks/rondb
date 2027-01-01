@@ -1,0 +1,32 @@
+# Schema transactions, part 4 of testDict -n SchemaTrans
+#
+# The master DBDICT crashes in a transaction that adds a column to three
+# tables, for each step of a schema transaction (error inserts 6141 to 6150)
+# and between the two copies of a committed table file (6230). The other node
+# becomes master. It aborts the transaction, or commits it and writes the
+# committed table files itself. Both nodes must then have the same definition
+# of the tables, also after a cluster restart.
+#
+# A node that finds a wrong definition in its table files in the restart gets
+# it from the other node. The test program does not see that, but the node
+# writes it to its log.
+#
+# The option --nowarnings turns the check of the server logs off. The program
+# restarts the cluster in each case and does not wait for the MySQL servers,
+# see ndb_schema_trans.test.
+
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+--let $ndb_log_pattern = definition of object [0-9]+ on disk has version
+--source suite/ndb/include/ndb_count_data_node_log.inc
+--let $log_count_at_start = $ndb_log_count
+
+--let $schema_trans_testcase = SchemaTransMasterFailAlter
+--source suite/ndb/include/ndb_schema_trans.inc
+
+--source suite/ndb/include/ndb_count_data_node_log.inc
+if ($ndb_log_count != $log_count_at_start)
+{
+  --die A data node had a wrong definition in its table files, see ndbd.log
+}
