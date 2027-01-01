@@ -5939,8 +5939,15 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
       ndbassert(ScanFragReq::getKeyinfoFlag(req->requestInfo) == 0);
       ndbassert(ScanFragReq::getReadCommittedFlag(req->requestInfo) == 1);
       ndbassert(ScanFragReq::getLcpScanFlag(req->requestInfo) == 0);
+      /**
+       * DBTC asks for REORG_NOT_MOVED while the scanned table is in the
+       * delete pass of a reorg. The flag is sent on to DBLQH as part of
+       * m_scanFragReq.
+       */
       ndbassert(ScanFragReq::getReorgFlag(req->requestInfo) ==
-                ScanFragReq::REORG_ALL);
+                    ScanFragReq::REORG_ALL ||
+                ScanFragReq::getReorgFlag(req->requestInfo) ==
+                    ScanFragReq::REORG_NOT_MOVED);
 
       /**
        * 'NoDiskFlag' should agree with information in treeNode
@@ -6322,6 +6329,8 @@ void Dbspj::execDIH_SCAN_TAB_REF(Signal *signal) {
   requestPtr.p->m_outstanding -= 1;
   Uint32 errCode = ref->error;
   abort(signal, requestPtr, errCode);
+  // Nothing else ends the request if this was the last outstanding reply
+  checkBatchComplete(signal, requestPtr);
 }
 
 void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
