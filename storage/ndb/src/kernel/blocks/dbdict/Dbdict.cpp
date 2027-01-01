@@ -28920,6 +28920,7 @@ void Dbdict::execSCHEMA_TRANS_BEGIN_REQ(Signal *signal) {
       trans_ptr.p->m_nodes.clear();
       trans_ptr.p->m_nodes.set(getOwnNodeId());
     }
+    trans_ptr.p->m_begin_nodes = trans_ptr.p->m_nodes;
     trans_ptr.p->m_clientState = TransClient::BeginReq;
 
     // lock
@@ -29729,6 +29730,36 @@ void Dbdict::trans_prepare_first(Signal *signal, SchemaTransPtr trans_ptr) {
 void Dbdict::trans_prepare_next(Signal *signal, SchemaTransPtr trans_ptr,
                                 SchemaOpPtr op_ptr) {
   ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_PREPARING);
+
+  if (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo) {
+    jam();
+    /**
+     * The prepare step of CopyData is the copy phase of a table reorg. Each
+     * node copies the fragments that it is primary for in its own view of the
+     * cluster.
+     *
+     * m_abort_on_node_fail_pre_commit handles a node that fails while a REQ
+     * is outstanding to it. A node that failed at another time, for example
+     * while we waited for the client, is only left out of the next REQ. A
+     * node that has not yet executed NODE_FAILREP still sees the failed node
+     * as primary and skips its fragments. No node would then copy them, and
+     * their moved rows would be lost at commit.
+     *
+     * We cannot see how far the other nodes have come with the node failure,
+     * so do not start the copy if any node was lost since the transaction
+     * began. This operation is not prepared on any node yet, so the abort
+     * starts with the operation before it.
+     */
+    NdbNodeBitmask lost_nodes = trans_ptr.p->m_begin_nodes;
+    lost_nodes.bitANDC(c_aliveNodes);
+    if (!lost_nodes.isclear()) {
+      jam();
+      setError(trans_ptr, SchemaTransBeginRef::Nodefailure, __LINE__);
+      trans_ptr.p->m_state = SchemaTrans::TS_ABORTING_PREPARE;
+      trans_abort_prepare_next(signal, trans_ptr, op_ptr);
+      return;
+    }
+  }
 
   trans_ptr.p->m_curr_op_ptr_i = op_ptr.i;
   op_ptr.p->m_state = SchemaOp::OS_PREPARING;

@@ -2479,6 +2479,13 @@ class Dbdict : public SimulatedBlock {
     NdbNodeBitmask m_ref_nodes;   // Nodes replying REF to req
     SafeCounterHandle m_counter;  // Outstanding REQ's
 
+    /**
+     * The nodes that were part of the transaction when it began. Failed nodes
+     * are taken out of m_nodes each time a REQ is sent, but stay here. Set and
+     * used by the DICT master only, see trans_prepare_next().
+     */
+    NdbNodeBitmask m_begin_nodes;
+
     ArenaHead m_arena;
     Uint32 m_curr_op_ptr_i;
     SchemaOp_head m_op_list;

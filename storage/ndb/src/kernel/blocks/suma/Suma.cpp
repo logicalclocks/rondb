@@ -3056,20 +3056,6 @@ void Suma::sendDIGETNODESREQ(Signal *signal, Uint32 synPtrI, Uint32 tableId,
     Uint32 nodeCount = (conf->reqinfo & 0xFF) + 1;
     ndbrequire(errCode == 0);
 
-    if ((ptr.p->m_requestInfo & SubSyncReq::LM_Exclusive) &&
-        !(ptr.p->m_requestInfo & SubSyncReq::ReorgDelete) &&
-        !c_alive_nodes.get(nodeId)) {
-      /**
-       * Copy phase of a table reorg. Every node scans only the fragments it
-       * is primary for, so no node would scan this one and its rows would be
-       * lost at commit. Fail the copy with a retryable error. The delete phase
-       * runs after commit, where an error is not allowed.
-       */
-      jam();
-      ptr.p->completeScan(signal, 786);
-      return;
-    }
-
     {
       LocalSyncRecordBuffer fragBuf(c_dataBufferPool, ptr.p->m_fragments);
 
