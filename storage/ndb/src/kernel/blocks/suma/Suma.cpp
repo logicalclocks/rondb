@@ -390,6 +390,7 @@ void Suma::execREAD_CONFIG_REQ(Signal *signal) {
   m_gcp_complete_rep_count = 0;
   m_fully_buffering_after_gci = 0;
   m_max_fully_acked_gci = UINT64_MAX;
+  m_buffered_after_gci = 0;
   m_missing_data = false;
 
   c_startup.m_wait_handover = false;
@@ -1854,9 +1855,18 @@ Suma::execNODE_FAILREP(Signal* signal)
 
   if (c_nodes_in_nodegroup_mask.overlaps(failed)) {
     Bucket_mask resend_buckets;
+    Bucket_mask prev_node_buckets;
     for (Uint32 i = 0; i < c_no_of_buckets; i++) {
-      if (m_active_buckets.get(i))
+      const bool prev_node_failed = c_buckets[i].m_prev_node != 0 &&
+                                    !tmp.get(c_buckets[i].m_prev_node);
+      if (m_active_buckets.get(i)) {
+        if (prev_node_failed) {
+          jam();
+          jamData(Uint16(i));
+          prev_node_buckets.set(i);
+        }
         continue;
+      }
       jam();
       jamData(Uint16(i));
       if (m_switchover_buckets.get(i)) {
@@ -1866,6 +1876,10 @@ Suma::execNODE_FAILREP(Signal* signal)
           m_active_buckets.set(i);
           m_switchover_buckets.clear(i);
           g_eventLogger->info("aborting handover");
+          if (prev_node_failed) {
+            jam();
+            prev_node_buckets.set(i);
+          }
         } else if (state & Bucket::BUCKET_STARTING) {
           progError(__LINE__, NDBD_EXIT_SYSTEM_ERROR,
                     "Nodefailure during SUMA takeover");
@@ -1878,18 +1892,20 @@ Suma::execNODE_FAILREP(Signal* signal)
           int rsp_node = get_responsible_node(i, tmp);
           ndbrequire(rsp_node == getOwnNodeId() ||
                      rsp_node == c_buckets[i].m_switchover_node);
-          // Calculate m_max_fully_acked_gci for start_resend
           resend_buckets.set(i);
-          if (c_buckets[i].m_max_acked_gci < m_max_fully_acked_gci) {
-            m_max_fully_acked_gci = c_buckets[i].m_max_acked_gci;
-          }
         }
       } else if (get_responsible_node(i, tmp) == getOwnNodeId()) {
-        // Calculate m_max_fully_acked_gci for start_resend
         resend_buckets.set(i);
-        if (c_buckets[i].m_max_acked_gci < m_max_fully_acked_gci) {
-          m_max_fully_acked_gci = c_buckets[i].m_max_acked_gci;
-        }
+      } else if (prev_node_failed) {
+        jam();
+        prev_node_buckets.set(i);
+      }
+    }
+    // Calculate m_max_fully_acked_gci for the resend
+    for (Uint32 i = 0; i < c_no_of_buckets; i++) {
+      if ((resend_buckets.get(i) || prev_node_buckets.get(i)) &&
+          c_buckets[i].m_max_acked_gci < m_max_fully_acked_gci) {
+        m_max_fully_acked_gci = c_buckets[i].m_max_acked_gci;
       }
     }
     // Start resend
@@ -1905,6 +1921,9 @@ Suma::execNODE_FAILREP(Signal* signal)
         }
 
         start_resend(signal, i);
+      } else if (prev_node_buckets.get(i)) {
+        jam();
+        start_resend_prev_node(signal, i);
       }
     }
   }
@@ -5705,25 +5724,10 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
            */
           jam();
           Bucket *bucket = c_buckets + i;
-          Page_pos pos = bucket->m_buffer_head;
-
-          /**
-           * Initialize the bucket to signal resend that no more
-           * buffering will take place. Buckets are also initialized
-           * when out-of-buffer release completes. Initialized state
-           * prevails until buffering is resumed.
-           */
-          if (!buffering_disabled() && pos.m_page_id != RNIL) {
-            ndbrequire(pos.m_max_gci < gci);
-            Buffer_page *page = c_page_pool.getPtr(pos.m_page_id);
-            page->m_max_gci_hi = (Uint32)(pos.m_max_gci >> 32);
-            page->m_max_gci_lo = (Uint32)(pos.m_max_gci & 0xFFFFFFFF);
-            ndbassert(pos.m_max_gci != 0);
-            page->m_words_used = pos.m_page_pos;
-            page->m_next_page = RNIL;
-            memset(&bucket->m_buffer_head, 0, sizeof(bucket->m_buffer_head));
-            bucket->m_buffer_head.m_page_id = RNIL;
-            bucket->m_buffer_head.m_page_pos = Buffer_page::DATA_WORDS + 1;
+          if (!buffering_disabled() &&
+              bucket->m_buffer_head.m_page_id != RNIL) {
+            ndbrequire(bucket->m_buffer_head.m_max_gci < gci);
+            close_buffer(bucket);
           }
 
           m_active_buckets.set(i);
@@ -6338,9 +6342,25 @@ void Suma::execSUB_GCP_COMPLETE_ACK(Signal *signal) {
     // Ack from other SUMA
     Uint32 nodeId = refToNode(senderRef);
     for (Uint32 i = 0; i < c_no_of_buckets; i++) {
-      if (m_active_buckets.get(i) ||
-          (m_switchover_buckets.get(i) && (check_switchover(i, gci))) ||
-          (!m_switchover_buckets.get(i) && get_responsible_node(i) == nodeId)) {
+      Bucket *bucket = c_buckets + i;
+      if (bucket->m_prev_node != 0) {
+        jam();
+        /**
+         * The previous node reported the epochs up to the switchover. Only its
+         * acknowledgements tell that the subscribers have got them.
+         */
+        if (bucket->m_prev_node == nodeId) {
+          jam();
+          if (gci > bucket->m_switchover_gci) {
+            jam();
+            bucket->m_prev_node = 0;
+          }
+          release_gci(signal, i, gci);
+        }
+      } else if (m_active_buckets.get(i) ||
+                 (m_switchover_buckets.get(i) && (check_switchover(i, gci))) ||
+                 (!m_switchover_buckets.get(i) &&
+                  get_responsible_node(i) == nodeId)) {
         release_gci(signal, i, gci);
       }
     }
@@ -6968,6 +6988,7 @@ void Suma::execSUMA_HANDOVER_REQ(Signal *signal) {
         c_buckets[i].m_switchover_gci = (Uint64(start_gci) << 32) - 1;
         c_buckets[i].m_state |= Bucket::BUCKET_SHUTDOWN_TO;
         c_buckets[i].m_switchover_node = nodeId;
+        c_buckets[i].m_prev_node = nodeId;
         g_eventLogger->info("prepare to takeover bucket: %d", i);
         if (ERROR_INSERTED(13056)) {
           CLEAR_ERROR_INSERT_VALUE;
@@ -7040,8 +7061,11 @@ void Suma::execSUMA_HANDOVER_CONF(Signal *signal) {
         // We should run this bucket, but _nodeId_ is
         c_buckets[i].m_switchover_gci = (Uint64(gci) << 32) - 1;
         c_buckets[i].m_state |= Bucket::BUCKET_STARTING;
+        c_buckets[i].m_prev_node = nodeId;
       }
     }
+    // The triggers of all subscriptions were created before the handover
+    m_buffered_after_gci = MAX(m_max_seen_gci, m_last_complete_gci);
 
     char buf[255];
     tmp.getText(buf);
@@ -7281,6 +7305,7 @@ void Suma::out_of_buffer_release(Signal *signal, Uint32 buck) {
   m_fully_buffering_after_gci = m_max_seen_gci > m_last_complete_gci
                                     ? m_max_seen_gci
                                     : m_last_complete_gci;
+  m_buffered_after_gci = m_fully_buffering_after_gci;
 
   for (Uint32 i = 0; i < c_no_of_buckets; i++) {
     bucket = c_buckets + i;
@@ -7293,8 +7318,12 @@ void Suma::out_of_buffer_release(Signal *signal, Uint32 buck) {
      * event stream with partially buffered epoch. Therefore, we move
      * the buckets' m_max_acked_gci to m_fully_buffering_after_gci
      * s.t., X, mentioned above, becomes the lowest resendable epoch.
+     * start_resend_prev_node() needs the epoch that was acknowledged.
      */
-    bucket->m_max_acked_gci = m_fully_buffering_after_gci;
+    if (bucket->m_prev_node == 0) {
+      jam();
+      bucket->m_max_acked_gci = m_fully_buffering_after_gci;
+    }
   }
 
   g_eventLogger->info(
@@ -7997,6 +8026,24 @@ bool Suma::normal_resendable() const {
 
 static Uint32 g_cnt = 0;
 
+/**
+ * Tell the resend that nothing more will be buffered in the bucket. The bucket
+ * gets the same state as after an out of buffer release. It lasts until
+ * something is buffered again.
+ */
+void Suma::close_buffer(Bucket *bucket) {
+  const Page_pos pos = bucket->m_buffer_head;
+  Buffer_page *page = c_page_pool.getPtr(pos.m_page_id);
+  page->m_max_gci_hi = (Uint32)(pos.m_max_gci >> 32);
+  page->m_max_gci_lo = (Uint32)(pos.m_max_gci & 0xFFFFFFFF);
+  ndbassert(pos.m_max_gci != 0);
+  page->m_words_used = pos.m_page_pos;
+  page->m_next_page = RNIL;
+  memset(&bucket->m_buffer_head, 0, sizeof(bucket->m_buffer_head));
+  bucket->m_buffer_head.m_page_id = RNIL;
+  bucket->m_buffer_head.m_page_pos = Buffer_page::DATA_WORDS + 1;
+}
+
 void Suma::start_resend(Signal *signal, Uint32 buck) {
   jam();
   g_eventLogger->info("start_resend(%d,", buck);
@@ -8007,6 +8054,7 @@ void Suma::start_resend(Signal *signal, Uint32 buck) {
   ndbrequire(buck < NO_OF_BUCKETS);
   Bucket* bucket = c_buckets + buck;
   jam();
+  bucket->m_prev_node = 0;
   Page_pos pos= bucket->m_buffer_head;
 
   if (normal_resendable() && pos.m_page_id == RNIL) {
@@ -8059,16 +8107,7 @@ void Suma::start_resend(Signal *signal, Uint32 buck) {
   // an out of buffer release handling, do not start resending.
   if (unlikely(!normal_resendable())) {
     jam();
-    // Gap in the event stream
-    m_missing_data = true;
-
-    // Inform the incident to the users
-    signal->theData[0] = NDB_LE_SubscriptionStatus;
-    signal->theData[1] = 2;  // INCONSISTENT;
-    signal->theData[2] = 0;  // Not used
-    signal->theData[3] = (Uint32)resend_start_gci;
-    signal->theData[4] = (Uint32)(resend_start_gci >> 32);
-    sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 5, JBB);
+    report_missing_data(signal, resend_start_gci);
 
     g_eventLogger->info(
         "SUMA Gap in the event stream. No need to start "
@@ -8082,12 +8121,88 @@ void Suma::start_resend(Signal *signal, Uint32 buck) {
 
   // Start resending from resend_start_gci to m_max_seen_gci, which is
   // the switchover_gci where resend ends and forwarding starts.
+  send_resend_bucket(signal, buck, m_max_seen_gci);
+
+  ndbrequire(m_max_seen_gci >= resend_start_gci);
+}
+
+/**
+ * The node that handed over the bucket to this node has failed, and the
+ * subscribers had not acknowledged all its epochs. What was still on its way
+ * to them is lost with that node, so this node resends those epochs. It serves
+ * the bucket already: it sends new changes at once and does not buffer them.
+ *
+ * If this node has handed over the bucket in the meantime, it buffers for the
+ * next node and cannot resend. Then the subscribers are told that changes can
+ * be missing.
+ */
+void Suma::start_resend_prev_node(Signal *signal, Uint32 buck) {
+  jam();
+  Bucket *bucket = c_buckets + buck;
+  const Page_pos pos = bucket->m_buffer_head;
+  const Uint64 max_acked = bucket->m_max_acked_gci;
+  bucket->m_prev_node = 0;
+
+  if (c_subscriber_nodes.isclear()) {
+    jam();
+    return;
+  }
+
+  if (!m_active_buckets.get(buck) || buffering_disabled() ||
+      max_acked < m_buffered_after_gci) {
+    jam();
+    g_eventLogger->info(
+        "SUMA Gap in the event stream. The unacknowledged epochs of bucket %u "
+        "cannot all be resent. Bucket's max_acked_gci %u/%u "
+        "buffered after gci %u/%u",
+        buck, Uint32(max_acked >> 32), Uint32(max_acked),
+        Uint32(m_buffered_after_gci >> 32), Uint32(m_buffered_after_gci));
+    report_missing_data(signal, max_acked + 1);
+    return;
+  }
+
+  if (pos.m_page_id == RNIL || pos.m_max_gci <= max_acked) {
+    jam();
+    return;
+  }
+  g_cnt = 0;
+  close_buffer(bucket);
+  send_resend_bucket(signal, buck, pos.m_max_gci);
+}
+
+/**
+ * Tell the subscribers that changes can be missing from epoch gci on. They act
+ * on it when they get an epoch that is marked and complete, so the mark stays
+ * until the first epoch that is reported for all the buckets.
+ */
+void Suma::report_missing_data(Signal *signal, Uint64 gci) {
+  m_missing_data = true;
+  if (!buffering_disabled()) {
+    jam();
+    m_fully_buffering_after_gci = MAX(m_max_seen_gci, m_last_complete_gci);
+  }
+
+  signal->theData[0] = NDB_LE_SubscriptionStatus;
+  signal->theData[1] = 2;  // INCONSISTENT;
+  signal->theData[2] = 0;  // Not used
+  signal->theData[3] = (Uint32)gci;
+  signal->theData[4] = (Uint32)(gci >> 32);
+  sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 5, JBB);
+}
+
+/**
+ * Resend the buffered epochs of the bucket that are not acknowledged. end_gci,
+ * the last of them, is only logged.
+ */
+void Suma::send_resend_bucket(Signal *signal, Uint32 buck, Uint64 end_gci) {
+  Bucket *bucket = c_buckets + buck;
+  const Uint64 resend_start_gci = bucket->m_max_acked_gci + 1;
   bucket->m_state |= Bucket::BUCKET_RESEND;
 
   g_eventLogger->info("SUMA Start resending bucket %u from %u/%u to %u/%u ",
                       buck, Uint32(resend_start_gci >> 32),
-                      Uint32(resend_start_gci), Uint32(m_max_seen_gci >> 32),
-                      Uint32(m_max_seen_gci));
+                      Uint32(resend_start_gci), Uint32(end_gci >> 32),
+                      Uint32(end_gci));
 
   signal->theData[0] = SumaContinueB::RESEND_BUCKET;
   signal->theData[1] = buck;
@@ -8097,8 +8212,6 @@ void Suma::start_resend(Signal *signal, Uint32 buck) {
   signal->theData[5] = (Uint32)(resend_start_gci & 0xFFFFFFFF);
   signal->theData[6] = 0;
   sendSignal(reference(), GSN_CONTINUEB, signal, 7, JBB);
-
-  ndbrequire(m_max_seen_gci >= resend_start_gci);
 }
 
 #ifdef ERROR_INSERT
@@ -8143,9 +8256,6 @@ void Suma::resend_bucket(Signal *signal, Uint32 buck, Uint64 min_gci,
    */
   if (unlikely(!normal_resendable())) {
     jam();
-    // Gap in the event stream
-    m_missing_data = true;
-
     // Stop resending
     ndbassert(bucket->m_state & Bucket::BUCKET_RESEND);
     bucket->m_state &= ~(Uint32)Bucket::BUCKET_RESEND;
@@ -8166,14 +8276,7 @@ void Suma::resend_bucket(Signal *signal, Uint32 buck, Uint64 min_gci,
         Uint32(bucket->m_max_acked_gci), (Uint32)(min_gci >> 32),
         (Uint32)(min_gci));
 
-    // Inform the incident
-    signal->theData[0] = NDB_LE_SubscriptionStatus;
-    signal->theData[1] = 2;  // INCONSISTENT;
-    signal->theData[2] = 0;  // Not used
-    signal->theData[3] = (Uint32)(min_gci);
-    signal->theData[4] = (Uint32)(min_gci >> 32);
-    sendSignal(CMVMI_REF, GSN_EVENT_REP, signal, 5, JBB);
-
+    report_missing_data(signal, min_gci);
     return;
   }
 

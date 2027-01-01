@@ -740,6 +740,10 @@ class Suma : public SimulatedBlock {
     Uint16 m_switchover_node;
     Uint16 m_nodes[MAX_REPLICAS];
     Uint16 m_sub_data_stream;
+    // The node that has handed over the bucket to this node, until the
+    // subscribers acknowledge an epoch of that node after the switchover. Then
+    // they have all the epochs that it reported for the bucket.
+    Uint16 m_prev_node;
     Uint32 m_buffer_tail;  // Page
     Uint64 m_switchover_gci;
     Uint64 m_max_acked_gci;
@@ -830,6 +834,9 @@ class Suma : public SimulatedBlock {
   // Minimum of all buckets' m_max_acked_gci
   Uint64 m_max_fully_acked_gci;
 
+  // The buffers can lack changes of this epoch and the ones before it
+  Uint64 m_buffered_after_gci;
+
   // Relevant transitions :
 
   // NORMAL -> CLEAR : m_fully_buffering_after_gci = UINT_MAX64
@@ -849,7 +856,11 @@ class Suma : public SimulatedBlock {
   Uint32 reformat(Signal *signal, LinearSectionPtr ptr[3],
                   const LinearSectionPtr lsptr[3]);
 
+  void close_buffer(Bucket *bucket);
   void start_resend(Signal *, Uint32 bucket);
+  void start_resend_prev_node(Signal *, Uint32 bucket);
+  void send_resend_bucket(Signal *, Uint32 bucket, Uint64 end_gci);
+  void report_missing_data(Signal *, Uint64 gci);
   void resend_bucket(Signal *, Uint32 bucket, Uint64 gci, Uint32 page_pos,
                      Uint64 last_gci);
   void release_gci(Signal *, Uint32 bucket, Uint64 gci);
