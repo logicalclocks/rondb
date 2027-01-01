@@ -2538,8 +2538,8 @@ class Dbdict : public SimulatedBlock {
      * it.
      *
      * m_reorg_delete_after_takeover: this node took the transaction over
-     * from a failed master and runs the pass, see
-     * trans_recover_reorg_delete().
+     * from a failed master and rolls it forward. Set for every such
+     * transaction, also if the old master failed before the pass started.
      */
     Uint32 m_reorg_delete_retries;
     bool m_complete_node_failed;

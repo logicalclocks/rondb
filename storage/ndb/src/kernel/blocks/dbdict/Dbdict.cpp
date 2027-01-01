@@ -22657,6 +22657,12 @@ void Dbdict::check_takeover_replies(Signal *signal) {
       case SchemaTrans::TS_ENDING:
         jam();
         trans_ptr.p->m_master_recovery_state = SchemaTrans::TRS_ROLLFORWARD;
+        /**
+         * Set here and not when the delete pass is resumed: the old master
+         * can have failed before the pass started, this node runs it then
+         * too.
+         */
+        trans_ptr.p->m_reorg_delete_after_takeover = true;
         break;
     }
 
@@ -31004,8 +31010,12 @@ void Dbdict::trans_complete_recv_reply(Signal *signal,
       trans_complete_repeat_reorg_delete(signal, trans_ptr);
       return;
     }
-    trans_ptr.p->m_reorg_delete_retries = 0;
   }
+  /**
+   * The pass is done or given up. A transaction can have one pass per table
+   * (a table with blobs and its blob tables), each has all its repeats.
+   */
+  trans_ptr.p->m_reorg_delete_retries = 0;
 
   bool next = false;
   {
@@ -31122,8 +31132,7 @@ void Dbdict::trans_end_recv_reply(Signal *signal, SchemaTransPtr trans_ptr) {
  * overlap on a node. NodeRecord::takeOverConf of the nodes in m_nodes holds
  * their reports for this transaction.
  *
- * POSTCONDITION: op_ptr is the operation to resume at. If that is a
- * CopyData operation, m_reorg_delete_after_takeover is set.
+ * POSTCONDITION: op_ptr is the operation to resume at.
  */
 void Dbdict::trans_recover_reorg_delete(SchemaTransPtr trans_ptr,
                                         SchemaOpPtr &op_ptr) {
@@ -31131,7 +31140,6 @@ void Dbdict::trans_recover_reorg_delete(SchemaTransPtr trans_ptr,
   if (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo) {
     jam();
     /* Not every survivor has run the pass. It is run now, from this node. */
-    trans_ptr.p->m_reorg_delete_after_takeover = true;
     return;
   }
 
@@ -31179,7 +31187,6 @@ void Dbdict::trans_recover_reorg_delete(SchemaTransPtr trans_ptr,
   g_eventLogger->warning("%s", msg);
   warningEvent("%s", msg);
 
-  trans_ptr.p->m_reorg_delete_after_takeover = true;
   op_ptr = prev_ptr;
 }
 
