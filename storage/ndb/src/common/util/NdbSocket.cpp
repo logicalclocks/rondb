@@ -22,7 +22,8 @@
     Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
-#include <utility>  // std::move
+#include <algorithm>  // std::min
+#include <utility>    // std::move
 
 #include "openssl/err.h"
 #include "openssl/ssl.h"
@@ -221,10 +222,12 @@ void NdbSocket::ssl_close() {
   }
   SSL_free(ssl);
   ssl = nullptr;
+  m_blocked_len = 0;
 }
 
 bool NdbSocket::update_keys(bool req_peer) const {
   if (ssl && (SSL_version(ssl) == TLS1_3_VERSION)) {
+    if (poll_writable(0) <= 0) return false;
     Guard guard(mutex);
     int flag =
         req_peer ? SSL_KEY_UPDATE_REQUESTED : SSL_KEY_UPDATE_NOT_REQUESTED;
@@ -266,6 +269,13 @@ int NdbSocket::ssl_shutdown() const {
   return handle_ssl_error(err, "SSL_shutdown");
 }
 
+/*
+ * SSL_get_error() looks at the error queue of the thread. An error that is left
+ * there, by any use of OpenSSL in the thread, would make a read or write that
+ * has to wait look like a failed connection. So the queue is cleared before
+ * each read and write.
+ */
+
 ssize_t NdbSocket::ssl_recv(char *buf, size_t len) const {
   bool r;
   size_t nread = 0;
@@ -279,6 +289,7 @@ ssize_t NdbSocket::ssl_recv(char *buf, size_t len) const {
       NdbMutex_Unlock(mutex);
       return 0;
     }
+    ERR_clear_error();
     r = SSL_read_ex(ssl, buf, len, &nread);
     if (r) {
       NdbMutex_Unlock(mutex);
@@ -302,6 +313,7 @@ ssize_t NdbSocket::ssl_peek(char *buf, size_t len) const {
                  SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN))
       return 0;
 
+    ERR_clear_error();
     r = SSL_peek_ex(ssl, buf, len, &nread);
     if (r) return nread;
     err = SSL_get_error(ssl, r);
@@ -324,11 +336,14 @@ ssize_t NdbSocket::ssl_send(const char *buf, size_t len) const {
       NdbMutex_Unlock(mutex);
       return -1;
     }
+    ERR_clear_error();
     if (SSL_write_ex(ssl, buf, len, &nwrite)) {
+      m_blocked_len = 0;
       NdbMutex_Unlock(mutex);
       return nwrite;
     }
     err = SSL_get_error(ssl, 0);
+    m_blocked_len = (err == SSL_ERROR_WANT_WRITE) ? len : 0;
     NdbMutex_Unlock(mutex);
   }
 
@@ -353,37 +368,53 @@ int NdbSocket::ssl_shutdown() const { return -1; }
  * writev()
  */
 
-/* MaxTlsRecord is set to some small amount less than 16KB.
+/* MaxTlsRecord is the most data that fits into one TLS record. A write of more
+   than that sends just one record, see SSL_MODE_ENABLE_PARTIAL_WRITE.
+
+   MaxPackedRecord is the size of a record packed from several buffers. It is
+   set to some small amount less than 16KB.
 
    MaxSingleBuffer is set to some size point where a record is so large that
    it is not worth the cost of the in-memory copy to 'pack' it.
    12KB here is just a guess.
 */
-static constexpr const int MaxTlsRecord = 16000;
+static constexpr size_t MaxTlsRecord = 16 * 1024;
+static constexpr size_t MaxPackedRecord = 16000;
 static constexpr size_t MaxSingleBuffer = 12 * 1024;
 
-static_assert(MaxSingleBuffer <= MaxTlsRecord);
-
+/* OpenSSL requires that a write which returned TLS_BUSY_TRY_AGAIN is tried
+   again with at least as many bytes. The caller still has all these bytes, but
+   may have divided them into other buffers before the retry. The size of a new
+   write depends on the first buffer, so a retry could become too short. Thus a
+   retry offers exactly as many bytes as the write that was blocked.
+*/
 ssize_t NdbSocket::ssl_writev(const struct iovec *vec, int nvec) const {
   if (unlikely(nvec <= 0)) return 0;
 
-  if (nvec == 1 || vec[0].iov_len > MaxSingleBuffer) {
-    return ssl_send((const char *)vec[0].iov_base, vec[0].iov_len);
+  const size_t first_len = vec[0].iov_len;
+  size_t write_len;
+  if (unlikely(m_blocked_len > 0))
+    write_len = std::min(m_blocked_len, MaxTlsRecord);
+  else if (first_len > MaxSingleBuffer)
+    write_len = std::min(first_len, MaxTlsRecord);
+  else
+    write_len = MaxPackedRecord;
+
+  if (nvec == 1 || first_len >= write_len) {
+    return ssl_send((const char *)vec[0].iov_base,
+                    std::min(first_len, write_len));
   } else {
     // Pack iovec's into buff[], first iovec will always fit.
     char buff[MaxTlsRecord];
-    size_t buff_len = vec[0].iov_len;
+    size_t buff_len = first_len;
     memcpy(buff, vec[0].iov_base, buff_len);
 
     // Pack more iovec's into remaining buff[] space
-    for (int i = 1; i < nvec && buff_len < MaxTlsRecord; i++) {
-      const struct iovec &v = vec[i];
-      size_t cpy_len = v.iov_len;
-      if (buff_len + cpy_len > MaxTlsRecord) {
-        // Do a partial copy of last iovec[]
-        cpy_len = MaxTlsRecord - buff_len;
-      }
-      memcpy(buff + buff_len, v.iov_base, cpy_len);
+    for (int i = 1; i < nvec && buff_len < write_len; i++) {
+      // Do a partial copy of last iovec[]
+      const size_t cpy_len =
+          std::min(size_t(vec[i].iov_len), write_len - buff_len);
+      memcpy(buff + buff_len, vec[i].iov_base, cpy_len);
       buff_len += cpy_len;
     }
     return ssl_send(buff, buff_len);

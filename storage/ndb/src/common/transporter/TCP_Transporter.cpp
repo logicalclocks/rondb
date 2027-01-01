@@ -302,9 +302,19 @@ bool TCP_Transporter::doSend(bool need_wakeup [[maybe_unused]]) {
         require(false);
       }
     }
+    if (unlikely(m_key_update_due) && !m_write_blocked &&
+        theSocket.has_tls()) {
+      // Send no more until the socket has room for the key update, as if it were
+      // full. Otherwise a busy connection could put the update off for ever.
+      if (!send_is_possible(0)) break;
+      theSocket.update_keys();
+      m_key_update_due = false;
+    }
     errno = 0;
     int nBytesSent = (int)theSocket.writev(iov + pos, iovcnt);
     assert(nBytesSent <= (int)remain);
+
+    m_write_blocked = (nBytesSent == TLS_BUSY_TRY_AGAIN);
 
     if (checksumUsed && check_send_checksum) {
       /* Add + check sent into current state */
@@ -392,9 +402,7 @@ bool TCP_Transporter::doSend(bool need_wakeup [[maybe_unused]]) {
   m_bytes_sent += sum_sent;
   bool rotateBitPost = ((m_bytes_sent & keyRotateBit) == keyRotateBit);
 
-  if (rotateBitPost != rotateBitPre) {
-    theSocket.update_keys();
-  }
+  if (rotateBitPost != rotateBitPre) m_key_update_due = true;
 
   if (sendCount >= reportFreq) {
     get_callback_obj()->reportSendLen(remoteNodeId, sendCount, sendSize);
