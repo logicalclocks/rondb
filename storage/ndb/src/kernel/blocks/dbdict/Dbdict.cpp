@@ -210,26 +210,60 @@ static Uint32 create_obj_inc_schema_version(Uint32 old) {
   return (old + 0x00000001) & 0x00FFFFFF;
 }
 
+/**
+ * ALTER DATABASE set the version in the schema file entry to 0 before
+ * databases got a new version in each ALTER. Rolling back such an entry at
+ * restart decremented it to 0xFF000000. Neither value says which definition
+ * the entry stands for.
+ */
+static bool isUnknownDatabaseVersion(Uint32 version) {
+  return version == 0 || version == 0xFF000000;
+}
+
+// Like alter_obj_inc_schema_version(), but never an unknown version
+static Uint32 alter_database_inc_schema_version(Uint32 old) {
+  const Uint32 version = alter_obj_inc_schema_version(old);
+  return isUnknownDatabaseVersion(version) ? 0x01000000 : version;
+}
+
 static const Uint32 SuspectGETTABINFOREQMillis = 5000;
 
 /**
- * Read the TableVersion stored in a packed table definition.
+ * Get the property that holds the version in a packed definition.
  *
- * @param src      first word of the DictTabInfo properties (after the page
+ * @return false for the types that cannot be altered
+ */
+static bool getPackedVersionKey(Uint32 tableType, Uint32 *key) {
+  if (DictTabInfo::isTable(tableType) || DictTabInfo::isIndex(tableType)) {
+    *key = DictTabInfo::TableVersion;
+    return true;
+  }
+  if (DictTabInfo::isDatabase(tableType)) {
+    *key = DictDatabaseInfo::DatabaseVersion;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Read the version stored in a packed definition.
+ *
+ * @param src      first word of the packed properties (after the page
  *                 header)
  * @param len      number of words that belong to the definition
+ * @param key      property to read, see getPackedVersionKey()
  * @param version  set if and only if the function returns true
- * @return true if the definition contains a TableVersion property
+ * @return true if the definition contains the property
  *
  * Reads at most len words from src. The reader checks every access against
  * len, so a damaged or truncated definition ends the search and cannot make
  * it read outside the buffer.
  */
-static bool getPackedTableVersion(const Uint32 *src, Uint32 len,
-                                  Uint32 *version) {
+static bool getPackedVersion(const Uint32 *src, Uint32 len, Uint32 key,
+                             Uint32 *version) {
   SimplePropertiesLinearReader it(src, len);
   for (bool more = it.first(); more; more = it.next()) {
-    if (it.getKey() == DictTabInfo::TableVersion &&
+    if (it.getKey() == key &&
         it.getValueType() == SimpleProperties::Uint32Value) {
       *version = it.getUint32();
       return true;
@@ -5406,6 +5440,10 @@ void Dbdict::restartCreateObj_readFile(Signal *signal, Uint32 tableId) {
  *    file entry. If this node fails before its restart is complete, it
  *    starts over from the same files and takes the same decision.
  *
+ *    The same holds for a database, but that is read in the pass that
+ *    creates what this node had when it stopped. The object is skipped there
+ *    and CREATE_NEW_PASS creates it with the definition from the master.
+ *
  *    The DICT master of a system restart has no other node to ask. It uses
  *    the committed file, but says so.
  *
@@ -5420,8 +5458,8 @@ void Dbdict::restartCreateObj_readConf(Signal *signal, Uint32 callbackData,
   const Uint32 tableId = callbackData;
   const bool readable = (returnCode == 0);
   const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
-  const bool versioned = DictTabInfo::isTable(entry.m_tableType) ||
-                         DictTabInfo::isIndex(entry.m_tableType);
+  Uint32 versionKey = 0;
+  const bool versioned = getPackedVersionKey(entry.m_tableType, &versionKey);
 
   Uint32 fileVersion = 0;
   bool hasVersion = false;
@@ -5429,13 +5467,17 @@ void Dbdict::restartCreateObj_readConf(Signal *signal, Uint32 callbackData,
     jam();
     PageRecordPtr pageRecPtr;
     c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
-    hasVersion =
-        getPackedTableVersion(pageRecPtr.p->word + ZPAGE_HEADER_SIZE,
-                              c_readTableRecord.no_of_words, &fileVersion);
+    hasVersion = getPackedVersion(pageRecPtr.p->word + ZPAGE_HEADER_SIZE,
+                                  c_readTableRecord.no_of_words, versionKey,
+                                  &fileVersion);
   }
+  // Nothing to compare with, the committed file is the best there is
+  const bool anyVersion =
+      !versioned || (DictTabInfo::isDatabase(entry.m_tableType) &&
+                     isUnknownDatabaseVersion(entry.m_tableVersion));
   const bool usable =
       readable &&
-      (!versioned || (hasVersion && fileVersion == entry.m_tableVersion));
+      (anyVersion || (hasVersion && fileVersion == entry.m_tableVersion));
 
   switch (c_restartRecord.m_file_step) {
     case RestartRecord::TRY_COMMITTED_FILE:
@@ -5517,6 +5559,15 @@ void Dbdict::restartCreateObj_noFile(Signal *signal, Uint32 tableId) {
         tableId, fileVersionText, entry.m_tableVersion, c_masterNodeId);
     g_eventLogger->warning("%s", msg);
     warningEvent("%s", msg);
+    if (c_restartRecord.m_pass <= CREATE_OLD_PASS) {
+      jam();
+      ndbrequire(DictTabInfo::isDatabase(entry.m_tableType));
+      getTableEntry(&c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE], tableId)
+          ->init();
+      c_restartRecord.activeTable++;
+      checkSchemaStatus(signal);
+      return;
+    }
     restartCreateObj(signal, tableId, &entry, false);
     return;
   }
@@ -34034,6 +34085,11 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     jam();
     impl_req->databaseId = c_restartRecord.activeTable;
     impl_req->databaseVersion = c_restartRecord.m_entry.m_tableVersion;
+    if (isUnknownDatabaseVersion(impl_req->databaseVersion)) {
+      jam();
+      // The definition still has the version from CREATE DATABASE
+      impl_req->databaseVersion = db.DatabaseVersion;
+    }
   }
   ndbassert(db.DatabaseType == DictTabInfo::Database);
   db_ptr.p->key = impl_req->databaseId;
@@ -34060,7 +34116,10 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     SchemaFile::TableEntry te;
     te.init();
     te.m_tableState = SchemaFile::SF_CREATE;
-    te.m_tableVersion = db_ptr.p->m_version;
+    // Keep an unknown version, the entry must stay equal to the master's
+    te.m_tableVersion = op_ptr.p->m_restart
+                            ? c_restartRecord.m_entry.m_tableVersion
+                            : db_ptr.p->m_version;
     te.m_tableType = db_ptr.p->m_type;
     te.m_info_words = objInfoPtr.sz;
     te.m_gcp = 0;
@@ -34232,7 +34291,7 @@ Dbdict::createDb_local(Signal* signal,
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = 0;
   req->inMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   req->diskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
@@ -34268,7 +34327,7 @@ Dbdict::execCREATE_DB_CONF(Signal *signal) {
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = db_ptr.p->key;
-    req->databaseVersion = db_ptr.p->m_version;
+    req->databaseVersion = db_ptr.p->externalVersion();
     req->requestType = 0;
     req->inMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
     req->diskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
@@ -34709,7 +34768,7 @@ Dbdict::createDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
     lsPtr[0].sz = (db_name_len + 4) / 4;
     CreateDatabaseRep* rep = (CreateDatabaseRep*)signal->getDataPtrSend();
     rep->databaseId = db_ptr.p->key;
-    rep->databaseVersion = db_ptr.p->m_version;
+    rep->databaseVersion = db_ptr.p->externalVersion();
     rep->databaseNameLen = db_name_len;
     for (Uint32 node_id = 1; node_id < MAX_NODES; node_id++) {
       const NodeInfo *nodeInfo = &getNodeInfo(node_id);
@@ -34874,51 +34933,53 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
                            SchemaOpPtr op_ptr,
                            SectionHandle& handle, ErrorInfo& error) {
   jam();
-  (void)handle;
   D("dropDatabase_parse");
   DropDatabaseRecPtr dropDbPtr;
   getOpRec(op_ptr, dropDbPtr);
   DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
 
-  SegmentedSectionPtr objInfoPtr;
-  {
+  /* restartDropObj() sets the id and has no section with a name */
+  const bool by_id = (op_ptr.p->m_restart != 0);
+  bool is_user = false;
+  if (!by_id) {
+    jam();
+    SegmentedSectionPtr objInfoPtr;
     bool ok = handle.getSection(objInfoPtr, 0);
     if (!ok) {
       jam();
       setError(error, CreateTableRef::InvalidFormat, __LINE__);
       return;
     }
+    SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
+    DictDatabaseInfo::Database db;
+    db.init();
+    SimpleProperties::UnpackStatus status =
+      SimpleProperties::unpack(it,
+                               &db,
+                               DictDatabaseInfo::Mapping,
+                               DictDatabaseInfo::MappingSize);
+    if (status != SimpleProperties::Eof) {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return;
+    }
+    /* is_user travels in the packed properties, see createDatabase_parse */
+    is_user = db.IsUser;
+    if (is_user) {
+      memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
+      db.DatabaseName[0] = '$';
+    }
+    Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
+    Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
+    DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
+    if (obj_ptr == nullptr) {
+      jam();
+      setError(error, DropTableRef::NoSuchTable, __LINE__);
+      return;
+    }
+    impl_req->databaseId = obj_ptr->m_id;
   }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
-  DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it,
-                             &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-  if (status != SimpleProperties::Eof) {
-    jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
-    return;
-  }
-  /* is_user travels in the packed properties, see createDatabase_parse */
-  bool is_user = db.IsUser;
-  if (is_user) {
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
-  }
-  Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-  Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-  DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
-  if (obj_ptr == nullptr) {
-    jam();
-    setError(error, DropTableRef::NoSuchTable, __LINE__);
-    return;
-  }
-  Uint32 databaseId = obj_ptr->m_id;
-  impl_req->databaseId = databaseId;
-  getOpRec(op_ptr, dropDbPtr);
+  const Uint32 databaseId = impl_req->databaseId;
   ndbrequire(databaseId < c_noOfMetaTables);
 
   SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
@@ -34935,12 +34996,12 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  if (db_ptr.p->m_is_user != is_user) {
+  if (!by_id && db_ptr.p->m_is_user != is_user) {
     jam();
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  impl_req->databaseVersion = db_ptr.p->m_version;
+  impl_req->databaseVersion = db_ptr.p->externalVersion();
   if (check_write_obj(impl_req->databaseId,
                       trans_ptr.p->m_transId,
                       SchemaFile::SF_DROP, error)) {
@@ -35064,7 +35125,7 @@ void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::PREPARE_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -35109,7 +35170,7 @@ Dbdict::send_disconnect_table_database(Signal *signal,
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::PREPARE_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -35204,7 +35265,7 @@ void Dbdict::dropDb_local(Signal* signal, SchemaOpPtr op_ptr) {
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::COMMIT_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBLQH_REF, GSN_DROP_DB_REQ, signal,
@@ -35257,7 +35318,7 @@ void Dbdict::dropDb_completeBlock(Signal *signal, Uint32 senderData) {
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = db_ptr.p->key;
-    req->databaseVersion = db_ptr.p->m_version;
+    req->databaseVersion = db_ptr.p->externalVersion();
     req->requestType = DropDbReq::COMMIT_DROP;
     req->isUser = db_ptr.p->m_is_user;
     sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -35307,7 +35368,7 @@ void Dbdict::dropDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
     lsPtr[0].sz = (db_name_len + 4) / 4;
     DropDatabaseRep* rep = (DropDatabaseRep*)signal->getDataPtrSend();
     rep->databaseId = db_ptr.p->key;
-    rep->databaseVersion = db_ptr.p->m_version;
+    rep->databaseVersion = db_ptr.p->externalVersion();
     rep->databaseNameLen = db_name_len;
     for (Uint32 node_id = 1; node_id < MAX_NODES; node_id++) {
       const NodeInfo *nodeInfo = &getNodeInfo(node_id);
@@ -35562,7 +35623,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  impl_req->databaseVersion = db_ptr.p->m_version;
+  impl_req->databaseVersion = db_ptr.p->externalVersion();
   if (check_write_obj(impl_req->databaseId,
                       trans_ptr.p->m_transId,
                       SchemaFile::SF_ALTER, error)) {
@@ -35682,7 +35743,27 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
     alter_db_ptr.p->m_table_id_check = db_ptr.p->m_table_id_check;
     alter_db_ptr.p->m_name = db_ptr.p->m_name;
     alter_db_ptr.p->key = db_ptr.p->key;
-    alter_db_ptr.p->m_version = db_ptr.p->m_version;
+    /**
+     * Each ALTER gives the definition a new version, so that a restart can
+     * tell the committed file from the pending one. All nodes use the
+     * version that the master packs into the definition.
+     *
+     * A master without this change sends the version it has. The entry gets
+     * an unknown version then, as it does in that master.
+     */
+    Uint32 entryVersion;
+    if (master) {
+      jam();
+      alter_db_ptr.p->m_version =
+          alter_database_inc_schema_version(db_ptr.p->m_version);
+      entryVersion = alter_db_ptr.p->m_version;
+    } else {
+      jam();
+      alter_db_ptr.p->m_version = db.DatabaseVersion;
+      entryVersion = (db.DatabaseVersion != db_ptr.p->m_version)
+                         ? db.DatabaseVersion
+                         : 0;
+    }
     if (master) {
       jam();
       releaseSections(handle);
@@ -35696,6 +35777,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
       SchemaFile::TableEntry te; te.init();
       te.m_tableState = SchemaFile::SF_ALTER;
       te.m_transId = trans_ptr.p->m_transId;
+      te.m_tableVersion = entryVersion;
       te.m_tableType = db_ptr.p->m_type;
       te.m_info_words = objInfoPtr.sz;
       te.m_gcp = 0;
@@ -35805,7 +35887,7 @@ void Dbdict::alterDatabase_prepare(Signal* signal, SchemaOpPtr op_ptr) {
   const OpSection& tabInfoSec =
     getOpSection(op_ptr, AlterDatabaseReq::DICT_TAB_INFO);
   writeTableFile(signal, op_ptr, alterDbPtr.p->m_request.databaseId,
-                 tabInfoSec, &cb);
+                 tabInfoSec, &cb, PENDING_TABLE_FILE);
 }
 
 void
@@ -35819,6 +35901,14 @@ Dbdict::alterDb_writeTableConf(Signal* signal,
   ndbrequire(findSchemaOp(op_ptr, alterDbPtr, op_key));
   D("alterDb_writeTableConf");
   DEB_QUOTAS(("alterDb_writeTableConf"));
+  ndbrequire(ret == 0);
+  if (ERROR_INSERTED(6131)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    setError(op_ptr, 9131, __LINE__);
+    sendTransRef(signal, op_ptr);
+    return;
+  }
   sendTransConf(signal, op_ptr);
 }
 
@@ -35849,7 +35939,7 @@ Dbdict::alterDatabase_commit(Signal* signal, SchemaOpPtr op_ptr)
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = alter_db_ptr.p->key;
-  req->databaseVersion = alter_db_ptr.p->m_version;
+  req->databaseVersion = alter_db_ptr.p->externalVersion();
   req->requestType = 0;
   req->inMemorySizeMB = (Uint32)(alter_db_ptr.p->m_in_memory_size);
   req->diskSpaceSizeGB = (Uint32)(alter_db_ptr.p->m_disk_space_size);
@@ -35893,7 +35983,7 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = alter_db_ptr.p->key;
-    req->databaseVersion = alter_db_ptr.p->m_version;
+    req->databaseVersion = alter_db_ptr.p->externalVersion();
     req->requestType = 0;
     req->inMemorySizeMB = (Uint32)(alter_db_ptr.p->m_in_memory_size);
     req->diskSpaceSizeGB = (Uint32)(alter_db_ptr.p->m_disk_space_size);
@@ -35932,6 +36022,8 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
     alter_db_ptr.p->m_max_parallel_transactions;
   db_ptr.p->m_max_parallel_complex_queries =
     alter_db_ptr.p->m_max_parallel_complex_queries;
+
+  db_ptr.p->m_version = alter_db_ptr.p->m_version;
 
   c_database_pool.release(alter_db_ptr);
   db_ptr.p->m_alter_db_ref = RNIL;
@@ -35972,6 +36064,30 @@ Dbdict::alterDatabase_complete(Signal* signal, SchemaOpPtr op_ptr)
   jam();
   D("alterDatabase_complete");
   DEB_QUOTAS(("alterDb_complete"));
+  AlterDatabaseRecPtr alterDbPtr;
+  getOpRec(op_ptr, alterDbPtr);
+
+  // The new definition becomes the committed one, see alterTable_complete()
+  Callback cb;
+  cb.m_callbackData = op_ptr.p->op_key;
+  cb.m_callbackFunction = safe_cast(&Dbdict::alterDb_completeFileWritten);
+
+  const OpSection& tabInfoSec =
+    getOpSection(op_ptr, AlterDatabaseReq::DICT_TAB_INFO);
+  writeTableFile(signal, op_ptr, alterDbPtr.p->m_request.databaseId,
+                 tabInfoSec, &cb);
+}
+
+void
+Dbdict::alterDb_completeFileWritten(Signal* signal,
+                                    Uint32 op_key,
+                                    Uint32 ret)
+{
+  jam();
+  ndbrequire(ret == 0);
+  SchemaOpPtr op_ptr;
+  AlterDatabaseRecPtr alterDbPtr;
+  ndbrequire(findSchemaOp(op_ptr, alterDbPtr, op_key));
   sendTransConf(signal, op_ptr);
 }
 
@@ -35985,59 +36101,39 @@ Dbdict::alterDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr)
   const Uint32 databaseId = impl_req->databaseId;
   D("alterDatabase_abortParse" << V(databaseId) << *op_ptr.p);
 
-
-  do {
-    if (alterDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no database allocated");
-      break;
-    }
+  /**
+   * The link to the object is set before the pending record is seized. An
+   * operation without it has nothing to release, the pending record then
+   * belongs to an earlier ALTER of the same transaction.
+   */
+  if (hasDictObject(op_ptr)) {
+    jam();
+    unlinkDictObject(op_ptr);
 
     DatabasePtr db_ptr;
     bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
+    ndbrequire(ok);
     if (db_ptr.p->m_alter_db_ref != RNIL) {
+      jam();
       DatabasePtr alter_db_ptr;
       alter_db_ptr.i = db_ptr.p->m_alter_db_ref;
       c_database_pool.getPtr(alter_db_ptr);
       c_database_pool.release(alter_db_ptr);
       db_ptr.p->m_alter_db_ref = RNIL;
     }
-  } while (0);
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::alterDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  AlterDatabaseRecPtr alterDbPtr;
-  getOpRec(op_ptr, alterDbPtr);
-  const AlterDatabaseReq* impl_req = &alterDbPtr.p->m_request;
   D("alterDatabase_abortPrepare" << *op_ptr.p);
-
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
-  ndbrequire(ok);
-
-  if (db_ptr.p->m_alter_db_ref != RNIL) {
-    DatabasePtr alter_db_ptr;
-    alter_db_ptr.i = db_ptr.p->m_alter_db_ref;
-    c_database_pool.getPtr(alter_db_ptr);
-    db_ptr.p->m_alter_db_ref = RNIL;
-  }
+  /**
+   * Prepare has only written the pending file, which nothing reads unless
+   * the schema file says that the ALTER was committed. The pending record is
+   * released in alterDatabase_abortParse().
+   */
+  sendTransConf(signal, op_ptr);
 }
 
 // MODULE: Get Database Quotas
@@ -36152,7 +36248,7 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
   conf->senderRef = reference();
   conf->clientData = req->senderData;
   conf->databaseId = db_ptr.p->key;
-  conf->databaseVersion = db_ptr.p->m_version;
+  conf->databaseVersion = db_ptr.p->externalVersion();
   conf->InMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   conf->DiskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
   conf->RatePerSec = db_ptr.p->m_rate_per_sec;
@@ -36221,7 +36317,7 @@ void Dbdict::execLIST_DATABASE_REQ(Signal *signal) {
   conf->senderRef = reference();
   conf->clientData = req->senderData;
   conf->databaseId = db_ptr.p->key;
-  conf->databaseVersion = db_ptr.p->m_version;
+  conf->databaseVersion = db_ptr.p->externalVersion();
   conf->InMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   conf->DiskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
   conf->RatePerSec = db_ptr.p->m_rate_per_sec;

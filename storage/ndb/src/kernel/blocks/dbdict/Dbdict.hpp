@@ -705,11 +705,24 @@ class Dbdict : public SimulatedBlock {
     }
 
     static bool isCompatible(Uint32 type) { return DictTabInfo::isDatabase(type); }
+
+    /**
+     * The version that other blocks and the API nodes see. It is set when
+     * the database is created and an ALTER does not change it: the API nodes
+     * send it with each transaction of a user and DBTC compares it with its
+     * own, a mismatch disables the rate limits of the user.
+     */
+    Uint32 externalVersion() const { return table_version_major(m_version); }
+
     Uint32 key;
     Uint32 m_obj_ptr_i;
     Uint32 m_magic;
 
     Uint32 m_type;
+    /**
+     * As for a table: low 24 bits set by CREATE, top byte incremented by
+     * each ALTER
+     */
     Uint32 m_version;
     Uint32 m_alter_db_ref;
 
@@ -3031,7 +3044,6 @@ class Dbdict : public SimulatedBlock {
     }
 
     bool m_prepared;
-    bool m_abortPrepareDone;
 
     AlterDatabaseReq m_request;
 
@@ -3041,7 +3053,6 @@ class Dbdict : public SimulatedBlock {
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
-      m_abortPrepareDone = false;
     }
 #if defined(VM_TRACE)
     void print(NdbOut&) const;
@@ -3063,6 +3074,7 @@ class Dbdict : public SimulatedBlock {
   void alterDatabase_prepare(Signal*, SchemaOpPtr);
   void alterDatabase_commit(Signal*, SchemaOpPtr);
   void alterDatabase_complete(Signal*, SchemaOpPtr);
+  void alterDb_completeFileWritten(Signal*, Uint32 op_key, Uint32 ret);
   //
   void alterDatabase_abortParse(Signal*, SchemaOpPtr);
   void alterDatabase_abortPrepare(Signal*, SchemaOpPtr);

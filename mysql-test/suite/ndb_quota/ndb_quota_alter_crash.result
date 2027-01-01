@@ -1,0 +1,11 @@
+DATABASE QUOTA SET successfully executed
+# Error insert 6017, ALTER to 4 MByte
+# All data nodes have crashed and are started again
+  InMemorySize = 2 MByte
+# Error insert 6020, ALTER to 6 MByte
+# All data nodes have crashed and are started again
+  InMemorySize = 6 MByte
+# The next ALTER overwrites the pending file, its abort keeps 6 MByte
+# System restart:
+  InMemorySize = 6 MByte
+DATABASE QUOTA DROP successfully executed
