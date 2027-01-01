@@ -1,0 +1,51 @@
+###############################################################################
+# A pushed join that is aborted gives back the scans that DBDIH has counted
+#
+# DBSPJ registers each scan of a child table in DBDIH. When a query was
+# aborted after the registration and before its first fragment, the scan
+# stayed counted. The next reorg of the table waits for such a scan for ever.
+#
+# Error insert 17012 makes DBSPJ run out of memory at exactly that point.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+CREATE TABLE t1 (
+  a INT NOT NULL PRIMARY KEY,
+  b INT NOT NULL,
+  c INT NOT NULL,
+  KEY kb (b)
+) ENGINE=NDB;
+INSERT INTO t1
+  WITH RECURSIVE s (n) AS
+    (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200)
+  SELECT n, n, n FROM s;
+
+CREATE VIEW scan_status AS
+  SELECT * FROM ndbinfo.ndb$table_distribution_status_all;
+
+--echo # The query is a pushed join
+--let $pushed_before = query_get_value(SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+SELECT STRAIGHT_JOIN COUNT(*)
+  FROM t1 x JOIN t1 y FORCE INDEX (kb) ON y.b = x.c
+  WHERE x.a BETWEEN 1 AND 50;
+--let $pushed_after = query_get_value(SHOW SESSION STATUS LIKE 'Ndb_pushed_queries_executed', Value, 1)
+--disable_query_log
+eval SELECT $pushed_after > $pushed_before AS pushed;
+--enable_query_log
+
+--echo # Abort it
+--exec $NDB_MGM -e "all error 17012" >> $NDB_TOOLS_OUTPUT
+--error ER_GET_ERRMSG,ER_GET_TEMPORARY_ERRMSG
+SELECT STRAIGHT_JOIN COUNT(*)
+  FROM t1 x JOIN t1 y FORCE INDEX (kb) ON y.b = x.c
+  WHERE x.a BETWEEN 1 AND 50;
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+
+--echo # No scan of the table or of its index is counted
+--let $wait_condition = SELECT SUM(current_scan_count + scan_count_wait) = 0 FROM test.scan_status WHERE table_id IN (SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t1' OR fq_name LIKE 'sys/def/%/kb')
+--source include/wait_condition.inc
+
+DROP VIEW scan_status;
+DROP TABLE t1;
+--remove_file $NDB_TOOLS_OUTPUT

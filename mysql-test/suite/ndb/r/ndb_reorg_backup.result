@@ -1,0 +1,20 @@
+# Created t1 with 8000 rows
+# Created a node group with data nodes 3 and 4
+# The reorg of t1 has committed and waits for the open scan
+# Killed the MySQL server that runs the ALTER TABLE
+# The backup has failed
+# It was refused because of the reorg
+data_nodes
+4
+# The scan that was open across the commit of the reorg
+rows_seen	bytes_seen	locks_taken
+8000	1600000	8000
+# The reorg has ended
+# Started the MySQL server again
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
+# A backup after the reorg has completed

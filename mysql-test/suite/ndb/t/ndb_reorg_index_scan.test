@@ -1,0 +1,56 @@
+###############################################################################
+# Ordered index scans during an online table reorg
+#
+# DBDIH gives a scan the state of the reorg and counts it, so that the reorg
+# can wait for it. For a scan of an ordered index it did both on the record
+# of the index, which never gets the state of the reorg and which no reorg
+# waits for:
+#
+# 1. A scan of an ordered index that started between the commit of a reorg
+#    and the end of its delete pass returned every moved row twice.
+# 2. A scan of an ordered index that was open across the commit did not keep
+#    the reorg from deleting the moved rows. It silently missed them.
+###############################################################################
+--source suite/ndb/include/ndb_reorg_setup.inc
+
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--let $reorg_table = t2
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--source suite/ndb/include/ndb_reorg_create_nodegroup.inc
+
+--echo #
+--echo # 1. An index scan that starts between the commit and the delete pass
+--echo #
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_hold_begin.inc
+--echo # Table scan
+--exec $NDB_SELECT_ALL -d test --nodata --skip-header t1
+--echo # Ordered index scans
+--exec $NDB_SELECT_ALL -d test --nodata --skip-header --order t1 kb
+--exec $NDB_SELECT_ALL -d test --nodata --skip-header --order t1 PRIMARY
+--source suite/ndb/include/ndb_reorg_hold_end.inc
+--connection server1
+--reap
+--echo # The reorg has ended
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--echo #
+--echo # 2. An index scan that is open across the commit
+--echo #
+--let $reorg_table = t2
+--let $reorg_hold_index = kb
+--source suite/ndb/include/ndb_reorg_hold_begin.inc
+# Time enough for the delete pass, if the reorg did not wait
+--sleep 3
+eval SELECT SUM(scan_count_wait) AS scans_waited_for,
+            SUM(is_reorg_ongoing) AS nodes_in_reorg
+  FROM test.reorg_status WHERE table_id = $reorg_table_id;
+--source suite/ndb/include/ndb_reorg_hold_end.inc
+--connection server1
+--reap
+--echo # The reorg has ended
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+DROP TABLE test.t1, test.t2;
+--source suite/ndb/include/ndb_reorg_cleanup.inc

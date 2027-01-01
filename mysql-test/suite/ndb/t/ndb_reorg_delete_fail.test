@@ -1,0 +1,74 @@
+###############################################################################
+# Failures in the delete pass of a table reorg
+#
+# After the commit of a reorg every data node deletes the old copies of the
+# moved rows. An error in that pass stopped the DICT master, which could take
+# the cluster down and leave the moved rows in the table twice. The master
+# must run the pass again.
+#
+# Error insert 6214 makes a node report an error for its next CopyData step.
+# It is set while the reorg is held after its commit, so the step that fails
+# is the delete pass and not the copy.
+#
+# 1. One node reports an error.
+# 2. All nodes report an error, and one node that is not the master is killed
+#    while the master waits for the time of the repeat (5 seconds). On a slow
+#    machine the node can fail later, the result has to be the same.
+#
+# Not covered: a node that fails while its delete pass is running, a failure
+# of the master, and an error that does not go away. There is no error insert
+# that gets there at a certain point.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source suite/ndb/include/ndb_reorg_setup.inc
+
+call mtr.add_suppression("Node failure caused abort of transaction");
+--connection server2
+call mtr.add_suppression("Node failure caused abort of transaction");
+
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--let $reorg_table = t2
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--source suite/ndb/include/ndb_reorg_create_nodegroup.inc
+
+--echo #
+--echo # 1. The delete pass fails on one node
+--echo #
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_hold_begin.inc
+--exec $NDB_MGM -e "2 error 6214" >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_reorg_hold_end.inc
+--connection server1
+--reap
+--echo # The reorg has ended
+--let $ndb_log_pattern = reorg delete pass of table $reorg_table_id failed on node .*repeat 1 of
+--source suite/ndb/include/ndb_wait_data_node_log.inc
+--echo # The delete pass was repeated
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--echo #
+--echo # 2. The delete pass fails on all nodes, then a node fails
+--echo #
+--let $reorg_table = t2
+--source suite/ndb/include/ndb_reorg_hold_begin.inc
+# The president of the cluster is the DICT master as well
+--let $ndb_kill_data_node = `SELECT MAX(node_id) FROM ndbinfo.membership WHERE node_id <> president`
+--exec $NDB_MGM -e "all error 6214" >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_reorg_hold_end.inc
+--let $ndb_log_pattern = reorg delete pass of table $reorg_table_id failed on node .*repeat 1 of
+--source suite/ndb/include/ndb_wait_data_node_log.inc
+--echo # The delete pass will be repeated
+--source suite/ndb/include/ndb_kill_data_node.inc
+--echo # Killed a data node that is not the master
+--connection server1
+--reap
+--echo # The reorg has ended
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--echo # All data nodes are started
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+DROP TABLE test.t1, test.t2;
+--source suite/ndb/include/ndb_reorg_cleanup.inc

@@ -1,0 +1,76 @@
+###############################################################################
+# START BACKUP between the commit of a table reorg and its delete pass
+#
+# The lock that a backup takes on a table in DBDICT refuses a table that is
+# altered only until the ALTER TABLE operation itself has completed. The
+# reorg goes on after that. BACKUP then got the reorg flag from DBDIH and
+# stopped all data nodes on ndbrequire(conf->reorgFlag == 0).
+#
+# The backup must be refused, and must give back the scans that it has
+# registered in DBDIH. The reorg waits for them otherwise.
+#
+# A MySQL server holds the global schema lock until its ALTER TABLE has
+# ended. That is a lock on the row in SYSTAB_0 that START BACKUP gets its
+# backup id from, so no backup can start before. It can when the reorg goes
+# on without the lock: after an ALTER TABLE in the NDB API, or when the MySQL
+# server fails after the commit, as here. DBDICT then completes the reorg by
+# itself.
+###############################################################################
+--source suite/ndb/include/ndb_reorg_setup.inc
+--source suite/ndb/include/backup_restore_setup.inc
+
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--source suite/ndb/include/ndb_reorg_create_nodegroup.inc
+
+--source suite/ndb/include/ndb_reorg_hold_begin.inc
+
+# The connection server1 is busy with the ALTER TABLE
+--connect (server1_kill,127.0.0.1,root,,test,$MASTER_MYPORT,)
+--let $expect_file = $MYSQLTEST_VARDIR/tmp/mysqld.1.1.expect
+--exec echo "wait" > $expect_file
+--shutdown_server 0
+--source include/wait_until_disconnected.inc
+# The include turns the query log on
+--disable_query_log
+--disconnect server1_kill
+--connection server1
+--disable_result_log
+--error 2013
+--reap
+--enable_result_log
+--echo # Killed the MySQL server that runs the ALTER TABLE
+
+--connection server2
+--error 255
+--exec $NDB_MGM -e "start backup" >> $NDB_TOOLS_OUTPUT 2>&1
+--echo # The backup has failed
+# The error alone does not tell where the backup was refused
+--let $ndb_log_pattern = Backup [0-9]+ refused: table $reorg_table_id is being reorganised
+--source suite/ndb/include/ndb_wait_data_node_log.inc
+--echo # It was refused because of the reorg
+SELECT COUNT(*) AS data_nodes FROM ndbinfo.nodes;
+--source suite/ndb/include/ndb_reorg_hold_end.inc
+
+# No ALTER TABLE to reap. If the refused backup had left a scan registered,
+# the reorg would not end.
+--let $wait_timeout = 120
+--let $wait_condition = SELECT SUM(is_reorg_ongoing + scan_count_wait) = 0 FROM test.reorg_status WHERE table_id = $reorg_table_id
+--source include/wait_condition.inc
+--echo # The reorg has ended
+
+--exec echo "restart" > $expect_file
+--connection server1
+--source include/wait_until_connected_again.inc
+--source include/ndb_not_readonly.inc
+# The includes turn the query log on
+--disable_query_log
+--echo # Started the MySQL server again
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--source include/ndb_backup.inc
+--echo # A backup after the reorg has completed
+
+DROP TABLE test.t1;
+--source suite/ndb/include/ndb_reorg_cleanup.inc
+--source suite/ndb/include/backup_restore_cleanup.inc
