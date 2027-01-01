@@ -1659,7 +1659,8 @@ void Dbdict::execFSCLOSECONF(Signal *signal) {
       openSchemaFile(signal, 1, fsPtr.i, false, false);
       break;
     case FsConnectRecord::OPEN_READ_TAB_FILE2:
-      openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId, false);
+      openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId,
+                    c_readTableRecord.slot, false);
       break;
     default:
       jamLine((fsPtr.p->fsState & 0xFFF));
@@ -1729,6 +1730,7 @@ void Dbdict::execFSOPENREF(Signal *signal) {
       openReadSchemaRef(signal, fsPtr);
       return;
     case FsConnectRecord::OPEN_READ_TAB_FILE1:
+    case FsConnectRecord::OPEN_READ_TAB_FILE2:
       jam();
       openReadTableRef(signal, fsPtr);
       return;
@@ -1792,6 +1794,7 @@ void Dbdict::execFSREADREF(Signal *signal) {
       readSchemaRef(signal, fsPtr);
       return;
     case FsConnectRecord::READ_TAB_FILE1:
+    case FsConnectRecord::READ_TAB_FILE2:
       jam();
       readTableRef(signal, fsPtr);
       return;
@@ -1852,12 +1855,13 @@ void Dbdict::writeTableFile(Signal *signal, Uint32 tableId,
   pageRecPtr.p->word[ZPOS_CHECKSUM] =
       computeChecksum(&pageRecPtr.p->word[0], pages * ZSIZE_OF_PAGES_IN_WORDS);
 
-  startWriteTableFile(signal, tableId);
+  startWriteTableFile(signal, tableId, COMMITTED_TABLE_FILE);
 }
 
 // SchemaTrans variant
 void Dbdict::writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
-                            OpSection tabInfoSec, Callback *callback) {
+                            OpSection tabInfoSec, Callback *callback,
+                            TableFileSlot slot) {
   ndbrequire(c_writeTableRecord.tableWriteState == WriteTableRecord::IDLE);
 
   {
@@ -1887,20 +1891,44 @@ void Dbdict::writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
         &pageRecPtr.p->word[0], pages * ZSIZE_OF_PAGES_IN_WORDS);
   }
 
-  startWriteTableFile(signal, tableId);
+  startWriteTableFile(signal, tableId, slot);
 }
 
-void Dbdict::startWriteTableFile(Signal *signal, Uint32 tableId) {
+/**
+ * Write the definition that startReadTableFile() has just read from the
+ * pending file to the committed file.
+ *
+ * The reader and the writer use the same page buffer, so the definition is
+ * in place already, with the checksum it was read with.
+ */
+void Dbdict::commitPendingTableFile(Signal *signal, Callback *callback) {
+  jam();
+  ndbrequire(c_writeTableRecord.tableWriteState == WriteTableRecord::IDLE);
+  ndbrequire(!c_readTableRecord.inUse && !c_readTableRecord.failed);
+  ndbrequire(c_readTableRecord.slot == PENDING_TABLE_FILE);
+
+  c_writeTableRecord.no_of_words = c_readTableRecord.no_of_words;
+  c_writeTableRecord.pageId = c_readTableRecord.pageId;
+  c_writeTableRecord.tableWriteState = WriteTableRecord::TWR_CALLBACK;
+  c_writeTableRecord.m_callback = *callback;
+
+  startWriteTableFile(signal, c_readTableRecord.tableId, COMMITTED_TABLE_FILE);
+}
+
+void Dbdict::startWriteTableFile(Signal *signal, Uint32 tableId,
+                                 TableFileSlot slot) {
   FsConnectRecordPtr fsPtr;
   c_writeTableRecord.tableId = tableId;
+  c_writeTableRecord.slot = slot;
   ndbrequire(c_fsConnectRecordPool.getPtr(fsPtr, getFsConnRecord()));
   fsPtr.p->fsState = FsConnectRecord::OPEN_WRITE_TAB_FILE;
-  openTableFile(signal, 0, fsPtr.i, tableId, true);
+  openTableFile(signal, 0, fsPtr.i, tableId, slot, true);
   c_writeTableRecord.noOfTableFilesHandled = 0;
 }  // Dbdict::startWriteTableFile()
 
 void Dbdict::openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsConPtr,
-                           Uint32 tableId, bool writeFlag) {
+                           Uint32 tableId, TableFileSlot slot,
+                           bool writeFlag) {
   FsOpenReq *const fsOpenReq = (FsOpenReq *)&signal->theData[0];
 
   fsOpenReq->userReference = reference();
@@ -1919,17 +1947,17 @@ void Dbdict::openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsConPtr,
   FsOpenReq::v1_setDisk(fsOpenReq->fileNumber, (fileNo + 1));
   FsOpenReq::v1_setTable(fsOpenReq->fileNumber, tableId);
   FsOpenReq::v1_setFragment(fsOpenReq->fileNumber, (Uint32)-1);
-  FsOpenReq::v1_setS(fsOpenReq->fileNumber, 0);
+  FsOpenReq::v1_setS(fsOpenReq->fileNumber, slot);
   FsOpenReq::v1_setP(fsOpenReq->fileNumber, 255);
   fsOpenReq->page_size = 0;
   fsOpenReq->file_size_hi = UINT32_MAX;
   fsOpenReq->file_size_lo = UINT32_MAX;
   fsOpenReq->auto_sync_size = 0;
   /* ---------------------------------------------------------------- */
-  // File name : D1/DBDICT/T0/S1.TableList
+  // File name : D1/DBDICT/T0/S0.TableList
   // D1 means Disk 1 (set by fileNo + 1)
   // T0 means table id = 0
-  // S1 means tableVersion 1
+  // S0 means the committed definition, S1 a pending one (TableFileSlot)
   // TableList indicates that this is a file for a table description.
   /* ---------------------------------------------------------------- */
   sendSignal(NDBFS_REF, GSN_FSOPENREQ, signal, FsOpenReq::SignalLength, JBA);
@@ -1962,8 +1990,13 @@ void Dbdict::closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   c_writeTableRecord.noOfTableFilesHandled++;
   if (c_writeTableRecord.noOfTableFilesHandled < 2) {
     jam();
+    if (c_writeTableRecord.slot == COMMITTED_TABLE_FILE) {
+      jam();
+      CRASH_INSERTION(6230);
+    }
     fsPtr.p->fsState = FsConnectRecord::OPEN_WRITE_TAB_FILE;
-    openTableFile(signal, 1, fsPtr.i, c_writeTableRecord.tableId, true);
+    openTableFile(signal, 1, fsPtr.i, c_writeTableRecord.tableId,
+                  c_writeTableRecord.slot, true);
     return;
   }
   ndbrequire(c_writeTableRecord.noOfTableFilesHandled == 2);
@@ -1985,21 +2018,37 @@ void Dbdict::closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   ndbabort();
 }  // Dbdict::closeWriteTableConf()
 
-void Dbdict::startReadTableFile(Signal *signal, Uint32 tableId) {
+/**
+ * Read a table file, the second copy if the first is missing or damaged.
+ * The callback gets a non-zero return code if neither copy can be used.
+ */
+void Dbdict::startReadTableFile(Signal *signal, Uint32 tableId,
+                                TableFileSlot slot) {
   // globalSignalLoggers.log(number(), "startReadTableFile");
   ndbrequire(!c_readTableRecord.inUse);
   D("startReadTableFile");
   FsConnectRecordPtr fsPtr;
   ndbrequire(c_fsConnectRecordPool.getPtr(fsPtr, getFsConnRecord()));
   c_readTableRecord.inUse = true;
+  c_readTableRecord.failed = false;
   c_readTableRecord.tableId = tableId;
+  c_readTableRecord.slot = slot;
   fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE1;
-  openTableFile(signal, 0, fsPtr.i, tableId, false);
+  openTableFile(signal, 0, fsPtr.i, tableId, slot, false);
 }  // Dbdict::startReadTableFile()
 
 void Dbdict::openReadTableRef(Signal *signal, FsConnectRecordPtr fsPtr) {
+  if (fsPtr.p->fsState == FsConnectRecord::OPEN_READ_TAB_FILE2) {
+    jam();
+    // No more copies, and no file to close
+    c_readTableRecord.failed = true;
+    closeReadTableConf(signal, fsPtr);
+    return;
+  }
+  jam();
   fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
-  openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId, false);
+  openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId,
+                c_readTableRecord.slot, false);
   return;
 }  // Dbdict::openReadTableConf()
 
@@ -2024,25 +2073,14 @@ void Dbdict::readTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   /* ---------------------------------------------------------------- */
   // Verify the data read from disk
   /* ---------------------------------------------------------------- */
-  bool crashInd;
-  if (fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE1) {
-    jam();
-    crashInd = false;
-  } else {
-    jam();
-    crashInd = true;
-  }  // if
-
   PageRecordPtr tmpPagePtr;
   c_pageRecordArray.getPtr(tmpPagePtr, c_readTableRecord.pageId);
   Uint32 sz =
       WORDS2PAGES(c_readTableRecord.no_of_words) * ZSIZE_OF_PAGES_IN_WORDS;
   Uint32 chk = computeChecksum((const Uint32 *)tmpPagePtr.p, sz);
 
-  ndbrequire((chk == 0) || !crashInd);
   if (chk != 0) {
     jam();
-    ndbrequire(fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE1);
     readTableRef(signal, fsPtr);
     return;
   }  // if
@@ -2056,7 +2094,15 @@ void Dbdict::readTableRef(Signal *signal, FsConnectRecordPtr fsPtr) {
   /**
    * First close corrupt file
    */
-  fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
+  if (fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE2) {
+    jam();
+    // No more copies
+    c_readTableRecord.failed = true;
+    fsPtr.p->fsState = FsConnectRecord::CLOSE_READ_TAB_FILE;
+  } else {
+    jam();
+    fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
+  }
   closeFile(signal, fsPtr.p->filePtr, fsPtr.i);
   return;
 }  // Dbdict::readTableRef()
@@ -2065,7 +2111,8 @@ void Dbdict::closeReadTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   c_fsConnectRecordPool.release(fsPtr);
   c_readTableRecord.inUse = false;
 
-  execute(signal, c_readTableRecord.m_callback, 0);
+  execute(signal, c_readTableRecord.m_callback,
+          c_readTableRecord.failed ? 1 : 0);
   return;
 }  // Dbdict::closeReadTableConf()
 
@@ -2769,7 +2816,9 @@ void Dbdict::initReadTableRecord() {
   c_readTableRecord.no_of_words = 0;
   c_readTableRecord.pageId = RNIL;
   c_readTableRecord.tableId = ZNIL;
+  c_readTableRecord.slot = COMMITTED_TABLE_FILE;
   c_readTableRecord.inUse = false;
+  c_readTableRecord.failed = false;
 }  // initReadTableRecord()
 
 void Dbdict::initWriteTableRecord() {
@@ -2777,6 +2826,7 @@ void Dbdict::initWriteTableRecord() {
   c_writeTableRecord.pageId = RNIL;
   c_writeTableRecord.noOfTableFilesHandled = 3;
   c_writeTableRecord.tableId = ZNIL;
+  c_writeTableRecord.slot = COMMITTED_TABLE_FILE;
   c_writeTableRecord.tableWriteState = WriteTableRecord::IDLE;
 }  // initWriteTableRecord()
 
@@ -4586,6 +4636,10 @@ NdbOut &operator<<(NdbOut &out, const SchemaFile::TableEntry entry) {
   out << " words: " << entry.m_info_words;
   out << " gcp: " << entry.m_gcp;
   out << " trans: " << entry.m_transId;
+  if (entry.hasOldDefinition()) {
+    out << " old version: " << hex << entry.m_oldTableVersion << dec;
+    out << " old words: " << entry.m_oldInfoWords;
+  }
   out << " ]";
   return out;
 }
@@ -4840,12 +4894,22 @@ void Dbdict::checkPendingSchemaTrans(XSchemaFile* xsf) {
               if (commit) {
                 jam();
                 g_eventLogger->info("commit alter %u", j);
+              } else if (tmp->hasOldDefinition()) {
+                jam();
+                g_eventLogger->info("abort alter %u", j);
+                tmp->m_tableVersion = tmp->m_oldTableVersion;
+                tmp->m_info_words = tmp->m_oldInfoWords;
               } else {
                 jam();
+                /**
+                 * Written by a version that did not save the old version
+                 * and size. The size stays that of the aborted definition.
+                 */
                 g_eventLogger->info("abort alter %u", j);
                 tmp->m_tableVersion =
                     alter_obj_dec_schema_version(tmp->m_tableVersion);
               }
+              tmp->clearOldDefinition();
               break;
             case SchemaFile::SF_DROP:
               if (commit) {
@@ -5261,17 +5325,11 @@ void Dbdict::restartCreateObj(Signal *signal, Uint32 tableId,
 
   c_restartRecord.m_entry = *new_entry;
   if (file) {
-    c_readTableRecord.no_of_words = new_entry->m_info_words;
-    c_readTableRecord.pageId = 0;
-    c_readTableRecord.m_callback.m_callbackData = tableId;
-    c_readTableRecord.m_callback.m_callbackFunction =
-        safe_cast(&Dbdict::restartCreateObj_readConf);
-
     if (m_full_restart_logs) {
       g_eventLogger->info("Restart recreating table with id = %u", tableId);
     }
-    D("start read table file: " << tableId);
-    startReadTableFile(signal, tableId);
+    c_restartRecord.m_file_step = RestartRecord::TRY_COMMITTED_FILE;
+    restartCreateObj_readFile(signal, tableId);
   } else {
     /**
      * Get from master
@@ -5300,80 +5358,195 @@ void Dbdict::restartCreateObj_getTabInfoConf(Signal *signal) {
   restartCreateObj_parse(signal, objInfoPtr, false);
 }
 
+/**
+ * Read the table file that c_restartRecord.m_file_step says
+ */
+void Dbdict::restartCreateObj_readFile(Signal *signal, Uint32 tableId) {
+  jam();
+  c_readTableRecord.no_of_words = c_restartRecord.m_entry.m_info_words;
+  c_readTableRecord.pageId = 0;
+  c_readTableRecord.m_callback.m_callbackData = tableId;
+  c_readTableRecord.m_callback.m_callbackFunction =
+      safe_cast(&Dbdict::restartCreateObj_readConf);
+
+  const TableFileSlot slot =
+      (c_restartRecord.m_file_step == RestartRecord::TRY_PENDING_FILE)
+          ? PENDING_TABLE_FILE
+          : COMMITTED_TABLE_FILE;
+  D("start read table file: " << tableId << V(slot));
+  startReadTableFile(signal, tableId, slot);
+}
+
+/**
+ * INVARIANT: a table file may be used only if it holds the version of the
+ * object that the schema file names.
+ *
+ * Objects that can be altered have two files, see TableFileSlot. The
+ * schema file says if an ALTER was committed (checkPendingSchemaTrans() has
+ * resolved the entry before we get here), and the files follow it:
+ *
+ * 1) The committed file has the version. This is the normal case. It is
+ *    also what an aborted ALTER leaves behind.
+ *
+ * 2) The pending file has it. The node stopped after the ALTER was
+ *    committed but before the committed file was written. Write it now,
+ *    before the object is used: the next ALTER overwrites the pending file,
+ *    which is the only place that has the definition. If the node stops
+ *    during that write, the next restart finds the pending file again.
+ *
+ * 3) Neither has it. Versions without the pending file wrote the committed
+ *    file already in the prepare phase of an ALTER, and an abort left it
+ *    like that. Parsing such a file gives this node a definition that no
+ *    other node has, for example the hash map of a table reorg that was
+ *    rolled back, used with the fragments from before it.
+ *
+ *    A node that is not the DICT master gets the definition from the master
+ *    instead, exactly as it does for a table that changed while the node
+ *    was down. That path also rewrites the committed file and the schema
+ *    file entry. If this node fails before its restart is complete, it
+ *    starts over from the same files and takes the same decision.
+ *
+ *    The DICT master of a system restart has no other node to ask. It uses
+ *    the committed file, but says so.
+ *
+ * The size in the entry is that of the version it names. A file with
+ * another version can have another number of pages, it then fails to be read
+ * or has a wrong checksum. So a file that cannot be read is treated like
+ * one with the wrong version.
+ */
 void Dbdict::restartCreateObj_readConf(Signal *signal, Uint32 callbackData,
                                        Uint32 returnCode) {
+  jam();
+  const Uint32 tableId = callbackData;
+  const bool readable = (returnCode == 0);
+  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
+  const bool versioned = DictTabInfo::isTable(entry.m_tableType) ||
+                         DictTabInfo::isIndex(entry.m_tableType);
+
+  Uint32 fileVersion = 0;
+  bool hasVersion = false;
+  if (versioned && readable) {
+    jam();
+    PageRecordPtr pageRecPtr;
+    c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
+    hasVersion =
+        getPackedTableVersion(pageRecPtr.p->word + ZPAGE_HEADER_SIZE,
+                              c_readTableRecord.no_of_words, &fileVersion);
+  }
+  const bool usable =
+      readable &&
+      (!versioned || (hasVersion && fileVersion == entry.m_tableVersion));
+
+  switch (c_restartRecord.m_file_step) {
+    case RestartRecord::TRY_COMMITTED_FILE:
+      if (likely(usable)) {
+        jam();
+        restartCreateObj_useFile(signal, tableId, 0);
+        return;
+      }
+      if (!versioned) {
+        jam();
+        // There is no other file
+        break;
+      }
+      jam();
+      c_restartRecord.m_file_readable = readable;
+      c_restartRecord.m_file_has_version = hasVersion;
+      c_restartRecord.m_file_version = fileVersion;
+      c_restartRecord.m_file_step = RestartRecord::TRY_PENDING_FILE;
+      restartCreateObj_readFile(signal, tableId);
+      return;
+    case RestartRecord::TRY_PENDING_FILE:
+      if (usable) {
+        jam();
+        g_eventLogger->info(
+            "DICT: definition of object %u with version 0x%x is committed"
+            " but was not written to its committed file, writing it now",
+            tableId, entry.m_tableVersion);
+        Callback c = {safe_cast(&Dbdict::restartCreateObj_useFile), tableId};
+        commitPendingTableFile(signal, &c);
+        return;
+      }
+      jam();
+      restartCreateObj_noFile(signal, tableId);
+      return;
+    case RestartRecord::USE_COMMITTED_FILE:
+      if (readable) {
+        jam();
+        restartCreateObj_useFile(signal, tableId, 0);
+        return;
+      }
+      jam();
+      break;
+  }
+
+  char msg[128];
+  BaseString::snprintf(msg, sizeof(msg),
+                       "Failed to read the definition of object %u during"
+                       " restart, both copies are missing or damaged.",
+                       tableId);
+  progError(__LINE__, NDBD_EXIT_RESTORE_SCHEMA, msg);
+}
+
+/**
+ * Neither the committed nor the pending file has the version that the
+ * schema file names, case 3) of restartCreateObj_readConf().
+ */
+void Dbdict::restartCreateObj_noFile(Signal *signal, Uint32 tableId) {
+  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
+
+  char fileVersionText[16];
+  if (!c_restartRecord.m_file_readable) {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText),
+                         "unreadable");
+  } else if (!c_restartRecord.m_file_has_version) {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "none");
+  } else {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "0x%x",
+                         c_restartRecord.m_file_version);
+  }
+
+  char msg[256];
+  if (c_masterNodeId != getOwnNodeId()) {
+    jam();
+    BaseString::snprintf(
+        msg, sizeof(msg),
+        "DICT: definition of object %u on disk has version %s, schema"
+        " file has version 0x%x: not using the file, fetching the"
+        " definition from node %u",
+        tableId, fileVersionText, entry.m_tableVersion, c_masterNodeId);
+    g_eventLogger->warning("%s", msg);
+    warningEvent("%s", msg);
+    restartCreateObj(signal, tableId, &entry, false);
+    return;
+  }
+
+  jam();
+  BaseString::snprintf(
+      msg, sizeof(msg),
+      "DICT: definition of object %u on disk has version %s, schema file"
+      " has version 0x%x: no other copy exists in a system restart,"
+      " using the file",
+      tableId, fileVersionText, entry.m_tableVersion);
+  g_eventLogger->warning("%s", msg);
+  warningEvent("%s", msg);
+  // The page buffer was used for the pending file, read it again
+  c_restartRecord.m_file_step = RestartRecord::USE_COMMITTED_FILE;
+  restartCreateObj_readFile(signal, tableId);
+}
+
+/**
+ * Create the object from the definition in the page buffer. Also the
+ * callback of commitPendingTableFile().
+ */
+void Dbdict::restartCreateObj_useFile(Signal *signal, Uint32 tableId,
+                                      Uint32 returnCode) {
   jam();
   ndbrequire(returnCode == 0);
 
   PageRecordPtr pageRecPtr;
   c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
-
-  Uint32 sz = c_readTableRecord.no_of_words;
-
-  /**
-   * INVARIANT: a table file may be used only if it holds the version of
-   * the table that the schema file names.
-   *
-   * ALTER TABLE writes the new definition to the table file in its prepare
-   * phase. An abort puts the schema file entry back to the old version but
-   * leaves the table file as it is, so the file can hold a definition that
-   * was never committed. Our entry and the master's entry can still be
-   * equal (a table reorg changes no size), and then checkSchemaStatus()
-   * sends us here. Parsing such a file gives this node a table definition
-   * that no other node has, for example the hash map of a table reorg that
-   * was rolled back, used with the fragments from before it.
-   *
-   * A node that is not the DICT master gets the definition from the master
-   * instead, exactly as it does for a table that changed while the node
-   * was down. That path also rewrites the table file and the schema file
-   * entry. If this node fails before its restart is complete, it starts
-   * over from the same files and takes the same decision.
-   *
-   * The DICT master of a system restart has no other node to ask. It keeps
-   * the behaviour from before this check and uses the file, but says so.
-   */
-  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
-  if (DictTabInfo::isTable(entry.m_tableType) ||
-      DictTabInfo::isIndex(entry.m_tableType)) {
-    jam();
-    Uint32 fileVersion = 0;
-    const bool found = getPackedTableVersion(
-        pageRecPtr.p->word + ZPAGE_HEADER_SIZE, sz, &fileVersion);
-    if (unlikely(!found || fileVersion != entry.m_tableVersion)) {
-      jam();
-      const Uint32 tableId = callbackData;
-      char fileVersionText[16];
-      if (found) {
-        BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "0x%x",
-                             fileVersion);
-      } else {
-        BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "none");
-      }
-      char msg[256];
-      if (c_masterNodeId != getOwnNodeId()) {
-        jam();
-        BaseString::snprintf(
-            msg, sizeof(msg),
-            "DICT: definition of object %u on disk has version %s, schema"
-            " file has version 0x%x: not using the file, fetching the"
-            " definition from node %u",
-            tableId, fileVersionText, entry.m_tableVersion, c_masterNodeId);
-        g_eventLogger->warning("%s", msg);
-        warningEvent("%s", msg);
-        restartCreateObj(signal, tableId, &entry, false);
-        return;
-      }
-      jam();
-      BaseString::snprintf(
-          msg, sizeof(msg),
-          "DICT: definition of object %u on disk has version %s, schema file"
-          " has version 0x%x: no other copy exists in a system restart,"
-          " using the file",
-          tableId, fileVersionText, entry.m_tableVersion);
-      g_eventLogger->warning("%s", msg);
-      warningEvent("%s", msg);
-    }
-  }
+  const Uint32 sz = c_readTableRecord.no_of_words;
 
   Ptr<SectionSegment> ptr;
   ndbrequire(import(ptr, pageRecPtr.p->word + ZPAGE_HEADER_SIZE, sz));
@@ -11495,7 +11668,8 @@ void Dbdict::alterTable_backup_mutex_locked(Signal *signal, Uint32 op_key,
   }
 
   /**
-   * Write new table definition on prepare
+   * Write new table definition on prepare. The committed definition stays
+   * as it is until the complete phase, see TableFileSlot.
    */
   Callback callback = {safe_cast(&Dbdict::alterTab_writeTableConf),
                        callback.m_callbackData = op_ptr.p->op_key};
@@ -11505,7 +11679,14 @@ void Dbdict::alterTable_backup_mutex_locked(Signal *signal, Uint32 op_key,
 
   bool savetodisk = !(tablePtr.p->m_bits & TableRecord::TR_Temporary);
   if (savetodisk) {
-    writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &callback);
+    TableFileSlot slot = PENDING_TABLE_FILE;
+    if (ERROR_INSERTED(6231)) {
+      jam();
+      // As versions without the pending file did. Cleared by CopyData.
+      slot = COMMITTED_TABLE_FILE;
+    }
+    writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &callback,
+                   slot);
   } else {
     execute(signal, callback, 0);
   }
@@ -12107,6 +12288,42 @@ void Dbdict::alterTable_complete(Signal *signal, SchemaOpPtr op_ptr) {
 
   AlterTableRecPtr alterTabPtr;
   getOpRec(op_ptr, alterTabPtr);
+  const AlterTabReq *impl_req = &alterTabPtr.p->m_request;
+
+  Callback c = {safe_cast(&Dbdict::alterTable_completeFileWritten),
+                op_ptr.p->op_key};
+
+  // A sub operation has no definition of its own
+  if (!AlterTableReq::getSubOp(impl_req->changeMask)) {
+    jam();
+    TableRecordPtr tablePtr;
+    bool ok = find_object(tablePtr, impl_req->tableId);
+    ndbrequire(ok);
+    if (!(tablePtr.p->m_bits & TableRecord::TR_Temporary)) {
+      jam();
+      /**
+       * The schema file on disk says commit, so the new definition becomes
+       * the committed one. Until both copies are written a restart finds it
+       * in the pending file. A new master can repeat this step, that writes
+       * the same again.
+       */
+      const OpSection &tabInfoSec =
+          getOpSection(op_ptr, AlterTabReq::DICT_TAB_INFO);
+      writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &c);
+      return;
+    }
+  }
+  execute(signal, c, 0);
+}
+
+void Dbdict::alterTable_completeFileWritten(Signal *signal, Uint32 op_key,
+                                            Uint32 ret) {
+  jam();
+  ndbrequire(ret == 0);
+
+  SchemaOpPtr op_ptr;
+  AlterTableRecPtr alterTabPtr;
+  ndbrequire(findSchemaOp(op_ptr, alterTabPtr, op_key));
   const AlterTabReq *impl_req = &alterTabPtr.p->m_request;
 
   if (AlterTableReq::getNameFlag(impl_req->changeMask))
@@ -17385,7 +17602,7 @@ void Dbdict::copyData_fromLocal(Signal *signal, Uint32 op_key, Uint32 ret) {
   CopyDataRecPtr copyDataPtr;
   ndbrequire(findSchemaOp(op_ptr, copyDataPtr, op_key));
 
-  if (ERROR_INSERTED(6214)) {
+  if (ERROR_INSERTED(6214) || ERROR_INSERTED(6231)) {
     CLEAR_ERROR_INSERT_VALUE;
     ret = 1;
   }
@@ -31753,6 +31970,7 @@ Uint32 Dbdict::trans_log_schema_op(SchemaOpPtr op_ptr, Uint32 objectId,
       jam();
       ndbrequire(restart || oldEntry->m_tableState == SchemaFile::SF_IN_USE);
       tmp = *oldEntry;
+      tmp.setOldDefinition(*oldEntry);
       tmp.m_info_words = newEntry->m_info_words;
       tmp.m_tableVersion = newEntry->m_tableVersion;
       break;
@@ -31812,6 +32030,7 @@ void Dbdict::trans_log_schema_op_complete(SchemaOpPtr op_ptr) {
       case SchemaFile::SF_ALTER:
         jam();
         entry->m_tableState = SchemaFile::SF_IN_USE;
+        entry->clearOldDefinition();
         break;
       case SchemaFile::SF_DROP:
         jam();

@@ -107,7 +107,14 @@ struct SchemaFile {
     Uint32 m_info_words;
     Uint32 m_gcp;
     Uint32 m_transId;
-    Uint32 m_unused[2];
+    /**
+     * Version and size of the definition from before a pending ALTER
+     * (SF_ALTER), so that a restart can roll the entry back. Zero when no
+     * ALTER is pending, and always zero if a version without these words
+     * wrote the entry.
+     */
+    Uint32 m_oldTableVersion;
+    Uint32 m_oldInfoWords;
 
     // cannot use ctor due to union
     void init() {
@@ -117,8 +124,20 @@ struct SchemaFile {
       m_info_words = 0;
       m_gcp = 0;
       m_transId = 0;
-      m_unused[0] = 0;
-      m_unused[1] = 0;
+      clearOldDefinition();
+    }
+
+    void setOldDefinition(const TableEntry &old) {
+      m_oldTableVersion = old.m_tableVersion;
+      m_oldInfoWords = old.m_info_words;
+    }
+
+    // a definition is never empty
+    bool hasOldDefinition() const { return m_oldInfoWords != 0; }
+
+    void clearOldDefinition() {
+      m_oldTableVersion = 0;
+      m_oldInfoWords = 0;
     }
 
     bool operator==(const TableEntry &o) const {

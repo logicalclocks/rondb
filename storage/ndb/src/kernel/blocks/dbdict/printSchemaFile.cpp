@@ -152,24 +152,32 @@ static int print(const char *filename, const SchemaFile *xsf, Uint32 sz) {
         entryerr = true;
         retcode = 1;
       }
-      const Uint32 num_unused = sizeof(te.m_unused) / sizeof(te.m_unused[0]);
-      for (Uint32 k = 0; k < num_unused; k++) {
-        if (te.m_unused[k] != 0) {
-          ndbout << filename << ": entry " << j << ": garbage in unused word "
-                 << k << ": " << te.m_unused[k] << endl;
-          entryerr = true;
-          retcode = 1;
-        }
+      const bool pending_alter = (te.m_tableState == SchemaFile::SF_ALTER);
+      if (!pending_alter &&
+          (te.m_oldTableVersion != 0 || te.m_oldInfoWords != 0)) {
+        ndbout << filename << ": entry " << j
+               << ": old definition without a pending alter, version: "
+               << te.m_oldTableVersion << " noOfWords: " << te.m_oldInfoWords
+               << endl;
+        entryerr = true;
+        retcode = 1;
       }
       if (allflag || (te.m_tableState != SchemaFile::SF_UNUSED) || entryerr) {
-        if (!checkonly || entryerr)
+        if (!checkonly || entryerr) {
           ndbout << "Table " << j << ":"
                  << " State = " << te.m_tableState
                  << " version = " << table_version_major(te.m_tableVersion)
                  << "(" << table_version_minor(te.m_tableVersion) << ")"
                  << " type = " << te.m_tableType
                  << " noOfWords = " << te.m_info_words << " gcp: " << te.m_gcp
-                 << " transId: " << hex << te.m_transId << endl;
+                 << " transId: " << hex << te.m_transId << dec;
+          if (pending_alter && te.hasOldDefinition())
+            ndbout << " old version = "
+                   << table_version_major(te.m_oldTableVersion) << "("
+                   << table_version_minor(te.m_oldTableVersion) << ")"
+                   << " old noOfWords = " << te.m_oldInfoWords;
+          ndbout << endl;
+        }
       }
     }
   }

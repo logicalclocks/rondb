@@ -1,0 +1,44 @@
+#
+# Error insert 6017
+#
+# All data nodes have crashed and are started again
+# Is the new column in the data nodes?
+0
+# System restart:
+# The same after another ALTER was aborted
+0
+0
+5 rows returned
+#
+# Error insert 6018
+#
+# All data nodes have crashed and are started again
+# Is the new column in the data nodes?
+1
+# System restart:
+# The same after another ALTER was aborted
+1
+0
+5 rows returned
+#
+# Error insert 6020
+#
+# All data nodes have crashed and are started again
+# Is the new column in the data nodes?
+1
+# System restart:
+# The same after another ALTER was aborted
+1
+0
+5 rows returned
+#
+# Error insert 6230
+#
+# All data nodes have crashed and are started again
+# Is the new column in the data nodes?
+1
+# System restart:
+# The same after another ALTER was aborted
+1
+0
+5 rows returned

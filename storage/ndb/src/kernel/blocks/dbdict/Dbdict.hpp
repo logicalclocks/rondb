@@ -1227,6 +1227,22 @@ class Dbdict : public SimulatedBlock {
   SendSchemaRecord c_sendSchemaRecord;
 
   /**
+   * A table file exists in two slots, each with two copies (D1 and D2):
+   *
+   *   S0  the committed definition
+   *   S1  the definition of an ALTER that is prepared but perhaps not
+   *       committed
+   *
+   * INVARIANT: an ALTER does not touch S0 before it is committed, so an
+   * abort has nothing to restore. It is the schema file that commits, a
+   * restart compares the version in the schema file entry with the one in
+   * the files to find the slot to use. See restartCreateObj().
+   *
+   * S1 is never removed. It is overwritten by the next ALTER.
+   */
+  enum TableFileSlot { COMMITTED_TABLE_FILE = 0, PENDING_TABLE_FILE = 1 };
+
+  /**
    * This record stores all the state needed
    * when a table file is being read from disk
    ****************************************************************************/
@@ -1237,8 +1253,12 @@ class Dbdict : public SimulatedBlock {
     Uint32 pageId;
     /** Table Id of read table */
     Uint32 tableId;
+    /** Slot that is read */
+    TableFileSlot slot;
 
     bool inUse;
+    /** Neither copy could be read, the callback gets a non-zero code */
+    bool failed;
     Callback m_callback;
   };
   ReadTableRecord c_readTableRecord;
@@ -1256,6 +1276,8 @@ class Dbdict : public SimulatedBlock {
     Uint32 noOfTableFilesHandled;
     /** Table Id of written table */
     Uint32 tableId;
+    /** Slot that is written */
+    TableFileSlot slot;
     /** State, indicates from where it was called */
     enum TableWriteState {
       IDLE = 0,
@@ -1339,6 +1361,18 @@ class Dbdict : public SimulatedBlock {
     Uint32 m_tx_ptr_i;
     Uint32 m_op_cnt;
     SchemaFile::TableEntry m_entry;
+
+    /** Table file that restartCreateObj() is trying */
+    enum FileStep {
+      TRY_COMMITTED_FILE = 0,
+      TRY_PENDING_FILE = 1,
+      USE_COMMITTED_FILE = 2  // whatever version it has
+    };
+    FileStep m_file_step;
+    /** What was found in the committed file */
+    bool m_file_readable;
+    bool m_file_has_version;
+    Uint32 m_file_version;
   };
   RestartRecord c_restartRecord;
 
@@ -3297,6 +3331,7 @@ class Dbdict : public SimulatedBlock {
   void alterTable_prepare(Signal *, SchemaOpPtr);
   void alterTable_commit(Signal *, SchemaOpPtr);
   void alterTable_complete(Signal *, SchemaOpPtr);
+  void alterTable_completeFileWritten(Signal *, Uint32 op_key, Uint32 ret);
   void alterTable_contComplete(Signal*, SchemaOpPtr);
   void alterTable_handleDatabaseChange(Signal*, SchemaOpPtr);
   void alterTable_tableDisconnectedDatabase(Signal*, Uint32);
@@ -4722,15 +4757,17 @@ class Dbdict : public SimulatedBlock {
   void writeTableFile(Signal *signal, Uint32 tableId,
                       SegmentedSectionPtr tabInfo, Callback *);
   void writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
-                      OpSection opSection, Callback *);
-  void startWriteTableFile(Signal *signal, Uint32 tableId);
+                      OpSection opSection, Callback *,
+                      TableFileSlot slot = COMMITTED_TABLE_FILE);
+  void commitPendingTableFile(Signal *signal, Callback *);
+  void startWriteTableFile(Signal *signal, Uint32 tableId, TableFileSlot slot);
   void openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsPtr,
-                     Uint32 tableId, bool writeFlag);
+                     Uint32 tableId, TableFileSlot slot, bool writeFlag);
   void writeTableFile(Signal *signal, Uint32 filePtr, Uint32 fsPtr);
   void writeTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
   void closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
 
-  void startReadTableFile(Signal *signal, Uint32 tableId);
+  void startReadTableFile(Signal *signal, Uint32 tableId, TableFileSlot slot);
   void openReadTableRef(Signal *signal, FsConnectRecordPtr fsPtr);
   void readTableFile(Signal *signal, Uint32 filePtr, Uint32 fsPtr);
   void readTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
@@ -4951,7 +4988,10 @@ class Dbdict : public SimulatedBlock {
   void checkPendingSchemaTrans(XSchemaFile *xsf);
 
   void restartCreateObj(Signal *, Uint32, const SchemaFile::TableEntry *, bool);
+  void restartCreateObj_readFile(Signal *, Uint32 tableId);
   void restartCreateObj_readConf(Signal *, Uint32, Uint32);
+  void restartCreateObj_noFile(Signal *, Uint32 tableId);
+  void restartCreateObj_useFile(Signal *, Uint32, Uint32);
   void restartCreateObj_getTabInfoConf(Signal *);
   void restartCreateObj_parse(Signal *, SegmentedSectionPtr, bool);
   void restartDropObj(Signal *, Uint32, const SchemaFile::TableEntry *);

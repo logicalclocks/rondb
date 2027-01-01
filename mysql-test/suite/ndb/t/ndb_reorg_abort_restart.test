@@ -1,0 +1,138 @@
+###############################################################################
+# Restart of the data nodes after a table reorg was aborted
+#
+# Each table has two table files in DBDICT. ALTER TABLE writes the new
+# definition to the pending file (S1.TableList) in its prepare phase, and to
+# the committed file (S0.TableList) in its complete phase. An abort leaves the
+# committed file as it was, so a restart finds the definition that goes with
+# the fragments of the table.
+#
+# Versions without the pending file wrote the committed file in the prepare
+# phase. A data node that was restarted after an abort then used the hash map
+# of the aborted reorg with the fragments from before it, and stopped with
+# error 2301 in DBDIH at the first key operation on a row that the reorg would
+# have moved.
+#
+# 1. The reorg is aborted. First all data nodes are restarted together: the
+#    DICT master then has only its own file, nobody else can give it the right
+#    definition. Then the nodes are restarted one by one.
+# 2. The reorg is aborted with the committed file written as older versions
+#    did. Each node must see that the file has another version than the schema
+#    file, and fetch the definition from the master. That also repairs its
+#    file. In a cluster restart there would be nothing to repair it with.
+#
+# Error insert 6214 makes the copy phase of the reorg fail. 6231 does the same
+# and makes ALTER TABLE write the committed file in its prepare phase.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source suite/ndb/include/ndb_reorg_setup.inc
+
+call mtr.add_suppression("Node failure caused abort of transaction");
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+--connection server2
+call mtr.add_suppression("Node failure caused abort of transaction");
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+
+--let $reorg_table = t1
+--source suite/ndb/include/ndb_reorg_create_table.inc
+--source suite/ndb/include/ndb_reorg_create_nodegroup.inc
+
+# Each lookup is a transaction of its own. Its coordinator is a data node
+# that has the row, so all nodes with rows are used as coordinator.
+--delimiter |
+CREATE PROCEDURE test.lookup_rows()
+BEGIN
+  DECLARE i INT DEFAULT 1;
+  DECLARE hit INT DEFAULT 0;
+  DECLARE found INT DEFAULT 0;
+  WHILE i <= 2000 DO
+    SELECT COUNT(*) INTO hit FROM test.t1 WHERE a = i;
+    SET found = found + hit;
+    SET i = i + 1;
+  END WHILE;
+  SELECT found AS rows_found;
+END|
+--delimiter ;
+
+--connection server2
+--let $reorg_table_id = `SELECT id FROM ndbinfo.dict_obj_info WHERE fq_name = 'test/def/t1'`
+--connection server1
+
+--echo #
+--echo # 1. Abort, cluster restart, node restarts
+--echo #
+--exec $NDB_MGM -e "all error 6214" >> $NDB_TOOLS_OUTPUT
+--disable_result_log
+--error ER_GET_ERRMSG,ER_GET_ERRNO,ER_INTERNAL_ERROR
+ALTER TABLE test.t1 ALGORITHM=INPLACE, REORGANIZE PARTITION;
+--enable_result_log
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+--echo # The reorg was aborted
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--let $waiter_timeout_stop = 120
+--source suite/ndb/include/restart_cluster.inc
+# Back to the defaults of restart_node.inc
+--let $waiter_timeout_start =
+--let $waiter_timeout_stop =
+--connection server2
+--source include/ndb_not_readonly.inc
+--connection server1
+--source include/ndb_not_readonly.inc
+# ndb_not_readonly.inc turns it on
+--disable_query_log
+CALL test.lookup_rows();
+
+--let $ndb_node_id = 1
+while ($ndb_node_id <= 4)
+{
+  --source suite/ndb/include/restart_node.inc
+  # Without this the lookups might not use the restarted node yet
+  --let $wait_condition = SELECT variable_value = 4 FROM performance_schema.global_status WHERE variable_name = 'Ndb_number_of_ready_data_nodes'
+  --source include/wait_condition.inc
+  CALL test.lookup_rows();
+  --inc $ndb_node_id
+}
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--echo #
+--echo # 2. Abort as in an older version, node restarts
+--echo #
+--exec $NDB_MGM -e "all error 6231" >> $NDB_TOOLS_OUTPUT
+--disable_result_log
+--error ER_GET_ERRMSG,ER_GET_ERRNO,ER_INTERNAL_ERROR
+ALTER TABLE test.t1 ALGORITHM=INPLACE, REORGANIZE PARTITION;
+--enable_result_log
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+--echo # The reorg was aborted
+
+--let $ndb_node_id = 1
+while ($ndb_node_id <= 4)
+{
+  --source suite/ndb/include/restart_node.inc
+  --let $wait_condition = SELECT variable_value = 4 FROM performance_schema.global_status WHERE variable_name = 'Ndb_number_of_ready_data_nodes'
+  --source include/wait_condition.inc
+  CALL test.lookup_rows();
+  --inc $ndb_node_id
+}
+
+--let $ndb_log_pattern = definition of object $reorg_table_id on disk has version .* not using the file
+# Not the last node. Its master has been restarted before, and the size in the
+# schema file entry of a node that got the definition from the master includes
+# the list of the replicas. The entries differ and the node does not look at
+# its table file.
+--let $ndb_log_min_nodes = 3
+--source suite/ndb/include/ndb_wait_data_node_log.inc
+--echo # The data nodes did not use the definition of the aborted reorg
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+--echo #
+--echo # The same reorg without an error
+--echo #
+ALTER TABLE test.t1 ALGORITHM=INPLACE, REORGANIZE PARTITION;
+--source suite/ndb/include/ndb_reorg_check_rows.inc
+
+DROP PROCEDURE test.lookup_rows;
+DROP TABLE test.t1;
+--source suite/ndb/include/ndb_reorg_cleanup.inc
