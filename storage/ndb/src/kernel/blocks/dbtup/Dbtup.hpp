@@ -3515,15 +3515,23 @@ public:
   void ndbmtd_buffer_suma_trigger(Signal *signal, Uint32 len,
                                   LinearSectionPtr ptr[3]);
   void flush_ndbmtd_suma_buffer(Signal *);
+  void drop_suma_trigger(Signal *);
+  void send_dropped_suma_triggers(Signal *);
 
   struct SumaTriggerBuffer {
     SumaTriggerBuffer()
-    : m_out_of_memory(0),
+    : m_dropped_buckets(0),
+      m_dropped_gci(0),
       m_pageId(RNIL),
       m_chunkId(RNIL),
       m_freeWords(0),
       m_usedWords(0) {}
-    Uint32 m_out_of_memory;
+    /**
+     * Epoch and buckets, see Suma::trigger_bucket_bit(), of the rows that
+     * found no page and that SUMA has not been told of.
+     */
+    Uint32 m_dropped_buckets;
+    Uint64 m_dropped_gci;
     Uint32 m_pageId;
     Uint32 m_chunkId;
     Uint32 m_freeWords;

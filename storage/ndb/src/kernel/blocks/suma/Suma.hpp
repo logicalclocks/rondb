@@ -858,6 +858,9 @@ class Suma : public SimulatedBlock {
 
   void checkMaxBufferedEpochs(Signal *signal);
 
+  void add_dropped_triggers(Uint64 gci, Uint32 bucket_bits);
+  Uint32 take_dropped_triggers(Uint64 gci);
+
   Uint64 m_max_seen_gci;       // FIRE_TRIG_ORD
   Uint64 m_max_sent_gci;       // FIRE_TRIG_ORD -> send
   Uint64 m_last_complete_gci;  // SUB_GCP_COMPLETE_REP
@@ -928,6 +931,20 @@ class Suma : public SimulatedBlock {
   static constexpr Uint32 MAX_LDM_EPOCH_LAG = 50;
   SubGcpCompleteCounter m_gcp_rep_counter[MAX_LDM_EPOCH_LAG];
 
+  /**
+   * Epochs not yet reported complete for which DBTUP had no memory for all
+   * triggers, with the buckets concerned, see trigger_bucket_bit(). Whether
+   * subscribers miss them is decided when the epoch is reported, since until
+   * then a bucket can change node. Separate from m_gcp_rep_counter, which has
+   * no slot for an epoch before the first LDM reports it.
+   */
+  struct Dropped_triggers {
+    Uint64 m_gci;
+    Uint32 m_buckets;
+  };
+  Uint32 m_dropped_triggers_cnt;
+  Dropped_triggers m_dropped_triggers[MAX_LDM_EPOCH_LAG];
+
   Uint32 m_oldest_gcp_inflight_index;
   Uint32 m_newest_gcp_inflight_index;
   SubGcpCompleteCounter m_gcp_inflight[2];
@@ -975,6 +992,15 @@ class Suma : public SimulatedBlock {
   LdmTriggerPageRecord_pool c_trigger_page_record_pool;
   NdbMutex theTriggerPageChunkMutex;
 public:
+  /**
+   * The bucket of a row in a form that needs no state of SUMA: a bit for the
+   * hash modulo NO_OF_BUCKETS, of which every bucket count in use, 1, 2, 6 or
+   * 24, is a divisor.
+   */
+  static Uint32 trigger_bucket_bit(Uint32 hash_value) {
+    static_assert(NO_OF_BUCKETS <= 32);
+    return Uint32(1) << (hash_value % NO_OF_BUCKETS);
+  }
   void alloc_trigger_page(Uint32 ldm_instance,
                           Uint32 *page_id,
                           Uint32 *chunk_id,
