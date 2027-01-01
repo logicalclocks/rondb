@@ -120,6 +120,10 @@ cmd: testDict
 args: -n FailAddPartition T1 I3
 max-time: 720
 
+cmd: testDict
+args: -n ReorgNodeFailure -l 1 T1
+max-time: 900
+
 cmd: testNodeRestart
 args: -n ForceStopAndRestart T1
 max-time: 540

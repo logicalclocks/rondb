@@ -1187,6 +1187,8 @@ NDBCNTR:
 1029: Slow down restart phase transitions
 
 SUMA:
+13004: Crash in SUB_SYNC_REQ, for example at the start of the copy phase of a
+       table reorg
 13036: Simulate report MISSING_DATA at node failure
 13037: Simulate disconnect lagging subscribers
 13038: Simulate out of event buffer

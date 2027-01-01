@@ -1,0 +1,83 @@
+# Data node failure before all rows are copied in an online table reorg
+#
+# Runs the ReorgNodeFailure case from the testDict NDBT program against a
+# cluster with 4 data nodes in 2 node groups (see
+# ndb_reorg_node_failure.cnf). Each data node copies only the fragments that
+# it is primary for, so the reorg must be rolled back when a node fails before
+# it has copied its share. If the reorg is committed, the rows that were not
+# copied cannot be found by primary key.
+#
+# A data node fails at the start of the copy, then the DICT master does, then
+# a node is stopped after the ALTER TABLE was parsed but before the copy. Each
+# time the table must be unchanged, and all rows must be found by primary key
+# through each data node, also through the failed node when it has restarted.
+#
+# The error insert needs error-insert capable ndbmtd binaries, and the
+# testDict binary is only present in WITH_NDB_TEST builds.
+
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+# Locate the testDict binary next to ndb_mgm, skip if this
+# build does not include the NDBT test programs.
+--perl
+use strict;
+use File::Basename;
+my $mgm = $ENV{'NDB_MGM'} or die "NDB_MGM not set";
+my ($mgm_bin) = split(/\s+/, $mgm);
+my $test_dict = dirname($mgm_bin) . "/testDict";
+my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+open(my $f, '>', "$vardir/tmp/test_dict_location.inc") or die "$!";
+if (-x $test_dict) {
+  print $f "let \$TEST_DICT= $test_dict;\n";
+} else {
+  print $f "--skip Needs testDict binary (WITH_NDB_TEST build)\n";
+}
+close($f);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/test_dict_location.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/test_dict_location.inc
+
+# The NDBT program creates its test table (TEST_DB.T1) directly via
+# the NDB API. Tables created outside of the MySQL Server crash the
+# MySQL Server, so both MySQL Servers are shut down while the NDBT
+# cases run and started again after the NDBT table has been dropped.
+--connect(s1,127.0.0.1,root,,test,$MASTER_MYPORT,)
+--connect(s2,127.0.0.1,root,,test,$MASTER_MYPORT1,)
+
+--connection s1
+--echo "[shutting down mysqld 1]"
+--let $mysqld_name=mysqld.1.1
+--source include/shutdown_mysqld.inc
+--let $expect_mysqld1_file_name= $_expect_file_name
+
+--connection s2
+--echo "[shutting down mysqld 2]"
+--let $mysqld_name=mysqld.2.1
+--source include/shutdown_mysqld.inc
+--let $expect_mysqld2_file_name= $_expect_file_name
+
+--connection default
+
+--echo # Table reorg is rolled back when a data node fails
+--exec $TEST_DICT -n ReorgNodeFailure -l 1 T1 >> $NDB_TOOLS_OUTPUT 2>&1
+
+# The NDBT framework drops its auto-created table when a case
+# completes cleanly, so the table only exists here if the last case
+# left it behind; a missing table is not an error.
+--echo "[dropping NDBT test table]"
+--exec $NDB_DROP_TABLE -d TEST_DB T1 >> $NDB_TOOLS_OUTPUT 2>&1 || true
+
+--echo "[starting mysqld 1]"
+--let $_expect_file_name= $expect_mysqld1_file_name
+--let $mysqld_name=mysqld.1.1
+--source include/start_mysqld.inc
+
+--echo "[starting mysqld 2]"
+--let $_expect_file_name= $expect_mysqld2_file_name
+--let $mysqld_name=mysqld.2.1
+--source include/start_mysqld.inc
+
+--remove_file $NDB_TOOLS_OUTPUT
+
+--echo # Table reorg node failure test passed
