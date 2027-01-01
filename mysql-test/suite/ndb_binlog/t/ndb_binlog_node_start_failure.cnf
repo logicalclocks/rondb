@@ -1,0 +1,22 @@
+!include suite/ndb_binlog/my.cnf
+
+[cluster_config.1]
+# A data node that is killed is started again by its angel
+StopOnError=0
+# A handover takes some global checkpoints
+TimeBetweenGlobalCheckpoints=1000
+# Changes reach the event buffers before the epoch is complete
+TimeBetweenEpochs=500
+# In some of the cases a MySQL server does not acknowledge the epochs of a data
+# node while the other data node starts
+MaxBufferedEpochs=1000
+
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2
+
+# The name of the cluster log has the node id of the management server
+[cluster_config.ndb_mgmd.1.1]
+NodeId=3

@@ -1873,12 +1873,26 @@ Suma::execNODE_FAILREP(Signal* signal)
         Uint32 state = c_buckets[i].m_state;
         if ((state & Bucket::BUCKET_HANDOVER) &&
             failed.get(get_responsible_node(i))) {
-          m_active_buckets.set(i);
+          jam();
+          c_buckets[i].m_state &= ~Uint32(Bucket::BUCKET_HANDOVER);
           m_switchover_buckets.clear(i);
           g_eventLogger->info("aborting handover");
-          if (prev_node_failed) {
+          if (m_max_seen_gci > c_buckets[i].m_switchover_gci) {
             jam();
-            prev_node_buckets.set(i);
+            /**
+             * Changes after the switchover were buffered for the failed node.
+             * They are sent as after any takeover, and the bucket is reported
+             * as complete again when that is done.
+             */
+            m_gcp_complete_rep_count--;
+            resend_buckets.set(i);
+          } else {
+            jam();
+            m_active_buckets.set(i);
+            if (prev_node_failed) {
+              jam();
+              prev_node_buckets.set(i);
+            }
           }
         } else if (state & Bucket::BUCKET_STARTING) {
           progError(__LINE__, NDBD_EXIT_SYSTEM_ERROR,
@@ -5349,6 +5363,11 @@ void Suma::doFIRE_TRIG_ORD(Signal *signal, LinearSectionPtr lsptr[3]) {
   if (m_active_buckets.get(bucket) ||
       (m_switchover_buckets.get(bucket) && (check_switchover(bucket, gci)))) {
     jam();
+    if (ERROR_INSERTED(13065) &&
+        (c_buckets[bucket].m_state & Bucket::BUCKET_STARTING)) {
+      jam();
+      DBUG_VOID_RETURN;
+    }
     /**
      * We use 24 buckets and for some of those our data node is the active
      * one. This means that we are responsible for sending the event to the
@@ -5438,6 +5457,15 @@ void Suma::doFIRE_TRIG_ORD(Signal *signal, LinearSectionPtr lsptr[3]) {
     ndbrequire(f_trigBufferSize == lsptr[0].sz + lsptr[2].sz);
     memcpy(dst2, lsptr[1].p, lsptr[1].sz << 2);
     ndbrequire(b_trigBufferSize == lsptr[1].sz);
+
+    if (ERROR_INSERTED(13065) &&
+        (c_buckets[bucket].m_state & Bucket::BUCKET_HANDOVER)) {
+      jam();
+      CLEAR_ERROR_INSERT_VALUE;
+      signal->theData[0] = 9999;
+      sendSignal(numberToRef(CMVMI, c_buckets[bucket].m_switchover_node),
+                 GSN_NDB_TAMPER, signal, 1, JBA);
+    }
   }
 
   DBUG_VOID_RETURN;
@@ -6358,9 +6386,16 @@ void Suma::execSUB_GCP_COMPLETE_ACK(Signal *signal) {
           release_gci(signal, i, gci);
         }
       } else if (m_active_buckets.get(i) ||
-                 (m_switchover_buckets.get(i) && (check_switchover(i, gci))) ||
-                 (!m_switchover_buckets.get(i) &&
-                  get_responsible_node(i) == nodeId)) {
+                 (m_switchover_buckets.get(i) && check_switchover(i, gci))) {
+        /**
+         * This node reports the epoch for the bucket. Another node can be
+         * ahead of it, so the acknowledgement must be for its own report.
+         */
+        if (nodeId == getOwnNodeId()) {
+          release_gci(signal, i, gci);
+        }
+      } else if (!m_switchover_buckets.get(i) &&
+                 get_responsible_node(i) == nodeId) {
         release_gci(signal, i, gci);
       }
     }
