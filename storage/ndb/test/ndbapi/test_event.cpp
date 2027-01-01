@@ -28,6 +28,8 @@
 #include <NdbEnv.h>
 #include <NdbSleep.h>
 #include <ndb_opts.h>
+#include <map>
+#include <set>
 #include <Bitmask.hpp>
 #include <HugoTransactions.hpp>
 #include <NDBT_Test.hpp>
@@ -7041,6 +7043,113 @@ end_test:
   return result;
 }
 
+/**
+ * DBTUP drops event triggers as if it had no memory for them, for one bucket on
+ * one data node at a time. Every committed change must be delivered or belong
+ * to an epoch that is reported as inconsistent, and only the node that serves
+ * the bucket may cause such an epoch.
+ */
+int runDroppedTriggers(NDBT_Context *ctx, NDBT_Step *step) {
+  constexpr Uint32 max_buckets = 24;  // Suma::NO_OF_BUCKETS
+  const int records = 256;
+  const int transactions = 50;
+  const auto expired = [](NDB_TICKS start) {
+    return NdbTick_Elapsed(start, NdbTick_getCurrentTicks()).seconds() > 60;
+  };
+
+  NdbRestarter restarter;
+  Ndb *ndb = GETNDB(step);
+  const NdbDictionary::Table *tab = ctx->getTab();
+  const int replicas = restarter.getNumReplicas();
+  if (replicas < 2) {
+    g_err << "[SKIPPED] Test needs at least 2 replicas" << endl;
+    return NDBT_SKIPPED;
+  }
+  Uint32 buckets = 1;
+  for (int i = 2; i <= replicas; i++) buckets *= i;
+
+  HugoTransactions load(*tab);
+  CHK(load.loadTable(ndb, records) == 0, "Load failed");
+  NdbEventOperation *subscription = createEventOperation(ndb, *tab);
+  CHK(subscription != nullptr, "Event operation creation failed");
+  // A new subscription can miss the epochs before its first one (RONDB-1227)
+  Uint64 highest = 0;
+  NDB_TICKS start = NdbTick_getCurrentTicks();
+  while (highest == 0 && !expired(start)) ndb->pollEvents2(100, &highest);
+  CHK(highest != 0, "No epoch received");
+
+  HugoOperations ops(*tab);
+  int updates = 0;
+  for (Uint32 bucket = 0; bucket < buckets; bucket++) {
+    Uint32 bits = 0;
+    for (Uint32 i = bucket; i < max_buckets; i += buckets) bits |= 1U << i;
+
+    std::map<int, int> nodes_with_gap;  // per node group
+    for (int n = 0; n < restarter.getNumDbNodes(); n++) {
+      const int node = restarter.getDbNodeId(n);
+      const int node_group = restarter.getNodeGroup(node);
+      CHK(restarter.insertError2InNode(node, 4049, bits) == 0,
+          "Error insert failed");
+      std::map<Uint64, int> committed;
+      for (int i = 0; i < transactions; i++) {
+        Uint64 gci = 0;
+        CHK(ops.startTransaction(ndb) == 0, "Start failed");
+        CHK(ops.pkUpdateRecord(ndb, 0, records, ++updates) == 0,
+            "Update failed");
+        CHK(ops.execute_Commit(ndb) == 0, "Commit failed");
+        CHK(ops.getTransaction()->getGCI(&gci) == 0, "No epoch");
+        ops.closeTransaction(ndb);
+        committed[gci] += records;
+      }
+      CHK(restarter.insertErrorInNode(node, 0) == 0, "Error insert failed");
+
+      std::map<Uint64, int> delivered;
+      std::set<Uint64> inconsistent;
+      const Uint64 last = committed.rbegin()->first;
+      highest = 0;
+      start = NdbTick_getCurrentTicks();
+      while (highest <= last && !expired(start)) {
+        ndb->pollEvents2(100, &highest);
+        while (NdbEventOperation *op = ndb->nextEvent2()) {
+          if (op->getEventType2() == NdbDictionary::Event::TE_INCONSISTENT) {
+            inconsistent.insert(op->getEpoch());
+          } else {
+            CHK(op->getEventType2() == NdbDictionary::Event::TE_UPDATE,
+                "Unexpected event " << hex << op->getEventType2());
+            delivered[op->getEpoch()]++;
+          }
+        }
+      }
+      CHK(highest > last, "Epoch " << last << " was not received");
+
+      for (const auto &[epoch, changes] : committed) {
+        if (inconsistent.count(epoch) == 0) {
+          CHK(delivered[epoch] == changes,
+              "Epoch " << epoch << " is complete with " << delivered[epoch]
+                       << " of " << changes << " changes, node " << node
+                       << ", bucket " << bucket);
+        }
+      }
+      for (Uint64 epoch : inconsistent) {
+        CHK(committed.count(epoch) != 0,
+            "Epoch " << epoch << " without changes is inconsistent");
+      }
+      nodes_with_gap[node_group] += inconsistent.empty() ? 0 : 1;
+      g_err << "Bucket " << bucket << ", node " << node << ": "
+            << inconsistent.size() << " inconsistent epochs, "
+            << committed.size() << " with changes" << endl;
+    }
+    for (const auto &[node_group, nodes] : nodes_with_gap) {
+      CHK(nodes == 1, nodes << " nodes of node group " << node_group
+                            << " reported inconsistent epochs for bucket "
+                            << bucket);
+    }
+  }
+  CHK(ndb->dropEventOperation(subscription) == 0,
+      "Event operation drop failed");
+  return NDBT_OK;
+}
+
 NDBT_TESTSUITE(test_event);
 TESTCASE("BasicEventOperation",
          "Verify that we can listen to Events"
@@ -7537,6 +7646,14 @@ TESTCASE("ExhaustedPreparedPoolsInternalOps",
               // exhausted, 32 is higher than the poll size.
   STEP(runCreateDropIndex);
   FINALIZER(runDropTable);
+  FINALIZER(runDropEvent);
+}
+TESTCASE("DroppedTriggers",
+         "No change is lost without a report when DBTUP has no memory for "
+         "event triggers") {
+  INITIALIZER(runCreateEvent);
+  INITIALIZER(runDroppedTriggers);
+  FINALIZER(runClearError);
   FINALIZER(runDropEvent);
 }
 TESTCASE("SumaOutOfBuffer", "") {

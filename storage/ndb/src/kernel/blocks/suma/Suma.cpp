@@ -391,6 +391,7 @@ void Suma::execREAD_CONFIG_REQ(Signal *signal) {
   m_fully_buffering_after_gci = 0;
   m_max_fully_acked_gci = UINT64_MAX;
   m_missing_data = false;
+  m_dropped_triggers_cnt = 0;
 
   c_startup.m_wait_handover = false;
   c_startup.m_forced_disconnect_attempted = false;
@@ -5107,6 +5108,9 @@ void Suma::execFIRE_TRIG_ORD_L(Signal *signal) {
     /**
      * Out of memory
      */
+    add_dropped_triggers(
+        signal->theData[6] | (Uint64(signal->theData[5]) << 32),
+        signal->theData[4]);
     out_of_buffer(signal);
     return;
   }
@@ -5165,6 +5169,35 @@ void Suma::execFIRE_TRIG_ORD_L(Signal *signal) {
 
   // Pages allocated in Dbtup::ndbmtd_buffer_suma_trigger().
   release_trigger_page(ldm_instance, pageId++, chunkId, page_count);
+}
+
+void Suma::add_dropped_triggers(Uint64 gci, Uint32 bucket_bits) {
+  ndbrequire(gci > m_last_complete_gci);
+  // out_of_buffer_release() must not take this epoch for fully buffered.
+  m_max_seen_gci = (gci > m_max_seen_gci ? gci : m_max_seen_gci);
+
+  Uint32 i = 0;
+  while (i < m_dropped_triggers_cnt && m_dropped_triggers[i].m_gci != gci) i++;
+  if (i == m_dropped_triggers_cnt) {
+    jam();
+    ndbrequire(i < NDB_ARRAY_SIZE(m_dropped_triggers));
+    m_dropped_triggers[i].m_gci = gci;
+    m_dropped_triggers[i].m_buckets = 0;
+    m_dropped_triggers_cnt++;
+  }
+  m_dropped_triggers[i].m_buckets |= bucket_bits;
+}
+
+Uint32 Suma::take_dropped_triggers(Uint64 gci) {
+  for (Uint32 i = 0; i < m_dropped_triggers_cnt; i++) {
+    if (m_dropped_triggers[i].m_gci == gci) {
+      jam();
+      const Uint32 bucket_bits = m_dropped_triggers[i].m_buckets;
+      m_dropped_triggers[i] = m_dropped_triggers[--m_dropped_triggers_cnt];
+      return bucket_bits;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -5898,6 +5931,8 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
    */
   Uint32 siglen = SubGcpCompleteRep::SignalLength;
 
+  const Uint32 dropped_triggers = take_dropped_triggers(gci);
+  bool missing_triggers = false;
   Uint32 stream_count = 0;
   for (Uint32 bucket = 0; bucket < NO_OF_BUCKETS; bucket++) {
     if (m_active_buckets.get(bucket) || dropped_buckets.get(bucket) ||
@@ -5915,7 +5950,20 @@ void Suma::sendSUB_GCP_COMPLETE_REP(Signal *signal) {
       }
       jamData(bucket);
       stream_count++;
+      if (unlikely(dropped_triggers != 0)) {
+        for (Uint32 i = bucket; i < NO_OF_BUCKETS; i += c_no_of_buckets) {
+          if (dropped_triggers & trigger_bucket_bit(i)) missing_triggers = true;
+        }
+      }
     }
+  }
+  if (unlikely(missing_triggers)) {
+    jam();
+    rep->flags |= SubGcpCompleteRep::MISSING_DATA;
+    g_eventLogger->info(
+        "SUMA: epoch %u/%u is reported as inconsistent, there was no memory"
+        " for all of its events. Consider increasing ReplicationMemory.",
+        gci_hi, gci_lo);
   }
 
   /**

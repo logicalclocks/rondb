@@ -2371,11 +2371,19 @@ void Dbtup::ndbmtd_buffer_suma_trigger(Signal *signal, Uint32 len,
   Uint32 tot = len + 5;
   for (Uint32 i = 0; i < 3; i++) tot += sec[i].sz;
 
+  if (ERROR_INSERTED(4049) &&
+      (Suma::trigger_bucket_bit(
+           ((const FireTrigOrd *)signal->getDataPtrSend())->getHashValue()) &
+       ERROR_INSERT_EXTRA)) {
+    jam();
+    drop_suma_trigger(signal);
+    return;
+  }
+
   Uint32 *ptr = 0;
   Uint32 used = m_suma_trigger_buffer.m_usedWords;
   Uint32 free = m_suma_trigger_buffer.m_freeWords;
   Uint32 pageId = m_suma_trigger_buffer.m_pageId;
-  Uint32 oom = m_suma_trigger_buffer.m_out_of_memory;
   if (free < tot) {
     jam();
     if (pageId != RNIL) {
@@ -2385,7 +2393,7 @@ void Dbtup::ndbmtd_buffer_suma_trigger(Signal *signal, Uint32 len,
       free = 0;
       pageId = RNIL;
     }
-    if (oom == 0) {
+    if (m_suma_trigger_buffer.m_dropped_buckets == 0 || ERROR_INSERTED(4049)) {
       jam();
       ndbassert(m_suma_trigger_buffer.m_pageId == RNIL);
       Uint32 page_count = (tot - 1) / GLOBAL_PAGE_SIZE_WORDS + 1;
@@ -2438,8 +2446,39 @@ void Dbtup::ndbmtd_buffer_suma_trigger(Signal *signal, Uint32 len,
     }
   } else {
     jam();
-    m_suma_trigger_buffer.m_out_of_memory = 1;
+    drop_suma_trigger(signal);
   }
+}
+
+void Dbtup::drop_suma_trigger(Signal *signal) {
+  const FireTrigOrd *trg = (const FireTrigOrd *)signal->getDataPtrSend();
+  const Uint64 gci = trg->m_gci_lo | (Uint64(trg->getGCI()) << 32);
+  const Uint32 bucket_bit = Suma::trigger_bucket_bit(trg->getHashValue());
+
+  if (m_suma_trigger_buffer.m_dropped_buckets != 0 &&
+      m_suma_trigger_buffer.m_dropped_gci != gci) {
+    jam();
+    send_dropped_suma_triggers(signal);
+  }
+  m_suma_trigger_buffer.m_dropped_gci = gci;
+  m_suma_trigger_buffer.m_dropped_buckets |= bucket_bit;
+}
+
+void Dbtup::send_dropped_suma_triggers(Signal *signal) {
+  constexpr Uint32 len = 7;
+  const Uint64 gci = m_suma_trigger_buffer.m_dropped_gci;
+  Uint32 save[len];
+  memcpy(save, signal->theData, sizeof(save));
+  signal->theData[0] = RNIL;
+  signal->theData[1] = 0;
+  signal->theData[2] = instance();
+  signal->theData[3] = RNIL;
+  signal->theData[4] = m_suma_trigger_buffer.m_dropped_buckets;
+  signal->theData[5] = Uint32(gci >> 32);
+  signal->theData[6] = Uint32(gci);
+  sendSignal(SUMA_REF, GSN_FIRE_TRIG_ORD_L, signal, len, JBB);
+  memcpy(signal->theData, save, sizeof(save));
+  m_suma_trigger_buffer.m_dropped_buckets = 0;
 }
 
 void Dbtup::flush_ndbmtd_suma_buffer(Signal *signal) {
@@ -2448,7 +2487,6 @@ void Dbtup::flush_ndbmtd_suma_buffer(Signal *signal) {
   Uint32 pageId = m_suma_trigger_buffer.m_pageId;
   Uint32 chunkId = m_suma_trigger_buffer.m_chunkId;
   Uint32 used = m_suma_trigger_buffer.m_usedWords;
-  Uint32 oom = m_suma_trigger_buffer.m_out_of_memory;
 
   if (pageId != RNIL) {
     jam();
@@ -2467,31 +2505,16 @@ void Dbtup::flush_ndbmtd_suma_buffer(Signal *signal) {
     signal->theData[2] = save[2];
     signal->theData[3] = save[3];
   }
-  else if (oom)
-  {
-    jam();
-    Uint32 save[4];
-    save[0] = signal->theData[0];
-    save[1] = signal->theData[1];
-    save[2] = signal->theData[2];
-    save[3] = signal->theData[3];
-    signal->theData[0] = RNIL;
-    signal->theData[1] =  0;
-    signal->theData[2] = instance();
-    signal->theData[3] = RNIL;
-    sendSignal(SUMA_REF, GSN_FIRE_TRIG_ORD_L, signal, 4, JBB);
 
-    signal->theData[0] = save[0];
-    signal->theData[1] = save[1];
-    signal->theData[2] = save[2];
-    signal->theData[3] = save[3];
+  if (m_suma_trigger_buffer.m_dropped_buckets != 0) {
+    jam();
+    send_dropped_suma_triggers(signal);
   }
 
   m_suma_trigger_buffer.m_pageId = RNIL;
   m_suma_trigger_buffer.m_chunkId = RNIL;
   m_suma_trigger_buffer.m_usedWords = 0;
   m_suma_trigger_buffer.m_freeWords = 0;
-  m_suma_trigger_buffer.m_out_of_memory = 0;
 }
 
 void Dbtup::execSUB_GCP_COMPLETE_REP(Signal *signal) {
