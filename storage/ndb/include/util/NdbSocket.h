@@ -96,6 +96,11 @@ class NdbSocket {
   /* Update keys (TLS 1.3).
    * If request_peer_update is set to true, request the peer to also update.
    * Returns true on success. If TLS 1.3 is not in use, returns false.
+   * Also returns false, and leaves the keys as they are, if the socket is not
+   * writable. The next read or write sends the update, and nothing can be read
+   * before it is sent: two ends without room would wait for each other.
+   * Must not be called between a write that returned TLS_BUSY_TRY_AGAIN and
+   * its retry.
    */
   bool update_keys(bool request_peer_update = false) const;
 
@@ -195,6 +200,13 @@ class NdbSocket {
   NdbMutex *mutex{nullptr};  // Protects ssl
   struct ssl_st *ssl{nullptr};
   ndb_socket_t s{INVALID_SOCKET};
+  /**
+   * The number of bytes in the TLS write that OpenSSL has begun but could not
+   * finish, since the socket was full. 0 if there is no such write. The next
+   * ssl_writev() finishes it. Set with the mutex held. Only the thread that
+   * writes to the socket reads it.
+   */
+  mutable size_t m_blocked_len{0};
 };
 
 /*
@@ -211,6 +223,7 @@ inline NdbSocket::NdbSocket(NdbSocket &&oth) {
   std::swap(ssl, oth.ssl);
   std::swap(mutex, oth.mutex);
   std::swap(s, oth.s);
+  std::swap(m_blocked_len, oth.m_blocked_len);
 }
 
 /*
@@ -227,6 +240,7 @@ inline NdbSocket &NdbSocket::operator=(NdbSocket &&oth) {
   std::swap(ssl, oth.ssl);
   std::swap(mutex, oth.mutex);
   std::swap(s, oth.s);
+  std::swap(m_blocked_len, oth.m_blocked_len);
   return *this;
 }
 
