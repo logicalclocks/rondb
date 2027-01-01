@@ -251,6 +251,12 @@ struct SyncPageCacheConf {
 };
 
 struct SyncExtentPagesReq {
+  /**
+   * FIRST_LCP is sent by an LDM in the LCP of each fragment with disk data.
+   * The first one that arrives starts the LCP in the "extra" PGMAN worker.
+   * END_LCP is sent once by an LDM, at the end of its LCP. An LDM that sent
+   * no FIRST_LCP in the LCP sends FIRST_AND_END_LCP instead.
+   */
   enum LcpOrder {
     FIRST_LCP = 0,
     END_LCP = 1,
