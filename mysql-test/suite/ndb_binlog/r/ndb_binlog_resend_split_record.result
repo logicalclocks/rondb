@@ -1,0 +1,21 @@
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARBINARY(20000) NOT NULL) ENGINE=NDB;
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40)
+SELECT n, REPEAT('a', 20000) FROM seq;
+# Wait for ndb_binlog thread...
+# Node 2 does not report the next epoch as complete
+DELETE FROM t1;
+# Node 2 fails, and node 1 resends the changes
+# Wait for ndb_binlog thread...
+# Node 1 now serves all buckets
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+(SELECT 101 UNION ALL SELECT n + 1 FROM seq WHERE n < 140)
+SELECT n, REPEAT('b', 20000) FROM seq;
+# Wait for ndb_binlog thread...
+# Start node 2
+# Check that the binlog has all changes
+DELETE FROM: missing () unexpected ()
+INSERT INTO: missing () unexpected ()
+DROP TABLE t1;
