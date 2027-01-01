@@ -593,6 +593,7 @@ private:
   NdbMutex *m_reserved_nodes_mutex;
 
   int check_quota_version(bool is_user);
+  bool check_alter_quota_version();
   int set_quotas(const char *database_name,
                  bool is_user,
                  Uint32 in_memory_size,

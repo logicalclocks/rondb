@@ -1,0 +1,60 @@
+###############################################################################
+# DATABASE QUOTA ALTER and USER ALTER during a rolling upgrade
+#
+# A data node with an older version that takes part in an ALTER cannot restart
+# after it, unless it is upgraded. The ALTER is refused with error 794 until
+# all data nodes are upgraded, in two places:
+#
+# 1. The management server, before it starts a schema transaction (error
+#    insert 10008 in the management server)
+# 2. The master DBDICT, when it receives the ALTER (error insert 6232). That
+#    is for an older management server, and for a data node that connects
+#    after the first check.
+#
+# The error inserts take the place of a data node with an older version. A
+# refused ALTER changes nothing, and the next one works.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+
+--let $mgmd = `SELECT node_id FROM ndbinfo.config_nodes WHERE node_type = 'MGM'`
+
+--exec $NDB_MGM -e "DATABASE QUOTA SET test --in-memory-size=2"
+--exec $NDB_MGM -e "USER SET alice --rate-per-sec=100"
+
+--echo #
+--echo # 1. Refused by the management server
+--echo #
+--exec $NDB_MGM -e "$mgmd error 10008" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=4"
+--error 255,65280
+--exec $NDB_MGM -e "USER ALTER alice --rate-per-sec=200"
+--exec $NDB_MGM -e "$mgmd error 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA GET test" | grep "InMemorySize"
+--exec $NDB_MGM -e "USER GET alice" | grep "RatePerSec"
+
+--echo #
+--echo # 2. Refused by DBDICT
+--echo #
+--exec $NDB_MGM -e "all error 6232" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=4"
+--exec $NDB_MGM -e "all error 6232" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "USER ALTER alice --rate-per-sec=200"
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA GET test" | grep "InMemorySize"
+--exec $NDB_MGM -e "USER GET alice" | grep "RatePerSec"
+
+--echo #
+--echo # 3. All data nodes are upgraded
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=4"
+--exec $NDB_MGM -e "USER ALTER alice --rate-per-sec=200"
+--exec $NDB_MGM -e "DATABASE QUOTA GET test" | grep "InMemorySize"
+--exec $NDB_MGM -e "USER GET alice" | grep "RatePerSec"
+
+--exec $NDB_MGM -e "USER DROP alice"
+--exec $NDB_MGM -e "DATABASE QUOTA DROP test"
+--remove_file $NDB_TOOLS_OUTPUT

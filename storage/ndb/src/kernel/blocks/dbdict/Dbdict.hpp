@@ -3068,6 +3068,7 @@ class Dbdict : public SimulatedBlock {
   bool alterDatabase_seize(SchemaOpPtr);
   void alterDatabase_release(SchemaOpPtr);
   //
+  bool alterDatabase_supportedByAllNodes();
   void alterDatabase_parse(Signal*, bool master,
                         SchemaOpPtr, SectionHandle&, ErrorInfo&);
   bool alterDatabase_subOps(Signal*, SchemaOpPtr);

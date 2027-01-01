@@ -1,0 +1,4 @@
+# A config of its own makes mtr start a new cluster for the test, with both
+# data nodes on ndbmtd_v2. They are in one node group, so each one has all
+# data while the other one is stopped.
+!include my.cnf

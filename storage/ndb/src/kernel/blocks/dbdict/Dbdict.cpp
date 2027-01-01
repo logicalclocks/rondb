@@ -35520,6 +35520,31 @@ void Dbdict::alterDatabase_release(SchemaOpPtr op_ptr) {
   releaseOpRec<AlterDatabaseRec>(op_ptr);
 }
 
+/**
+ * Can all data nodes handle that ALTER DATABASE gives the definition a new
+ * version, see ndbd_support_alter_database_version().
+ *
+ * A node that is down has no known version and is not checked.
+ */
+bool Dbdict::alterDatabase_supportedByAllNodes() {
+  if (ERROR_INSERTED(6232)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    return false;
+  }
+  for (Uint32 node = 1; node < MAX_NDB_NODES; node++) {
+    const NodeInfo &nodeInfo = getNodeInfo(node);
+    if (nodeInfo.getType() == NodeInfo::DB && nodeInfo.m_version != 0 &&
+        !ndbd_support_alter_database_version(nodeInfo.m_version)) {
+      jam();
+      jamData(Uint16(node));
+      jamDataDebug(nodeInfo.m_version);
+      return false;
+    }
+  }
+  return true;
+}
+
 void Dbdict::execALTER_DATABASE_REQ(Signal* signal) {
   jamEntry();
   if (!assembleFragments(signal)) {
@@ -35546,6 +35571,17 @@ void Dbdict::execALTER_DATABASE_REQ(Signal* signal) {
     SchemaOpPtr op_ptr;
     AlterDatabaseRecPtr alterDbPtr;
     AlterDatabaseReq* impl_req = nullptr;
+
+    /**
+     * The management server has checked this before it started the schema
+     * transaction. Check again: it can be an older one that does not, and a
+     * data node can have connected since then.
+     */
+    if (!alterDatabase_supportedByAllNodes()) {
+      jam();
+      setError(error, CreateTableRef::FeatureRequiresUpgrade, __LINE__);
+      break;
+    }
 
     startClientReq(op_ptr, alterDbPtr, req, impl_req, error);
     if (hasError(error)) {

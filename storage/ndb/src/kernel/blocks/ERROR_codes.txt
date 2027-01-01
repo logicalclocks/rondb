@@ -201,7 +201,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
 Next DBLQH 5175 (5155-5172 are used in 26.10)
-Next DBDICT 6232
+Next DBDICT 6233
 Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
@@ -1141,6 +1141,8 @@ Dbdict:
 6231 ALTER TABLE writes the committed table file already in its prepare
      phase, as versions without the pending file did. Then CopyData fails
      as with 6214, so that a table reorg is aborted
+6232 ALTER DATABASE is refused (err=794), as if a data node had a version
+     without support for it
 
 Dbtup:
 4014 - handleInsert - Out of undo buffer

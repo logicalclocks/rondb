@@ -1,0 +1,78 @@
+#
+# 1. Both data nodes run the old version
+#
+node 1: old version
+node 2: old version
+DATABASE QUOTA SET successfully executed
+DATABASE QUOTA SET successfully executed
+# Refused by the management server
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+Database Quotas for test
+  InMemorySize = 2 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+# An older management server does not check
+DATABASE QUOTA ALTER successfully executed
+Database Quotas for test
+  InMemorySize = 4 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+#
+# 2. Restart node 1 on the new version, node 2 becomes the master
+#
+node 1: new version
+node 2: old version, master
+# Refused by the management server
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+# An older management server does not check, nor does the old master
+DATABASE QUOTA ALTER successfully executed
+#
+# 3. Restart node 2 on the old version, node 1 becomes the master
+#
+# What node 1 has
+Database Quotas for test
+  InMemorySize = 6 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+node 1: new version, master
+node 2: old version
+# Refused by the management server
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+# An older management server does not check, but the new master does
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+Database Quotas for test
+  InMemorySize = 6 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+#
+# 4. Stop node 2, no data node with the old version is connected
+#
+DATABASE QUOTA ALTER successfully executed
+# Start node 2 on the new version
+node 1: new version
+node 2: new version
+# What node 2 has
+Database Quotas for test
+  InMemorySize = 8 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+#
+# 5. Both data nodes run the new version
+#
+DATABASE QUOTA ALTER successfully executed
+# System restart:
+Database Quotas for test
+  InMemorySize = 10 MByte
+Database Quotas for unchanged
+  InMemorySize = 1 MByte
+DATABASE QUOTA DROP successfully executed
+DATABASE QUOTA DROP successfully executed
+Database Quota List command completed

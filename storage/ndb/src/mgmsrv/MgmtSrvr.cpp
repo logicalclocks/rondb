@@ -52,6 +52,7 @@
 #include <signaldata/DictTabInfo.hpp>
 #include <signaldata/AlterDatabase.hpp>
 #include <signaldata/CreateDatabase.hpp>
+#include <signaldata/CreateTable.hpp>
 #include <signaldata/DropDatabase.hpp>
 #include <signaldata/DropTable.hpp>
 #include <signaldata/QueryDatabase.hpp>
@@ -6158,6 +6159,23 @@ MgmtSrvr::set_quotas(const char *database_name,
   return endSchemaTrans(ss, nodeId, transId, transKey, 0);
 }
 
+/**
+ * After an ALTER during a rolling upgrade the data nodes that are not
+ * upgraded yet could not restart, see ndbd_support_alter_database_version().
+ * The master DBDICT makes the same check, this one is made before any signal
+ * is sent.
+ */
+bool MgmtSrvr::check_alter_quota_version() {
+  if (ERROR_INSERTED(10008)) {
+    return false;
+  }
+  if (ERROR_INSERTED(10009)) {
+    return true;
+  }
+  return ndbd_support_alter_database_version(
+      theFacade->getMinDbNodeVersion());
+}
+
 int
 MgmtSrvr::alter_quotas(const char *database_name,
                        bool is_user,
@@ -6182,6 +6200,9 @@ MgmtSrvr::alter_quotas(const char *database_name,
     out << "error_code: " << 4572 << endl;
     out << endl;
     return res;
+  }
+  if (!check_alter_quota_version()) {
+    return CreateTableRef::FeatureRequiresUpgrade;
   }
   if ((res = startSchemaTrans(ss, nodeId, transId, transKey))) {
     return res;
