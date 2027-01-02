@@ -1,0 +1,126 @@
+# ndb_dd_lcp_extent_sync.test
+#
+# Restart the cluster from an LCP where the LCPs of all fragments are
+# complete, but where the data nodes stopped before the extent pages were
+# synched at the end of the LCP.
+#
+# The LCP of a fragment writes the disk data pages of the fragment. After
+# each write the free space bits of the page are changed in the extent page,
+# in memory. An LDM used to sync the extent pages only in the LCP of its
+# first disk data fragment and at the end of the LCP, so the bits of its
+# other fragments were only in memory until the end of the LCP.
+#
+# The UNDO log did not repair them in this restart. All fragments are
+# restored from the LCP, so the UNDO log execution stops at the first record
+# of the LCP. The rows are inserted before the LCP starts, and their UNDO log
+# records are older than that. The restarted node saw the pages as free
+# although they had rows. A build with error inserts checks the bits when a
+# page is first changed after the restart, and stopped in
+# Dbtup::restart_setup_page with error 2301.
+#
+# Error inserts in PGMAN hold an LCP at its end, see
+# ndb_dd_lcp_extent_sync_hold.inc. One LCP is held while the table is created
+# and loaded. Then the next LCP starts after the load. It is also the first
+# LCP of the table, so PGMAN does not write pages of a fragment ahead of the
+# LCP of the fragment, which could hide the fault.
+
+--source include/have_ndb.inc
+--source have_ndb_error_insert.inc
+
+CREATE LOGFILE GROUP lg1
+ADD UNDOFILE 'lg1_undofile.dat'
+INITIAL_SIZE 16M
+UNDO_BUFFER_SIZE 1M
+ENGINE NDB;
+
+CREATE TABLESPACE ts1
+ADD DATAFILE 'ts1_datafile.dat'
+USE LOGFILE GROUP lg1
+INITIAL_SIZE 32M
+EXTENT_SIZE 256K
+ENGINE NDB;
+
+let LCP_HOLD_LDMS= `SELECT COUNT(*) FROM ndbinfo.threadblocks
+                    WHERE block_name = 'DBLQH' AND block_instance > 0`;
+
+--echo # Wait until no LCP is ongoing
+--perl
+use strict;
+use warnings;
+my $vardir = $ENV{MYSQLTEST_VARDIR} or die "MYSQLTEST_VARDIR is not set";
+my @logs = glob("$vardir/mysql_cluster.1/ndb_mgmd.1/ndb_*_cluster.log");
+die "expected one cluster log, found " . scalar(@logs) unless @logs == 1;
+my $deadline = time() + 120;
+my $last = '';
+my $since = time();
+while (1) {
+  my $line = '';
+  open(my $f, '<', $logs[0]) or die "$logs[0]: $!";
+  while (<$f>) {
+    $line = $_ if /Local checkpoint \d+ (started|completed)/;
+  }
+  close($f);
+  if ($line ne $last) {
+    $last = $line;
+    $since = time();
+  }
+  last if $last =~ /completed/ && time() - $since >= 3;
+  die "Timed out, last LCP event: $last" if time() > $deadline;
+  select(undef, undef, undef, 0.2);
+}
+EOF
+
+--echo # Hold an LCP, so that no other LCP starts during the load
+let LCP_HOLD_ERROR= 11010;
+--source ndb_dd_lcp_extent_sync_hold.inc
+
+--echo # Load a table with several disk data fragments in each LDM
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  b VARBINARY(2000) NOT NULL
+) TABLESPACE ts1 STORAGE DISK ENGINE NDB
+PARTITION BY KEY(a) PARTITIONS 16;
+
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 800)
+SELECT n, REPEAT('a', 1500) FROM seq;
+
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('a', 1500)) AS num_correct
+FROM t1;
+
+--echo # Let that LCP complete and hold the next one
+let LCP_HOLD_ERROR= 11011;
+--source ndb_dd_lcp_extent_sync_hold.inc
+
+# About 10 GCPs, the fragment LCPs need them to be usable in the restart.
+--sleep 5
+
+--echo # Stop all data nodes and start them again
+--exec $NDB_MGM -e "all restart -a -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --timeout=90 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source include/ndb_wait_connected.inc
+--source include/ndb_not_readonly.inc
+
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('a', 1500)) AS num_correct
+FROM t1;
+
+--echo # Change all disk data pages
+UPDATE t1 SET b = REPEAT('b', 1000);
+
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('b', 1000)) AS num_correct
+FROM t1;
+
+--echo # All data nodes are still up
+--exec $NDB_WAITER --timeout=10 >> $NDB_TOOLS_OUTPUT
+
+DROP TABLE t1;
+ALTER TABLESPACE ts1
+DROP DATAFILE 'ts1_datafile.dat';
+DROP TABLESPACE ts1;
+DROP LOGFILE GROUP lg1
+ENGINE NDB;
+
+--remove_file $NDB_TOOLS_OUTPUT
