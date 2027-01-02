@@ -31,6 +31,7 @@
 #include <ctime>
 
 #include <NdbApi.hpp>
+#include <ndb_limits.h>
 #include "NdbThread.h"
 
 // Configuration structure for TTL purge
@@ -163,6 +164,13 @@ class TTLPurger {
   static constexpr Uint32 kDefaultMaxBatchSize = 50;
   static constexpr Uint32 kDefaultSleepIntervalMs = 1500;
   static constexpr Uint32 kBatchSizePerIncr = 5;
+  // A scan returns at most the API node's BatchSize rows at once, this many
+  // by default. A larger batch would never be full.
+  static constexpr Uint32 kMaxScanBatchSize = DEF_BATCH_SIZE;
+  // Full batches in a row a table purges from one partition before it moves
+  // to the next one. Keeps a partition whose rows expire faster than they are
+  // purged from holding up the table's other partitions.
+  static constexpr Uint32 kMaxFullBatchesPerPartition = 1000;
   static constexpr Uint32 kDisabledCheckIntervalMs = 2000;
   static constexpr Uint32 kDefaultReconcileIntervalSec = 30;
   static constexpr const char* kEventColNames[kNoEventCol] = {
@@ -232,6 +240,8 @@ class TTLPurger {
     Uint32 part_id = {0};                       // Only valid in local ttl cache
     Uint32 batch_size = {kDefaultMinBatchSize}; // Only valid in local ttl cache
     bool part_id_offset_applied = {false};      // Only valid in local ttl cache
+    // Full batches in a row from part_id. Only valid in local ttl cache
+    Uint32 full_batches = {0};
   } TTLInfo;
   // TTL table cache (protected by mutex_)
   // Schema watcher: updates on DDL events

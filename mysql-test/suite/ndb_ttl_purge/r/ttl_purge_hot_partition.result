@@ -1,0 +1,23 @@
+SET time_zone = '+00:00';
+SET SESSION cte_max_recursion_depth = 10000;
+CREATE DATABASE ttl_hot;
+CREATE TABLE ttl_hot.t1 (
+grp INT NOT NULL,
+id INT NOT NULL,
+ttl_col DATETIME,
+PRIMARY KEY (grp, id),
+KEY ttl_index (ttl_col)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=5@ttl_col"
+  PARTITION BY KEY(grp) PARTITIONS 8;
+#
+# Phase 1: a backlog in one partition is purged in growing batches
+#
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT 1, n, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+#
+# Phase 2: a partition that keeps filling the batches does not hold up
+# the others
+#
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 8000) SELECT 1, n, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 40) SELECT n, 1, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+include/assert.inc [Other partitions than the hot one have expired rows]
+DROP DATABASE ttl_hot;
