@@ -1310,6 +1310,7 @@ void TTLPurger::PurgeWorkerJob() {
   Uint64 start_time = 0;
   Uint64 end_time = 0;
   bool sleep_between_each_round = true;
+  bool full_batch = false;
   NdbTransaction* trans = nullptr;
   NdbScanOperation* scan_op = nullptr;
   Int64 packed_last = 0;
@@ -1360,6 +1361,10 @@ void TTLPurger::PurgeWorkerJob() {
     // Read config once at the start of each round (single shared_lock)
     // This minimizes lock contention - only one brief lock per ~1.5s round
     local_config = GetConfig();
+    local_config.min_batch_size =
+        std::min(local_config.min_batch_size, kMaxScanBatchSize);
+    local_config.max_batch_size =
+        std::min(local_config.max_batch_size, kMaxScanBatchSize);
 
     // Check if purging is enabled
     if (!local_config.enabled) {
@@ -1436,6 +1441,7 @@ void TTLPurger::PurgeWorkerJob() {
           kv.second.batch_size = old_it->second.batch_size;
           kv.second.part_id_offset_applied =
               old_it->second.part_id_offset_applied;
+          kv.second.full_batches = old_it->second.full_batches;
         }
       }
       cache_updated_ = false;
@@ -2234,21 +2240,31 @@ retry_trx:
 #endif
       end_time = my_micro_time();
 
+      full_batch = deletedRows == iter->second.batch_size &&
+                   end_time - start_time < kPurgeThresholdTime;
       iter->second.batch_size = AdjustBatchSize(iter->second.batch_size,
                                                 deletedRows,
                                                 end_time - start_time,
                                                 local_config.min_batch_size,
                                                 local_config.max_batch_size);
-      if (sleep_between_each_round &&
+      if (sleep_between_each_round && full_batch &&
           iter->second.batch_size == local_config.max_batch_size) {
         // At least 1 table finished its batch purging in the max size,
         // so don't sleep and start the next round as soon as possible
         sleep_between_each_round = false;
       }
 
-      iter->second.part_id = AdvancePartition(
-          iter->second.part_id, ttl_tab->getPartitionCount(), hash_val,
-          n_purge_nodes, shard);
+      // Stay on a partition while it fills the batches in time. All partitions
+      // of a table share one batch size: moving on after every batch lowers it
+      // for each partition without a backlog, so that it never grows when the
+      // expired rows are in one or a few of them.
+      if (!full_batch ||
+          ++iter->second.full_batches >= kMaxFullBatchesPerPartition) {
+        iter->second.full_batches = 0;
+        iter->second.part_id = AdvancePartition(
+            iter->second.part_id, ttl_tab->getPartitionCount(), hash_val,
+            n_purge_nodes, shard);
+      }
 
       // Accumulate metrics locally (no locking during round)
       local_rows_purged += deletedRows;

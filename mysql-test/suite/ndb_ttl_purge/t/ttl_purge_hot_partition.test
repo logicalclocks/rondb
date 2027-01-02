@@ -1,0 +1,87 @@
+# ==========================================================================
+# ttl_purge_hot_partition.test
+#
+# All expired rows of a table in one of its partitions. The purge worker
+# stays on a partition while it fills the batches, so that the table's batch
+# size grows, and it moves on after 1000 full batches
+# (kMaxFullBatchesPerPartition), so that the other partitions get their turn.
+#
+# The counters are the purger's rows_purged_total and the physical rows in
+# ndbinfo.memory_per_fragment, NOT COUNT(*): SQL does not see expired rows.
+# ==========================================================================
+
+--source include/have_ndb.inc
+--source suite/ndb_ttl_purge/include/ttl_purge_setup.inc
+--source suite/ndb_ttl_purge/include/ttl_purge_reset_config.inc
+
+SET time_zone = '+00:00';
+SET SESSION cte_max_recursion_depth = 10000;
+
+CREATE DATABASE ttl_hot;
+CREATE TABLE ttl_hot.t1 (
+  grp INT NOT NULL,
+  id INT NOT NULL,
+  ttl_col DATETIME,
+  PRIMARY KEY (grp, id),
+  KEY ttl_index (ttl_col)
+) ENGINE=NDB COMMENT="NDB_TABLE=TTL=5@ttl_col"
+  PARTITION BY KEY(grp) PARTITIONS 8;
+
+--let $wait_db = ttl_hot
+--let $wait_table = t1
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_table_detected.inc
+
+--echo #
+--echo # Phase 1: a backlog in one partition is purged in growing batches
+--echo #
+
+# 10 rounds grow the batch from 5 to 50 rows, about 15 s, and then there is no
+# pause. At 5 rows per rotation through the 8 partitions, 12 s, it takes 16
+# minutes.
+--exec curl -s $ttl_purge_base/metrics > $MYSQL_TMP_DIR/hot_m.json
+--let $json_file = $MYSQL_TMP_DIR/hot_m.json
+--let $json_field = rows_purged_total
+--source suite/ndb_ttl_purge/include/ttl_purge_json_parse.inc
+--let $expected_purge_total = `SELECT $json_value + 400`
+
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 400) SELECT 1, n, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+
+--let $purge_wait_timeout = 45
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_rows_purged.inc
+
+--echo #
+--echo # Phase 2: a partition that keeps filling the batches does not hold up
+--echo # the others
+--echo #
+
+# One row per batch and no pause: 1000 batches take seconds, and the hot
+# partition has rows left after them. The rows of the other partitions come
+# when the worker is on the hot one, where it would stay until it is empty.
+--exec $ttl_purge_put_config '{"enabled":false,"min_batch_size":1,"max_batch_size":1,"sleep_interval_ms":100}' > /dev/null 2>&1
+--let $wait_state_target = disabled
+--source suite/ndb_ttl_purge/include/ttl_purge_wait_state.inc
+
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 8000) SELECT 1, n, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+
+--let $fragments = ndbinfo.memory_per_fragment WHERE fq_name = 'ttl_hot/def/t1'
+--let $hot = `SELECT fragment_num FROM $fragments ORDER BY fixed_elem_count DESC LIMIT 1`
+
+--exec $ttl_purge_put_config '{"enabled":true}' > /dev/null 2>&1
+--let $wait_condition = SELECT MAX(fixed_elem_count) < 8000 FROM $fragments AND fragment_num = $hot
+--source include/wait_condition.inc
+
+INSERT INTO ttl_hot.t1 WITH RECURSIVE seq (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM seq WHERE n < 40) SELECT n, 1, DATE_SUB(NOW(), INTERVAL 5 MINUTE) FROM seq;
+--let $cold_rows = `SELECT SUM(fixed_elem_count) FROM $fragments AND fragment_num <> $hot`
+--let $assert_text = Other partitions than the hot one have expired rows
+--let $assert_cond = $cold_rows > 0
+--source include/assert.inc
+
+--let $wait_timeout = 60
+--let $wait_condition = SELECT SUM(IF(fragment_num = $hot, 0, fixed_elem_count)) = 0 AND MAX(IF(fragment_num = $hot, fixed_elem_count, 0)) > 0 FROM $fragments
+--source include/wait_condition.inc
+
+# --- Cleanup ---
+--source suite/ndb_ttl_purge/include/ttl_purge_reset_config.inc
+DROP DATABASE ttl_hot;
+--remove_file $MYSQL_TMP_DIR/hot_m.json
+--source suite/ndb_ttl_purge/include/ttl_purge_cleanup_tmp.inc
