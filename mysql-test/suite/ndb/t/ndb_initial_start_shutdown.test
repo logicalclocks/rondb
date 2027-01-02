@@ -1,0 +1,43 @@
+###############################################################################
+# Shutdown of the cluster shortly after an initial start
+#
+# The sysfile says that an initial start is ongoing until the first global
+# checkpoint that is saved after the nodes have started. Only the start level
+# SL_STARTED cleared that. When a shutdown began before that checkpoint, the
+# checkpoints saved during the shutdown did not clear it. The next start was
+# then a new initial start, and everything that was committed was lost.
+#
+# The nodes reach SL_STARTED right after a global checkpoint, so there is
+# nearly the time of TimeBetweenGlobalCheckpoints to begin the shutdown. If
+# the test is slower than that, it passes without having tested anything.
+###############################################################################
+--source include/have_multi_ndb.inc
+
+--echo # Initial start of all data nodes
+--exec $NDB_MGM -e "ALL RESTART -N -I" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "ALL START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT
+--source include/ndb_not_readonly.inc
+
+CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY, b INT NOT NULL) ENGINE=NDB;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+
+--echo # Restart all data nodes at once
+--exec $NDB_MGM -e "ALL RESTART -N" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "ALL START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER >> $NDB_TOOLS_OUTPUT
+
+# Both servers, or the second one misses the DROP TABLE
+--source include/ndb_not_readonly.inc
+--connection server2
+--source include/ndb_not_readonly.inc
+--connection server1
+
+--echo # The table and its rows are still there
+--sorted_result
+SELECT * FROM t1;
+
+DROP TABLE t1;
+--remove_file $NDB_TOOLS_OUTPUT
