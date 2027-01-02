@@ -212,7 +212,7 @@ Next TRPMAN 9501 // RonDB numbers
 Next BACKUP 10063
 Next PGMAN 11012
 Next DBTUX 12010
-Next SUMA 13063
+Next SUMA 13066
 Next LGMAN 15002
 Next TSMAN 16002
 Next DBSPJ 17124
@@ -1222,6 +1222,10 @@ SUMA:
        Also 13061 and 13062 shows that event-API flushes all
        incomplete buckets having epochs <= MISSING_DATA-epoch,
        including the non-sent-epoch at node crash.
+13065: Insert it in a starting node and in the node that hands over buckets to
+       it. The starting node does not send the changes after the handover. The
+       other node crashes it when the first of them has been buffered, before
+       the handover is complete.
 
 LGMAN:
 -----

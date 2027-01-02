@@ -1,0 +1,133 @@
+###############################################################################
+# RONDB-1222, RONDB-1223: every change reaches the binlog when a data node
+# fails around the time that a starting data node takes back its event buckets.
+#
+# Node 2 is stopped and started again. Node 1 serves all the event buckets until
+# it hands over those of node 2, at a global checkpoint that they agree on.
+#
+# The second MySQL server writes the rows, the binlog of the first one is
+# checked.
+###############################################################################
+
+--source include/have_multi_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+--source include/have_binlog_format_row.inc
+# A data node is killed with a signal
+--source include/not_windows.inc
+
+--disable_query_log
+connection server2;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+CALL mtr.add_suppression("cluster disconnect An incident event has been written");
+CALL mtr.add_suppression("Detected missing data in epoch");
+connection server1;
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+CALL mtr.add_suppression("cluster disconnect An incident event has been written");
+CALL mtr.add_suppression("Detected missing data in epoch");
+reset binary logs and gtids;
+
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, pad VARBINARY(3000) NOT NULL) ENGINE=NDB;
+
+connection server2;
+# Not in the cluster, so that it can be read while data nodes fail
+CREATE TABLE control (stop INT NOT NULL, pad INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO control VALUES (0, 0);
+
+delimiter //;
+CREATE PROCEDURE write_rows()
+BEGIN
+  DECLARE stopping, pad_size INT DEFAULT 0;
+  # The transactions that a failed data node coordinates are aborted
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE stopping = 0 DO
+    SELECT stop, pad INTO stopping, pad_size FROM control;
+    INSERT INTO t1 (pad) VALUES (REPEAT('x', pad_size));
+    DO SLEEP(0.002);
+  END WHILE;
+END//
+delimiter ;//
+connect (writer,127.0.0.1,root,,test,$MASTER_MYPORT1,);
+--enable_query_log
+
+# Node id of the connection that the first MySQL server gets its events on, see
+# suite/ndb_binlog/my.cnf
+--let $subscriber= 49
+--let $ndb_kill_data_node= 1
+
+--let $cluster_log= $MYSQLTEST_VARDIR/mysql_cluster.1/ndb_mgmd.1/ndb_3_cluster.log
+--let $node_1_log= $MYSQLTEST_VARDIR/mysql_cluster.1/ndbd.1/ndbd.log
+--let $wait_log_timeout= 120
+
+--echo #
+--echo # Node 1 fails when its last epochs are still on their way
+--echo #
+# Node 2 serves its buckets when node 1 fails. It has to resend the epochs of
+# these buckets that node 1 reported before the handover.
+--source suite/ndb_binlog/t/ndb_binlog_node_start_begin.inc
+--let $wait_log_file= $cluster_log
+--let $wait_log_after= Node 2: Node shutdown completed
+--let $wait_log_select= Node 2: Suma: handover from node 1
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+# Hold back the signals from node 1 to the first MySQL server. Node 2 must have
+# got acknowledgements of node 1 before that, and there is one per epoch. The
+# handover takes at least two seconds.
+--sleep 1
+--exec $NDB_MGM -e "1 dump 9988 $subscriber" >> $NDB_TOOLS_OUTPUT
+--let $wait_log_select= Node 2: Started
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--source suite/ndb/include/ndb_kill_data_node.inc
+--let $check_from= 0
+--source suite/ndb_binlog/t/ndb_binlog_node_start_end.inc
+
+--echo #
+--echo # Node 2 fails before the handover is complete
+--echo #
+# Node 1 has buffered changes for node 2 when node 2 fails. It has to send them.
+# A data node collects small changes until the epoch ends, so write larger ones.
+--disable_query_log
+connection server2;
+UPDATE control SET pad = 3000;
+--enable_query_log
+--exec $NDB_MGM -e "1 error 13065" >> $NDB_TOOLS_OUTPUT
+--let $before_start= 2 error 13065
+--source suite/ndb_binlog/t/ndb_binlog_node_start_begin.inc
+--let $wait_log_file= $node_1_log
+--let $wait_log_after= prepare to handover bucket
+--let $wait_log_select= aborting handover
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--disable_query_log
+connection server2;
+UPDATE control SET pad = 0;
+--enable_query_log
+--source suite/ndb_binlog/t/ndb_binlog_node_start_end.inc
+
+--echo #
+--echo # Node 1 fails, and node 2 has not buffered all the missing epochs
+--echo #
+# The first MySQL server gets nothing from node 1 from before node 2 starts. So
+# node 2 cannot resend everything. It reports that changes are missing, and the
+# first MySQL server gets all later changes.
+--let $before_start= 1 dump 9988 $subscriber
+--source suite/ndb_binlog/t/ndb_binlog_node_start_begin.inc
+--let $wait_log_file= $cluster_log
+--let $wait_log_after= Node 2: Node shutdown completed
+--let $wait_log_select= Node 2: Started
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--source suite/ndb/include/ndb_kill_data_node.inc
+--let $wait_log_after= Node 2: Started
+--let $wait_log_select= informing subscribers of possibly missing event data
+--source suite/ndb/include/ndb_wait_for_log_line.inc
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+connection server2;
+--let $check_from= `SELECT MAX(id) FROM test.t1`
+--source suite/ndb_binlog/t/ndb_binlog_node_start_end.inc
+
+--disable_query_log
+disconnect writer;
+connection server2;
+DROP PROCEDURE write_rows;
+DROP TABLE control;
+connection server1;
+DROP TABLE t1;
+--enable_query_log
+--remove_file $NDB_TOOLS_OUTPUT

@@ -1,0 +1,24 @@
+#
+# Node 1 fails when its last epochs are still on their way
+#
+# Wait for ndb_binlog thread...
+enough_rows_written
+1
+rows_missing_in_binlog
+0
+#
+# Node 2 fails before the handover is complete
+#
+# Wait for ndb_binlog thread...
+enough_rows_written
+1
+rows_missing_in_binlog
+0
+#
+# Node 1 fails, and node 2 has not buffered all the missing epochs
+#
+# Wait for ndb_binlog thread...
+enough_rows_written
+1
+rows_missing_in_binlog
+0
