@@ -1,0 +1,3 @@
+# The same cluster as in ndb_restart_barrier: 4 data nodes in 2 node groups,
+# so that a data node can fail, and StopOnError=0.
+!include suite/ndb/t/ndb_restart_barrier.cnf

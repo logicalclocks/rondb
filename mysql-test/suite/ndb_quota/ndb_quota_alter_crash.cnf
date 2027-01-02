@@ -1,0 +1,8 @@
+!include my.cnf
+
+[cluster_config.1]
+# All data nodes crash in this test, not at exactly the same time. One that
+# sees the other fail first must not stop for good.
+StopOnError=0
+# What is written before a crash must be durable, without a long wait
+TimeBetweenGlobalCheckpoints=200

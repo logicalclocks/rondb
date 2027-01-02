@@ -17153,6 +17153,42 @@ Uint32 Dbdih::extractNodeInfo(EmulatedJamBuffer *jambuf,
   return nodeCount;
 }  // Dbdih::extractNodeInfo()
 
+/**
+ * The scan cookie that DIH_SCAN_TAB_REQ hands out and that comes back in
+ * DIH_SCAN_TAB_COMPLETE_REP names the table record the scan is counted on
+ * and the reorg state that table was in when the scan started. For a scan
+ * on an ordered index the record is the one of the primary table, see
+ * start_scan_on_table().
+ *
+ * The users of the interface (DBTC, DBSPJ, SUMA, BACKUP) only store the
+ * cookie and hand it back. Table ids are far below RNIL / 2, so a cookie
+ * never equals DihScanTabConf::InvalidCookie (RNIL).
+ */
+static inline Uint32 make_scan_cookie(Uint32 countedTableId,
+                                      Uint32 scanReorgFlag) {
+  return (countedTableId << 1) | (scanReorgFlag & 1);
+}
+
+static inline Uint32 scan_cookie_table_id(Uint32 scanCookie) {
+  return scanCookie >> 1;
+}
+
+static inline Uint32 scan_cookie_reorg_flag(Uint32 scanCookie) {
+  return scanCookie & 1;
+}
+
+/**
+ * A scan may start on a table that is active, or that is being created by
+ * the schema transaction the scan belongs to. The caller holds the mutex
+ * of the table.
+ */
+static inline bool scan_start_allowed(const Dbdih::TabRecord *tabPtrP,
+                                      Uint32 schemaTransId) {
+  return tabPtrP->tabStatus == Dbdih::TabRecord::TS_ACTIVE ||
+         (tabPtrP->tabStatus == Dbdih::TabRecord::TS_CREATING &&
+          tabPtrP->schemaTransId == schemaTransId);
+}
+
 void Dbdih::start_scan_on_table(TabRecordPtr tabPtr, Signal *signal,
                                 Uint32 schemaTransId,
                                 EmulatedJamBuffer *jambuf) {
@@ -17166,11 +17202,46 @@ void Dbdih::start_scan_on_table(TabRecordPtr tabPtr, Signal *signal,
    * m_map_ptr_i, totalfragments, noOfBackups, m_scan_reorg_flag
    * and partitionCount.
    */
+  const Uint32 requestedTableId = tabPtr.i;
   NdbMutex_Lock(&tabPtr.p->theMutex);
 
-  if (tabPtr.p->tabStatus != TabRecord::TS_ACTIVE) {
-    if (!(tabPtr.p->tabStatus == TabRecord::TS_CREATING &&
-          tabPtr.p->schemaTransId == schemaTransId)) {
+  if (!scan_start_allowed(tabPtr.p, schemaTransId)) {
+    thrjam(jambuf);
+    goto error;
+  }
+
+  if (unlikely(DictTabInfo::isOrderedIndex(tabPtr.p->tableType))) {
+    /**
+     * An ordered index has no distribution of its own: its fragments are
+     * the fragments of its primary table, and execDIGETNODESREQ already
+     * looks them up there. A scan on the index must therefore see exactly
+     * what a scan on the primary table sees at the same moment, also while
+     * the table is reorganised:
+     *
+     * - the same fragment count. The record of the index gets the new
+     *   count when the index part of the reorg commits, which is before
+     *   the table itself switches to its new fragments.
+     * - the same reorg flag. The record of the index never gets it, so a
+     *   range scan read the moved rows both in their old and in their new
+     *   fragment until the old copies were deleted.
+     * - the same scan counters. The reorg waits for the scans that started
+     *   before the switch before it deletes the old copies. A scan on the
+     *   index that the reorg does not wait for misses the rows that are
+     *   deleted under it.
+     *
+     * So an ordered index scan is counted on the record of the primary
+     * table and takes all three from there. Only the table state of the
+     * index itself, checked above, comes from its own record.
+     *
+     * The two mutexes are never held together.
+     */
+    thrjam(jambuf);
+    const Uint32 primaryTableId = tabPtr.p->primaryTableId;
+    NdbMutex_Unlock(&tabPtr.p->theMutex);
+    tabPtr.i = primaryTableId;
+    ptrCheckGuard(tabPtr, ctabFileSize, tabRecord);
+    NdbMutex_Lock(&tabPtr.p->theMutex);
+    if (!scan_start_allowed(tabPtr.p, schemaTransId)) {
       thrjam(jambuf);
       goto error;
     }
@@ -17179,7 +17250,7 @@ void Dbdih::start_scan_on_table(TabRecordPtr tabPtr, Signal *signal,
   tabPtr.p->m_scan_count[0]++;
   {
     DihScanTabConf *conf = (DihScanTabConf *)signal->getDataPtrSend();
-    conf->tableId = tabPtr.i;
+    conf->tableId = requestedTableId;
     conf->senderData = 0; /* 0 indicates success */
     /**
      * For Fully replicated tables the totalfragments means the total
@@ -17195,7 +17266,7 @@ void Dbdih::start_scan_on_table(TabRecordPtr tabPtr, Signal *signal,
     conf->fragmentCount = tabPtr.p->partitionCount;
 
     conf->noOfBackups = tabPtr.p->noOfBackups;
-    conf->scanCookie = tabPtr.p->m_scan_reorg_flag;
+    conf->scanCookie = make_scan_cookie(tabPtr.i, tabPtr.p->m_scan_reorg_flag);
     conf->scanSchemaVersionCookie = tabPtr.p->schemaVersion;
     conf->reorgFlag = tabPtr.p->m_scan_reorg_flag;
     NdbMutex_Unlock(&tabPtr.p->theMutex);
@@ -17209,7 +17280,7 @@ void Dbdih::start_scan_on_table(TabRecordPtr tabPtr, Signal *signal,
 
 error:
   DihScanTabRef *ref = (DihScanTabRef *)signal->getDataPtrSend();
-  ref->tableId = tabPtr.i;
+  ref->tableId = requestedTableId;
   ref->senderData = 1; /* 1 indicates failure */
   ref->error = DihScanTabRef::ErroneousTableState;
   ref->tableStatus = tabPtr.p->tabStatus;
@@ -17218,7 +17289,7 @@ error:
   return;
 }
 
-void Dbdih::complete_scan_on_table(TabRecordPtr tabPtr, Uint32 scanCookie,
+void Dbdih::complete_scan_on_table(TabRecordPtr tabPtr, Uint32 scanReorgFlag,
                                    EmulatedJamBuffer *jambuf) {
   /**
    * This method is called from other TC threads to signal that a
@@ -17226,11 +17297,15 @@ void Dbdih::complete_scan_on_table(TabRecordPtr tabPtr, Uint32 scanCookie,
    * in two variables for old and new metadata (normally there is
    * only new metadata, but during changes we need this to ensure
    * that scans can continue also during schema changes).
+   *
+   * tabPtr is the table the scan was counted on and scanReorgFlag the
+   * reorg state of that table when the scan started, both taken from the
+   * scan cookie.
    */
 
   Uint32 line;
   NdbMutex_Lock(&tabPtr.p->theMutex);
-  if (scanCookie == tabPtr.p->m_scan_reorg_flag) {
+  if (scanReorgFlag == tabPtr.p->m_scan_reorg_flag) {
     /* Scan started + completed in same reorg state */
     line = __LINE__;
     ndbrequire(tabPtr.p->m_scan_count[0]);
@@ -17914,8 +17989,16 @@ void Dbdih::execDIH_SCAN_TAB_COMPLETE_REP(Signal *signal) {
   DihScanTabCompleteRep *rep = (DihScanTabCompleteRep *)signal->getDataPtr();
   EmulatedJamBuffer *jambuf = (EmulatedJamBuffer *)rep->jamBufferPtr;
 
+  /**
+   * The scan is returned to the table record it was counted on, which the
+   * cookie names. For a scan on an ordered index that is the primary table
+   * and not rep->tableId. The record is found from the cookie alone and
+   * never through the record of the index: an index can be dropped while a
+   * scan on it is still open, and a count that is not returned makes a
+   * later reorg of the primary table wait forever in wait_old_scan().
+   */
   TabRecordPtr tabPtr;
-  tabPtr.i = rep->tableId;
+  tabPtr.i = scan_cookie_table_id(rep->scanCookie);
   ptrCheckGuard(tabPtr, ctabFileSize, tabRecord);
 
   D("complete_scan_on_table: " << tabPtr.i << " reorg_flag: "
@@ -17938,13 +18021,16 @@ void Dbdih::execDIH_SCAN_TAB_COMPLETE_REP(Signal *signal) {
    * had an ALTER TABLE, but it isn't ok that the table is a new table.
    * Thus those complete of scans on old table should not call
    * complete_scan_on_table.
+   *
+   * Both versions are those of the table the scan was counted on.
    */
   Uint32 current_schema_version = tabPtr.p->schemaVersion & 0x00FFFFFF;
   Uint32 cookie_schema_version = rep->schemaVersionCookie & 0x00FFFFFF;
   if (current_schema_version == cookie_schema_version)
   {
     thrjam(jambuf);
-    complete_scan_on_table(tabPtr, rep->scanCookie, jambuf);
+    complete_scan_on_table(tabPtr, scan_cookie_reorg_flag(rep->scanCookie),
+                           jambuf);
   }
   else
   {
@@ -18595,8 +18681,12 @@ void Dbdih::GCP_SAVEhandling(Signal *signal, Uint32 nodeId) {
     }
     m_gcp_save.m_master.m_saveConfNodes.clear();
   }
+  // A first durable GCP can complete after the node has entered single-user
+  // mode or shutdown. Those states have also completed startup, so clear the
+  // flag before copying the sysfile or the next restart becomes an initial
+  // start despite the completed checkpoint.
   if (SYSFILE->getInitialStartOngoing() &&
-      getNodeState().startLevel == NodeState::SL_STARTED) {
+      getNodeState().startLevel >= NodeState::SL_STARTED) {
     jam();
 #if 0
     g_eventLogger->info("Dbdih: Clearing initial start ongoing");

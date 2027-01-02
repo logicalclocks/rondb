@@ -1,0 +1,6 @@
+!include suite/ndb/t/ndb_addnode.cnf
+
+[cluster_config.1]
+# The test kills a data node process. With StopOnError=0 its angel process
+# stays and starts the data node again.
+StopOnError=0

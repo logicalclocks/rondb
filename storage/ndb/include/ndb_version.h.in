@@ -1581,4 +1581,37 @@ ndbd_ttl_bigint(Uint32 x) {
   }
   return false;
 }
+
+/**
+ * ALTER DATABASE gives the definition of a database a new version
+ * (DATABASE QUOTA ALTER and USER ALTER in the management client).
+ *
+ * An older data node that takes part in such an ALTER writes version 0 to
+ * its schema file. At its next restart its entry differs from that of the
+ * master, and the older version fails when it has to replace a database at
+ * restart. So the management server and the master DBDICT refuse the ALTER
+ * with error 794 (Schema feature requires data node upgrade) until every
+ * data node passes this check.
+ *
+ * Per-series floors as for ndbd_ttl_bigint(): the 26.02 series has it from
+ * 26.02.19 and the 26.10 series from 26.10.4, with the merge of 26.02.19.
+ */
+#define NDBD_ALTER_DATABASE_VERSION_2602 NDB_MAKE_VERSION(26,2,19)
+#define NDBD_ALTER_DATABASE_VERSION_2610 NDB_MAKE_VERSION(26,10,4)
+static inline
+bool
+ndbd_support_alter_database_version(Uint32 x) {
+  const Uint32 major = (x >> 16) & 0xFF;
+  const Uint32 minor = (x >>  8) & 0xFF;
+  if (major > 26) {
+    return true;
+  }
+  if (major == 26 && minor == 2) {
+    return x >= NDBD_ALTER_DATABASE_VERSION_2602;
+  }
+  if (major == 26 && minor == 10) {
+    return x >= NDBD_ALTER_DATABASE_VERSION_2610;
+  }
+  return false;
+}
 #endif

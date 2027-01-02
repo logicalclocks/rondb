@@ -1,0 +1,5 @@
+!include suite/ndb/t/ndb_addnode.cnf
+
+[cluster_config.1]
+# Many small tables, each with fragments for the table and three indexes
+DataMemory=100M

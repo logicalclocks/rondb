@@ -1,0 +1,18 @@
+# Schema transactions, part 1 of testDict -n SchemaTrans
+#
+# Commit, abort and partial rollback of create and drop of tables and indexes,
+# errors in the data nodes, and a transaction whose API node fails. Then a
+# data node that is not master restarts during a transaction, and all data
+# nodes restart after one.
+#
+# See also ndb_schema_trans_master_fail, ndb_schema_trans_master_fail_partial
+# and ndb_schema_trans_master_fail_alter. The parts are separate tests so that
+# they can run in parallel.
+#
+# The option --nowarnings turns the check of the server logs off. The program
+# restarts the cluster twice and does not wait for the MySQL servers, which
+# set up their schema distribution after each restart. Each step of that can
+# fail when the data nodes stop again, with an error of its own in the log.
+
+--let $schema_trans_testcase = SchemaTransOps
+--source suite/ndb/include/ndb_schema_trans.inc

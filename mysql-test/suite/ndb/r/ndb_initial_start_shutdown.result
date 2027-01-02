@@ -1,0 +1,11 @@
+# Initial start of all data nodes
+CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY, b INT NOT NULL) ENGINE=NDB;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+# Restart all data nodes at once
+# The table and its rows are still there
+SELECT * FROM t1;
+a	b
+1	10
+2	20
+3	30
+DROP TABLE t1;

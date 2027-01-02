@@ -1,0 +1,126 @@
+###############################################################################
+# Reading ndbinfo while a table reorg adds fragments
+#
+# A fragment is in the fragment array of its table in DBLQH before DBTUP and
+# DBACC have created their parts of it, and a table gets a new fragment before
+# its indexes do. A scan of table_memory_usage, frag_mem_use or
+# frag_operations in between followed a reference that was not set yet and
+# stopped the data node.
+#
+# The time between is a few signals, and no error insert makes it longer. So
+# this test depends on timing: with the error it fails often, not always.
+# Without the error it never fails for that reason.
+###############################################################################
+--source suite/ndb/include/ndb_reorg_setup.inc
+
+--let $tables = 10
+
+--connection server1
+--let $i = 1
+while ($i <= $tables)
+{
+  eval CREATE TABLE test.t$i (
+    a INT NOT NULL PRIMARY KEY,
+    b INT NOT NULL,
+    c INT NOT NULL,
+    KEY kb (b),
+    UNIQUE KEY uc (c) USING HASH
+  ) ENGINE=NDB;
+  eval INSERT INTO test.t$i SELECT k, k, k FROM test.reorg_keys WHERE k <= 200;
+  --inc $i
+}
+--echo # Created the tables
+--source suite/ndb/include/ndb_reorg_create_nodegroup.inc
+
+--connection server2
+CREATE TABLE test.reader_control (stop INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO test.reader_control VALUES (0);
+CREATE VIEW test.v1 AS SELECT * FROM ndbinfo.ndb$table_memory_usage;
+CREATE VIEW test.v2 AS SELECT * FROM ndbinfo.ndb$frag_mem_use;
+CREATE VIEW test.v3 AS SELECT * FROM ndbinfo.ndb$frag_operations;
+
+--delimiter |
+CREATE PROCEDURE test.read1()
+BEGIN
+  DECLARE n BIGINT;
+  WHILE (SELECT stop FROM test.reader_control) = 0 DO
+    SELECT COUNT(*) INTO n FROM test.v1;
+  END WHILE;
+END|
+CREATE PROCEDURE test.read2()
+BEGIN
+  DECLARE n BIGINT;
+  WHILE (SELECT stop FROM test.reader_control) = 0 DO
+    SELECT COUNT(*) INTO n FROM test.v2;
+  END WHILE;
+END|
+CREATE PROCEDURE test.read3()
+BEGIN
+  DECLARE n BIGINT;
+  WHILE (SELECT stop FROM test.reader_control) = 0 DO
+    SELECT COUNT(*) INTO n FROM test.v3;
+  END WHILE;
+END|
+--delimiter ;
+
+# Two readers for each of the three ndbinfo tables
+--let $i = 1
+while ($i <= 3)
+{
+  --connect (reader_a$i,127.0.0.1,root,,test,$MASTER_MYPORT1,)
+  --send_eval CALL test.read$i()
+  --connect (reader_b$i,127.0.0.1,root,,test,$MASTER_MYPORT1,)
+  --send_eval CALL test.read$i()
+  --connection server2
+  --inc $i
+}
+--echo # Started the readers
+
+--connection server1
+--let $i = 1
+while ($i <= $tables)
+{
+  eval ALTER TABLE test.t$i ALGORITHM=INPLACE, REORGANIZE PARTITION;
+  --inc $i
+}
+--echo # Reorganized the tables
+
+--connection server2
+UPDATE test.reader_control SET stop = 1;
+--let $i = 1
+while ($i <= 3)
+{
+  --connection reader_a$i
+  --reap
+  --disconnect reader_a$i
+  --connection reader_b$i
+  --reap
+  --disconnect reader_b$i
+  --connection server2
+  --inc $i
+}
+--echo # No reader has failed
+SELECT COUNT(*) AS data_nodes FROM ndbinfo.nodes;
+
+# When all fragments are complete, the scans leave none out
+SELECT COUNT(DISTINCT table_id) AS tables_in_table_memory_usage FROM test.v1
+  WHERE table_id IN (SELECT id FROM ndbinfo.dict_obj_info
+                     WHERE fq_name REGEXP '^test/def/t[0-9]+$');
+
+--let $i = 1
+while ($i <= 3)
+{
+  eval DROP PROCEDURE test.read$i;
+  eval DROP VIEW test.v$i;
+  --inc $i
+}
+DROP TABLE test.reader_control;
+
+--connection server1
+--let $i = 1
+while ($i <= $tables)
+{
+  eval DROP TABLE test.t$i;
+  --inc $i
+}
+--source suite/ndb/include/ndb_reorg_cleanup.inc

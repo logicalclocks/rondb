@@ -38,6 +38,7 @@
 #include <ConfigValues.hpp>
 #include <Vector.hpp>
 #include <mgmapi_configuration.hpp>
+#include <signaldata/CreateTable.hpp>
 #include "../mgmapi/mgmapi_internal.h"
 #include "../mgmapi/ndb_logevent.hpp"
 #include "MgmAuth.hpp"
@@ -911,6 +912,14 @@ MgmApiSession::setQuotas(Parser_t::Context &,
   m_output->println("%s", "");
 }
 
+/* Result text for a failed ALTER of a database or user quota */
+static const char *alter_quotas_result(int error_code, const char *failed) {
+  if (error_code == CreateTableRef::FeatureRequiresUpgrade) {
+    return "Not possible until all data nodes are upgraded";
+  }
+  return failed;
+}
+
 void
 MgmApiSession::alterQuotas(Parser_t::Context &,
                            const class Properties &args) {
@@ -945,7 +954,8 @@ MgmApiSession::alterQuotas(Parser_t::Context &,
                                           socket_out))) {
     if (error_code == -1) return;
     m_output->println("alter quotas reply");
-    m_output->println("result: %s", "Alter Database failed");
+    m_output->println("result: %s",
+                      alter_quotas_result(error_code, "Alter Database failed"));
     m_output->println("error_code: %d", error_code);
     m_output->println("%s", "");
     return;
@@ -1088,7 +1098,8 @@ MgmApiSession::alterUser(Parser_t::Context &,
                                           socket_out))) {
     if (error_code == -1) return;
     m_output->println("alter user reply");
-    m_output->println("result: %s", "Alter User failed");
+    m_output->println("result: %s",
+                      alter_quotas_result(error_code, "Alter User failed"));
     m_output->println("error_code: %d", error_code);
     m_output->println("%s", "");
     return;

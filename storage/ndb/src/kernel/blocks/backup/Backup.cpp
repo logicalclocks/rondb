@@ -44,6 +44,7 @@
 #include <signaldata/ScanFrag.hpp>
 
 #include <signaldata/DictTabInfo.hpp>
+#include <signaldata/DropTable.hpp>
 #include <signaldata/GetTabInfo.hpp>
 #include <signaldata/ListTables.hpp>
 
@@ -7274,7 +7275,7 @@ void Backup::execDIH_SCAN_TAB_CONF(Signal *signal) {
   const Uint32 senderData = conf->senderData;
   const Uint32 scanCookie = conf->scanCookie;
   const Uint32 schema_version_scanCookie = conf->scanSchemaVersionCookie;
-  ndbrequire(conf->reorgFlag == 0); // no backup during table reorg
+  const Uint32 reorgFlag = conf->reorgFlag;
 
   BackupRecordPtr ptr;
   ndbrequire(c_backupPool.getPtr(ptr, senderData));
@@ -7282,9 +7283,56 @@ void Backup::execDIH_SCAN_TAB_CONF(Signal *signal) {
   TablePtr tabPtr;
   ndbrequire(findTable(ptr, tabPtr, tableId));
   
-  tabPtr.p->num_backup_fragments = fragCount;
   tabPtr.p->m_scan_cookie = scanCookie;
   tabPtr.p->m_schema_version_scan_cookie = schema_version_scanCookie;
+
+  if (unlikely(reorgFlag != 0)) {
+    jam();
+    /**
+     * No backup of a table that is being reorganised: until the old copies
+     * of the moved rows are deleted, a scan of all fragments returns them
+     * twice.
+     *
+     * The table lock taken in DBDICT before we get here refuses a table
+     * with an open schema transaction, but only until the ALTER TABLE
+     * operation itself has completed. The reorg goes on after that (the
+     * delete pass and the wait for old scans), and DBDIH keeps the reorg
+     * flag set until it has ended. So we can get here, on every data node
+     * at the same time. Refuse the backup with the error that the table
+     * lock gives for an open schema transaction, instead of stopping the
+     * node.
+     *
+     * The tables from the first one up to this one are registered as
+     * scanned in DBDIH. Return every registration: one that is left behind
+     * makes the next reorg of its table wait for ever. Nothing else returns
+     * them once the define phase has failed (see getFragmentInfo()).
+     */
+    TablePtr regPtr;
+    for (ptr.p->tables.first(regPtr); regPtr.i != RNIL;
+         ptr.p->tables.next(regPtr)) {
+      jam();
+      DihScanTabCompleteRep *rep =
+          (DihScanTabCompleteRep *)signal->getDataPtrSend();
+      rep->tableId = regPtr.p->tableId;
+      rep->scanCookie = regPtr.p->m_scan_cookie;
+      rep->schemaVersionCookie = regPtr.p->m_schema_version_scan_cookie;
+      rep->jamBufferPtr = jamBuffer();
+      EXECUTE_DIRECT_MT(DBDIH, GSN_DIH_SCAN_TAB_COMPLETE_REP, signal,
+                        DihScanTabCompleteRep::SignalLength, 0);
+      jamEntry();
+      if (regPtr.i == tabPtr.i) {
+        jam();
+        break;
+      }
+    }
+    g_eventLogger->info(
+        "Backup %u refused: table %u is being reorganised",
+        ptr.p->backupId, tableId);
+    defineBackupRef(signal, ptr, DropTableRef::ActiveSchemaTrans);
+    return;
+  }
+
+  tabPtr.p->num_backup_fragments = fragCount;
   size_t size = fragCount * sizeof(Fragment);
   Fragment* fragPtrs = (Fragment*)
     lc_ndbd_pool_malloc(size,

@@ -5939,8 +5939,15 @@ Uint32 Dbspj::scanFrag_build(Build_context &ctx, Ptr<Request> requestPtr,
       ndbassert(ScanFragReq::getKeyinfoFlag(req->requestInfo) == 0);
       ndbassert(ScanFragReq::getReadCommittedFlag(req->requestInfo) == 1);
       ndbassert(ScanFragReq::getLcpScanFlag(req->requestInfo) == 0);
+      /**
+       * DBTC asks for REORG_NOT_MOVED while the scanned table is in the
+       * delete pass of a reorg. The flag is sent on to DBLQH as part of
+       * m_scanFragReq.
+       */
       ndbassert(ScanFragReq::getReorgFlag(req->requestInfo) ==
-                ScanFragReq::REORG_ALL);
+                    ScanFragReq::REORG_ALL ||
+                ScanFragReq::getReorgFlag(req->requestInfo) ==
+                    ScanFragReq::REORG_NOT_MOVED);
 
       /**
        * 'NoDiskFlag' should agree with information in treeNode
@@ -6322,6 +6329,8 @@ void Dbspj::execDIH_SCAN_TAB_REF(Signal *signal) {
   requestPtr.p->m_outstanding -= 1;
   Uint32 errCode = ref->error;
   abort(signal, requestPtr, errCode);
+  // Nothing else ends the request if this was the last outstanding reply
+  checkBatchComplete(signal, requestPtr);
 }
 
 void Dbspj::execDIH_SCAN_TAB_CONF(Signal *signal) {
@@ -8358,7 +8367,15 @@ void Dbspj::scanFrag_complete(Signal *signal, Ptr<Request> requestPtr,
                               Ptr<TreeNode> treeNodePtr) {
   jam();
   ScanFragData &data = treeNodePtr.p->m_scanFrag_data;
-  if (!data.m_fragments.isEmpty()) {
+  /**
+   * Return the scan to DBDIH if and only if DBDIH counts it, which it does
+   * from DIH_SCAN_TAB_CONF on. The fragment list does not tell: the request
+   * can be aborted after the CONF and before the first fragment handle
+   * exists (table error, out of query memory). A scan that is never
+   * returned stays counted on its table, and the next reorg of that table
+   * waits for it forever.
+   */
+  if (data.m_scanCookie != DihScanTabConf::InvalidCookie) {
     jam();
     DihScanTabCompleteRep *rep =
         (DihScanTabCompleteRep *)signal->getDataPtrSend();
@@ -8369,6 +8386,7 @@ void Dbspj::scanFrag_complete(Signal *signal, Ptr<Request> requestPtr,
 
     EXECUTE_DIRECT_MT(DBDIH, GSN_DIH_SCAN_TAB_COMPLETE_REP, signal,
                       DihScanTabCompleteRep::SignalLength, 0);
+    data.m_scanCookie = DihScanTabConf::InvalidCookie;
   }
 }
 

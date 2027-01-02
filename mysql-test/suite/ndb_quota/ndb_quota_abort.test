@@ -1,0 +1,118 @@
+###############################################################################
+# Abort of DATABASE QUOTA SET, ALTER and DROP, and a data node that was down
+# while they ran
+#
+# The abort of a schema transaction after its prepare phase got no answer from
+# these operations, so the command did not end and no other schema transaction
+# could start. SET also left the database behind in DBLQH and DBTC.
+#
+# An ALTER did not change the version in the schema file, so a data node that
+# was down meanwhile kept its old quotas. If it did notice a change, or that
+# the database quota had been dropped, it stopped during its restart.
+#
+# Error insert 6131 makes the prepare phase fail. It is set in one node, the
+# other one has prepared the operation then. An error that a command returns
+# goes to the tool output, the state is printed.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source include/have_multi_ndb.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB;
+
+--echo #
+--echo # 1. SET is aborted, the same SET works after that
+--echo #
+--let $node = 1
+while ($node <= 2)
+{
+  --exec $NDB_MGM -e "$node error 6131" >> $NDB_TOOLS_OUTPUT
+  --error 255,65280
+  --exec $NDB_MGM -e "DATABASE QUOTA SET test --in-memory-size=2" >> $NDB_TOOLS_OUTPUT
+  --echo # Aborted by node $node
+  --exec $NDB_MGM -e "DATABASE QUOTA LIST"
+  --inc $node
+}
+--exec $NDB_MGM -e "DATABASE QUOTA SET test --in-memory-size=2"
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -v "database[IV]"
+INSERT INTO t1 VALUES (1);
+
+--echo # A user has no tables to connect
+--exec $NDB_MGM -e "1 error 6131" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "USER SET alice --rate-per-sec=100" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "USER GET alice" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER SET alice --rate-per-sec=100" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "USER DROP alice" >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # 2. ALTER is aborted
+--echo #
+--let $node = 1
+while ($node <= 2)
+{
+  --exec $NDB_MGM -e "$node error 6131" >> $NDB_TOOLS_OUTPUT
+  --error 255,65280
+  --exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=5" >> $NDB_TOOLS_OUTPUT
+  --echo # Aborted by node $node
+  --exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+  --inc $node
+}
+--echo # The data nodes must find the old definition
+--let $waiter_timeout_stop = 120
+--source suite/ndb/include/restart_cluster.inc
+--source suite/ndb_quota/ndb_quota_wait_servers.inc
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=3"
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+--source suite/ndb/include/restart_cluster.inc
+--source suite/ndb_quota/ndb_quota_wait_servers.inc
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+
+--echo #
+--echo # 3. ALTER, DROP and SET while node 1 is down
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA SET dropped_db --in-memory-size=1"
+--exec $NDB_MGM -e "1 restart -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=1 --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+# Twice: after the first ALTER an older version has nothing in the schema file
+# that the next one changes
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=4"
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=6"
+--exec $NDB_MGM -e "DATABASE QUOTA DROP dropped_db"
+--exec $NDB_MGM -e "DATABASE QUOTA SET new_db --in-memory-size=1"
+--exec $NDB_MGM -e "1 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--echo # Node 1 is started
+
+# Only node 1 can answer now
+--exec $NDB_MGM -e "2 restart -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=2 --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+--echo # What node 1 has
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+--exec $NDB_MGM -e "2 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA DROP new_db"
+
+--echo #
+--echo # 4. DROP is aborted, the same DROP works after that
+--echo #
+--let $node = 1
+while ($node <= 2)
+{
+  --exec $NDB_MGM -e "$node error 6131" >> $NDB_TOOLS_OUTPUT
+  --error 255,65280
+  --exec $NDB_MGM -e "DATABASE QUOTA DROP test" >> $NDB_TOOLS_OUTPUT
+  --echo # Aborted by node $node
+  --exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+  --inc $node
+}
+--exec $NDB_MGM -e "DATABASE QUOTA DROP test"
+--exec $NDB_MGM -e "DATABASE QUOTA LIST"
+
+--source include/ndb_not_readonly.inc
+INSERT INTO t2 VALUES (1);
+DROP TABLE t1, t2;
+--remove_file $NDB_TOOLS_OUTPUT

@@ -1,0 +1,63 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=NDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=NDB;
+#
+# 1. SET is aborted, the same SET works after that
+#
+# Aborted by node 1
+Database Quota List command completed
+# Aborted by node 2
+Database Quota List command completed
+DATABASE QUOTA SET successfully executed
+Database Quotas for test
+  InMemorySize = 2 MByte
+  DiskSpaceSize = 0 GByte
+  RatePerSec = 0
+  MaxTransactionSize = 0
+  MaxParallelTransactions = 0
+  MaxParallelComplexQueries = 0
+
+Database Quota List command completed
+INSERT INTO t1 VALUES (1);
+# A user has no tables to connect
+#
+# 2. ALTER is aborted
+#
+# Aborted by node 1
+  InMemorySize = 2 MByte
+# Aborted by node 2
+  InMemorySize = 2 MByte
+# The data nodes must find the old definition
+# System restart:
+  InMemorySize = 2 MByte
+DATABASE QUOTA ALTER successfully executed
+  InMemorySize = 3 MByte
+# System restart:
+  InMemorySize = 3 MByte
+#
+# 3. ALTER, DROP and SET while node 1 is down
+#
+DATABASE QUOTA SET successfully executed
+DATABASE QUOTA ALTER successfully executed
+DATABASE QUOTA ALTER successfully executed
+DATABASE QUOTA DROP successfully executed
+DATABASE QUOTA SET successfully executed
+# Node 1 is started
+# What node 1 has
+Database Quotas for test
+  InMemorySize = 6 MByte
+Database Quotas for new_db
+  InMemorySize = 1 MByte
+DATABASE QUOTA DROP successfully executed
+#
+# 4. DROP is aborted, the same DROP works after that
+#
+# Aborted by node 1
+Database Quotas for test
+  InMemorySize = 6 MByte
+# Aborted by node 2
+Database Quotas for test
+  InMemorySize = 6 MByte
+DATABASE QUOTA DROP successfully executed
+Database Quota List command completed
+INSERT INTO t2 VALUES (1);
+DROP TABLE t1, t2;

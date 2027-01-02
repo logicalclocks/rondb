@@ -1,0 +1,203 @@
+###############################################################################
+# DATABASE QUOTA ALTER during a rolling upgrade
+#
+# From 26.02.19 and 26.10.4 on each ALTER gives the database a new version in
+# the schema file of DBDICT. Before, an ALTER set that version to 0. A data
+# node with an older version cannot restart after an ALTER by a master with
+# the change, unless it is upgraded. So ALTER is refused with error 794 as
+# long as a data node with an older version is connected, in two places:
+#
+#   - the management server, for any older data node
+#   - the master DBDICT, if it has the change itself. That is for an older
+#     management server, which does not check.
+#
+# mtr starts the management server of the new version only. Error insert 10009
+# turns its check off, so that it does what an older one does.
+#
+# The cluster starts with both data nodes on ndbmtd_v2, the old version:
+#
+#   1. Both nodes old          ALTER is refused. With an older management
+#                              server it works, and leaves version 0.
+#   2. Node 1 new, node 2 old  The same. Node 2 is the master, and node 1 has
+#      and master              to take part in an ALTER of an old master.
+#   3. Node 1 new and master,  ALTER is refused, by DBDICT with an older
+#      node 2 old              management server. Node 2 restarts on the old
+#                              version for this.
+#   4. Node 2 stopped          ALTER works. Node 2 missed it, and gets it when
+#                              it starts on the new version.
+#   5. Both nodes new          ALTER works, and a system restart keeps it.
+#
+# The node that has been running for the longest time is the master. Where only
+# one node is started, LIST shows what that node has.
+#
+# The database "unchanged" is never altered. It has a real version in the
+# schema file all the time.
+#
+# ndb_quota_alter_version tests the two checks without an old binary.
+#
+# How to run: copy an old ndbmtd to the directory of the new ndbmtd, under the
+# name ndbmtd_v2, and start mtr with MTR_RONDB_V2=1 in the environment. The
+# test is skipped without that. The last version without the change is
+# 26.02.18. An older one can be used too, from 24.10.18 on, which is the first
+# version with quotas.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source include/have_ndbmtd_v2.inc
+
+# Skip the test if ndbmtd_v2 has no quotas, or is not older than the change.
+# Fail it if ndbmtd_v2 reports an older version but was built from source that
+# has the change. DBDICT writes the text searched for below to the log.
+--perl
+use strict;
+sub binary_version {
+  my ($name) = @_;
+  my $exe = $ENV{$name} or die "$name not set";
+  my $out = `"$exe" --version`;
+  $out =~ /RonDB-(\d+)\.(\d+)\.(\d+)/
+    or die "Unable to parse the version of $exe: $out";
+  return ($1, $2, $3);
+}
+sub number { return $_[0] * 65536 + $_[1] * 256 + $_[2]; }
+my @old = binary_version('NDBMTD_V2_EXE');
+my @new = binary_version('NDBMTD_EXE');
+my ($maj, $min, $rel) = @old;
+# Mirror ndbd_support_alter_database_version() in ndb_version.h
+my $capable = ($maj > 26) || ($maj == 26 && $min == 2 && $rel >= 19) ||
+              ($maj == 26 && $min == 10 && $rel >= 4);
+
+my $has_change = 0;
+open(my $bin, '<:raw', $ENV{'NDBMTD_V2_EXE'}) or die "$!";
+{
+  local $/ = \1048576;
+  my $tail = '';
+  while (my $chunk = <$bin>) {
+    if (($tail . $chunk) =~ /definition of object %u on disk has version/) {
+      $has_change = 1;
+      last;
+    }
+    $tail = length($chunk) > 64 ? substr($chunk, -64) : $chunk;
+  }
+}
+close($bin);
+
+my $vardir = $ENV{'MYSQLTEST_VARDIR'} or die "MYSQLTEST_VARDIR not set";
+open(my $include, '>', "$vardir/tmp/ndb_quota_alter_upgrade.inc")
+  or die "$!";
+if ($capable || number(@old) >= number(@new) ||
+    number(@old) < number(24, 10, 18)) {
+  print $include "--skip Requires an ndbmtd_v2 binary from 24.10.18 on that "
+    . "is older than 26.02.19 and ndbmtd\n";
+} elsif ($has_change) {
+  print $include "--die ndbmtd_v2 reports $maj.$min.$rel but has the change "
+    . "of 26.02.19, build it from the old source\n";
+}
+close($include);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/ndb_quota_alter_upgrade.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/ndb_quota_alter_upgrade.inc
+
+--source include/have_multi_ndb.inc
+
+--disable_query_log
+--let $server = 2
+while ($server)
+{
+  --connection server$server
+  call mtr.add_suppression("cluster disconnect An incident event has been written");
+  call mtr.add_suppression("Disconnecting lingering client");
+  --dec $server
+}
+--enable_query_log
+
+--let $mgmd = `SELECT node_id FROM ndbinfo.config_nodes WHERE node_type = 'MGM'`
+
+--echo #
+--echo # 1. Both data nodes run the old version
+--echo #
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+--exec $NDB_MGM -e "DATABASE QUOTA SET test --in-memory-size=2"
+--exec $NDB_MGM -e "DATABASE QUOTA SET unchanged --in-memory-size=1"
+--echo # Refused by the management server
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=3"
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+--echo # An older management server does not check
+--exec $NDB_MGM -e "$mgmd error 10009" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=4"
+--exec $NDB_MGM -e "$mgmd error 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+
+--echo #
+--echo # 2. Restart node 1 on the new version, node 2 becomes the master
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+--echo # Refused by the management server
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=5"
+--echo # An older management server does not check, nor does the old master
+--exec $NDB_MGM -e "$mgmd error 10009" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=6"
+--exec $NDB_MGM -e "$mgmd error 0" >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # 3. Restart node 2 on the old version, node 1 becomes the master
+--echo #
+--exec ln -sf $NDBMTD_V2_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--echo # What node 1 has
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+--echo # Refused by the management server
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=7"
+--echo # An older management server does not check, but the new master does
+--exec $NDB_MGM -e "$mgmd error 10009" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=7"
+--exec $NDB_MGM -e "$mgmd error 0" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+
+--echo #
+--echo # 4. Stop node 2, no data node with the old version is connected
+--echo #
+--exec ln -sf $NDBMTD_EXE $NDBMTD_LINK
+--exec $NDB_MGM -e "2 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=2 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=8"
+--echo # Start node 2 on the new version
+--exec $NDB_MGM -e "2 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_mixed_version_nodes.inc
+--exec $NDB_MGM -e "1 RESTART -n" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --not-started --wait-nodes=1 --timeout=120 >> $NDB_TOOLS_OUTPUT
+--echo # What node 2 has
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+--exec $NDB_MGM -e "1 START" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo #
+--echo # 5. Both data nodes run the new version
+--echo #
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=10"
+--let $waiter_timeout_stop = 120
+--source suite/ndb/include/restart_cluster.inc
+--source suite/ndb_quota/ndb_quota_wait_servers.inc
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep -E "Database Quotas|InMemorySize"
+
+--exec $NDB_MGM -e "DATABASE QUOTA DROP unchanged"
+--exec $NDB_MGM -e "DATABASE QUOTA DROP test"
+--exec $NDB_MGM -e "DATABASE QUOTA LIST"
+--remove_file $NDB_TOOLS_OUTPUT
+
+# The data nodes run the new version now. Make mtr start a new cluster after
+# the test, also when the same test is run again.
+--source include/force_restart.inc

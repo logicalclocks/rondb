@@ -1,0 +1,28 @@
+CREATE TABLE t1 (
+a INT NOT NULL PRIMARY KEY,
+b INT NOT NULL,
+c INT NOT NULL,
+KEY kb (b)
+) ENGINE=NDB;
+INSERT INTO t1
+WITH RECURSIVE s (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200)
+SELECT n, n, n FROM s;
+CREATE VIEW scan_status AS
+SELECT * FROM ndbinfo.ndb$table_distribution_status_all;
+# The query is a pushed join
+SELECT STRAIGHT_JOIN COUNT(*)
+FROM t1 x JOIN t1 y FORCE INDEX (kb) ON y.b = x.c
+WHERE x.a BETWEEN 1 AND 50;
+COUNT(*)
+50
+pushed
+1
+# Abort it
+SELECT STRAIGHT_JOIN COUNT(*)
+FROM t1 x JOIN t1 y FORCE INDEX (kb) ON y.b = x.c
+WHERE x.a BETWEEN 1 AND 50;
+Got one of the listed errors
+# No scan of the table or of its index is counted
+DROP VIEW scan_status;
+DROP TABLE t1;

@@ -1,0 +1,9 @@
+# Created the tables
+# Created a node group with data nodes 3 and 4
+# Started the readers
+# Reorganized the tables
+# No reader has failed
+data_nodes
+4
+tables_in_table_memory_usage
+10

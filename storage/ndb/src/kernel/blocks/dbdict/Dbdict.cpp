@@ -210,7 +210,67 @@ static Uint32 create_obj_inc_schema_version(Uint32 old) {
   return (old + 0x00000001) & 0x00FFFFFF;
 }
 
+/**
+ * ALTER DATABASE set the version in the schema file entry to 0 before
+ * databases got a new version in each ALTER. Rolling back such an entry at
+ * restart decremented it to 0xFF000000. Neither value says which definition
+ * the entry stands for.
+ */
+static bool isUnknownDatabaseVersion(Uint32 version) {
+  return version == 0 || version == 0xFF000000;
+}
+
+// Like alter_obj_inc_schema_version(), but never an unknown version
+static Uint32 alter_database_inc_schema_version(Uint32 old) {
+  const Uint32 version = alter_obj_inc_schema_version(old);
+  return isUnknownDatabaseVersion(version) ? 0x01000000 : version;
+}
+
 static const Uint32 SuspectGETTABINFOREQMillis = 5000;
+
+/**
+ * Get the property that holds the version in a packed definition.
+ *
+ * @return false for the types that cannot be altered
+ */
+static bool getPackedVersionKey(Uint32 tableType, Uint32 *key) {
+  if (DictTabInfo::isTable(tableType) || DictTabInfo::isIndex(tableType)) {
+    *key = DictTabInfo::TableVersion;
+    return true;
+  }
+  if (DictTabInfo::isDatabase(tableType)) {
+    *key = DictDatabaseInfo::DatabaseVersion;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Read the version stored in a packed definition.
+ *
+ * @param src      first word of the packed properties (after the page
+ *                 header)
+ * @param len      number of words that belong to the definition
+ * @param key      property to read, see getPackedVersionKey()
+ * @param version  set if and only if the function returns true
+ * @return true if the definition contains the property
+ *
+ * Reads at most len words from src. The reader checks every access against
+ * len, so a damaged or truncated definition ends the search and cannot make
+ * it read outside the buffer.
+ */
+static bool getPackedVersion(const Uint32 *src, Uint32 len, Uint32 key,
+                             Uint32 *version) {
+  SimplePropertiesLinearReader it(src, len);
+  for (bool more = it.first(); more; more = it.next()) {
+    if (it.getKey() == key &&
+        it.getValueType() == SimpleProperties::Uint32Value) {
+      *version = it.getUint32();
+      return true;
+    }
+  }
+  return false;
+}
 
 /* **************************************************************** */
 /* ---------------------------------------------------------------- */
@@ -995,6 +1055,28 @@ void Dbdict::execCONTINUEB(Signal *signal) {
                           c_nsl_fk_timer.next_tick_delay_ms(freq), 1);
       return;
     }
+    case ZREORG_DELETE_REPEAT: {
+      jam();
+      /**
+       * Sent by trans_complete_repeat_reorg_delete() on the DICT master.
+       *
+       * PRECONDITION: the transaction is where the timer left it. All
+       * participants had replied before the timer was set and no request
+       * is outstanding, so only this signal moves the transaction on. A
+       * failed API client does not: its takeover waits for the end of a
+       * transaction that is past commit. A node failure only shrinks
+       * c_aliveNodes, which trans_complete_next() applies.
+       */
+      SchemaTransPtr trans_ptr;
+      ndbrequire(findSchemaTrans(trans_ptr, signal->theData[1]));
+      ndbrequire(trans_ptr.p->m_isMaster);
+      ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_COMPLETING);
+      SchemaOpPtr op_ptr;
+      ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
+      ndbrequire(&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo);
+      trans_complete_next(signal, trans_ptr, op_ptr);
+      return;
+    }
     default:
       ndbabort();
   }  // switch
@@ -1611,7 +1693,8 @@ void Dbdict::execFSCLOSECONF(Signal *signal) {
       openSchemaFile(signal, 1, fsPtr.i, false, false);
       break;
     case FsConnectRecord::OPEN_READ_TAB_FILE2:
-      openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId, false);
+      openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId,
+                    c_readTableRecord.slot, false);
       break;
     default:
       jamLine((fsPtr.p->fsState & 0xFFF));
@@ -1681,6 +1764,7 @@ void Dbdict::execFSOPENREF(Signal *signal) {
       openReadSchemaRef(signal, fsPtr);
       return;
     case FsConnectRecord::OPEN_READ_TAB_FILE1:
+    case FsConnectRecord::OPEN_READ_TAB_FILE2:
       jam();
       openReadTableRef(signal, fsPtr);
       return;
@@ -1744,6 +1828,7 @@ void Dbdict::execFSREADREF(Signal *signal) {
       readSchemaRef(signal, fsPtr);
       return;
     case FsConnectRecord::READ_TAB_FILE1:
+    case FsConnectRecord::READ_TAB_FILE2:
       jam();
       readTableRef(signal, fsPtr);
       return;
@@ -1804,12 +1889,13 @@ void Dbdict::writeTableFile(Signal *signal, Uint32 tableId,
   pageRecPtr.p->word[ZPOS_CHECKSUM] =
       computeChecksum(&pageRecPtr.p->word[0], pages * ZSIZE_OF_PAGES_IN_WORDS);
 
-  startWriteTableFile(signal, tableId);
+  startWriteTableFile(signal, tableId, COMMITTED_TABLE_FILE);
 }
 
 // SchemaTrans variant
 void Dbdict::writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
-                            OpSection tabInfoSec, Callback *callback) {
+                            OpSection tabInfoSec, Callback *callback,
+                            TableFileSlot slot) {
   ndbrequire(c_writeTableRecord.tableWriteState == WriteTableRecord::IDLE);
 
   {
@@ -1839,20 +1925,44 @@ void Dbdict::writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
         &pageRecPtr.p->word[0], pages * ZSIZE_OF_PAGES_IN_WORDS);
   }
 
-  startWriteTableFile(signal, tableId);
+  startWriteTableFile(signal, tableId, slot);
 }
 
-void Dbdict::startWriteTableFile(Signal *signal, Uint32 tableId) {
+/**
+ * Write the definition that startReadTableFile() has just read from the
+ * pending file to the committed file.
+ *
+ * The reader and the writer use the same page buffer, so the definition is
+ * in place already, with the checksum it was read with.
+ */
+void Dbdict::commitPendingTableFile(Signal *signal, Callback *callback) {
+  jam();
+  ndbrequire(c_writeTableRecord.tableWriteState == WriteTableRecord::IDLE);
+  ndbrequire(!c_readTableRecord.inUse && !c_readTableRecord.failed);
+  ndbrequire(c_readTableRecord.slot == PENDING_TABLE_FILE);
+
+  c_writeTableRecord.no_of_words = c_readTableRecord.no_of_words;
+  c_writeTableRecord.pageId = c_readTableRecord.pageId;
+  c_writeTableRecord.tableWriteState = WriteTableRecord::TWR_CALLBACK;
+  c_writeTableRecord.m_callback = *callback;
+
+  startWriteTableFile(signal, c_readTableRecord.tableId, COMMITTED_TABLE_FILE);
+}
+
+void Dbdict::startWriteTableFile(Signal *signal, Uint32 tableId,
+                                 TableFileSlot slot) {
   FsConnectRecordPtr fsPtr;
   c_writeTableRecord.tableId = tableId;
+  c_writeTableRecord.slot = slot;
   ndbrequire(c_fsConnectRecordPool.getPtr(fsPtr, getFsConnRecord()));
   fsPtr.p->fsState = FsConnectRecord::OPEN_WRITE_TAB_FILE;
-  openTableFile(signal, 0, fsPtr.i, tableId, true);
+  openTableFile(signal, 0, fsPtr.i, tableId, slot, true);
   c_writeTableRecord.noOfTableFilesHandled = 0;
 }  // Dbdict::startWriteTableFile()
 
 void Dbdict::openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsConPtr,
-                           Uint32 tableId, bool writeFlag) {
+                           Uint32 tableId, TableFileSlot slot,
+                           bool writeFlag) {
   FsOpenReq *const fsOpenReq = (FsOpenReq *)&signal->theData[0];
 
   fsOpenReq->userReference = reference();
@@ -1871,17 +1981,17 @@ void Dbdict::openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsConPtr,
   FsOpenReq::v1_setDisk(fsOpenReq->fileNumber, (fileNo + 1));
   FsOpenReq::v1_setTable(fsOpenReq->fileNumber, tableId);
   FsOpenReq::v1_setFragment(fsOpenReq->fileNumber, (Uint32)-1);
-  FsOpenReq::v1_setS(fsOpenReq->fileNumber, 0);
+  FsOpenReq::v1_setS(fsOpenReq->fileNumber, slot);
   FsOpenReq::v1_setP(fsOpenReq->fileNumber, 255);
   fsOpenReq->page_size = 0;
   fsOpenReq->file_size_hi = UINT32_MAX;
   fsOpenReq->file_size_lo = UINT32_MAX;
   fsOpenReq->auto_sync_size = 0;
   /* ---------------------------------------------------------------- */
-  // File name : D1/DBDICT/T0/S1.TableList
+  // File name : D1/DBDICT/T0/S0.TableList
   // D1 means Disk 1 (set by fileNo + 1)
   // T0 means table id = 0
-  // S1 means tableVersion 1
+  // S0 means the committed definition, S1 a pending one (TableFileSlot)
   // TableList indicates that this is a file for a table description.
   /* ---------------------------------------------------------------- */
   sendSignal(NDBFS_REF, GSN_FSOPENREQ, signal, FsOpenReq::SignalLength, JBA);
@@ -1914,8 +2024,13 @@ void Dbdict::closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   c_writeTableRecord.noOfTableFilesHandled++;
   if (c_writeTableRecord.noOfTableFilesHandled < 2) {
     jam();
+    if (c_writeTableRecord.slot == COMMITTED_TABLE_FILE) {
+      jam();
+      CRASH_INSERTION(6230);
+    }
     fsPtr.p->fsState = FsConnectRecord::OPEN_WRITE_TAB_FILE;
-    openTableFile(signal, 1, fsPtr.i, c_writeTableRecord.tableId, true);
+    openTableFile(signal, 1, fsPtr.i, c_writeTableRecord.tableId,
+                  c_writeTableRecord.slot, true);
     return;
   }
   ndbrequire(c_writeTableRecord.noOfTableFilesHandled == 2);
@@ -1937,21 +2052,37 @@ void Dbdict::closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   ndbabort();
 }  // Dbdict::closeWriteTableConf()
 
-void Dbdict::startReadTableFile(Signal *signal, Uint32 tableId) {
+/**
+ * Read a table file, the second copy if the first is missing or damaged.
+ * The callback gets a non-zero return code if neither copy can be used.
+ */
+void Dbdict::startReadTableFile(Signal *signal, Uint32 tableId,
+                                TableFileSlot slot) {
   // globalSignalLoggers.log(number(), "startReadTableFile");
   ndbrequire(!c_readTableRecord.inUse);
   D("startReadTableFile");
   FsConnectRecordPtr fsPtr;
   ndbrequire(c_fsConnectRecordPool.getPtr(fsPtr, getFsConnRecord()));
   c_readTableRecord.inUse = true;
+  c_readTableRecord.failed = false;
   c_readTableRecord.tableId = tableId;
+  c_readTableRecord.slot = slot;
   fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE1;
-  openTableFile(signal, 0, fsPtr.i, tableId, false);
+  openTableFile(signal, 0, fsPtr.i, tableId, slot, false);
 }  // Dbdict::startReadTableFile()
 
 void Dbdict::openReadTableRef(Signal *signal, FsConnectRecordPtr fsPtr) {
+  if (fsPtr.p->fsState == FsConnectRecord::OPEN_READ_TAB_FILE2) {
+    jam();
+    // No more copies, and no file to close
+    c_readTableRecord.failed = true;
+    closeReadTableConf(signal, fsPtr);
+    return;
+  }
+  jam();
   fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
-  openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId, false);
+  openTableFile(signal, 1, fsPtr.i, c_readTableRecord.tableId,
+                c_readTableRecord.slot, false);
   return;
 }  // Dbdict::openReadTableConf()
 
@@ -1976,25 +2107,14 @@ void Dbdict::readTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   /* ---------------------------------------------------------------- */
   // Verify the data read from disk
   /* ---------------------------------------------------------------- */
-  bool crashInd;
-  if (fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE1) {
-    jam();
-    crashInd = false;
-  } else {
-    jam();
-    crashInd = true;
-  }  // if
-
   PageRecordPtr tmpPagePtr;
   c_pageRecordArray.getPtr(tmpPagePtr, c_readTableRecord.pageId);
   Uint32 sz =
       WORDS2PAGES(c_readTableRecord.no_of_words) * ZSIZE_OF_PAGES_IN_WORDS;
   Uint32 chk = computeChecksum((const Uint32 *)tmpPagePtr.p, sz);
 
-  ndbrequire((chk == 0) || !crashInd);
   if (chk != 0) {
     jam();
-    ndbrequire(fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE1);
     readTableRef(signal, fsPtr);
     return;
   }  // if
@@ -2008,7 +2128,15 @@ void Dbdict::readTableRef(Signal *signal, FsConnectRecordPtr fsPtr) {
   /**
    * First close corrupt file
    */
-  fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
+  if (fsPtr.p->fsState == FsConnectRecord::READ_TAB_FILE2) {
+    jam();
+    // No more copies
+    c_readTableRecord.failed = true;
+    fsPtr.p->fsState = FsConnectRecord::CLOSE_READ_TAB_FILE;
+  } else {
+    jam();
+    fsPtr.p->fsState = FsConnectRecord::OPEN_READ_TAB_FILE2;
+  }
   closeFile(signal, fsPtr.p->filePtr, fsPtr.i);
   return;
 }  // Dbdict::readTableRef()
@@ -2017,7 +2145,8 @@ void Dbdict::closeReadTableConf(Signal *signal, FsConnectRecordPtr fsPtr) {
   c_fsConnectRecordPool.release(fsPtr);
   c_readTableRecord.inUse = false;
 
-  execute(signal, c_readTableRecord.m_callback, 0);
+  execute(signal, c_readTableRecord.m_callback,
+          c_readTableRecord.failed ? 1 : 0);
   return;
 }  // Dbdict::closeReadTableConf()
 
@@ -2721,7 +2850,9 @@ void Dbdict::initReadTableRecord() {
   c_readTableRecord.no_of_words = 0;
   c_readTableRecord.pageId = RNIL;
   c_readTableRecord.tableId = ZNIL;
+  c_readTableRecord.slot = COMMITTED_TABLE_FILE;
   c_readTableRecord.inUse = false;
+  c_readTableRecord.failed = false;
 }  // initReadTableRecord()
 
 void Dbdict::initWriteTableRecord() {
@@ -2729,6 +2860,7 @@ void Dbdict::initWriteTableRecord() {
   c_writeTableRecord.pageId = RNIL;
   c_writeTableRecord.noOfTableFilesHandled = 3;
   c_writeTableRecord.tableId = ZNIL;
+  c_writeTableRecord.slot = COMMITTED_TABLE_FILE;
   c_writeTableRecord.tableWriteState = WriteTableRecord::IDLE;
 }  // initWriteTableRecord()
 
@@ -4538,6 +4670,10 @@ NdbOut &operator<<(NdbOut &out, const SchemaFile::TableEntry entry) {
   out << " words: " << entry.m_info_words;
   out << " gcp: " << entry.m_gcp;
   out << " trans: " << entry.m_transId;
+  if (entry.hasOldDefinition()) {
+    out << " old version: " << hex << entry.m_oldTableVersion << dec;
+    out << " old words: " << entry.m_oldInfoWords;
+  }
   out << " ]";
   return out;
 }
@@ -4792,12 +4928,22 @@ void Dbdict::checkPendingSchemaTrans(XSchemaFile* xsf) {
               if (commit) {
                 jam();
                 g_eventLogger->info("commit alter %u", j);
+              } else if (tmp->hasOldDefinition()) {
+                jam();
+                g_eventLogger->info("abort alter %u", j);
+                tmp->m_tableVersion = tmp->m_oldTableVersion;
+                tmp->m_info_words = tmp->m_oldInfoWords;
               } else {
                 jam();
+                /**
+                 * Written by a version that did not save the old version
+                 * and size. The size stays that of the aborted definition.
+                 */
                 g_eventLogger->info("abort alter %u", j);
                 tmp->m_tableVersion =
                     alter_obj_dec_schema_version(tmp->m_tableVersion);
               }
+              tmp->clearOldDefinition();
               break;
             case SchemaFile::SF_DROP:
               if (commit) {
@@ -5213,17 +5359,11 @@ void Dbdict::restartCreateObj(Signal *signal, Uint32 tableId,
 
   c_restartRecord.m_entry = *new_entry;
   if (file) {
-    c_readTableRecord.no_of_words = new_entry->m_info_words;
-    c_readTableRecord.pageId = 0;
-    c_readTableRecord.m_callback.m_callbackData = tableId;
-    c_readTableRecord.m_callback.m_callbackFunction =
-        safe_cast(&Dbdict::restartCreateObj_readConf);
-
     if (m_full_restart_logs) {
       g_eventLogger->info("Restart recreating table with id = %u", tableId);
     }
-    D("start read table file: " << tableId);
-    startReadTableFile(signal, tableId);
+    c_restartRecord.m_file_step = RestartRecord::TRY_COMMITTED_FILE;
+    restartCreateObj_readFile(signal, tableId);
   } else {
     /**
      * Get from master
@@ -5252,15 +5392,212 @@ void Dbdict::restartCreateObj_getTabInfoConf(Signal *signal) {
   restartCreateObj_parse(signal, objInfoPtr, false);
 }
 
+/**
+ * Read the table file that c_restartRecord.m_file_step says
+ */
+void Dbdict::restartCreateObj_readFile(Signal *signal, Uint32 tableId) {
+  jam();
+  c_readTableRecord.no_of_words = c_restartRecord.m_entry.m_info_words;
+  c_readTableRecord.pageId = 0;
+  c_readTableRecord.m_callback.m_callbackData = tableId;
+  c_readTableRecord.m_callback.m_callbackFunction =
+      safe_cast(&Dbdict::restartCreateObj_readConf);
+
+  const TableFileSlot slot =
+      (c_restartRecord.m_file_step == RestartRecord::TRY_PENDING_FILE)
+          ? PENDING_TABLE_FILE
+          : COMMITTED_TABLE_FILE;
+  D("start read table file: " << tableId << V(slot));
+  startReadTableFile(signal, tableId, slot);
+}
+
+/**
+ * INVARIANT: a table file may be used only if it holds the version of the
+ * object that the schema file names.
+ *
+ * Objects that can be altered have two files, see TableFileSlot. The
+ * schema file says if an ALTER was committed (checkPendingSchemaTrans() has
+ * resolved the entry before we get here), and the files follow it:
+ *
+ * 1) The committed file has the version. This is the normal case. It is
+ *    also what an aborted ALTER leaves behind.
+ *
+ * 2) The pending file has it. The node stopped after the ALTER was
+ *    committed but before the committed file was written. Write it now,
+ *    before the object is used: the next ALTER overwrites the pending file,
+ *    which is the only place that has the definition. If the node stops
+ *    during that write, the next restart finds the pending file again.
+ *
+ * 3) Neither has it. Versions without the pending file wrote the committed
+ *    file already in the prepare phase of an ALTER, and an abort left it
+ *    like that. Parsing such a file gives this node a definition that no
+ *    other node has, for example the hash map of a table reorg that was
+ *    rolled back, used with the fragments from before it.
+ *
+ *    A node that is not the DICT master gets the definition from the master
+ *    instead, exactly as it does for a table that changed while the node
+ *    was down. That path also rewrites the committed file and the schema
+ *    file entry. If this node fails before its restart is complete, it
+ *    starts over from the same files and takes the same decision.
+ *
+ *    The same holds for a database, but that is read in the pass that
+ *    creates what this node had when it stopped. The object is skipped there
+ *    and CREATE_NEW_PASS creates it with the definition from the master.
+ *
+ *    The DICT master of a system restart has no other node to ask. It uses
+ *    the committed file, but says so.
+ *
+ * The size in the entry is that of the version it names. A file with
+ * another version can have another number of pages, it then fails to be read
+ * or has a wrong checksum. So a file that cannot be read is treated like
+ * one with the wrong version.
+ */
 void Dbdict::restartCreateObj_readConf(Signal *signal, Uint32 callbackData,
                                        Uint32 returnCode) {
+  jam();
+  const Uint32 tableId = callbackData;
+  const bool readable = (returnCode == 0);
+  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
+  Uint32 versionKey = 0;
+  const bool versioned = getPackedVersionKey(entry.m_tableType, &versionKey);
+
+  Uint32 fileVersion = 0;
+  bool hasVersion = false;
+  if (versioned && readable) {
+    jam();
+    PageRecordPtr pageRecPtr;
+    c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
+    hasVersion = getPackedVersion(pageRecPtr.p->word + ZPAGE_HEADER_SIZE,
+                                  c_readTableRecord.no_of_words, versionKey,
+                                  &fileVersion);
+  }
+  // Nothing to compare with, the committed file is the best there is
+  const bool anyVersion =
+      !versioned || (DictTabInfo::isDatabase(entry.m_tableType) &&
+                     isUnknownDatabaseVersion(entry.m_tableVersion));
+  const bool usable =
+      readable &&
+      (anyVersion || (hasVersion && fileVersion == entry.m_tableVersion));
+
+  switch (c_restartRecord.m_file_step) {
+    case RestartRecord::TRY_COMMITTED_FILE:
+      if (likely(usable)) {
+        jam();
+        restartCreateObj_useFile(signal, tableId, 0);
+        return;
+      }
+      if (!versioned) {
+        jam();
+        // There is no other file
+        break;
+      }
+      jam();
+      c_restartRecord.m_file_readable = readable;
+      c_restartRecord.m_file_has_version = hasVersion;
+      c_restartRecord.m_file_version = fileVersion;
+      c_restartRecord.m_file_step = RestartRecord::TRY_PENDING_FILE;
+      restartCreateObj_readFile(signal, tableId);
+      return;
+    case RestartRecord::TRY_PENDING_FILE:
+      if (usable) {
+        jam();
+        g_eventLogger->info(
+            "DICT: definition of object %u with version 0x%x is committed"
+            " but was not written to its committed file, writing it now",
+            tableId, entry.m_tableVersion);
+        Callback c = {safe_cast(&Dbdict::restartCreateObj_useFile), tableId};
+        commitPendingTableFile(signal, &c);
+        return;
+      }
+      jam();
+      restartCreateObj_noFile(signal, tableId);
+      return;
+    case RestartRecord::USE_COMMITTED_FILE:
+      if (readable) {
+        jam();
+        restartCreateObj_useFile(signal, tableId, 0);
+        return;
+      }
+      jam();
+      break;
+  }
+
+  char msg[128];
+  BaseString::snprintf(msg, sizeof(msg),
+                       "Failed to read the definition of object %u during"
+                       " restart, both copies are missing or damaged.",
+                       tableId);
+  progError(__LINE__, NDBD_EXIT_RESTORE_SCHEMA, msg);
+}
+
+/**
+ * Neither the committed nor the pending file has the version that the
+ * schema file names, case 3) of restartCreateObj_readConf().
+ */
+void Dbdict::restartCreateObj_noFile(Signal *signal, Uint32 tableId) {
+  const SchemaFile::TableEntry entry = c_restartRecord.m_entry;
+
+  char fileVersionText[16];
+  if (!c_restartRecord.m_file_readable) {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText),
+                         "unreadable");
+  } else if (!c_restartRecord.m_file_has_version) {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "none");
+  } else {
+    BaseString::snprintf(fileVersionText, sizeof(fileVersionText), "0x%x",
+                         c_restartRecord.m_file_version);
+  }
+
+  char msg[256];
+  if (c_masterNodeId != getOwnNodeId()) {
+    jam();
+    BaseString::snprintf(
+        msg, sizeof(msg),
+        "DICT: definition of object %u on disk has version %s, schema"
+        " file has version 0x%x: not using the file, fetching the"
+        " definition from node %u",
+        tableId, fileVersionText, entry.m_tableVersion, c_masterNodeId);
+    g_eventLogger->warning("%s", msg);
+    warningEvent("%s", msg);
+    if (c_restartRecord.m_pass <= CREATE_OLD_PASS) {
+      jam();
+      ndbrequire(DictTabInfo::isDatabase(entry.m_tableType));
+      getTableEntry(&c_schemaFile[SchemaRecord::NEW_SCHEMA_FILE], tableId)
+          ->init();
+      c_restartRecord.activeTable++;
+      checkSchemaStatus(signal);
+      return;
+    }
+    restartCreateObj(signal, tableId, &entry, false);
+    return;
+  }
+
+  jam();
+  BaseString::snprintf(
+      msg, sizeof(msg),
+      "DICT: definition of object %u on disk has version %s, schema file"
+      " has version 0x%x: no other copy exists in a system restart,"
+      " using the file",
+      tableId, fileVersionText, entry.m_tableVersion);
+  g_eventLogger->warning("%s", msg);
+  warningEvent("%s", msg);
+  // The page buffer was used for the pending file, read it again
+  c_restartRecord.m_file_step = RestartRecord::USE_COMMITTED_FILE;
+  restartCreateObj_readFile(signal, tableId);
+}
+
+/**
+ * Create the object from the definition in the page buffer. Also the
+ * callback of commitPendingTableFile().
+ */
+void Dbdict::restartCreateObj_useFile(Signal *signal, Uint32 tableId,
+                                      Uint32 returnCode) {
   jam();
   ndbrequire(returnCode == 0);
 
   PageRecordPtr pageRecPtr;
   c_pageRecordArray.getPtr(pageRecPtr, c_readTableRecord.pageId);
-
-  Uint32 sz = c_readTableRecord.no_of_words;
+  const Uint32 sz = c_readTableRecord.no_of_words;
 
   Ptr<SectionSegment> ptr;
   ndbrequire(import(ptr, pageRecPtr.p->word + ZPAGE_HEADER_SIZE, sz));
@@ -11382,7 +11719,8 @@ void Dbdict::alterTable_backup_mutex_locked(Signal *signal, Uint32 op_key,
   }
 
   /**
-   * Write new table definition on prepare
+   * Write new table definition on prepare. The committed definition stays
+   * as it is until the complete phase, see TableFileSlot.
    */
   Callback callback = {safe_cast(&Dbdict::alterTab_writeTableConf),
                        callback.m_callbackData = op_ptr.p->op_key};
@@ -11392,7 +11730,14 @@ void Dbdict::alterTable_backup_mutex_locked(Signal *signal, Uint32 op_key,
 
   bool savetodisk = !(tablePtr.p->m_bits & TableRecord::TR_Temporary);
   if (savetodisk) {
-    writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &callback);
+    TableFileSlot slot = PENDING_TABLE_FILE;
+    if (ERROR_INSERTED(6231)) {
+      jam();
+      // As versions without the pending file did. Cleared by CopyData.
+      slot = COMMITTED_TABLE_FILE;
+    }
+    writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &callback,
+                   slot);
   } else {
     execute(signal, callback, 0);
   }
@@ -11994,6 +12339,42 @@ void Dbdict::alterTable_complete(Signal *signal, SchemaOpPtr op_ptr) {
 
   AlterTableRecPtr alterTabPtr;
   getOpRec(op_ptr, alterTabPtr);
+  const AlterTabReq *impl_req = &alterTabPtr.p->m_request;
+
+  Callback c = {safe_cast(&Dbdict::alterTable_completeFileWritten),
+                op_ptr.p->op_key};
+
+  // A sub operation has no definition of its own
+  if (!AlterTableReq::getSubOp(impl_req->changeMask)) {
+    jam();
+    TableRecordPtr tablePtr;
+    bool ok = find_object(tablePtr, impl_req->tableId);
+    ndbrequire(ok);
+    if (!(tablePtr.p->m_bits & TableRecord::TR_Temporary)) {
+      jam();
+      /**
+       * The schema file on disk says commit, so the new definition becomes
+       * the committed one. Until both copies are written a restart finds it
+       * in the pending file. A new master can repeat this step, that writes
+       * the same again.
+       */
+      const OpSection &tabInfoSec =
+          getOpSection(op_ptr, AlterTabReq::DICT_TAB_INFO);
+      writeTableFile(signal, op_ptr, impl_req->tableId, tabInfoSec, &c);
+      return;
+    }
+  }
+  execute(signal, c, 0);
+}
+
+void Dbdict::alterTable_completeFileWritten(Signal *signal, Uint32 op_key,
+                                            Uint32 ret) {
+  jam();
+  ndbrequire(ret == 0);
+
+  SchemaOpPtr op_ptr;
+  AlterTableRecPtr alterTabPtr;
+  ndbrequire(findSchemaOp(op_ptr, alterTabPtr, op_key));
   const AlterTabReq *impl_req = &alterTabPtr.p->m_request;
 
   if (AlterTableReq::getNameFlag(impl_req->changeMask))
@@ -17159,8 +17540,17 @@ void Dbdict::copyData_parse(Signal *signal, bool master, SchemaOpPtr op_ptr,
   D("copyData_parse");
 
   /**
-   * Nothing here...
+   * Each node copies only the fragments it is primary for, so a node that
+   * fails before commit leaves its share of the rows uncopied. Committing the
+   * new hash map would then make those rows unreachable by primary key.
+   * Roll back instead: the old fragments still hold every row until the
+   * delete phase, which runs after commit.
+   *
+   * Set at parse, on every node, to cover the whole prepare phase and a
+   * later master takeover.
    */
+  SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
+  trans_ptr.p->m_abort_on_node_fail_pre_commit = true;
 }
 
 bool Dbdict::copyData_subOps(Signal *signal, SchemaOpPtr op_ptr) {
@@ -17272,7 +17662,7 @@ void Dbdict::copyData_fromLocal(Signal *signal, Uint32 op_key, Uint32 ret) {
   CopyDataRecPtr copyDataPtr;
   ndbrequire(findSchemaOp(op_ptr, copyDataPtr, op_key));
 
-  if (ERROR_INSERTED(6214)) {
+  if (ERROR_INSERTED(6214) || ERROR_INSERTED(6231)) {
     CLEAR_ERROR_INSERT_VALUE;
     ret = 1;
   }
@@ -17299,6 +17689,14 @@ void Dbdict::copyData_commit(Signal *signal, SchemaOpPtr op_ptr) {
 
 void Dbdict::copyData_complete(Signal *signal, SchemaOpPtr op_ptr) {
   jam();
+
+  /**
+   * The DICT master repeats this step after an error or a node failure
+   * (see trans_complete_recv_reply), so it can run more than once for one
+   * operation. Every pass reports its own outcome: forget the error of an
+   * earlier pass, or a later failure would be reported with its code.
+   */
+  resetError(op_ptr);
 
   CopyDataRecPtr copyDataPtr;
   getOpRec(op_ptr, copyDataPtr);
@@ -22268,6 +22666,12 @@ void Dbdict::check_takeover_replies(Signal *signal) {
       case SchemaTrans::TS_ENDING:
         jam();
         trans_ptr.p->m_master_recovery_state = SchemaTrans::TRS_ROLLFORWARD;
+        /**
+         * Set here and not when the delete pass is resumed: the old master
+         * can have failed before the pass started, this node runs it then
+         * too.
+         */
+        trans_ptr.p->m_reorg_delete_after_takeover = true;
         break;
     }
 
@@ -28516,6 +28920,7 @@ void Dbdict::execSCHEMA_TRANS_BEGIN_REQ(Signal *signal) {
       trans_ptr.p->m_nodes.clear();
       trans_ptr.p->m_nodes.set(getOwnNodeId());
     }
+    trans_ptr.p->m_begin_nodes = trans_ptr.p->m_nodes;
     trans_ptr.p->m_clientState = TransClient::BeginReq;
 
     // lock
@@ -28942,6 +29347,12 @@ void Dbdict::execSCHEMA_TRANS_IMPL_REF(Signal *signal) {
     jam();
     // trans_ptr.p->m_nodes.clear(nodeId);
     // No need to clear, will be cleared when next REQ is set
+    /**
+     * The node failed while the current step was outstanding to it. Its
+     * real reply, had it sent one, would have taken it off the counter
+     * and we would not get here. See trans_complete_recv_reply().
+     */
+    trans_ptr.p->m_complete_node_failed = true;
     if (!trans_ptr.p->m_abort_on_node_fail_pre_commit) {
       jam();
       ref->errorCode = 0;
@@ -29319,6 +29730,36 @@ void Dbdict::trans_prepare_first(Signal *signal, SchemaTransPtr trans_ptr) {
 void Dbdict::trans_prepare_next(Signal *signal, SchemaTransPtr trans_ptr,
                                 SchemaOpPtr op_ptr) {
   ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_PREPARING);
+
+  if (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo) {
+    jam();
+    /**
+     * The prepare step of CopyData is the copy phase of a table reorg. Each
+     * node copies the fragments that it is primary for in its own view of the
+     * cluster.
+     *
+     * m_abort_on_node_fail_pre_commit handles a node that fails while a REQ
+     * is outstanding to it. A node that failed at another time, for example
+     * while we waited for the client, is only left out of the next REQ. A
+     * node that has not yet executed NODE_FAILREP still sees the failed node
+     * as primary and skips its fragments. No node would then copy them, and
+     * their moved rows would be lost at commit.
+     *
+     * We cannot see how far the other nodes have come with the node failure,
+     * so do not start the copy if any node was lost since the transaction
+     * began. This operation is not prepared on any node yet, so the abort
+     * starts with the operation before it.
+     */
+    NdbNodeBitmask lost_nodes = trans_ptr.p->m_begin_nodes;
+    lost_nodes.bitANDC(c_aliveNodes);
+    if (!lost_nodes.isclear()) {
+      jam();
+      setError(trans_ptr, SchemaTransBeginRef::Nodefailure, __LINE__);
+      trans_ptr.p->m_state = SchemaTrans::TS_ABORTING_PREPARE;
+      trans_abort_prepare_next(signal, trans_ptr, op_ptr);
+      return;
+    }
+  }
 
   trans_ptr.p->m_curr_op_ptr_i = op_ptr.i;
   op_ptr.p->m_state = SchemaOp::OS_PREPARING;
@@ -30406,6 +30847,7 @@ void Dbdict::trans_complete_next(Signal *signal, SchemaTransPtr trans_ptr,
                                  SchemaOpPtr op_ptr) {
   op_ptr.p->m_state = SchemaOp::OS_COMPLETING;
   trans_ptr.p->m_curr_op_ptr_i = op_ptr.i;
+  trans_ptr.p->m_complete_node_failed = false;
 
   trans_ptr.p->m_nodes.bitAND(c_aliveNodes);
   NdbNodeBitmask nodes = trans_ptr.p->m_nodes;
@@ -30453,17 +30895,167 @@ void Dbdict::trans_complete_next(Signal *signal, SchemaTransPtr trans_ptr,
   }
 }
 
+/**
+ * Repeating the delete pass of a table reorg, see
+ * trans_complete_recv_reply().
+ *
+ * The delay gives a failed row delete time to become possible again (the
+ * memory shortage behind error 921 passes, the takeover of a failed node's
+ * transactions completes) and lets every node handle a node failure before
+ * it builds the fragment list of the next pass.
+ *
+ * The bound is on passes in a row that end with an error. When it is
+ * reached, a master that started the transaction stops, as it did before
+ * repeating existed. A master that took the transaction over gives the
+ * pass up and completes the transaction, see trans_complete_recv_reply().
+ */
+static const Uint32 ReorgDeleteRepeatDelayMillis = 5000;
+static const Uint32 ReorgDeleteMaxErrorRepeats = 12;
+
+/**
+ * Repeat the complete step of the current operation, which is the delete
+ * pass of a table reorg, after ReorgDeleteRepeatDelayMillis.
+ *
+ * PRECONDITION: DICT master, transaction in TS_COMPLETING, every node the
+ * step was sent to has replied or has failed, no error set on the
+ * transaction.
+ */
+void Dbdict::trans_complete_repeat_reorg_delete(Signal *signal,
+                                                SchemaTransPtr trans_ptr) {
+  jam();
+  ndbrequire(trans_ptr.p->m_isMaster);
+  ndbrequire(trans_ptr.p->m_state == SchemaTrans::TS_COMPLETING);
+  ndbrequire(!hasError(trans_ptr.p->m_error));
+
+  signal->theData[0] = ZREORG_DELETE_REPEAT;
+  signal->theData[1] = trans_ptr.p->trans_key;
+  sendSignalWithDelay(reference(), GSN_CONTINUEB, signal,
+                      ReorgDeleteRepeatDelayMillis, 2);
+}
+
 void Dbdict::trans_complete_recv_reply(Signal *signal,
                                        SchemaTransPtr trans_ptr) {
-  if (hasError(trans_ptr.p->m_error)) {
-    jam();
-    // kill nodes that failed COMMIT
-    ndbabort();
-    return;
-  }
-
   SchemaOpPtr op_ptr;
   ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
+
+  /**
+   * The complete step of a CopyData operation is the delete pass of a
+   * table reorg: every node removes the rows that were moved away from the
+   * fragments it is primary for. The transaction is committed at this
+   * point, the table already uses its new distribution, so the pass can
+   * only go forward. Two things can keep it from finishing:
+   *
+   * 1) A node reports an error. One failed row delete is enough, e.g.
+   *    error 921 or a delete that was aborted because another node failed.
+   * 2) A node fails while the pass is outstanding to it. Nobody deletes in
+   *    the fragments it was primary for, since the surviving nodes took
+   *    their fragment lists before the failure. The moved rows stay there,
+   *    a second copy of each row. We learn of it from the reply that is
+   *    made up for a failed node (execSCHEMA_TRANS_IMPL_REF). A node that
+   *    replied before it failed had finished its pass and causes no such
+   *    reply.
+   *
+   * Both are handled by running the pass again on all live nodes. That is
+   * safe because the pass is idempotent: it scans for rows that are still
+   * marked as moved and deletes them, so a repeat only does what is left.
+   * In a repeat the surviving nodes take new fragment lists, which include
+   * the fragments they became primary for.
+   *
+   * INVARIANT: passes never overlap on a node. All nodes of a round have
+   * replied (or failed) before we get here, and the next round starts from
+   * the timer set below.
+   *
+   * ORDERING: a node must have handled a node failure in DBDIH before it
+   * takes the fragment list of the repeated pass. QMGR, NDBCNTR, DBDIH,
+   * DBDICT, TRIX and DBUTIL run in the same thread, DBDIH passes
+   * NODE_FAILREP on to DBDICT from its own handler, and the list is taken
+   * several signals after RT_COMPLETE arrives. The delay before a repeat
+   * makes this hold with a wide margin.
+   *
+   * TERMINATION: a repeat for 2) needs another node failure. Repeats for
+   * 1) are bounded by ReorgDeleteMaxErrorRepeats in a row. After that a
+   * master that started the transaction stops this node as before. A
+   * master that took the transaction over from a failed master gives the
+   * pass up and completes the transaction instead: one master after the
+   * other stopping over the same error would take the cluster down, and
+   * before this pass was repeated a new master did not run it at all.
+   *
+   * A failure of the DICT master itself is handled by the node that takes
+   * over, see trans_recover_reorg_delete().
+   */
+  const bool reorg_delete = (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo);
+  bool reorg_delete_given_up = false;
+
+  if (hasError(trans_ptr.p->m_error)) {
+    jam();
+    if (reorg_delete &&
+        trans_ptr.p->m_reorg_delete_retries < ReorgDeleteMaxErrorRepeats) {
+      jam();
+      trans_ptr.p->m_reorg_delete_retries++;
+      CopyDataRecPtr copyDataPtr;
+      getOpRec(op_ptr, copyDataPtr);
+      char msg[256];
+      BaseString::snprintf(
+          msg, sizeof(msg),
+          "DICT: reorg delete pass of table %u failed on node %u with error"
+          " %u, repeating it in %u ms (repeat %u of at most %u)",
+          copyDataPtr.p->m_request.srcTableId,
+          trans_ptr.p->m_error.errorNodeId, trans_ptr.p->m_error.errorCode,
+          ReorgDeleteRepeatDelayMillis, trans_ptr.p->m_reorg_delete_retries,
+          ReorgDeleteMaxErrorRepeats);
+      g_eventLogger->warning("%s", msg);
+      warningEvent("%s", msg);
+      resetError(trans_ptr.p->m_error);
+      trans_complete_repeat_reorg_delete(signal, trans_ptr);
+      return;
+    }
+    if (!(reorg_delete && trans_ptr.p->m_reorg_delete_after_takeover)) {
+      jam();
+      // kill nodes that failed COMMIT
+      ndbabort();
+      return;
+    }
+    jam();
+    CopyDataRecPtr copyDataPtr;
+    getOpRec(op_ptr, copyDataPtr);
+    char msg[256];
+    BaseString::snprintf(
+        msg, sizeof(msg),
+        "DICT: giving up the reorg delete pass of table %u after %u failed"
+        " repeats (last: node %u, error %u). Rows that were moved and not"
+        " deleted now exist twice in this table",
+        copyDataPtr.p->m_request.srcTableId,
+        trans_ptr.p->m_reorg_delete_retries, trans_ptr.p->m_error.errorNodeId,
+        trans_ptr.p->m_error.errorCode);
+    g_eventLogger->error("%s", msg);
+    warningEvent("%s", msg);
+    resetError(trans_ptr.p->m_error);
+    reorg_delete_given_up = true;
+  }
+
+  if (reorg_delete && !reorg_delete_given_up) {
+    jam();
+    if (trans_ptr.p->m_complete_node_failed) {
+      jam();
+      CopyDataRecPtr copyDataPtr;
+      getOpRec(op_ptr, copyDataPtr);
+      char msg[256];
+      BaseString::snprintf(
+          msg, sizeof(msg),
+          "DICT: node failure during the reorg delete pass of table %u,"
+          " repeating it in %u ms on the surviving nodes",
+          copyDataPtr.p->m_request.srcTableId, ReorgDeleteRepeatDelayMillis);
+      g_eventLogger->warning("%s", msg);
+      warningEvent("%s", msg);
+      trans_complete_repeat_reorg_delete(signal, trans_ptr);
+      return;
+    }
+  }
+  /**
+   * The pass is done or given up. A transaction can have one pass per table
+   * (a table with blobs and its blob tables), each has all its repeats.
+   */
+  trans_ptr.p->m_reorg_delete_retries = 0;
 
   bool next = false;
   {
@@ -30550,6 +31142,92 @@ void Dbdict::trans_end_recv_reply(Signal *signal, SchemaTransPtr trans_ptr) {
 
   sendTransClientReply(signal, trans_ptr);
   releaseSchemaTrans(trans_ptr);
+}
+
+/**
+ * Master takeover of a schema transaction that is completing: decide
+ * whether the delete pass of a table reorg has to be run again.
+ *
+ * op_ptr is the operation the roll forward resumes at, the first one that
+ * not every surviving node has completed. If the operation before it is a
+ * CopyData operation, the complete step of that operation, the delete pass
+ * (see trans_complete_recv_reply), is the last thing the failed master ran
+ * or was running. What the survivors report does not tell how it ended:
+ *
+ * - the failed master deleted in the fragments it was primary for, and
+ *   nobody else has, so the moved rows are still there unless its own pass
+ *   had finished;
+ * - a surviving node whose pass failed sent its error to the failed
+ *   master, or to this node while replies are ignored during the takeover.
+ *
+ * A master asks the nodes to complete op_ptr only after a pass that every
+ * node finished without error. So if one survivor has started on op_ptr,
+ * the pass is known to be done. Otherwise it is run again. That is safe
+ * because the pass is idempotent, and it costs one scan of the old
+ * fragments.
+ *
+ * PRECONDITION: called from trans_recover() on the new master for a
+ * transaction in TS_COMPLETING. No survivor is executing an operation: the
+ * takeover waits for that (execDICT_TAKEOVER_REQ), so two passes cannot
+ * overlap on a node. NodeRecord::takeOverConf of the nodes in m_nodes holds
+ * their reports for this transaction.
+ *
+ * POSTCONDITION: op_ptr is the operation to resume at.
+ */
+void Dbdict::trans_recover_reorg_delete(SchemaTransPtr trans_ptr,
+                                        SchemaOpPtr &op_ptr) {
+  jam();
+  if (&getOpInfo(op_ptr) == &CopyDataRec::g_opInfo) {
+    jam();
+    /* Not every survivor has run the pass. It is run now, from this node. */
+    return;
+  }
+
+  SchemaOpPtr prev_ptr = op_ptr;
+  {
+    LocalSchemaOp_list list(c_schemaOpPool, trans_ptr.p->m_op_list);
+    if (!list.prev(prev_ptr)) {
+      jam();
+      return;
+    }
+  }
+  if (&getOpInfo(prev_ptr) != &CopyDataRec::g_opInfo) {
+    jam();
+    return;
+  }
+
+  for (Uint32 nodeId = trans_ptr.p->m_nodes.find_first();
+       nodeId != BitmaskImpl::NotFound;
+       nodeId = trans_ptr.p->m_nodes.find_next(nodeId + 1)) {
+    NodeRecordPtr nodePtr;
+    c_nodes.getPtr(nodePtr, nodeId);
+    const DictTakeoverConf &conf = nodePtr.p->takeOverConf;
+    if (conf.trans_key != trans_ptr.p->trans_key ||
+        conf.rollforward_op != op_ptr.p->op_key ||
+        SchemaOp::weight(conf.rollforward_op_state) >=
+            SchemaOp::weight(SchemaOp::OS_COMPLETING)) {
+      jam();
+      /**
+       * This node has started on op_ptr or is past it (a node that has
+       * completed all operations reports the first one), or its report is
+       * not about this transaction. Resume at op_ptr as before.
+       */
+      return;
+    }
+  }
+
+  CopyDataRecPtr copyDataPtr;
+  getOpRec(prev_ptr, copyDataPtr);
+  char msg[256];
+  BaseString::snprintf(
+      msg, sizeof(msg),
+      "DICT: master failed during the reorg delete pass of table %u,"
+      " running the pass again on the surviving nodes",
+      copyDataPtr.p->m_request.srcTableId);
+  g_eventLogger->warning("%s", msg);
+  warningEvent("%s", msg);
+
+  op_ptr = prev_ptr;
 }
 
 void Dbdict::trans_recover(Signal *signal, SchemaTransPtr trans_ptr) {
@@ -30701,6 +31379,7 @@ void Dbdict::trans_recover(Signal *signal, SchemaTransPtr trans_ptr) {
       ndbrequire(c_schemaOpPool.getPtr(op_ptr, trans_ptr.p->m_curr_op_ptr_i));
       if (op_ptr.p->m_state < SchemaOp::OS_COMPLETED) {
         jam();
+        trans_recover_reorg_delete(trans_ptr, op_ptr);
         trans_complete_next(signal, trans_ptr, op_ptr);
         return;
       }
@@ -31389,6 +32068,7 @@ Uint32 Dbdict::trans_log_schema_op(SchemaOpPtr op_ptr, Uint32 objectId,
       jam();
       ndbrequire(restart || oldEntry->m_tableState == SchemaFile::SF_IN_USE);
       tmp = *oldEntry;
+      tmp.setOldDefinition(*oldEntry);
       tmp.m_info_words = newEntry->m_info_words;
       tmp.m_tableVersion = newEntry->m_tableVersion;
       break;
@@ -31448,6 +32128,7 @@ void Dbdict::trans_log_schema_op_complete(SchemaOpPtr op_ptr) {
       case SchemaFile::SF_ALTER:
         jam();
         entry->m_tableState = SchemaFile::SF_IN_USE;
+        entry->clearOldDefinition();
         break;
       case SchemaFile::SF_DROP:
         jam();
@@ -33451,6 +34132,11 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     jam();
     impl_req->databaseId = c_restartRecord.activeTable;
     impl_req->databaseVersion = c_restartRecord.m_entry.m_tableVersion;
+    if (isUnknownDatabaseVersion(impl_req->databaseVersion)) {
+      jam();
+      // The definition still has the version from CREATE DATABASE
+      impl_req->databaseVersion = db.DatabaseVersion;
+    }
   }
   ndbassert(db.DatabaseType == DictTabInfo::Database);
   db_ptr.p->key = impl_req->databaseId;
@@ -33477,7 +34163,10 @@ Dbdict::createDatabase_parse(Signal* signal, bool master,
     SchemaFile::TableEntry te;
     te.init();
     te.m_tableState = SchemaFile::SF_CREATE;
-    te.m_tableVersion = db_ptr.p->m_version;
+    // Keep an unknown version, the entry must stay equal to the master's
+    te.m_tableVersion = op_ptr.p->m_restart
+                            ? c_restartRecord.m_entry.m_tableVersion
+                            : db_ptr.p->m_version;
     te.m_tableType = db_ptr.p->m_type;
     te.m_info_words = objInfoPtr.sz;
     te.m_gcp = 0;
@@ -33649,7 +34338,7 @@ Dbdict::createDb_local(Signal* signal,
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = 0;
   req->inMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   req->diskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
@@ -33685,7 +34374,7 @@ Dbdict::execCREATE_DB_CONF(Signal *signal) {
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = db_ptr.p->key;
-    req->databaseVersion = db_ptr.p->m_version;
+    req->databaseVersion = db_ptr.p->externalVersion();
     req->requestType = 0;
     req->inMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
     req->diskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
@@ -33984,10 +34673,10 @@ Dbdict::createDb_localComplete(Signal* signal,
   CreateDatabaseRecPtr createDbPtr;
   ndbrequire(findSchemaOp(op_ptr, createDbPtr, op_key));
 
-  if (ERROR_INSERTED(9999)) {
+  if (ERROR_INSERTED(6131)) {
     jam();
     CLEAR_ERROR_INSERT_VALUE;
-    setError(op_ptr.p->m_error, 9131, __LINE__);
+    setError(op_ptr, 9131, __LINE__);
   }
 
   if (!hasError(op_ptr.p->m_error)) {
@@ -34126,7 +34815,7 @@ Dbdict::createDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
     lsPtr[0].sz = (db_name_len + 4) / 4;
     CreateDatabaseRep* rep = (CreateDatabaseRep*)signal->getDataPtrSend();
     rep->databaseId = db_ptr.p->key;
-    rep->databaseVersion = db_ptr.p->m_version;
+    rep->databaseVersion = db_ptr.p->externalVersion();
     rep->databaseNameLen = db_name_len;
     for (Uint32 node_id = 1; node_id < MAX_NODES; node_id++) {
       const NodeInfo *nodeInfo = &getNodeInfo(node_id);
@@ -34151,47 +34840,64 @@ Dbdict::createDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr) {
   D("createDatabase_abortParse" << V(databaseId) << *op_ptr.p);
   DEB_QUOTAS(("createDb_abortParse"));
 
-  do {
-    if (createDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no table allocated");
-      break;
-    }
-
+  /**
+   * A failed parse has released what it seized. After a successful one the
+   * object and its name exist in DICT. The quotas and rates are not counted
+   * as allocated until the commit, so there is nothing to give back.
+   */
+  if (createDbPtr.p->m_parsed) {
+    jam();
     DatabasePtr db_ptr;
     bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
-  } while (0);
+    ndbrequire(ok);
+    release_object(db_ptr.p->m_obj_ptr_i);
+    c_database_pool.release(db_ptr);
+    createDbPtr.p->m_parsed = false;
+  }
   sendTransConf(signal, op_ptr);
 }
 
+/**
+ * Prepare creates the database in DBLQH and DBTC and connects the tables to
+ * it. Undo that with the steps that DROP DATABASE QUOTA performs in its
+ * commit. The prepare can have failed halfway, the drop ignores what does
+ * not exist. The object in DICT is released in createDatabase_abortParse().
+ */
 void
 Dbdict::createDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  //TODO, more work is needed on abort handling of Create Database
   CreateDatabaseRecPtr createDbPtr;
   getOpRec(op_ptr, createDbPtr);
   const CreateDatabaseReq* impl_req = &createDbPtr.p->m_request;
   D("createDatabase_abortPrepare" << *op_ptr.p);
   DEB_QUOTAS(("createDb_abortPrepare"));
 
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
+  SchemaOpPtr oplnk_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  bool ok = seizeLinkedSchemaOp(op_ptr, oplnk_ptr, dropDbPtr);
   ndbrequire(ok);
+
+  DropDatabaseReq* aux_impl_req = &dropDbPtr.p->m_request;
+  aux_impl_req->databaseId = impl_req->databaseId;
+  aux_impl_req->databaseVersion = impl_req->databaseVersion;
+
+  Callback c;
+  c.m_callbackData = oplnk_ptr.p->op_key;
+  c.m_callbackFunction = safe_cast(&Dbdict::createDatabase_abortLocalConf);
+  dropDb_start(signal, oplnk_ptr, c);
+}
+
+void
+Dbdict::createDatabase_abortLocalConf(Signal* signal,
+                                      Uint32 oplnk_key,
+                                      Uint32 ret) {
+  jam();
+  D("createDatabase_abortLocalConf" << V(oplnk_key));
+
+  SchemaOpPtr oplnk_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  ndbrequire(findSchemaOp(oplnk_ptr, dropDbPtr, oplnk_key));
+  sendTransConf(signal, oplnk_ptr.p->m_opbck_ptr);
 }
 
 // MODULE: Drop Database
@@ -34291,51 +34997,53 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
                            SchemaOpPtr op_ptr,
                            SectionHandle& handle, ErrorInfo& error) {
   jam();
-  (void)handle;
   D("dropDatabase_parse");
   DropDatabaseRecPtr dropDbPtr;
   getOpRec(op_ptr, dropDbPtr);
   DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
 
-  SegmentedSectionPtr objInfoPtr;
-  {
+  /* restartDropObj() sets the id and has no section with a name */
+  const bool by_id = (op_ptr.p->m_restart != 0);
+  bool is_user = false;
+  if (!by_id) {
+    jam();
+    SegmentedSectionPtr objInfoPtr;
     bool ok = handle.getSection(objInfoPtr, 0);
     if (!ok) {
       jam();
       setError(error, CreateTableRef::InvalidFormat, __LINE__);
       return;
     }
+    SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
+    DictDatabaseInfo::Database db;
+    db.init();
+    SimpleProperties::UnpackStatus status =
+      SimpleProperties::unpack(it,
+                               &db,
+                               DictDatabaseInfo::Mapping,
+                               DictDatabaseInfo::MappingSize);
+    if (status != SimpleProperties::Eof) {
+      jam();
+      setError(error, CreateTableRef::InvalidFormat, __LINE__);
+      return;
+    }
+    /* is_user travels in the packed properties, see createDatabase_parse */
+    is_user = db.IsUser;
+    if (is_user) {
+      memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
+      db.DatabaseName[0] = '$';
+    }
+    Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
+    Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
+    DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
+    if (obj_ptr == nullptr) {
+      jam();
+      setError(error, DropTableRef::NoSuchTable, __LINE__);
+      return;
+    }
+    impl_req->databaseId = obj_ptr->m_id;
   }
-  SimplePropertiesSectionReader it(objInfoPtr, getSectionSegmentPool());
-  DictDatabaseInfo::Database db;
-  db.init();
-  SimpleProperties::UnpackStatus status =
-    SimpleProperties::unpack(it,
-                             &db,
-                             DictDatabaseInfo::Mapping,
-                             DictDatabaseInfo::MappingSize);
-  if (status != SimpleProperties::Eof) {
-    jam();
-    setError(error, CreateTableRef::InvalidFormat, __LINE__);
-    return;
-  }
-  /* is_user travels in the packed properties, see createDatabase_parse */
-  bool is_user = db.IsUser;
-  if (is_user) {
-    memmove(&db.DatabaseName[1], &db.DatabaseName[0], MAX_DB_NAME_SIZE - 1);
-    db.DatabaseName[0] = '$';
-  }
-  Uint32 len = Uint32(strnlen(db.DatabaseName, MAX_DB_NAME_SIZE) + 1);
-  Uint32 hash = LcLocalRope::hash(db.DatabaseName, len);
-  DictObject *obj_ptr = get_object(db.DatabaseName, len, hash);
-  if (obj_ptr == nullptr) {
-    jam();
-    setError(error, DropTableRef::NoSuchTable, __LINE__);
-    return;
-  }
-  Uint32 databaseId = obj_ptr->m_id;
-  impl_req->databaseId = databaseId;
-  getOpRec(op_ptr, dropDbPtr);
+  const Uint32 databaseId = impl_req->databaseId;
   ndbrequire(databaseId < c_noOfMetaTables);
 
   SchemaTransPtr trans_ptr = op_ptr.p->m_trans_ptr;
@@ -34352,12 +35060,12 @@ Dbdict::dropDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  if (db_ptr.p->m_is_user != is_user) {
+  if (!by_id && db_ptr.p->m_is_user != is_user) {
     jam();
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  impl_req->databaseVersion = db_ptr.p->m_version;
+  impl_req->databaseVersion = db_ptr.p->externalVersion();
   if (check_write_obj(impl_req->databaseId,
                       trans_ptr.p->m_transId,
                       SchemaFile::SF_DROP, error)) {
@@ -34446,14 +35154,42 @@ void Dbdict::dropDatabase_prepare(Signal* signal, SchemaOpPtr op_ptr) {
   bool ok = find_object(db_ptr, databaseId);
   ndbrequire(ok);
 
+  if (ERROR_INSERTED(6131)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    setError(op_ptr, 9131, __LINE__);
+    sendTransRef(signal, op_ptr);
+    return;
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
+  D("dropDatabase_commit" << *op_ptr.p);
+
+  Callback c;
+  c.m_callbackData = op_ptr.p->op_key;
+  c.m_callbackFunction = safe_cast(&Dbdict::dropDb_alterComplete);
+  dropDb_start(signal, op_ptr, c);
+}
+
+/**
+ * Drop a database in DBLQH and DBTC:
+ *
+ * 1) Disconnect the tables from it in DBLQH and DBTC (not for a user)
+ * 2) PREPARE_DROP in DBTC, waits until no operation uses the database
+ * 3) COMMIT_DROP in DBLQH
+ * 4) COMMIT_DROP in DBTC
+ *
+ * What does not exist in a block is ignored. c is called when all is done.
+ */
+void Dbdict::dropDb_start(Signal* signal,
+                          SchemaOpPtr op_ptr,
+                          const Callback& c) {
+  jam();
   DropDatabaseRecPtr dropDbPtr;
   getOpRec(op_ptr, dropDbPtr);
-  D("dropDatabase_commit" << *op_ptr.p);
 
   Uint32 databaseId = dropDbPtr.p->m_request.databaseId;
   DatabasePtr db_ptr;
@@ -34466,10 +35202,8 @@ void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
    * must therefore be armed for both, otherwise the user path invokes a null
    * callback and the node aborts (failed ndbrequire in SimulatedBlock).
    */
-  Callback c;
-  c.m_callbackData = op_ptr.p->op_key;
-  c.m_callbackFunction = safe_cast(&Dbdict::dropDb_alterComplete);
   dropDbPtr.p->m_callback = c;
+  dropDbPtr.p->m_prepareDropDone = false;
 
   if (!db_ptr.p->m_is_user) {
     jam();
@@ -34481,7 +35215,7 @@ void Dbdict::dropDatabase_commit(Signal* signal, SchemaOpPtr op_ptr) {
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::PREPARE_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -34526,7 +35260,7 @@ Dbdict::send_disconnect_table_database(Signal *signal,
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::PREPARE_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -34621,7 +35355,7 @@ void Dbdict::dropDb_local(Signal* signal, SchemaOpPtr op_ptr) {
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = db_ptr.p->key;
-  req->databaseVersion = db_ptr.p->m_version;
+  req->databaseVersion = db_ptr.p->externalVersion();
   req->requestType = DropDbReq::COMMIT_DROP;
   req->isUser = db_ptr.p->m_is_user;
   sendSignal(DBLQH_REF, GSN_DROP_DB_REQ, signal,
@@ -34633,17 +35367,7 @@ void Dbdict::execDROP_DB_CONF(Signal *signal) {
 
   D("execDROP_DB_CONF");
   DropDbConf* conf = (DropDbConf*)signal->getDataPtr();
-
-  if (conf->requestType == DropDbReq::PREPARE_DROP) {
-    jam();
-
-    SchemaOpPtr op_ptr;
-    DropDatabaseRecPtr dropDbPtr;
-    ndbrequire(findSchemaOp(op_ptr, dropDbPtr, conf->senderData));
-    dropDb_local(signal, op_ptr);
-  } else {
-    dropDb_completeBlock(signal, conf->senderData);
-  }
+  dropDb_blockReply(signal, conf->senderData);
 }
 
 void Dbdict::execDROP_DB_REF(Signal *signal) {
@@ -34652,7 +35376,28 @@ void Dbdict::execDROP_DB_REF(Signal *signal) {
   D("execDROP_DB_REF");
   /* Database already dropped, ignore error */
   ndbrequire(ref->errorCode == DropTableRef::NoSuchTable);
-  dropDb_completeBlock(signal, ref->senderData);
+  dropDb_blockReply(signal, ref->senderData);
+}
+
+/**
+ * Go on with the next step of dropDb_start(). The first reply is the one to
+ * PREPARE_DROP. That DBTC does not have the database says nothing about
+ * DBLQH: a CREATE that failed in DBTC has already created it in DBLQH.
+ */
+void Dbdict::dropDb_blockReply(Signal *signal, Uint32 senderData) {
+  SchemaOpPtr op_ptr;
+  DropDatabaseRecPtr dropDbPtr;
+  ndbrequire(findSchemaOp(op_ptr, dropDbPtr, senderData));
+
+  if (!dropDbPtr.p->m_prepareDropDone) {
+    jam();
+    ndbrequire(refToBlock(signal->getSendersBlockRef()) == DBTC);
+    dropDbPtr.p->m_prepareDropDone = true;
+    dropDb_local(signal, op_ptr);
+    return;
+  }
+  jam();
+  dropDb_completeBlock(signal, senderData);
 }
 
 void Dbdict::dropDb_completeBlock(Signal *signal, Uint32 senderData) {
@@ -34674,7 +35419,7 @@ void Dbdict::dropDb_completeBlock(Signal *signal, Uint32 senderData) {
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = db_ptr.p->key;
-    req->databaseVersion = db_ptr.p->m_version;
+    req->databaseVersion = db_ptr.p->externalVersion();
     req->requestType = DropDbReq::COMMIT_DROP;
     req->isUser = db_ptr.p->m_is_user;
     sendSignal(DBTC_REF, GSN_DROP_DB_REQ, signal,
@@ -34724,7 +35469,7 @@ void Dbdict::dropDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
     lsPtr[0].sz = (db_name_len + 4) / 4;
     DropDatabaseRep* rep = (DropDatabaseRep*)signal->getDataPtrSend();
     rep->databaseId = db_ptr.p->key;
-    rep->databaseVersion = db_ptr.p->m_version;
+    rep->databaseVersion = db_ptr.p->externalVersion();
     rep->databaseNameLen = db_name_len;
     for (Uint32 node_id = 1; node_id < MAX_NODES; node_id++) {
       const NodeInfo *nodeInfo = &getNodeInfo(node_id);
@@ -34761,50 +35506,20 @@ void Dbdict::dropDatabase_complete(Signal* signal, SchemaOpPtr op_ptr) {
 
 void Dbdict::dropDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  DropDatabaseRecPtr dropDbPtr;
-  getOpRec(op_ptr, dropDbPtr);
-  const DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
-  const Uint32 databaseId = impl_req->databaseId;
-  D("dropDatabase_abortParse" << V(databaseId) << *op_ptr.p);
+  D("dropDatabase_abortParse" << *op_ptr.p);
 
-  do {
-    if (dropDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no database allocated");
-      break;
-    }
-
-    DatabasePtr db_ptr;
-    bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
-  } while (0);
+  if (hasDictObject(op_ptr)) {
+    jam();
+    unlinkDictObject(op_ptr);
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::dropDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  DropDatabaseRecPtr dropDbPtr;
-  getOpRec(op_ptr, dropDbPtr);
-  const DropDatabaseReq* impl_req = &dropDbPtr.p->m_request;
   D("dropDatabase_abortPrepare" << *op_ptr.p);
-
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
-  ndbrequire(ok);
+  // Prepare has changed nothing, the database is dropped in the commit
+  sendTransConf(signal, op_ptr);
 }
 
 // MODULE: Alter Database
@@ -34845,6 +35560,31 @@ void Dbdict::alterDatabase_release(SchemaOpPtr op_ptr) {
   releaseOpRec<AlterDatabaseRec>(op_ptr);
 }
 
+/**
+ * Can all data nodes handle that ALTER DATABASE gives the definition a new
+ * version, see ndbd_support_alter_database_version().
+ *
+ * A node that is down has no known version and is not checked.
+ */
+bool Dbdict::alterDatabase_supportedByAllNodes() {
+  if (ERROR_INSERTED(6232)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    return false;
+  }
+  for (Uint32 node = 1; node < MAX_NDB_NODES; node++) {
+    const NodeInfo &nodeInfo = getNodeInfo(node);
+    if (nodeInfo.getType() == NodeInfo::DB && nodeInfo.m_version != 0 &&
+        !ndbd_support_alter_database_version(nodeInfo.m_version)) {
+      jam();
+      jamData(Uint16(node));
+      jamDataDebug(nodeInfo.m_version);
+      return false;
+    }
+  }
+  return true;
+}
+
 void Dbdict::execALTER_DATABASE_REQ(Signal* signal) {
   jamEntry();
   if (!assembleFragments(signal)) {
@@ -34871,6 +35611,17 @@ void Dbdict::execALTER_DATABASE_REQ(Signal* signal) {
     SchemaOpPtr op_ptr;
     AlterDatabaseRecPtr alterDbPtr;
     AlterDatabaseReq* impl_req = nullptr;
+
+    /**
+     * The management server has checked this before it started the schema
+     * transaction. Check again: it can be an older one that does not, and a
+     * data node can have connected since then.
+     */
+    if (!alterDatabase_supportedByAllNodes()) {
+      jam();
+      setError(error, CreateTableRef::FeatureRequiresUpgrade, __LINE__);
+      break;
+    }
 
     startClientReq(op_ptr, alterDbPtr, req, impl_req, error);
     if (hasError(error)) {
@@ -34979,7 +35730,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
     setError(error, GetTabInfoRef::TableNotDefined, __LINE__);
     return;
   }
-  impl_req->databaseVersion = db_ptr.p->m_version;
+  impl_req->databaseVersion = db_ptr.p->externalVersion();
   if (check_write_obj(impl_req->databaseId,
                       trans_ptr.p->m_transId,
                       SchemaFile::SF_ALTER, error)) {
@@ -35099,7 +35850,27 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
     alter_db_ptr.p->m_table_id_check = db_ptr.p->m_table_id_check;
     alter_db_ptr.p->m_name = db_ptr.p->m_name;
     alter_db_ptr.p->key = db_ptr.p->key;
-    alter_db_ptr.p->m_version = db_ptr.p->m_version;
+    /**
+     * Each ALTER gives the definition a new version, so that a restart can
+     * tell the committed file from the pending one. All nodes use the
+     * version that the master packs into the definition.
+     *
+     * A master without this change sends the version it has. The entry gets
+     * an unknown version then, as it does in that master.
+     */
+    Uint32 entryVersion;
+    if (master) {
+      jam();
+      alter_db_ptr.p->m_version =
+          alter_database_inc_schema_version(db_ptr.p->m_version);
+      entryVersion = alter_db_ptr.p->m_version;
+    } else {
+      jam();
+      alter_db_ptr.p->m_version = db.DatabaseVersion;
+      entryVersion = (db.DatabaseVersion != db_ptr.p->m_version)
+                         ? db.DatabaseVersion
+                         : 0;
+    }
     if (master) {
       jam();
       releaseSections(handle);
@@ -35113,6 +35884,7 @@ Dbdict::alterDatabase_parse(Signal* signal, bool master,
       SchemaFile::TableEntry te; te.init();
       te.m_tableState = SchemaFile::SF_ALTER;
       te.m_transId = trans_ptr.p->m_transId;
+      te.m_tableVersion = entryVersion;
       te.m_tableType = db_ptr.p->m_type;
       te.m_info_words = objInfoPtr.sz;
       te.m_gcp = 0;
@@ -35222,7 +35994,7 @@ void Dbdict::alterDatabase_prepare(Signal* signal, SchemaOpPtr op_ptr) {
   const OpSection& tabInfoSec =
     getOpSection(op_ptr, AlterDatabaseReq::DICT_TAB_INFO);
   writeTableFile(signal, op_ptr, alterDbPtr.p->m_request.databaseId,
-                 tabInfoSec, &cb);
+                 tabInfoSec, &cb, PENDING_TABLE_FILE);
 }
 
 void
@@ -35236,6 +36008,14 @@ Dbdict::alterDb_writeTableConf(Signal* signal,
   ndbrequire(findSchemaOp(op_ptr, alterDbPtr, op_key));
   D("alterDb_writeTableConf");
   DEB_QUOTAS(("alterDb_writeTableConf"));
+  ndbrequire(ret == 0);
+  if (ERROR_INSERTED(6131)) {
+    jam();
+    CLEAR_ERROR_INSERT_VALUE;
+    setError(op_ptr, 9131, __LINE__);
+    sendTransRef(signal, op_ptr);
+    return;
+  }
   sendTransConf(signal, op_ptr);
 }
 
@@ -35266,7 +36046,7 @@ Dbdict::alterDatabase_commit(Signal* signal, SchemaOpPtr op_ptr)
   req->senderRef = reference();
   req->senderData = op_ptr.p->op_key;
   req->databaseId = alter_db_ptr.p->key;
-  req->databaseVersion = alter_db_ptr.p->m_version;
+  req->databaseVersion = alter_db_ptr.p->externalVersion();
   req->requestType = 0;
   req->inMemorySizeMB = (Uint32)(alter_db_ptr.p->m_in_memory_size);
   req->diskSpaceSizeGB = (Uint32)(alter_db_ptr.p->m_disk_space_size);
@@ -35310,7 +36090,7 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
     req->senderRef = reference();
     req->senderData = op_ptr.p->op_key;
     req->databaseId = alter_db_ptr.p->key;
-    req->databaseVersion = alter_db_ptr.p->m_version;
+    req->databaseVersion = alter_db_ptr.p->externalVersion();
     req->requestType = 0;
     req->inMemorySizeMB = (Uint32)(alter_db_ptr.p->m_in_memory_size);
     req->diskSpaceSizeGB = (Uint32)(alter_db_ptr.p->m_disk_space_size);
@@ -35349,6 +36129,8 @@ Dbdict::execALTER_DB_CONF(Signal *signal)
     alter_db_ptr.p->m_max_parallel_transactions;
   db_ptr.p->m_max_parallel_complex_queries =
     alter_db_ptr.p->m_max_parallel_complex_queries;
+
+  db_ptr.p->m_version = alter_db_ptr.p->m_version;
 
   c_database_pool.release(alter_db_ptr);
   db_ptr.p->m_alter_db_ref = RNIL;
@@ -35389,6 +36171,30 @@ Dbdict::alterDatabase_complete(Signal* signal, SchemaOpPtr op_ptr)
   jam();
   D("alterDatabase_complete");
   DEB_QUOTAS(("alterDb_complete"));
+  AlterDatabaseRecPtr alterDbPtr;
+  getOpRec(op_ptr, alterDbPtr);
+
+  // The new definition becomes the committed one, see alterTable_complete()
+  Callback cb;
+  cb.m_callbackData = op_ptr.p->op_key;
+  cb.m_callbackFunction = safe_cast(&Dbdict::alterDb_completeFileWritten);
+
+  const OpSection& tabInfoSec =
+    getOpSection(op_ptr, AlterDatabaseReq::DICT_TAB_INFO);
+  writeTableFile(signal, op_ptr, alterDbPtr.p->m_request.databaseId,
+                 tabInfoSec, &cb);
+}
+
+void
+Dbdict::alterDb_completeFileWritten(Signal* signal,
+                                    Uint32 op_key,
+                                    Uint32 ret)
+{
+  jam();
+  ndbrequire(ret == 0);
+  SchemaOpPtr op_ptr;
+  AlterDatabaseRecPtr alterDbPtr;
+  ndbrequire(findSchemaOp(op_ptr, alterDbPtr, op_key));
   sendTransConf(signal, op_ptr);
 }
 
@@ -35402,59 +36208,39 @@ Dbdict::alterDatabase_abortParse(Signal* signal, SchemaOpPtr op_ptr)
   const Uint32 databaseId = impl_req->databaseId;
   D("alterDatabase_abortParse" << V(databaseId) << *op_ptr.p);
 
-
-  do {
-    if (alterDbPtr.p->m_abortPrepareDone) {
-      jam();
-      D("done by abort prepare");
-      break;
-    }
-
-    if (databaseId == RNIL) {
-      jam();
-      D("no database allocated");
-      break;
-    }
+  /**
+   * The link to the object is set before the pending record is seized. An
+   * operation without it has nothing to release, the pending record then
+   * belongs to an earlier ALTER of the same transaction.
+   */
+  if (hasDictObject(op_ptr)) {
+    jam();
+    unlinkDictObject(op_ptr);
 
     DatabasePtr db_ptr;
     bool ok = find_object(db_ptr, databaseId);
-
-    // any link was to a new object
-    if (hasDictObject(op_ptr)) {
-      jam();
-      unlinkDictObject(op_ptr);
-      if (ok) {
-        jam();
-      }
-    }
+    ndbrequire(ok);
     if (db_ptr.p->m_alter_db_ref != RNIL) {
+      jam();
       DatabasePtr alter_db_ptr;
       alter_db_ptr.i = db_ptr.p->m_alter_db_ref;
       c_database_pool.getPtr(alter_db_ptr);
       c_database_pool.release(alter_db_ptr);
       db_ptr.p->m_alter_db_ref = RNIL;
     }
-  } while (0);
+  }
   sendTransConf(signal, op_ptr);
 }
 
 void Dbdict::alterDatabase_abortPrepare(Signal* signal, SchemaOpPtr op_ptr) {
   jam();
-  AlterDatabaseRecPtr alterDbPtr;
-  getOpRec(op_ptr, alterDbPtr);
-  const AlterDatabaseReq* impl_req = &alterDbPtr.p->m_request;
   D("alterDatabase_abortPrepare" << *op_ptr.p);
-
-  DatabasePtr db_ptr;
-  bool ok = find_object(db_ptr, impl_req->databaseId);
-  ndbrequire(ok);
-
-  if (db_ptr.p->m_alter_db_ref != RNIL) {
-    DatabasePtr alter_db_ptr;
-    alter_db_ptr.i = db_ptr.p->m_alter_db_ref;
-    c_database_pool.getPtr(alter_db_ptr);
-    db_ptr.p->m_alter_db_ref = RNIL;
-  }
+  /**
+   * Prepare has only written the pending file, which nothing reads unless
+   * the schema file says that the ALTER was committed. The pending record is
+   * released in alterDatabase_abortParse().
+   */
+  sendTransConf(signal, op_ptr);
 }
 
 // MODULE: Get Database Quotas
@@ -35569,7 +36355,7 @@ void Dbdict::execGET_DATABASE_REQ(Signal *signal) {
   conf->senderRef = reference();
   conf->clientData = req->senderData;
   conf->databaseId = db_ptr.p->key;
-  conf->databaseVersion = db_ptr.p->m_version;
+  conf->databaseVersion = db_ptr.p->externalVersion();
   conf->InMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   conf->DiskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
   conf->RatePerSec = db_ptr.p->m_rate_per_sec;
@@ -35638,7 +36424,7 @@ void Dbdict::execLIST_DATABASE_REQ(Signal *signal) {
   conf->senderRef = reference();
   conf->clientData = req->senderData;
   conf->databaseId = db_ptr.p->key;
-  conf->databaseVersion = db_ptr.p->m_version;
+  conf->databaseVersion = db_ptr.p->externalVersion();
   conf->InMemorySizeMB = (Uint32)(db_ptr.p->m_in_memory_size);
   conf->DiskSpaceSizeGB = (Uint32)(db_ptr.p->m_disk_space_size);
   conf->RatePerSec = db_ptr.p->m_rate_per_sec;

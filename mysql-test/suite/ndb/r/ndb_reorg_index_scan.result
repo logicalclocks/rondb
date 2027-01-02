@@ -1,0 +1,38 @@
+# Created t1 with 8000 rows
+# Created t2 with 8000 rows
+# Created a node group with data nodes 3 and 4
+#
+# 1. An index scan that starts between the commit and the delete pass
+#
+# The reorg of t1 has committed and waits for the open scan
+# Table scan
+8000 rows returned
+# Ordered index scans
+8000 rows returned
+8000 rows returned
+# The scan that was open across the commit of the reorg
+rows_seen	bytes_seen	locks_taken
+8000	1600000	8000
+# The reorg has ended
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
+#
+# 2. An index scan that is open across the commit
+#
+# The reorg of t2 has committed and waits for the open scan
+scans_waited_for	nodes_in_reorg
+1	4
+# The scan that was open across the commit of the reorg
+rows_seen	bytes_seen	locks_taken
+8000	1600000	8000
+# The reorg has ended
+# t2: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t2: checked the scan counters

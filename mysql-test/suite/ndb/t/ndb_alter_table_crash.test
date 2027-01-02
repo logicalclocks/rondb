@@ -1,0 +1,98 @@
+###############################################################################
+# Crash of all data nodes during ALTER TABLE
+#
+# ALTER TABLE writes the new definition to the pending table file of DBDICT
+# (S1.TableList) in its prepare phase, and to the committed file
+# (S0.TableList) in its complete phase. The schema file says if the ALTER was
+# committed. The restart has to find the definition that goes with it:
+#
+#   6017  crash before the commit is written to the schema file. The ALTER is
+#         rolled back, the pending file must not be used.
+#   6018  crash after the commit is written to the schema file
+#   6020  crash before the first operation of the complete phase
+#         Both: the ALTER is committed, and only the pending file has the new
+#         definition.
+#   6230  crash when one of the two copies of the committed file is written
+#
+# Then another ALTER is aborted after its prepare phase (error insert 6131),
+# which overwrites the pending file, and the cluster is restarted. The
+# definition from before must still be there, also where the first restart
+# found it in the pending file only.
+#
+# What the data nodes have is read with ndb_desc. The MySQL Server can have
+# another definition until it has synchronized with them.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source include/have_multi_ndb.inc
+--source include/not_windows.inc
+
+--disable_query_log
+--let $server = 2
+while ($server)
+{
+  --connection server$server
+  call mtr.add_suppression("Node failure caused abort of transaction");
+  call mtr.add_suppression("cluster disconnect An incident event has been written");
+  call mtr.add_suppression("global schema lock");
+  call mtr.add_suppression("Distribution of ALTER TABLE");
+  call mtr.add_suppression("Failed to distribute");
+  call mtr.add_suppression("Failed to update table definition");
+  --dec $server
+}
+
+--let $i = 1
+while ($i <= 4)
+{
+  --let $ndb_crash_error = `SELECT ELT($i, 6017, 6018, 6020, 6230)`
+  --let $table = t$ndb_crash_error
+  --echo #
+  --echo # Error insert $ndb_crash_error
+  --echo #
+  eval CREATE TABLE $table (a INT NOT NULL PRIMARY KEY, b INT) ENGINE=NDB;
+  eval INSERT INTO $table VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);
+  # The rows must be in a completed global checkpoint to survive the crash,
+  # the interval is 200 ms here. They are in the REDO log with the version of
+  # the table from before the ALTER.
+  --sleep 2
+
+  --source suite/ndb/include/ndb_crash_cluster_begin.inc
+  --disable_result_log
+  --disable_abort_on_error
+  eval ALTER TABLE $table ADD COLUMN added INT COLUMN_FORMAT DYNAMIC, ALGORITHM=INPLACE;
+  --enable_abort_on_error
+  --enable_result_log
+  --source suite/ndb/include/ndb_crash_cluster_end.inc
+
+  --echo # Is the new column in the data nodes?
+  --exec $NDB_DESC -d test $table | grep -c "^added " || true
+
+  --source include/ndb_not_readonly.inc
+  # ndb_not_readonly.inc turns it on
+  --disable_query_log
+  --exec $NDB_MGM -e "all error 6131" >> $NDB_TOOLS_OUTPUT
+  --disable_result_log
+  --disable_abort_on_error
+  eval ALTER TABLE $table ADD COLUMN aborted INT COLUMN_FORMAT DYNAMIC, ALGORITHM=INPLACE;
+  --enable_abort_on_error
+  --enable_result_log
+  --exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+  --let $waiter_timeout_stop = 120
+  --source suite/ndb/include/restart_cluster.inc
+
+  --echo # The same after another ALTER was aborted
+  --exec $NDB_DESC -d test $table | grep -c "^added " || true
+  --exec $NDB_DESC -d test $table | grep -c "^aborted " || true
+  --exec $NDB_SELECT_ALL -d test --nodata --skip-header $table
+
+  --source include/ndb_not_readonly.inc
+  --disable_query_log
+  eval DROP TABLE $table;
+  --inc $i
+}
+
+# The check after the test uses the second server too
+--connection server2
+--source include/ndb_not_readonly.inc
+--connection server1
+--remove_file $NDB_TOOLS_OUTPUT

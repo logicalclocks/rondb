@@ -201,7 +201,7 @@ the request. Codes below 5128 stay on the LDM instances. Clearing (code
       coordinator=C] (extra = iteration, top bit = event sent). NF-14: the
       host record's ZNODE_DOWN must stop it
 Next DBLQH 5175 (5155-5172 are used in 26.10)
-Next DBDICT 6230
+Next DBDICT 6233
 Next DBDIH 7251
 Next DBTC 8135
 Next DBTC 8325 (RonDB, 8319-8323 are used in 26.10)
@@ -1059,7 +1059,10 @@ CTa = create table, ATr = alter trigger, and so on
 6125: Fail parse (err=9125) in ATr
 6126: Fail parse (err=9126) in BIn
 
-6131: Fail prepare (err=9131) in CTa, DTa, ATa, DFg (drop filegroup)
+6131: Fail prepare (err=9131) in CTa, DTa, ATa, DFg (drop filegroup),
+      ADa (alter database, when the pending file is written),
+      CDa (create database, when it exists in DBLQH and DBTC),
+      DDa (drop database)
 
 # these have no natural failures in DBDICT
 # use 8033, 4003, 8034 instead
@@ -1153,6 +1156,14 @@ Dbdict:
 6228 Exercise SUB_START_REQ signal handler version compatibility
 6229 Delay GET_TABINFOREQ processing indefinitely for an index by its
      internal name (sys/def/<table id>/<index name>) only
+6230 Crash when the first of the two copies of a committed table file
+     (D1/DBDICT/T<id>/S0.TableList) is written. CREATE writes this file in
+     its prepare phase, ALTER in its complete phase
+6231 ALTER TABLE writes the committed table file already in its prepare
+     phase, as versions without the pending file did. Then CopyData fails
+     as with 6214, so that a table reorg is aborted
+6232 ALTER DATABASE is refused (err=794), as if a data node had a version
+     without support for it
 
 Dbtup:
 4014 - handleInsert - Out of undo buffer
@@ -1197,6 +1208,8 @@ NDBCNTR:
 1029: Slow down restart phase transitions
 
 SUMA:
+13004: Crash in SUB_SYNC_REQ, for example at the start of the copy phase of a
+       table reorg
 13036: Simulate report MISSING_DATA at node failure
 13037: Simulate disconnect lagging subscribers
 13038: Simulate out of event buffer

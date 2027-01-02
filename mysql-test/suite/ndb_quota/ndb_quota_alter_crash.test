@@ -1,0 +1,55 @@
+###############################################################################
+# Crash of all data nodes during DATABASE QUOTA ALTER
+#
+# See ndb_alter_table_crash in the ndb suite, a database has the same table
+# files as a table:
+#
+#   6017  crash before the commit is written to the schema file, the restart
+#         must use the old quota
+#   6020  crash before the complete phase, the new quota is committed but only
+#         the pending file has it
+#
+# The management server sends no reply when the data node fails, so the
+# command ends with a timeout of the client. That takes about a minute.
+###############################################################################
+--source include/have_ndb.inc
+--source include/have_ndb_debug.inc
+--source include/have_multi_ndb.inc
+
+--disable_query_log
+call mtr.add_suppression("cluster disconnect An incident event has been written");
+--enable_query_log
+
+--exec $NDB_MGM -e "DATABASE QUOTA SET test --in-memory-size=2"
+
+--let $i = 1
+while ($i <= 2)
+{
+  --let $ndb_crash_error = `SELECT ELT($i, 6017, 6020)`
+  --let $size = `SELECT ELT($i, 4, 6)`
+  --echo # Error insert $ndb_crash_error, ALTER to $size MByte
+  # What the MySQL servers wrote during their setup must be in a completed
+  # global checkpoint to survive the crash, the interval is 200 ms here. They
+  # warn about an empty ndb_schema table otherwise.
+  --sleep 2
+  --source suite/ndb/include/ndb_crash_cluster_begin.inc
+  --error 0,1,255,256,65280
+  --exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=$size" >> $NDB_TOOLS_OUTPUT 2>&1
+  --source suite/ndb/include/ndb_crash_cluster_end.inc
+  --source suite/ndb_quota/ndb_quota_wait_servers.inc
+  --exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+  --inc $i
+}
+
+--echo # The next ALTER overwrites the pending file, its abort keeps 6 MByte
+--exec $NDB_MGM -e "all error 6131" >> $NDB_TOOLS_OUTPUT
+--error 255,65280
+--exec $NDB_MGM -e "DATABASE QUOTA ALTER test --in-memory-size=8" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_MGM -e "all error 0" >> $NDB_TOOLS_OUTPUT
+--let $waiter_timeout_stop = 120
+--source suite/ndb/include/restart_cluster.inc
+--exec $NDB_MGM -e "DATABASE QUOTA LIST" | grep "InMemorySize"
+
+--exec $NDB_MGM -e "DATABASE QUOTA DROP test"
+--source suite/ndb_quota/ndb_quota_wait_servers.inc
+--remove_file $NDB_TOOLS_OUTPUT

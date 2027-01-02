@@ -132,6 +132,7 @@
 #define ZDICT_CONNECT_LOOP 12
 #define ZDICT_DISCONNECT_LOOP 13
 #define ZNSL_FK_REPORT 14
+#define ZREORG_DELETE_REPEAT 15
 
 
 /*--------------------------------------------------------------*/
@@ -704,11 +705,24 @@ class Dbdict : public SimulatedBlock {
     }
 
     static bool isCompatible(Uint32 type) { return DictTabInfo::isDatabase(type); }
+
+    /**
+     * The version that other blocks and the API nodes see. It is set when
+     * the database is created and an ALTER does not change it: the API nodes
+     * send it with each transaction of a user and DBTC compares it with its
+     * own, a mismatch disables the rate limits of the user.
+     */
+    Uint32 externalVersion() const { return table_version_major(m_version); }
+
     Uint32 key;
     Uint32 m_obj_ptr_i;
     Uint32 m_magic;
 
     Uint32 m_type;
+    /**
+     * As for a table: low 24 bits set by CREATE, top byte incremented by
+     * each ALTER
+     */
     Uint32 m_version;
     Uint32 m_alter_db_ref;
 
@@ -1226,6 +1240,22 @@ class Dbdict : public SimulatedBlock {
   SendSchemaRecord c_sendSchemaRecord;
 
   /**
+   * A table file exists in two slots, each with two copies (D1 and D2):
+   *
+   *   S0  the committed definition
+   *   S1  the definition of an ALTER that is prepared but perhaps not
+   *       committed
+   *
+   * INVARIANT: an ALTER does not touch S0 before it is committed, so an
+   * abort has nothing to restore. It is the schema file that commits, a
+   * restart compares the version in the schema file entry with the one in
+   * the files to find the slot to use. See restartCreateObj().
+   *
+   * S1 is never removed. It is overwritten by the next ALTER.
+   */
+  enum TableFileSlot { COMMITTED_TABLE_FILE = 0, PENDING_TABLE_FILE = 1 };
+
+  /**
    * This record stores all the state needed
    * when a table file is being read from disk
    ****************************************************************************/
@@ -1236,8 +1266,12 @@ class Dbdict : public SimulatedBlock {
     Uint32 pageId;
     /** Table Id of read table */
     Uint32 tableId;
+    /** Slot that is read */
+    TableFileSlot slot;
 
     bool inUse;
+    /** Neither copy could be read, the callback gets a non-zero code */
+    bool failed;
     Callback m_callback;
   };
   ReadTableRecord c_readTableRecord;
@@ -1255,6 +1289,8 @@ class Dbdict : public SimulatedBlock {
     Uint32 noOfTableFilesHandled;
     /** Table Id of written table */
     Uint32 tableId;
+    /** Slot that is written */
+    TableFileSlot slot;
     /** State, indicates from where it was called */
     enum TableWriteState {
       IDLE = 0,
@@ -1338,6 +1374,18 @@ class Dbdict : public SimulatedBlock {
     Uint32 m_tx_ptr_i;
     Uint32 m_op_cnt;
     SchemaFile::TableEntry m_entry;
+
+    /** Table file that restartCreateObj() is trying */
+    enum FileStep {
+      TRY_COMMITTED_FILE = 0,
+      TRY_PENDING_FILE = 1,
+      USE_COMMITTED_FILE = 2  // whatever version it has
+    };
+    FileStep m_file_step;
+    /** What was found in the committed file */
+    bool m_file_readable;
+    bool m_file_has_version;
+    Uint32 m_file_version;
   };
   RestartRecord c_restartRecord;
 
@@ -2431,6 +2479,13 @@ class Dbdict : public SimulatedBlock {
     NdbNodeBitmask m_ref_nodes;   // Nodes replying REF to req
     SafeCounterHandle m_counter;  // Outstanding REQ's
 
+    /**
+     * The nodes that were part of the transaction when it began. Failed nodes
+     * are taken out of m_nodes each time a REQ is sent, but stay here. Set and
+     * used by the DICT master only, see trans_prepare_next().
+     */
+    NdbNodeBitmask m_begin_nodes;
+
     ArenaHead m_arena;
     Uint32 m_curr_op_ptr_i;
     SchemaOp_head m_op_list;
@@ -2476,6 +2531,27 @@ class Dbdict : public SimulatedBlock {
     bool m_wait_gcp_on_commit;
     bool m_abort_on_node_fail_pre_commit;
 
+    /**
+     * State of the delete pass of a table reorg, which is the complete step
+     * of a CopyData operation. Used by the DICT master only, see
+     * trans_complete_recv_reply().
+     *
+     * m_reorg_delete_retries: how many times in a row the pass was repeated
+     * because a node reported an error.
+     *
+     * m_complete_node_failed: a node failed while the current complete step
+     * was outstanding to it. Cleared when a complete step is sent. It is
+     * also set in the other phases of a transaction, where nothing reads
+     * it.
+     *
+     * m_reorg_delete_after_takeover: this node took the transaction over
+     * from a failed master and rolls it forward. Set for every such
+     * transaction, also if the old master failed before the pass started.
+     */
+    Uint32 m_reorg_delete_retries;
+    bool m_complete_node_failed;
+    bool m_reorg_delete_after_takeover;
+
     // magic is on when record is seized
     enum { DICT_MAGIC = ~RT_DBDICT_SCHEMA_TRANSACTION };
     Uint32 m_magic;
@@ -2501,6 +2577,9 @@ class Dbdict : public SimulatedBlock {
       m_flush_end = false;
       m_wait_gcp_on_commit = true;
       m_abort_on_node_fail_pre_commit = false;
+      m_reorg_delete_retries = 0;
+      m_complete_node_failed = false;
+      m_reorg_delete_after_takeover = false;
     }
 
     SchemaTrans(Uint32 the_trans_key) { trans_key = the_trans_key; }
@@ -2572,6 +2651,7 @@ class Dbdict : public SimulatedBlock {
   void trans_complete_first(Signal *signal, SchemaTransPtr);
   void trans_complete_next(Signal *, SchemaTransPtr, SchemaOpPtr);
   void trans_complete_recv_reply(Signal *, SchemaTransPtr);
+  void trans_complete_repeat_reorg_delete(Signal *, SchemaTransPtr);
   void trans_complete_done(Signal *, SchemaTransPtr);
 
   void trans_end_start(Signal *signal, SchemaTransPtr);
@@ -2587,6 +2667,7 @@ class Dbdict : public SimulatedBlock {
   void handle_master_takeover(Signal *);
   void check_takeover_replies(Signal *);
   void trans_recover(Signal *, SchemaTransPtr);
+  void trans_recover_reorg_delete(SchemaTransPtr, SchemaOpPtr &);
   void check_partial_trans_abort_prepare_next(SchemaTransPtr, NdbNodeBitmask &,
                                               SchemaOpPtr);
   void check_partial_trans_abort_parse_next(SchemaTransPtr, NdbNodeBitmask &,
@@ -2853,9 +2934,6 @@ class Dbdict : public SimulatedBlock {
     // who is using local create tab
     Callback m_callback;
 
-    // flag if this op has been aborted in RT_PREPARE phase
-    bool m_abortPrepareDone;
-
     // Table has been modified by subOps
     bool m_modified_by_subOps;
 
@@ -2890,6 +2968,7 @@ class Dbdict : public SimulatedBlock {
   //
   void createDatabase_abortParse(Signal*, SchemaOpPtr);
   void createDatabase_abortPrepare(Signal*, SchemaOpPtr);
+  void createDatabase_abortLocalConf(Signal*, Uint32 oplnk_key, Uint32 ret);
 
   // MODULE: DropTable
 
@@ -2909,13 +2988,15 @@ class Dbdict : public SimulatedBlock {
     Callback m_callback;
 
     bool m_prepared;
-    bool m_abortPrepareDone;
+
+    // DBTC has answered PREPARE_DROP, see dropDb_blockReply()
+    bool m_prepareDropDone;
 
     DropDatabaseRec() :
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
-      m_abortPrepareDone = false;
+      m_prepareDropDone = false;
     }
 
 #if defined(VM_TRACE)
@@ -2944,7 +3025,9 @@ class Dbdict : public SimulatedBlock {
   void dropDatabase_prepare(Signal*, SchemaOpPtr);
   void dropDatabase_commit(Signal*, SchemaOpPtr);
 
+  void dropDb_start(Signal*, SchemaOpPtr, const Callback&);
   void dropDb_disconnectBlock(Signal*, Uint32);
+  void dropDb_blockReply(Signal*, Uint32);
   void dropDb_local(Signal*, SchemaOpPtr);
   void dropDb_completeBlock(Signal*, Uint32);
   void dropDb_alterComplete(Signal* signal,
@@ -2970,7 +3053,6 @@ class Dbdict : public SimulatedBlock {
     }
 
     bool m_prepared;
-    bool m_abortPrepareDone;
 
     AlterDatabaseReq m_request;
 
@@ -2980,7 +3062,6 @@ class Dbdict : public SimulatedBlock {
       OpRec(g_opInfo, (Uint32*)&m_request) {
       std::memset(&m_request, 0, sizeof(m_request));
       m_prepared = false;
-      m_abortPrepareDone = false;
     }
 #if defined(VM_TRACE)
     void print(NdbOut&) const;
@@ -2994,6 +3075,7 @@ class Dbdict : public SimulatedBlock {
   bool alterDatabase_seize(SchemaOpPtr);
   void alterDatabase_release(SchemaOpPtr);
   //
+  bool alterDatabase_supportedByAllNodes();
   void alterDatabase_parse(Signal*, bool master,
                         SchemaOpPtr, SectionHandle&, ErrorInfo&);
   bool alterDatabase_subOps(Signal*, SchemaOpPtr);
@@ -3002,6 +3084,7 @@ class Dbdict : public SimulatedBlock {
   void alterDatabase_prepare(Signal*, SchemaOpPtr);
   void alterDatabase_commit(Signal*, SchemaOpPtr);
   void alterDatabase_complete(Signal*, SchemaOpPtr);
+  void alterDb_completeFileWritten(Signal*, Uint32 op_key, Uint32 ret);
   //
   void alterDatabase_abortParse(Signal*, SchemaOpPtr);
   void alterDatabase_abortPrepare(Signal*, SchemaOpPtr);
@@ -3270,6 +3353,7 @@ class Dbdict : public SimulatedBlock {
   void alterTable_prepare(Signal *, SchemaOpPtr);
   void alterTable_commit(Signal *, SchemaOpPtr);
   void alterTable_complete(Signal *, SchemaOpPtr);
+  void alterTable_completeFileWritten(Signal *, Uint32 op_key, Uint32 ret);
   void alterTable_contComplete(Signal*, SchemaOpPtr);
   void alterTable_handleDatabaseChange(Signal*, SchemaOpPtr);
   void alterTable_tableDisconnectedDatabase(Signal*, Uint32);
@@ -4695,15 +4779,17 @@ class Dbdict : public SimulatedBlock {
   void writeTableFile(Signal *signal, Uint32 tableId,
                       SegmentedSectionPtr tabInfo, Callback *);
   void writeTableFile(Signal *signal, SchemaOpPtr op_ptr, Uint32 tableId,
-                      OpSection opSection, Callback *);
-  void startWriteTableFile(Signal *signal, Uint32 tableId);
+                      OpSection opSection, Callback *,
+                      TableFileSlot slot = COMMITTED_TABLE_FILE);
+  void commitPendingTableFile(Signal *signal, Callback *);
+  void startWriteTableFile(Signal *signal, Uint32 tableId, TableFileSlot slot);
   void openTableFile(Signal *signal, Uint32 fileNo, Uint32 fsPtr,
-                     Uint32 tableId, bool writeFlag);
+                     Uint32 tableId, TableFileSlot slot, bool writeFlag);
   void writeTableFile(Signal *signal, Uint32 filePtr, Uint32 fsPtr);
   void writeTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
   void closeWriteTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
 
-  void startReadTableFile(Signal *signal, Uint32 tableId);
+  void startReadTableFile(Signal *signal, Uint32 tableId, TableFileSlot slot);
   void openReadTableRef(Signal *signal, FsConnectRecordPtr fsPtr);
   void readTableFile(Signal *signal, Uint32 filePtr, Uint32 fsPtr);
   void readTableConf(Signal *signal, FsConnectRecordPtr fsPtr);
@@ -4924,7 +5010,10 @@ class Dbdict : public SimulatedBlock {
   void checkPendingSchemaTrans(XSchemaFile *xsf);
 
   void restartCreateObj(Signal *, Uint32, const SchemaFile::TableEntry *, bool);
+  void restartCreateObj_readFile(Signal *, Uint32 tableId);
   void restartCreateObj_readConf(Signal *, Uint32, Uint32);
+  void restartCreateObj_noFile(Signal *, Uint32 tableId);
+  void restartCreateObj_useFile(Signal *, Uint32, Uint32);
   void restartCreateObj_getTabInfoConf(Signal *);
   void restartCreateObj_parse(Signal *, SegmentedSectionPtr, bool);
   void restartDropObj(Signal *, Uint32, const SchemaFile::TableEntry *);

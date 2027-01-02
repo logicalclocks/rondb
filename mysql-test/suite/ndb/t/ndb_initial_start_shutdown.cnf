@@ -1,0 +1,5 @@
+!include suite/ndb/my.cnf
+
+[cluster_config.1]
+# The time after the initial start in which the test has to begin the shutdown
+TimeBetweenGlobalCheckpoints=10000

@@ -65,6 +65,9 @@
 #define ERR_INSERT_PARTIAL_COMPLETE_FAIL 6149
 #define ERR_INSERT_PARTIAL_END_FAIL 6150
 
+#define ERR_INSERT_ALTER_PREPARE_FAIL 6131
+#define ERR_INSERT_COMMITTED_TABLE_FILE 6230
+
 #define FAIL_BEGIN 0
 #define FAIL_CREATE 1
 #define FAIL_END 2
@@ -7491,6 +7494,219 @@ err:
   return -1;
 }
 
+// alter table, the master node fails
+
+/**
+ * Only a nullable dynamic column can be added to an existing table. It is not
+ * of type Unsigned, because Hugo would use it for the number of updates.
+ */
+static void st_add_column(NdbDictionary::Table &def, const char *colname) {
+  def.addColumn(NDBT_Attribute(colname, NdbDictionary::Column::Int, 1, false,
+                               true, 0,
+                               NdbDictionary::Column::StorageTypeMemory, true));
+}
+
+// Set the definition that st_verify_table() expects
+static void st_set_tab_def(ST_Tab &tab, const NdbDictionary::Table &def) {
+  const NdbDictionary::Table *old_def = tab.tab;
+  tab.tab = new NdbDictionary::Table(def);
+  delete old_def;
+}
+
+// The table must have been verified, tab_r is the definition to alter
+static int st_try_alter_table(ST_Con &c, ST_Tab &tab, const char *colname) {
+  g_info << tab.name << ": add column " << colname << endl;
+  require(tab.tab_r != 0);
+  NdbDictionary::Table def(*tab.tab_r);
+  st_add_column(def, colname);
+  return c.dic->alterTable(*tab.tab_r, def);
+}
+
+static int st_alter_table(ST_Con &c, ST_Tab &tab, const char *colname,
+                          int code = 0) {
+  const int res = st_try_alter_table(c, tab, colname);
+  if (code == 0) {
+    chk2(res == 0, c.dic->getNdbError());
+  } else {
+    g_info << tab.name << ": expect error " << code << endl;
+    chk1(res != 0);
+    const NdbError &error = c.dic->getNdbError();
+    chk2(error.code == code, error << " wanted: " << code);
+  }
+  return 0;
+err:
+  return -1;
+}
+
+/**
+ * Compare the definition of the tables in each data node, and count the rows.
+ *
+ * A request to DBDICT goes to one data node and the next request to the next
+ * one. It takes two requests to read a table, one is for the hash map. With
+ * two data nodes all tables would come from the same node. The single request
+ * for the list makes the next round start at the other node.
+ */
+static int st_verify_altered(ST_Con &c, int tabcount, int rows) {
+  int i, n;
+  chk1(st_verify_all(c) == 0);
+  for (n = 0; n < c.numdbnodes; n++) {
+    NdbDictionary::Dictionary::List list;
+    chk2(c.dic->listObjects(list) == 0, c.dic->getNdbError());
+    for (i = 0; i < tabcount; i++) {
+      ST_Tab &tab = c.tab(i);
+      chk1(st_verify_table(c, tab) == 0);
+    }
+  }
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    int count = -1;
+    UtilTransactions ut(*tab.tab_r);
+    chk1(ut.selectCount(c.ndb, 0, &count) == 0);
+    chk2(count == rows, tab << " rows:" << count << " wanted:" << rows);
+  }
+  return 0;
+err:
+  return -1;
+}
+
+/**
+ * The master node fails in a transaction that adds a column to some tables.
+ * arg is the error to insert in it and says when. The new master commits or
+ * aborts the transaction. All data nodes must have the definition that goes
+ * with that, also after a restart.
+ *
+ * ALTER TABLE writes the new definition to a pending table file in the prepare
+ * phase and to the committed table file in the complete phase (TableFileSlot
+ * in Dbdict.hpp). If a node did not write its committed file, a restart still
+ * finds the definition in the pending file. Therefore another ALTER of each
+ * table is aborted after its prepare phase, that overwrites the pending file,
+ * before all data nodes are restarted.
+ *
+ * In that restart a node with a wrong committed file can get the definition
+ * from another node. This test does not see that, but the node writes it to
+ * its log. The MTR test ndb_schema_trans_master_fail_alter looks for it.
+ */
+static int st_test_mnf_alter(ST_Con &c, int arg = -1) {
+  // Enough for an operation that is done, one in progress and one to come
+  const int tabcount = (c.tabcount < 3 ? c.tabcount : 3);
+  const int rows = 1000;
+  const int old_master = c.restarter->getMasterNodeId();
+  const bool fail_parse = (arg == ERR_INSERT_PARTIAL_PARSE_FAIL);
+  ST_Errins errins(arg, 0, 1);
+  uint flags = ST_CommitFlag;
+  bool commit = false;
+  int i;
+
+  switch (arg) {
+    case ERR_INSERT_PARTIAL_PARSE_FAIL:
+    case ERR_INSERT_PARTIAL_FLUSH_PREPARE_FAIL:
+    case ERR_INSERT_PARTIAL_PREPARE_FAIL:
+    case ERR_INSERT_PARTIAL_ABORT_PREPARE_FAIL:
+      break;
+    case ERR_INSERT_PARTIAL_ABORT_PARSE_FAIL:
+      flags = ST_AbortFlag;
+      break;
+    case ERR_INSERT_PARTIAL_FLUSH_COMMIT_FAIL:
+      // With two nodes the one that is left has not flushed the commit
+      commit = (c.numdbnodes > 2);
+      break;
+    case ERR_INSERT_PARTIAL_COMMIT_FAIL:
+    case ERR_INSERT_PARTIAL_FLUSH_COMPLETE_FAIL:
+    case ERR_INSERT_PARTIAL_COMPLETE_FAIL:
+    case ERR_INSERT_COMMITTED_TABLE_FILE:
+    case ERR_INSERT_PARTIAL_END_FAIL:
+      commit = true;
+      break;
+    default:
+      require(false);
+  }
+
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    NdbDictionary::Table def(*tab.tab);
+    // A column can be added only if the rows have a variable sized part
+    def.setForceVarPart(true);
+    st_set_tab_def(tab, def);
+    chk1(st_create_table_index(c, tab) == 0);
+    chk1(st_verify_table(c, tab) == 0);
+    chk1(st_load_table(c, tab, rows) == 0);
+  }
+
+  chk1(st_begin_trans(c) == 0);
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    if (fail_parse && i == tabcount - 1) {
+      chk1(st_do_errins(c, errins) == 0);
+      // The result depends on when the client hears of the failure. It is the
+      // end of the transaction that has to fail.
+      (void)st_try_alter_table(c, tab, "ADDED");
+    } else {
+      chk1(st_alter_table(c, tab, "ADDED") == 0);
+    }
+  }
+  if (fail_parse) {
+    chk1(c.restarter->waitClusterStarted() == 0);
+    chk1(st_end_trans_aborted(c, flags) == 0);
+  } else if (commit) {
+    chk1(st_end_trans(c, errins, flags) == 0);
+  } else {
+    chk1(st_end_trans_aborted(c, errins, flags) == 0);
+  }
+
+  g_info << "wait for node " << old_master << " to come up" << endl;
+  chk1(c.restarter->waitClusterStarted() == 0);
+  CHK_NDB_READY(c.ndb);
+  // The error was inserted where it can be reached
+  chk2(c.restarter->getMasterNodeId() != old_master, "node:" << old_master);
+
+  if (commit) {
+    for (i = 0; i < tabcount; i++) {
+      ST_Tab &tab = c.tab(i);
+      NdbDictionary::Table def(*tab.tab);
+      st_add_column(def, "ADDED");
+      st_set_tab_def(tab, def);
+    }
+  }
+  chk1(st_verify_altered(c, tabcount, rows) == 0);
+
+  g_info << "overwrite the pending table files" << endl;
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    chk1(c.restarter->insertErrorInAllNodes(ERR_INSERT_ALTER_PREPARE_FAIL) ==
+         0);
+    c.restarter->get_status();  // sync call, see st_do_errins()
+    chk1(st_alter_table(c, tab, "ABORTED", 9131) == 0);
+    chk1(st_verify_table(c, tab) == 0);
+  }
+
+  g_info << "restart all" << endl;
+  chk1(c.restarter->restartAll2(NdbRestarter::NRRF_NOSTART) == 0);
+  chk1(c.restarter->waitClusterNoStart() == 0);
+  chk1(c.restarter->startAll() == 0);
+  chk1(c.restarter->waitClusterStarted() == 0);
+  CHK_NDB_READY(c.ndb);
+  chk1(st_verify_altered(c, tabcount, rows) == 0);
+
+  g_info << "write with the definition from after the restart" << endl;
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    HugoTransactions ht(*tab.tab_r);
+    chk1(ht.clearTable(c.ndb) == 0);
+    chk1(ht.loadTable(c.ndb, rows) == 0);
+    chk1(ht.scanReadRecords(c.ndb, rows) == 0);
+  }
+
+  chk1(st_drop_test_tables(c) == 0);
+  // The other test cases expect the definition from st_init_objects()
+  for (i = 0; i < tabcount; i++) {
+    ST_Tab &tab = c.tab(i);
+    st_set_tab_def(tab, *NDBT_Tables::getTable(tab.name));
+  }
+  return NDBT_OK;
+err:
+  return NDBT_FAILED;
+}
+
 static int st_test_sr_parse(ST_Con &c, int arg = -1) {
   bool do_abort = (arg == 1);
   chk1(st_begin_trans(c) == 0);
@@ -7668,6 +7884,29 @@ static const ST_Test st_test_list[] = {
      "master node fail in start of commit phase in background"},
     {"z5", 2, 1, func(st_test_mnf_commit2),
      "master node fail in end of commit phase in background"},
+    // alter table, the last is the error to insert
+    {"r1", 2, ERR_INSERT_PARTIAL_PARSE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in parse phase, rollback"},
+    {"r2", 2, ERR_INSERT_PARTIAL_FLUSH_PREPARE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in flush prepare phase, rollback"},
+    {"r3", 2, ERR_INSERT_PARTIAL_PREPARE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in prepare phase, rollback"},
+    {"r4", 2, ERR_INSERT_PARTIAL_ABORT_PARSE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in abort parse phase, rollback"},
+    {"r5", 2, ERR_INSERT_PARTIAL_ABORT_PREPARE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in abort prepare phase, rollback"},
+    {"r6", 2, ERR_INSERT_PARTIAL_FLUSH_COMMIT_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in flush commit phase, 2 nodes: rollback"},
+    {"s1", 2, ERR_INSERT_PARTIAL_COMMIT_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in commit phase, rollforward"},
+    {"s2", 2, ERR_INSERT_PARTIAL_FLUSH_COMPLETE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in flush complete phase, rollforward"},
+    {"s3", 2, ERR_INSERT_PARTIAL_COMPLETE_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in complete phase, rollforward"},
+    {"s4", 2, ERR_INSERT_COMMITTED_TABLE_FILE, func(st_test_mnf_alter),
+     "alter table, master node fail between copies of table file, rollforward"},
+    {"s5", 2, ERR_INSERT_PARTIAL_END_FAIL, func(st_test_mnf_alter),
+     "alter table, master node fail in end phase, rollforward"},
 
 #endif
 #undef func
@@ -7716,6 +7955,8 @@ err:
 static int st_random_seed = -1;
 
 int runSchemaTrans(NDBT_Context *ctx, NDBT_Step *step) {
+  // Set in the test cases that run a part of st_test_list, null runs all
+  st_test_case = ctx->getProperty("SchemaTransCases", (const char *)nullptr);
 #ifdef NDB_USE_GET_ENV
   {
     const char *env = NdbEnv_GetEnv("NDB_TEST_DBUG", 0, 0);
@@ -7729,7 +7970,7 @@ int runSchemaTrans(NDBT_Context *ctx, NDBT_Step *step) {
   }
   {
     const char *env = NdbEnv_GetEnv("NDB_TEST_CASE", 0, 0);
-    st_test_case = env;
+    if (env != 0) st_test_case = env;
   }
   {
     const char *env = NdbEnv_GetEnv("NDB_TEST_SKIP", 0, 0);
@@ -8007,6 +8248,244 @@ end:
   return result;
 }
 // fail add partition
+
+/**
+ * Read one row by primary key with the given data node as transaction
+ * coordinator.
+ *
+ * @return 0 if the row was found, an NDB error code, or -1 if the transaction
+ *         could not be started on that node
+ */
+static int readRowFromNode(Ndb *pNdb, HugoOperations &hugoOps, int nodeId,
+                           int row) {
+  bool ok = false;
+  if (hugoOps.startTransaction(pNdb, (Uint32)nodeId, (Uint32)0) == NDBT_OK) {
+    if ((int)hugoOps.getTransaction()->getConnectedNodeId() != nodeId) {
+      // The NDB API falls back to another node if this one is not available
+      hugoOps.closeTransaction(pNdb);
+      return -1;
+    }
+    ok = (hugoOps.pkReadRecord(pNdb, row) == NDBT_OK &&
+          hugoOps.execute_Commit(pNdb) == NDBT_OK);
+    hugoOps.closeTransaction(pNdb);
+  }
+  if (ok) return 0;
+  const int code = hugoOps.getNdbError().code;
+  return code != 0 ? code : -1;
+}
+
+/**
+ * Check that the table has each of its rows exactly once: count them with a
+ * scan, and read all of them by primary key with each data node in turn as
+ * transaction coordinator.
+ *
+ * The coordinator finds the fragment of a key with its own copy of the hash
+ * map. A node with another hash map than the rest of the cluster is therefore
+ * only found when it is the coordinator itself.
+ *
+ * @param deadNode node that is not started and is left out, 0 if none
+ */
+static int verifyRowsFromAllNodes(Ndb *pNdb, NdbRestarter &restarter,
+                                  const NdbDictionary::Table &tab, int records,
+                                  int deadNode) {
+  int count = 0;
+  UtilTransactions utilTrans(tab);
+  if (utilTrans.selectCount(pNdb, 64, &count) != 0) {
+    g_err << "Failed to count the rows of " << tab.getName() << endl;
+    return NDBT_FAILED;
+  }
+  if (count != records) {
+    g_err << "A scan found " << count << " rows, expected " << records << endl;
+    return NDBT_FAILED;
+  }
+
+  const int numNodes = restarter.getNumDbNodes();
+  for (int n = 0; n < numNodes; n++) {
+    const int nodeId = restarter.getDbNodeId(n);
+    if (nodeId == deadNode) continue;
+
+    HugoOperations hugoOps(tab);
+    for (int row = 0; row < records; row++) {
+      // A node failure can give temporary errors for a while. Wait up to 30 s.
+      int err = readRowFromNode(pNdb, hugoOps, nodeId, row);
+      for (int retry = 0;
+           retry < 300 &&
+           (err == -1 || (err != 0 && pNdb->getNdbError(err).status ==
+                                          NdbError::TemporaryError));
+           retry++) {
+        NdbSleep_MilliSleep(100);
+        err = readRowFromNode(pNdb, hugoOps, nodeId, row);
+      }
+      if (err != 0) {
+        g_err << "Failed to read row " << row << " of " << records
+              << " by primary key through node " << nodeId << ", error " << err
+              << endl;
+        return NDBT_FAILED;
+      }
+    }
+  }
+  return NDBT_OK;
+}
+
+/**
+ * A table reorg must be rolled back when a data node fails before every node
+ * has copied its share of the rows. Each node copies only the fragments that
+ * it is primary for. If the reorg is committed anyway, the rows that the failed
+ * node did not copy cannot be found by primary key.
+ *
+ * After each failure, check that the table is unchanged and that all rows are
+ * found, first without the failed node and then again when it has restarted.
+ * The latter also checks that a restarted node does not use the table
+ * definition of the reorg that was rolled back.
+ */
+int runReorgNodeFailure(NDBT_Context *ctx, NDBT_Step *step) {
+  enum Scenario {
+    CRASH_IN_COPY,         // A node that is not DICT master, at copy start
+    CRASH_MASTER_IN_COPY,  // The DICT master, at copy start
+    STOP_BEFORE_COPY,      // A node is lost while DICT waits for the client
+    NUM_SCENARIOS
+  };
+  static const char *const scenarioNames[NUM_SCENARIOS] = {
+      "crash in the copy phase", "crash of the DICT master in the copy phase",
+      "stop before the copy phase"};
+  static const int CrashInSubSyncReq = 13004;
+  static const int TransAbortedByNodeFailure = 786;
+
+  Ndb *pNdb = GETNDB(step);
+  NdbDictionary::Dictionary *pDic = pNdb->getDictionary();
+  NdbRestarter restarter(0, &pNdb->get_ndb_cluster_connection());
+  const NdbDictionary::Table tab(*ctx->getTab());
+  const int records = ctx->getNumRecords();
+  const int loops = ctx->getNumLoops();
+  int result = NDBT_OK;
+
+  if (restarter.getMaxConcurrentNodeFailures() < 1) {
+    g_err << "[SKIPPED] Test skipped. Requires at least 2 replicas" << endl;
+    ctx->stopTest();
+    return NDBT_SKIPPED;
+  }
+
+  for (int l = 0; l < loops; l++) {
+    (void)pDic->dropTable(tab.getName());
+    CHECK2(pDic->createTable(tab) == 0,
+           "failed to create table: " << pDic->getNdbError());
+    const NdbDictionary::Table *org = pDic->getTable(tab.getName());
+    CHECK2(org != 0, "failed to get table: " << pDic->getNdbError());
+    {
+      HugoTransactions hugoTrans(*org);
+      CHECK2(hugoTrans.loadTable(pNdb, records) == 0, "failed to load table");
+    }
+
+    const int orgId = org->getObjectId();
+    const int orgVersion = org->getObjectVersion();
+    const Uint32 orgFragments = org->getFragmentCount();
+    const Uint32 newFragments = orgFragments + restarter.getNumDbNodes();
+
+    NdbDictionary::Table altered = *org;
+    altered.setFragmentCount(newFragments);
+    altered.setPartitionBalance(
+        NdbDictionary::Object::PartitionBalance_Specific);
+
+    CHECK2(pDic->beginSchemaTrans() == 0,
+           "failed to begin schema trans: " << pDic->getNdbError());
+    CHECK2(pDic->prepareHashMap(*org, altered) != -1,
+           "failed to create hash map: " << pDic->getNdbError());
+    CHECK2(pDic->endSchemaTrans() == 0,
+           "failed to end schema trans: " << pDic->getNdbError());
+
+    for (int s = 0; s < NUM_SCENARIOS; s++) {
+      const int victim =
+          (s == CRASH_MASTER_IN_COPY)
+              ? restarter.getMasterNodeId()
+              : restarter.getRandomNotMasterNodeId(myRandom48(1000));
+      CHECK2(victim > 0, "failed to choose a node");
+      ndbout << "Table reorg with " << scenarioNames[s] << ", node " << victim
+             << endl;
+
+      int res;
+      if (s == STOP_BEFORE_COPY) {
+        CHECK2(pDic->beginSchemaTrans() == 0,
+               "failed to begin schema trans: " << pDic->getNdbError());
+        // Only parses the operations, the copy is started by the commit
+        CHECK2(pDic->alterTable(*org, altered) == 0,
+               "failed to parse alter table: " << pDic->getNdbError());
+        CHECK2(restarter.restartOneDbNode(victim, /* initial */ false,
+                                          /* nostart */ true,
+                                          /* abort */ true) == 0,
+               "failed to stop node " << victim);
+        CHECK2(restarter.waitNodesNoStart(&victim, 1) == 0,
+               "node " << victim << " did not stop");
+        res = pDic->endSchemaTrans();
+      } else {
+        // Wait in the not started state after the crash
+        const int dump[] = {DumpStateOrd::CmvmiSetRestartOnErrorInsert, 1};
+        CHECK2(restarter.dumpStateOneNode(victim, dump, 2) == 0,
+               "failed to set restart on error insert");
+        CHECK2(restarter.insertErrorInNode(victim, CrashInSubSyncReq) == 0,
+               "failed to set error insert");
+        NdbSleep_MilliSleep(SAFETY);  // Hope that the error insert has arrived
+        res = pDic->alterTable(*org, altered);
+      }
+
+      const NdbError err = pDic->getNdbError();
+      CHECK2(res != 0, "the reorg was committed though node "
+                           << victim << " failed before it was copied");
+      ndbout << "The reorg failed as it should: " << err << endl;
+      if (s == STOP_BEFORE_COPY) {
+        /**
+         * In the other scenarios the code can differ. It is 787 when the new
+         * DICT master rolls back, and the copy on a surviving node can fail
+         * by itself because of the node failure.
+         */
+        CHECK2(err.code == TransAbortedByNodeFailure,
+               "expected error " << TransAbortedByNodeFailure);
+      } else {
+        CHECK2(restarter.waitNodesNoStart(&victim, 1) == 0,
+               "node " << victim << " did not crash");
+      }
+
+      // Get the table from the data nodes again, not from the cache
+      pDic->invalidateTable(tab.getName());
+      org = pDic->getTable(tab.getName());
+      CHECK2(org != 0, "failed to get table: " << pDic->getNdbError());
+      CHECK2(org->getObjectId() == orgId &&
+                 org->getObjectVersion() == orgVersion &&
+                 org->getFragmentCount() == orgFragments,
+             "the table has been altered");
+      CHECK2(verifyRowsFromAllNodes(pNdb, restarter, *org, records, victim) ==
+                 NDBT_OK,
+             "wrong rows after the rollback");
+
+      CHECK2(restarter.startNodes(&victim, 1) == 0,
+             "failed to start node " << victim);
+      CHECK2(restarter.waitClusterStarted() == 0,
+             "node " << victim << " did not start");
+      CHECK2(pNdb->get_ndb_cluster_connection().wait_until_ready(&victim, 1,
+                                                                 60) == 1,
+             "no connection to node " << victim);
+      CHECK2(verifyRowsFromAllNodes(pNdb, restarter, *org, records, 0) ==
+                 NDBT_OK,
+             "wrong rows after the restart of node " << victim);
+    }
+
+    // The rollbacks must not have left anything that stops a later reorg
+    CHECK2(pDic->alterTable(*org, altered) == 0,
+           "reorg without a node failure failed: " << pDic->getNdbError());
+    pDic->invalidateTable(tab.getName());
+    org = pDic->getTable(tab.getName());
+    CHECK2(org != 0, "failed to get table: " << pDic->getNdbError());
+    CHECK2(org->getFragmentCount() == newFragments,
+           "the reorg did not change the number of fragments");
+    CHECK2(verifyRowsFromAllNodes(pNdb, restarter, *org, records, 0) == NDBT_OK,
+           "wrong rows after the reorg");
+  }
+
+end:
+  // Does nothing unless a check failed inside the schema transaction
+  (void)pDic->endSchemaTrans(NdbDictionary::Dictionary::SchemaTransAbort);
+  (void)pDic->dropTable(tab.getName());
+  return result;
+}
 
 int runTableAddPartition(NDBT_Context *ctx, NDBT_Step *step) {
   int result = NDBT_OK;
@@ -12386,11 +12865,51 @@ TESTCASE("SchemaTrans", "Schema transactions") {
   ALL_TABLES();
   STEP(runSchemaTrans);
 }
+/**
+ * SchemaTrans in four parts that can run in parallel, each in a cluster of
+ * its own, for the MTR tests ndb_schema_trans*. A letter stands for all cases
+ * of st_test_list whose key starts with it. Together the parts must have all
+ * of them.
+ */
+TESTCASE("SchemaTransOps",
+         "Part of SchemaTrans: operations, failures of an API node and of a "
+         "data node that is not master, system restart") {
+  TC_PROPERTY("SchemaTransCases", "a b c d e o p q u v w");
+  ALL_TABLES();
+  STEP(runSchemaTrans);
+}
+TESTCASE("SchemaTransMasterFail",
+         "Part of SchemaTrans: the master fails in the parse, prepare or "
+         "commit phase") {
+  TC_PROPERTY("SchemaTransCases", "x z3 z4 z5");
+  ALL_TABLES();
+  STEP(runSchemaTrans);
+}
+TESTCASE("SchemaTransMasterFailPartial",
+         "Part of SchemaTrans: the master fails, another node has not done "
+         "the last step") {
+  TC_PROPERTY("SchemaTransCases", "y z1 z2");
+  ALL_TABLES();
+  STEP(runSchemaTrans);
+}
+TESTCASE("SchemaTransMasterFailAlter",
+         "Part of SchemaTrans: the master fails in a transaction with alter "
+         "table") {
+  TC_PROPERTY("SchemaTransCases", "r s");
+  ALL_TABLES();
+  STEP(runSchemaTrans);
+}
 TESTCASE("FailCreateHashmap", "Fail create hashmap") {
   INITIALIZER(runFailCreateHashmap);
 }
 TESTCASE("FailAddPartition", "Fail add partition") {
   INITIALIZER(runFailAddPartition);
+}
+TESTCASE("ReorgNodeFailure",
+         "Roll back a table reorg when a node fails before all rows are "
+         "copied") {
+  INITIALIZER(runWaitStarted);
+  STEP(runReorgNodeFailure);
 }
 TESTCASE("TableAddPartitions",
          "Add partitions to an existing table using alterTable()") {

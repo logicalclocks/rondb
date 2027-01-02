@@ -1,0 +1,10 @@
+!include suite/ndb/my.cnf
+
+[cluster_config.1]
+# The master crashes in these tests. Its angel has to start it again.
+StopOnError=0
+
+[mysqld]
+# The test program creates its tables in TEST_DB with the NDB API. The metadata
+# check could find them and take the global schema lock to install them.
+ndb_metadata_check = false

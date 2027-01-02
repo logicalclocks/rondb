@@ -1,0 +1,33 @@
+DATABASE QUOTA SET successfully executed
+USER SET successfully executed
+#
+# 1. Refused by the management server
+#
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+USER ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+InMemorySize = 2 MByte
+RatePerSec = 100
+#
+# 2. Refused by DBDICT
+#
+DATABASE QUOTA ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+USER ALTER command failed: Error:
+*   794: Error
+*        Not possible until all data nodes are upgraded
+InMemorySize = 2 MByte
+RatePerSec = 100
+#
+# 3. All data nodes are upgraded
+#
+DATABASE QUOTA ALTER successfully executed
+USER ALTER successfully executed
+InMemorySize = 4 MByte
+RatePerSec = 200
+USER DROP successfully executed
+DATABASE QUOTA DROP successfully executed

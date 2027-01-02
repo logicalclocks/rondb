@@ -1,0 +1,65 @@
+# Created t1 with 8000 rows
+# Created a node group with data nodes 3 and 4
+#
+# 1. Abort, cluster restart, node restarts
+#
+# The reorg was aborted
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
+# System restart:
+rows_found
+2000
+# Restarting node 1, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 2, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 3, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 4, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
+#
+# 2. Abort as in an older version, node restarts
+#
+# The reorg was aborted
+# Restarting node 1, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 2, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 3, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# Restarting node 4, timeouts: start: 120 seconds, stop: 60 seconds:
+rows_found
+2000
+# The data nodes did not use the definition of the aborted reorg
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
+#
+# The same reorg without an error
+#
+# t1: table scan, ordered index scan, primary key lookups
+8000 rows returned
+8000 rows returned
+rows_by_key
+8000
+# t1: checked the scan counters
