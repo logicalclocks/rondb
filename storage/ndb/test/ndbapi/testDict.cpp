@@ -1143,12 +1143,14 @@ int runCreateMaxTables(NDBT_Context *ctx, NDBT_Step *step) {
         The cluster is full. The table records of DICT and the fragment
         records of all blocks come from SchemaMemory, so the block that
         runs out of it first decides the error: DIH 308, LQH 460, ACC 604,
-        TUP 817, TUX 904, or DICT.
+        TUP 817, TUX 904, or DICT. DICT also stores its strings, such as
+        table and attribute names, in SchemaMemory and gives 773 when there
+        is no room for them.
       */
       const int code = pDic->getNdbError().code;
       if (code == 625 || code == 707 || code == 708 || code == 826 ||
           code == 827 || code == 921 || code == 308 || code == 460 ||
-          code == 604 || code == 817 || code == 904)
+          code == 604 || code == 817 || code == 904 || code == 773)
         break;
       return NDBT_FAILED;
     }
