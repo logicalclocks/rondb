@@ -7185,6 +7185,13 @@ Suma::get_buffer_ptr(Signal* signal,
     /* Already verified in seize_page */
     page= c_page_pool.getPtr(pos.m_page_id);
     page->m_next_page= RNIL;
+    /**
+     * The fill level of the last page is in m_buffer_head. m_words_used is set
+     * when the page is full or the takeover is done. Clear the value from an
+     * earlier use of the page, so that code that reads it too early always
+     * fails, and not only when the page is used for the first time.
+     */
+    page->m_words_used = 0;
     ptr= page->m_data;
     goto loop; //
   }
@@ -8330,7 +8337,14 @@ void Suma::resend_bucket(Signal *signal, Uint32 buck, Uint64 min_gci,
           // Second half of data on next page.
           CHECK_PAGE(next_page);
           Buffer_page* page= c_page_pool.getPtr(next_page);
-          ndbrequire(page->m_words_used > 0);
+          // m_words_used is set when a page is full or the takeover is done.
+          if (next_page == bucket->m_buffer_head.m_page_id) {
+            jam();
+            ndbrequire(bucket->m_buffer_head.m_page_pos > 0);
+          } else {
+            jam();
+            ndbrequire(page->m_words_used > 0);
+          }
           ptr2 = page->m_data;
         }
         src2 = ptr2;

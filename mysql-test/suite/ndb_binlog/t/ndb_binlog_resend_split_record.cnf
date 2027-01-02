@@ -1,0 +1,12 @@
+!include suite/ndb_binlog/my.cnf
+
+[cluster_config.1]
+# The takeover of an event bucket is complete at the first epoch that completes
+# after the node failure. Node 1 has to resend its changes before that.
+TimeBetweenEpochs=1000
+
+[cluster_config.ndbd.1.1]
+NodeId=1
+
+[cluster_config.ndbd.2.1]
+NodeId=2

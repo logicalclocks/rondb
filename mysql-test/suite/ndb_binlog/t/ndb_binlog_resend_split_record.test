@@ -1,0 +1,88 @@
+###############################################################################
+# RONDB-1221: a data node that takes over event buckets resends a change that
+# continues on the page that it still adds changes to.
+#
+# SUMA buffers the changes of the buckets that another node serves in a list of
+# pages. A change is stored as a record in two or more parts, and the parts can
+# be on different pages. The header of a page says how many words are used, but
+# for the last page that is only known in the head of the bucket. When a later
+# part of a record was on the last page, SUMA looked in the header of the page.
+# The value there was 0 if the page had not been used before, and the data node
+# crashed.
+#
+# The rows are so wide that only one fits on a page of 8181 words. The record of
+# a delete is a small part with the key, and the old values of about 5000 words.
+# So each page has the old values of one row, and the key of the next one. The
+# old values of the last row are on the last page.
+###############################################################################
+
+--source include/have_ndb.inc
+--source suite/ndb/t/have_ndb_error_insert.inc
+--source include/have_binlog_format_row.inc
+
+--disable_query_log
+CALL mtr.add_suppression("Node failure caused abort of transaction");
+reset binary logs and gtids;
+--enable_query_log
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARBINARY(20000) NOT NULL) ENGINE=NDB;
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+  (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40)
+SELECT n, REPEAT('a', 20000) FROM seq;
+--source suite/ndb/include/ndb_binlog_wait_own_changes.inc
+
+--echo # Node 2 does not report the next epoch as complete
+# The MySQL Servers can not complete that epoch, or a later one, until node 1
+# has resent it. So node 1 keeps the changes of node 2 until node 2 has failed.
+--exec $NDB_MGM -e "2 error 13010" >> $NDB_TOOLS_OUTPUT
+
+DELETE FROM t1;
+
+--echo # Node 2 fails, and node 1 resends the changes
+--exec $NDB_MGM -e "2 restart -n -a" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --wait-nodes=2 --not-started --timeout=120 >> $NDB_TOOLS_OUTPUT
+--source suite/ndb/include/ndb_binlog_wait_own_changes.inc
+
+--echo # Node 1 now serves all buckets
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+  (SELECT 101 UNION ALL SELECT n + 1 FROM seq WHERE n < 140)
+SELECT n, REPEAT('b', 20000) FROM seq;
+--source suite/ndb/include/ndb_binlog_wait_own_changes.inc
+
+--echo # Start node 2
+--exec $NDB_MGM -e "2 start" >> $NDB_TOOLS_OUTPUT
+--exec $NDB_WAITER --timeout=300 >> $NDB_TOOLS_OUTPUT
+
+--echo # Check that the binlog has all changes
+# A change can be in the binlog twice, since node 1 also resends what node 2 has
+# sent of an epoch that was not complete.
+--let $_datadir= `SELECT @@datadir`
+--let _RESEND_BINLOG= $MYSQLTEST_VARDIR/tmp/ndb_binlog_resend_split_record.txt
+--exec $MYSQL_BINLOG --verbose --base64-output=decode-rows $_datadir/binlog.0* > $_RESEND_BINLOG
+--perl
+  use strict;
+  my %expected = ('INSERT INTO' => [1 .. 40, 101 .. 140],
+                  'DELETE FROM' => [1 .. 40]);
+  my %found;
+  my $event;
+  open(my $in, '<', $ENV{'_RESEND_BINLOG'}) or die "open binlog: $!";
+  while (my $line = <$in>) {
+    if ($line =~ /^### (INSERT INTO|UPDATE|DELETE FROM) (\S+)/) {
+      $event = $2 eq '`test`.`t1`' ? $1 : undef;
+    } elsif (defined($event) && $line =~ /^###   \@1=(-?\d+)/) {
+      $found{$event}{$1} = 1;
+    }
+  }
+  close($in);
+  foreach my $type (sort(keys(%expected))) {
+    my @missing = grep { !delete($found{$type}{$_}) } @{$expected{$type}};
+    my @unexpected = sort { $a <=> $b } keys(%{$found{$type}});
+    print "$type: missing (@missing) unexpected (@unexpected)\n";
+  }
+EOF
+--remove_file $_RESEND_BINLOG
+
+DROP TABLE t1;
+--remove_file $NDB_TOOLS_OUTPUT
