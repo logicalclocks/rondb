@@ -1,0 +1,48 @@
+CREATE LOGFILE GROUP lg1
+ADD UNDOFILE 'lg1_undofile.dat'
+INITIAL_SIZE 16M
+UNDO_BUFFER_SIZE 1M
+ENGINE NDB;
+CREATE TABLESPACE ts1
+ADD DATAFILE 'ts1_datafile.dat'
+USE LOGFILE GROUP lg1
+INITIAL_SIZE 32M
+EXTENT_SIZE 256K
+ENGINE NDB;
+# Wait until no LCP is ongoing
+# Hold an LCP, so that no other LCP starts during the load
+The LCP is held at its end in all LDMs
+# Load a table with several disk data fragments in each LDM
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b VARBINARY(2000) NOT NULL
+) TABLESPACE ts1 STORAGE DISK ENGINE NDB
+PARTITION BY KEY(a) PARTITIONS 16;
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 800)
+SELECT n, REPEAT('a', 1500) FROM seq;
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('a', 1500)) AS num_correct
+FROM t1;
+num_rows	num_correct
+800	800
+# Let that LCP complete and hold the next one
+The LCP is held at its end in all LDMs
+# Stop all data nodes and start them again
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('a', 1500)) AS num_correct
+FROM t1;
+num_rows	num_correct
+800	800
+# Change all disk data pages
+UPDATE t1 SET b = REPEAT('b', 1000);
+SELECT COUNT(*) AS num_rows, SUM(b = REPEAT('b', 1000)) AS num_correct
+FROM t1;
+num_rows	num_correct
+800	800
+# All data nodes are still up
+DROP TABLE t1;
+ALTER TABLESPACE ts1
+DROP DATAFILE 'ts1_datafile.dat';
+DROP TABLESPACE ts1;
+DROP LOGFILE GROUP lg1
+ENGINE NDB;

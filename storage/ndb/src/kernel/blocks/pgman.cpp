@@ -2851,6 +2851,30 @@ void Pgman::execSYNC_EXTENT_PAGES_REQ(Signal *signal) {
 
   ndbrequire(m_extra_pgman);
   ndbrequire(m_lcp_table_id == RNIL);
+#ifdef ERROR_INSERT
+  if (ERROR_INSERTED(11010) && (req->lcpOrder == SyncExtentPagesReq::END_LCP ||
+                                req->lcpOrder ==
+                                    SyncExtentPagesReq::FIRST_AND_END_LCP)) {
+    /**
+     * Keep the LCP in the state where the LCPs of all fragments are complete,
+     * but the extent pages haven't been synched at the end of the LCP. Tests
+     * wait for the printout, a signal we have delayed already has one extra
+     * word so that we only print once per LDM and LCP.
+     */
+    jam();
+    if (signal->getLength() == SyncExtentPagesReq::SignalLength) {
+      jam();
+      g_eventLogger->info(
+          "(%u)Hold the sync of extent pages at the end of the LCP"
+          " for LDM %u (error insert 11010)",
+          instance(), refToInstance(req->senderRef));
+    }
+    signal->theData[SyncExtentPagesReq::SignalLength] = 0;
+    sendSignalWithDelay(reference(), GSN_SYNC_EXTENT_PAGES_REQ, signal, 100,
+                        SyncExtentPagesReq::SignalLength + 1);
+    return;
+  }
+#endif
   if (m_sync_extent_pages_ongoing) {
     /**
      * We only handle one sync at a time, we cannot be certain that it is
@@ -2878,6 +2902,10 @@ void Pgman::execSYNC_EXTENT_PAGES_REQ(Signal *signal) {
      * We are the extra PGMAN worker responsible to write extent
      * pages and this is the first SYNC_EXTENT_PAGES_REQ with
      * FIRST_LCP order set. Thus it is a start of a new LCP.
+     *
+     * The LDMs send FIRST_LCP for each fragment with disk data. The later
+     * ones find the LCP ongoing, since an LDM sends its END_LCP after all
+     * its FIRST_LCP and the LCP ends when all LDMs have sent END_LCP.
      */
     jam();
     lcp_start_point(signal, 0, 0);
@@ -2940,6 +2968,12 @@ void Pgman::finish_sync_extent_pages(Signal *signal) {
       Uint64 lcp_time = NdbTick_Elapsed(m_lcp_start_time, now).milliSec();
       lcp_end_point(Uint32(lcp_time), true, true);
       m_num_ldm_completed_lcp = 0;
+#ifdef ERROR_INSERT
+      if (ERROR_INSERTED(11011)) {
+        jam();
+        SET_ERROR_INSERT_VALUE(11010);
+      }
+#endif
     }
   }
 
@@ -5070,10 +5104,12 @@ bool Page_cache_client::init_page_entry(Request &req) {
  * Given Observation 2, we can conclude that any pages that have changed since
  * the start of the LCP will have an UNDO log record for the corresponding
  * change. So any page that haven't changed since start of this LCP will have
- * the same extent page information as at the start of the LCP. Thus as long
- * as we have checkpointed all dirty extent pages at some point after the
- * start of the LCP we are safe that we can use the UNDO log to synchronize
- * the extent page information with the page information at a restart.
+ * the same extent page information as at the start of the LCP, apart from
+ * the page bits that are changed when the page is written to disk. Thus as
+ * long as we have checkpointed all dirty extent pages at some point after
+ * the LCP has written the dirty pages of the fragment we are safe that we can
+ * use the UNDO log to synchronize the extent page information with the page
+ * information at a restart.
  *
  * OBSERVATION 4:
  * --------------
@@ -5085,9 +5121,9 @@ bool Page_cache_client::init_page_entry(Request &req) {
  * also UNDO pages going backwards to the start of the LCP. It is not necessary
  * to perform UNDO action for those pages, it is only needed to pagein the page
  * followed by a check that the extent page information is the same as the
- * information on the page. We currently don't make use of this optimisation,
- * we will rather avoid writing extent pages more than once per LCP by using
- * all UNDO log records to synch the page state with the extent page state.
+ * information on the page. We write the extent pages in each fragment LCP,
+ * see Lemma 3, but we still use all UNDO log records to synch the page state
+ * with the extent page state.
  *
  * OBSERVATION 5:
  * --------------
@@ -5116,10 +5152,25 @@ bool Page_cache_client::init_page_entry(Request &req) {
  *
  * Lemma 3:
  * --------
- * Since we use all UNDO log record back to the start of the UNDO log to
- * synhronize the state of the extent pages, this means that it is sufficient
- * to write the extent pages as part of the first fragment LCP, it is not
- * necessary for subsequent fragment LCPs.
+ * It is necessary to write the extent pages as part of each fragment LCP,
+ * after writing the data pages of the fragment and before the fragment LCP
+ * can be used in a restart.
+ *
+ * It might seem sufficient to write them as part of the first fragment LCP,
+ * since we use all UNDO log records back to the start of the LCP to
+ * synchronize the state of the extent pages. This is true only for pages
+ * that have an UNDO log record in that part of the UNDO log. Consider the
+ * following flow of events:
+ * 1) A page of fragment B is changed, with an UNDO log record
+ * 2) An LCP starts, UNDO_LOCAL_LCP_FIRST is written to the UNDO log
+ * 3) Fragment A completes its LCP, the extent pages are written
+ * 4) Fragment B completes its LCP, this writes the page and changes its page
+ *    bits in the extent page in memory
+ * 5) The node stops before the extent pages are written at the end of the LCP
+ * Both fragments are restored from this LCP, so the UNDO log execution stops
+ * at the record written in 2) and never reaches the one written in 1). The
+ * page is on disk with its rows, but the page bits on disk are those from
+ * before 4).
  *
  * Lemma 4:
  * --------
