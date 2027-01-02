@@ -12591,7 +12591,6 @@ void Backup::execFSREMOVECONF(Signal *signal) {
   |         Flush fragment page cache
   |         SYNC_PAGE_CACHE_CONF
   |          ------------------>|
-  |         If first disk fragment in LCP then also:
   |         SYNC_EXTENT_PAGES_REQ
   |          <------------------|
   |         Flush all extent pages
@@ -12925,6 +12924,17 @@ void Backup::execFSREMOVECONF(Signal *signal) {
 
   Thus as long as we write UNDO_LOCAL_LCP_FIRST before
   synching extent pages we can write dirty pages at any time.
+
+  The last order has one more requirement. The write of the dirty page
+  updates the page bits in the extent page after the extent page was
+  synched. A restart repairs them only if it executes an UNDO log record
+  of the page, and it executes none from before UNDO_LOCAL_LCP_FIRST when
+  all fragments are restored from this LCP. A page that was last changed
+  before UNDO_LOCAL_LCP_FIRST has no later record. Thus the extent pages
+  have to be synched again after the dirty pages of a fragment have been
+  written and before the LCP of the fragment can be used in a restart.
+  We do this by synching the extent pages in the LCP of each fragment
+  with disk data, see execSYNC_PAGE_CACHE_CONF.
 */
 void Backup::execLCP_PREPARE_REQ(Signal *signal) {
   jamEntry();
@@ -15173,9 +15183,10 @@ void Backup::lcp_start_complete_processing(Signal *signal,
    * to wait until the global checkpoint is completed of its highest GCI
    * that was written as part of the checkpoint.
    *
-   * As explained in another place it is actually only necessary to sync
-   * the extent pages for the first fragment containing disk data and
-   * also at the end of the local checkpoint.
+   * It isn't sufficient to sync the extent pages for the first fragment
+   * containing disk data and at the end of the local checkpoint. A restart
+   * can use this fragment LCP also when the node stopped before the end of
+   * the local checkpoint, see execSYNC_PAGE_CACHE_CONF.
    *
    * We don't need to wait for this however since the restart will check
    * that we don't recover an LCP which has more recent GCI's than we are
@@ -15276,17 +15287,29 @@ void Backup::execSYNC_PAGE_CACHE_CONF(Signal *signal) {
     jam();
     ptr.p->m_disk_data_exist = true;
   }
-  if (!ptr.p->m_first_disk_fragment) {
-    jam();
-    ptr.p->m_wait_sync_extent = false;
-    lcp_write_ctl_file(signal, ptr);
-    return;
-  }
-  send_firstSYNC_EXTENT_PAGES_REQ(signal, ptr);
+  /**
+   * The data pages of the fragment are on disk now, but the page bits that
+   * these writes changed are so far only changed in the extent pages in
+   * memory. They must be on disk before we write the LCP control file,
+   * since a restart can use this fragment LCP from then on.
+   *
+   * The UNDO log doesn't always repair page bits that are missing on disk.
+   * If the node stops when all fragments have completed their LCP, but
+   * before the sync of extent pages at the end of the LCP, then all
+   * fragments are restored from this LCP and the UNDO log execution stops
+   * at UNDO_LOCAL_LCP_FIRST of this LCP. A page that was last changed before
+   * that record would be left with the page bits from before its write, e.g.
+   * a page with rows would be seen as a free page.
+   *
+   * So the sync is needed for every fragment with disk data, not only for
+   * the first one in the LCP. It only writes the extent pages that are
+   * dirty. Idle fragments (handle_idle_lcp) have written no pages and don't
+   * come here.
+   */
+  sendSYNC_EXTENT_PAGES_REQ(signal, ptr);
 }
 
-void Backup::send_firstSYNC_EXTENT_PAGES_REQ(Signal *signal,
-                                             BackupRecordPtr ptr) {
+void Backup::sendSYNC_EXTENT_PAGES_REQ(Signal *signal, BackupRecordPtr ptr) {
   ptr.p->m_num_sync_extent_pages_written = Uint32(~0);
   ptr.p->m_start_sync_op = getHighResTimer();
   /**

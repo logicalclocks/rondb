@@ -2560,15 +2560,16 @@ int Tsman::restart_undo_page_free_bits(Signal *signal, Uint32 tableId,
        * 4) The extent page was obviously written as part of this, but it
        *    the node was stopped before the extent page was flushed to disk.
        *
-       * Extent pages are flushed to disk at start of an LCP to ensure that
-       * we start the LCP with all extents written to disk. Next we ensure
-       * that the extent pages are written as part of the last fragment LCP
-       * in the LCP. This means that we could have written pages during LCP
-       * that never got its extent page flushed to disk. The WAL principle
-       * does however guarantee that we for each such write there is also a
-       * corresponding UNDO log written before the write. So we can trust
-       * that UNDO log execution will pass all those pages that are missing
-       * their extent definition on disk. This is the place in the code
+       * Extent pages are flushed to disk as part of the LCP of each fragment
+       * with disk data, after the data pages of the fragment were written.
+       * So all extents with pages that were written by the LCP that the
+       * fragment is restored from are on disk. Pages written later can lack
+       * their extent page on disk. The WAL principle does however guarantee
+       * that for each such write there is also a corresponding UNDO log
+       * record, written after the start of the LCP of the fragment and
+       * before the write. So we can trust that UNDO log execution will
+       * pass all those pages that are missing their extent definition on
+       * disk. This is the place in the code
        * where we discover such a missing extent definition. We will create
        * the extent here and now. Later in the restart process TUP will
        * build the memory structures for this and all the other extents

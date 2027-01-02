@@ -1383,7 +1383,7 @@ class Backup : public SimulatedBlock {
   void sendEND_LCPCONF(Signal *, BackupRecordPtr);
   void checkEND_LCPCONF(Signal *, BackupRecordPtr, bool ready);
   void check_pgman_prep_lcp_ready(Signal *signal, Uint32 ptrI);
-  void send_firstSYNC_EXTENT_PAGES_REQ(Signal *, BackupRecordPtr);
+  void sendSYNC_EXTENT_PAGES_REQ(Signal *, BackupRecordPtr);
   void sendINFORM_BACKUP_DROP_TAB_CONF(Signal *, BackupRecordPtr);
 
   void sync_log_lcp_lsn(Signal *, DeleteLcpFilePtr, Uint32 ptrI);

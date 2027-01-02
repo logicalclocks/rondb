@@ -1,0 +1,6 @@
+!include ../my.cnf
+
+[cluster_config]
+# A fragment LCP can be used in a restart when the GCPs that it depends on
+# are complete. The test waits for them.
+TimeBetweenGlobalCheckpoints=500
